@@ -53,22 +53,6 @@ const ALLOWED_LOG_MESSAGES: [&str; 2] = [
     "a request from the Codex service that nothing handles was refused",
 ];
 
-// Every line logged so far holds an allowed message and none of `tokens`.
-fn assert_logs_hold_no_token(logs: &CapturedLogs, tokens: &[&str]) {
-    let log = logs.text();
-    for token in tokens {
-        assert!(!log.contains(token), "{log}");
-    }
-    for line in log.lines() {
-        assert!(
-            ALLOWED_LOG_MESSAGES
-                .iter()
-                .any(|allowed| line.contains(allowed)),
-            "{line}"
-        );
-    }
-}
-
 /// A registered account whose home's own service the test scripts, holding a sign-in on the
 /// token `t0`, the scripted switching service, and the legs over both, whose renewer the
 /// switching service's refreshes reach.
@@ -184,46 +168,6 @@ impl Fixture {
     }
 }
 
-fn registered_lock(
-    home_lock: &Arc<AccountHomeLock>,
-) -> Arc<PortRegistration<Arc<AccountHomeLock>>> {
-    let port = Arc::new(PortRegistration::new("account home lock"));
-    assert!(port.register(Arc::clone(home_lock)).is_ok());
-    port
-}
-
-async fn answer_login(scripted: &mut ScriptedCodexService) {
-    let login = scripted.next_request(CODEX_LOGIN_START_METHOD).await;
-    scripted
-        .script
-        .answer(&login, &json!({"type": "chatgptAuthTokens"}));
-}
-
-fn refresh_request(id: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": CODEX_TOKEN_REFRESH_METHOD,
-        "params": {"reason": "unauthorized", "previousAccountId": WORKSPACE},
-    })
-}
-
-fn tokens_answer(id: &str, access_token: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": {
-            "accessToken": access_token,
-            "chatgptAccountId": WORKSPACE,
-            "chatgptPlanType": TEST_PLAN,
-        },
-    })
-}
-
-fn refusal_answer(id: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": compose_token_refresh_refusal()})
-}
-
 // Killed by answering tokens read before the renewal, by a detached connection with no refresher,
 // by judging against the token carried at answer time (a second renewing read), and by a log line
 // holding a token.
@@ -329,4 +273,60 @@ async fn a_dead_renewal_is_refused_and_its_retry_refused_with_no_second_read() {
     assert_eq!(after.credential_generation, before.credential_generation);
     assert_eq!(after.health, before.health);
     assert_logs_hold_no_token(&logs, &[refused.as_str()]);
+}
+
+fn registered_lock(
+    home_lock: &Arc<AccountHomeLock>,
+) -> Arc<PortRegistration<Arc<AccountHomeLock>>> {
+    let port = Arc::new(PortRegistration::new("account home lock"));
+    assert!(port.register(Arc::clone(home_lock)).is_ok());
+    port
+}
+
+async fn answer_login(scripted: &mut ScriptedCodexService) {
+    let login = scripted.next_request(CODEX_LOGIN_START_METHOD).await;
+    scripted
+        .script
+        .answer(&login, &json!({"type": "chatgptAuthTokens"}));
+}
+
+fn refresh_request(id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": CODEX_TOKEN_REFRESH_METHOD,
+        "params": {"reason": "unauthorized", "previousAccountId": WORKSPACE},
+    })
+}
+
+fn tokens_answer(id: &str, access_token: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "accessToken": access_token,
+            "chatgptAccountId": WORKSPACE,
+            "chatgptPlanType": TEST_PLAN,
+        },
+    })
+}
+
+fn refusal_answer(id: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": compose_token_refresh_refusal()})
+}
+
+// Every line logged so far holds an allowed message and none of `tokens`.
+fn assert_logs_hold_no_token(logs: &CapturedLogs, tokens: &[&str]) {
+    let log = logs.text();
+    for token in tokens {
+        assert!(!log.contains(token), "{log}");
+    }
+    for line in log.lines() {
+        assert!(
+            ALLOWED_LOG_MESSAGES
+                .iter()
+                .any(|allowed| line.contains(allowed)),
+            "{line}"
+        );
+    }
 }

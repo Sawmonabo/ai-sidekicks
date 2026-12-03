@@ -147,6 +147,16 @@ pub(crate) struct ClaudeManagedSettingRead<Setting> {
     pub(crate) failures: Vec<ClaudeSettingsReadError>,
 }
 
+/// The settings files of one tier that hold a settings object, each read once, in the order Claude
+/// Code applies them, and every file or folder that could not be read.
+#[derive(Debug, Default)]
+pub(crate) struct ClaudeSettingsFiles {
+    /// Each file that holds a settings object, with that object.
+    pub(crate) files: Vec<(PathBuf, Map<String, Value>)>,
+    /// What could not be read.
+    pub(crate) failures: Vec<ClaudeSettingsReadError>,
+}
+
 /// Whether a file-system failure means the daemon cannot read the path, rather than a fault: the
 /// path is absent, runs through a file, or is not the daemon's to read.
 pub(crate) fn is_unreadable_path(error: &io::Error) -> bool {
@@ -204,16 +214,6 @@ pub(crate) fn refuse_unread_settings(
         }),
         None => Ok(()),
     }
-}
-
-/// The settings files of one tier that hold a settings object, each read once, in the order Claude
-/// Code applies them, and every file or folder that could not be read.
-#[derive(Debug, Default)]
-pub(crate) struct ClaudeSettingsFiles {
-    /// Each file that holds a settings object, with that object.
-    pub(crate) files: Vec<(PathBuf, Map<String, Value>)>,
-    /// What could not be read.
-    pub(crate) failures: Vec<ClaudeSettingsReadError>,
 }
 
 impl ClaudeSettingsFiles {

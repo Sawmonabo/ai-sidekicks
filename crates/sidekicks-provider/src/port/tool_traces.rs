@@ -1,9 +1,6 @@
 //! The daemon's tool-trace bucket as the drivers reach it: one record per tool call, its arguments
 //! and result as the provider gave them, kept while `Record traces` is on.
 
-#[cfg(test)]
-pub(crate) mod test_port;
-
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -12,6 +9,9 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::port_registration::PortRegistration;
+
+#[cfg(test)]
+pub(crate) mod test_port;
 
 /// One tool call as the provider gave it: its own arguments and result body, a superset of what
 /// the session's events carry.

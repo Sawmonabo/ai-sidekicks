@@ -2,15 +2,6 @@
 //! pieces its sessions share, composed once the run engine and the other handles the daemon builds
 //! after the drivers are registered, on the first call that needs a session.
 
-mod controls;
-mod held_calls;
-mod inspector;
-mod runs;
-mod sessions;
-mod side_question;
-#[cfg(test)]
-mod tests;
-
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use sidekicks_contracts::provider::driver::commands::{
@@ -94,6 +85,13 @@ use crate::port::inbound_dispatch::InboundDispatch;
 use crate::port::run_host::RunHost;
 use crate::port::session_inbox_address::SessionInboxAddresser;
 use crate::pricing::live::LivePricing;
+
+mod controls;
+mod held_calls;
+mod inspector;
+mod runs;
+mod sessions;
+mod side_question;
 
 /// The Claude Code driver: what it stores when built, and the session pieces it composes once.
 pub(crate) struct ClaudeDriver {
@@ -641,3 +639,6 @@ fn compose_command_list_reader(
 fn internal(error: impl std::error::Error + Send + Sync + 'static) -> DriverError {
     DriverError::Internal(Box::new(error))
 }
+
+#[cfg(test)]
+mod tests;

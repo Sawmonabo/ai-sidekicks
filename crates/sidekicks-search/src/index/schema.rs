@@ -113,6 +113,26 @@ pub(crate) struct IndexFields {
     pub(crate) boundary: Field,
 }
 
+/// Whose rows a row is: a session's own, or a group's name row, which counts toward its members.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Owner {
+    /// A session's own row, by the session's key.
+    Session(u64),
+    /// A group's name row, by the group's key.
+    Group(u64),
+}
+
+/// What a document holds besides its tokens: its row's key, kind and owner.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DocumentRow {
+    /// The row's key.
+    pub(crate) key: u64,
+    /// What the row holds.
+    pub(crate) kind: IndexRowKind,
+    /// Whose rows it is.
+    pub(crate) owner: Owner,
+}
+
 /// The index's schema and its fields.
 pub(crate) fn index_schema() -> (Schema, IndexFields) {
     let mut builder = Schema::builder();
@@ -169,23 +189,6 @@ pub(crate) fn index_schema() -> (Schema, IndexFields) {
     )
 }
 
-fn text_options(record: IndexRecordOption, tokenizer: &str) -> TextOptions {
-    TextOptions::default().set_indexing_options(
-        TextFieldIndexing::default()
-            .set_tokenizer(tokenizer)
-            .set_index_option(record),
-    )
-}
-
-// The tokenizer the text, a prefix or the pair field is indexed with.
-fn tokenizer_name(cut: TokenCut) -> String {
-    match cut {
-        TokenCut::Whole => TOKENS_TOKENIZER.to_string(),
-        TokenCut::Prefix(length) => format!("joined-prefixes-{length}"),
-        TokenCut::Pair => "joined-pairs".to_string(),
-    }
-}
-
 /// Registers the tokenizers the schema's text fields name, which an index needs before its writer
 /// indexes a row.
 pub(crate) fn register_tokenizers(index: &Index) {
@@ -196,15 +199,6 @@ pub(crate) fn register_tokenizers(index: &Index) {
         tokenizers.register(&tokenizer_name(cut), JoinedTokens { cut });
     }
     tokenizers.register(TAG_PATHS_TOKENIZER, TagPaths);
-}
-
-/// Whose rows a row is: a session's own, or a group's name row, which counts toward its members.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Owner {
-    /// A session's own row, by the session's key.
-    Session(u64),
-    /// A group's name row, by the group's key.
-    Group(u64),
 }
 
 /// The number the owner field holds: session and group keys share one number space, so a session
@@ -268,17 +262,6 @@ pub(crate) fn tag_term(fields: &IndexFields, fold: &str) -> Term {
     Term::from_field_text(fields.tag, fold)
 }
 
-/// What a document holds besides its tokens: its row's key, kind and owner.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DocumentRow {
-    /// The row's key.
-    pub(crate) key: u64,
-    /// What the row holds.
-    pub(crate) kind: IndexRowKind,
-    /// Whose rows it is.
-    pub(crate) owner: Owner,
-}
-
 /// One whole row as a document: its folded tokens in the text field, their prefixes and pairs in
 /// the prefix and pair fields, and its key, owner, kind and length as columns; a tag row's fold and
 /// its session's last activity besides.
@@ -330,6 +313,23 @@ pub(crate) fn piece_document(
         RowPiece::Terminal => document.add_u64(fields.piece, TERMINAL_PIECE),
     }
     document
+}
+
+fn text_options(record: IndexRecordOption, tokenizer: &str) -> TextOptions {
+    TextOptions::default().set_indexing_options(
+        TextFieldIndexing::default()
+            .set_tokenizer(tokenizer)
+            .set_index_option(record),
+    )
+}
+
+// The tokenizer the text, a prefix or the pair field is indexed with.
+fn tokenizer_name(cut: TokenCut) -> String {
+    match cut {
+        TokenCut::Whole => TOKENS_TOKENIZER.to_string(),
+        TokenCut::Prefix(length) => format!("joined-prefixes-{length}"),
+        TokenCut::Pair => "joined-pairs".to_string(),
+    }
 }
 
 // A document of `token_count` tokens joined as `joined`: the tokens in every text field, then the

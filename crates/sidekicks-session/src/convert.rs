@@ -11,11 +11,6 @@
 //!   second session sees the first's conversion under one key and is refused before it attaches.
 //! - A failure after the attach answers `session.conversion.incomplete`, naming what was done.
 
-mod copy;
-mod skipped_files;
-#[cfg(test)]
-mod tests;
-
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::error::Error;
@@ -67,6 +62,9 @@ use sidekicks_workspace::service::{WorkspaceService, WorkspaceServiceError};
 use crate::changes::{SessionChanges, refuse_provisioning_session, refuse_unchangeable_session};
 use crate::convert::copy::{ConversionFolders, copy_workspace_files, remove_stopped_copy};
 use crate::directory::lookups::ENDED_SESSION_STATES_SQL;
+
+mod copy;
+mod skipped_files;
 
 /// The statements the conversion's reads keep prepared on each read connection: the session's
 /// facts, the conversion a key runs under, a session's stopped conversion, every stopped
@@ -824,3 +822,6 @@ fn conversion_incomplete(details: &SessionConversionIncompleteDetails) -> Domain
     )
     .with_detail(details)
 }
+
+#[cfg(test)]
+mod tests;

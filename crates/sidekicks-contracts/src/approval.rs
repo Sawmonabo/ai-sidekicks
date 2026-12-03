@@ -9,9 +9,6 @@
 //! The daemon keeps no rule store; it lists the session's own answers and the project's rule
 //! files, and a rule holds at every level that asks.
 
-pub mod events;
-pub mod holder;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::{IntoStaticStr, VariantArray};
@@ -27,6 +24,9 @@ use crate::wire::instant::WireInstant;
 use crate::wire::record::JsonRecord;
 use crate::wire::text::{FreeFormText, NonEmptyText};
 use crate::wire::{Never, literal};
+
+pub mod events;
+pub mod holder;
 
 ts_constants! {
     /// Every approval category, for the category each agent tool carries.

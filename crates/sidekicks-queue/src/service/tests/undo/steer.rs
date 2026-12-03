@@ -25,49 +25,6 @@ use crate::test_items::Form;
 /// The words the person edits a steer to.
 const EDITED_WORDS: &str = "Then the tests, with coverage";
 
-/// Cuts the scene's conversation to its target with no companions, under a fresh hold, and
-/// answers the rollbacks' run positions and the reach.
-async fn cut_to_target(scene: &Scene) -> (Vec<SourcePosition>, UndoReach) {
-    let fixture = &scene.fixture;
-    let hold = fixture
-        .queue
-        .hold_for_undo(fixture.session_id, client_key())
-        .await;
-    let reach = scene.reach().await;
-    let cut = fixture
-        .queue
-        .cut_conversation(
-            &hold,
-            &reach,
-            RollbackCompanions::default(),
-            ProviderCut::ToMake,
-            None,
-        )
-        .await
-        .expect("the cut applies");
-    let ConversationCut::Applied {
-        rollbacks, reach, ..
-    } = cut
-    else {
-        panic!("the provider applied the cut");
-    };
-    let positions = rollbacks
-        .iter()
-        .map(|rollback| rollback.event.target_position)
-        .collect();
-    (positions, *reach)
-}
-
-/// The edit of a steer to [`EDITED_WORDS`], carrying nothing else.
-fn edited() -> SessionRestoreResend {
-    SessionRestoreResend {
-        content: MessageText::new(EDITED_WORDS.to_owned()).expect("a test message"),
-        attachments: None,
-        skills: None,
-        output_speed_for_turn: None,
-    }
-}
-
 // Which of the steer scene's messages an undo is aimed at.
 #[derive(Clone, Copy, Debug)]
 enum Pressed {
@@ -271,5 +228,48 @@ async fn an_undo_on_a_steer_into_an_answer_turn_goes_back_to_that_turns_start(
         assert!(reach.is_pressed_message());
         assert_eq!(positions, [start.turn.position]);
         assert_eq!(restored, [ANSWER_STEER_EDIT]);
+    }
+}
+
+/// Cuts the scene's conversation to its target with no companions, under a fresh hold, and
+/// answers the rollbacks' run positions and the reach.
+async fn cut_to_target(scene: &Scene) -> (Vec<SourcePosition>, UndoReach) {
+    let fixture = &scene.fixture;
+    let hold = fixture
+        .queue
+        .hold_for_undo(fixture.session_id, client_key())
+        .await;
+    let reach = scene.reach().await;
+    let cut = fixture
+        .queue
+        .cut_conversation(
+            &hold,
+            &reach,
+            RollbackCompanions::default(),
+            ProviderCut::ToMake,
+            None,
+        )
+        .await
+        .expect("the cut applies");
+    let ConversationCut::Applied {
+        rollbacks, reach, ..
+    } = cut
+    else {
+        panic!("the provider applied the cut");
+    };
+    let positions = rollbacks
+        .iter()
+        .map(|rollback| rollback.event.target_position)
+        .collect();
+    (positions, *reach)
+}
+
+/// The edit of a steer to [`EDITED_WORDS`], carrying nothing else.
+fn edited() -> SessionRestoreResend {
+    SessionRestoreResend {
+        content: MessageText::new(EDITED_WORDS.to_owned()).expect("a test message"),
+        attachments: None,
+        skills: None,
+        output_speed_for_turn: None,
     }
 }

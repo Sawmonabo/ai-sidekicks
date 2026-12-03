@@ -5,11 +5,15 @@ use std::time::Duration;
 
 use sidekicks_std::port_registration::PortRegistration;
 
-use crate::driver::codex::service::supervisor::test_service::start_scripted_codex_service_whose_start_waits;
-use crate::driver::codex::session::recovery::build_move::CodexServiceRestart;
-use crate::driver::codex::session::test_fixture::TestCodexSession;
-use crate::driver::codex::session::test_fixture::relaunches::{
-    RefusedRelaunchStep, TakenRelaunches,
+use crate::driver::codex::{
+    service::supervisor::test_service::start_scripted_codex_service_whose_start_waits,
+    session::{
+        recovery::build_move::CodexServiceRestart,
+        test_fixture::{
+            TestCodexSession,
+            relaunches::{RefusedRelaunchStep, TakenRelaunches},
+        },
+    },
 };
 use crate::driver::ports::SessionRelaunchListener;
 use crate::runtime_binding::resume::ResumeFunctionLegs;

@@ -20,38 +20,6 @@ use crate::test_pass::insert_runs;
 // Bounds every wait the pool and the read must answer, so a hang fails the test.
 const ANSWER_WAIT: Duration = Duration::from_secs(5);
 
-// A database with the daemon's tables and no run, and the read pool the status read checks halts
-// through.
-fn test_reads() -> (TestDatabase, DatabaseReadPool) {
-    let database = TestDatabase::new(sidekicks_approval::schema::schema_parts());
-    drop(database.opener()().expect("the test database opens with its tables"));
-    let reads = DatabaseReadPool::new(database.path(), RECOVERY_STATUS_STATEMENT_CAPACITY);
-    (database, reads)
-}
-
-// The status read's entry for `session_id`, `None` when it is not listed.
-async fn entry_of(
-    tracker: &RecoveryStatusTracker,
-    reads: &DatabaseReadPool,
-    session_id: &SessionId,
-) -> Option<DaemonRecoverySession> {
-    tracker
-        .read(reads)
-        .await
-        .sessions
-        .into_iter()
-        .find(|session| session.session_id == *session_id)
-}
-
-// A halt on a diverged resume that carries no failure.
-fn diverged_halt(run_id: RunId) -> DaemonRecoveryHaltedRun {
-    DaemonRecoveryHaltedRun {
-        run_id,
-        recovery_condition: RecoveryCondition::RecoveryNeeded,
-        failure_category: None,
-    }
-}
-
 // A halt whose run has since ended in the store is not listed and the read forgets it, while a
 // halt whose run is still live and a failed resume's mark, whose run had ended when it was made,
 // stay. Killed by the check skipped, by every halt with a stored run forgotten, and by a failed
@@ -165,4 +133,36 @@ async fn a_mark_made_while_the_read_waits_is_kept() {
             .and_then(|entry| entry.halted_runs),
         Some(vec![failed_resume])
     );
+}
+
+// A database with the daemon's tables and no run, and the read pool the status read checks halts
+// through.
+fn test_reads() -> (TestDatabase, DatabaseReadPool) {
+    let database = TestDatabase::new(sidekicks_approval::schema::schema_parts());
+    drop(database.opener()().expect("the test database opens with its tables"));
+    let reads = DatabaseReadPool::new(database.path(), RECOVERY_STATUS_STATEMENT_CAPACITY);
+    (database, reads)
+}
+
+// The status read's entry for `session_id`, `None` when it is not listed.
+async fn entry_of(
+    tracker: &RecoveryStatusTracker,
+    reads: &DatabaseReadPool,
+    session_id: &SessionId,
+) -> Option<DaemonRecoverySession> {
+    tracker
+        .read(reads)
+        .await
+        .sessions
+        .into_iter()
+        .find(|session| session.session_id == *session_id)
+}
+
+// A halt on a diverged resume that carries no failure.
+fn diverged_halt(run_id: RunId) -> DaemonRecoveryHaltedRun {
+    DaemonRecoveryHaltedRun {
+        run_id,
+        recovery_condition: RecoveryCondition::RecoveryNeeded,
+        failure_category: None,
+    }
 }

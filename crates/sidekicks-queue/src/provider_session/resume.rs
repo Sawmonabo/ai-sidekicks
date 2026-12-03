@@ -624,6 +624,15 @@ impl ProviderSessions {
     }
 }
 
+impl SessionProcessWaker for ProviderSessions {
+    fn wake_process(
+        &self,
+        session_id: SessionId,
+    ) -> BoxFuture<'_, Result<SessionSleepState, Box<dyn Error + Send + Sync>>> {
+        async move { self.wake(session_id).await.map_err(Into::into) }.boxed()
+    }
+}
+
 // Delivers the kept messages of each run whose words a carried continue held, stopping at the
 // first failure.
 async fn deliver_continued_messages(
@@ -637,13 +646,4 @@ async fn deliver_continued_messages(
             .await?;
     }
     Ok(())
-}
-
-impl SessionProcessWaker for ProviderSessions {
-    fn wake_process(
-        &self,
-        session_id: SessionId,
-    ) -> BoxFuture<'_, Result<SessionSleepState, Box<dyn Error + Send + Sync>>> {
-        async move { self.wake(session_id).await.map_err(Into::into) }.boxed()
-    }
 }

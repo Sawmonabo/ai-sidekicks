@@ -28,6 +28,14 @@ pub(crate) struct ClaudePlan<'a> {
     pub(crate) plan_slug: String,
 }
 
+// The names of one conversation's plan files: its plan, its workshop and each helper's.
+#[derive(Clone, PartialEq, Eq)]
+struct PlanFileNames {
+    plan_file_name: String,
+    workshop_file_name: String,
+    helper_file_prefix: String,
+}
+
 /// The plan files of each of `plans`, in the plans folder its settings name and the default one,
 /// since the setting may have changed while the conversation lived, each folder listed once for
 /// them all. A folder counts as inside the project lexically, as Claude Code reads it, so a link
@@ -77,14 +85,6 @@ pub(crate) async fn find_claude_plan_files(
         }
     }
     Ok(found)
-}
-
-// The names of one conversation's plan files: its plan, its workshop and each helper's.
-#[derive(Clone, PartialEq, Eq)]
-struct PlanFileNames {
-    plan_file_name: String,
-    workshop_file_name: String,
-    helper_file_prefix: String,
 }
 
 impl PlanFileNames {

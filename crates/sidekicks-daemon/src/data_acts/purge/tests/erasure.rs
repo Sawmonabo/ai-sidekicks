@@ -42,57 +42,6 @@ use crate::data_acts::purge::{SessionPurgeError, SessionPurgeOutcome};
 
 const WAIT: Duration = Duration::from_secs(10);
 
-// A capture folder in the session's storage folder under `data_folder`, holding an object of
-// `MARKER` under one snapshot ref of `run_id`.
-async fn store_capture_folder(
-    git: &GitRunner,
-    data_folder: &Path,
-    session_id: SessionId,
-    run_id: RunId,
-) -> PathBuf {
-    let capture_folder = session_storage_folder(data_folder, &session_id)
-        .join(CAPTURES_SEGMENT)
-        .join("repository");
-    git.run(
-        None,
-        GitCall::read([
-            OsString::from("init"),
-            "--quiet".into(),
-            "--bare".into(),
-            capture_folder.clone().into(),
-        ]),
-    )
-    .await
-    .expect("the capture folder is made");
-    let arguments = |arguments: &[&str]| in_folder(&capture_folder, arguments);
-    let object = git
-        .run(
-            None,
-            GitCall::read(arguments(&["hash-object", "-w", "--stdin"]))
-                .with_input(MARKER.as_bytes().to_vec()),
-        )
-        .await
-        .expect("an object is written");
-    let object = String::from_utf8(object.stdout).expect("an object id is ASCII");
-    let snapshot_ref = format!(
-        "refs/sidekicks/runs/{}/epoch-0/turn-1",
-        RunContextKey::from(run_id)
-    );
-    git.run(
-        None,
-        GitCall::write(arguments(&["update-ref", &snapshot_ref, object.trim()])),
-    )
-    .await
-    .expect("the snapshot ref is written");
-    capture_folder
-}
-
-fn contains(bytes: &[u8], text: &str) -> bool {
-    bytes
-        .windows(text.len())
-        .any(|window| window == text.as_bytes())
-}
-
 // Kills: the workflow runs' rows left out of the write (the run's foreign keys refuse it or its
 // steps stay), an unsettled release or a spent `Send now` key of the lead run left behind,
 // `secure_delete` off or the truncation skipped (the marker stays in the file or its log), a
@@ -711,4 +660,55 @@ async fn a_purge_waits_for_a_hold_on_its_capture_folders() {
         "the session is removed, got {outcome:?}"
     );
     assert!(!capture_folder.exists(), "the capture folder goes");
+}
+
+// A capture folder in the session's storage folder under `data_folder`, holding an object of
+// `MARKER` under one snapshot ref of `run_id`.
+async fn store_capture_folder(
+    git: &GitRunner,
+    data_folder: &Path,
+    session_id: SessionId,
+    run_id: RunId,
+) -> PathBuf {
+    let capture_folder = session_storage_folder(data_folder, &session_id)
+        .join(CAPTURES_SEGMENT)
+        .join("repository");
+    git.run(
+        None,
+        GitCall::read([
+            OsString::from("init"),
+            "--quiet".into(),
+            "--bare".into(),
+            capture_folder.clone().into(),
+        ]),
+    )
+    .await
+    .expect("the capture folder is made");
+    let arguments = |arguments: &[&str]| in_folder(&capture_folder, arguments);
+    let object = git
+        .run(
+            None,
+            GitCall::read(arguments(&["hash-object", "-w", "--stdin"]))
+                .with_input(MARKER.as_bytes().to_vec()),
+        )
+        .await
+        .expect("an object is written");
+    let object = String::from_utf8(object.stdout).expect("an object id is ASCII");
+    let snapshot_ref = format!(
+        "refs/sidekicks/runs/{}/epoch-0/turn-1",
+        RunContextKey::from(run_id)
+    );
+    git.run(
+        None,
+        GitCall::write(arguments(&["update-ref", &snapshot_ref, object.trim()])),
+    )
+    .await
+    .expect("the snapshot ref is written");
+    capture_folder
+}
+
+fn contains(bytes: &[u8], text: &str) -> bool {
+    bytes
+        .windows(text.len())
+        .any(|window| window == text.as_bytes())
 }

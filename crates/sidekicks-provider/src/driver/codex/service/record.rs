@@ -77,16 +77,44 @@ pub(crate) struct KeptLaunchTelemetry {
     pub(crate) export_port: u16,
 }
 
-impl std::fmt::Debug for KeptLaunchTelemetry {
-    // The token never reaches a log line or a test's failure.
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("KeptLaunchTelemetry")
-            .field("token", &"<redacted>")
-            .field("resource_tag", &self.resource_tag)
-            .field("export_port", &self.export_port)
-            .finish()
-    }
+/// What a record that does not read still names, each field kept only where it reads by itself:
+/// the process it kept and the sockets it listened on.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ServiceRecordRemnant {
+    /// The process the record kept.
+    #[serde(default, deserialize_with = "read_if_whole")]
+    pub(crate) process: Option<ProcessRecord>,
+    /// The home's own control socket.
+    #[serde(default, deserialize_with = "read_if_whole")]
+    pub(crate) home_socket: Option<PathBuf>,
+    /// Where the service's socket really was.
+    #[serde(default, deserialize_with = "read_if_whole")]
+    pub(crate) physical_socket: Option<PathBuf>,
+}
+
+/// A kept record whose text does not read as a record: where and how the read failed, never what
+/// it met there, since serde's own message for a wrong type prints the value, and the record holds
+/// the launch's live telemetry token.
+#[derive(Debug, thiserror::Error)]
+#[error("the record does not read as a record: {kind}, at line {line}, column {column}")]
+pub(crate) struct UnreadableServiceRecord {
+    kind: &'static str,
+    line: usize,
+    column: usize,
+}
+
+/// The record file of the lasting service on one socket of a Codex folder.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LastingServiceRecordFile {
+    record: PathBuf,
+    lock: PathBuf,
+}
+
+/// A record file while its Codex folder's lock is held; reads and writes need the hold.
+pub(crate) struct LockedServiceRecord {
+    file: LastingServiceRecordFile,
+    hold: Arc<File>,
 }
 
 impl LastingServiceRecord {
@@ -106,41 +134,6 @@ impl LastingServiceRecord {
             telemetry,
         }
     }
-}
-
-/// What a record that does not read still names, each field kept only where it reads by itself:
-/// the process it kept and the sockets it listened on.
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ServiceRecordRemnant {
-    /// The process the record kept.
-    #[serde(default, deserialize_with = "read_if_whole")]
-    pub(crate) process: Option<ProcessRecord>,
-    /// The home's own control socket.
-    #[serde(default, deserialize_with = "read_if_whole")]
-    pub(crate) home_socket: Option<PathBuf>,
-    /// Where the service's socket really was.
-    #[serde(default, deserialize_with = "read_if_whole")]
-    pub(crate) physical_socket: Option<PathBuf>,
-}
-
-// One field of a record that does not read, kept where it reads whole by itself.
-fn read_if_whole<'de, D: Deserializer<'de>, Field: DeserializeOwned>(
-    deserializer: D,
-) -> Result<Option<Field>, D::Error> {
-    let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(Field::deserialize(value).ok())
-}
-
-/// A kept record whose text does not read as a record: where and how the read failed, never what
-/// it met there, since serde's own message for a wrong type prints the value, and the record holds
-/// the launch's live telemetry token.
-#[derive(Debug, thiserror::Error)]
-#[error("the record does not read as a record: {kind}, at line {line}, column {column}")]
-pub(crate) struct UnreadableServiceRecord {
-    kind: &'static str,
-    line: usize,
-    column: usize,
 }
 
 impl UnreadableServiceRecord {
@@ -165,13 +158,6 @@ impl UnreadableServiceRecord {
             .get_ref()
             .is_some_and(<dyn Error + Send + Sync + 'static>::is::<UnreadableServiceRecord>)
     }
-}
-
-/// The record file of the lasting service on one socket of a Codex folder.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct LastingServiceRecordFile {
-    record: PathBuf,
-    lock: PathBuf,
 }
 
 impl LastingServiceRecordFile {
@@ -257,22 +243,10 @@ impl LastingServiceRecordFile {
     }
 }
 
-/// A record file while its Codex folder's lock is held; reads and writes need the hold.
-pub(crate) struct LockedServiceRecord {
-    file: LastingServiceRecordFile,
-    hold: Arc<File>,
-}
-
 /// The folder under `data_folder` of every Codex folder's records, which hold each launch's live
 /// telemetry token, so no session's agent may read it.
 pub(crate) fn service_record_folder(data_folder: &Path) -> PathBuf {
     data_folder.join(RECORD_FOLDER_NAME)
-}
-
-/// The folder of the records of the services on `codex_home`, named for the folder resolved.
-fn home_record_folder(data_folder: &Path, codex_home: &Path) -> io::Result<PathBuf> {
-    let key = provider_home_key(&real_path(codex_home)?);
-    Ok(service_record_folder(data_folder).join(key))
 }
 
 /// The key of each Codex folder whose records' folder under `data_folder` holds a record, so a
@@ -298,36 +272,6 @@ pub(crate) fn one_recorded_file_per_folder(
     // A folder's records are listed together, and share the folder's one lock.
     files.dedup_by(|file, kept| file.lock == kept.lock);
     Ok(files)
-}
-
-// Every record file kept under `data_folder`, of every Codex folder, a folder's records listed
-// together; none when no record was ever kept. Blocking. Fails with a folder's read error.
-fn recorded_files(data_folder: &Path) -> io::Result<Vec<LastingServiceRecordFile>> {
-    let Some(folders) = std::fs::read_dir(service_record_folder(data_folder)).none_if_missing()?
-    else {
-        return Ok(Vec::new());
-    };
-    let mut files = Vec::new();
-    for folder in folders {
-        let folder = folder?;
-        // A name that is not UTF-8 is no key the daemon wrote.
-        if !folder.file_type()?.is_dir() || folder.file_name().to_str().is_none() {
-            continue;
-        }
-        for entry in std::fs::read_dir(folder.path())? {
-            let path = entry?.path();
-            if is_record_file(&path) {
-                files.push(LastingServiceRecordFile::at(path));
-            }
-        }
-    }
-    Ok(files)
-}
-
-// Whether `path` names a record file.
-fn is_record_file(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name.to_string_lossy().ends_with(RECORD_FILE_SUFFIX))
 }
 
 impl LockedServiceRecord {
@@ -409,4 +353,60 @@ impl LockedServiceRecord {
             .none_if_missing()
             .map(|_removed| ())
     }
+}
+
+impl std::fmt::Debug for KeptLaunchTelemetry {
+    // The token never reaches a log line or a test's failure.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("KeptLaunchTelemetry")
+            .field("token", &"<redacted>")
+            .field("resource_tag", &self.resource_tag)
+            .field("export_port", &self.export_port)
+            .finish()
+    }
+}
+
+/// The folder of the records of the services on `codex_home`, named for the folder resolved.
+fn home_record_folder(data_folder: &Path, codex_home: &Path) -> io::Result<PathBuf> {
+    let key = provider_home_key(&real_path(codex_home)?);
+    Ok(service_record_folder(data_folder).join(key))
+}
+
+// Every record file kept under `data_folder`, of every Codex folder, a folder's records listed
+// together; none when no record was ever kept. Blocking. Fails with a folder's read error.
+fn recorded_files(data_folder: &Path) -> io::Result<Vec<LastingServiceRecordFile>> {
+    let Some(folders) = std::fs::read_dir(service_record_folder(data_folder)).none_if_missing()?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut files = Vec::new();
+    for folder in folders {
+        let folder = folder?;
+        // A name that is not UTF-8 is no key the daemon wrote.
+        if !folder.file_type()?.is_dir() || folder.file_name().to_str().is_none() {
+            continue;
+        }
+        for entry in std::fs::read_dir(folder.path())? {
+            let path = entry?.path();
+            if is_record_file(&path) {
+                files.push(LastingServiceRecordFile::at(path));
+            }
+        }
+    }
+    Ok(files)
+}
+
+// Whether `path` names a record file.
+fn is_record_file(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().ends_with(RECORD_FILE_SUFFIX))
+}
+
+// One field of a record that does not read, kept where it reads whole by itself.
+fn read_if_whole<'de, D: Deserializer<'de>, Field: DeserializeOwned>(
+    deserializer: D,
+) -> Result<Option<Field>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(Field::deserialize(value).ok())
 }

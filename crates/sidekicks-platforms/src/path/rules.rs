@@ -22,6 +22,12 @@ pub enum PathRules {
     Windows,
 }
 
+/// A word the system's command shell cannot be given exactly: on Windows a `\r` or `\n`, where
+/// `cmd.exe` ends the line.
+#[derive(Debug, thiserror::Error)]
+#[error("a line break cannot be written into a Windows command line")]
+pub struct ShellWordRefused;
+
 impl PathRules {
     /// The rules of the system this program runs on, so no caller checks which system that is.
     pub const NATIVE: Self = if cfg!(windows) {
@@ -221,12 +227,6 @@ impl PathRules {
         }
     }
 }
-
-/// A word the system's command shell cannot be given exactly: on Windows a `\r` or `\n`, where
-/// `cmd.exe` ends the line.
-#[derive(Debug, thiserror::Error)]
-#[error("a line break cannot be written into a Windows command line")]
-pub struct ShellWordRefused;
 
 /// `character`'s upper-case form where `character` is one UTF-16 unit and its upper-case form is
 /// one character, as Windows' upper-case table maps one unit to one; `character` itself otherwise.

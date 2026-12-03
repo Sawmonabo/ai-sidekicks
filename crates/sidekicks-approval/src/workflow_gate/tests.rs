@@ -63,146 +63,6 @@ impl ApprovalWaits for RecordingWaits {
     }
 }
 
-/// The fixture over the workflow tables too, all in the fixture's session: a going workflow run
-/// whose step at execution index 1 waits on an approval, and an ended one, the first run of a
-/// chain whose later run's step at execution index 4 is held by the chain's question.
-async fn gate_fixture() -> ApprovalFixture {
-    let fixture = ApprovalFixture::with_workflow_tables().await;
-    let reader = fixture.database.reader();
-    insert_workflow_version(
-        &reader,
-        "00000000-0000-7000-8000-0000000000c1",
-        VERSION_ID,
-        "Notes",
-    );
-    insert_run(
-        &reader,
-        RUN_ID,
-        VERSION_ID,
-        WorkflowRunStatus::Waiting,
-        "2026-10-02T00:00:00Z",
-        None,
-    );
-    insert_step(
-        &reader,
-        RUN_ID,
-        &TestStep {
-            execution_index: 1,
-            status: WorkflowStepStatus::Waiting,
-            wait_cause: Some(WorkflowWaitCause::Approval),
-            wait_account_id: None,
-            resume_at: None,
-        },
-    );
-    insert_run(
-        &reader,
-        ENDED_RUN_ID,
-        VERSION_ID,
-        WorkflowRunStatus::Succeeded,
-        "2026-10-02T00:00:00Z",
-        Some("2026-10-02T00:01:00Z"),
-    );
-    insert_run(
-        &reader,
-        CHAIN_RUN_ID,
-        VERSION_ID,
-        WorkflowRunStatus::Waiting,
-        "2026-10-02T00:02:00Z",
-        None,
-    );
-    insert_step(
-        &reader,
-        CHAIN_RUN_ID,
-        &TestStep {
-            execution_index: 4,
-            status: WorkflowStepStatus::Waiting,
-            wait_cause: Some(WorkflowWaitCause::Chain),
-            wait_account_id: None,
-            resume_at: None,
-        },
-    );
-    reader
-        .execute(
-            "UPDATE workflow_runs SET chain_root_run_id = ?1, chain_run_count = NULL,
-               chain_kept_going = NULL WHERE id = ?2",
-            [ENDED_RUN_ID, CHAIN_RUN_ID],
-        )
-        .expect("the test joins the later run to the chain");
-    reader
-        .execute(
-            "UPDATE workflow_runs SET session_id = ?1",
-            [fixture.session_id.text().as_str()],
-        )
-        .expect("the test puts the runs in the fixture's session");
-    fixture
-}
-
-/// The wait the test step at `execution_index` holds, as the test rows make its id; a higher
-/// index names a wait no step holds.
-fn wait_id(execution_index: u32) -> UuidTextForm {
-    UuidTextForm::new(&format!("00000000-0000-7000-8000-{execution_index:012x}"))
-        .expect("the test's wait id is a UUID")
-}
-
-/// The card a step of `run_id` asks at `wait_id`.
-fn step_card(
-    fixture: &ApprovalFixture,
-    run_id: &str,
-    wait_id: UuidTextForm,
-) -> WorkflowGateCardAsk {
-    WorkflowGateCardAsk {
-        session_id: fixture.session_id,
-        workflow_run_id: WorkflowRunId::new(run_id).expect("the test's run id"),
-        wait_id,
-        node_id: Some(WorkflowNodeId::new("approve".to_owned()).expect("the test's node id")),
-        workflow_name: from_json(json!("Release notes")),
-        prompt: from_json(json!("Publish the release notes?")),
-    }
-}
-
-/// The card the question of the chain whose first run is `root` asks, which names no node.
-fn chain_card(fixture: &ApprovalFixture, root: &str) -> WorkflowGateCardAsk {
-    WorkflowGateCardAsk {
-        session_id: fixture.session_id,
-        workflow_run_id: WorkflowRunId::new(root).expect("the test's run id"),
-        wait_id: UuidTextForm::new(root).expect("a run id is a UUID"),
-        node_id: None,
-        workflow_name: from_json(json!("Release notes")),
-        prompt: from_json(json!("Keep going?")),
-    }
-}
-
-/// The stored state of the card `approval_request_id`.
-fn card_state(fixture: &ApprovalFixture, approval_request_id: ApprovalRequestId) -> String {
-    fixture
-        .database
-        .reader()
-        .query_row(
-            "SELECT state FROM approval_requests WHERE id = ?1",
-            [approval_request_id.text().as_str()],
-            |row| row.get(0),
-        )
-        .expect("the test reads the card's state")
-}
-
-/// The count `sql` reads from the test database.
-fn count(fixture: &ApprovalFixture, sql: &str) -> i64 {
-    fixture
-        .database
-        .reader()
-        .query_row(sql, [], |row| row.get(0))
-        .expect("the test counts its rows")
-}
-
-/// An approval of the card `approval_request_id`.
-fn approval(approval_request_id: ApprovalRequestId) -> ApprovalResolveRequest {
-    from_json(json!({
-        "decision": ApprovalDecision::Approved,
-        "approvalRequestId": approval_request_id,
-        "clientResolutionId": mint_uuid_v7().to_string(),
-    }))
-}
-
 // A raise for a wait whose card is open answers that card and writes nothing, one after the other
 // or both at once. Killed by dropping the unique index on the open wait, which lets the two raises
 // at once write two cards, and by dropping both the open-card read and that index, which lets the
@@ -502,4 +362,144 @@ async fn a_run_s_cards_are_withdrawn_in_one_commit_and_an_answered_one_stays_ans
         ),
         2
     );
+}
+
+/// The fixture over the workflow tables too, all in the fixture's session: a going workflow run
+/// whose step at execution index 1 waits on an approval, and an ended one, the first run of a
+/// chain whose later run's step at execution index 4 is held by the chain's question.
+async fn gate_fixture() -> ApprovalFixture {
+    let fixture = ApprovalFixture::with_workflow_tables().await;
+    let reader = fixture.database.reader();
+    insert_workflow_version(
+        &reader,
+        "00000000-0000-7000-8000-0000000000c1",
+        VERSION_ID,
+        "Notes",
+    );
+    insert_run(
+        &reader,
+        RUN_ID,
+        VERSION_ID,
+        WorkflowRunStatus::Waiting,
+        "2026-10-02T00:00:00Z",
+        None,
+    );
+    insert_step(
+        &reader,
+        RUN_ID,
+        &TestStep {
+            execution_index: 1,
+            status: WorkflowStepStatus::Waiting,
+            wait_cause: Some(WorkflowWaitCause::Approval),
+            wait_account_id: None,
+            resume_at: None,
+        },
+    );
+    insert_run(
+        &reader,
+        ENDED_RUN_ID,
+        VERSION_ID,
+        WorkflowRunStatus::Succeeded,
+        "2026-10-02T00:00:00Z",
+        Some("2026-10-02T00:01:00Z"),
+    );
+    insert_run(
+        &reader,
+        CHAIN_RUN_ID,
+        VERSION_ID,
+        WorkflowRunStatus::Waiting,
+        "2026-10-02T00:02:00Z",
+        None,
+    );
+    insert_step(
+        &reader,
+        CHAIN_RUN_ID,
+        &TestStep {
+            execution_index: 4,
+            status: WorkflowStepStatus::Waiting,
+            wait_cause: Some(WorkflowWaitCause::Chain),
+            wait_account_id: None,
+            resume_at: None,
+        },
+    );
+    reader
+        .execute(
+            "UPDATE workflow_runs SET chain_root_run_id = ?1, chain_run_count = NULL,
+               chain_kept_going = NULL WHERE id = ?2",
+            [ENDED_RUN_ID, CHAIN_RUN_ID],
+        )
+        .expect("the test joins the later run to the chain");
+    reader
+        .execute(
+            "UPDATE workflow_runs SET session_id = ?1",
+            [fixture.session_id.text().as_str()],
+        )
+        .expect("the test puts the runs in the fixture's session");
+    fixture
+}
+
+/// The wait the test step at `execution_index` holds, as the test rows make its id; a higher
+/// index names a wait no step holds.
+fn wait_id(execution_index: u32) -> UuidTextForm {
+    UuidTextForm::new(&format!("00000000-0000-7000-8000-{execution_index:012x}"))
+        .expect("the test's wait id is a UUID")
+}
+
+/// The card a step of `run_id` asks at `wait_id`.
+fn step_card(
+    fixture: &ApprovalFixture,
+    run_id: &str,
+    wait_id: UuidTextForm,
+) -> WorkflowGateCardAsk {
+    WorkflowGateCardAsk {
+        session_id: fixture.session_id,
+        workflow_run_id: WorkflowRunId::new(run_id).expect("the test's run id"),
+        wait_id,
+        node_id: Some(WorkflowNodeId::new("approve".to_owned()).expect("the test's node id")),
+        workflow_name: from_json(json!("Release notes")),
+        prompt: from_json(json!("Publish the release notes?")),
+    }
+}
+
+/// The card the question of the chain whose first run is `root` asks, which names no node.
+fn chain_card(fixture: &ApprovalFixture, root: &str) -> WorkflowGateCardAsk {
+    WorkflowGateCardAsk {
+        session_id: fixture.session_id,
+        workflow_run_id: WorkflowRunId::new(root).expect("the test's run id"),
+        wait_id: UuidTextForm::new(root).expect("a run id is a UUID"),
+        node_id: None,
+        workflow_name: from_json(json!("Release notes")),
+        prompt: from_json(json!("Keep going?")),
+    }
+}
+
+/// The stored state of the card `approval_request_id`.
+fn card_state(fixture: &ApprovalFixture, approval_request_id: ApprovalRequestId) -> String {
+    fixture
+        .database
+        .reader()
+        .query_row(
+            "SELECT state FROM approval_requests WHERE id = ?1",
+            [approval_request_id.text().as_str()],
+            |row| row.get(0),
+        )
+        .expect("the test reads the card's state")
+}
+
+/// The count `sql` reads from the test database.
+fn count(fixture: &ApprovalFixture, sql: &str) -> i64 {
+    fixture
+        .database
+        .reader()
+        .query_row(sql, [], |row| row.get(0))
+        .expect("the test counts its rows")
+}
+
+/// An approval of the card `approval_request_id`.
+fn approval(approval_request_id: ApprovalRequestId) -> ApprovalResolveRequest {
+    from_json(json!({
+        "decision": ApprovalDecision::Approved,
+        "approvalRequestId": approval_request_id,
+        "clientResolutionId": mint_uuid_v7().to_string(),
+    }))
 }

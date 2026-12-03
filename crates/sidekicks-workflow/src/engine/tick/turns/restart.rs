@@ -16,10 +16,6 @@
     )
 )]
 
-mod replay;
-mod unrunnable;
-mod waits;
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,6 +42,10 @@ use crate::engine::tick::walk::WalkReady;
 use crate::engine::tick::{StepReport, StepReportKind, StepSettlement};
 use crate::kinds::uncoded_step_error;
 use crate::runs::step_payload::read_step_payload;
+
+mod replay;
+mod unrunnable;
+mod waits;
 
 impl EngineTick {
     /// Takes back `runs`, the unfinished runs of a session recovery rebuilt, in order: each run's

@@ -1,7 +1,3 @@
-mod place_move;
-mod seal_pass;
-mod sealed;
-
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -23,6 +19,10 @@ use crate::credential_store::os::{SystemCredentialStore, TestStoreAccess};
 use crate::credential_store::seal::{TestSeal, TestSealAnswer};
 use crate::credential_store::service::KeychainService;
 
+mod place_move;
+mod seal_pass;
+mod sealed;
+
 const RECORD: &str = "secrets-place.json";
 const ITEMS: &str = "secrets.json";
 const WORKFLOW: &str = "ai-sidekicks-workflow-secrets";
@@ -31,41 +31,6 @@ const OPERATING_SYSTEM: &str = r#"{"place":{"kind":"operatingSystem"}}"#;
 const LOGGED_OUT: &str = r#"{"place":{"kind":"loggedOutServiceFile"}}"#;
 const MOVING_IN: &str =
     r#"{"place":{"kind":"loggedOutServiceFile"},"movingTo":{"kind":"operatingSystem"}}"#;
-
-// The secret items of `folder` over `access`, each call answered within `call_timeout`.
-fn secret_items(
-    folder: &Path,
-    access: &Arc<TestStoreAccess>,
-    runs_while_logged_out: bool,
-    call_timeout: Duration,
-) -> Arc<SecretItems> {
-    SecretItems::new(SecretItemsStart {
-        data_folder: folder.to_path_buf(),
-        runs_while_logged_out,
-        access: Arc::clone(access) as _,
-        call_timeout,
-    })
-    .expect("the system gives random bytes")
-}
-
-// Writes `value` under `account` in the workflow secrets and reads it back.
-async fn write_and_read(
-    items: &Arc<SecretItems>,
-    account: &str,
-    value: &str,
-) -> Result<Option<String>, KeychainRefusalCause> {
-    let keychain = items.keychain(KeychainService::WorkflowSecrets);
-    keychain
-        .write(account, &SecretString::from(value))
-        .await
-        .map_err(|refusal| refusal.cause())?;
-    let kept = keychain
-        .read(account)
-        .await
-        .map_err(|refusal| refusal.cause())?;
-    Ok(kept.map(|kept| kept.expose_secret().to_owned()))
-}
-
 // A call time whose check's share a held seal outlasts, the call still answering in it.
 const HELD_CALL_TIMEOUT: Duration = Duration::from_millis(600);
 
@@ -88,53 +53,25 @@ enum Before {
 // The status read's secrets file as the wire sends it, its path left out.
 type Status = Option<serde_json::Value>;
 
-// Files `before` in `folder` through `seal`, sealing with the key `before` names.
-async fn file_before(folder: &Path, seal: &Arc<TestSeal>, before: Before) {
-    let filed: &[(&str, Option<SealKey>)] = match before {
-        Before::Nothing => &[],
-        Before::Plain => &[(EARLIER, None)],
-        Before::Sealed(key) => &[(EARLIER, Some(key))],
-        Before::Mixed => &[
-            (EARLIER, Some(SealKey::Chip)),
-            ("earlier-with-the-system-key", Some(SealKey::SystemKey)),
-        ],
-    };
-    let items_file = SecretItemsFile::new(folder);
-    for (account, key) in filed {
-        if let Some(key) = key {
-            seal.seal_with(*key, 0);
-        }
-        items_file
-            .keychain(WORKFLOW, key.map(|_| Arc::clone(seal) as _))
-            .write(account, &SecretString::from("earlier value"))
-            .await
-            .expect("the test fills the file");
-    }
+// The place a first start picks before its record write fails.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstPlace {
+    OperatingSystem,
+    SealedFile,
+    PlainFile,
 }
 
-async fn status(items: &SecretItems) -> Status {
-    items
-        .secrets_file()
-        .await
-        .expect("the path is a wire path")
-        .map(|file| {
-            let mut wire = serde_json::to_value(file).expect("the status writes");
-            wire.as_object_mut()
-                .expect("the secrets file is an object")
-                .remove("path");
-            wire
-        })
-}
-
-fn read_text(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path).ok()
-}
-
-fn stored(credentials: &CredentialStore, service: &str, account: &str) -> Option<String> {
-    credentials
-        .read(service, account)
-        .expect("the in-memory store answers")
-        .map(|value| value.expose_secret().to_owned())
+// What keeps a first call from being served until the test lifts it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Passing {
+    // The operating system's store gives no answer, as behind an unlock prompt.
+    StoreWithNoAnswer,
+    // The seal gives the first start's probe no answer.
+    SealWithNoAnswer,
+    // The seal gives the probe of a recorded sealed file no answer.
+    RecordedSealWithNoAnswer,
+    // The seal service of a recorded sealed file is gone.
+    RecordedSealGone,
 }
 
 // An unavailable store refuses the call. A logged-out service uses its recorded file even when
@@ -270,14 +207,6 @@ async fn a_move_whose_store_is_gone_waits_and_finishes_once_it_returns() {
     );
 }
 
-// The place a first start picks before its record write fails.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FirstPlace {
-    OperatingSystem,
-    SealedFile,
-    PlainFile,
-}
-
 /// A first start whose record cannot be written refuses that call and the next, and no item lands
 /// in the place it picked, so no later start that picks another place strands one. The store's
 /// record fails for a data folder that is gone, a file's for a folder made at the record's path
@@ -381,19 +310,6 @@ async fn a_place_keeping_another_value_is_refused_for_the_run(#[case] place: Fir
     assert_eq!(second, Err(KeychainRefusalCause::Unavailable));
     assert!(!folder.path().join(RECORD).exists());
     assert!(!folder.path().join(ITEMS).exists());
-}
-
-// What keeps a first call from being served until the test lifts it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Passing {
-    // The operating system's store gives no answer, as behind an unlock prompt.
-    StoreWithNoAnswer,
-    // The seal gives the first start's probe no answer.
-    SealWithNoAnswer,
-    // The seal gives the probe of a recorded sealed file no answer.
-    RecordedSealWithNoAnswer,
-    // The seal service of a recorded sealed file is gone.
-    RecordedSealGone,
 }
 
 /// A cause that may pass refuses that one call, the status naming it, and the next call checks
@@ -656,4 +572,87 @@ async fn a_settle_behind_another_calls_prompt_is_served_once_it_ends() {
     assert_eq!(served, Ok(Some("value".to_owned())));
     // The other call's own answer is not what this test proves; only that it ended.
     let _other_answer = prompt.await.expect("the held call's task ends");
+}
+
+// The secret items of `folder` over `access`, each call answered within `call_timeout`.
+fn secret_items(
+    folder: &Path,
+    access: &Arc<TestStoreAccess>,
+    runs_while_logged_out: bool,
+    call_timeout: Duration,
+) -> Arc<SecretItems> {
+    SecretItems::new(SecretItemsStart {
+        data_folder: folder.to_path_buf(),
+        runs_while_logged_out,
+        access: Arc::clone(access) as _,
+        call_timeout,
+    })
+    .expect("the system gives random bytes")
+}
+
+// Writes `value` under `account` in the workflow secrets and reads it back.
+async fn write_and_read(
+    items: &Arc<SecretItems>,
+    account: &str,
+    value: &str,
+) -> Result<Option<String>, KeychainRefusalCause> {
+    let keychain = items.keychain(KeychainService::WorkflowSecrets);
+    keychain
+        .write(account, &SecretString::from(value))
+        .await
+        .map_err(|refusal| refusal.cause())?;
+    let kept = keychain
+        .read(account)
+        .await
+        .map_err(|refusal| refusal.cause())?;
+    Ok(kept.map(|kept| kept.expose_secret().to_owned()))
+}
+
+// Files `before` in `folder` through `seal`, sealing with the key `before` names.
+async fn file_before(folder: &Path, seal: &Arc<TestSeal>, before: Before) {
+    let filed: &[(&str, Option<SealKey>)] = match before {
+        Before::Nothing => &[],
+        Before::Plain => &[(EARLIER, None)],
+        Before::Sealed(key) => &[(EARLIER, Some(key))],
+        Before::Mixed => &[
+            (EARLIER, Some(SealKey::Chip)),
+            ("earlier-with-the-system-key", Some(SealKey::SystemKey)),
+        ],
+    };
+    let items_file = SecretItemsFile::new(folder);
+    for (account, key) in filed {
+        if let Some(key) = key {
+            seal.seal_with(*key, 0);
+        }
+        items_file
+            .keychain(WORKFLOW, key.map(|_| Arc::clone(seal) as _))
+            .write(account, &SecretString::from("earlier value"))
+            .await
+            .expect("the test fills the file");
+    }
+}
+
+async fn status(items: &SecretItems) -> Status {
+    items
+        .secrets_file()
+        .await
+        .expect("the path is a wire path")
+        .map(|file| {
+            let mut wire = serde_json::to_value(file).expect("the status writes");
+            wire.as_object_mut()
+                .expect("the secrets file is an object")
+                .remove("path");
+            wire
+        })
+}
+
+fn read_text(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+fn stored(credentials: &CredentialStore, service: &str, account: &str) -> Option<String> {
+    credentials
+        .read(service, account)
+        .expect("the in-memory store answers")
+        .map(|value| value.expose_secret().to_owned())
 }

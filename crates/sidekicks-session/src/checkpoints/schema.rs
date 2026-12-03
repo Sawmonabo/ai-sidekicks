@@ -255,7 +255,8 @@ CREATE TABLE checkpoint_versions (
   parent_real_path  TEXT NOT NULL,              -- the parent folder's real path when recorded
   window_id         TEXT REFERENCES checkpoint_commands(window_id), -- NULL on an edit
   shadow_id         TEXT REFERENCES checkpoint_shadows(shadow_id), -- present exactly on a shadow
-  tool_call_id      TEXT,                       -- the provider's tool call that made an edit version
+  tool_call_id      TEXT,                       -- the provider's tool call that made an \
+    edit version
   PRIMARY KEY (checkpoint_id, sequence),
   CHECK((kind = '{copy}') = (copy_hash IS NOT NULL)),
   CHECK(CASE WHEN kind = '{copy}' THEN (is_executable IS NULL) <> (permissions IS NULL)

@@ -71,6 +71,17 @@ pub(super) struct ReadLoop<L: ScreenListener, F> {
     pub(super) paused_read: PausedRead,
 }
 
+/// The loop's watch, released as it drops with its hold on the shell dropped after it, always on
+/// a thread of its own: the release may wait for the program, and the hold's drop ends the shell's
+/// own containment, which blocks; so no drop blocks a worker, a loop the runtime drops midway
+/// included.
+struct HeldWatch {
+    watch: Option<TerminalWatch>,
+    hold: Option<ShellHold>,
+    name: String,
+    control: Arc<TerminalControl>,
+}
+
 impl<L, F> ReadLoop<L, F>
 where
     L: ScreenListener,
@@ -393,17 +404,6 @@ where
             .is_waiting_for_room
             .store(false, Ordering::SeqCst);
     }
-}
-
-/// The loop's watch, released as it drops with its hold on the shell dropped after it, always on
-/// a thread of its own: the release may wait for the program, and the hold's drop ends the shell's
-/// own containment, which blocks; so no drop blocks a worker, a loop the runtime drops midway
-/// included.
-struct HeldWatch {
-    watch: Option<TerminalWatch>,
-    hold: Option<ShellHold>,
-    name: String,
-    control: Arc<TerminalControl>,
 }
 
 impl Drop for HeldWatch {

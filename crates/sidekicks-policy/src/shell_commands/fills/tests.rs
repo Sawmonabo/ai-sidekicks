@@ -11,30 +11,6 @@ mod cmd;
 // Far past every line here, so only the limit case reaches a limit.
 const LIMIT: usize = 4_096;
 
-// The fills of a command step's line, written as its param holds it after the `=`.
-fn fills_of(line: &str) -> CommandLineFills {
-    let text = format!("={line}");
-    match read_template(&text).expect("each line here closes its parts") {
-        TemplateText::Expression(template) => CommandLineFills::new(&template),
-        TemplateText::Literal(_) => panic!("each line here is a template"),
-    }
-}
-
-fn save(line: &str, limit: usize) -> Vec<Result<(), FillRefusal>> {
-    fills_of(line).check_for_save(&mut ShellLineReader::new(limit))
-}
-
-fn launch(line: &str, shell: ShellGrammar) -> Result<String, RefusedFill> {
-    fills_of(line).fill_for_launch(&mut ShellLineReader::new(LIMIT), shell, &[])
-}
-
-fn grammar(program: &str) -> ShellGrammar {
-    shell_grammar_for_program(Path::new(program)).expect("each program here is a listed shell")
-}
-
-// Each place a save accepts: a word, a word joined to unquoted text, a substitution's word, a
-// string's text, a substitution inside a string, and escaped quotes around a fill, which every
-// reading takes as text beside a bare word.
 #[rstest]
 #[case::joined_to_an_option("echo --name={{ x }}")]
 #[case::in_a_string("echo \"a {{ x }}\"")]
@@ -265,3 +241,28 @@ fn a_program_path_picks_its_shells_grammar(#[case] program: &str, #[case] arm: O
     });
     assert_eq!(found, arm);
 }
+
+// The fills of a command step's line, written as its param holds it after the `=`.
+fn fills_of(line: &str) -> CommandLineFills {
+    let text = format!("={line}");
+    match read_template(&text).expect("each line here closes its parts") {
+        TemplateText::Expression(template) => CommandLineFills::new(&template),
+        TemplateText::Literal(_) => panic!("each line here is a template"),
+    }
+}
+
+fn save(line: &str, limit: usize) -> Vec<Result<(), FillRefusal>> {
+    fills_of(line).check_for_save(&mut ShellLineReader::new(limit))
+}
+
+fn launch(line: &str, shell: ShellGrammar) -> Result<String, RefusedFill> {
+    fills_of(line).fill_for_launch(&mut ShellLineReader::new(LIMIT), shell, &[])
+}
+
+fn grammar(program: &str) -> ShellGrammar {
+    shell_grammar_for_program(Path::new(program)).expect("each program here is a listed shell")
+}
+
+// Each place a save accepts: a word, a word joined to unquoted text, a substitution's word, a
+// string's text, a substitution inside a string, and escaped quotes around a fill, which every
+// reading takes as text beside a bare word.

@@ -103,31 +103,6 @@ pub enum ProviderAccountRemovalError {
     TokenCustody(#[from] TokenCustodyError),
 }
 
-impl From<ProviderAccountRemovalError> for HandlerError {
-    /// Running sessions and waiting steps refuse `provider.account.inUse` naming the sessions or
-    /// the workflow runs; a registry or custody failure answers as its own.
-    fn from(error: ProviderAccountRemovalError) -> Self {
-        match error {
-            ProviderAccountRemovalError::SessionsRunning(session_ids) => Self::Refused(
-                DomainError::new(
-                    "Sessions are running on the provider account",
-                    RefusalCode::ProviderAccountInUse,
-                )
-                .with_detail(ProviderAccountInUseDetails::Sessions { session_ids }),
-            ),
-            ProviderAccountRemovalError::StepsWaiting(workflow_run_ids) => Self::Refused(
-                DomainError::new(
-                    "A workflow step is waiting on the provider account",
-                    RefusalCode::ProviderAccountInUse,
-                )
-                .with_detail(ProviderAccountInUseDetails::WaitingSteps { workflow_run_ids }),
-            ),
-            ProviderAccountRemovalError::Registry(failure) => failure.into(),
-            ProviderAccountRemovalError::TokenCustody(failure) => failure.into(),
-        }
-    }
-}
-
 impl ProviderAccountRegistry {
     /// Removes `account_id` holding its home in `home_lock` throughout, so no sign-in or renewal
     /// writes there meanwhile: refused while `live_turns` names a session on it, then its intent
@@ -300,6 +275,31 @@ impl ProviderAccountRegistry {
                 Err(ProviderAccountRegistryError::StepWaiting)
             }
             Err(error) => Err(refusal_or_failure(error)),
+        }
+    }
+}
+
+impl From<ProviderAccountRemovalError> for HandlerError {
+    /// Running sessions and waiting steps refuse `provider.account.inUse` naming the sessions or
+    /// the workflow runs; a registry or custody failure answers as its own.
+    fn from(error: ProviderAccountRemovalError) -> Self {
+        match error {
+            ProviderAccountRemovalError::SessionsRunning(session_ids) => Self::Refused(
+                DomainError::new(
+                    "Sessions are running on the provider account",
+                    RefusalCode::ProviderAccountInUse,
+                )
+                .with_detail(ProviderAccountInUseDetails::Sessions { session_ids }),
+            ),
+            ProviderAccountRemovalError::StepsWaiting(workflow_run_ids) => Self::Refused(
+                DomainError::new(
+                    "A workflow step is waiting on the provider account",
+                    RefusalCode::ProviderAccountInUse,
+                )
+                .with_detail(ProviderAccountInUseDetails::WaitingSteps { workflow_run_ids }),
+            ),
+            ProviderAccountRemovalError::Registry(failure) => failure.into(),
+            ProviderAccountRemovalError::TokenCustody(failure) => failure.into(),
         }
     }
 }

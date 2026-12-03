@@ -14,16 +14,12 @@ use crate::bearer_token::{BEARER_PREFIX, BearerToken};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TelemetryHolderId(u64);
 
-impl TelemetryHolderId {
-    /// The holder the driver numbers `number`.
-    pub fn new(number: u64) -> Self {
-        Self(number)
-    }
-
-    /// The number the driver named the holder by.
-    pub fn number(self) -> u64 {
-        self.0
-    }
+/// The guard of one minted bearer, which its holder keeps for as long as the process or launch
+/// exports; its drop refuses the token from then on.
+pub struct TelemetryBearer {
+    bearers: Weak<TelemetryBearers>,
+    holder: TelemetryHolderId,
+    token: Arc<BearerToken>,
 }
 
 /// The registry of every live bearer, which the receiver resolves each export's token against.
@@ -50,6 +46,18 @@ struct LiveBearer {
 pub struct TelemetryAdmission {
     holder: TelemetryHolderId,
     _read_guard: Option<ReadGuard>,
+}
+
+impl TelemetryHolderId {
+    /// The holder the driver numbers `number`.
+    pub fn new(number: u64) -> Self {
+        Self(number)
+    }
+
+    /// The number the driver named the holder by.
+    pub fn number(self) -> u64 {
+        self.0
+    }
 }
 
 impl TelemetryAdmission {
@@ -82,6 +90,23 @@ impl TelemetryBearers {
         Some(self.admit(provider, holder, BearerToken::kept(token)?))
     }
 
+    /// The admission of the live bearer `authorization`, a request's `Authorization` header,
+    /// presents on `provider`'s path; `None` for a token never minted, one whose guard dropped and
+    /// one minted for another provider.
+    pub fn resolve(
+        &self,
+        provider: &ProviderId,
+        authorization: Option<&[u8]>,
+    ) -> Option<TelemetryAdmission> {
+        lock(&self.live)
+            .iter()
+            .find(|live| &live.provider == provider && live.token.admits(authorization))
+            .map(|live| TelemetryAdmission {
+                holder: live.holder,
+                _read_guard: live.read_guard.clone(),
+            })
+    }
+
     // Admits `token` for `holder` of `provider` until the answered guard drops.
     fn admit(
         self: &Arc<Self>,
@@ -102,31 +127,6 @@ impl TelemetryBearers {
             token,
         }
     }
-
-    /// The admission of the live bearer `authorization`, a request's `Authorization` header,
-    /// presents on `provider`'s path; `None` for a token never minted, one whose guard dropped and
-    /// one minted for another provider.
-    pub fn resolve(
-        &self,
-        provider: &ProviderId,
-        authorization: Option<&[u8]>,
-    ) -> Option<TelemetryAdmission> {
-        lock(&self.live)
-            .iter()
-            .find(|live| &live.provider == provider && live.token.admits(authorization))
-            .map(|live| TelemetryAdmission {
-                holder: live.holder,
-                _read_guard: live.read_guard.clone(),
-            })
-    }
-}
-
-/// The guard of one minted bearer, which its holder keeps for as long as the process or launch
-/// exports; its drop refuses the token from then on.
-pub struct TelemetryBearer {
-    bearers: Weak<TelemetryBearers>,
-    holder: TelemetryHolderId,
-    token: Arc<BearerToken>,
 }
 
 impl TelemetryBearer {

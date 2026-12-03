@@ -52,6 +52,182 @@ const DECIDE_SENT_SQL: &str = "INSERT INTO attention_deliveries
     (entry_id, banner_state, web_address_state, web_address_attempt_count)
   VALUES (@entry_id, 'withheld', 'pending', 0)";
 
+// Past 100 waiting, the oldest waiting gives up, counted, and the newest waits; a delivery's delete
+// takes its waiting message with it. Mutations: the bound dropped or the newest given up; the
+// give-up left uncounted; the reference to the delivery dropped.
+#[tokio::test]
+async fn past_the_bound_the_oldest_waiting_gives_up_counted() {
+    let mut fixture = Fixture::new(closed_port().await).await;
+    fixture.store_opens.store(false, Ordering::SeqCst);
+    let mut entries = Vec::new();
+    for _ in 0..MAX_WAITING_MESSAGES {
+        entries.push(fixture.waiting().await.1);
+    }
+    fixture.start().await;
+    fixture
+        .until("every message is tried once", |fixture| {
+            entries
+                .iter()
+                .all(|entry| fixture.delivery(entry) == (Some("pending".to_owned()), Some(1)))
+        })
+        .await;
+
+    let (_, newest) = fixture.waiting().await;
+    let oldest = &entries[0];
+    fixture.until_delivery(oldest, "undelivered", 1).await;
+    fixture
+        .until("the newest message waits", |fixture| {
+            fixture.send(&newest).is_some()
+        })
+        .await;
+    assert_eq!(fixture.waiting_count(), MAX_WAITING_MESSAGES);
+    assert_eq!(fixture.outcome().map(|outcome| outcome.3), Some(1));
+
+    fixture.stop().await;
+    let second = &entries[1];
+    fixture
+        .log
+        .writer
+        .write(vec![statement(
+            "DELETE FROM attention_deliveries WHERE entry_id = @entry_id",
+            vec![("@entry_id".into(), second.clone().into())],
+        )])
+        .await
+        .expect("the test deletes a delivery as a purge does");
+    assert_eq!(
+        fixture.send(second),
+        None,
+        "the delivery's delete takes its message"
+    );
+}
+
+// A restart sends a waiting message whose retry fell due while the daemon was stopped at once,
+// with the same id and bytes, and sends nothing already settled. Mutations: the queue kept in
+// memory only; the body built again at the retry; a settled delivery sent again.
+#[tokio::test]
+async fn a_restart_sends_a_waiting_message_at_once_with_its_frozen_bytes() {
+    let (port, received) = serve_answers(vec![
+        Answer::Status(StatusCode::OK),
+        Answer::Status(StatusCode::SERVICE_UNAVAILABLE),
+        Answer::Status(StatusCode::OK),
+    ])
+    .await;
+    let mut fixture = Fixture::new(port).await;
+    fixture.start().await;
+    let (_, delivered) = fixture.waiting().await;
+    fixture.until_delivery(&delivered, "delivered", 1).await;
+    let (_, retried) = fixture.waiting().await;
+    fixture.until_delivery(&retried, "pending", 1).await;
+    fixture.stop().await;
+
+    fixture.advance(Duration::from_hours(1));
+    fixture.start().await;
+
+    fixture.until_delivery(&retried, "delivered", 2).await;
+    fixture.until_resting(0).await;
+    let requests = lock(&received.requests).clone();
+    let [first, failed, resent] = requests.as_slice() else {
+        panic!("three tries reached the address: {requests:?}");
+    };
+    assert_eq!(first.headers["webhook-id"], delivered.as_str());
+    assert_eq!(failed.headers["webhook-id"], retried.as_str());
+    assert_eq!(resent.headers["webhook-id"], retried.as_str());
+    assert_eq!(
+        failed.body, resent.body,
+        "the restart resends the frozen bytes"
+    );
+    fixture.stop().await;
+}
+
+// A retry whose moment a later state replaced, or whose wait was answered, is dropped uncounted,
+// and so is a muted session's end; a wait still open and an end are sent. Mutations: a replaced
+// or answered moment sent; a final state dropped; a muted end sent; the drop counted.
+#[tokio::test]
+async fn a_retry_goes_only_while_its_moment_stands() {
+    let (port, received) = serve_answers(vec![
+        Answer::Status(StatusCode::INTERNAL_SERVER_ERROR),
+        Answer::Status(StatusCode::INTERNAL_SERVER_ERROR),
+        Answer::Status(StatusCode::INTERNAL_SERVER_ERROR),
+        Answer::Status(StatusCode::OK),
+    ])
+    .await;
+    let mut fixture = Fixture::new(port).await;
+    fixture.start().await;
+    let (replaced_run, replaced) = fixture.waiting().await;
+    let (answered_run, answered) = fixture.waiting().await;
+    let (_, standing) = fixture.waiting().await;
+    for entry in [&replaced, &answered, &standing] {
+        fixture.until_delivery(entry, "pending", 1).await;
+    }
+    fixture.stop().await;
+    let end = fixture.finished(replaced_run).await;
+    fixture
+        .log
+        .append(fixture.log.run_state(answered_run, "running", 3, json!({})))
+        .await;
+    fixture.advance(Duration::from_secs(5));
+    fixture.start().await;
+
+    fixture.until_delivery(&replaced, "undelivered", 1).await;
+    fixture.until_delivery(&answered, "undelivered", 1).await;
+    fixture.until_delivery(&standing, "delivered", 2).await;
+    fixture.until_delivery(&end, "delivered", 1).await;
+    fixture.stop().await;
+    let muted_run = fixture.log.run(None);
+    let muted_end = fixture.finished(muted_run).await;
+    fixture
+        .log
+        .database
+        .reader()
+        .execute(
+            "UPDATE sessions SET muted_at = '2026-10-29T09:30:00.000Z' WHERE id = ?1",
+            [fixture.log.session_id.text().as_str()],
+        )
+        .expect("the test mutes the session");
+    fixture.start().await;
+    fixture.until_delivery(&muted_end, "undelivered", 0).await;
+    assert_eq!(requests(&received), 5);
+    assert_eq!(fixture.outcome().map(|outcome| outcome.3), Some(0));
+    fixture.stop().await;
+}
+
+// Removing the address while an attempt is in flight abandons it: no outcome and no message stay,
+// and the delivery reads undelivered, uncounted. The address answers only once the removal
+// returned. Mutations: the removal leaving the attempt to end, which writes its `refused` outcome
+// once the answer comes; the removal waiting on the attempt without ending it, which returns only
+// at the answer's timeout, its try counted.
+#[tokio::test]
+async fn removing_the_address_abandons_the_attempt_in_flight() {
+    let release = Arc::new(Notify::new());
+    let (port, received) = serve_answers(vec![Answer::Released(
+        Arc::clone(&release),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )])
+    .await;
+    let mut fixture = Fixture::new(port).await;
+    fixture.start().await;
+    let (_, entry) = fixture.waiting().await;
+    until_received(&received, 1).await;
+
+    bounded("the removal returns", fixture.sender().remove_address())
+        .await
+        .expect("the removal is kept");
+    release.notify_one();
+    // An attempt left running ends only after the answer, so the rest waits it out.
+    fixture.until_resting(0).await;
+    assert_eq!(
+        fixture.outcome(),
+        None,
+        "the abandoned attempt wrote nothing"
+    );
+    assert_eq!(fixture.send(&entry), None);
+    assert_eq!(
+        fixture.delivery(&entry),
+        (Some("undelivered".to_owned()), Some(0))
+    );
+    fixture.stop().await;
+}
+
 /// The machine's settings and change announcements, with a one-shot read failure.
 struct TestSettings {
     settings: Mutex<MachineSettings>,
@@ -394,180 +570,4 @@ fn result_row(
         status,
         undelivered,
     )
-}
-
-// Past 100 waiting, the oldest waiting gives up, counted, and the newest waits; a delivery's delete
-// takes its waiting message with it. Mutations: the bound dropped or the newest given up; the
-// give-up left uncounted; the reference to the delivery dropped.
-#[tokio::test]
-async fn past_the_bound_the_oldest_waiting_gives_up_counted() {
-    let mut fixture = Fixture::new(closed_port().await).await;
-    fixture.store_opens.store(false, Ordering::SeqCst);
-    let mut entries = Vec::new();
-    for _ in 0..MAX_WAITING_MESSAGES {
-        entries.push(fixture.waiting().await.1);
-    }
-    fixture.start().await;
-    fixture
-        .until("every message is tried once", |fixture| {
-            entries
-                .iter()
-                .all(|entry| fixture.delivery(entry) == (Some("pending".to_owned()), Some(1)))
-        })
-        .await;
-
-    let (_, newest) = fixture.waiting().await;
-    let oldest = &entries[0];
-    fixture.until_delivery(oldest, "undelivered", 1).await;
-    fixture
-        .until("the newest message waits", |fixture| {
-            fixture.send(&newest).is_some()
-        })
-        .await;
-    assert_eq!(fixture.waiting_count(), MAX_WAITING_MESSAGES);
-    assert_eq!(fixture.outcome().map(|outcome| outcome.3), Some(1));
-
-    fixture.stop().await;
-    let second = &entries[1];
-    fixture
-        .log
-        .writer
-        .write(vec![statement(
-            "DELETE FROM attention_deliveries WHERE entry_id = @entry_id",
-            vec![("@entry_id".into(), second.clone().into())],
-        )])
-        .await
-        .expect("the test deletes a delivery as a purge does");
-    assert_eq!(
-        fixture.send(second),
-        None,
-        "the delivery's delete takes its message"
-    );
-}
-
-// A restart sends a waiting message whose retry fell due while the daemon was stopped at once,
-// with the same id and bytes, and sends nothing already settled. Mutations: the queue kept in
-// memory only; the body built again at the retry; a settled delivery sent again.
-#[tokio::test]
-async fn a_restart_sends_a_waiting_message_at_once_with_its_frozen_bytes() {
-    let (port, received) = serve_answers(vec![
-        Answer::Status(StatusCode::OK),
-        Answer::Status(StatusCode::SERVICE_UNAVAILABLE),
-        Answer::Status(StatusCode::OK),
-    ])
-    .await;
-    let mut fixture = Fixture::new(port).await;
-    fixture.start().await;
-    let (_, delivered) = fixture.waiting().await;
-    fixture.until_delivery(&delivered, "delivered", 1).await;
-    let (_, retried) = fixture.waiting().await;
-    fixture.until_delivery(&retried, "pending", 1).await;
-    fixture.stop().await;
-
-    fixture.advance(Duration::from_hours(1));
-    fixture.start().await;
-
-    fixture.until_delivery(&retried, "delivered", 2).await;
-    fixture.until_resting(0).await;
-    let requests = lock(&received.requests).clone();
-    let [first, failed, resent] = requests.as_slice() else {
-        panic!("three tries reached the address: {requests:?}");
-    };
-    assert_eq!(first.headers["webhook-id"], delivered.as_str());
-    assert_eq!(failed.headers["webhook-id"], retried.as_str());
-    assert_eq!(resent.headers["webhook-id"], retried.as_str());
-    assert_eq!(
-        failed.body, resent.body,
-        "the restart resends the frozen bytes"
-    );
-    fixture.stop().await;
-}
-
-// A retry whose moment a later state replaced, or whose wait was answered, is dropped uncounted,
-// and so is a muted session's end; a wait still open and an end are sent. Mutations: a replaced
-// or answered moment sent; a final state dropped; a muted end sent; the drop counted.
-#[tokio::test]
-async fn a_retry_goes_only_while_its_moment_stands() {
-    let (port, received) = serve_answers(vec![
-        Answer::Status(StatusCode::INTERNAL_SERVER_ERROR),
-        Answer::Status(StatusCode::INTERNAL_SERVER_ERROR),
-        Answer::Status(StatusCode::INTERNAL_SERVER_ERROR),
-        Answer::Status(StatusCode::OK),
-    ])
-    .await;
-    let mut fixture = Fixture::new(port).await;
-    fixture.start().await;
-    let (replaced_run, replaced) = fixture.waiting().await;
-    let (answered_run, answered) = fixture.waiting().await;
-    let (_, standing) = fixture.waiting().await;
-    for entry in [&replaced, &answered, &standing] {
-        fixture.until_delivery(entry, "pending", 1).await;
-    }
-    fixture.stop().await;
-    let end = fixture.finished(replaced_run).await;
-    fixture
-        .log
-        .append(fixture.log.run_state(answered_run, "running", 3, json!({})))
-        .await;
-    fixture.advance(Duration::from_secs(5));
-    fixture.start().await;
-
-    fixture.until_delivery(&replaced, "undelivered", 1).await;
-    fixture.until_delivery(&answered, "undelivered", 1).await;
-    fixture.until_delivery(&standing, "delivered", 2).await;
-    fixture.until_delivery(&end, "delivered", 1).await;
-    fixture.stop().await;
-    let muted_run = fixture.log.run(None);
-    let muted_end = fixture.finished(muted_run).await;
-    fixture
-        .log
-        .database
-        .reader()
-        .execute(
-            "UPDATE sessions SET muted_at = '2026-10-29T09:30:00.000Z' WHERE id = ?1",
-            [fixture.log.session_id.text().as_str()],
-        )
-        .expect("the test mutes the session");
-    fixture.start().await;
-    fixture.until_delivery(&muted_end, "undelivered", 0).await;
-    assert_eq!(requests(&received), 5);
-    assert_eq!(fixture.outcome().map(|outcome| outcome.3), Some(0));
-    fixture.stop().await;
-}
-
-// Removing the address while an attempt is in flight abandons it: no outcome and no message stay,
-// and the delivery reads undelivered, uncounted. The address answers only once the removal
-// returned. Mutations: the removal leaving the attempt to end, which writes its `refused` outcome
-// once the answer comes; the removal waiting on the attempt without ending it, which returns only
-// at the answer's timeout, its try counted.
-#[tokio::test]
-async fn removing_the_address_abandons_the_attempt_in_flight() {
-    let release = Arc::new(Notify::new());
-    let (port, received) = serve_answers(vec![Answer::Released(
-        Arc::clone(&release),
-        StatusCode::INTERNAL_SERVER_ERROR,
-    )])
-    .await;
-    let mut fixture = Fixture::new(port).await;
-    fixture.start().await;
-    let (_, entry) = fixture.waiting().await;
-    until_received(&received, 1).await;
-
-    bounded("the removal returns", fixture.sender().remove_address())
-        .await
-        .expect("the removal is kept");
-    release.notify_one();
-    // An attempt left running ends only after the answer, so the rest waits it out.
-    fixture.until_resting(0).await;
-    assert_eq!(
-        fixture.outcome(),
-        None,
-        "the abandoned attempt wrote nothing"
-    );
-    assert_eq!(fixture.send(&entry), None);
-    assert_eq!(
-        fixture.delivery(&entry),
-        (Some("undelivered".to_owned()), Some(0))
-    );
-    fixture.stop().await;
 }

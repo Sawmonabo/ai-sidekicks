@@ -34,10 +34,6 @@ const HIDDEN_LINE: &str = "secret-console-sample";
 const FOLLOWUP_LINE: &str = "continued through descendant";
 static RECEIVED_INTERRUPT: AtomicBool = AtomicBool::new(false);
 
-fn stand_in(name: &str) -> std::process::Command {
-    this_test_program(&harness_test_name(module_path!(), name))
-}
-
 struct OuterConsole {
     launch: launch::ConsoleCommand,
     input: PipeWriter,
@@ -45,54 +41,6 @@ struct OuterConsole {
     reader: JoinHandle<()>,
     console: PseudoConsole,
     directory: tempfile::TempDir,
-}
-
-fn start_outer_console(wrapper_fixture: &str) -> OuterConsole {
-    let size = WindowSize {
-        num_cols: 113,
-        num_lines: 37,
-        cell_width: 0,
-        cell_height: 0,
-    };
-    let (mut console, input, mut output) = PseudoConsole::open(size).expect("outer ConPTY");
-    let (send, chunks) = mpsc::sync_channel(16);
-    let reader = thread::spawn(move || {
-        let mut buffer = [0; 4096];
-        while let Ok(count) = output.read(&mut buffer) {
-            if count == 0 || send.send(buffer[..count].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
-    let directory = tempfile::tempdir().expect("isolated command directory");
-    let mut wrapper = stand_in(wrapper_fixture);
-    wrapper
-        .env("SIDEKICKS_TEST_CONSOLE_CWD", directory.path())
-        .env("SIDEKICKS_TEST_CONSOLE_REMOVED", "removed before start");
-    let launch = launch::start(&wrapper, None, &console.handle).expect("outer command attaches");
-    // SAFETY: the handle names the primary thread of the suspended wrapper stand-in.
-    assert_ne!(
-        unsafe { ResumeThread(launch.thread.as_raw_handle()) },
-        u32::MAX
-    );
-    console.close_attachment_pipes();
-    OuterConsole {
-        launch,
-        input,
-        chunks,
-        reader,
-        console,
-        directory,
-    }
-}
-
-fn pin_inner_command(directory: &tempfile::TempDir) -> OwnedHandle {
-    let id = std::fs::read_to_string(directory.path().join("command-pid"))
-        .expect("wrapper published the command pid")
-        .parse()
-        .expect("native command id");
-    open_process(id, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE)
-        .expect("pin the native test command")
 }
 
 #[test]
@@ -211,6 +159,37 @@ fn the_requested_shell_runs_a_script_in_the_command_directory() {
 }
 
 #[test]
+fn the_outer_job_ends_a_nested_command_that_ignores_ctrl_c() {
+    let OuterConsole {
+        launch,
+        mut input,
+        chunks,
+        reader,
+        console,
+        directory,
+    } = start_outer_console("the_wrapper_with_a_resistant_command");
+    let mut transcript = Vec::new();
+    let deadline = Instant::now() + BOUND;
+    read_through(&chunks, &mut transcript, "resistant-ready>", deadline);
+    let child = pin_inner_command(&directory);
+    input.write_all(b"\x03").expect("deliver the interrupt");
+    read_through(&chunks, &mut transcript, "interrupt-ignored", deadline);
+    assert!(!wait_handle(child.as_raw_handle(), 0).expect("inner command is still alive"));
+    // SAFETY: this privately owned job contains only the test's wrapper and its descendants.
+    assert_ne!(
+        unsafe { TerminateJobObject(launch.job.as_raw_handle(), 1) },
+        FALSE
+    );
+    assert!(wait_handle(launch.process.as_raw_handle(), 3_000).expect("wait for the wrapper"));
+    assert!(wait_handle(child.as_raw_handle(), 3_000).expect("wait for the inner command"));
+    drop(input);
+    drop(launch);
+    drop(chunks);
+    drop(console);
+    reader.join().expect("join outer output");
+}
+
+#[test]
 #[ignore = "run only as the wrapper with a known shell and working folder"]
 fn the_wrapper_launching_the_requested_shell() {
     let folder = std::env::var_os("SIDEKICKS_TEST_CONSOLE_CWD").expect("fixture directory");
@@ -224,19 +203,6 @@ fn the_wrapper_launching_the_requested_shell() {
     let status = run_command_console(&shell, None, |_| {}, |_| {}, || {})
         .expect("run the requested shell in the native console");
     assert_eq!(status.code(), Some(37));
-}
-
-fn read_fixture_file(path: &Path, deadline: Instant) -> String {
-    loop {
-        match std::fs::read_to_string(path) {
-            Ok(value) if !value.is_empty() => return value,
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => panic!("reading {path:?}: {error}"),
-        }
-        assert!(Instant::now() < deadline, "waiting for {path:?}");
-        thread::sleep(Duration::from_millis(5));
-    }
 }
 
 #[test]
@@ -295,54 +261,6 @@ fn the_stalled_output_producer() {
             .write_all(&bytes)
             .expect("write to the inner console");
         output.flush().expect("flush the inner console");
-    }
-}
-
-#[test]
-fn the_outer_job_ends_a_nested_command_that_ignores_ctrl_c() {
-    let OuterConsole {
-        launch,
-        mut input,
-        chunks,
-        reader,
-        console,
-        directory,
-    } = start_outer_console("the_wrapper_with_a_resistant_command");
-    let mut transcript = Vec::new();
-    let deadline = Instant::now() + BOUND;
-    read_through(&chunks, &mut transcript, "resistant-ready>", deadline);
-    let child = pin_inner_command(&directory);
-    input.write_all(b"\x03").expect("deliver the interrupt");
-    read_through(&chunks, &mut transcript, "interrupt-ignored", deadline);
-    assert!(!wait_handle(child.as_raw_handle(), 0).expect("inner command is still alive"));
-    // SAFETY: this privately owned job contains only the test's wrapper and its descendants.
-    assert_ne!(
-        unsafe { TerminateJobObject(launch.job.as_raw_handle(), 1) },
-        FALSE
-    );
-    assert!(wait_handle(launch.process.as_raw_handle(), 3_000).expect("wait for the wrapper"));
-    assert!(wait_handle(child.as_raw_handle(), 3_000).expect("wait for the inner command"));
-    drop(input);
-    drop(launch);
-    drop(chunks);
-    drop(console);
-    reader.join().expect("join outer output");
-}
-
-fn read_through(
-    chunks: &Receiver<Vec<u8>>,
-    transcript: &mut Vec<u8>,
-    needle: &str,
-    deadline: Instant,
-) {
-    while !String::from_utf8_lossy(transcript).contains(needle) {
-        match chunks.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(bytes) => transcript.extend(bytes),
-            Err(error) => panic!(
-                "waiting for {needle:?}: {error}; output: {:?}",
-                String::from_utf8_lossy(transcript)
-            ),
-        }
     }
 }
 
@@ -489,6 +407,88 @@ fn the_command_that_ignores_ctrl_c() {
     println!("interrupt-ignored");
     thread::sleep(BOUND);
     panic!("the fixture should have stopped the command");
+}
+
+fn stand_in(name: &str) -> std::process::Command {
+    this_test_program(&harness_test_name(module_path!(), name))
+}
+
+fn start_outer_console(wrapper_fixture: &str) -> OuterConsole {
+    let size = WindowSize {
+        num_cols: 113,
+        num_lines: 37,
+        cell_width: 0,
+        cell_height: 0,
+    };
+    let (mut console, input, mut output) = PseudoConsole::open(size).expect("outer ConPTY");
+    let (send, chunks) = mpsc::sync_channel(16);
+    let reader = thread::spawn(move || {
+        let mut buffer = [0; 4096];
+        while let Ok(count) = output.read(&mut buffer) {
+            if count == 0 || send.send(buffer[..count].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let directory = tempfile::tempdir().expect("isolated command directory");
+    let mut wrapper = stand_in(wrapper_fixture);
+    wrapper
+        .env("SIDEKICKS_TEST_CONSOLE_CWD", directory.path())
+        .env("SIDEKICKS_TEST_CONSOLE_REMOVED", "removed before start");
+    let launch = launch::start(&wrapper, None, &console.handle).expect("outer command attaches");
+    // SAFETY: the handle names the primary thread of the suspended wrapper stand-in.
+    assert_ne!(
+        unsafe { ResumeThread(launch.thread.as_raw_handle()) },
+        u32::MAX
+    );
+    console.close_attachment_pipes();
+    OuterConsole {
+        launch,
+        input,
+        chunks,
+        reader,
+        console,
+        directory,
+    }
+}
+
+fn pin_inner_command(directory: &tempfile::TempDir) -> OwnedHandle {
+    let id = std::fs::read_to_string(directory.path().join("command-pid"))
+        .expect("wrapper published the command pid")
+        .parse()
+        .expect("native command id");
+    open_process(id, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE)
+        .expect("pin the native test command")
+}
+
+fn read_fixture_file(path: &Path, deadline: Instant) -> String {
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(value) if !value.is_empty() => return value,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => panic!("reading {path:?}: {error}"),
+        }
+        assert!(Instant::now() < deadline, "waiting for {path:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn read_through(
+    chunks: &Receiver<Vec<u8>>,
+    transcript: &mut Vec<u8>,
+    needle: &str,
+    deadline: Instant,
+) {
+    while !String::from_utf8_lossy(transcript).contains(needle) {
+        match chunks.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(bytes) => transcript.extend(bytes),
+            Err(error) => panic!(
+                "waiting for {needle:?}: {error}; output: {:?}",
+                String::from_utf8_lossy(transcript)
+            ),
+        }
+    }
 }
 
 fn publish_command_id(id: u32) {

@@ -6,8 +6,6 @@
 //! A call blocks until the tool ends, and a prompt the person leaves open holds it only until its
 //! bound.
 
-pub(crate) mod printed_form;
-
 use std::ffi::OsStr;
 use std::io::{self, Read, Write as _};
 use std::path::Path;
@@ -18,6 +16,8 @@ use std::time::Duration;
 use secrecy::zeroize::Zeroizing;
 
 use crate::KeychainItemRefusal;
+
+pub(crate) mod printed_form;
 
 /// The keychain tool, by its full path so no `PATH` entry stands in for it.
 pub(crate) const SECURITY_PROGRAM: &str = "/usr/bin/security";
@@ -46,6 +46,23 @@ pub(crate) enum ToolAnswer {
     Done,
     /// The item the call named does not exist.
     NoItem,
+}
+
+/// Which of the tool's streams a call reads to its end; the other output stream is closed.
+#[derive(Clone, Copy)]
+pub(crate) enum Capture {
+    /// Its standard output, where a dump and a delete's or an add's words go.
+    Output,
+    /// Its standard error, where `find-generic-password -g` prints the password line.
+    Errors,
+}
+
+/// How one run of the tool ended: its exit and the stream it was asked for, wiped when dropped.
+pub(crate) struct ToolEnd {
+    /// The tool's exit.
+    pub(crate) status: ExitStatus,
+    /// What it printed on the stream the call named.
+    pub(crate) printed: Zeroizing<Vec<u8>>,
 }
 
 /// What the tool's exit `status` answers: done, no item, or the keychain's refusal.
@@ -94,23 +111,6 @@ pub(crate) fn add_line(
     line.extend_from_slice(hex.as_bytes());
     line.extend_from_slice(b"\"\n");
     Ok((line.len() <= INTERACTIVE_LINE_LIMIT).then_some(line))
-}
-
-/// Which of the tool's streams a call reads to its end; the other output stream is closed.
-#[derive(Clone, Copy)]
-pub(crate) enum Capture {
-    /// Its standard output, where a dump and a delete's or an add's words go.
-    Output,
-    /// Its standard error, where `find-generic-password -g` prints the password line.
-    Errors,
-}
-
-/// How one run of the tool ended: its exit and the stream it was asked for, wiped when dropped.
-pub(crate) struct ToolEnd {
-    /// The tool's exit.
-    pub(crate) status: ExitStatus,
-    /// What it printed on the stream the call named.
-    pub(crate) printed: Zeroizing<Vec<u8>>,
 }
 
 /// Starts the tool from the thread the call runs on: a credential-store call's tool, which is

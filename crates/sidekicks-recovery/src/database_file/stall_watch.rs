@@ -35,6 +35,20 @@ pub(crate) struct RecoveryStallWatch<Read> {
     last_reading: Option<ShellProcessorTimes>,
 }
 
+/// Why the shells' processor time could not be read.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ShellProcessorTimeError {
+    /// The blocking task that reads the process table ended before it gave a reading.
+    #[error("the shells' processor time reading ended before it finished")]
+    Interrupted(#[source] tokio::task::JoinError),
+}
+
+/// Reads the shells' processor time through one process table it keeps between readings.
+#[derive(Clone)]
+pub(crate) struct ShellProcessorTimeReader {
+    system: Arc<Mutex<System>>,
+}
+
 impl<Read, Reading, ReadError> RecoveryStallWatch<Read>
 where
     Read: FnMut() -> Reading,
@@ -80,20 +94,6 @@ where
             self.deadline.as_mut().reset(Instant::now() + self.window);
         }
     }
-}
-
-/// Why the shells' processor time could not be read.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ShellProcessorTimeError {
-    /// The blocking task that reads the process table ended before it gave a reading.
-    #[error("the shells' processor time reading ended before it finished")]
-    Interrupted(#[source] tokio::task::JoinError),
-}
-
-/// Reads the shells' processor time through one process table it keeps between readings.
-#[derive(Clone)]
-pub(crate) struct ShellProcessorTimeReader {
-    system: Arc<Mutex<System>>,
 }
 
 impl ShellProcessorTimeReader {

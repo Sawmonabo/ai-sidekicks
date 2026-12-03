@@ -31,6 +31,15 @@ const SENTINEL: &str = "2000-01-01T00:00:00.000Z";
 // Long enough for a declare's read on a loaded machine, so only its held write outlasts it.
 const GIVE_UP: Duration = Duration::from_secs(1);
 
+// A record row: its build, the build it moved from and whether it is retired.
+type BuildRow = (String, Option<String>, bool);
+
+// Marks each write to the record with a row, and counts the builds it is told were recorded.
+#[derive(Default)]
+struct MarkingReaders {
+    recorded: AtomicUsize,
+}
+
 fn reading(cli_version: &str) -> GetCapabilitiesResult {
     GetCapabilitiesResult {
         capabilities: DriverCapabilities {
@@ -131,15 +140,6 @@ async fn a_version_update_leaves_the_capability_snapshot_and_a_partial_snapshot_
         ),
         "{rebuilt:?}"
     );
-}
-
-// A record row: its build, the build it moved from and whether it is retired.
-type BuildRow = (String, Option<String>, bool);
-
-// Marks each write to the record with a row, and counts the builds it is told were recorded.
-#[derive(Default)]
-struct MarkingReaders {
-    recorded: AtomicUsize,
 }
 
 impl BuildRecordReaders for MarkingReaders {

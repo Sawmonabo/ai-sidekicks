@@ -24,30 +24,6 @@ const DELIVERY_ROWS_SQL: &str = "SELECT * FROM attention_deliveries ORDER BY ent
 const WORKFLOW_RUN: &str = "018f0000-0000-7000-8000-000000000004";
 const NODE: &str = "tell";
 
-/// Appends `event` at `occurred_at`, years before any clock a test runs under.
-async fn append_at(log: &AttentionTestLog, event: Value, occurred_at: &str) {
-    log.append_with(
-        event,
-        SessionEventLinkage {
-            occurred_at: Some(
-                WireInstant::try_from(occurred_at.to_owned()).expect("the test's instant reads"),
-            ),
-            ..SessionEventLinkage::default()
-        },
-    )
-    .await;
-}
-
-async fn rebuild(log: &AttentionTestLog) {
-    rebuild_whole(
-        &log.database,
-        Arc::clone(&log.writer),
-        Box::new(AttentionEntriesProjection),
-        log.session_id,
-    )
-    .await;
-}
-
 // The entries a rebuild writes are the entries the live writes kept: a resolved wait and a lead
 // run's end, both years old, the end seen, under no cut, and a Notify step's entry, which no event
 // raises. Each delivery stands as it was. Killed by a clear that takes deliveries or Notify
@@ -239,4 +215,28 @@ async fn an_entry_past_the_cut_goes_live_and_stays_gone_after_a_rebuild() {
 
     rebuild(&log).await;
     assert_kept();
+}
+
+/// Appends `event` at `occurred_at`, years before any clock a test runs under.
+async fn append_at(log: &AttentionTestLog, event: Value, occurred_at: &str) {
+    log.append_with(
+        event,
+        SessionEventLinkage {
+            occurred_at: Some(
+                WireInstant::try_from(occurred_at.to_owned()).expect("the test's instant reads"),
+            ),
+            ..SessionEventLinkage::default()
+        },
+    )
+    .await;
+}
+
+async fn rebuild(log: &AttentionTestLog) {
+    rebuild_whole(
+        &log.database,
+        Arc::clone(&log.writer),
+        Box::new(AttentionEntriesProjection),
+        log.session_id,
+    )
+    .await;
 }

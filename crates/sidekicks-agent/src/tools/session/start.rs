@@ -36,14 +36,6 @@ pub const DESCRIPTION: ToolDescription = ToolDescription {
            same call.",
 };
 
-/// The words every setting a new session takes from the caller's own begins with.
-const OWN_SETTING_WORDS: &str = "Omit to use this session's own. Names come from session_options.";
-
-/// A setting's description: the shared words, what the setting names, then its limits.
-fn own_setting_words(what: &str, max: usize) -> String {
-    text_field(&format!("{OWN_SETTING_WORDS} {what}"), max)
-}
-
 /// `session_start`'s arguments. Each setting left out is the calling session's own; each name is
 /// read against what `session_options` lists.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -252,4 +244,11 @@ impl fmt::Display for SessionStartResult {
             }
         }
     }
+}
+/// The words every setting a new session takes from the caller's own begins with.
+const OWN_SETTING_WORDS: &str = "Omit to use this session's own. Names come from session_options.";
+
+/// A setting's description: the shared words, what the setting names, then its limits.
+fn own_setting_words(what: &str, max: usize) -> String {
+    text_field(&format!("{OWN_SETTING_WORDS} {what}"), max)
 }

@@ -10,10 +10,6 @@
 //! collaboration mode they carry, and the item-injection method a loaded conversation takes
 //! changed instructions through.
 
-pub(crate) mod hook_rows;
-pub(crate) mod memories;
-pub(crate) mod tool_servers;
-
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -34,11 +30,24 @@ use crate::driver::codex::session::helper_roles::CodexHelperRole;
 use crate::driver::session_control::{SessionToolServer, SubagentPolicy};
 use crate::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
 
+pub(crate) mod hook_rows;
+pub(crate) mod memories;
+pub(crate) mod tool_servers;
+
 /// The config table of the MCP servers, by name.
 pub(crate) const MCP_SERVERS_KEY: &str = "mcp_servers";
 
 /// The largest helper count Codex accepts, sent where the person set no limit.
 const CODEX_UNLIMITED_HELPERS: i64 = i64::MAX;
+
+/// Codex's item-injection method: appends items to a loaded thread's model-visible history, one
+/// way a conversation takes changed instructions from its next turn. Codex takes any JSON as an
+/// item, so one it does not recognize is dropped while the request still succeeds.
+#[expect(
+    dead_code,
+    reason = "the Codex leg that hands a loaded conversation changed instructions sends it"
+)]
+pub(crate) const CODEX_THREAD_INJECT_ITEMS_METHOD: &str = "thread/inject_items";
 
 /// Everything one conversation's thread settings are composed from.
 #[derive(Clone, Debug)]
@@ -78,6 +87,100 @@ struct CodexThreadMembers {
     approvals_reviewer: ApprovalsReviewer,
     base_instructions: Option<String>,
     config: Map<String, Value>,
+}
+
+/// A thread request's service tier as the daemon sets it: `None` returns the thread to the standard
+/// tier, sent as `null`, and a tier id sets that tier; a request that leaves the tier as it is
+/// carries no member.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(transparent)]
+pub(crate) struct CodexServiceTierChange(pub(crate) Option<String>);
+
+/// The `turn/start` params the daemon sends: the turn's input and the overrides it carries from
+/// that turn on. `service_tier` keeps its three meanings: absent keeps the thread's tier, `null`
+/// returns it to standard, a value sets it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodexTurnStartParams {
+    /// The conversation the turn runs on.
+    pub(crate) thread_id: String,
+    /// The turn's input.
+    pub(crate) input: Vec<UserInput>,
+    /// Who answers the turn's asks, from this turn on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) approvals_reviewer: Option<ApprovalsReviewer>,
+    /// The collaboration mode the turn runs in, carrying its model and effort.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) collaboration_mode: Option<CollaborationMode>,
+    /// The model the turn runs, from this turn on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
+    /// The id the person's message was sent with, which Codex keeps on the message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) client_user_message_id: Option<String>,
+    /// Who starts the turn, as Codex classifies its caller; the daemon names only its recovery's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) turn_trigger: Option<String>,
+    /// The first turn in the chain of work that led to this one; omitted, the turn is its own
+    /// root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) root_turn_id: Option<String>,
+    /// The JSON Schema the turn's final message must follow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) output_schema: Option<Value>,
+    /// The reasoning effort the turn runs at, from this turn on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) effort: Option<ReasoningEffort>,
+    /// The thread's service tier from this turn on.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    #[expect(
+        clippy::option_option,
+        reason = "absent, `null` and a tier are three meanings the wire keeps apart"
+    )]
+    pub(crate) service_tier: Option<Option<String>>,
+    /// The service tier of this turn alone, leaving the thread's as it is; `default` is standard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) service_tier_for_turn: Option<String>,
+    /// The environments the turn's commands run in, from this turn on; an empty list runs none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) environments: Option<Vec<TurnEnvironmentParams>>,
+}
+
+/// The `thread/settings/update` params the daemon sends, each member changing the thread from its
+/// next turn. `service_tier` keeps its three meanings: absent leaves the tier, `null` clears it, a
+/// value sets it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodexThreadSettingsUpdateParams {
+    /// The conversation to update.
+    pub(crate) thread_id: String,
+    /// The collaboration mode its turns run in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) collaboration_mode: Option<CollaborationMode>,
+    /// The permission profile id its turns run under.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) permissions: Option<String>,
+    /// When it asks before acting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) approval_policy: Option<AskForApproval>,
+    /// Who answers its asks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) approvals_reviewer: Option<ApprovalsReviewer>,
+    /// Its service tier.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    #[expect(
+        clippy::option_option,
+        reason = "absent, `null` and a tier are three meanings the wire keeps apart"
+    )]
+    pub(crate) service_tier: Option<Option<String>>,
 }
 
 /// The `thread/start` params for `settings` with `mcp_servers`, the call's tool-server table,
@@ -219,100 +322,6 @@ pub(crate) fn compose_codex_level_config(
     config
 }
 
-/// A thread request's service tier as the daemon sets it: `None` returns the thread to the standard
-/// tier, sent as `null`, and a tier id sets that tier; a request that leaves the tier as it is
-/// carries no member.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(transparent)]
-pub(crate) struct CodexServiceTierChange(pub(crate) Option<String>);
-
-/// The `turn/start` params the daemon sends: the turn's input and the overrides it carries from
-/// that turn on. `service_tier` keeps its three meanings: absent keeps the thread's tier, `null`
-/// returns it to standard, a value sets it.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct CodexTurnStartParams {
-    /// The conversation the turn runs on.
-    pub(crate) thread_id: String,
-    /// The turn's input.
-    pub(crate) input: Vec<UserInput>,
-    /// Who answers the turn's asks, from this turn on.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) approvals_reviewer: Option<ApprovalsReviewer>,
-    /// The collaboration mode the turn runs in, carrying its model and effort.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) collaboration_mode: Option<CollaborationMode>,
-    /// The model the turn runs, from this turn on.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) model: Option<String>,
-    /// The id the person's message was sent with, which Codex keeps on the message.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) client_user_message_id: Option<String>,
-    /// Who starts the turn, as Codex classifies its caller; the daemon names only its recovery's.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) turn_trigger: Option<String>,
-    /// The first turn in the chain of work that led to this one; omitted, the turn is its own
-    /// root.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) root_turn_id: Option<String>,
-    /// The JSON Schema the turn's final message must follow.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) output_schema: Option<Value>,
-    /// The reasoning effort the turn runs at, from this turn on.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) effort: Option<ReasoningEffort>,
-    /// The thread's service tier from this turn on.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "serde_with::rust::double_option"
-    )]
-    #[expect(
-        clippy::option_option,
-        reason = "absent, `null` and a tier are three meanings the wire keeps apart"
-    )]
-    pub(crate) service_tier: Option<Option<String>>,
-    /// The service tier of this turn alone, leaving the thread's as it is; `default` is standard.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) service_tier_for_turn: Option<String>,
-    /// The environments the turn's commands run in, from this turn on; an empty list runs none.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) environments: Option<Vec<TurnEnvironmentParams>>,
-}
-
-/// The `thread/settings/update` params the daemon sends, each member changing the thread from its
-/// next turn. `service_tier` keeps its three meanings: absent leaves the tier, `null` clears it, a
-/// value sets it.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct CodexThreadSettingsUpdateParams {
-    /// The conversation to update.
-    pub(crate) thread_id: String,
-    /// The collaboration mode its turns run in.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) collaboration_mode: Option<CollaborationMode>,
-    /// The permission profile id its turns run under.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) permissions: Option<String>,
-    /// When it asks before acting.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) approval_policy: Option<AskForApproval>,
-    /// Who answers its asks.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) approvals_reviewer: Option<ApprovalsReviewer>,
-    /// Its service tier.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "serde_with::rust::double_option"
-    )]
-    #[expect(
-        clippy::option_option,
-        reason = "absent, `null` and a tier are three meanings the wire keeps apart"
-    )]
-    pub(crate) service_tier: Option<Option<String>>,
-}
-
 /// Codex's collaboration mode for Build or Plan on `model` at `reasoning_effort`, with the mode's
 /// built-in instructions. It takes precedence over a request's own model and effort, so both are
 /// carried; an effort Codex reported that this build's schema does not list is left out.
@@ -333,15 +342,6 @@ pub(crate) fn compose_codex_collaboration_mode(
         },
     }
 }
-
-/// Codex's item-injection method: appends items to a loaded thread's model-visible history, one
-/// way a conversation takes changed instructions from its next turn. Codex takes any JSON as an
-/// item, so one it does not recognize is dropped while the request still succeeds.
-#[expect(
-    dead_code,
-    reason = "the Codex leg that hands a loaded conversation changed instructions sends it"
-)]
-pub(crate) const CODEX_THREAD_INJECT_ITEMS_METHOD: &str = "thread/inject_items";
 
 impl From<CodexApprovalPolicy> for AskForApproval {
     fn from(policy: CodexApprovalPolicy) -> Self {

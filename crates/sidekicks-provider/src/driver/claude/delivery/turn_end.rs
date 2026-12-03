@@ -74,18 +74,6 @@ pub(crate) enum ClaudeTerminalReason {
     TurnSetupFailed,
 }
 
-impl ClaudeTerminalReason {
-    /// A turn too long to fit even after compaction, which Claude Code keeps until it is cut.
-    pub(crate) const fn is_too_long(self) -> bool {
-        matches!(self, Self::PromptTooLong | Self::BlockingLimit)
-    }
-
-    /// An interrupt stopped the turn's response or its tool calls.
-    pub(crate) const fn is_interrupt(self) -> bool {
-        matches!(self, Self::AbortedStreaming | Self::AbortedTools)
-    }
-}
-
 // The members of a `result` frame the reader reads before the frame is queued.
 #[derive(Deserialize)]
 struct ResultNaming {
@@ -105,43 +93,6 @@ struct ResultOrigin {
 }
 
 lenient_object!(ResultNaming, ResultOrigin);
-
-// The `origin` kind of a turn Claude Code started by itself to report a task's notification.
-const TASK_NOTIFICATION_ORIGIN: &str = "task-notification";
-
-// A `result` frame's members the reader reads, `None` for a frame that is no object.
-fn read_result_naming(text: &str) -> Option<ResultNaming> {
-    let mut deserializer = serde_json::Deserializer::from_str(text);
-    <ResultNaming as Lenient>::read(&mut deserializer)
-        .ok()
-        .flatten()
-}
-
-/// Whether a lead `result` is one Claude Code wrote for a task's notification with no model turn
-/// and no message, as a relaunched or forked process does before any input for a task the last
-/// process left running: it answers nothing the daemon sent. One naming a message the daemon sent
-/// is that message's turn end.
-pub(crate) fn is_claude_task_notification_result(text: &str) -> bool {
-    read_result_naming(text).is_some_and(|naming| {
-        naming.num_turns == Some(0)
-            && naming
-                .user_message_uuids
-                .is_none_or(|uuids| uuids.0.is_empty())
-            && naming
-                .origin
-                .and_then(|origin| origin.kind)
-                .is_some_and(|kind| kind == TASK_NOTIFICATION_ORIGIN)
-    })
-}
-
-/// The messages a lead `result` names as taken into the turn it ends, by uuid; none when the frame
-/// names none or is no object.
-pub(crate) fn read_claude_result_message_uuids(text: &str) -> Vec<String> {
-    read_result_naming(text)
-        .and_then(|naming| naming.user_message_uuids)
-        .map(|uuids| uuids.0)
-        .unwrap_or_default()
-}
 
 /// What decided a turn's end besides its `result` frame.
 #[derive(Clone, Debug, Default)]
@@ -182,8 +133,34 @@ pub(crate) struct ClaudeTurnEnd {
     pub(crate) is_too_long: bool,
 }
 
-// How a failure detail names a `result` that carries no subtype.
-const CLAUDE_RESULT_WITHOUT_SUBTYPE: &str = "result with no subtype";
+// The `origin` kind of a turn Claude Code started by itself to report a task's notification.
+const TASK_NOTIFICATION_ORIGIN: &str = "task-notification";
+
+/// Whether a lead `result` is one Claude Code wrote for a task's notification with no model turn
+/// and no message, as a relaunched or forked process does before any input for a task the last
+/// process left running: it answers nothing the daemon sent. One naming a message the daemon sent
+/// is that message's turn end.
+pub(crate) fn is_claude_task_notification_result(text: &str) -> bool {
+    read_result_naming(text).is_some_and(|naming| {
+        naming.num_turns == Some(0)
+            && naming
+                .user_message_uuids
+                .is_none_or(|uuids| uuids.0.is_empty())
+            && naming
+                .origin
+                .and_then(|origin| origin.kind)
+                .is_some_and(|kind| kind == TASK_NOTIFICATION_ORIGIN)
+    })
+}
+
+/// The messages a lead `result` names as taken into the turn it ends, by uuid; none when the frame
+/// names none or is no object.
+pub(crate) fn read_claude_result_message_uuids(text: &str) -> Vec<String> {
+    read_result_naming(text)
+        .and_then(|naming| naming.user_message_uuids)
+        .map(|uuids| uuids.0)
+        .unwrap_or_default()
+}
 
 /// Composes the end one settling `result` frame of `run_id`, read as `kind`, asks for under
 /// `marks`.
@@ -317,6 +294,26 @@ pub(crate) fn compose_claude_turn_end(
     }
 }
 
+impl ClaudeTerminalReason {
+    /// A turn too long to fit even after compaction, which Claude Code keeps until it is cut.
+    pub(crate) const fn is_too_long(self) -> bool {
+        matches!(self, Self::PromptTooLong | Self::BlockingLimit)
+    }
+
+    /// An interrupt stopped the turn's response or its tool calls.
+    pub(crate) const fn is_interrupt(self) -> bool {
+        matches!(self, Self::AbortedStreaming | Self::AbortedTools)
+    }
+}
+
+// A `result` frame's members the reader reads, `None` for a frame that is no object.
+fn read_result_naming(text: &str) -> Option<ResultNaming> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    <ResultNaming as Lenient>::read(&mut deserializer)
+        .ok()
+        .flatten()
+}
+
 // The turn evidence's declared failure, or `is_error`: the refill breaker's `result` reads
 // `success` with `is_error`.
 fn is_declared_failure(frame: &Value) -> bool {
@@ -352,6 +349,9 @@ fn set_intended_close(entry: &mut RunStateEntry, intended: Option<True>) {
         | RunStateEntry::Paused => {}
     }
 }
+
+// How a failure detail names a `result` that carries no subtype.
+const CLAUDE_RESULT_WITHOUT_SUBTYPE: &str = "result with no subtype";
 
 // Claude Code's own words for a failed turn: the `result` text, else its `errors`, else the
 // terminal reason, else the subtype.

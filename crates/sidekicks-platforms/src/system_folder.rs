@@ -54,6 +54,17 @@ pub struct SystemFolders {
     pub windows: Option<SystemFolder<WindowsSystemFolder>>,
 }
 
+/// One value per operating system, for a fact that differs between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerSystem<T> {
+    /// On macOS.
+    pub macos: T,
+    /// On Linux.
+    pub linux: T,
+    /// On Windows.
+    pub windows: T,
+}
+
 impl SystemFolders {
     /// The running system's folder, its base's path joined with its components, `None` where it
     /// has none; the WSL server, a Linux build, answers Linux's. On Windows the base is read from
@@ -93,17 +104,6 @@ impl SystemFolders {
                 .fold(base_path, |path, component| path.join(component)),
         )
     }
-}
-
-/// One value per operating system, for a fact that differs between them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PerSystem<T> {
-    /// On macOS.
-    pub macos: T,
-    /// On Linux.
-    pub linux: T,
-    /// On Windows.
-    pub windows: T,
 }
 
 impl<T> PerSystem<T> {

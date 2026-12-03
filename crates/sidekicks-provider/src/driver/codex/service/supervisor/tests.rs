@@ -37,24 +37,6 @@ async fn a_service_silent_since_a_request_is_ended_at_the_limit_after_its_send()
     assert_eq!(silent.silent_seconds.get(), 120);
 }
 
-// The frames that reach the session up to the marker `status`, each by its method and thread.
-async fn reached_until(session: &mut TestCodexSession, status: &str) -> Vec<(String, Value)> {
-    let mut reached = Vec::new();
-    loop {
-        let item = tokio::time::timeout(CHECK_WAIT, session.task.next_item())
-            .await
-            .expect("the marker reaches the session");
-        let CodexSessionInbound::Frame { method, params } = item else {
-            continue;
-        };
-        let params: Value = serde_json::from_str(params.get()).expect("the params are JSON");
-        if method == "thread/status/changed" && params["status"]["type"] == status {
-            return reached;
-        }
-        reached.push((method, params["threadId"].clone()));
-    }
-}
-
 // A frame of a conversation no session registers is reported at its deadline, though no later
 // frame is routed, so a registration after the deadline releases nothing. Killed by an expiry run
 // only as the next frame is routed (the late registration hands the frame to the session).
@@ -94,4 +76,22 @@ async fn a_held_frame_expires_at_its_deadline_with_no_later_frame() {
     marker(&session, "idle");
 
     assert_eq!(reached_until(&mut session, "idle").await, Vec::new());
+}
+
+// The frames that reach the session up to the marker `status`, each by its method and thread.
+async fn reached_until(session: &mut TestCodexSession, status: &str) -> Vec<(String, Value)> {
+    let mut reached = Vec::new();
+    loop {
+        let item = tokio::time::timeout(CHECK_WAIT, session.task.next_item())
+            .await
+            .expect("the marker reaches the session");
+        let CodexSessionInbound::Frame { method, params } = item else {
+            continue;
+        };
+        let params: Value = serde_json::from_str(params.get()).expect("the params are JSON");
+        if method == "thread/status/changed" && params["status"]["type"] == status {
+            return reached;
+        }
+        reached.push((method, params["threadId"].clone()));
+    }
 }

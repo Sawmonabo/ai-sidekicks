@@ -1,10 +1,3 @@
-mod binding;
-mod node_run;
-mod rebuild;
-mod retry;
-mod run_owned_workspace;
-mod unstarted;
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -66,6 +59,13 @@ use crate::kinds::{
 use crate::schema::schema_parts;
 use crate::test_rows::{TEST_SESSION_ID, insert_run, insert_workflow_version_body};
 
+mod binding;
+mod node_run;
+mod rebuild;
+mod retry;
+mod run_owned_workspace;
+mod unstarted;
+
 const DEFINITION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e70";
 const VERSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e71";
 const UNKNOWN_VERSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e72";
@@ -101,6 +101,204 @@ struct Fixture {
     machine_id: MachineId,
 }
 
+/// A start that is written, by where it works and how large its input is.
+#[derive(Clone, Copy, Debug)]
+enum WrittenStart {
+    /// A trigger's start joining a chain, in a session with no folder, its trigger declaring an
+    /// optional input with a default and the start giving none.
+    TriggerJoiningAChain,
+    /// A person's start in a project session, given an input above the cap, its version holding a
+    /// step that needs a project's repository.
+    ManualWithALargeInput,
+}
+
+/// Mutations: the rule run for every start (the person's and the agent's on a machine registered
+/// to another user are denied); a deny read as an allow; the owner read skipped, passing `None`,
+/// which denies the trigger on its owner's machine.
+#[rstest]
+#[case::a_persons_start(WorkflowStartArrival::Person, true, true)]
+#[case::a_trigger_on_another_users_machine(WorkflowStartArrival::Trigger, true, false)]
+#[case::a_trigger_on_its_owners_machine(WorkflowStartArrival::Trigger, false, true)]
+#[tokio::test]
+async fn a_trigger_start_passes_the_rules_and_a_persons_or_agents_does_not(
+    #[case] arrival: WorkflowStartArrival,
+    #[case] is_registered_to_another_user: bool,
+    #[case] is_started: bool,
+) {
+    let fixture = Fixture::new(&body(None, &json!([])), TestSession::WithoutFolder, None).await;
+    if is_registered_to_another_user {
+        fixture
+            .rows
+            .execute(
+                "INSERT INTO machine_trust_state (machine_id, owner_user_id, established_at, \
+                 updated_at) VALUES (?1, ?2, ?3, ?3)",
+                params![
+                    fixture.machine_id.as_str(),
+                    user_id().text().as_str(),
+                    ROWS_AT
+                ],
+            )
+            .expect("the test registers the machine");
+    }
+
+    let outcome = fixture
+        .starter
+        .start(start(arrival, WorkflowRunChainPlace::Starts {}, Vec::new()))
+        .await;
+
+    if is_started {
+        started(outcome);
+        assert_eq!(fixture.count("SELECT COUNT(*) FROM workflow_runs"), 1);
+        assert_eq!(fixture.count("SELECT COUNT(*) FROM session_events"), 1);
+    } else {
+        let refusal = refusal(outcome.expect_err("the trigger's start is denied"));
+        assert_eq!(refusal.code, RefusalCode::WorkflowRunStartDenied);
+        assert!(
+            refusal
+                .detail
+                .is_some_and(|detail| detail.contains_key("errors"))
+        );
+        assert_eq!(fixture.count("SELECT COUNT(*) FROM workflow_runs"), 0);
+        assert_eq!(fixture.count("SELECT COUNT(*) FROM session_events"), 0);
+        assert_eq!(runs_folders(&fixture.data_folder()), Vec::<PathBuf>::new());
+    }
+}
+
+/// Mutations: a member left off the started event; a declared input's default dropped; the run's
+/// own folder named without its id, or not made; a large input carried inline (its event refused,
+/// or no artifact); the folder made for a session that has one; the row's start and the event's
+/// instant read from the clock apart (killed when the two readings fall in different milliseconds);
+/// a step that needs a repository refused in a project session; the creation's execution context
+/// left `None` (no row), or written at another instant than the run's start.
+#[rstest]
+#[case::a_trigger_joining_a_chain(WrittenStart::TriggerJoiningAChain)]
+#[case::a_manual_start_with_a_large_input(WrittenStart::ManualWithALargeInput)]
+#[tokio::test]
+async fn a_started_run_records_its_trigger_chain_and_input_and_works_in_its_folder(
+    #[case] case: WrittenStart,
+) {
+    match case {
+        WrittenStart::TriggerJoiningAChain => {
+            let declared = json!([{ "type": "string", "name": "branch", "default": "main" }]);
+            let fixture = Fixture::new(
+                &body(Some(declared), &json!([])),
+                TestSession::WithoutFolder,
+                WorkflowChainAskAfterRuns::new(25),
+            )
+            .await;
+            fixture.store_chain_root(1);
+
+            let run = started(
+                fixture
+                    .starter
+                    .start(start(
+                        WorkflowStartArrival::Trigger,
+                        joins_root(),
+                        Vec::new(),
+                    ))
+                    .await,
+            );
+
+            let (payload, occurred_at, started_at) = fixture.started_record(run.scope.run_id);
+            assert_eq!(
+                payload["trigger"],
+                json!({ "kind": "trigger.schedule", "nodeId": "start" })
+            );
+            assert_eq!(
+                payload["chain"],
+                json!({ "kind": "joins", "chainRootRunId": ROOT_RUN_ID, "isFromError": true })
+            );
+            assert_eq!(
+                payload["inputRef"],
+                json!({ "kind": "inline", "items": [{ "json": { "branch": "main" } }] })
+            );
+            assert_eq!(started_at, occurred_at);
+            let own_folder = fixture
+                .data_folder()
+                .join("workflows")
+                .join(DEFINITION_ID)
+                .join("runs")
+                .join(run.scope.run_id.text().as_str());
+            assert_eq!(run.scope.working_folder, own_folder);
+            assert!(own_folder.is_dir());
+            assert_eq!(entries(&own_folder), Vec::<PathBuf>::new());
+            assert_eq!(fixture.payloads.writes(), Vec::new());
+        }
+        WrittenStart::ManualWithALargeInput => {
+            let fixture = Fixture::new(
+                &body(None, &json!([git_node()])),
+                TestSession::Project,
+                None,
+            )
+            .await;
+            let large = item(json!({ "note": "x".repeat(70 * 1024) }));
+
+            let run = started(
+                fixture
+                    .starter
+                    .start(start(
+                        WorkflowStartArrival::Person,
+                        WorkflowRunChainPlace::Starts {},
+                        vec![large],
+                    ))
+                    .await,
+            );
+
+            let kept = fixture.payloads.writes();
+            assert_eq!(kept.len(), 1);
+            assert_eq!(
+                (kept[0].session_id, &kept[0].step, kept[0].item_count),
+                (
+                    session_id(),
+                    &WorkflowStepKey {
+                        workflow_run_id: run.scope.run_id,
+                        node_id: WorkflowNodeId::new("start".to_owned()).expect("a node id"),
+                        attempt: SafeInt::new(1).expect("a first attempt"),
+                        execution_index: SafeInt::ZERO,
+                    },
+                    1
+                )
+            );
+            let artifact = WorkflowPayloadRef::Artifact {
+                artifact_id: kept[0].artifact_id,
+                size_bytes: SafeInt::new(
+                    u64::try_from(kept[0].bytes.len()).expect("a length fits in 64 bits"),
+                )
+                .expect("the payload holds bytes"),
+                item_count: SafeInt::new(1).expect("one item"),
+            };
+            assert_eq!(
+                run.trigger.as_ref().map(|trigger| &trigger.input_ref),
+                Some(&artifact)
+            );
+            let (payload, occurred_at, started_at) = fixture.started_record(run.scope.run_id);
+            assert_eq!(
+                payload["inputRef"],
+                serde_json::to_value(&artifact).expect("a payload ref writes as JSON")
+            );
+            assert_eq!(started_at, occurred_at);
+            assert_eq!(run.scope.working_folder, fixture.roots.repository);
+            assert!(!fixture.data_folder().join("workflows").exists());
+            let workspace_id: String = fixture
+                .rows
+                .query_row(
+                    "SELECT id FROM workspaces WHERE session_id = ?1",
+                    [TEST_SESSION_ID],
+                    |row| row.get(0),
+                )
+                .expect("the session's workspace is stored");
+            assert_eq!(
+                fixture.execution_context(run.scope.run_id),
+                Some((
+                    workspace_id,
+                    fixture.roots.repository.to_string_lossy().into_owned(),
+                    started_at,
+                    None
+                ))
+            );
+        }
+    }
+}
 impl Fixture {
     async fn new(
         body: &Value,
@@ -465,203 +663,4 @@ fn started(outcome: Result<WorkflowStartOutcome, WorkflowRunStartError>) -> Star
         WorkflowStartOutcome::HeldOnChain { .. } => None,
     }
     .expect("the run started")
-}
-
-/// Mutations: the rule run for every start (the person's and the agent's on a machine registered
-/// to another user are denied); a deny read as an allow; the owner read skipped, passing `None`,
-/// which denies the trigger on its owner's machine.
-#[rstest]
-#[case::a_persons_start(WorkflowStartArrival::Person, true, true)]
-#[case::a_trigger_on_another_users_machine(WorkflowStartArrival::Trigger, true, false)]
-#[case::a_trigger_on_its_owners_machine(WorkflowStartArrival::Trigger, false, true)]
-#[tokio::test]
-async fn a_trigger_start_passes_the_rules_and_a_persons_or_agents_does_not(
-    #[case] arrival: WorkflowStartArrival,
-    #[case] is_registered_to_another_user: bool,
-    #[case] is_started: bool,
-) {
-    let fixture = Fixture::new(&body(None, &json!([])), TestSession::WithoutFolder, None).await;
-    if is_registered_to_another_user {
-        fixture
-            .rows
-            .execute(
-                "INSERT INTO machine_trust_state (machine_id, owner_user_id, established_at, \
-                 updated_at) VALUES (?1, ?2, ?3, ?3)",
-                params![
-                    fixture.machine_id.as_str(),
-                    user_id().text().as_str(),
-                    ROWS_AT
-                ],
-            )
-            .expect("the test registers the machine");
-    }
-
-    let outcome = fixture
-        .starter
-        .start(start(arrival, WorkflowRunChainPlace::Starts {}, Vec::new()))
-        .await;
-
-    if is_started {
-        started(outcome);
-        assert_eq!(fixture.count("SELECT COUNT(*) FROM workflow_runs"), 1);
-        assert_eq!(fixture.count("SELECT COUNT(*) FROM session_events"), 1);
-    } else {
-        let refusal = refusal(outcome.expect_err("the trigger's start is denied"));
-        assert_eq!(refusal.code, RefusalCode::WorkflowRunStartDenied);
-        assert!(
-            refusal
-                .detail
-                .is_some_and(|detail| detail.contains_key("errors"))
-        );
-        assert_eq!(fixture.count("SELECT COUNT(*) FROM workflow_runs"), 0);
-        assert_eq!(fixture.count("SELECT COUNT(*) FROM session_events"), 0);
-        assert_eq!(runs_folders(&fixture.data_folder()), Vec::<PathBuf>::new());
-    }
-}
-
-/// A start that is written, by where it works and how large its input is.
-#[derive(Clone, Copy, Debug)]
-enum WrittenStart {
-    /// A trigger's start joining a chain, in a session with no folder, its trigger declaring an
-    /// optional input with a default and the start giving none.
-    TriggerJoiningAChain,
-    /// A person's start in a project session, given an input above the cap, its version holding a
-    /// step that needs a project's repository.
-    ManualWithALargeInput,
-}
-
-/// Mutations: a member left off the started event; a declared input's default dropped; the run's
-/// own folder named without its id, or not made; a large input carried inline (its event refused,
-/// or no artifact); the folder made for a session that has one; the row's start and the event's
-/// instant read from the clock apart (killed when the two readings fall in different milliseconds);
-/// a step that needs a repository refused in a project session; the creation's execution context
-/// left `None` (no row), or written at another instant than the run's start.
-#[rstest]
-#[case::a_trigger_joining_a_chain(WrittenStart::TriggerJoiningAChain)]
-#[case::a_manual_start_with_a_large_input(WrittenStart::ManualWithALargeInput)]
-#[tokio::test]
-async fn a_started_run_records_its_trigger_chain_and_input_and_works_in_its_folder(
-    #[case] case: WrittenStart,
-) {
-    match case {
-        WrittenStart::TriggerJoiningAChain => {
-            let declared = json!([{ "type": "string", "name": "branch", "default": "main" }]);
-            let fixture = Fixture::new(
-                &body(Some(declared), &json!([])),
-                TestSession::WithoutFolder,
-                WorkflowChainAskAfterRuns::new(25),
-            )
-            .await;
-            fixture.store_chain_root(1);
-
-            let run = started(
-                fixture
-                    .starter
-                    .start(start(
-                        WorkflowStartArrival::Trigger,
-                        joins_root(),
-                        Vec::new(),
-                    ))
-                    .await,
-            );
-
-            let (payload, occurred_at, started_at) = fixture.started_record(run.scope.run_id);
-            assert_eq!(
-                payload["trigger"],
-                json!({ "kind": "trigger.schedule", "nodeId": "start" })
-            );
-            assert_eq!(
-                payload["chain"],
-                json!({ "kind": "joins", "chainRootRunId": ROOT_RUN_ID, "isFromError": true })
-            );
-            assert_eq!(
-                payload["inputRef"],
-                json!({ "kind": "inline", "items": [{ "json": { "branch": "main" } }] })
-            );
-            assert_eq!(started_at, occurred_at);
-            let own_folder = fixture
-                .data_folder()
-                .join("workflows")
-                .join(DEFINITION_ID)
-                .join("runs")
-                .join(run.scope.run_id.text().as_str());
-            assert_eq!(run.scope.working_folder, own_folder);
-            assert!(own_folder.is_dir());
-            assert_eq!(entries(&own_folder), Vec::<PathBuf>::new());
-            assert_eq!(fixture.payloads.writes(), Vec::new());
-        }
-        WrittenStart::ManualWithALargeInput => {
-            let fixture = Fixture::new(
-                &body(None, &json!([git_node()])),
-                TestSession::Project,
-                None,
-            )
-            .await;
-            let large = item(json!({ "note": "x".repeat(70 * 1024) }));
-
-            let run = started(
-                fixture
-                    .starter
-                    .start(start(
-                        WorkflowStartArrival::Person,
-                        WorkflowRunChainPlace::Starts {},
-                        vec![large],
-                    ))
-                    .await,
-            );
-
-            let kept = fixture.payloads.writes();
-            assert_eq!(kept.len(), 1);
-            assert_eq!(
-                (kept[0].session_id, &kept[0].step, kept[0].item_count),
-                (
-                    session_id(),
-                    &WorkflowStepKey {
-                        workflow_run_id: run.scope.run_id,
-                        node_id: WorkflowNodeId::new("start".to_owned()).expect("a node id"),
-                        attempt: SafeInt::new(1).expect("a first attempt"),
-                        execution_index: SafeInt::ZERO,
-                    },
-                    1
-                )
-            );
-            let artifact = WorkflowPayloadRef::Artifact {
-                artifact_id: kept[0].artifact_id,
-                size_bytes: SafeInt::new(
-                    u64::try_from(kept[0].bytes.len()).expect("a length fits in 64 bits"),
-                )
-                .expect("the payload holds bytes"),
-                item_count: SafeInt::new(1).expect("one item"),
-            };
-            assert_eq!(
-                run.trigger.as_ref().map(|trigger| &trigger.input_ref),
-                Some(&artifact)
-            );
-            let (payload, occurred_at, started_at) = fixture.started_record(run.scope.run_id);
-            assert_eq!(
-                payload["inputRef"],
-                serde_json::to_value(&artifact).expect("a payload ref writes as JSON")
-            );
-            assert_eq!(started_at, occurred_at);
-            assert_eq!(run.scope.working_folder, fixture.roots.repository);
-            assert!(!fixture.data_folder().join("workflows").exists());
-            let workspace_id: String = fixture
-                .rows
-                .query_row(
-                    "SELECT id FROM workspaces WHERE session_id = ?1",
-                    [TEST_SESSION_ID],
-                    |row| row.get(0),
-                )
-                .expect("the session's workspace is stored");
-            assert_eq!(
-                fixture.execution_context(run.scope.run_id),
-                Some((
-                    workspace_id,
-                    fixture.roots.repository.to_string_lossy().into_owned(),
-                    started_at,
-                    None
-                ))
-            );
-        }
-    }
 }

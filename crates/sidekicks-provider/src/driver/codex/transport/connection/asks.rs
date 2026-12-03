@@ -68,6 +68,14 @@ struct OutboundError<'message> {
     error: &'message Value,
 }
 
+/// A held ask whose answer is being sent: once sent the ask is let go of, otherwise it stays
+/// held for another answer.
+struct AnsweringHeldRequest<'connection> {
+    shared: &'connection ConnectionShared,
+    request_id: &'connection str,
+    is_sent: bool,
+}
+
 impl CodexAppServerConnection {
     /// Answers an ask held for the person with `answer`, in the asking method's own shape. Fails
     /// with `CodexError::Transport` when no ask is held under `request_id` or another answer to it
@@ -146,24 +154,6 @@ impl CodexAppServerConnection {
                 thread_id: Some(thread_id.to_owned()),
             })
             .collect()
-    }
-}
-
-/// A held ask whose answer is being sent: once sent the ask is let go of, otherwise it stays
-/// held for another answer.
-struct AnsweringHeldRequest<'connection> {
-    shared: &'connection ConnectionShared,
-    request_id: &'connection str,
-    is_sent: bool,
-}
-
-impl Drop for AnsweringHeldRequest<'_> {
-    fn drop(&mut self) {
-        let mut state = self.shared.lock_state();
-        state.answering.remove(self.request_id);
-        if self.is_sent {
-            state.held.remove(self.request_id);
-        }
     }
 }
 
@@ -262,8 +252,9 @@ impl ConnectionShared {
             }
             Some(decision) => match decision.await {
                 Ok(CodexServerRequestDecision::Held { on_held }) => {
-                    self.hold_request(request_id, HeldServerRequest { id, method, params });
-                    if let Some(on_held) = on_held {
+                    if self.hold_request(request_id, HeldServerRequest { id, method, params })
+                        && let Some(on_held) = on_held
+                    {
                         on_held();
                     }
                     return;
@@ -286,18 +277,18 @@ impl ConnectionShared {
         }
     }
 
-    // Holds an ask for the person. A connection that closed while the ask was handed on reports
-    // it let go of at once, so its card is withdrawn like the others; `on_held` then never runs,
-    // since nothing holds it.
-    fn hold_request(&self, request_id: String, held: HeldServerRequest) {
+    // Holds an ask for the person and answers whether the connection accepted it. A connection
+    // that already closed reports the ask let go of at once, so its card is withdrawn.
+    fn hold_request(&self, request_id: String, held: HeldServerRequest) -> bool {
         let mut state = self.lock_state();
         if state.close_reason.is_none() {
             state.held.insert(request_id, held);
-            return;
+            return true;
         }
         drop(state);
         self.events
             .held_requests_dropped(vec![read_dropped_request(request_id, &held)]);
+        false
     }
 
     // Sends one answer within the largest message the service takes, measured on its encoded
@@ -339,6 +330,16 @@ pub(super) fn read_dropped_request(
         request_id,
         ask_kind: held.method.classify_ask(&held.params),
         thread_id: thread_id.filter(|thread_id| !thread_id.is_empty()),
+    }
+}
+
+impl Drop for AnsweringHeldRequest<'_> {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock_state();
+        state.answering.remove(self.request_id);
+        if self.is_sent {
+            state.held.remove(self.request_id);
+        }
     }
 }
 

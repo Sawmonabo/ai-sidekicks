@@ -33,9 +33,6 @@ use sidekicks_shell::paste::ShellPastePart;
 use sidekicks_shell::table::ShellTable;
 use sidekicks_shell::write::{AdmittedShellWrite, ShellWriteInput};
 
-#[cfg(test)]
-mod tests;
-
 /// A write's step before any wait: admitted on its shell, or refused once its refusal is read.
 enum WriteStep {
     Admitted(AdmittedShellWrite),
@@ -194,17 +191,6 @@ pub(crate) fn register_terminal_write(
     )
 }
 
-/// The connection a call of `M` came on, with its calling device; a connection carrying no device
-/// is a fault in the daemon.
-fn calling_connection<M: Method>(
-    context: &HandlerContext,
-) -> Result<ShellConnection, HandlerError> {
-    Ok(ShellConnection {
-        device_id: context.calling_device(M::DESCRIPTOR.method)?,
-        transport_id: context.transport_id,
-    })
-}
-
 /// The write's step before any wait: finds its shell and admits it there.
 fn admit_write(
     lookup: &ShellInputLookup,
@@ -251,3 +237,17 @@ fn admit_write(
         Err(refusal) => Ok(WriteStep::Refused(refusal)),
     }
 }
+
+/// The connection a call of `M` came on, with its calling device; a connection carrying no device
+/// is a fault in the daemon.
+fn calling_connection<M: Method>(
+    context: &HandlerContext,
+) -> Result<ShellConnection, HandlerError> {
+    Ok(ShellConnection {
+        device_id: context.calling_device(M::DESCRIPTOR.method)?,
+        transport_id: context.transport_id,
+    })
+}
+
+#[cfg(test)]
+mod tests;

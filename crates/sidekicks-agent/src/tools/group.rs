@@ -14,6 +14,14 @@ use sidekicks_contracts::wire::attachment::check_received;
 use crate::tools::gate::CallbackToolGate;
 use crate::tools::session::{self, ToolDescription, ask, remind, send, start, wait};
 
+/// The session tools whose calls wait on another session, so a cancel stops them.
+const CANCELABLE_SESSION_TOOLS: &[&str] = &[
+    send::DESCRIPTION.name,
+    start::DESCRIPTION.name,
+    ask::DESCRIPTION.name,
+    wait::DESCRIPTION.name,
+];
+
 /// One of the daemon's own agent tools: what the model reads about it, how it is gated, and its
 /// arguments as a listing shows them and as a call's are checked.
 #[derive(Clone, Copy, Debug)]
@@ -29,6 +37,26 @@ pub struct AgentTool {
     pub received_fault: fn(&JsonObject) -> Result<Option<String>, ReceivedCheckError>,
 }
 
+/// When a provider loads a group's tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolGroupLoading {
+    /// In the model's tool listing from the start.
+    UpFront,
+    /// Held back until the model searches for them.
+    Deferred,
+}
+
+/// A group of agent tools a session is offered together.
+#[derive(Clone, Debug)]
+pub struct AgentToolGroup {
+    /// The group's tools, in listing order.
+    pub tools: Vec<AgentTool>,
+    /// When the provider loads them.
+    pub loading: ToolGroupLoading,
+    /// The names of the tools whose calls a cancel can stop.
+    cancelable: &'static [&'static str],
+}
+
 impl AgentTool {
     /// The tool described by `description` and gated by `gate`, whose arguments are a `T`.
     pub const fn of<T: JsonSchema + DeserializeOwned + Validate<Context = ()> + 'static>(
@@ -41,6 +69,29 @@ impl AgentTool {
             listed_schema: listed_schema_for::<T>,
             received_fault: received_fault::<T>,
         }
+    }
+}
+impl AgentToolGroup {
+    /// The session tools, loaded up front. `own_wake_up_tool` is the provider's own tool for
+    /// waking itself later, as its descriptor names it; a provider with one is not offered
+    /// `session_remind`.
+    pub fn session(own_wake_up_tool: Option<&str>) -> Self {
+        let tools = session::TOOLS
+            .into_iter()
+            .filter(|tool| {
+                own_wake_up_tool.is_none() || tool.description.name != remind::DESCRIPTION.name
+            })
+            .collect();
+        Self {
+            tools,
+            loading: ToolGroupLoading::UpFront,
+            cancelable: CANCELABLE_SESSION_TOOLS,
+        }
+    }
+
+    /// Whether a cancel can stop a call to `tool_name`.
+    pub fn can_cancel(&self, tool_name: &str) -> bool {
+        self.cancelable.contains(&tool_name)
     }
 }
 
@@ -69,56 +120,4 @@ where
             format!("{field}: {}", issue.message)
         }
     }))
-}
-
-/// When a provider loads a group's tools.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToolGroupLoading {
-    /// In the model's tool listing from the start.
-    UpFront,
-    /// Held back until the model searches for them.
-    Deferred,
-}
-
-/// The session tools whose calls wait on another session, so a cancel stops them.
-const CANCELABLE_SESSION_TOOLS: &[&str] = &[
-    send::DESCRIPTION.name,
-    start::DESCRIPTION.name,
-    ask::DESCRIPTION.name,
-    wait::DESCRIPTION.name,
-];
-
-/// A group of agent tools a session is offered together.
-#[derive(Clone, Debug)]
-pub struct AgentToolGroup {
-    /// The group's tools, in listing order.
-    pub tools: Vec<AgentTool>,
-    /// When the provider loads them.
-    pub loading: ToolGroupLoading,
-    /// The names of the tools whose calls a cancel can stop.
-    cancelable: &'static [&'static str],
-}
-
-impl AgentToolGroup {
-    /// The session tools, loaded up front. `own_wake_up_tool` is the provider's own tool for
-    /// waking itself later, as its descriptor names it; a provider with one is not offered
-    /// `session_remind`.
-    pub fn session(own_wake_up_tool: Option<&str>) -> Self {
-        let tools = session::TOOLS
-            .into_iter()
-            .filter(|tool| {
-                own_wake_up_tool.is_none() || tool.description.name != remind::DESCRIPTION.name
-            })
-            .collect();
-        Self {
-            tools,
-            loading: ToolGroupLoading::UpFront,
-            cancelable: CANCELABLE_SESSION_TOOLS,
-        }
-    }
-
-    /// Whether a cancel can stop a call to `tool_name`.
-    pub fn can_cancel(&self, tool_name: &str) -> bool {
-        self.cancelable.contains(&tool_name)
-    }
 }

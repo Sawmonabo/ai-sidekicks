@@ -47,6 +47,9 @@ pub struct ShellStartConfirmation {
     pub(crate) shell_end: Option<OwnedFd>,
 }
 
+/// The daemon's writer of one shell's launch frame, after its start's confirmation.
+pub struct ShellLaunchWriter(tokio::net::UnixStream);
+
 impl ShellStartConfirmation {
     /// Opens the pair for the next shell's start. Runs on the daemon's spawner thread, which
     /// starts every child the daemon starts, right before the shell's start; the shell's end stays
@@ -105,9 +108,6 @@ impl ShellStartConfirmation {
         Ok(ShellLaunchWriter(tokio::net::UnixStream::from_std(end)?))
     }
 }
-
-/// The daemon's writer of one shell's launch frame, after its start's confirmation.
-pub struct ShellLaunchWriter(tokio::net::UnixStream);
 
 impl ShellLaunchWriter {
     /// Writes the launch frame `frame` for the `shell` mode to read. Fails with the system's error,

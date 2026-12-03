@@ -51,18 +51,6 @@ pub(crate) async fn reopen_codex_helper(
     })
 }
 
-// The model a `thread/resume` reply names.
-fn read_resumed_model(reply: &RawValue) -> Option<String> {
-    #[derive(Deserialize)]
-    struct ResumeModel {
-        model: Option<Box<RawValue>>,
-    }
-    read_codex_object::<ResumeModel>(reply.get())?
-        .model
-        .as_deref()
-        .and_then(read_codex_given_text)
-}
-
 /// Reopens the helper `thread_id` as [`reopen_codex_helper`] does, under the session's memory
 /// switch `auto_memory`, which a helper the service loads again starts under, registered on
 /// `service` as session `session_id`'s first, since Codex sends a reopened helper's waiting asks
@@ -175,4 +163,16 @@ pub(crate) fn order_parents_first<T>(
         waiting = held;
     }
     ordered
+}
+
+// The model a `thread/resume` reply names.
+fn read_resumed_model(reply: &RawValue) -> Option<String> {
+    #[derive(Deserialize)]
+    struct ResumeModel {
+        model: Option<Box<RawValue>>,
+    }
+    read_codex_object::<ResumeModel>(reply.get())?
+        .model
+        .as_deref()
+        .and_then(read_codex_given_text)
 }

@@ -66,33 +66,6 @@ pub(crate) enum SystemServiceKeptCause {
     },
 }
 
-impl SystemServiceKeptCause {
-    /// The exit code the cause ends the run with: 77 for the password not given, 70 for a
-    /// removal macOS failed.
-    pub(crate) const fn exit_code(&self) -> ExitCode {
-        match self {
-            Self::PasswordNotGiven => ExitCode::NoPermission,
-            Self::NotRemoved { .. } => ExitCode::Software,
-        }
-    }
-}
-
-impl fmt::Display for SystemServiceKeptCause {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::PasswordNotGiven => formatter.write_str(
-                "The background service still runs while you are logged out: the administrator \
-                 password was not given.",
-            ),
-            Self::NotRemoved { message } => write!(
-                formatter,
-                "The background service could not be fully removed: {message}. Check it with \
-                 sidekicks daemon status."
-            ),
-        }
-    }
-}
-
 /// The steps the system service's uninstall takes beside the install's, behind one trait so a
 /// test can answer for the service manager and the daemon's program.
 pub(crate) trait LoggedOutServiceUninstall: LoggedOutServiceRegistration {
@@ -123,45 +96,6 @@ pub(crate) trait LoggedOutServiceUninstall: LoggedOutServiceRegistration {
     /// take it; a service not running is already stopped. Fails with `ClientError::Canceled` after
     /// a Ctrl-C on `ctrl_c`, and as the stop fails.
     async fn end_running_service(&self, ctrl_c: &mut CtrlCListener) -> anyhow::Result<()>;
-}
-
-impl LoggedOutServiceUninstall for ServiceRegistration {
-    fn has_screen_session(&self) -> Result<bool, ServiceRegistrationError> {
-        ServiceRegistration::has_screen_session(self)
-    }
-
-    async fn uninstall_system_service(
-        &self,
-        spawner: &Spawner,
-    ) -> Result<(), ServiceRegistrationError> {
-        ServiceRegistration::uninstall_system_service(self, spawner).await
-    }
-
-    fn account_command(&self, program: &Path) -> Result<Command, ServiceRegistrationError> {
-        ServiceRegistration::account_command(self, program)
-    }
-
-    async fn run_daemon_mode(
-        &self,
-        program: &Path,
-        arguments: Vec<OsString>,
-    ) -> anyhow::Result<()> {
-        run_offline_mode(program, arguments).await
-    }
-
-    async fn flush_running_service(&self, ctrl_c: &mut CtrlCListener) -> anyhow::Result<()> {
-        flush_running_daemon(ctrl_c).await
-    }
-
-    async fn end_running_service(&self, ctrl_c: &mut CtrlCListener) -> anyhow::Result<()> {
-        end_running_daemon(
-            DaemonEndingVerb::Stop,
-            "could not stop the background service before moving the secrets back",
-            ctrl_c,
-        )
-        .await?;
-        Ok(())
-    }
 }
 
 /// Removes this account's system service through `registration`, the login agent's `owner` read
@@ -404,6 +338,72 @@ fn read_keychain_refusal(failure: anyhow::Error) -> anyhow::Error {
         .downcast::<ClientError>()
         .expect("the failure was read as the client's error");
     CommandFailure::SecretsKeychainLocked(Some(refusal)).into()
+}
+
+impl SystemServiceKeptCause {
+    /// The exit code the cause ends the run with: 77 for the password not given, 70 for a
+    /// removal macOS failed.
+    pub(crate) const fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::PasswordNotGiven => ExitCode::NoPermission,
+            Self::NotRemoved { .. } => ExitCode::Software,
+        }
+    }
+}
+
+impl fmt::Display for SystemServiceKeptCause {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PasswordNotGiven => formatter.write_str(
+                "The background service still runs while you are logged out: the administrator \
+                 password was not given.",
+            ),
+            Self::NotRemoved { message } => write!(
+                formatter,
+                "The background service could not be fully removed: {message}. Check it with \
+                 sidekicks daemon status."
+            ),
+        }
+    }
+}
+
+impl LoggedOutServiceUninstall for ServiceRegistration {
+    fn has_screen_session(&self) -> Result<bool, ServiceRegistrationError> {
+        ServiceRegistration::has_screen_session(self)
+    }
+
+    async fn uninstall_system_service(
+        &self,
+        spawner: &Spawner,
+    ) -> Result<(), ServiceRegistrationError> {
+        ServiceRegistration::uninstall_system_service(self, spawner).await
+    }
+
+    fn account_command(&self, program: &Path) -> Result<Command, ServiceRegistrationError> {
+        ServiceRegistration::account_command(self, program)
+    }
+
+    async fn run_daemon_mode(
+        &self,
+        program: &Path,
+        arguments: Vec<OsString>,
+    ) -> anyhow::Result<()> {
+        run_offline_mode(program, arguments).await
+    }
+
+    async fn flush_running_service(&self, ctrl_c: &mut CtrlCListener) -> anyhow::Result<()> {
+        flush_running_daemon(ctrl_c).await
+    }
+
+    async fn end_running_service(&self, ctrl_c: &mut CtrlCListener) -> anyhow::Result<()> {
+        end_running_daemon(
+            DaemonEndingVerb::Stop,
+            "could not stop the background service before moving the secrets back",
+            ctrl_c,
+        )
+        .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

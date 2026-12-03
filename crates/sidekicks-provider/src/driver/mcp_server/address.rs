@@ -27,12 +27,6 @@ pub(crate) struct ServerAddressReading {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ServerAddressIdentity(String);
 
-impl fmt::Debug for ServerAddressIdentity {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("ServerAddressIdentity(..)")
-    }
-}
-
 /// Reads `address`, a remote server's address as a config writes it, into its stripped form and
 /// its folded identity. An address that does not parse is scrubbed as text and gets no identity.
 pub(crate) fn read_server_address(address: &str) -> ServerAddressReading {
@@ -66,6 +60,23 @@ pub fn fold_server_address(address: &McpServerAddress) -> String {
     )
 }
 
+/// Whether `written`, a remote server's address as a config or a saved sign-in writes it, names
+/// the server at `address`: both fold to one identity. An address that does not parse names no
+/// server, so two such addresses never match.
+pub(crate) fn names_server_at(written: &str, address: &McpServerAddress) -> bool {
+    read_server_address(written)
+        .identity
+        .is_some_and(|identity| {
+            read_server_address(address.as_str()).identity.as_ref() == Some(&identity)
+        })
+}
+
+impl fmt::Debug for ServerAddressIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ServerAddressIdentity(..)")
+    }
+}
+
 // The fold of a parsed address, which already folds the case of a web scheme and host and drops a
 // default port.
 fn fold_parsed_address(url: &Url) -> String {
@@ -77,17 +88,6 @@ fn fold_parsed_address(url: &Url) -> String {
         folded.push_str(query);
     }
     folded
-}
-
-/// Whether `written`, a remote server's address as a config or a saved sign-in writes it, names
-/// the server at `address`: both fold to one identity. An address that does not parse names no
-/// server, so two such addresses never match.
-pub(crate) fn names_server_at(written: &str, address: &McpServerAddress) -> bool {
-    read_server_address(written)
-        .identity
-        .is_some_and(|identity| {
-            read_server_address(address.as_str()).identity.as_ref() == Some(&identity)
-        })
 }
 
 // `address`, which parses as a web address with a host, as the config writes it with its user name,

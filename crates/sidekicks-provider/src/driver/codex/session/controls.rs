@@ -22,9 +22,9 @@ use crate::driver::codex::session::fork::config_change::CodexConfigForks;
 use crate::driver::codex::session::inbound::CodexSessionCall;
 use crate::driver::codex::session::slots::CodexSessionSlots;
 use crate::driver::codex::session::state::CodexSessionRecord;
-use crate::driver::codex::thread::settings::memories::compose_codex_bare_thread_resume_with_memory_switch;
 use crate::driver::codex::thread::settings::{
     CodexThreadSettingsUpdateParams, compose_codex_collaboration_mode, compose_codex_level_config,
+    memories::compose_codex_bare_thread_resume_with_memory_switch,
 };
 use crate::driver::codex::thread::view::THREAD_RESUME_METHOD;
 use crate::driver::codex::transport::connection::{CodexAppServerConnection, read_codex_object};
@@ -33,6 +33,24 @@ use crate::driver::session_control::UpdatePermissionLevelParams;
 
 const THREAD_SETTINGS_UPDATE_METHOD: &str = "thread/settings/update";
 const APPROVE_GUARDIAN_DENIED_ACTION_METHOD: &str = "thread/approveGuardianDeniedAction";
+
+// The members of a `thread/settings/updated` the effort's read reads.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsUpdatedFrame {
+    thread_id: Option<String>,
+    thread_settings: Option<EffortSettings>,
+}
+
+#[derive(Deserialize)]
+struct EffortSettings {
+    effort: Option<String>,
+}
+
+/// Sends `Allow once` on the blocks Codex's reviewer made.
+pub(crate) struct CodexSessionControls {
+    slots: Arc<CodexSessionSlots>,
+}
 
 /// Moves the conversation `thread_id` to `mode` from its next turn, as Codex's own collaboration
 /// mode on `model` at `reasoning_effort`, with the mode's built-in instructions; the level and its
@@ -140,24 +158,6 @@ pub(crate) fn observe_codex_reasoning_effort(
         return;
     };
     record.reasoning_effort = settings.effort.filter(|effort| !effort.is_empty());
-}
-
-// The members of a `thread/settings/updated` the effort's read reads.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SettingsUpdatedFrame {
-    thread_id: Option<String>,
-    thread_settings: Option<EffortSettings>,
-}
-
-#[derive(Deserialize)]
-struct EffortSettings {
-    effort: Option<String>,
-}
-
-/// Sends `Allow once` on the blocks Codex's reviewer made.
-pub(crate) struct CodexSessionControls {
-    slots: Arc<CodexSessionSlots>,
 }
 
 impl CodexSessionControls {

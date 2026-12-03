@@ -20,10 +20,20 @@ pub struct KeyedReadWriteLock<Key> {
     locks: KeyHandles<Key, RwLock<()>>,
 }
 
-impl<Key: Eq + Hash + Clone> Default for KeyedReadWriteLock<Key> {
-    fn default() -> Self {
-        Self::new()
-    }
+/// One reader's shared hold on one key of a [`KeyedReadWriteLock`]: dropping it ends the hold and
+/// removes the key's lock once no one else holds or waits on it.
+pub struct KeyReadHold<'lock, Key: Eq + Hash + Clone> {
+    // Declared before `_handle`, so the guard drops first.
+    _guard: OwnedRwLockReadGuard<()>,
+    _handle: KeyHandle<'lock, Key, RwLock<()>>,
+}
+
+/// The one writer's hold on one key of a [`KeyedReadWriteLock`]: dropping it ends the hold, lets
+/// the callers waiting behind it in, and removes the key's lock once no one holds or waits on it.
+pub struct KeyWriteHold<'lock, Key: Eq + Hash + Clone> {
+    // Declared before `_handle`, so the guard drops first.
+    _guard: OwnedRwLockWriteGuard<()>,
+    _handle: KeyHandle<'lock, Key, RwLock<()>>,
 }
 
 impl<Key: Eq + Hash + Clone> KeyedReadWriteLock<Key> {
@@ -75,20 +85,10 @@ impl<Key: Eq + Hash + Clone> KeyedReadWriteLock<Key> {
     }
 }
 
-/// One reader's shared hold on one key of a [`KeyedReadWriteLock`]: dropping it ends the hold and
-/// removes the key's lock once no one else holds or waits on it.
-pub struct KeyReadHold<'lock, Key: Eq + Hash + Clone> {
-    // Declared before `_handle`, so the guard drops first.
-    _guard: OwnedRwLockReadGuard<()>,
-    _handle: KeyHandle<'lock, Key, RwLock<()>>,
-}
-
-/// The one writer's hold on one key of a [`KeyedReadWriteLock`]: dropping it ends the hold, lets
-/// the callers waiting behind it in, and removes the key's lock once no one holds or waits on it.
-pub struct KeyWriteHold<'lock, Key: Eq + Hash + Clone> {
-    // Declared before `_handle`, so the guard drops first.
-    _guard: OwnedRwLockWriteGuard<()>,
-    _handle: KeyHandle<'lock, Key, RwLock<()>>,
+impl<Key: Eq + Hash + Clone> Default for KeyedReadWriteLock<Key> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(test)]

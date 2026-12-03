@@ -73,20 +73,6 @@ impl CodexDriver {
     }
 }
 
-// The change a tool call makes to the task list, as `CodexDriver::task_list_change` answers it.
-fn read_codex_task_list_change(call: &ToolCallRecord<'_>) -> Option<TaskListChange> {
-    if call.tool_name != CODEX_PLAN_TOOL_NAME {
-        return None;
-    }
-    let is_failed = call.result.is_some() && !call.is_success;
-    let plan = call.input.and_then(|input| input.get("plan"));
-    Some(
-        plan.filter(|_| !is_failed)
-            .and_then(read_codex_plan)
-            .map_or(TaskListChange::Nothing, TaskListChange::Reseeded),
-    )
-}
-
 /// Folds a `turn/plan/updated` of a live turn of the session's own conversation into the turn's
 /// task list, handing the whole list on in `dispatch` when it changed.
 pub(crate) fn deliver_codex_plan_update(
@@ -124,6 +110,20 @@ pub(crate) fn deliver_codex_plan_update(
             tasks,
         });
     }
+}
+
+// The change a tool call makes to the task list, as `CodexDriver::task_list_change` answers it.
+fn read_codex_task_list_change(call: &ToolCallRecord<'_>) -> Option<TaskListChange> {
+    if call.tool_name != CODEX_PLAN_TOOL_NAME {
+        return None;
+    }
+    let is_failed = call.result.is_some() && !call.is_success;
+    let plan = call.input.and_then(|input| input.get("plan"));
+    Some(
+        plan.filter(|_| !is_failed)
+            .and_then(read_codex_plan)
+            .map_or(TaskListChange::Nothing, TaskListChange::Reseeded),
+    )
 }
 
 // A plan as Codex sends it, `[{step, status}]`, read as the whole list it sets; an entry with no

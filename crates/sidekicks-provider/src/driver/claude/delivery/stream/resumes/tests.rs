@@ -8,40 +8,6 @@ use crate::driver::claude::session::scripted::{
     SCRIPTED_PROVIDER_SESSION_ID, ScriptedSession, settle,
 };
 
-// An assistant frame of the helper `agent_id`'s own, holding only text.
-fn helper_text(message_id: &str, agent_id: &str) -> Value {
-    json!({
-        "type": "assistant",
-        "session_id": SCRIPTED_PROVIDER_SESSION_ID,
-        "agent_id": agent_id,
-        "message": {
-            "id": message_id,
-            "role": "assistant",
-            "content": [{"type": "text", "text": "Working"}],
-        },
-    })
-}
-
-// Each parent correction as (the child run it moves, the run it moves it beneath), in order.
-fn corrections(session: &ScriptedSession) -> Vec<(Option<RunId>, Option<RunId>)> {
-    session
-        .engine
-        .deliveries()
-        .iter()
-        .filter(|delivery| delivery.kind == "childRunParentCorrected")
-        .map(|delivery| (delivery.run_id, delivery.parent_run_id))
-        .collect()
-}
-
-// Each start of the helper `agent_id` as (the run it went beneath, the call it named), in order.
-fn starts_of(session: &ScriptedSession, agent_id: &str) -> Vec<(Option<RunId>, Option<String>)> {
-    child_runs(&session.engine.deliveries())
-        .into_iter()
-        .filter(|read| read.helper == agent_id)
-        .map(|read| (read.parent_run_id, read.start_call))
-        .collect()
-}
-
 // A resume read before the `SendMessage` call it names waits: the call, landing first, hangs it
 // under the calling helper's run with no correction; the helper's own frame, landing first, hangs
 // it under the lead, and the call then moves its child run under the caller's run exactly once,
@@ -118,4 +84,38 @@ async fn a_resume_before_its_call_waits_for_the_call_or_the_helpers_next_frame()
             ][..]
         )
     );
+}
+
+// An assistant frame of the helper `agent_id`'s own, holding only text.
+fn helper_text(message_id: &str, agent_id: &str) -> Value {
+    json!({
+        "type": "assistant",
+        "session_id": SCRIPTED_PROVIDER_SESSION_ID,
+        "agent_id": agent_id,
+        "message": {
+            "id": message_id,
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Working"}],
+        },
+    })
+}
+
+// Each parent correction as (the child run it moves, the run it moves it beneath), in order.
+fn corrections(session: &ScriptedSession) -> Vec<(Option<RunId>, Option<RunId>)> {
+    session
+        .engine
+        .deliveries()
+        .iter()
+        .filter(|delivery| delivery.kind == "childRunParentCorrected")
+        .map(|delivery| (delivery.run_id, delivery.parent_run_id))
+        .collect()
+}
+
+// Each start of the helper `agent_id` as (the run it went beneath, the call it named), in order.
+fn starts_of(session: &ScriptedSession, agent_id: &str) -> Vec<(Option<RunId>, Option<String>)> {
+    child_runs(&session.engine.deliveries())
+        .into_iter()
+        .filter(|read| read.helper == agent_id)
+        .map(|read| (read.parent_run_id, read.start_call))
+        .collect()
 }

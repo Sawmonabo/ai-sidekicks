@@ -169,82 +169,41 @@ pub(crate) struct ExecutionRootServices {
     pub(crate) gate: Arc<ExecutionRootSetupGate>,
 }
 
-/// Builds the workspace lifecycle, the execution roots, the re-attach and the working-folder
-/// moves over one execution root service, and the run setup gate over all of them.
-pub(crate) fn build_execution_root_services(
-    start: ExecutionRootStart<'_>,
-) -> ExecutionRootServices {
-    let ExecutionRootStart {
-        reads,
-        writer,
-        event_log,
-        git,
-        repo,
-        creator,
-        setup,
-        live_run_folders,
-        checkout_lock,
-        project_list_feed,
-        data_folder,
-    } = start;
-    let workspaces = Arc::new(WorkspaceService::new(WorkspaceServiceDeps {
-        reads: Arc::clone(&reads),
-        events: Arc::clone(&repo.workspace_events),
-        resolver: RepoRootResolver::new(git.clone()),
-        writer: Arc::clone(&writer),
-        occupancy: repo.occupancy.clone(),
-    }));
-    let execution_roots = Arc::new(ExecutionRootService::new(ExecutionRootServiceDeps {
-        writer: Arc::clone(&writer),
-        reads: Arc::clone(&reads),
-        git: git.clone(),
-        workspaces: Arc::clone(&workspaces),
-        worktrees: Arc::clone(&repo.worktrees),
-        creator,
-        setup,
-    }));
-    let reattach = Arc::new(RepoMountReattachService::new(
-        RepoMountReattachServiceDeps {
-            writer: Arc::clone(&writer),
-            reads: Arc::clone(&reads),
-            workspaces: Arc::clone(&workspaces),
-            execution_roots: Arc::clone(&execution_roots),
-            events: Arc::clone(&repo.workspace_events),
-            worktree_events: Arc::clone(&repo.worktree_events),
-            resolver: RepoRootResolver::new(git.clone()),
-            holders: live_run_folders,
-            packing: Arc::clone(&repo.packing),
-            data_folder,
-            common_folder_columns: vec![CHECKPOINT_COMMON_FOLDER],
-            attach_notice: Arc::clone(repo.mounts.attach_notice()),
-            health: Arc::clone(&repo.mount_health),
-        },
-    ));
-    let session_working_folders = Arc::new(SessionWorkingFolders::new(SessionWorkingFoldersDeps {
-        reads: Arc::clone(&reads),
-        event_log,
-        writer: Arc::clone(&writer),
-        execution_roots: Arc::clone(&execution_roots),
-        worktree_events: Arc::clone(&repo.worktree_events),
-    }));
-    let gate = Arc::new(ExecutionRootSetupGate::new(ExecutionRootSetupGateDeps {
-        writer,
-        reads,
-        git,
-        workspaces: Arc::clone(&workspaces),
-        execution_roots: Arc::clone(&execution_roots),
-        reattach: Arc::clone(&reattach),
-        moves: Arc::clone(&session_working_folders) as _,
-        checkout_lock,
-        list_feed: project_list_feed,
-    }));
-    ExecutionRootServices {
-        workspaces,
-        execution_roots,
-        reattach,
-        session_working_folders,
-        gate,
-    }
+/// Requests the one worktree cleanup job. Requests made before a pass begins share it, one made
+/// while a pass runs schedules the next, and none is made once the stop has begun.
+#[derive(Clone)]
+pub(crate) struct WorktreeCleanupRequests {
+    shared: Arc<WorktreeCleanup>,
+}
+
+// What every request and the job's runs share.
+struct WorktreeCleanup {
+    scheduler: Arc<Scheduler>,
+    worktrees: Arc<WorktreeService>,
+    removal: Arc<WorktreeRemoval>,
+    setup: Arc<WorktreeSetupRunner>,
+    owners: Vec<Arc<dyn FolderProcessOwner>>,
+    // Set from a request until its pass begins.
+    is_requested: AtomicBool,
+    is_stopping: AtomicBool,
+    // The task that requests a pass on each wake of the machine.
+    wake_requests: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// The workspace services' work at the start and its end at the stop: the finishing of the creates
+/// and conversions a stop cut off, the carry of the moved mounts' captures, the worktree cleanup
+/// job's requests, and the kept worktrees' background reads.
+pub(crate) struct WorkspaceWork {
+    creation: Arc<SessionCreation>,
+    conversion: Arc<SessionConversion>,
+    reattach: Arc<RepoMountReattachService>,
+    // The carries the start held pending, until the start's background carry takes them.
+    moved_captures: Option<UncarriedCaptures>,
+    // Ends the carry of the captures an opener's ask made, at the stop.
+    carry_stop: CancellationToken,
+    cleanup: WorktreeCleanupRequests,
+    removed: Arc<RemovedWorktreeStore>,
+    start_tasks: Vec<(&'static str, JoinHandle<()>)>,
 }
 
 /// What the rest of the workspace services are built from.
@@ -337,6 +296,84 @@ pub(crate) struct WorkspaceServices {
     pub(crate) conversion: Arc<SessionConversion>,
     /// The start's and the stop's part of them.
     pub(crate) work: WorkspaceWork,
+}
+
+/// Builds the workspace lifecycle, the execution roots, the re-attach and the working-folder
+/// moves over one execution root service, and the run setup gate over all of them.
+pub(crate) fn build_execution_root_services(
+    start: ExecutionRootStart<'_>,
+) -> ExecutionRootServices {
+    let ExecutionRootStart {
+        reads,
+        writer,
+        event_log,
+        git,
+        repo,
+        creator,
+        setup,
+        live_run_folders,
+        checkout_lock,
+        project_list_feed,
+        data_folder,
+    } = start;
+    let workspaces = Arc::new(WorkspaceService::new(WorkspaceServiceDeps {
+        reads: Arc::clone(&reads),
+        events: Arc::clone(&repo.workspace_events),
+        resolver: RepoRootResolver::new(git.clone()),
+        writer: Arc::clone(&writer),
+        occupancy: repo.occupancy.clone(),
+    }));
+    let execution_roots = Arc::new(ExecutionRootService::new(ExecutionRootServiceDeps {
+        writer: Arc::clone(&writer),
+        reads: Arc::clone(&reads),
+        git: git.clone(),
+        workspaces: Arc::clone(&workspaces),
+        worktrees: Arc::clone(&repo.worktrees),
+        creator,
+        setup,
+    }));
+    let reattach = Arc::new(RepoMountReattachService::new(
+        RepoMountReattachServiceDeps {
+            writer: Arc::clone(&writer),
+            reads: Arc::clone(&reads),
+            workspaces: Arc::clone(&workspaces),
+            execution_roots: Arc::clone(&execution_roots),
+            events: Arc::clone(&repo.workspace_events),
+            worktree_events: Arc::clone(&repo.worktree_events),
+            resolver: RepoRootResolver::new(git.clone()),
+            holders: live_run_folders,
+            packing: Arc::clone(&repo.packing),
+            data_folder,
+            common_folder_columns: vec![CHECKPOINT_COMMON_FOLDER],
+            attach_notice: Arc::clone(repo.mounts.attach_notice()),
+            health: Arc::clone(&repo.mount_health),
+        },
+    ));
+    let session_working_folders = Arc::new(SessionWorkingFolders::new(SessionWorkingFoldersDeps {
+        reads: Arc::clone(&reads),
+        event_log,
+        writer: Arc::clone(&writer),
+        execution_roots: Arc::clone(&execution_roots),
+        worktree_events: Arc::clone(&repo.worktree_events),
+    }));
+    let gate = Arc::new(ExecutionRootSetupGate::new(ExecutionRootSetupGateDeps {
+        writer,
+        reads,
+        git,
+        workspaces: Arc::clone(&workspaces),
+        execution_roots: Arc::clone(&execution_roots),
+        reattach: Arc::clone(&reattach),
+        moves: Arc::clone(&session_working_folders) as _,
+        checkout_lock,
+        list_feed: project_list_feed,
+    }));
+    ExecutionRootServices {
+        workspaces,
+        execution_roots,
+        reattach,
+        session_working_folders,
+        gate,
+    }
 }
 
 /// Builds the kept worktrees' store and the removal, the switcher's status read, the folders'
@@ -454,27 +491,6 @@ pub(crate) fn build_workspace_services(start: WorkspaceServiceStart<'_>) -> Work
     }
 }
 
-/// Requests the one worktree cleanup job. Requests made before a pass begins share it, one made
-/// while a pass runs schedules the next, and none is made once the stop has begun.
-#[derive(Clone)]
-pub(crate) struct WorktreeCleanupRequests {
-    shared: Arc<WorktreeCleanup>,
-}
-
-// What every request and the job's runs share.
-struct WorktreeCleanup {
-    scheduler: Arc<Scheduler>,
-    worktrees: Arc<WorktreeService>,
-    removal: Arc<WorktreeRemoval>,
-    setup: Arc<WorktreeSetupRunner>,
-    owners: Vec<Arc<dyn FolderProcessOwner>>,
-    // Set from a request until its pass begins.
-    is_requested: AtomicBool,
-    is_stopping: AtomicBool,
-    // The task that requests a pass on each wake of the machine.
-    wake_requests: Mutex<Option<JoinHandle<()>>>,
-}
-
 impl WorktreeCleanupRequests {
     /// Schedules a cleanup pass unless one waits to begin or the stop has begun; a scheduler that
     /// refuses it is logged, and the next request schedules again.
@@ -589,22 +605,6 @@ impl WorktreeCleanup {
         );
         Ok(Some(workload))
     }
-}
-
-/// The workspace services' work at the start and its end at the stop: the finishing of the creates
-/// and conversions a stop cut off, the carry of the moved mounts' captures, the worktree cleanup
-/// job's requests, and the kept worktrees' background reads.
-pub(crate) struct WorkspaceWork {
-    creation: Arc<SessionCreation>,
-    conversion: Arc<SessionConversion>,
-    reattach: Arc<RepoMountReattachService>,
-    // The carries the start held pending, until the start's background carry takes them.
-    moved_captures: Option<UncarriedCaptures>,
-    // Ends the carry of the captures an opener's ask made, at the stop.
-    carry_stop: CancellationToken,
-    cleanup: WorktreeCleanupRequests,
-    removed: Arc<RemovedWorktreeStore>,
-    start_tasks: Vec<(&'static str, JoinHandle<()>)>,
 }
 
 impl WorkspaceWork {

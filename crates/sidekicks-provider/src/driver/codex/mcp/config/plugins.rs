@@ -23,10 +23,9 @@ use crate::driver::codex::mcp::config::server_entry::{
 use crate::driver::mcp_server::read::McpServerDeclaration;
 use crate::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use crate::inbound_json::decode_inbound_json;
+use agent_format::read_agent_format_servers;
 
 mod agent_format;
-
-use agent_format::read_agent_format_servers;
 
 // The folder of a Codex home that holds each installed plugin's versions.
 const PLUGIN_CACHE_FOLDER: [&str; 2] = ["plugins", "cache"];
@@ -66,6 +65,37 @@ pub(crate) struct CodexPluginServer {
     entry: Map<String, Value>,
     /// The folder of the plugin's version Codex runs, which a relative working folder names.
     plugin_root: PathBuf,
+}
+
+/// Why one plugin's servers could not be read. A file is named inside the plugin's folder, never
+/// by its full path, which may lie under the person's own folder.
+#[derive(Debug, thiserror::Error)]
+enum PluginFileReadError {
+    /// A file could not be read.
+    #[error("{} could not be read", file.display())]
+    Unreadable {
+        /// The file, inside the plugin's folder.
+        file: PathBuf,
+        /// The system's error.
+        #[source]
+        failure: io::Error,
+    },
+    /// A file is not JSON of the shape Codex reads.
+    #[error("{} is not a plugin manifest or MCP file Codex reads", file.display())]
+    Malformed {
+        /// The file, inside the plugin's folder.
+        file: PathBuf,
+        /// The parse error, where the file is not JSON at all.
+        #[source]
+        failure: Option<serde_json::Error>,
+    },
+}
+
+// The members of a plugin's manifest the read takes.
+#[derive(Deserialize)]
+struct CodexPluginManifest {
+    #[serde(default, rename = "mcpServers")]
+    mcp_servers: Option<Value>,
 }
 
 impl CodexPluginServer {
@@ -174,37 +204,6 @@ pub(crate) async fn read_plugin_server_entries(plugin_home: &Path) -> Vec<CodexP
         }
     }
     servers
-}
-
-/// Why one plugin's servers could not be read. A file is named inside the plugin's folder, never
-/// by its full path, which may lie under the person's own folder.
-#[derive(Debug, thiserror::Error)]
-enum PluginFileReadError {
-    /// A file could not be read.
-    #[error("{} could not be read", file.display())]
-    Unreadable {
-        /// The file, inside the plugin's folder.
-        file: PathBuf,
-        /// The system's error.
-        #[source]
-        failure: io::Error,
-    },
-    /// A file is not JSON of the shape Codex reads.
-    #[error("{} is not a plugin manifest or MCP file Codex reads", file.display())]
-    Malformed {
-        /// The file, inside the plugin's folder.
-        file: PathBuf,
-        /// The parse error, where the file is not JSON at all.
-        #[source]
-        failure: Option<serde_json::Error>,
-    },
-}
-
-// The members of a plugin's manifest the read takes.
-#[derive(Deserialize)]
-struct CodexPluginManifest {
-    #[serde(default, rename = "mcpServers")]
-    mcp_servers: Option<Value>,
 }
 
 // The servers of the plugin in `plugin_root`, which logs name by `plugin_key`, by name: none

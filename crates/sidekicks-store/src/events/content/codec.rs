@@ -38,6 +38,100 @@ const FRAME_TEXT_MAX_BYTES: usize = PAGE_MAX_BYTES;
 /// The longest zstd frame header, in bytes, which holds the frame's decoded size.
 const FRAME_HEADER_MAX_BYTES: usize = 18;
 
+/// The code a zstd call answers when it could not allocate.
+pub(in crate::events) const ZSTD_OUT_OF_MEMORY: usize =
+    (ZSTD_ErrorCode::ZSTD_error_memory_allocation as usize).wrapping_neg();
+
+/// Why a stored body does not read back as the text its payload describes: the row is damaged,
+/// unless zstd ran out of memory decoding it.
+#[derive(Debug, thiserror::Error)]
+pub enum BodyDecodeError {
+    /// The body decodes to another length than its payload states.
+    #[error("the stored body decodes to {decoded} bytes where its payload states {stated}")]
+    Length {
+        /// The length the payload states.
+        stated: u64,
+        /// The length it decodes to.
+        decoded: u64,
+    },
+    /// The body's payload states no length, which every compressed body and every sized read
+    /// needs.
+    #[error("the stored body's payload states no length")]
+    NoLength,
+    /// The bytes are not a zstd stream of frames that record their size, or a frame fails its
+    /// checksum.
+    #[error("the stored body is not a whole zstd stream")]
+    Stream(#[source] io::Error),
+    /// The decoded bytes are not UTF-8.
+    #[error("the stored body is not UTF-8")]
+    Utf8(#[source] FromUtf8Error),
+    /// zstd had no memory to make or feed a decoding context; the row is not at fault.
+    #[error("zstd ran out of memory decoding the stored body")]
+    OutOfMemory,
+}
+
+/// A stretch of a stored body's text, decoded alone.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DecodedStretch {
+    /// Where the stretch starts in the body, a character boundary at or before the asked start.
+    pub start: usize,
+    /// Its text, through the asked end or the body's end.
+    pub text: String,
+}
+
+// What a frame walk met that no whole frame of a stored body holds.
+#[derive(Clone, Copy)]
+enum StreamFault {
+    // zstd's own error code, from a header it could not read.
+    Zstd(usize),
+    // A frame whose header records no decoded size.
+    NoDecodedSize,
+    // A frame that decodes to more than a page of text, which no writer stores.
+    FrameOverPage,
+    // A frame whose stated size runs past the stored bytes.
+    FramePastEnd,
+}
+
+/// Why a stored body could not be read a frame at a time.
+#[derive(Debug, thiserror::Error)]
+pub enum BodyStreamError {
+    /// The body does not read back as the text its payload describes; the row is damaged.
+    #[error(transparent)]
+    Damaged(BodyDecodeError),
+    /// SQLite refused to open or read the stored column.
+    #[error("the stored body could not be read")]
+    Read(#[from] rusqlite::Error),
+    /// The reader refused a frame's text.
+    #[error("a stored body's text could not be written")]
+    Write(#[source] io::Error),
+    /// zstd had no memory to make or feed a decoding context; the row is not at fault.
+    #[error("zstd ran out of memory decoding the stored body")]
+    OutOfMemory,
+}
+
+/// Where a stored body sits before it is read: its row and what its payload states, read back by
+/// [`StoredBodyPlace::read`] from the columns `stored_body_place_sql` selects.
+#[derive(Clone, Debug)]
+pub struct StoredBodyPlace {
+    /// The `session_events` row whose `content_payload` holds it.
+    pub(crate) rowid: i64,
+    /// The encoding its payload names.
+    pub(crate) encoding: Option<ContentEncoding>,
+    /// The length its payload states.
+    pub content_length: Option<u64>,
+}
+
+/// The stored bytes, encoding and length at `index` and the two columns after it, as
+/// [`stored_body_columns_sql`] selects them.
+pub struct StoredBodyColumns {
+    /// The stored bytes, `None` for a row with no body.
+    pub stored: Option<Vec<u8>>,
+    /// The encoding its payload names.
+    pub(crate) encoding: Option<ContentEncoding>,
+    /// The length its payload states.
+    pub(crate) content_length: Option<u64>,
+}
+
 /// A body as the append path hands it to the writer: its whole text, which the writer stores as it
 /// is or compressed by its length. Only the append path makes one, so every stored body went
 /// through the encoding its payload names.
@@ -46,35 +140,12 @@ pub struct StoredBody {
     text: String,
 }
 
-impl StoredBody {
-    /// The body `text` will be stored as.
-    pub(in crate::events) fn new(text: String) -> Self {
-        Self { text }
-    }
-
-    /// The encoding its payload names: `zstd` from 1 KiB, none below.
-    pub(crate) fn encoding(&self) -> Option<ContentEncoding> {
-        (self.text.len() >= COMPRESSED_FROM_BYTES).then_some(ContentEncoding::Zstd)
-    }
-
-    /// Its UTF-8 length, the `contentLength` its payload states.
-    pub(crate) fn len(&self) -> usize {
-        self.text.len()
-    }
-}
-
 /// The writer thread's encoder: one zstd compressor and one output buffer, both reused for every
 /// body the thread stores.
 pub struct BodyEncoder {
     compressor: Compressor<'static>,
     frame: Vec<u8>,
     stream: Vec<u8>,
-}
-
-impl Default for BodyEncoder {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl BodyEncoder {
@@ -118,32 +189,27 @@ impl BodyEncoder {
     }
 }
 
-/// Why a stored body does not read back as the text its payload describes: the row is damaged,
-/// unless zstd ran out of memory decoding it.
-#[derive(Debug, thiserror::Error)]
-pub enum BodyDecodeError {
-    /// The body decodes to another length than its payload states.
-    #[error("the stored body decodes to {decoded} bytes where its payload states {stated}")]
-    Length {
-        /// The length the payload states.
-        stated: u64,
-        /// The length it decodes to.
-        decoded: u64,
-    },
-    /// The body's payload states no length, which every compressed body and every sized read
-    /// needs.
-    #[error("the stored body's payload states no length")]
-    NoLength,
-    /// The bytes are not a zstd stream of frames that record their size, or a frame fails its
-    /// checksum.
-    #[error("the stored body is not a whole zstd stream")]
-    Stream(#[source] io::Error),
-    /// The decoded bytes are not UTF-8.
-    #[error("the stored body is not UTF-8")]
-    Utf8(#[source] FromUtf8Error),
-    /// zstd had no memory to make or feed a decoding context; the row is not at fault.
-    #[error("zstd ran out of memory decoding the stored body")]
-    OutOfMemory,
+impl StoredBody {
+    /// The body `text` will be stored as.
+    pub(in crate::events) fn new(text: String) -> Self {
+        Self { text }
+    }
+
+    /// The encoding its payload names: `zstd` from 1 KiB, none below.
+    pub(crate) fn encoding(&self) -> Option<ContentEncoding> {
+        (self.text.len() >= COMPRESSED_FROM_BYTES).then_some(ContentEncoding::Zstd)
+    }
+
+    /// Its UTF-8 length, the `contentLength` its payload states.
+    pub(crate) fn len(&self) -> usize {
+        self.text.len()
+    }
+}
+
+impl Default for BodyEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// The text of a stored body: `stored`, encoded as `encoding`, whose payload states
@@ -178,15 +244,6 @@ pub(crate) fn decode_body(
         });
     }
     String::from_utf8(decoded).map_err(BodyDecodeError::Utf8)
-}
-
-/// A stretch of a stored body's text, decoded alone.
-#[derive(Debug, PartialEq, Eq)]
-pub struct DecodedStretch {
-    /// Where the stretch starts in the body, a character boundary at or before the asked start.
-    pub start: usize,
-    /// Its text, through the asked end or the body's end.
-    pub text: String,
 }
 
 /// The stretch of a stored body that covers `from..to`, decoding only the frames it falls in: a
@@ -298,23 +355,6 @@ fn decompress_frames(frames: &[u8], capacity: usize) -> Result<Vec<u8>, BodyDeco
     Ok(decoded)
 }
 
-/// The code a zstd call answers when it could not allocate.
-pub(in crate::events) const ZSTD_OUT_OF_MEMORY: usize =
-    (ZSTD_ErrorCode::ZSTD_error_memory_allocation as usize).wrapping_neg();
-
-// What a frame walk met that no whole frame of a stored body holds.
-#[derive(Clone, Copy)]
-enum StreamFault {
-    // zstd's own error code, from a header it could not read.
-    Zstd(usize),
-    // A frame whose header records no decoded size.
-    NoDecodedSize,
-    // A frame that decodes to more than a page of text, which no writer stores.
-    FrameOverPage,
-    // A frame whose stated size runs past the stored bytes.
-    FramePastEnd,
-}
-
 // A frame walk's fault, as the stream fault it is.
 fn stream_fault(fault: StreamFault) -> BodyDecodeError {
     let name = match fault {
@@ -350,23 +390,6 @@ fn frame_text_bytes(stored: &[u8]) -> Result<u64, BodyDecodeError> {
         .ok_or_else(|| stream_fault(StreamFault::NoDecodedSize))
 }
 
-/// Why a stored body could not be read a frame at a time.
-#[derive(Debug, thiserror::Error)]
-pub enum BodyStreamError {
-    /// The body does not read back as the text its payload describes; the row is damaged.
-    #[error(transparent)]
-    Damaged(BodyDecodeError),
-    /// SQLite refused to open or read the stored column.
-    #[error("the stored body could not be read")]
-    Read(#[from] rusqlite::Error),
-    /// The reader refused a frame's text.
-    #[error("a stored body's text could not be written")]
-    Write(#[source] io::Error),
-    /// zstd had no memory to make or feed a decoding context; the row is not at fault.
-    #[error("zstd ran out of memory decoding the stored body")]
-    OutOfMemory,
-}
-
 impl From<BodyDecodeError> for BodyStreamError {
     fn from(error: BodyDecodeError) -> Self {
         match error {
@@ -386,18 +409,6 @@ pub fn out_of_memory_read_failure() -> rusqlite::Error {
         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_NOMEM),
         Some(BodyStreamError::OutOfMemory.to_string()),
     )
-}
-
-/// Where a stored body sits before it is read: its row and what its payload states, read back by
-/// [`StoredBodyPlace::read`] from the columns `stored_body_place_sql` selects.
-#[derive(Clone, Debug)]
-pub struct StoredBodyPlace {
-    /// The `session_events` row whose `content_payload` holds it.
-    pub(crate) rowid: i64,
-    /// The encoding its payload names.
-    pub(crate) encoding: Option<ContentEncoding>,
-    /// The length its payload states.
-    pub content_length: Option<u64>,
 }
 
 /// The columns a reader selects to find the body of the row aliased `alias` without loading it:
@@ -574,17 +585,6 @@ pub fn stored_body_encoding_sql(alias: &str) -> String {
 /// sizes a body by it, never by its stored bytes.
 pub fn stored_body_length_sql(alias: &str) -> String {
     format!("json_extract({alias}.payload, '$.{CONTENT_LENGTH_PAYLOAD_KEY}')")
-}
-
-/// The stored bytes, encoding and length at `index` and the two columns after it, as
-/// [`stored_body_columns_sql`] selects them.
-pub struct StoredBodyColumns {
-    /// The stored bytes, `None` for a row with no body.
-    pub stored: Option<Vec<u8>>,
-    /// The encoding its payload names.
-    pub(crate) encoding: Option<ContentEncoding>,
-    /// The length its payload states.
-    pub(crate) content_length: Option<u64>,
 }
 
 impl StoredBodyColumns {

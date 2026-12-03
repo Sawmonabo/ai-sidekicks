@@ -52,6 +52,20 @@ fn refusal_code(error: HandlerError) -> RefusalCode {
     }
 }
 
+/// The pane `pane` of `device`'s connection `transport`.
+fn pane_caller(device: &str, transport: u64, pane: u8) -> ShellLeaseCaller {
+    ShellLeaseCaller {
+        connection: ShellConnection {
+            device_id: DeviceId::new(device.to_owned()).expect("a device id"),
+            transport_id: TransportId(transport),
+        },
+        output_subscription_id: SubscriptionId::new(&format!(
+            "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c02{pane:02}"
+        ))
+        .expect("a subscription id"),
+    }
+}
+
 // Fails when a retry with the key of an open under way, or of one that finished, starts a second
 // shell.
 #[tokio::test(flavor = "multi_thread")]
@@ -137,28 +151,14 @@ async fn a_deletion_ends_the_shell_an_open_under_way_starts_and_refuses_opens_un
     assert_eq!(order(&table), vec![after]);
 }
 
-/// The pane `pane` of `device`'s connection `transport`.
-fn pane_caller(device: &str, transport: u64, pane: u8) -> ShellLeaseCaller {
-    ShellLeaseCaller {
-        connection: ShellConnection {
-            device_id: DeviceId::new(device.to_owned()).expect("a device id"),
-            transport_id: TransportId(transport),
-        },
-        output_subscription_id: SubscriptionId::new(&format!(
-            "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c02{pane:02}"
-        ))
-        .expect("a subscription id"),
-    }
-}
-
-/// The bound on each wait for a release the table started to land.
-const RELEASE_BOUND: Duration = Duration::from_secs(10);
-
 // Fails when a connection's end leaves its device's hold standing, releases it while another of
 // the device's connections still binds it, tells the release as anything but a disconnect, or
 // lets the ended connection's pane bind the hold again before its subscription ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_s_end_releases_a_hold_as_a_disconnect_once_no_other_binding_remains() {
+    // The bound on each wait for a release the table started to land.
+    const RELEASE_BOUND: Duration = Duration::from_secs(10);
+
     let (_gate, gate_reader) = watch::channel(true);
     let fixture = table_fixture(gate_reader).await;
     let terminal_id = fixture

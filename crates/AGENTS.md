@@ -28,6 +28,19 @@ Applies to every change under `crates/`, on top of the [root `AGENTS.md`](../AGE
 
 `cargo fmt` through `tools/format-rust.mjs`, which `pnpm format` runs after Prettier; with `--workspace --exclude search-index --exclude sidecar-rust-pty`: `cargo clippy --all-targets --all-features`, `cargo nextest run`, `cargo test --doc`, `cargo doc --no-deps`; `cargo shear`, `cargo deny check advisories bans sources`, `typos`, `tombi format`. CI sets `CARGO_BUILD_WARNINGS=deny`, so any warning fails it, rustdoc's included, and runs clippy with `--keep-going` so every crate reports. The root `turbo.json` names `CARGO_BUILD_WARNINGS` in `globalEnv`, which Turbo otherwise withholds.
 
+## File contents and order
+
+Use this order in every first-party Rust source, including build scripts, examples, tests and fuzz targets. Within each group, keep related declarations together.
+
+1. Start with module documentation and inner attributes, then imports, child module declarations and explicit re-exports. Keep the three import groups described below.
+2. Put file-wide constants and statics before the related types, errors and traits. Keep a value used by a single operation close to its first use.
+3. Put constructors and primary operations first in the implementation, followed by related trait implementations and private helpers. Keep a type’s constructor and primary methods together. Identify the primary operation by its responsibility, including when it is private.
+4. Put the optional unit-test module last. In a dedicated test file, the behavior under test is the primary operation.
+
+Keep attributes, documentation and explanatory comments attached to their declarations. Preserve macro definition and expansion order where it matters, native field layout, enum and wire ordering, and the order of registration tables. Review declaration order by reading the module.
+
+Count comments and blank lines toward the 900-line file limit. Keep each source line within 100 columns, including comments, attributes and literals. When wrapping a script, SQL statement, wire sample or documentation a generator exports, preserve the bytes and line breaks its consumer reads.
+
 ## Format and lints
 
 - rustfmt with `style_edition = "2024"` and its defaults: 100 columns, 4-space indent. Comments wrap at 100 by hand. Imports sit in three groups (std, other crates, this crate), a blank line between.

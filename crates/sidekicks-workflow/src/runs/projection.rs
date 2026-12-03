@@ -85,6 +85,32 @@ static WORKFLOW_EVENT_TYPES: LazyLock<Vec<SessionEventType>> = LazyLock::new(|| 
 #[derive(Clone, Copy, Debug)]
 pub struct WorkflowRunsProjection;
 
+// What the fold keeps of each run and step that its events alone do not carry, and every run of
+// its session it read the start of.
+struct WorkflowRunsFold {
+    session_id: SessionId,
+    started: Vec<WorkflowRunId>,
+    runs: HashMap<WorkflowRunId, RunFold>,
+    steps: HashMap<(WorkflowRunId, u64), StepFold>,
+}
+
+// A run not yet ended: its stored status, `failed` for one parked on a failed step, and its
+// person-wait columns.
+struct RunFold {
+    status: WorkflowRunStatus,
+    person_wait: RunPersonWait,
+}
+
+// A step's open wait, its id where a person answers it, its memory hold's last report while the
+// gate holds it, and the sequence its last hold's reports name, which tells a new hold apart.
+#[derive(Default)]
+struct StepFold {
+    wait_cause: Option<WorkflowWaitCause>,
+    wait_id: Option<UuidTextForm>,
+    last_hold_report_at: Option<WireInstant>,
+    hold_since_seq: Option<SafeInt<0>>,
+}
+
 impl SessionProjection for WorkflowRunsProjection {
     fn name(&self) -> &'static str {
         "workflowRuns"
@@ -115,32 +141,6 @@ impl SessionProjection for WorkflowRunsProjection {
             steps: HashMap::new(),
         })
     }
-}
-
-// What the fold keeps of each run and step that its events alone do not carry, and every run of
-// its session it read the start of.
-struct WorkflowRunsFold {
-    session_id: SessionId,
-    started: Vec<WorkflowRunId>,
-    runs: HashMap<WorkflowRunId, RunFold>,
-    steps: HashMap<(WorkflowRunId, u64), StepFold>,
-}
-
-// A run not yet ended: its stored status, `failed` for one parked on a failed step, and its
-// person-wait columns.
-struct RunFold {
-    status: WorkflowRunStatus,
-    person_wait: RunPersonWait,
-}
-
-// A step's open wait, its id where a person answers it, its memory hold's last report while the
-// gate holds it, and the sequence its last hold's reports name, which tells a new hold apart.
-#[derive(Default)]
-struct StepFold {
-    wait_cause: Option<WorkflowWaitCause>,
-    wait_id: Option<UuidTextForm>,
-    last_hold_report_at: Option<WireInstant>,
-    hold_since_seq: Option<SafeInt<0>>,
 }
 
 /// The key of the step a step event's members name.

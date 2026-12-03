@@ -53,16 +53,6 @@ pub(super) const CODEX_WINDOW_TURN_ARGUMENTS: [&str; 7] = [
 /// which ends it first by dropping its wait.
 const CODEX_WINDOW_TURN_DEADLINE: Duration = Duration::from_mins(2);
 
-impl ProviderWindowTurnLegs for CodexAccountLegs {
-    fn start_window(
-        &self,
-        provider_account_id: ProviderAccountId,
-        folders: ProviderAccountFolders,
-    ) -> BoxFuture<'_, Result<WindowTurnAnswer, DriverError>> {
-        start_codex_window(self, provider_account_id, folders).boxed()
-    }
-}
-
 // Runs the turn in `folders`' Codex home and no other, and answers its spend, or the refusal of a
 // turn Codex reported failed. Any response its export to the daemon stated is its spend whatever
 // its exit; with none stated, its printed end decides, since a clean exit flushed every record
@@ -150,6 +140,16 @@ async fn start_codex_window(
             cause: None,
         }
         .into()),
+    }
+}
+
+impl ProviderWindowTurnLegs for CodexAccountLegs {
+    fn start_window(
+        &self,
+        provider_account_id: ProviderAccountId,
+        folders: ProviderAccountFolders,
+    ) -> BoxFuture<'_, Result<WindowTurnAnswer, DriverError>> {
+        start_codex_window(self, provider_account_id, folders).boxed()
     }
 }
 

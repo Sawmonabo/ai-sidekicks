@@ -31,6 +31,41 @@ use crate::run::engine::test_fixture::{insert_run, test_engine};
 use crate::run::engine::undo::RunCut;
 use crate::run::state_change::RunWriteCompanions;
 
+// Killed by a capture that numbers a turn by its turn number or by where the run stands when the
+// end lands, rather than where the log stood just past the turn's own start, and by one that keeps
+// the epoch in memory, which a capture built after the rollback does not hold: turn 2 ends after
+// turn 3 started, so where the run stands at the end is epoch 1's second turn.
+#[tokio::test]
+async fn a_late_end_after_a_rollback_and_a_restart_lands_where_its_turn_started() {
+    let fixture = Fixture::new().await;
+    let capturing = fixture.capture().start(&fixture.log.followers);
+    fixture.start_turn(fixture.run_id).await;
+    fixture.end_turn(fixture.run_id, 1).await;
+    capturing.stop().await;
+    let cut = RunCut {
+        run_id: fixture.run_id,
+        target_position: SourcePosition(SafeInt::ZERO),
+    };
+    let hold = SESSION_APPEND_LOCK.acquire(fixture.session_id).await;
+    fixture
+        .engine
+        .roll_back(cut, Vec::new(), RunWriteCompanions::default(), &hold)
+        .await
+        .expect("the rollback is written");
+    drop(hold);
+    fixture.start_turn(fixture.run_id).await;
+    fixture.start_turn(fixture.run_id).await;
+
+    let capturing = fixture.capture().start(&fixture.log.followers);
+    fixture.end_turn(fixture.run_id, 2).await;
+    capturing.stop().await;
+
+    assert_eq!(
+        fixture.snapshot_refs().await,
+        vec![fixture.snapshot_ref(0, 1), fixture.snapshot_ref(1, 1)]
+    );
+}
+
 /// A run of its own session in a repository whose execution root is a folder below its checkout,
 /// with a top-level file and one in that folder, the engine that writes its turns and the
 /// snapshot service a capture records through.
@@ -190,39 +225,4 @@ fn minted_run_id() -> RunId {
 
 fn utf8(path: &Path) -> &str {
     path.to_str().expect("the temporary folder's path is UTF-8")
-}
-
-// Killed by a capture that numbers a turn by its turn number or by where the run stands when the
-// end lands, rather than where the log stood just past the turn's own start, and by one that keeps
-// the epoch in memory, which a capture built after the rollback does not hold: turn 2 ends after
-// turn 3 started, so where the run stands at the end is epoch 1's second turn.
-#[tokio::test]
-async fn a_late_end_after_a_rollback_and_a_restart_lands_where_its_turn_started() {
-    let fixture = Fixture::new().await;
-    let capturing = fixture.capture().start(&fixture.log.followers);
-    fixture.start_turn(fixture.run_id).await;
-    fixture.end_turn(fixture.run_id, 1).await;
-    capturing.stop().await;
-    let cut = RunCut {
-        run_id: fixture.run_id,
-        target_position: SourcePosition(SafeInt::ZERO),
-    };
-    let hold = SESSION_APPEND_LOCK.acquire(fixture.session_id).await;
-    fixture
-        .engine
-        .roll_back(cut, Vec::new(), RunWriteCompanions::default(), &hold)
-        .await
-        .expect("the rollback is written");
-    drop(hold);
-    fixture.start_turn(fixture.run_id).await;
-    fixture.start_turn(fixture.run_id).await;
-
-    let capturing = fixture.capture().start(&fixture.log.followers);
-    fixture.end_turn(fixture.run_id, 2).await;
-    capturing.stop().await;
-
-    assert_eq!(
-        fixture.snapshot_refs().await,
-        vec![fixture.snapshot_ref(0, 1), fixture.snapshot_ref(1, 1)]
-    );
 }

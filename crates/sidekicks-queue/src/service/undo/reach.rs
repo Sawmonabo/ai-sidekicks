@@ -121,16 +121,6 @@ enum GroupStart {
     Message(QueueItemId),
 }
 
-impl GroupStart {
-    // The group start's kind and message as its landing's payload spells them.
-    fn stored(&self) -> (&'static str, String) {
-        match self {
-            Self::TurnOpening => ("turnOpening", String::new()),
-            Self::Message(message_id) => ("message", message_id.to_string()),
-        }
-    }
-}
-
 /// What an undo to one of the person's messages goes back to, read before anything is stopped:
 /// the preview and the conversation cut read it alike.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,16 +174,6 @@ pub enum QueuedOpeningKind {
     PlanMessage(MessageContent),
 }
 
-impl QueuedOpeningKind {
-    fn of(body: &QueueItemBody) -> Self {
-        match body {
-            QueueItemBody::Message(message) => Self::Message(message.content.clone()),
-            QueueItemBody::Review { target } => Self::Review(*target),
-            QueueItemBody::PlanMessage { text, .. } => Self::PlanMessage(text.clone()),
-        }
-    }
-}
-
 /// One of the person's messages an undo takes back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CutMessage {
@@ -205,6 +185,70 @@ pub struct CutMessage {
     /// where the pressed message rode a group the provider's cut takes whole, the first of it or
     /// not, the person's message at `checkpoint` and every other member of that group.
     pub is_resent: bool,
+}
+
+/// An undo's reach with what the provider's read and the cut take beside it, read once.
+pub struct ReachRead {
+    /// The reach.
+    pub reach: UndoReach,
+    /// The session's lead runs after the reach's run, oldest first; the cut takes each whole.
+    pub(super) later_run_ids: Vec<RunId>,
+    /// The driver of the reach's run, resolved when the conversation is in scope.
+    pub(super) driver: Option<Arc<dyn ProviderDriver>>,
+    /// The provider's id of the turn the reach's message opened or steered, where its start
+    /// recorded one.
+    pub(super) message_turn_id: Option<ProviderTurnId>,
+    /// The queue item that opened the turn the reach's message rode in, where it is another.
+    pub(super) message_turn_opener_id: Option<QueueItemId>,
+    /// The pressed message and its group, which the cut reads the reach's messages from again
+    /// under the hold.
+    pub(super) pressed_group: PressedGroup,
+}
+
+/// The pressed message and the group the provider's cut takes it with, which the reach's
+/// messages are read from.
+#[derive(Clone)]
+pub(super) struct PressedGroup {
+    // The pressed message's checkpoint.
+    pressed: Checkpoint,
+    // Its queue item.
+    pressed_message_id: QueueItemId,
+    // The turn its landing named a group in, and where that group begins.
+    group: Option<(SafeInt<1>, GroupStart)>,
+    // The queue item that opened the turn the reach goes back to the start of, where one did.
+    turn_opening_id: Option<QueueItemId>,
+}
+
+/// One of the person's messages the provider's read is asked about.
+#[expect(
+    clippy::struct_field_names,
+    reason = "each field is the id of a different thing: a message, its turn, its turn's opener"
+)]
+pub(super) struct AskedMessage {
+    /// Its queue item.
+    pub(super) message_id: QueueItemId,
+    /// The provider's id of the turn it opened or steered, where its start recorded one.
+    pub(super) turn_id: Option<ProviderTurnId>,
+    /// The queue item that opened the turn it rode in, where it is another.
+    pub(super) turn_opener_id: Option<QueueItemId>,
+}
+
+// What the log holds at a checkpoint's sequence.
+enum CheckpointEvent {
+    // One of the person's messages, with its queue item where it was sent through the queue.
+    Sent(Option<QueueItemId>),
+    // The start of a turn no new message of the person's opened.
+    TurnStart,
+}
+
+/// What the read of an undo's messages found.
+pub(super) struct CutMessagesRead {
+    /// What opened the turn the reach goes back to the start of, where it does.
+    opening: Option<TurnOpening>,
+    /// Whether that opening is a message whose own row the reach stands at.
+    is_opened_by_its_row: bool,
+    /// The person's messages the undo takes back, in send order.
+    pub(super) cut_messages: Vec<CutMessage>,
 }
 
 impl UndoReach {
@@ -294,58 +338,24 @@ impl UndoReach {
     }
 }
 
-/// An undo's reach with what the provider's read and the cut take beside it, read once.
-pub struct ReachRead {
-    /// The reach.
-    pub reach: UndoReach,
-    /// The session's lead runs after the reach's run, oldest first; the cut takes each whole.
-    pub(super) later_run_ids: Vec<RunId>,
-    /// The driver of the reach's run, resolved when the conversation is in scope.
-    pub(super) driver: Option<Arc<dyn ProviderDriver>>,
-    /// The provider's id of the turn the reach's message opened or steered, where its start
-    /// recorded one.
-    pub(super) message_turn_id: Option<ProviderTurnId>,
-    /// The queue item that opened the turn the reach's message rode in, where it is another.
-    pub(super) message_turn_opener_id: Option<QueueItemId>,
-    /// The pressed message and its group, which the cut reads the reach's messages from again
-    /// under the hold.
-    pub(super) pressed_group: PressedGroup,
+impl QueuedOpeningKind {
+    fn of(body: &QueueItemBody) -> Self {
+        match body {
+            QueueItemBody::Message(message) => Self::Message(message.content.clone()),
+            QueueItemBody::Review { target } => Self::Review(*target),
+            QueueItemBody::PlanMessage { text, .. } => Self::PlanMessage(text.clone()),
+        }
+    }
 }
 
-/// The pressed message and the group the provider's cut takes it with, which the reach's
-/// messages are read from.
-#[derive(Clone)]
-pub(super) struct PressedGroup {
-    // The pressed message's checkpoint.
-    pressed: Checkpoint,
-    // Its queue item.
-    pressed_message_id: QueueItemId,
-    // The turn its landing named a group in, and where that group begins.
-    group: Option<(SafeInt<1>, GroupStart)>,
-    // The queue item that opened the turn the reach goes back to the start of, where one did.
-    turn_opening_id: Option<QueueItemId>,
-}
-
-/// One of the person's messages the provider's read is asked about.
-#[expect(
-    clippy::struct_field_names,
-    reason = "each field is the id of a different thing: a message, its turn, its turn's opener"
-)]
-pub(super) struct AskedMessage {
-    /// Its queue item.
-    pub(super) message_id: QueueItemId,
-    /// The provider's id of the turn it opened or steered, where its start recorded one.
-    pub(super) turn_id: Option<ProviderTurnId>,
-    /// The queue item that opened the turn it rode in, where it is another.
-    pub(super) turn_opener_id: Option<QueueItemId>,
-}
-
-// What the log holds at a checkpoint's sequence.
-enum CheckpointEvent {
-    // One of the person's messages, with its queue item where it was sent through the queue.
-    Sent(Option<QueueItemId>),
-    // The start of a turn no new message of the person's opened.
-    TurnStart,
+impl GroupStart {
+    // The group start's kind and message as its landing's payload spells them.
+    fn stored(&self) -> (&'static str, String) {
+        match self {
+            Self::TurnOpening => ("turnOpening", String::new()),
+            Self::Message(message_id) => ("message", message_id.to_string()),
+        }
+    }
 }
 
 impl RunQueue {
@@ -576,16 +586,6 @@ fn read_reach(
         message_turn_opener_id,
         pressed_group,
     })
-}
-
-/// What the read of an undo's messages found.
-pub(super) struct CutMessagesRead {
-    /// What opened the turn the reach goes back to the start of, where it does.
-    opening: Option<TurnOpening>,
-    /// Whether that opening is a message whose own row the reach stands at.
-    is_opened_by_its_row: bool,
-    /// The person's messages the undo takes back, in send order.
-    pub(super) cut_messages: Vec<CutMessage>,
 }
 
 /// The person's messages an undo to `checkpoint` takes back, from `checkpoint`'s run position on

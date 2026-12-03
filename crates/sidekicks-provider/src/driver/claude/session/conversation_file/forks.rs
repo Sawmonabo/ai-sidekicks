@@ -1,9 +1,6 @@
 //! A person's message traced through the forks of a Claude Code conversation, and the point a fork
 //! keeps a conversation up to so it ends before one of its entries.
 
-#[cfg(test)]
-mod tests;
-
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::ops::ControlFlow;
@@ -13,6 +10,19 @@ use super::{
     check_session_id, find_claude_conversation_file, find_conversation_file_in,
     list_project_folders, read_entries,
 };
+
+/// Where a fork of a conversation ends so it stops before one of its entries.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeForkPoint {
+    /// The entry is the conversation's first, so the fork keeps none of it.
+    AtStart,
+    /// The fork keeps the conversation up to the entry with this uuid.
+    After(String),
+    /// The conversation's file holds no such entry.
+    EntryMissing,
+    /// The conversation's file is gone.
+    FileGone,
+}
 
 /// The uuid of the entry of conversation `conversation_id` that holds the person's message
 /// `message_id`: the entry itself, or the copy each fork made of it, followed down the
@@ -79,38 +89,6 @@ pub(crate) async fn resolve_claude_message(
     Ok(Some(found))
 }
 
-// The uuid of the entry of the fork in `file` that copies entry `entry_uuid` of conversation
-// `source`, `None` where the fork was cut before it.
-async fn find_fork_copy(file: &Path, source: &str, entry_uuid: &str) -> io::Result<Option<String>> {
-    let mut copy = None;
-    read_entries(file, |entry| {
-        let is_copy = entry.forked_from.as_ref().is_some_and(|fork_source| {
-            fork_source.session_id.as_deref() == Some(source)
-                && fork_source.message_uuid.as_deref() == Some(entry_uuid)
-        });
-        if is_copy && let Some(uuid) = entry.uuid {
-            copy = Some(uuid);
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    })
-    .await?;
-    Ok(copy)
-}
-
-/// Where a fork of a conversation ends so it stops before one of its entries.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ClaudeForkPoint {
-    /// The entry is the conversation's first, so the fork keeps none of it.
-    AtStart,
-    /// The fork keeps the conversation up to the entry with this uuid.
-    After(String),
-    /// The conversation's file holds no such entry.
-    EntryMissing,
-    /// The conversation's file is gone.
-    FileGone,
-}
-
 /// Where a fork keeps conversation `conversation_id` up to so it ends before entry `entry_id`, as
 /// Claude Code's own rewind does: after the entry's parent, followed past any `progress` row, or at
 /// the start for the first entry. Fails with `InvalidInput` for a conversation id that is not one
@@ -156,3 +134,24 @@ pub(crate) async fn read_claude_fork_point(
     }
     Ok(parent.map_or(ClaudeForkPoint::AtStart, ClaudeForkPoint::After))
 }
+// The uuid of the entry of the fork in `file` that copies entry `entry_uuid` of conversation
+// `source`, `None` where the fork was cut before it.
+async fn find_fork_copy(file: &Path, source: &str, entry_uuid: &str) -> io::Result<Option<String>> {
+    let mut copy = None;
+    read_entries(file, |entry| {
+        let is_copy = entry.forked_from.as_ref().is_some_and(|fork_source| {
+            fork_source.session_id.as_deref() == Some(source)
+                && fork_source.message_uuid.as_deref() == Some(entry_uuid)
+        });
+        if is_copy && let Some(uuid) = entry.uuid {
+            copy = Some(uuid);
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })
+    .await?;
+    Ok(copy)
+}
+
+#[cfg(test)]
+mod tests;

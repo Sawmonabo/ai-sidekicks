@@ -145,32 +145,6 @@ pub enum WorktreeStatusReadError {
     Suggestion(#[source] Box<dyn Error + Send + Sync>),
 }
 
-impl From<WorktreeStatusReadError> for HandlerError {
-    /// A project with no attached repository is refused `project.notFound` and an unknown session
-    /// `session.notFound`; every other failure is a fault.
-    fn from(error: WorktreeStatusReadError) -> Self {
-        match error {
-            WorktreeStatusReadError::NoAttachedRepository { project_id } => {
-                Self::Refused(RepoRefusal::ProjectNotFound { project_id }.into())
-            }
-            WorktreeStatusReadError::UnknownSession { session_id } => {
-                Self::Refused(session_not_found(&session_id))
-            }
-            fault @ (WorktreeStatusReadError::NoCheckout { .. }
-            | WorktreeStatusReadError::TreeWithoutHead
-            | WorktreeStatusReadError::Pool(_)
-            | WorktreeStatusReadError::Database(_)
-            | WorktreeStatusReadError::Git(_)
-            | WorktreeStatusReadError::Risks(_)
-            | WorktreeStatusReadError::Occupancy(_)
-            | WorktreeStatusReadError::Folder(_)
-            | WorktreeStatusReadError::Text(_)
-            | WorktreeStatusReadError::Projection(_)
-            | WorktreeStatusReadError::Suggestion(_)) => Self::Internal(Box::new(fault)),
-        }
-    }
-}
-
 // A record the read found, with the folder and branch it stands at.
 struct RecordWithFolder {
     record: WorktreeRecordRow,
@@ -346,6 +320,32 @@ impl WorktreeStatusReader {
             counts_as_of: rows.counts_as_of,
             new_worktree,
         })?)
+    }
+}
+
+impl From<WorktreeStatusReadError> for HandlerError {
+    /// A project with no attached repository is refused `project.notFound` and an unknown session
+    /// `session.notFound`; every other failure is a fault.
+    fn from(error: WorktreeStatusReadError) -> Self {
+        match error {
+            WorktreeStatusReadError::NoAttachedRepository { project_id } => {
+                Self::Refused(RepoRefusal::ProjectNotFound { project_id }.into())
+            }
+            WorktreeStatusReadError::UnknownSession { session_id } => {
+                Self::Refused(session_not_found(&session_id))
+            }
+            fault @ (WorktreeStatusReadError::NoCheckout { .. }
+            | WorktreeStatusReadError::TreeWithoutHead
+            | WorktreeStatusReadError::Pool(_)
+            | WorktreeStatusReadError::Database(_)
+            | WorktreeStatusReadError::Git(_)
+            | WorktreeStatusReadError::Risks(_)
+            | WorktreeStatusReadError::Occupancy(_)
+            | WorktreeStatusReadError::Folder(_)
+            | WorktreeStatusReadError::Text(_)
+            | WorktreeStatusReadError::Projection(_)
+            | WorktreeStatusReadError::Suggestion(_)) => Self::Internal(Box::new(fault)),
+        }
     }
 }
 

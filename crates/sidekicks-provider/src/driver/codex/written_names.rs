@@ -46,6 +46,14 @@ const TOOL_NAME_DELIMITER: &str = "__";
 const MAX_TOOL_NAME_LENGTH: usize = 128;
 const TOOL_NAME_HASH_LENGTH: usize = 12;
 
+// One tool's parts before Codex makes its name unique.
+struct ToolNameCandidate {
+    namespace_identity: String,
+    tool_identity: String,
+    namespace: String,
+    name: String,
+}
+
 /// The name Codex gives each of a session's tool servers' tools, in the order given, each given as
 /// its server's name and the tool's: `mcp__<server>__<tool>` spelled as the form spells it, a
 /// server or tool name two servers or tools spell alike suffixed with a hash of its own, and a name
@@ -132,14 +140,6 @@ pub(crate) fn qualify_codex_tool_names(tools: &[(&str, &str)]) -> Vec<String> {
 // One tool's name as Codex writes it in a session with no other tool.
 fn write_tool_name(server: &str, tool: &str) -> String {
     qualify_codex_tool_names(&[(server, tool)]).swap_remove(0)
-}
-
-// One tool's parts before Codex makes its name unique.
-struct ToolNameCandidate {
-    namespace_identity: String,
-    tool_identity: String,
-    namespace: String,
-    name: String,
 }
 
 // What Codex hashes for a tool server: its name, its name again as the namespace and no connector.

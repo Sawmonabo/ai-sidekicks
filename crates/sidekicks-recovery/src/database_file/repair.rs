@@ -180,6 +180,21 @@ pub enum DatabaseFileRepairError {
     Interrupted(#[source] JoinError),
 }
 
+// How readying the fresh file ended short of a ready file.
+enum ReadyingEnd {
+    Stopped,
+    Failed(DatabaseFileRepairFailure),
+}
+
+// Why the newest backup's database could not be copied beside the database file.
+#[derive(Debug, thiserror::Error)]
+enum BackupCopyError {
+    #[error("the backup folder could not be read")]
+    Find(#[source] io::Error),
+    #[error("the newest backup's database could not be copied")]
+    Copy(#[source] DatabaseCopyError),
+}
+
 /// Finishes a replacement a crash cut short, then answers the damage a run recorded for this start
 /// to repair, `None` when none was or the file is gone, whose record it removes with the files a
 /// repair cut short left beside it. Fails when the record cannot be read or removed, or the ready
@@ -305,12 +320,6 @@ pub async fn repair_damaged_file(
         sessions_from_backup,
         leftovers: remove_repair_files(database_path).await,
     })
-}
-
-// How readying the fresh file ended short of a ready file.
-enum ReadyingEnd {
-    Stopped,
-    Failed(DatabaseFileRepairFailure),
 }
 
 // Recovers the damaged file into the fresh one, readies it with the newest backup and flushes it
@@ -446,15 +455,6 @@ async fn prepare_with_newest_backup(
         stop,
     )
     .await
-}
-
-// Why the newest backup's database could not be copied beside the database file.
-#[derive(Debug, thiserror::Error)]
-enum BackupCopyError {
-    #[error("the backup folder could not be read")]
-    Find(#[source] io::Error),
-    #[error("the newest backup's database could not be copied")]
-    Copy(#[source] DatabaseCopyError),
 }
 
 // Copies the newest backup's database beside the database file, as a clone where the file system

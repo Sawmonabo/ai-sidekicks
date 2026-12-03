@@ -17,21 +17,6 @@ const LINE_COUNT: usize = 100_000;
 /// How long the output stays quiet before the pause counts as holding it.
 const QUIET_PERIOD: Duration = Duration::from_millis(500);
 
-/// Takes the output's chunks until it stays quiet for [`QUIET_PERIOD`], answering their text;
-/// fails the test on the output's end or exit.
-async fn read_until_quiet(output: &mut TerminalOutput) -> String {
-    let mut text = String::new();
-    while let Ok(event) = timeout(QUIET_PERIOD, output.next()).await {
-        let chunk = match event {
-            Some(TerminalEvent::Output(chunk)) => Ok(chunk),
-            other => Err(format!("the output ended while paused: {other:?}")),
-        }
-        .expect("the output stays open while paused");
-        text.push_str(&String::from_utf8_lossy(&chunk));
-    }
-    text
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paused_shell_leaves_its_output_waiting_and_the_resume_delivers_it_in_order() {
     let terminals = terminals();
@@ -135,4 +120,19 @@ async fn a_key_typed_while_a_paused_program_keeps_printing_is_taken_and_reaches_
             signal_code: None
         }
     );
+}
+
+/// Takes the output's chunks until it stays quiet for [`QUIET_PERIOD`], answering their text;
+/// fails the test on the output's end or exit.
+async fn read_until_quiet(output: &mut TerminalOutput) -> String {
+    let mut text = String::new();
+    while let Ok(event) = timeout(QUIET_PERIOD, output.next()).await {
+        let chunk = match event {
+            Some(TerminalEvent::Output(chunk)) => Ok(chunk),
+            other => Err(format!("the output ended while paused: {other:?}")),
+        }
+        .expect("the output stays open while paused");
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    text
 }

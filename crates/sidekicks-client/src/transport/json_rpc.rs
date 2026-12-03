@@ -3,8 +3,6 @@
 //! call cap, or made while no link is open, wait in order; a keyed call a dropped link left in
 //! flight is sent once more on the next link, and settles if that one drops too.
 
-pub(crate) mod calls;
-
 use std::future::Future;
 use std::sync::Arc;
 
@@ -27,6 +25,8 @@ use super::link::{self, Link, LinkShared};
 use super::subscription::{Subscription, read_raw_value, read_typed_value};
 use crate::error::{ClientError, LinkFault, RemoteError, ReplyError, RequestError};
 use crate::terminal_write::ShellQueues;
+
+pub(crate) mod calls;
 
 /// A request as sent: the method's contract, its params' JSON, and the params' attachments.
 #[derive(Clone, Debug)]
@@ -64,6 +64,19 @@ pub enum HandshakeAnswer {
 #[derive(Clone, Default)]
 pub struct JsonRpcClient {
     shared: Arc<ClientShared>,
+}
+
+/// A link `open_link` is opening; dropped before it opened, it ends the link.
+struct OpeningLink<'a> {
+    client: &'a ClientShared,
+    link: &'a Arc<LinkShared>,
+    is_open: bool,
+}
+
+/// A registered call its caller waits on; dropped while still held, it leaves the client unsent.
+struct PendingCall {
+    client: Arc<ClientShared>,
+    key: CallKey,
 }
 
 impl JsonRpcClient {
@@ -286,12 +299,6 @@ impl JsonRpcClient {
     }
 }
 
-/// A registered call its caller waits on; dropped while still held, it leaves the client unsent.
-struct PendingCall {
-    client: Arc<ClientShared>,
-    key: CallKey,
-}
-
 impl PendingCall {
     /// Waits for the call's answer; a `cancel` that fires withdraws a held call as
     /// `ClientError::Canceled`, or sends a call in flight its `$/cancelRequest` and keeps waiting.
@@ -325,13 +332,6 @@ fn received<T>(
     answer: Result<Result<T, ClientError>, oneshot::error::RecvError>,
 ) -> Result<T, ClientError> {
     answer.unwrap_or_else(|_closed| Err(ClientError::link_down(LinkFault::Closed)))
-}
-
-/// A link `open_link` is opening; dropped before it opened, it ends the link.
-struct OpeningLink<'a> {
-    client: &'a ClientShared,
-    link: &'a Arc<LinkShared>,
-    is_open: bool,
 }
 
 impl Drop for OpeningLink<'_> {

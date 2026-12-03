@@ -21,14 +21,6 @@ const CLAUDE_SETTINGS_FOLDER: [&str; 2] = ["claude", "settings"];
 /// Read and write for the daemon's user alone.
 const SETTINGS_FILE_MODE: u32 = 0o600;
 
-/// The folder in `data_folder` that holds every process's settings file, which the session's
-/// agent is denied.
-pub(crate) fn compose_claude_settings_folder(data_folder: &Path) -> PathBuf {
-    CLAUDE_SETTINGS_FOLDER
-        .iter()
-        .fold(data_folder.to_path_buf(), |folder, name| folder.join(name))
-}
-
 /// One process's settings file, removed on a blocking thread when this drops, the telemetry token
 /// it carries refused with it: the process holds it until its reap, and a start that fails drops
 /// it at once.
@@ -67,6 +59,14 @@ impl ClaudeSpawnSettingsFile {
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// The folder in `data_folder` that holds every process's settings file, which the session's
+/// agent is denied.
+pub(crate) fn compose_claude_settings_folder(data_folder: &Path) -> PathBuf {
+    CLAUDE_SETTINGS_FOLDER
+        .iter()
+        .fold(data_folder.to_path_buf(), |folder, name| folder.join(name))
 }
 
 impl Drop for ClaudeSpawnSettingsFile {

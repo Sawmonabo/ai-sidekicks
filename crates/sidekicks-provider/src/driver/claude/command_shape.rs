@@ -40,15 +40,6 @@ pub(super) const CLAUDE_SHELL_PREFIX_COMMAND: ShellPrefixCommand = ShellPrefixCo
     read_agent_command: read_bash_command,
 };
 
-/// The command a Bash tool call's `line` runs, its quotes unescaped; `None` for any other line.
-fn read_bash_command(line: &str) -> Option<String> {
-    let captures = BASH_COMMAND_LINE.captures(line)?;
-    if let Some(quoted) = captures.get(1) {
-        return Some(quoted.as_str().replace(r#"'"'"'"#, "'"));
-    }
-    Some(captures.get(2)?.as_str().to_owned())
-}
-
 /// The text Claude Code's line runs for the Bash tool call `command`, which a wrapper names when it
 /// starts and its row is paired by.
 pub(super) fn bash_line_text(command: &str) -> String {
@@ -58,4 +49,12 @@ pub(super) fn bash_line_text(command: &str) -> String {
     NUL_REDIRECT
         .replace_all(command, "${1}/dev/null${2}")
         .into_owned()
+}
+/// The command a Bash tool call's `line` runs, its quotes unescaped; `None` for any other line.
+fn read_bash_command(line: &str) -> Option<String> {
+    let captures = BASH_COMMAND_LINE.captures(line)?;
+    if let Some(quoted) = captures.get(1) {
+        return Some(quoted.as_str().replace(r#"'"'"'"#, "'"));
+    }
+    Some(captures.get(2)?.as_str().to_owned())
 }

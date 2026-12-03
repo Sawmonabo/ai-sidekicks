@@ -74,24 +74,6 @@ pub struct ProviderProcessExit {
     pub exit: Option<ProcessExit>,
 }
 
-impl RunStateEntry {
-    /// The state the change enters.
-    pub fn state(&self) -> RunStateChangeState {
-        match self {
-            Self::Starting => RunStateChangeState::Starting,
-            Self::Running { .. } => RunStateChangeState::Running,
-            Self::WaitingForApproval => RunStateChangeState::WaitingForApproval,
-            Self::WaitingForInput => RunStateChangeState::WaitingForInput,
-            Self::Pausing => RunStateChangeState::Pausing,
-            Self::Paused => RunStateChangeState::Paused,
-            Self::Completed { .. } => RunStateChangeState::Completed,
-            Self::Interrupted { .. } => RunStateChangeState::Interrupted,
-            Self::Stopped { .. } => RunStateChangeState::Stopped,
-            Self::Failed { .. } => RunStateChangeState::Failed,
-        }
-    }
-}
-
 /// One state change a driver reports on a run: the state it enters with what that state's event
 /// carries, and the failure category it carries. With `expected_state`, the change is refused
 /// unless the run is in that state when it is read.
@@ -115,6 +97,24 @@ impl RunStateReport {
             expected_state: None,
             failure_category: None,
             entry,
+        }
+    }
+}
+
+impl RunStateEntry {
+    /// The state the change enters.
+    pub fn state(&self) -> RunStateChangeState {
+        match self {
+            Self::Starting => RunStateChangeState::Starting,
+            Self::Running { .. } => RunStateChangeState::Running,
+            Self::WaitingForApproval => RunStateChangeState::WaitingForApproval,
+            Self::WaitingForInput => RunStateChangeState::WaitingForInput,
+            Self::Pausing => RunStateChangeState::Pausing,
+            Self::Paused => RunStateChangeState::Paused,
+            Self::Completed { .. } => RunStateChangeState::Completed,
+            Self::Interrupted { .. } => RunStateChangeState::Interrupted,
+            Self::Stopped { .. } => RunStateChangeState::Stopped,
+            Self::Failed { .. } => RunStateChangeState::Failed,
         }
     }
 }

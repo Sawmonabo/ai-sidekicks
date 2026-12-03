@@ -57,6 +57,58 @@ pub(crate) const INDEX_BATCH_ROW_LIMIT: usize = 50_000;
 /// so a batch of long messages holds near that in memory while one apply runs.
 pub(crate) const INDEX_BATCH_TEXT_LIMIT: usize = 16 * 1024 * 1024;
 
+// A log row's text before its body: a person's words, nothing before an agent's reply, or a tool's
+// name; none for a payload that is not JSON, which `json_extract` would refuse with an error.
+static EVENT_TEXT_SQL: LazyLock<String> = LazyLock::new(|| {
+    let user_message = SessionEventType::UserMessageSent.as_str();
+    let agent_message = SessionEventType::AgentMessageSent.as_str();
+    let tool_call = SessionEventType::AgentToolCallInvoked.as_str();
+    format!(
+        "CASE
+           WHEN NOT json_valid(event.payload) THEN NULL
+           WHEN event.type = '{user_message}' THEN json_extract(event.payload, '$.message')
+           WHEN event.type = '{agent_message}' AND event.content_payload IS NOT NULL THEN ''
+           WHEN event.type = '{tool_call}' THEN json_extract(event.payload, '$.toolName')
+         END"
+    )
+});
+
+// A log row's body, which a page read decodes a frame at a time after its text: an agent's reply,
+// or a tool's arguments after a space; the separator, then where the body is stored, as
+// `StoredBodyPlace` reads it: the row's rowid when it holds a body, its encoding and its length.
+static EVENT_BODY_SQL: LazyLock<String> = LazyLock::new(|| {
+    let agent_message = SessionEventType::AgentMessageSent.as_str();
+    let tool_call = SessionEventType::AgentToolCallInvoked.as_str();
+    format!(
+        "CASE WHEN event.type = '{tool_call}' THEN ' ' ELSE '' END,
+           CASE WHEN json_valid(event.payload)
+                 AND event.type IN ('{agent_message}', '{tool_call}')
+                 AND event.content_payload IS NOT NULL
+                THEN event.rowid END,
+           CASE WHEN json_valid(event.payload) THEN {encoding} END,
+           CASE WHEN json_valid(event.payload) THEN {length} END",
+        encoding = stored_body_encoding_sql("event"),
+        length = stored_body_length_sql("event"),
+    )
+});
+
+// The rowid of the session's newest log row before a position: one entry of the session's
+// sequence index. A deleted row's rowid can come back on a later row, but a new row is appended at
+// its session's next sequence with a rowid above every rowid then held, so within a session the
+// rows held keep rowid order and log order alike, and that row's rowid is the highest before it.
+const LAST_ROWID_BEFORE_SQL: &str = "
+  SELECT rowid FROM session_events WHERE session_id = ? AND sequence < ?
+   ORDER BY sequence DESC LIMIT 1";
+
+// The columns a row other than a tag holds none of.
+const NO_TAG_SQL: &str = "NULL AS tag_fold, NULL AS session_last_activity_at";
+
+// The body columns a row other than a log row holds none of.
+const NO_BODY_SQL: &str = "NULL, NULL, NULL, NULL";
+
+// Where the body columns start, after the key, owner, text, log position and tag columns.
+const BODY_COLUMN: usize = 7;
+
 /// What one batch handed to the index may still take: rows, and text in UTF-8 bytes. Each read of
 /// a batch takes what it reads from the one room, so the reads share its limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,157 +227,12 @@ pub(crate) enum PageReadError {
     Refused(rusqlite::Error),
 }
 
-// `error` as the damage of the row it was read from when it is rusqlite's conversion or UTF-8
-// error, which a value that does not read as its type fails with; any other error fails the read,
-// handed back.
-fn damage_of(
-    error: rusqlite::Error,
-    key: u64,
-    owner_key: u64,
-    sequence: Option<i64>,
-) -> Result<DamagedSourceRow, rusqlite::Error> {
-    if !matches!(
-        error,
-        rusqlite::Error::FromSqlConversionFailure(..) | rusqlite::Error::Utf8Error(..)
-    ) {
-        return Err(error);
-    }
-    Ok(DamagedSourceRow {
-        key,
-        owner_key,
-        sequence,
-        damage: error,
-    })
-}
-
-// A log row's text before its body: a person's words, nothing before an agent's reply, or a tool's
-// name; none for a payload that is not JSON, which `json_extract` would refuse with an error.
-static EVENT_TEXT_SQL: LazyLock<String> = LazyLock::new(|| {
-    let user_message = SessionEventType::UserMessageSent.as_str();
-    let agent_message = SessionEventType::AgentMessageSent.as_str();
-    let tool_call = SessionEventType::AgentToolCallInvoked.as_str();
-    format!(
-        "CASE
-           WHEN NOT json_valid(event.payload) THEN NULL
-           WHEN event.type = '{user_message}' THEN json_extract(event.payload, '$.message')
-           WHEN event.type = '{agent_message}' AND event.content_payload IS NOT NULL THEN ''
-           WHEN event.type = '{tool_call}' THEN json_extract(event.payload, '$.toolName')
-         END"
-    )
-});
-
-// A log row's body, which a page read decodes a frame at a time after its text: an agent's reply,
-// or a tool's arguments after a space; the separator, then where the body is stored, as
-// `StoredBodyPlace` reads it: the row's rowid when it holds a body, its encoding and its length.
-static EVENT_BODY_SQL: LazyLock<String> = LazyLock::new(|| {
-    let agent_message = SessionEventType::AgentMessageSent.as_str();
-    let tool_call = SessionEventType::AgentToolCallInvoked.as_str();
-    format!(
-        "CASE WHEN event.type = '{tool_call}' THEN ' ' ELSE '' END,
-           CASE WHEN json_valid(event.payload)
-                 AND event.type IN ('{agent_message}', '{tool_call}')
-                 AND event.content_payload IS NOT NULL
-                THEN event.rowid END,
-           CASE WHEN json_valid(event.payload) THEN {encoding} END,
-           CASE WHEN json_valid(event.payload) THEN {length} END",
-        encoding = stored_body_encoding_sql("event"),
-        length = stored_body_length_sql("event"),
-    )
-});
-
-// The rowid of the session's newest log row before a position: one entry of the session's
-// sequence index. A deleted row's rowid can come back on a later row, but a new row is appended at
-// its session's next sequence with a rowid above every rowid then held, so within a session the
-// rows held keep rowid order and log order alike, and that row's rowid is the highest before it.
-const LAST_ROWID_BEFORE_SQL: &str = "
-  SELECT rowid FROM session_events WHERE session_id = ? AND sequence < ?
-   ORDER BY sequence DESC LIMIT 1";
-
-// The columns a row other than a tag holds none of.
-const NO_TAG_SQL: &str = "NULL AS tag_fold, NULL AS session_last_activity_at";
-
-// The body columns a row other than a log row holds none of.
-const NO_BODY_SQL: &str = "NULL, NULL, NULL, NULL";
-
-// Where the body columns start, after the key, owner, text, log position and tag columns.
-const BODY_COLUMN: usize = 7;
-
 // How a read chooses its rows: the rows at some keys, or the next rows in order within a range of
 // rowids.
 #[derive(Clone, Copy)]
 enum RowChoice {
     Keys,
     Between,
-}
-
-// The condition and order that choose a read's rows by the source table's rowid, `rowid_sql`.
-fn chosen_rows_sql(choice: RowChoice, rowid_sql: &str) -> String {
-    match choice {
-        RowChoice::Keys => format!("AND {rowid_sql} IN (SELECT value FROM json_each(@rowids))"),
-        RowChoice::Between => format!(
-            "AND {rowid_sql} > @after_rowid AND {rowid_sql} <= @through_rowid
-       ORDER BY {rowid_sql} LIMIT {INDEX_BATCH_ROW_LIMIT}"
-        ),
-    }
-}
-
-// Each kind's source table's highest rowid.
-fn last_rowid_sql(kind: IndexRowKind) -> &'static str {
-    match kind {
-        IndexRowKind::Event => "SELECT max(rowid) FROM session_events",
-        IndexRowKind::Title => "SELECT max(rowid) FROM sessions",
-        IndexRowKind::Group => "SELECT max(rowid) FROM session_groups",
-        IndexRowKind::Tag => "SELECT max(rowid) FROM session_tags",
-    }
-}
-
-// Each kind's rows: the key, the owner's key, the text and, for a log row, its id and position,
-// and for a tag, its fold and its session's last activity.
-fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
-    match kind {
-        IndexRowKind::Event => format!(
-            "SELECT {key} AS key, session.rowid AS owner_key,
-           {event_text} AS text, event.id AS event_id, event.sequence, {NO_TAG_SQL},
-           {event_body}
-      FROM session_events AS event
-      JOIN sessions AS session ON session.id = event.session_id
-     WHERE event.type IN ({types}) AND ({event_text}) IS NOT NULL
-       AND {outside_skipped}
-       {chosen}",
-            key = index_key_sql("event.rowid", IndexRowKind::Event),
-            event_text = EVENT_TEXT_SQL.as_str(),
-            event_body = EVENT_BODY_SQL.as_str(),
-            types = INDEXED_EVENT_TYPES_SQL.as_str(),
-            outside_skipped = outside_skipped_ranges_sql("event"),
-            chosen = chosen_rows_sql(choice, "event.rowid"),
-        ),
-        IndexRowKind::Title => format!(
-            "SELECT {key} AS key, rowid AS owner_key, name AS text,
-           NULL AS event_id, NULL AS sequence, {NO_TAG_SQL}, {NO_BODY_SQL}
-      FROM sessions
-     WHERE name IS NOT NULL {chosen}",
-            key = index_key_sql("rowid", IndexRowKind::Title),
-            chosen = chosen_rows_sql(choice, "rowid"),
-        ),
-        IndexRowKind::Group => format!(
-            "SELECT {key} AS key, rowid AS owner_key, name AS text,
-           NULL AS event_id, NULL AS sequence, {NO_TAG_SQL}, {NO_BODY_SQL}
-      FROM session_groups
-     WHERE TRUE {chosen}",
-            key = index_key_sql("rowid", IndexRowKind::Group),
-            chosen = chosen_rows_sql(choice, "rowid"),
-        ),
-        IndexRowKind::Tag => format!(
-            "SELECT {key} AS key, session.rowid AS owner_key, tag.tag AS text,
-           NULL AS event_id, NULL AS sequence, tag.tag_folded AS tag_fold,
-           session.last_activity_at AS session_last_activity_at, {NO_BODY_SQL}
-      FROM session_tags AS tag
-      JOIN sessions AS session ON session.id = tag.session_id
-     WHERE TRUE {chosen}",
-            key = index_key_sql("tag.rowid", IndexRowKind::Tag),
-            chosen = chosen_rows_sql(choice, "tag.rowid"),
-        ),
-    }
 }
 
 /// Reads index rows from their source tables on one connection. A row a value of which does not
@@ -485,6 +392,99 @@ impl<'connection> IndexRowReader<'connection> {
             ControlFlow::Continue(()) => Ok(each(page).break_value()),
         }
     }
+}
+
+// The condition and order that choose a read's rows by the source table's rowid, `rowid_sql`.
+fn chosen_rows_sql(choice: RowChoice, rowid_sql: &str) -> String {
+    match choice {
+        RowChoice::Keys => format!("AND {rowid_sql} IN (SELECT value FROM json_each(@rowids))"),
+        RowChoice::Between => format!(
+            "AND {rowid_sql} > @after_rowid AND {rowid_sql} <= @through_rowid
+       ORDER BY {rowid_sql} LIMIT {INDEX_BATCH_ROW_LIMIT}"
+        ),
+    }
+}
+
+// Each kind's source table's highest rowid.
+fn last_rowid_sql(kind: IndexRowKind) -> &'static str {
+    match kind {
+        IndexRowKind::Event => "SELECT max(rowid) FROM session_events",
+        IndexRowKind::Title => "SELECT max(rowid) FROM sessions",
+        IndexRowKind::Group => "SELECT max(rowid) FROM session_groups",
+        IndexRowKind::Tag => "SELECT max(rowid) FROM session_tags",
+    }
+}
+
+// Each kind's rows: the key, the owner's key, the text and, for a log row, its id and position,
+// and for a tag, its fold and its session's last activity.
+fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
+    match kind {
+        IndexRowKind::Event => format!(
+            "SELECT {key} AS key, session.rowid AS owner_key,
+           {event_text} AS text, event.id AS event_id, event.sequence, {NO_TAG_SQL},
+           {event_body}
+      FROM session_events AS event
+      JOIN sessions AS session ON session.id = event.session_id
+     WHERE event.type IN ({types}) AND ({event_text}) IS NOT NULL
+       AND {outside_skipped}
+       {chosen}",
+            key = index_key_sql("event.rowid", IndexRowKind::Event),
+            event_text = EVENT_TEXT_SQL.as_str(),
+            event_body = EVENT_BODY_SQL.as_str(),
+            types = INDEXED_EVENT_TYPES_SQL.as_str(),
+            outside_skipped = outside_skipped_ranges_sql("event"),
+            chosen = chosen_rows_sql(choice, "event.rowid"),
+        ),
+        IndexRowKind::Title => format!(
+            "SELECT {key} AS key, rowid AS owner_key, name AS text,
+           NULL AS event_id, NULL AS sequence, {NO_TAG_SQL}, {NO_BODY_SQL}
+      FROM sessions
+     WHERE name IS NOT NULL {chosen}",
+            key = index_key_sql("rowid", IndexRowKind::Title),
+            chosen = chosen_rows_sql(choice, "rowid"),
+        ),
+        IndexRowKind::Group => format!(
+            "SELECT {key} AS key, rowid AS owner_key, name AS text,
+           NULL AS event_id, NULL AS sequence, {NO_TAG_SQL}, {NO_BODY_SQL}
+      FROM session_groups
+     WHERE TRUE {chosen}",
+            key = index_key_sql("rowid", IndexRowKind::Group),
+            chosen = chosen_rows_sql(choice, "rowid"),
+        ),
+        IndexRowKind::Tag => format!(
+            "SELECT {key} AS key, session.rowid AS owner_key, tag.tag AS text,
+           NULL AS event_id, NULL AS sequence, tag.tag_folded AS tag_fold,
+           session.last_activity_at AS session_last_activity_at, {NO_BODY_SQL}
+      FROM session_tags AS tag
+      JOIN sessions AS session ON session.id = tag.session_id
+     WHERE TRUE {chosen}",
+            key = index_key_sql("tag.rowid", IndexRowKind::Tag),
+            chosen = chosen_rows_sql(choice, "tag.rowid"),
+        ),
+    }
+}
+
+// `error` as the damage of the row it was read from when it is rusqlite's conversion or UTF-8
+// error, which a value that does not read as its type fails with; any other error fails the read,
+// handed back.
+fn damage_of(
+    error: rusqlite::Error,
+    key: u64,
+    owner_key: u64,
+    sequence: Option<i64>,
+) -> Result<DamagedSourceRow, rusqlite::Error> {
+    if !matches!(
+        error,
+        rusqlite::Error::FromSqlConversionFailure(..) | rusqlite::Error::Utf8Error(..)
+    ) {
+        return Err(error);
+    }
+    Ok(DamagedSourceRow {
+        key,
+        owner_key,
+        sequence,
+        damage: error,
+    })
 }
 
 // A row read from its columns: its body's place, not its body, which is read only when wanted.

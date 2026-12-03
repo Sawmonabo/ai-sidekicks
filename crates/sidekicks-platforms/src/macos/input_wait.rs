@@ -152,63 +152,6 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// Whether the terminal's foreground group waits on `terminal`'s input, takes input, and has echo
-/// off, with `sample` and `ps` started on `spawner`'s thread, about a tenth of a second per process
-/// holding the terminal for reading; when `sample` fails and runs again, its two retries add about
-/// three tenths of a second per process when it fails fast, and up to about 10 s when each run
-/// fails just inside its 5 s time limit; a read on a blocking character device other than the
-/// terminal, or on a descriptor kind the read skips (`FSEVENTS`, `NETPOLICY`, `CHANNEL`, `NEXUS`,
-/// `PSHM`, `PSEM`), still reads as a wait on it.
-/// Fails with the system's error when a read is refused for a process this user may read, with
-/// `sample`'s or `ps`'s own error text when either fails on a process still there, `sample` run
-/// three times about 50 ms apart before its failure surfaces, `TimedOut` when either runs past its
-/// time limit, and `InvalidData` when `sample`'s report has no call graph.
-pub async fn read_input_wait(
-    spawner: &Spawner,
-    terminal: &InputTerminal,
-) -> io::Result<InputWaitReading> {
-    // After the reads `may_wait_for_input` makes, `sample` shows where each reader's threads wait:
-    // on the terminal in a read while the process holds no socket, no FIFO open for reading and no
-    // pipe a reader sleeps on, or in a `kevent` while it holds a read knote on the terminal; or in
-    // `select` when that call or `poll` is innermost while it holds no socket, no pipe or FIFO open
-    // for reading and no kqueue. A group macOS refuses to show, as `sudo`'s, waits when the
-    // terminal is set as a password prompt, nothing is queued and `ps` shows a member left and none
-    // running or stopped, as a stopped thread reads nothing until it is continued, whatever call it
-    // stopped in. A reader that ends before `sample` reads it does not wait.
-    let survey = survey_group(spawner, terminal).await?;
-    let mut is_waiting = matches!(survey.wait, GroupWait::Password);
-    let mut is_waiting_in_select = false;
-    if let GroupWait::Readers(readers) = &survey.wait {
-        for reader in readers {
-            match reader_waits(spawner, reader).await? {
-                ReaderWait::OnTerminal => {
-                    is_waiting = true;
-                    break;
-                }
-                ReaderWait::InSelect => is_waiting_in_select = true,
-                ReaderWait::Elsewhere => {}
-            }
-        }
-    }
-    Ok(InputWaitReading {
-        is_waiting,
-        is_waiting_in_select: is_waiting_in_select && !is_waiting,
-        accepts_input: survey.accepts_input,
-        is_echo_off: !terminal.master.is_echo_on,
-    })
-}
-
-/// Whether the terminal's foreground group may wait on `terminal`'s input, read without `sample`:
-/// no input is queued, no thread of the group runs or is stopped, and a process of it holds the
-/// terminal for reading, or a group macOS refuses to show waits on a password, `ps` started on
-/// `spawner`'s thread for such a group. Blocks on the reads; fails as [`read_input_wait`] does.
-pub async fn may_wait_for_input(spawner: &Spawner, terminal: &InputTerminal) -> io::Result<bool> {
-    Ok(!matches!(
-        survey_group(spawner, terminal).await?.wait,
-        GroupWait::RuledOut
-    ))
-}
-
 // What the reads without `sample` show of the foreground group.
 struct GroupSurvey {
     accepts_input: bool,
@@ -264,6 +207,71 @@ enum ProcessSurvey {
         descriptors: ProcessDescriptors,
         is_running_or_stopped: bool,
     },
+}
+
+// Where a thread of one reader waits, as far as `sample` and its descriptors tell.
+enum ReaderWait {
+    OnTerminal,
+    // In `select` or `poll`, whose descriptors no reading shows, with nothing else to wait on.
+    InSelect,
+    Elsewhere,
+}
+
+/// Whether the terminal's foreground group waits on `terminal`'s input, takes input, and has echo
+/// off, with `sample` and `ps` started on `spawner`'s thread, about a tenth of a second per process
+/// holding the terminal for reading; when `sample` fails and runs again, its two retries add about
+/// three tenths of a second per process when it fails fast, and up to about 10 s when each run
+/// fails just inside its 5 s time limit; a read on a blocking character device other than the
+/// terminal, or on a descriptor kind the read skips (`FSEVENTS`, `NETPOLICY`, `CHANNEL`, `NEXUS`,
+/// `PSHM`, `PSEM`), still reads as a wait on it.
+/// Fails with the system's error when a read is refused for a process this user may read, with
+/// `sample`'s or `ps`'s own error text when either fails on a process still there, `sample` run
+/// three times about 50 ms apart before its failure surfaces, `TimedOut` when either runs past its
+/// time limit, and `InvalidData` when `sample`'s report has no call graph.
+pub async fn read_input_wait(
+    spawner: &Spawner,
+    terminal: &InputTerminal,
+) -> io::Result<InputWaitReading> {
+    // After the reads `may_wait_for_input` makes, `sample` shows where each reader's threads wait:
+    // on the terminal in a read while the process holds no socket, no FIFO open for reading and no
+    // pipe a reader sleeps on, or in a `kevent` while it holds a read knote on the terminal; or in
+    // `select` when that call or `poll` is innermost while it holds no socket, no pipe or FIFO open
+    // for reading and no kqueue. A group macOS refuses to show, as `sudo`'s, waits when the
+    // terminal is set as a password prompt, nothing is queued and `ps` shows a member left and none
+    // running or stopped, as a stopped thread reads nothing until it is continued, whatever call it
+    // stopped in. A reader that ends before `sample` reads it does not wait.
+    let survey = survey_group(spawner, terminal).await?;
+    let mut is_waiting = matches!(survey.wait, GroupWait::Password);
+    let mut is_waiting_in_select = false;
+    if let GroupWait::Readers(readers) = &survey.wait {
+        for reader in readers {
+            match reader_waits(spawner, reader).await? {
+                ReaderWait::OnTerminal => {
+                    is_waiting = true;
+                    break;
+                }
+                ReaderWait::InSelect => is_waiting_in_select = true,
+                ReaderWait::Elsewhere => {}
+            }
+        }
+    }
+    Ok(InputWaitReading {
+        is_waiting,
+        is_waiting_in_select: is_waiting_in_select && !is_waiting,
+        accepts_input: survey.accepts_input,
+        is_echo_off: !terminal.master.is_echo_on,
+    })
+}
+
+/// Whether the terminal's foreground group may wait on `terminal`'s input, read without `sample`:
+/// no input is queued, no thread of the group runs or is stopped, and a process of it holds the
+/// terminal for reading, or a group macOS refuses to show waits on a password, `ps` started on
+/// `spawner`'s thread for such a group. Blocks on the reads; fails as [`read_input_wait`] does.
+pub async fn may_wait_for_input(spawner: &Spawner, terminal: &InputTerminal) -> io::Result<bool> {
+    Ok(!matches!(
+        survey_group(spawner, terminal).await?.wait,
+        GroupWait::RuledOut
+    ))
 }
 
 // The reads without `sample` of the terminal's foreground group.
@@ -499,14 +507,6 @@ async fn is_any_running_or_stopped_by_ps(
             .lines()
             .any(|state| state.trim_start().starts_with(['R', 'T'])),
     ))
-}
-
-// Where a thread of one reader waits, as far as `sample` and its descriptors tell.
-enum ReaderWait {
-    OnTerminal,
-    // In `select` or `poll`, whose descriptors no reading shows, with nothing else to wait on.
-    InSelect,
-    Elsewhere,
 }
 
 // Where the threads of `reader` wait, read through `sample`; a reader that ended before `sample`

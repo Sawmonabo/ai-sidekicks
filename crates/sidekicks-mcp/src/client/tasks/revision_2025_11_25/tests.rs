@@ -8,51 +8,6 @@ use crate::client::test_server::{
     track_call, v1_initialize_result, v1_status_reply, v1_task,
 };
 
-/// A 2025-11-25 server whose `track` tool runs only as a task `task-1`, answering `tasks/get`
-/// through `poll_reply` with the poll's number and `tasks/result` through `result_reply`.
-fn task_server(
-    mut poll_reply: impl FnMut(usize) -> Reply + Send + 'static,
-    mut result_reply: impl FnMut() -> Reply + Send + 'static,
-) -> Responder {
-    let mut polls = 0;
-    Box::new(move |method, _params| match method {
-        "initialize" => Reply::Answer(json!({ "result": v1_initialize_result() })),
-        "tools/list" => Reply::Answer(json!({ "result": { "tools": [{
-            "name": "track",
-            "inputSchema": { "type": "object" },
-            "execution": { "taskSupport": "required" },
-        }] } })),
-        "tools/call" => Reply::Answer(json!({ "result": { "task": v1_task("working") } })),
-        "tasks/get" => {
-            polls += 1;
-            poll_reply(polls)
-        }
-        "tasks/result" => result_reply(),
-        "tasks/cancel" => Reply::Answer(json!({ "result": v1_task("cancelled") })),
-        _ => method_not_found(),
-    })
-}
-
-/// A 2025-11-25 task whose second poll waits on input, which its `tasks/result` asks for.
-fn asking_task_server() -> Responder {
-    task_server(
-        |poll| match poll {
-            1 => v1_status_reply("working"),
-            _ => v1_status_reply("input_required"),
-        },
-        || {
-            let mut params = board_form();
-            params["_meta"] = json!({
-                "io.modelcontextprotocol/related-task": { "taskId": "task-1" },
-            });
-            Reply::AskFirst {
-                request: json!({ "method": "elicitation/create", "params": params }),
-                then: json!({ "result": text_result("tracked") }),
-            }
-        },
-    )
-}
-
 // Mutation: in `tasks.rs`'s `watch_key`, leave out the session; the second watch then
 // replaces the first and one session's question goes out under the other's run.
 #[tokio::test(start_paused = true)]
@@ -162,4 +117,49 @@ async fn a_server_flooding_status_notifications_is_polled_no_more_often_than_250
             "a woken poll waits 250 ms from the last, not {gap:?}"
         );
     }
+}
+
+/// A 2025-11-25 server whose `track` tool runs only as a task `task-1`, answering `tasks/get`
+/// through `poll_reply` with the poll's number and `tasks/result` through `result_reply`.
+fn task_server(
+    mut poll_reply: impl FnMut(usize) -> Reply + Send + 'static,
+    mut result_reply: impl FnMut() -> Reply + Send + 'static,
+) -> Responder {
+    let mut polls = 0;
+    Box::new(move |method, _params| match method {
+        "initialize" => Reply::Answer(json!({ "result": v1_initialize_result() })),
+        "tools/list" => Reply::Answer(json!({ "result": { "tools": [{
+            "name": "track",
+            "inputSchema": { "type": "object" },
+            "execution": { "taskSupport": "required" },
+        }] } })),
+        "tools/call" => Reply::Answer(json!({ "result": { "task": v1_task("working") } })),
+        "tasks/get" => {
+            polls += 1;
+            poll_reply(polls)
+        }
+        "tasks/result" => result_reply(),
+        "tasks/cancel" => Reply::Answer(json!({ "result": v1_task("cancelled") })),
+        _ => method_not_found(),
+    })
+}
+
+/// A 2025-11-25 task whose second poll waits on input, which its `tasks/result` asks for.
+fn asking_task_server() -> Responder {
+    task_server(
+        |poll| match poll {
+            1 => v1_status_reply("working"),
+            _ => v1_status_reply("input_required"),
+        },
+        || {
+            let mut params = board_form();
+            params["_meta"] = json!({
+                "io.modelcontextprotocol/related-task": { "taskId": "task-1" },
+            });
+            Reply::AskFirst {
+                request: json!({ "method": "elicitation/create", "params": params }),
+                then: json!({ "result": text_result("tracked") }),
+            }
+        },
+    )
 }

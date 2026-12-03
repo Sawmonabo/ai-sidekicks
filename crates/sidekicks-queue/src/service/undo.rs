@@ -6,10 +6,6 @@
 //! message ahead of every send held meanwhile and opens the lead's next turn with it. The order an
 //! undo runs these in, with its stops and the lead's interrupt between, is `order`'s.
 
-pub mod order;
-pub(crate) mod reach;
-mod release;
-
 use std::sync::{Arc, Weak};
 
 use sidekicks_contracts::event::envelope::SourcePosition;
@@ -55,6 +51,10 @@ use crate::delivery::UndoHoldId;
 use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
 
+pub mod order;
+pub(crate) mod reach;
+mod release;
+
 /// One undo's hold on a session's lead, from [`RunQueue::hold_for_undo`]: the cut borrows it and
 /// [`RunQueue::release_undo_hold`] consumes it, so a hold is let go once. A hold dropped
 /// unreleased, its undo canceled or failed, is let go on a task of the queue's own, as a release
@@ -69,45 +69,6 @@ pub struct UndoHold {
     hold_id: UndoHoldId,
     // The queue the drop lets the hold go through; empty once a release took the hold.
     queue: Weak<RunQueue>,
-}
-
-impl UndoHold {
-    // Takes the hold for a release, so its drop lets nothing go.
-    fn take(mut self) -> (SessionId, ClientUuid, UndoHoldId) {
-        self.queue = Weak::new();
-        (self.session_id, self.undo_key.clone(), self.hold_id)
-    }
-}
-
-impl Drop for UndoHold {
-    fn drop(&mut self) {
-        let Some(queue) = self.queue.upgrade() else {
-            return;
-        };
-        let (session_id, undo_key, hold_id) =
-            (self.session_id, self.undo_key.clone(), self.hold_id);
-        if tokio::runtime::Handle::try_current().is_err() {
-            // Off the runtime nothing can open the lead's next turn or resume a run, so the hold
-            // alone goes: the runs whose resume it held back are dropped, each paused run's pause
-            // standing for the person's next press.
-            let _owed_resumes = queue.delivery.release_undo_hold(session_id, hold_id);
-            return;
-        }
-        let releases = queue.releases.clone();
-        releases.spawn(async move {
-            if let Err(error) = queue
-                .let_go_undo_hold(session_id, undo_key, hold_id, None)
-                .await
-            {
-                tracing::error!(
-                    session_id = %session_id,
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "opening the lead's next turn after a dropped undo hold failed; the session's \
-                     next send opens it"
-                );
-            }
-        });
-    }
 }
 
 /// What a conversation cut did.
@@ -212,47 +173,6 @@ pub enum ConversationCutError {
     /// A read or the provider's cut failed, writing nothing.
     #[error(transparent)]
     Queue(#[from] QueueError),
-}
-
-// The driver of `reach`'s run, which a reach read with the conversation in scope resolves.
-fn driver_of(reach: &ReachRead) -> &Arc<dyn ProviderDriver> {
-    reach
-        .driver
-        .as_ref()
-        .expect("a reach read with the conversation in scope resolves its driver")
-}
-
-// The statements taking up `fork`, which a cut moved the session onto off `source`: the fork as a
-// conversation the session left, so the purge reaches it whatever follows, then the fork's binding
-// row as `source`'s relaunch with the conversation it left. Fails where the store refuses the
-// fork's handle.
-fn compose_fork_statements(
-    session_id: SessionId,
-    source: &RuntimeBinding,
-    fork: &ForkedBinding,
-) -> Result<Vec<WriteStatement>, RuntimeBindingStoreError> {
-    let resume_handle = fork.resume_handle.as_str();
-    let mut statements = vec![compose_fork_left_conversation_insert(
-        session_id,
-        source,
-        resume_handle,
-    )?];
-    statements.extend(compose_relaunch_statements(&RuntimeBindingRelaunch {
-        predecessor_id: source.id.clone(),
-        binding_id: fork.binding_id.clone(),
-        resume_handle: resume_handle.to_owned(),
-        spawned_version: fork.spawned_version.clone(),
-        left_conversations: LeftConversation::of_relaunch(session_id, source, resume_handle)
-            .into_iter()
-            .collect(),
-    })?);
-    Ok(statements)
-}
-
-impl From<DatabaseReadError> for ConversationCutError {
-    fn from(error: DatabaseReadError) -> Self {
-        Self::Queue(error.into())
-    }
 }
 
 // What the cut of a reach writes, read before the provider is asked.
@@ -699,5 +619,85 @@ impl RunQueue {
                 })
             })
             .await
+    }
+}
+
+impl UndoHold {
+    // Takes the hold for a release, so its drop lets nothing go.
+    fn take(mut self) -> (SessionId, ClientUuid, UndoHoldId) {
+        self.queue = Weak::new();
+        (self.session_id, self.undo_key.clone(), self.hold_id)
+    }
+}
+
+impl Drop for UndoHold {
+    fn drop(&mut self) {
+        let Some(queue) = self.queue.upgrade() else {
+            return;
+        };
+        let (session_id, undo_key, hold_id) =
+            (self.session_id, self.undo_key.clone(), self.hold_id);
+        if tokio::runtime::Handle::try_current().is_err() {
+            // Off the runtime nothing can open the lead's next turn or resume a run, so the hold
+            // alone goes: the runs whose resume it held back are dropped, each paused run's pause
+            // standing for the person's next press.
+            let _owed_resumes = queue.delivery.release_undo_hold(session_id, hold_id);
+            return;
+        }
+        let releases = queue.releases.clone();
+        releases.spawn(async move {
+            if let Err(error) = queue
+                .let_go_undo_hold(session_id, undo_key, hold_id, None)
+                .await
+            {
+                tracing::error!(
+                    session_id = %session_id,
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "opening the lead's next turn after a dropped undo hold failed; the session's \
+                     next send opens it"
+                );
+            }
+        });
+    }
+}
+
+// The driver of `reach`'s run, which a reach read with the conversation in scope resolves.
+fn driver_of(reach: &ReachRead) -> &Arc<dyn ProviderDriver> {
+    reach
+        .driver
+        .as_ref()
+        .expect("a reach read with the conversation in scope resolves its driver")
+}
+
+// The statements taking up `fork`, which a cut moved the session onto off `source`: the fork as a
+// conversation the session left, so the purge reaches it whatever follows, then the fork's binding
+// row as `source`'s relaunch with the conversation it left. Fails where the store refuses the
+// fork's handle.
+fn compose_fork_statements(
+    session_id: SessionId,
+    source: &RuntimeBinding,
+    fork: &ForkedBinding,
+) -> Result<Vec<WriteStatement>, RuntimeBindingStoreError> {
+    let resume_handle = fork.resume_handle.as_str();
+    let mut statements = vec![compose_fork_left_conversation_insert(
+        session_id,
+        source,
+        resume_handle,
+    )?];
+    statements.extend(compose_relaunch_statements(&RuntimeBindingRelaunch {
+        predecessor_id: source.id.clone(),
+        binding_id: fork.binding_id.clone(),
+        resume_handle: resume_handle.to_owned(),
+        spawned_version: fork.spawned_version.clone(),
+        left_conversations: LeftConversation::of_relaunch(session_id, source, resume_handle)
+            .into_iter()
+            .collect(),
+    })?);
+    Ok(statements)
+}
+
+impl From<DatabaseReadError> for ConversationCutError {
+    fn from(error: DatabaseReadError) -> Self {
+        Self::Queue(error.into())
     }
 }

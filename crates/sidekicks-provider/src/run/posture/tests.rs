@@ -12,6 +12,16 @@ use sidekicks_std::file::bounded_read::hold_reads_of;
 use super::*;
 use crate::driver::test_registry::new_session_id;
 
+// The stored level a test sets, each read answering it where it differs from the request.
+#[derive(Default)]
+struct StoredLevel(Mutex<Option<ExecutionPosture>>);
+
+// A session's level stored again during each of a gate's reads of it, counting the reads.
+struct MovingLevel {
+    service: Arc<ExecutionPostureService>,
+    reads: AtomicUsize,
+}
+
 fn filesystem_path(path: &Path) -> FilesystemPath {
     FilesystemPath::new(path.to_string_lossy().into_owned()).expect("a test path is valid")
 }
@@ -21,6 +31,72 @@ fn ask_posture(credential_policy_ref: &str, root: FilesystemPath) -> ExecutionPo
         credential_policy_ref: CredentialPolicyRef::new(credential_policy_ref.to_owned())
             .expect("a short name is a valid reference"),
         writable_roots: vec![root],
+    }
+}
+
+fn run_context(session_id: SessionId, execution_posture: ExecutionPosture) -> RunSetupContext {
+    RunSetupContext {
+        run_id: RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),
+        session_id,
+        opening_words: None,
+        workspace_id: None,
+        parent_run: None,
+        execution_posture,
+    }
+}
+
+fn ended(context: &RunSetupContext) -> RunTerminalContext {
+    RunTerminalContext {
+        run_id: context.run_id,
+        session_id: context.session_id,
+        terminal_state: RunState::Completed,
+        run_version: 1,
+    }
+}
+
+async fn pass_gate(service: &ExecutionPostureService, context: &RunSetupContext) {
+    service
+        .assert_run_ready(context)
+        .await
+        .expect("the run's posture resolves");
+}
+
+fn readonly() -> ExecutionPosture {
+    compose_execution_posture(
+        PermissionLevel::Readonly,
+        FilesystemPath::new("/unused".to_owned()).expect("a valid path"),
+    )
+}
+
+// A session's level move, resolved as the move resolves it, onto a real Sandboxed root.
+async fn moved_sandboxed(git_folder: &Path) -> ExecutionPosture {
+    resolve_posture(&compose_execution_posture(
+        PermissionLevel::Sandboxed,
+        filesystem_path(git_folder),
+    ))
+    .await
+    .expect("the Sandboxed root resolves")
+}
+
+impl StoredSessionPosture for StoredLevel {
+    fn stored_posture<'a>(
+        &'a self,
+        _session_id: SessionId,
+        _requested: &'a ExecutionPosture,
+    ) -> BoxFuture<'a, Result<Option<ExecutionPosture>, Box<dyn Error + Send + Sync>>> {
+        Box::pin(std::future::ready(Ok(lock(&self.0).clone())))
+    }
+}
+
+impl StoredSessionPosture for MovingLevel {
+    fn stored_posture<'a>(
+        &'a self,
+        session_id: SessionId,
+        _requested: &'a ExecutionPosture,
+    ) -> BoxFuture<'a, Result<Option<ExecutionPosture>, Box<dyn Error + Send + Sync>>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.service.note_level_stored(&session_id);
+        Box::pin(std::future::ready(Ok(None)))
     }
 }
 
@@ -128,50 +204,6 @@ async fn a_reference_to_another_list_is_refused() {
     ));
 }
 
-fn run_context(session_id: SessionId, execution_posture: ExecutionPosture) -> RunSetupContext {
-    RunSetupContext {
-        run_id: RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),
-        session_id,
-        opening_words: None,
-        workspace_id: None,
-        parent_run: None,
-        execution_posture,
-    }
-}
-
-fn ended(context: &RunSetupContext) -> RunTerminalContext {
-    RunTerminalContext {
-        run_id: context.run_id,
-        session_id: context.session_id,
-        terminal_state: RunState::Completed,
-        run_version: 1,
-    }
-}
-
-async fn pass_gate(service: &ExecutionPostureService, context: &RunSetupContext) {
-    service
-        .assert_run_ready(context)
-        .await
-        .expect("the run's posture resolves");
-}
-
-fn readonly() -> ExecutionPosture {
-    compose_execution_posture(
-        PermissionLevel::Readonly,
-        FilesystemPath::new("/unused".to_owned()).expect("a valid path"),
-    )
-}
-
-// A session's level move, resolved as the move resolves it, onto a real Sandboxed root.
-async fn moved_sandboxed(git_folder: &Path) -> ExecutionPosture {
-    resolve_posture(&compose_execution_posture(
-        PermissionLevel::Sandboxed,
-        filesystem_path(git_folder),
-    ))
-    .await
-    .expect("the Sandboxed root resolves")
-}
-
 #[tokio::test]
 async fn a_run_read_before_its_session_moved_runs_at_the_moved_posture() {
     let home = tempfile::tempdir().expect("a scratch home");
@@ -262,20 +294,6 @@ async fn a_run_of_another_session_keeps_its_own_posture() {
     }
 }
 
-// The stored level a test sets, each read answering it where it differs from the request.
-#[derive(Default)]
-struct StoredLevel(Mutex<Option<ExecutionPosture>>);
-
-impl StoredSessionPosture for StoredLevel {
-    fn stored_posture<'a>(
-        &'a self,
-        _session_id: SessionId,
-        _requested: &'a ExecutionPosture,
-    ) -> BoxFuture<'a, Result<Option<ExecutionPosture>, Box<dyn Error + Send + Sync>>> {
-        Box::pin(std::future::ready(Ok(lock(&self.0).clone())))
-    }
-}
-
 // A level stored with no process while a gate resolves the earlier stored level is read again
 // by that gate before it keeps a posture. Killed by an insert that does not compare the
 // session's stores.
@@ -307,24 +325,6 @@ async fn a_gate_reads_a_level_stored_while_it_resolved() {
     gate.await.expect("the run's posture resolves");
 
     assert_eq!(service.resolved_posture_for(&run.run_id), Some(yolo));
-}
-
-// A session's level stored again during each of a gate's reads of it, counting the reads.
-struct MovingLevel {
-    service: Arc<ExecutionPostureService>,
-    reads: AtomicUsize,
-}
-
-impl StoredSessionPosture for MovingLevel {
-    fn stored_posture<'a>(
-        &'a self,
-        session_id: SessionId,
-        _requested: &'a ExecutionPosture,
-    ) -> BoxFuture<'a, Result<Option<ExecutionPosture>, Box<dyn Error + Send + Sync>>> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        self.service.note_level_stored(&session_id);
-        Box::pin(std::future::ready(Ok(None)))
-    }
 }
 
 // A session whose level was never stored has its gate read no stored level; one whose level is

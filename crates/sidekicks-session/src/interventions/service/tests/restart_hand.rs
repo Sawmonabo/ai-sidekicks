@@ -31,53 +31,6 @@ const HAND_CUT_BOUND: Duration = Duration::from_secs(1);
 /// A person's interrupt pending at the restart, as its stored record reads.
 const PENDING_PERSON_RECORD: &str = r#"{"pending":"nextTurn"}"#;
 
-impl Harness {
-    // Records an interrupt of the run left in `state` with its stored `record`, asked at version 1
-    // from `device`, none for the daemon's own, as a restart finds it; answers its id.
-    fn record_pending_interrupt(&self, state: &str, record: &str, device: Option<&str>) -> String {
-        let id = mint_uuid_v7().to_string();
-        self.database
-            .reader()
-            .execute(
-                &format!(
-                    "INSERT INTO interventions (id, target_run_id, type, state, payload, device_id,
-                       expected_run_version, client_idempotency_key, created_at)
-                     VALUES (?1, ?2, 'interrupt', ?3, ?4, ?5, 1, ?1, {DATABASE_NOW_SQL})"
-                ),
-                params![id, self.run_id.text().as_str(), state, record, device],
-            )
-            .expect("the test records the interrupt");
-        id
-    }
-
-    // The state of intervention `id`.
-    fn intervention_state(&self, id: &str) -> String {
-        self.database
-            .reader()
-            .query_row(
-                "SELECT state FROM interventions WHERE id = ?1",
-                [id],
-                |row| row.get(0),
-            )
-            .expect("the intervention's state reads")
-    }
-
-    // The trigger of the run's interrupted end, `None` when it carries none.
-    fn interrupted_trigger(&self) -> Option<String> {
-        self.database
-            .reader()
-            .query_row(
-                "SELECT json_extract(payload, '$.trigger') FROM session_events
-                  WHERE run_id = ?1 AND type = 'agent.run.interrupted'",
-                [self.run_id.text().as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .expect("the run's end reads")
-            .expect("the run ended interrupted")
-    }
-}
-
 // A limit's `accepted` row a restart found, whose hand ended with the old process, is carried out
 // once as its live hand would: one driver call, the row `applied` and the run ended `interrupted`
 // with the step limit's trigger, with no queue hold taken. Killed by the limit's arm dropped (the
@@ -135,23 +88,6 @@ async fn a_restart_hands_an_undos_interrupt_nothing() {
         "running"
     );
     assert_eq!(harness.holds_taken.load(Ordering::SeqCst), 0);
-}
-
-// A driver whose interrupt never answers, the call sent to the receiver once made.
-fn driver_holding_its_interrupt() -> (MockProviderDriver, oneshot::Receiver<()>) {
-    let (reached, reaching) = oneshot::channel();
-    let reached = Mutex::new(Some(reached));
-    let mut driver = MockProviderDriver::new();
-    driver
-        .expect_apply_intervention()
-        .times(1)
-        .returning(move |_| {
-            if let Some(reached) = reached.lock().expect("the signal is not poisoned").take() {
-                reached.send(()).expect("the test waits for the call");
-            }
-            std::future::pending().boxed()
-        });
-    (driver, reaching)
 }
 
 /// The engine's interrupt hand a test holds in its driver when the daemon's stop comes.
@@ -226,5 +162,69 @@ async fn the_stop_cuts_an_interrupt_hand_held_in_its_driver(#[case] hand: HeldHa
             .expect("the caller answers once the hand is cut")
             .expect("the caller's task ends");
         assert!(is_cut, "the caller's answer reads as the stop cut it");
+    }
+}
+
+// A driver whose interrupt never answers, the call sent to the receiver once made.
+fn driver_holding_its_interrupt() -> (MockProviderDriver, oneshot::Receiver<()>) {
+    let (reached, reaching) = oneshot::channel();
+    let reached = Mutex::new(Some(reached));
+    let mut driver = MockProviderDriver::new();
+    driver
+        .expect_apply_intervention()
+        .times(1)
+        .returning(move |_| {
+            if let Some(reached) = reached.lock().expect("the signal is not poisoned").take() {
+                reached.send(()).expect("the test waits for the call");
+            }
+            std::future::pending().boxed()
+        });
+    (driver, reaching)
+}
+
+impl Harness {
+    // Records an interrupt of the run left in `state` with its stored `record`, asked at version 1
+    // from `device`, none for the daemon's own, as a restart finds it; answers its id.
+    fn record_pending_interrupt(&self, state: &str, record: &str, device: Option<&str>) -> String {
+        let id = mint_uuid_v7().to_string();
+        self.database
+            .reader()
+            .execute(
+                &format!(
+                    "INSERT INTO interventions (id, target_run_id, type, state, payload, device_id,
+                       expected_run_version, client_idempotency_key, created_at)
+                     VALUES (?1, ?2, 'interrupt', ?3, ?4, ?5, 1, ?1, {DATABASE_NOW_SQL})"
+                ),
+                params![id, self.run_id.text().as_str(), state, record, device],
+            )
+            .expect("the test records the interrupt");
+        id
+    }
+
+    // The state of intervention `id`.
+    fn intervention_state(&self, id: &str) -> String {
+        self.database
+            .reader()
+            .query_row(
+                "SELECT state FROM interventions WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .expect("the intervention's state reads")
+    }
+
+    // The trigger of the run's interrupted end, `None` when it carries none.
+    fn interrupted_trigger(&self) -> Option<String> {
+        self.database
+            .reader()
+            .query_row(
+                "SELECT json_extract(payload, '$.trigger') FROM session_events
+                  WHERE run_id = ?1 AND type = 'agent.run.interrupted'",
+                [self.run_id.text().as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("the run's end reads")
+            .expect("the run ended interrupted")
     }
 }

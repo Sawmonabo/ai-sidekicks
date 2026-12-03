@@ -9,8 +9,6 @@
 //! - No sequence: the append path mints it inside the write.
 //! - The append receipt is returned as is.
 
-mod payloads;
-
 use std::sync::Arc;
 
 use garde::Validate as _;
@@ -39,6 +37,8 @@ use crate::events::log_service::{
 };
 use crate::events::session::append_lock::SessionAppendHold;
 
+mod payloads;
+
 /// A payload that names the session it belongs to and who acted, so the envelope reads both from
 /// it and the two cannot disagree.
 pub trait AppendedPayload {
@@ -61,6 +61,195 @@ pub struct SessionEventDraft {
     workflow_run_id: Option<UuidText>,
     content_body: Option<String>,
     occurred_at: Option<WireInstant>,
+}
+
+/// An event's envelope beside the bytes its row stores as its body.
+pub(crate) type EnvelopeWithBody = (UnsequencedEventEnvelope, StoredBody);
+
+/// What makes a row a stored part of a patch-bearing completion rather than an event of its own:
+/// it joins the completion's row and is never published, streamed or counted as an event.
+#[derive(Clone, Debug)]
+pub(crate) struct StoredPatchPart {
+    /// The completion's event id, the key its parts join its row by.
+    pub(crate) completion_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
+    /// Where it sits in the completion's file list.
+    pub(crate) place: PatchPartPlace,
+}
+
+/// Why a typed event could not be drafted.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionEventDraftError {
+    /// The event breaks one of its type's checks.
+    #[error("the event breaks a check of its type")]
+    Check(#[from] garde::Report),
+    /// The payload does not serialize to a JSON object.
+    #[error("the event's payload is not a JSON object")]
+    Payload(#[from] serde_json::Error),
+}
+
+/// An event to append: every member of the stored envelope but `sequence`, which the writer mints
+/// inside its transaction. Its session, type, payload and run come from a [`SessionEventDraft`]
+/// only, so they always agree.
+#[derive(Clone, Debug)]
+pub struct UnsequencedEventEnvelope {
+    /// The event's id.
+    pub id: FreeFormText<EVENT_FIELD_MAX_LEN>,
+    /// When the event occurred; stored in UTC to the millisecond.
+    pub occurred_at: EventOccurredAt,
+    /// Who acted: a person's or an agent's id, `None` when the daemon did; stored as `NULL`.
+    pub(crate) actor: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    /// The id that ties this event to others of one operation.
+    pub(crate) correlation_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    /// The id of what caused this event.
+    pub(crate) causation_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    /// The producer's envelope version.
+    pub(crate) version: EventEnvelopeVersion,
+    session_id: SessionId,
+    event_type: SessionEventType,
+    payload: Map<String, Value>,
+    run: Option<EventRun>,
+    workflow_run_id: Option<UuidText>,
+    patch_part: Option<StoredPatchPart>,
+}
+
+/// Builds one session event envelope from a typed event and appends it to the event log.
+pub struct SessionEventAppender {
+    event_log: Arc<EventLogService>,
+    version: EventEnvelopeVersion,
+}
+
+/// The envelope linkage and the atomic table write one append carries.
+#[derive(Debug, Default)]
+pub struct SessionEventLinkage {
+    /// The instant the main event records, for a producer whose rows in the same write carry it
+    /// too; its draft's when `None`, else the clock's. A preceding event records its own draft's.
+    pub occurred_at: Option<WireInstant>,
+    /// The id that ties this event to others of one operation.
+    pub correlation_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    /// The id of what caused this event.
+    pub causation_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    /// Statements committed in the same write just before the rows; see
+    /// [`EventLogAppendOptions::transactional_prelude`].
+    pub transactional_prelude: Vec<WriteStatement>,
+    /// A body-bearing event's prose, kept beside its payload.
+    pub content_body: Option<String>,
+    /// Events committed in the same write, in order, just before this one.
+    pub preceding_events: Vec<SessionEventDraft>,
+}
+
+/// Why an append through the appender was not kept; none of its events is stored.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionEventAppendError {
+    /// The linkage's or a draft's `occurredAt` cannot take the stored form, one finer than a
+    /// millisecond among them.
+    #[error("the event's occurredAt cannot be stored")]
+    OccurredAt(#[from] OccurredAtNormalizationRefusal),
+    /// The event log refused or did not keep the append.
+    #[error(transparent)]
+    Append(#[from] EventAppendError),
+}
+
+/// Why an emitter's typed event was not appended, refused at its draft or at its append; none of
+/// its write is kept.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionEventEmitError {
+    /// The event breaks one of its type's checks.
+    #[error("the event could not be drafted")]
+    Draft(#[from] SessionEventDraftError),
+    /// The event log did not keep the append.
+    #[error("the event was not appended")]
+    Append(#[from] SessionEventAppendError),
+}
+
+impl SessionEventAppender {
+    /// An appender writing envelopes of `version` to `event_log`.
+    pub fn new(event_log: Arc<EventLogService>, version: EventEnvelopeVersion) -> Self {
+        Self { event_log, version }
+    }
+
+    /// Appends `draft`, after the linkage's preceding events in the same write, and returns once
+    /// it committed. Fails as [`SessionEventAppendError`] says.
+    pub async fn append(
+        &self,
+        draft: SessionEventDraft,
+        linkage: SessionEventLinkage,
+    ) -> Result<EventLogAppendReceipt, SessionEventAppendError> {
+        let (envelope, options) = self.envelope_of(draft, linkage)?;
+        Ok(self.event_log.append(envelope, options).await?)
+    }
+
+    /// Appends as [`SessionEventAppender::append`] does, under `hold`, the caller's own hold on
+    /// the draft's session.
+    pub async fn append_held(
+        &self,
+        hold: &SessionAppendHold,
+        draft: SessionEventDraft,
+        linkage: SessionEventLinkage,
+    ) -> Result<EventLogAppendReceipt, SessionEventAppendError> {
+        let (envelope, options) = self.envelope_of(draft, linkage)?;
+        Ok(self.event_log.append_held(hold, envelope, options).await?)
+    }
+
+    /// Appends each draft of `appends` after its linkage's preceding events, all in one write
+    /// that stores every one or none, each draft of any session at that session's next sequences,
+    /// and returns once it committed, with one receipt per draft in the given order. Fails as
+    /// [`SessionEventAppendError`] says; see [`EventLogService::append_together`].
+    pub async fn append_together(
+        &self,
+        appends: Vec<(SessionEventDraft, SessionEventLinkage)>,
+    ) -> Result<Vec<EventLogAppendReceipt>, SessionEventAppendError> {
+        let envelopes = appends
+            .into_iter()
+            .map(|(draft, linkage)| self.envelope_of(draft, linkage))
+            .collect::<Result<_, _>>()?;
+        Ok(self.event_log.append_together(envelopes).await?)
+    }
+
+    fn envelope_of(
+        &self,
+        mut draft: SessionEventDraft,
+        linkage: SessionEventLinkage,
+    ) -> Result<(UnsequencedEventEnvelope, EventLogAppendOptions), SessionEventAppendError> {
+        let SessionEventLinkage {
+            occurred_at,
+            correlation_id,
+            causation_id,
+            transactional_prelude,
+            content_body,
+            preceding_events,
+        } = linkage;
+        // Built in write order, so the ids minted for them rise with their sequences.
+        let preceding_events = preceding_events
+            .into_iter()
+            .map(|mut preceding| {
+                let content_body = preceding.content_body.take();
+                let occurred_at = stored_occurred_at(preceding.occurred_at.take())?;
+                let envelope = UnsequencedEventEnvelope::new(
+                    preceding,
+                    occurred_at,
+                    None,
+                    None,
+                    self.version.clone(),
+                );
+                Ok((envelope, content_body))
+            })
+            .collect::<Result<_, SessionEventAppendError>>()?;
+        let occurred_at = stored_occurred_at(occurred_at.or_else(|| draft.occurred_at.take()))?;
+        let draft_body = draft.content_body.take();
+        let envelope = UnsequencedEventEnvelope::new(
+            draft,
+            occurred_at,
+            correlation_id,
+            causation_id,
+            self.version.clone(),
+        );
+        let options = EventLogAppendOptions {
+            content_body: content_body.or(draft_body),
+            transactional_prelude,
+            preceding_events,
+        };
+        Ok((envelope, options))
+    }
 }
 
 impl SessionEventDraft {
@@ -123,55 +312,6 @@ impl SessionEventDraft {
             ..self
         }
     }
-}
-
-/// An event's envelope beside the bytes its row stores as its body.
-pub(crate) type EnvelopeWithBody = (UnsequencedEventEnvelope, StoredBody);
-
-/// What makes a row a stored part of a patch-bearing completion rather than an event of its own:
-/// it joins the completion's row and is never published, streamed or counted as an event.
-#[derive(Clone, Debug)]
-pub(crate) struct StoredPatchPart {
-    /// The completion's event id, the key its parts join its row by.
-    pub(crate) completion_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
-    /// Where it sits in the completion's file list.
-    pub(crate) place: PatchPartPlace,
-}
-
-/// Why a typed event could not be drafted.
-#[derive(Debug, thiserror::Error)]
-pub enum SessionEventDraftError {
-    /// The event breaks one of its type's checks.
-    #[error("the event breaks a check of its type")]
-    Check(#[from] garde::Report),
-    /// The payload does not serialize to a JSON object.
-    #[error("the event's payload is not a JSON object")]
-    Payload(#[from] serde_json::Error),
-}
-
-/// An event to append: every member of the stored envelope but `sequence`, which the writer mints
-/// inside its transaction. Its session, type, payload and run come from a [`SessionEventDraft`]
-/// only, so they always agree.
-#[derive(Clone, Debug)]
-pub struct UnsequencedEventEnvelope {
-    /// The event's id.
-    pub id: FreeFormText<EVENT_FIELD_MAX_LEN>,
-    /// When the event occurred; stored in UTC to the millisecond.
-    pub occurred_at: EventOccurredAt,
-    /// Who acted: a person's or an agent's id, `None` when the daemon did; stored as `NULL`.
-    pub(crate) actor: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
-    /// The id that ties this event to others of one operation.
-    pub(crate) correlation_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
-    /// The id of what caused this event.
-    pub(crate) causation_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
-    /// The producer's envelope version.
-    pub(crate) version: EventEnvelopeVersion,
-    session_id: SessionId,
-    event_type: SessionEventType,
-    payload: Map<String, Value>,
-    run: Option<EventRun>,
-    workflow_run_id: Option<UuidText>,
-    patch_part: Option<StoredPatchPart>,
 }
 
 impl UnsequencedEventEnvelope {
@@ -298,50 +438,6 @@ impl UnsequencedEventEnvelope {
         Ok((rows.opening, parts))
     }
 }
-
-/// The envelope linkage and the atomic table write one append carries.
-#[derive(Debug, Default)]
-pub struct SessionEventLinkage {
-    /// The instant the main event records, for a producer whose rows in the same write carry it
-    /// too; its draft's when `None`, else the clock's. A preceding event records its own draft's.
-    pub occurred_at: Option<WireInstant>,
-    /// The id that ties this event to others of one operation.
-    pub correlation_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
-    /// The id of what caused this event.
-    pub causation_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
-    /// Statements committed in the same write just before the rows; see
-    /// [`EventLogAppendOptions::transactional_prelude`].
-    pub transactional_prelude: Vec<WriteStatement>,
-    /// A body-bearing event's prose, kept beside its payload.
-    pub content_body: Option<String>,
-    /// Events committed in the same write, in order, just before this one.
-    pub preceding_events: Vec<SessionEventDraft>,
-}
-
-/// Why an append through the appender was not kept; none of its events is stored.
-#[derive(Debug, thiserror::Error)]
-pub enum SessionEventAppendError {
-    /// The linkage's or a draft's `occurredAt` cannot take the stored form, one finer than a
-    /// millisecond among them.
-    #[error("the event's occurredAt cannot be stored")]
-    OccurredAt(#[from] OccurredAtNormalizationRefusal),
-    /// The event log refused or did not keep the append.
-    #[error(transparent)]
-    Append(#[from] EventAppendError),
-}
-
-/// Why an emitter's typed event was not appended, refused at its draft or at its append; none of
-/// its write is kept.
-#[derive(Debug, thiserror::Error)]
-pub enum SessionEventEmitError {
-    /// The event breaks one of its type's checks.
-    #[error("the event could not be drafted")]
-    Draft(#[from] SessionEventDraftError),
-    /// The event log did not keep the append.
-    #[error("the event was not appended")]
-    Append(#[from] SessionEventAppendError),
-}
-
 impl SessionEventAppendError {
     /// The writer's failure, when the writer is what did not keep the append.
     pub fn write_error(&self) -> Option<&WriteError> {
@@ -384,103 +480,6 @@ impl SessionEventEmitError {
             }
             other @ (Self::Draft(_) | Self::Append(_)) => Err(other),
         }
-    }
-}
-
-/// Builds one session event envelope from a typed event and appends it to the event log.
-pub struct SessionEventAppender {
-    event_log: Arc<EventLogService>,
-    version: EventEnvelopeVersion,
-}
-
-impl SessionEventAppender {
-    /// An appender writing envelopes of `version` to `event_log`.
-    pub fn new(event_log: Arc<EventLogService>, version: EventEnvelopeVersion) -> Self {
-        Self { event_log, version }
-    }
-
-    /// Appends `draft`, after the linkage's preceding events in the same write, and returns once
-    /// it committed. Fails as [`SessionEventAppendError`] says.
-    pub async fn append(
-        &self,
-        draft: SessionEventDraft,
-        linkage: SessionEventLinkage,
-    ) -> Result<EventLogAppendReceipt, SessionEventAppendError> {
-        let (envelope, options) = self.envelope_of(draft, linkage)?;
-        Ok(self.event_log.append(envelope, options).await?)
-    }
-
-    /// Appends as [`SessionEventAppender::append`] does, under `hold`, the caller's own hold on
-    /// the draft's session.
-    pub async fn append_held(
-        &self,
-        hold: &SessionAppendHold,
-        draft: SessionEventDraft,
-        linkage: SessionEventLinkage,
-    ) -> Result<EventLogAppendReceipt, SessionEventAppendError> {
-        let (envelope, options) = self.envelope_of(draft, linkage)?;
-        Ok(self.event_log.append_held(hold, envelope, options).await?)
-    }
-
-    /// Appends each draft of `appends` after its linkage's preceding events, all in one write
-    /// that stores every one or none, each draft of any session at that session's next sequences,
-    /// and returns once it committed, with one receipt per draft in the given order. Fails as
-    /// [`SessionEventAppendError`] says; see [`EventLogService::append_together`].
-    pub async fn append_together(
-        &self,
-        appends: Vec<(SessionEventDraft, SessionEventLinkage)>,
-    ) -> Result<Vec<EventLogAppendReceipt>, SessionEventAppendError> {
-        let envelopes = appends
-            .into_iter()
-            .map(|(draft, linkage)| self.envelope_of(draft, linkage))
-            .collect::<Result<_, _>>()?;
-        Ok(self.event_log.append_together(envelopes).await?)
-    }
-
-    fn envelope_of(
-        &self,
-        mut draft: SessionEventDraft,
-        linkage: SessionEventLinkage,
-    ) -> Result<(UnsequencedEventEnvelope, EventLogAppendOptions), SessionEventAppendError> {
-        let SessionEventLinkage {
-            occurred_at,
-            correlation_id,
-            causation_id,
-            transactional_prelude,
-            content_body,
-            preceding_events,
-        } = linkage;
-        // Built in write order, so the ids minted for them rise with their sequences.
-        let preceding_events = preceding_events
-            .into_iter()
-            .map(|mut preceding| {
-                let content_body = preceding.content_body.take();
-                let occurred_at = stored_occurred_at(preceding.occurred_at.take())?;
-                let envelope = UnsequencedEventEnvelope::new(
-                    preceding,
-                    occurred_at,
-                    None,
-                    None,
-                    self.version.clone(),
-                );
-                Ok((envelope, content_body))
-            })
-            .collect::<Result<_, SessionEventAppendError>>()?;
-        let occurred_at = stored_occurred_at(occurred_at.or_else(|| draft.occurred_at.take()))?;
-        let draft_body = draft.content_body.take();
-        let envelope = UnsequencedEventEnvelope::new(
-            draft,
-            occurred_at,
-            correlation_id,
-            causation_id,
-            self.version.clone(),
-        );
-        let options = EventLogAppendOptions {
-            content_body: content_body.or(draft_body),
-            transactional_prelude,
-            preceding_events,
-        };
-        Ok((envelope, options))
     }
 }
 

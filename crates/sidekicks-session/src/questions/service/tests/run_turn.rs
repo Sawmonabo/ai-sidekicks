@@ -16,53 +16,6 @@ use sidekicks_provider::port::question::{
 };
 use sidekicks_std::pause_point::ArmedPause;
 
-/// Drives `take` until the log records `count` questions and the request `request_id` is held, so
-/// a withdrawal of it finds it, woken by each hold and each record that lands; fails the test
-/// should the take end first, as a question taken while its run waited, or 60 s pass.
-async fn drive_until_asked(
-    fixture: &Fixture,
-    count: usize,
-    request_id: &str,
-    mut take: Pin<&mut impl Future>,
-) {
-    let asked = async {
-        loop {
-            let held_or_recorded = fixture.questions.held_or_recorded.notified();
-            let mut held_or_recorded = std::pin::pin!(held_or_recorded);
-            // Registered before the reads, so a hold or a record after them still wakes it.
-            held_or_recorded.as_mut().enable();
-            if fixture.payloads("question.asked").len() >= count
-                && fixture
-                    .questions
-                    .held_question_of(fixture.session_id, request_id)
-                    .is_some()
-            {
-                return;
-            }
-            tokio::select! {
-                _ = &mut take => panic!("the question was taken while its run waited"),
-                () = held_or_recorded => {}
-            }
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(60), asked)
-        .await
-        .expect("the question is recorded");
-}
-
-/// Awaits `work`, failing the test past 60 s.
-async fn bounded<T>(work: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(60), work)
-        .await
-        .expect("the work ends in time")
-}
-
-/// The id of the `index`th question the log records.
-fn asked_id(fixture: &Fixture, index: usize) -> QuestionId {
-    serde_json::from_value(fixture.payloads("question.asked")[index]["questionId"].clone())
-        .expect("the record names its question")
-}
-
 // A run that ends while a waiting question's take is between its read of the run and its read of
 // the question, after its open was refused, cancels the question in its own write, and the take
 // ends settled, canceling nothing again. Killed by the two reads in the old order together with the
@@ -227,4 +180,51 @@ async fn a_withdrawal_during_a_records_fall_back_to_waiting_ends_the_question() 
             .held_question_of(fixture.session_id, "request-1")
             .is_none()
     );
+}
+
+/// Drives `take` until the log records `count` questions and the request `request_id` is held, so
+/// a withdrawal of it finds it, woken by each hold and each record that lands; fails the test
+/// should the take end first, as a question taken while its run waited, or 60 s pass.
+async fn drive_until_asked(
+    fixture: &Fixture,
+    count: usize,
+    request_id: &str,
+    mut take: Pin<&mut impl Future>,
+) {
+    let asked = async {
+        loop {
+            let held_or_recorded = fixture.questions.held_or_recorded.notified();
+            let mut held_or_recorded = std::pin::pin!(held_or_recorded);
+            // Registered before the reads, so a hold or a record after them still wakes it.
+            held_or_recorded.as_mut().enable();
+            if fixture.payloads("question.asked").len() >= count
+                && fixture
+                    .questions
+                    .held_question_of(fixture.session_id, request_id)
+                    .is_some()
+            {
+                return;
+            }
+            tokio::select! {
+                _ = &mut take => panic!("the question was taken while its run waited"),
+                () = held_or_recorded => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), asked)
+        .await
+        .expect("the question is recorded");
+}
+
+/// Awaits `work`, failing the test past 60 s.
+async fn bounded<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(60), work)
+        .await
+        .expect("the work ends in time")
+}
+
+/// The id of the `index`th question the log records.
+fn asked_id(fixture: &Fixture, index: usize) -> QuestionId {
+    serde_json::from_value(fixture.payloads("question.asked")[index]["questionId"].clone())
+        .expect("the record names its question")
 }

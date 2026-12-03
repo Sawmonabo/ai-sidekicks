@@ -68,18 +68,8 @@ const PANIC_RECORD_MAX_BYTES: usize = 60 * 1024;
 // The suffix of a dump being written.
 const DUMP_IN_PROGRESS_SUFFIX: &str = ".partial";
 
-/// The file name of the dump `<stem>.dmp` while it is being written.
-pub(crate) fn partial_dump_name(stem: &str) -> String {
-    format!("{stem}.{DUMP_EXTENSION}{DUMP_IN_PROGRESS_SUFFIX}")
-}
-
-/// Whether `file_name` names a dump while it is being written, `<stem>.dmp.partial`.
-pub(crate) fn is_partial_dump_name(file_name: &str) -> bool {
-    file_name
-        .strip_suffix(DUMP_IN_PROGRESS_SUFFIX)
-        .and_then(|name| name.strip_suffix(DUMP_EXTENSION))
-        .is_some_and(|stem| stem.ends_with('.'))
-}
+// The start of a monitor socket's name; the process id of the service it serves follows.
+const MONITOR_SOCKET_PREFIX: &str = "crash-";
 
 // How often the service tries to reach a monitor that is still starting.
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(100);
@@ -163,77 +153,16 @@ pub(crate) enum PanicRecordSendError {
     Ended,
 }
 
-// The start of a monitor socket's name; the process id of the service it serves follows.
-const MONITOR_SOCKET_PREFIX: &str = "crash-";
-
-/// The socket a service with process id `daemon_pid` reaches its monitor at, in its run folder:
-/// one per service, since a crashed service's monitor still serves its own while the next starts.
-pub(crate) fn crash_monitor_socket_path(run_folder: &Path, daemon_pid: u32) -> PathBuf {
-    run_folder.join(format!("{MONITOR_SOCKET_PREFIX}{daemon_pid}"))
-}
-
-/// Removes each monitor socket in `run_folder` whose service has ended, as a crashed service's
-/// monitor leaves it; this service's and a running one's stay. An entry that cannot be read or
-/// removed is logged and left, since a start needs nothing of it.
-pub(crate) async fn remove_dead_monitor_sockets(run_folder: &Path) {
-    let run_folder = run_folder.to_path_buf();
-    if let Err(ended) =
-        tokio::task::spawn_blocking(move || remove_dead_monitor_sockets_in(&run_folder)).await
-    {
-        tracing::warn!(
-            error = &ended as &(dyn Error + 'static),
-            "the removal of ended services' crash monitor sockets ended before it finished"
-        );
-    }
-}
-
-// Removes the ended services' monitor sockets in `run_folder`, on the calling thread.
-fn remove_dead_monitor_sockets_in(run_folder: &Path) {
-    let entries = match std::fs::read_dir(run_folder) {
-        Ok(entries) => entries,
-        Err(failure) => {
-            log_unremoved_socket(run_folder, &failure);
-            return;
-        }
-    };
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(failure) => {
-                log_unremoved_socket(run_folder, &failure);
-                continue;
-            }
-        };
-        let Some(service_pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.strip_prefix(MONITOR_SOCKET_PREFIX))
-            .and_then(|pid| pid.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if service_pid == std::process::id() {
-            continue;
-        }
-        let path = entry.path();
-        match pin_running_process(service_pid) {
-            Ok(Some(_running)) => {}
-            Ok(None) => {
-                if let Err(failure) = std::fs::remove_file(&path).none_if_missing() {
-                    log_unremoved_socket(&path, &failure);
-                }
-            }
-            Err(failure) => log_unremoved_socket(&path, &failure),
-        }
-    }
-}
-
-fn log_unremoved_socket(path: &Path, failure: &io::Error) {
-    tracing::warn!(
-        path = %path.display(),
-        error = failure as &(dyn Error + 'static),
-        "an ended service's crash monitor socket could not be removed"
-    );
+// Writes each dump into the dumps folder, the latest panic record beside it, and ends the monitor
+// once its connected service has gone.
+struct DumpWriter {
+    dumps_folder: PathBuf,
+    panic: Mutex<Option<Vec<u8>>>,
+    // The dump being written, removed when its write fails.
+    writing: Mutex<Option<PathBuf>>,
+    // Whether the service has said it is connected; a connection dropped before that is the
+    // channel's own handshake failing, which the service retries.
+    is_service_connected: Arc<AtomicBool>,
 }
 
 /// Runs the `minidump` mode on the argument after the mode's own, the socket's path, writing dumps
@@ -291,21 +220,25 @@ pub(crate) fn serve_crash_monitor(
         .map_err(CrashMonitorError::Channel)
 }
 
-// Sets `is_ended` once the monitor's wait passes with no service connected, on a thread of its own,
-// so a monitor whose service was killed between reaching it and saying so does not outlive it.
-fn end_unless_a_service_connects(
-    is_service_connected: Arc<AtomicBool>,
-    is_ended: Arc<AtomicBool>,
-) -> io::Result<()> {
-    thread::Builder::new()
-        .name("service wait".to_owned())
-        .spawn(move || {
-            thread::sleep(SERVICE_WAIT_BOUND);
-            if !is_service_connected.load(Ordering::Relaxed) {
-                is_ended.store(true, Ordering::Relaxed);
-            }
-        })
-        .map(drop)
+/// The socket a service with process id `daemon_pid` reaches its monitor at, in its run folder:
+/// one per service, since a crashed service's monitor still serves its own while the next starts.
+pub(crate) fn crash_monitor_socket_path(run_folder: &Path, daemon_pid: u32) -> PathBuf {
+    run_folder.join(format!("{MONITOR_SOCKET_PREFIX}{daemon_pid}"))
+}
+
+/// Removes each monitor socket in `run_folder` whose service has ended, as a crashed service's
+/// monitor leaves it; this service's and a running one's stay. An entry that cannot be read or
+/// removed is logged and left, since a start needs nothing of it.
+pub(crate) async fn remove_dead_monitor_sockets(run_folder: &Path) {
+    let run_folder = run_folder.to_path_buf();
+    if let Err(ended) =
+        tokio::task::spawn_blocking(move || remove_dead_monitor_sockets_in(&run_folder)).await
+    {
+        tracing::warn!(
+            error = &ended as &(dyn Error + 'static),
+            "the removal of ended services' crash monitor sockets ended before it finished"
+        );
+    }
 }
 
 /// Connects the service to its monitor at `socket_path`, trying again while the monitor starts
@@ -380,6 +313,26 @@ pub(crate) fn send_panic_record(
     })
 }
 
+/// The panic record's path beside the dump at `dump_path`.
+pub(crate) fn panic_record_path(dump_path: &Path) -> PathBuf {
+    let mut path = dump_path.with_extension("").into_os_string();
+    path.push(PANIC_RECORD_SUFFIX);
+    PathBuf::from(path)
+}
+
+/// The file name of the dump `<stem>.dmp` while it is being written.
+pub(crate) fn partial_dump_name(stem: &str) -> String {
+    format!("{stem}.{DUMP_EXTENSION}{DUMP_IN_PROGRESS_SUFFIX}")
+}
+
+/// Whether `file_name` names a dump while it is being written, `<stem>.dmp.partial`.
+pub(crate) fn is_partial_dump_name(file_name: &str) -> bool {
+    file_name
+        .strip_suffix(DUMP_IN_PROGRESS_SUFFIX)
+        .and_then(|name| name.strip_suffix(DUMP_EXTENSION))
+        .is_some_and(|stem| stem.ends_with('.'))
+}
+
 // `record` as JSON of at most `PANIC_RECORD_MAX_BYTES`: each text is cut at a character boundary,
 // by half again while escaping keeps the whole over the bound.
 fn panic_record_bytes(record: &PanicRecord) -> Vec<u8> {
@@ -432,18 +385,6 @@ fn socket_name(socket_path: &Path) -> Result<&str, CrashMonitorError> {
         .ok_or_else(|| CrashMonitorError::SocketPathText {
             path: socket_path.to_path_buf(),
         })
-}
-
-// Writes each dump into the dumps folder, the latest panic record beside it, and ends the monitor
-// once its connected service has gone.
-struct DumpWriter {
-    dumps_folder: PathBuf,
-    panic: Mutex<Option<Vec<u8>>>,
-    // The dump being written, removed when its write fails.
-    writing: Mutex<Option<PathBuf>>,
-    // Whether the service has said it is connected; a connection dropped before that is the
-    // channel's own handshake failing, which the service retries.
-    is_service_connected: Arc<AtomicBool>,
 }
 
 impl ServerHandler for DumpWriter {
@@ -579,11 +520,70 @@ fn remove_leftover(path: &Path) -> Option<io::Error> {
     std::fs::remove_file(path).none_if_missing().err()
 }
 
-/// The panic record's path beside the dump at `dump_path`.
-pub(crate) fn panic_record_path(dump_path: &Path) -> PathBuf {
-    let mut path = dump_path.with_extension("").into_os_string();
-    path.push(PANIC_RECORD_SUFFIX);
-    PathBuf::from(path)
+// Sets `is_ended` once the monitor's wait passes with no service connected, on a thread of its own,
+// so a monitor whose service was killed between reaching it and saying so does not outlive it.
+fn end_unless_a_service_connects(
+    is_service_connected: Arc<AtomicBool>,
+    is_ended: Arc<AtomicBool>,
+) -> io::Result<()> {
+    thread::Builder::new()
+        .name("service wait".to_owned())
+        .spawn(move || {
+            thread::sleep(SERVICE_WAIT_BOUND);
+            if !is_service_connected.load(Ordering::Relaxed) {
+                is_ended.store(true, Ordering::Relaxed);
+            }
+        })
+        .map(drop)
+}
+
+// Removes the ended services' monitor sockets in `run_folder`, on the calling thread.
+fn remove_dead_monitor_sockets_in(run_folder: &Path) {
+    let entries = match std::fs::read_dir(run_folder) {
+        Ok(entries) => entries,
+        Err(failure) => {
+            log_unremoved_socket(run_folder, &failure);
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(failure) => {
+                log_unremoved_socket(run_folder, &failure);
+                continue;
+            }
+        };
+        let Some(service_pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(MONITOR_SOCKET_PREFIX))
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if service_pid == std::process::id() {
+            continue;
+        }
+        let path = entry.path();
+        match pin_running_process(service_pid) {
+            Ok(Some(_running)) => {}
+            Ok(None) => {
+                if let Err(failure) = std::fs::remove_file(&path).none_if_missing() {
+                    log_unremoved_socket(&path, &failure);
+                }
+            }
+            Err(failure) => log_unremoved_socket(&path, &failure),
+        }
+    }
+}
+
+fn log_unremoved_socket(path: &Path, failure: &io::Error) {
+    tracing::warn!(
+        path = %path.display(),
+        error = failure as &(dyn Error + 'static),
+        "an ended service's crash monitor socket could not be removed"
+    );
 }
 
 #[cfg(test)]

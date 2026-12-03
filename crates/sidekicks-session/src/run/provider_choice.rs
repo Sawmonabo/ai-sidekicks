@@ -52,13 +52,10 @@ use crate::run::pause::run_control_response;
 use crate::run::read::{RunRead, RunStateReader, read_run_provider, read_run_through};
 use crate::run::refusals::RunRefusal;
 use crate::run::state_change::{RunStateChange, RunWriteCompanions, RunWriteError};
+use held::{HeldAnswer, HeldChoiceAnswers};
 
 pub mod held;
 pub mod run_end;
-#[cfg(test)]
-mod tests;
-
-use held::{HeldAnswer, HeldChoiceAnswers};
 
 /// The statements [`ProviderChoiceResolver`] prepares on a read connection: the run, the provider
 /// it runs on, the newest request of a choice and a settlement since it.
@@ -733,3 +730,6 @@ fn refused_cause_of(requested: AgentRunRefusalChoiceRequestedPayload) -> RunFail
         safety_category: requested.safety_category,
     }
 }
+
+#[cfg(test)]
+mod tests;

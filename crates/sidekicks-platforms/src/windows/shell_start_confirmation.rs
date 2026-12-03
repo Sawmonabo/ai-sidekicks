@@ -39,6 +39,14 @@ pub struct ShellStartConfirmation {
     shell_process_id: Option<u32>,
 }
 
+/// The daemon's writer of one shell's launch frame, after its start's confirmation.
+pub struct ShellLaunchWriter {
+    /// The pipe's server end.
+    pipe: NamedPipeServer,
+    /// The only process the launch is written to.
+    shell_process_id: u32,
+}
+
 impl ShellStartConfirmation {
     /// Makes the pipe for the next shell's start, as its first and only instance, open to this user
     /// alone and closed to remote clients. Runs inside the runtime, on the daemon's spawner thread.
@@ -102,14 +110,6 @@ impl ShellStartConfirmation {
             )),
         }
     }
-}
-
-/// The daemon's writer of one shell's launch frame, after its start's confirmation.
-pub struct ShellLaunchWriter {
-    /// The pipe's server end.
-    pipe: NamedPipeServer,
-    /// The only process the launch is written to.
-    shell_process_id: u32,
 }
 
 impl ShellLaunchWriter {

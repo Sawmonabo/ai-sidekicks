@@ -1,6 +1,13 @@
-mod overlapping_stops;
-
 use std::sync::atomic::Ordering;
+
+use rstest::rstest;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::intervention::RunLimit;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
+use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
+use sidekicks_store::events::log_service::test_fixture::open_log;
 
 use crate::questions::schema::schema_parts;
 use crate::run::engine::errors::RunEngineError;
@@ -11,14 +18,7 @@ use crate::run::engine::tests::{
     hold_cut, step_stop, stored_events, token_limit, turn, turn_started_at,
 };
 use crate::run::state_change::RunWriteCompanions;
-use rstest::rstest;
-use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::intervention::RunLimit;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
-use sidekicks_std::mutex_lock::lock;
-use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
-use sidekicks_store::events::log_service::test_fixture::open_log;
+mod overlapping_stops;
 
 // Killed by a retried token stop writing its reached event again, which the once-per-run
 // guard refuses so no interrupt goes, by a retry sending no interrupt, and by a failed hand that

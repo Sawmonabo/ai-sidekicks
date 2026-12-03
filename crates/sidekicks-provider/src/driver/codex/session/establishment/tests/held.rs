@@ -29,59 +29,6 @@ use crate::run::state_entry::RunStateEntry;
 use crate::run::turn_end::TurnOutcome;
 use crate::usage_delta_accountant::UsageAxisCounts;
 
-// The held turn's end the daemon writes for `run_id`: the first turn the test's engine opened on
-// the run, interrupted by the restart.
-fn continuation_end(run_id: RunId) -> EngineCall {
-    EngineCall::RecordDaemonTurnEnd(
-        run_id,
-        SafeInt::<1>::new(1).expect("one is a turn number"),
-        TurnOutcome::Interrupted(Some(TurnEndCause::DaemonRestart)),
-    )
-}
-
-// `frame` as the session's queue hands it to the session's task.
-fn queued(frame: &Value) -> CodexSessionInbound {
-    CodexSessionInbound::Frame {
-        method: frame["method"]
-            .as_str()
-            .expect("a frame names its method")
-            .to_owned(),
-        params: to_raw_value(&frame["params"]).expect("the params are JSON"),
-    }
-}
-
-// Adopts the joined conversation for a lead waiting on its approval whose continuation still runs,
-// which answers still running with the continuation marked held, then opens it, its record and
-// routing becoming the test task's, so a frame handed to the task reaches the adopted conversation.
-// Answers the lead's run.
-async fn open_held_running_continuation(session: &mut TestCodexSession, folder: &Path) -> RunId {
-    let run_id = new_run_id();
-    let adoption = adopt(
-        session,
-        vec![lead_run(run_id, RunState::WaitingForApproval)],
-        AdoptionScript::loaded_active(
-            json!([cut_turn_listed()]),
-            page_turn(CONTINUATION_TURN, "inProgress", ROOT_TURN),
-        ),
-    )
-    .await;
-    assert_eq!(adoption.answer_of(run_id), ProviderTurnAnswer::StillRunning);
-    let established = adoption.established.expect("the session is established");
-    assert!(
-        established
-            .record
-            .held_continuation_turn_ids
-            .contains(CONTINUATION_TURN)
-    );
-    let opened = session
-        .establishment(folder)
-        .open(established, UsageAxisCounts::default())
-        .await;
-    session.task.record = opened.record;
-    session.task.routing = opened.routing;
-    run_id
-}
-
 // A held lead's continuation that still ran at the adoption and then ends live is written as the
 // daemon's, not as the run's end: no move of the run, the run's deliveries' binding gone, the turn
 // retired and its mark let go. Killed by the mark never set at the adoption, and by the mark never
@@ -145,4 +92,57 @@ async fn an_unechoed_answer_steer_ends_the_lead_and_gives_its_answers_back() {
     let record = &session.task.record;
     assert!(record.held_continuation_turn_ids.is_empty());
     assert!(record.answer_turn_owed_run_ids.is_empty());
+}
+
+// The held turn's end the daemon writes for `run_id`: the first turn the test's engine opened on
+// the run, interrupted by the restart.
+fn continuation_end(run_id: RunId) -> EngineCall {
+    EngineCall::RecordDaemonTurnEnd(
+        run_id,
+        SafeInt::<1>::new(1).expect("one is a turn number"),
+        TurnOutcome::Interrupted(Some(TurnEndCause::DaemonRestart)),
+    )
+}
+
+// `frame` as the session's queue hands it to the session's task.
+fn queued(frame: &Value) -> CodexSessionInbound {
+    CodexSessionInbound::Frame {
+        method: frame["method"]
+            .as_str()
+            .expect("a frame names its method")
+            .to_owned(),
+        params: to_raw_value(&frame["params"]).expect("the params are JSON"),
+    }
+}
+
+// Adopts the joined conversation for a lead waiting on its approval whose continuation still runs,
+// which answers still running with the continuation marked held, then opens it, its record and
+// routing becoming the test task's, so a frame handed to the task reaches the adopted conversation.
+// Answers the lead's run.
+async fn open_held_running_continuation(session: &mut TestCodexSession, folder: &Path) -> RunId {
+    let run_id = new_run_id();
+    let adoption = adopt(
+        session,
+        vec![lead_run(run_id, RunState::WaitingForApproval)],
+        AdoptionScript::loaded_active(
+            json!([cut_turn_listed()]),
+            page_turn(CONTINUATION_TURN, "inProgress", ROOT_TURN),
+        ),
+    )
+    .await;
+    assert_eq!(adoption.answer_of(run_id), ProviderTurnAnswer::StillRunning);
+    let established = adoption.established.expect("the session is established");
+    assert!(
+        established
+            .record
+            .held_continuation_turn_ids
+            .contains(CONTINUATION_TURN)
+    );
+    let opened = session
+        .establishment(folder)
+        .open(established, UsageAxisCounts::default())
+        .await;
+    session.task.record = opened.record;
+    session.task.routing = opened.routing;
+    run_id
 }

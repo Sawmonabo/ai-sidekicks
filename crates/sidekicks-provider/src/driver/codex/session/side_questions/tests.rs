@@ -24,6 +24,8 @@ use crate::driver::codex::service::supervisor::test_service::{
 use crate::driver::codex::session::test_fixture::TestCodexSession;
 use crate::driver::session_control::AskSideQuestionParams;
 
+mod session_ask;
+
 /// How long the test waits for the copy to be served and let go.
 const SERVE_WAIT: Duration = Duration::from_secs(10);
 
@@ -33,65 +35,6 @@ enum HeldReply {
     Fork,
     /// The turn's start: Codex starts the turn whatever the close.
     TurnStart,
-}
-
-// Serves the copy's connection as Codex up to the reply `held` names, telling `reached` once its
-// request came; a held fork is never answered, a held start is answered once `release` fires.
-// Answers each request the daemon sent after the held one, as its method and params, once it let
-// the connection go; an interrupt among them is answered.
-async fn serve_held_reply(
-    listener: Listener,
-    profile: String,
-    held: HeldReply,
-    reached: oneshot::Sender<()>,
-    release: oneshot::Receiver<()>,
-) -> Vec<Value> {
-    let mut socket = accept_copy(&listener).await;
-    let read = next_socket_request(&mut socket).await;
-    assert_eq!(read["method"], "config/read");
-    send_on_socket(
-        &mut socket,
-        json!({"id": read["id"], "result": {"config": {}, "origins": {}}}),
-    )
-    .await;
-    let fork = next_socket_request(&mut socket).await;
-    assert_eq!(fork["method"], "thread/fork");
-    if let HeldReply::TurnStart = held {
-        send_on_socket(
-            &mut socket,
-            json!({"id": fork["id"], "result": {
-                "thread": {"id": COPY_THREAD, "sessionId": "codex-session"},
-                "activePermissionProfile": {"id": profile},
-            }}),
-        )
-        .await;
-        let turn = next_socket_request(&mut socket).await;
-        assert_eq!(turn["method"], "turn/start");
-        reached
-            .send(())
-            .expect("the test waits for the turn's start");
-        release.await.expect("the test releases the turn's start");
-        send_on_socket(
-            &mut socket,
-            json!({"id": turn["id"], "result": {"turn": {"id": COPY_TURN, "items": [],
-                "status": "inProgress"}}}),
-        )
-        .await;
-    } else {
-        reached.send(()).expect("the test waits for the fork");
-    }
-    let mut later = Vec::new();
-    while let Some(Ok(message)) = socket.next().await {
-        let Message::Text(text) = message else {
-            continue;
-        };
-        let request: Value = serde_json::from_str(&text).expect("the daemon sends JSON");
-        if request["method"] == "turn/interrupt" {
-            send_on_socket(&mut socket, json!({"id": request["id"], "result": {}})).await;
-        }
-        later.push(json!({"method": request["method"], "params": request["params"]}));
-    }
-    later
 }
 
 // Killed by entering the resting copy only once its fork answered: the close would miss it, and
@@ -227,4 +170,61 @@ async fn a_live_copy_whose_session_closes_during_its_fork_starts_no_turn() {
     );
 }
 
-mod session_ask;
+// Serves the copy's connection as Codex up to the reply `held` names, telling `reached` once its
+// request came; a held fork is never answered, a held start is answered once `release` fires.
+// Answers each request the daemon sent after the held one, as its method and params, once it let
+// the connection go; an interrupt among them is answered.
+async fn serve_held_reply(
+    listener: Listener,
+    profile: String,
+    held: HeldReply,
+    reached: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+) -> Vec<Value> {
+    let mut socket = accept_copy(&listener).await;
+    let read = next_socket_request(&mut socket).await;
+    assert_eq!(read["method"], "config/read");
+    send_on_socket(
+        &mut socket,
+        json!({"id": read["id"], "result": {"config": {}, "origins": {}}}),
+    )
+    .await;
+    let fork = next_socket_request(&mut socket).await;
+    assert_eq!(fork["method"], "thread/fork");
+    if let HeldReply::TurnStart = held {
+        send_on_socket(
+            &mut socket,
+            json!({"id": fork["id"], "result": {
+                "thread": {"id": COPY_THREAD, "sessionId": "codex-session"},
+                "activePermissionProfile": {"id": profile},
+            }}),
+        )
+        .await;
+        let turn = next_socket_request(&mut socket).await;
+        assert_eq!(turn["method"], "turn/start");
+        reached
+            .send(())
+            .expect("the test waits for the turn's start");
+        release.await.expect("the test releases the turn's start");
+        send_on_socket(
+            &mut socket,
+            json!({"id": turn["id"], "result": {"turn": {"id": COPY_TURN, "items": [],
+                "status": "inProgress"}}}),
+        )
+        .await;
+    } else {
+        reached.send(()).expect("the test waits for the fork");
+    }
+    let mut later = Vec::new();
+    while let Some(Ok(message)) = socket.next().await {
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let request: Value = serde_json::from_str(&text).expect("the daemon sends JSON");
+        if request["method"] == "turn/interrupt" {
+            send_on_socket(&mut socket, json!({"id": request["id"], "result": {}})).await;
+        }
+        later.push(json!({"method": request["method"], "params": request["params"]}));
+    }
+    later
+}

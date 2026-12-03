@@ -69,6 +69,27 @@ pub(crate) struct CodexSessionGoals {
     daemon_turn_bindings: Arc<dyn DaemonTurnBindingResolver>,
 }
 
+// Codex's answer to `thread/goal/get`: the conversation's goal, or none.
+#[derive(Deserialize)]
+struct ThreadGoalGetAnswer {
+    goal: Option<HeldGoal>,
+}
+
+// Codex's answer to `thread/goal/set`: the goal as set, the value its update carries.
+#[derive(Deserialize)]
+struct ThreadGoalSetAnswer {
+    goal: Option<Value>,
+}
+
+// A conversation's goal as `thread/goal/get` answers it, in the members a set puts back.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HeldGoal {
+    objective: String,
+    status: ThreadGoalStatus,
+    token_budget: Option<i64>,
+}
+
 impl CodexSessionGoals {
     /// Goals reaching each session through `slots`, after any config fork in flight, apart from
     /// `run_start`'s turn starts; a goal on a session with no process goes as a run `engine`
@@ -586,27 +607,6 @@ impl CodexSessionGoals {
             })
             .await
     }
-}
-
-// Codex's answer to `thread/goal/get`: the conversation's goal, or none.
-#[derive(Deserialize)]
-struct ThreadGoalGetAnswer {
-    goal: Option<HeldGoal>,
-}
-
-// Codex's answer to `thread/goal/set`: the goal as set, the value its update carries.
-#[derive(Deserialize)]
-struct ThreadGoalSetAnswer {
-    goal: Option<Value>,
-}
-
-// A conversation's goal as `thread/goal/get` answers it, in the members a set puts back.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HeldGoal {
-    objective: String,
-    status: ThreadGoalStatus,
-    token_budget: Option<i64>,
 }
 
 // The replace mark of a refused replace of `previous` to `refused_objective`: the updates of either

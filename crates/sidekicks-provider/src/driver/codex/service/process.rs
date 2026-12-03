@@ -44,16 +44,6 @@ const CODEX_DAEMON_SHUTDOWN_SOCKET_ENVIRONMENT_NAME: &str = "CODEX_DAEMON_SHUTDO
 /// The value that variable takes.
 const CODEX_DAEMON_SHUTDOWN_SOCKET_ENVIRONMENT_VALUE: &str = "1";
 
-/// The `NAME=value` entry every lasting service and what it starts carries, which marks what a
-/// former daemon's service left running for `ProcessRecord::end_survivors`.
-pub(crate) fn codex_lasting_service_environment_entry() -> String {
-    [
-        CODEX_DAEMON_SHUTDOWN_SOCKET_ENVIRONMENT_NAME,
-        CODEX_DAEMON_SHUTDOWN_SOCKET_ENVIRONMENT_VALUE,
-    ]
-    .join("=")
-}
-
 /// The address Codex answers a shutdown request at, over its control socket.
 const CODEX_SHUTDOWN_ADDRESS: &str = "ws://localhost/daemon/shutdown";
 
@@ -76,21 +66,81 @@ pub(crate) struct CodexProcessLaunch {
     pub(crate) working_folder: PathBuf,
 }
 
-impl fmt::Debug for CodexProcessLaunch {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let variables: Vec<&str> = self
-            .environment
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect();
-        formatter
-            .debug_struct("CodexProcessLaunch")
-            .field("program", &self.program)
-            .field("arguments", &self.arguments)
-            .field("environment", &variables)
-            .field("working_folder", &self.working_folder)
-            .finish()
-    }
+/// How a Codex service the daemon started ended, answered once it has: its code or signal and the
+/// tail of what it printed. Every clone answers the same exit, so the supervisor's exit watch and
+/// a stop's wait both read it. Fails when the wait or a read failed.
+pub(crate) type CodexServiceExit = Shared<BoxFuture<'static, Result<ProcessExit, Arc<io::Error>>>>;
+
+/// The capability read's Codex service: a child of the daemon, prepared as every one is and
+/// recorded in the daemon's child records until its reap, killed when this handle drops, with the
+/// tail of what it printed kept for its exit.
+pub(crate) struct ManagedCodexService {
+    process_id: Option<u32>,
+    ends: ChildEnds,
+    exit: CodexServiceExit,
+}
+
+/// A lasting Codex service, on the person's own Codex folder or an account home: a process that
+/// outlives the daemon, held by its pinned identity so a later daemon finds the same one again.
+pub(crate) struct LastingCodexService {
+    process: PinnedProcess,
+    record: ProcessRecord,
+    // Only for a service this daemon started, which is still its child.
+    exit: Option<CodexServiceExit>,
+    // The launch's place in the export register and its telemetry token, both let go with the
+    // service, so its exports are taken only while it lives.
+    telemetry: Option<Box<CodexLaunchTelemetry>>,
+}
+
+/// A lasting service that could not be started or pinned, with what its log holds.
+#[derive(Debug, thiserror::Error)]
+#[error("the started Codex service could not be recorded; its log reads: {output_tail}")]
+struct UnrecordedServiceError {
+    #[source]
+    cause: io::Error,
+    output_tail: String,
+}
+
+/// Why Codex's shutdown request over a lasting service's control socket failed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CodexShutdownRequestError {
+    /// The control socket could not be reached.
+    #[error("the Codex service's control socket could not be reached")]
+    Connect(#[source] io::Error),
+    /// The control socket did not answer in time.
+    #[error("the Codex service's shutdown socket did not answer in time")]
+    TimedOut(#[source] tokio::time::error::Elapsed),
+    /// The socket refused the handshake.
+    #[error("the Codex service's shutdown socket refused the handshake")]
+    Handshake(#[source] Box<tungstenite::Error>),
+    /// The request could not be sent.
+    #[error("the shutdown request could not be sent")]
+    Send(#[source] Box<tungstenite::Error>),
+    /// The socket closed before answering.
+    #[error("the shutdown socket closed without an acknowledgment")]
+    Closed,
+    /// The answer could not be read.
+    #[error("the shutdown socket's answer could not be read")]
+    Read(#[source] Box<tungstenite::Error>),
+    /// The answer was not the process's own id.
+    #[error("the shutdown acknowledgment did not name process {process_id}")]
+    NotAcknowledged {
+        /// The process the request named.
+        process_id: u32,
+    },
+    /// The socket could not be closed after the acknowledgment.
+    #[error("the shutdown socket could not be closed")]
+    Close(#[source] Box<tungstenite::Error>),
+}
+
+/// The `NAME=value` entry every lasting service and what it starts carries, which marks what a
+/// former daemon's service left running for `ProcessRecord::end_survivors`.
+pub(crate) fn codex_lasting_service_environment_entry() -> String {
+    [
+        CODEX_DAEMON_SHUTDOWN_SOCKET_ENVIRONMENT_NAME,
+        CODEX_DAEMON_SHUTDOWN_SOCKET_ENVIRONMENT_VALUE,
+    ]
+    .join("=")
 }
 
 impl CodexProcessLaunch {
@@ -104,33 +154,6 @@ impl CodexProcessLaunch {
             .current_dir(self.working_folder);
         command
     }
-}
-
-/// How a Codex service the daemon started ended, answered once it has: its code or signal and the
-/// tail of what it printed. Every clone answers the same exit, so the supervisor's exit watch and
-/// a stop's wait both read it. Fails when the wait or a read failed.
-pub(crate) type CodexServiceExit = Shared<BoxFuture<'static, Result<ProcessExit, Arc<io::Error>>>>;
-
-// The exit the task waiting on the process answers, shared by every reader.
-fn share_service_exit(answer: oneshot::Receiver<io::Result<ProcessExit>>) -> CodexServiceExit {
-    async move {
-        answer
-            .await
-            .map_err(io::Error::other)
-            .and_then(|exit| exit)
-            .map_err(Arc::new)
-    }
-    .boxed()
-    .shared()
-}
-
-/// The capability read's Codex service: a child of the daemon, prepared as every one is and
-/// recorded in the daemon's child records until its reap, killed when this handle drops, with the
-/// tail of what it printed kept for its exit.
-pub(crate) struct ManagedCodexService {
-    process_id: Option<u32>,
-    ends: ChildEnds,
-    exit: CodexServiceExit,
 }
 
 impl ManagedCodexService {
@@ -179,114 +202,6 @@ pub(crate) async fn start_managed_codex_service(
         ends,
         exit: share_service_exit(exit_received),
     })
-}
-
-// Owns a managed service's child: ends it as asked, a dropped handle as a kill, retires its record
-// once its reap saw it end, and answers its exit once it has exited and both its outputs have
-// ended.
-async fn own_managed_child(
-    mut child: Box<dyn ChildWrapper>,
-    record: ChildRecord,
-    mut ends: watch::Receiver<Option<ChildEnd>>,
-    exit: oneshot::Sender<io::Result<ProcessExit>>,
-) {
-    let standard_output = child
-        .stdout()
-        .take()
-        .expect("the service's standard output is piped");
-    let standard_error = child
-        .stderr()
-        .take()
-        .expect("the service's standard error is piped");
-    let waiting = async {
-        let mut asked_end = None;
-        let mut is_handle_held = true;
-        let waited = loop {
-            tokio::select! {
-                biased;
-                status = child.wait() => break status.map(|status| (status, asked_end)),
-                changed = ends.changed(), if is_handle_held => {
-                    let end = if changed.is_ok() {
-                        let Some(end) = *ends.borrow_and_update() else {
-                            continue;
-                        };
-                        end
-                    } else {
-                        is_handle_held = false;
-                        ChildEnd::Kill
-                    };
-                    // A stop asked after a kill changes nothing.
-                    if matches!(asked_end, Some(ChildEnd::Kill)) {
-                        continue;
-                    }
-                    let asked = match end {
-                        ChildEnd::Stop => ask_child_to_stop(&mut *child),
-                        ChildEnd::Kill => child.start_kill(),
-                    };
-                    if let Err(error) = asked {
-                        tracing::warn!(
-                            error = &error as &(dyn Error + 'static),
-                            "the Codex service could not be asked to end"
-                        );
-                    }
-                    asked_end = Some(end);
-                }
-            }
-        };
-        // A wait that failed leaves the record for the next start's sweep.
-        if waited.is_ok() {
-            record.retire().await;
-        }
-        waited
-    };
-    let (waited, read) = tokio::join!(waiting, read_output_tail(standard_output, standard_error));
-    let composed = match (waited, read) {
-        (Ok((status, asked_end)), Ok(tail)) => Ok(compose_process_exit(
-            read_child_exit(&status, asked_end),
-            tail,
-        )),
-        (Err(error), _) | (_, Err(error)) => Err(error),
-    };
-    if exit.send(composed).is_err() {
-        tracing::debug!("the Codex service's handle dropped before its exit");
-    }
-}
-
-// Reads both outputs to their ends into one tail, chunk by chunk as each arrives.
-async fn read_output_tail(
-    mut standard_output: ChildStdout,
-    mut standard_error: ChildStderr,
-) -> io::Result<OutputTail<PROVIDER_FAILURE_DETAIL_MAX_LEN>> {
-    let mut tail = OutputTail::new();
-    let mut output_chunk = vec![0; OUTPUT_CHUNK_BYTES];
-    let mut error_chunk = vec![0; OUTPUT_CHUNK_BYTES];
-    let mut is_output_open = true;
-    let mut is_error_open = true;
-    while is_output_open || is_error_open {
-        tokio::select! {
-            read = standard_output.read(&mut output_chunk), if is_output_open => match read? {
-                0 => is_output_open = false,
-                length => tail.push(&output_chunk[..length]),
-            },
-            read = standard_error.read(&mut error_chunk), if is_error_open => match read? {
-                0 => is_error_open = false,
-                length => tail.push(&error_chunk[..length]),
-            },
-        }
-    }
-    Ok(tail)
-}
-
-/// A lasting Codex service, on the person's own Codex folder or an account home: a process that
-/// outlives the daemon, held by its pinned identity so a later daemon finds the same one again.
-pub(crate) struct LastingCodexService {
-    process: PinnedProcess,
-    record: ProcessRecord,
-    // Only for a service this daemon started, which is still its child.
-    exit: Option<CodexServiceExit>,
-    // The launch's place in the export register and its telemetry token, both let go with the
-    // service, so its exports are taken only while it lives.
-    telemetry: Option<Box<CodexLaunchTelemetry>>,
 }
 
 impl LastingCodexService {
@@ -396,15 +311,6 @@ impl LastingCodexService {
     }
 }
 
-/// A lasting service that could not be started or pinned, with what its log holds.
-#[derive(Debug, thiserror::Error)]
-#[error("the started Codex service could not be recorded; its log reads: {output_tail}")]
-struct UnrecordedServiceError {
-    #[source]
-    cause: io::Error,
-    output_tail: String,
-}
-
 /// Starts a lasting Codex service, on the person's own Codex folder or an account home, on
 /// `spawner`'s thread: its log begun again at `log_file`, the former start's tail kept beside it,
 /// taking the service's error output; a session or job of its own apart from the daemon's, pinned,
@@ -498,59 +404,6 @@ pub(crate) fn repin_lasting_codex_service(
     }))
 }
 
-// Waits for the exit of a lasting service this daemon started and answers it, with its log's
-// tail; a kill by this daemon reads from the exit itself.
-async fn wait_for_lasting_child(
-    exit: impl Future<Output = io::Result<ExitStatus>>,
-    log_file: PathBuf,
-    exit_sender: oneshot::Sender<io::Result<ProcessExit>>,
-) {
-    let composed = async {
-        let status = exit.await?;
-        let tail = read_provider_service_log_tail(&log_file).await?;
-        Ok::<_, io::Error>(compose_process_exit(
-            read_child_exit(&status, lasting_child_asked_end(&status)),
-            tail,
-        ))
-    }
-    .await;
-    if exit_sender.send(composed).is_err() {
-        tracing::debug!("the lasting Codex service's handle dropped before its exit");
-    }
-}
-
-/// Why Codex's shutdown request over a lasting service's control socket failed.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum CodexShutdownRequestError {
-    /// The control socket could not be reached.
-    #[error("the Codex service's control socket could not be reached")]
-    Connect(#[source] io::Error),
-    /// The control socket did not answer in time.
-    #[error("the Codex service's shutdown socket did not answer in time")]
-    TimedOut(#[source] tokio::time::error::Elapsed),
-    /// The socket refused the handshake.
-    #[error("the Codex service's shutdown socket refused the handshake")]
-    Handshake(#[source] Box<tungstenite::Error>),
-    /// The request could not be sent.
-    #[error("the shutdown request could not be sent")]
-    Send(#[source] Box<tungstenite::Error>),
-    /// The socket closed before answering.
-    #[error("the shutdown socket closed without an acknowledgment")]
-    Closed,
-    /// The answer could not be read.
-    #[error("the shutdown socket's answer could not be read")]
-    Read(#[source] Box<tungstenite::Error>),
-    /// The answer was not the process's own id.
-    #[error("the shutdown acknowledgment did not name process {process_id}")]
-    NotAcknowledged {
-        /// The process the request named.
-        process_id: u32,
-    },
-    /// The socket could not be closed after the acknowledgment.
-    #[error("the shutdown socket could not be closed")]
-    Close(#[source] Box<tungstenite::Error>),
-}
-
 /// Sends Codex's shutdown request for `process_id` over `stream`, a connection to the service's
 /// control socket, and waits for Codex to echo the id back, all within two seconds. Fails with
 /// [`CodexShutdownRequestError`] naming the step that failed.
@@ -595,4 +448,151 @@ where
     })
     .await
     .map_err(CodexShutdownRequestError::TimedOut)?
+}
+
+impl fmt::Debug for CodexProcessLaunch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let variables: Vec<&str> = self
+            .environment
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        formatter
+            .debug_struct("CodexProcessLaunch")
+            .field("program", &self.program)
+            .field("arguments", &self.arguments)
+            .field("environment", &variables)
+            .field("working_folder", &self.working_folder)
+            .finish()
+    }
+}
+
+// The exit the task waiting on the process answers, shared by every reader.
+fn share_service_exit(answer: oneshot::Receiver<io::Result<ProcessExit>>) -> CodexServiceExit {
+    async move {
+        answer
+            .await
+            .map_err(io::Error::other)
+            .and_then(|exit| exit)
+            .map_err(Arc::new)
+    }
+    .boxed()
+    .shared()
+}
+
+// Owns a managed service's child: ends it as asked, a dropped handle as a kill, retires its record
+// once its reap saw it end, and answers its exit once it has exited and both its outputs have
+// ended.
+async fn own_managed_child(
+    mut child: Box<dyn ChildWrapper>,
+    record: ChildRecord,
+    mut ends: watch::Receiver<Option<ChildEnd>>,
+    exit: oneshot::Sender<io::Result<ProcessExit>>,
+) {
+    let standard_output = child
+        .stdout()
+        .take()
+        .expect("the service's standard output is piped");
+    let standard_error = child
+        .stderr()
+        .take()
+        .expect("the service's standard error is piped");
+    let waiting = async {
+        let mut asked_end = None;
+        let mut is_handle_held = true;
+        let waited = loop {
+            tokio::select! {
+                biased;
+                status = child.wait() => break status.map(|status| (status, asked_end)),
+                changed = ends.changed(), if is_handle_held => {
+                    let end = if changed.is_ok() {
+                        let Some(end) = *ends.borrow_and_update() else {
+                            continue;
+                        };
+                        end
+                    } else {
+                        is_handle_held = false;
+                        ChildEnd::Kill
+                    };
+                    // A stop asked after a kill changes nothing.
+                    if matches!(asked_end, Some(ChildEnd::Kill)) {
+                        continue;
+                    }
+                    let asked = match end {
+                        ChildEnd::Stop => ask_child_to_stop(&mut *child),
+                        ChildEnd::Kill => child.start_kill(),
+                    };
+                    if let Err(error) = asked {
+                        tracing::warn!(
+                            error = &error as &(dyn Error + 'static),
+                            "the Codex service could not be asked to end"
+                        );
+                    }
+                    asked_end = Some(end);
+                }
+            }
+        };
+        // A wait that failed leaves the record for the next start's sweep.
+        if waited.is_ok() {
+            record.retire().await;
+        }
+        waited
+    };
+    let (waited, read) = tokio::join!(waiting, read_output_tail(standard_output, standard_error));
+    let composed = match (waited, read) {
+        (Ok((status, asked_end)), Ok(tail)) => Ok(compose_process_exit(
+            read_child_exit(&status, asked_end),
+            tail,
+        )),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+    };
+    if exit.send(composed).is_err() {
+        tracing::debug!("the Codex service's handle dropped before its exit");
+    }
+}
+
+// Reads both outputs to their ends into one tail, chunk by chunk as each arrives.
+async fn read_output_tail(
+    mut standard_output: ChildStdout,
+    mut standard_error: ChildStderr,
+) -> io::Result<OutputTail<PROVIDER_FAILURE_DETAIL_MAX_LEN>> {
+    let mut tail = OutputTail::new();
+    let mut output_chunk = vec![0; OUTPUT_CHUNK_BYTES];
+    let mut error_chunk = vec![0; OUTPUT_CHUNK_BYTES];
+    let mut is_output_open = true;
+    let mut is_error_open = true;
+    while is_output_open || is_error_open {
+        tokio::select! {
+            read = standard_output.read(&mut output_chunk), if is_output_open => match read? {
+                0 => is_output_open = false,
+                length => tail.push(&output_chunk[..length]),
+            },
+            read = standard_error.read(&mut error_chunk), if is_error_open => match read? {
+                0 => is_error_open = false,
+                length => tail.push(&error_chunk[..length]),
+            },
+        }
+    }
+    Ok(tail)
+}
+
+// Waits for the exit of a lasting service this daemon started and answers it, with its log's
+// tail; a kill by this daemon reads from the exit itself.
+async fn wait_for_lasting_child(
+    exit: impl Future<Output = io::Result<ExitStatus>>,
+    log_file: PathBuf,
+    exit_sender: oneshot::Sender<io::Result<ProcessExit>>,
+) {
+    let composed = async {
+        let status = exit.await?;
+        let tail = read_provider_service_log_tail(&log_file).await?;
+        Ok::<_, io::Error>(compose_process_exit(
+            read_child_exit(&status, lasting_child_asked_end(&status)),
+            tail,
+        ))
+    }
+    .await;
+    if exit_sender.send(composed).is_err() {
+        tracing::debug!("the lasting Codex service's handle dropped before its exit");
+    }
 }

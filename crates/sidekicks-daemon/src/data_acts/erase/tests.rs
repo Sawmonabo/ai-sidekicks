@@ -44,44 +44,6 @@ type CallLog = Arc<Mutex<Vec<String>>>;
 // What the accounts' sign-out answers.
 type SignOutAnswer = Result<HomesSignOut, AccountHomesReadError>;
 
-fn record(calls: &CallLog, call: String) {
-    lock(calls).push(call);
-}
-
-fn signed_in_account() -> ProviderAccountId {
-    ProviderAccountId::new("account-1".to_owned()).expect("a test account id")
-}
-
-fn claude() -> ProviderId {
-    ProviderId::new("claude".to_owned()).expect("the Claude Code provider id")
-}
-
-fn write_file(path: &Path) {
-    fs::create_dir_all(path.parent().expect("the file has a folder")).expect("folder made");
-    fs::write(path, "kept").expect("the file is written");
-}
-
-// Makes the daemon's database in `data`, on the daemon's schema.
-fn make_database(data: &Path) -> rusqlite::Connection {
-    fs::create_dir_all(data).expect("the data folder is made");
-    open_database(
-        &data.join(DAEMON_DATABASE_FILE_NAME),
-        &schema_parts().into_schema(),
-    )
-    .expect("the database opens")
-}
-
-// Secret items over an empty in-memory store, kept in `data`.
-fn empty_secret_items(data: &Path) -> Arc<SecretItems> {
-    SecretItems::new(SecretItemsStart {
-        data_folder: data.to_path_buf(),
-        runs_while_logged_out: false,
-        access: TestStoreAccess::new(CredentialStore::in_memory()) as _,
-        call_timeout: Duration::from_secs(5),
-    })
-    .expect("the system gives random bytes")
-}
-
 // The erase runs in its order: the sign-ins under way end, then the provider accounts sign out in
 // their homes while the folder and the keychain are whole, and only then does the erase answer,
 // naming the account left signed in and that a home row could not be named, so the account list
@@ -460,4 +422,42 @@ async fn an_erase_removes_every_sessions_other_volume_folder_and_names_each_left
     tokio::time::timeout(Duration::from_secs(10), ended.notified())
         .await
         .expect("the erase ends the process");
+}
+
+fn record(calls: &CallLog, call: String) {
+    lock(calls).push(call);
+}
+
+fn signed_in_account() -> ProviderAccountId {
+    ProviderAccountId::new("account-1".to_owned()).expect("a test account id")
+}
+
+fn claude() -> ProviderId {
+    ProviderId::new("claude".to_owned()).expect("the Claude Code provider id")
+}
+
+fn write_file(path: &Path) {
+    fs::create_dir_all(path.parent().expect("the file has a folder")).expect("folder made");
+    fs::write(path, "kept").expect("the file is written");
+}
+
+// Makes the daemon's database in `data`, on the daemon's schema.
+fn make_database(data: &Path) -> rusqlite::Connection {
+    fs::create_dir_all(data).expect("the data folder is made");
+    open_database(
+        &data.join(DAEMON_DATABASE_FILE_NAME),
+        &schema_parts().into_schema(),
+    )
+    .expect("the database opens")
+}
+
+// Secret items over an empty in-memory store, kept in `data`.
+fn empty_secret_items(data: &Path) -> Arc<SecretItems> {
+    SecretItems::new(SecretItemsStart {
+        data_folder: data.to_path_buf(),
+        runs_while_logged_out: false,
+        access: TestStoreAccess::new(CredentialStore::in_memory()) as _,
+        call_timeout: Duration::from_secs(5),
+    })
+    .expect("the system gives random bytes")
 }

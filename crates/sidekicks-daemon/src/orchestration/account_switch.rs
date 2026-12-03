@@ -85,6 +85,8 @@ use tokio::task::JoinHandle;
 
 use self::landing::append_settlement;
 
+mod landing;
+
 /// The level control's own move of a session's level, which a switch takes a lead through when its
 /// new account cannot run the level it stands at.
 pub(crate) trait SessionLevelMoves: Send + Sync {
@@ -95,21 +97,6 @@ pub(crate) trait SessionLevelMoves: Send + Sync {
         session_id: SessionId,
         level: PermissionLevel,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
-}
-
-impl SessionLevelMoves for ProviderSessions {
-    fn change_level(
-        &self,
-        session_id: SessionId,
-        level: PermissionLevel,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        async move {
-            ProviderSessions::change_level(self, session_id, level)
-                .await
-                .map_err(Into::into)
-        }
-        .boxed()
-    }
 }
 
 /// What the switch acts through.
@@ -208,6 +195,29 @@ struct MarkPlaced {
 
 // The switch's answer to its caller, sent before the moves land.
 type SwitchAnswer = Result<(MarkPlaced, Vec<SessionId>), HandlerError>;
+
+/// The record of each session a driver moved onto another account with no switch waiting on the
+/// move: it lands as a switch's lead lands, through the switch's own landing. It holds the switch
+/// weakly, since the switch holds the provider registry whose drivers hold this record, so a strong
+/// hold would keep them all alive for good.
+pub(crate) struct SessionAccountMoveRecord {
+    switch: Weak<AccountSwitch>,
+    machine_device_id: DeviceId,
+}
+
+// Why the leads could not be read.
+#[derive(Debug, thiserror::Error)]
+enum SessionLeadsReadError {
+    #[error("no connection could read the sessions")]
+    Read(#[from] DatabaseReadError),
+    #[error("the sessions could not be read")]
+    Query(#[from] rusqlite::Error),
+}
+
+// The switch's own task ended before it answered.
+#[derive(Debug, thiserror::Error)]
+#[error("the account switch ended before it answered")]
+struct SwitchEnded;
 
 impl AccountSwitch {
     /// The switch over `deps`.
@@ -646,15 +656,6 @@ impl AccountSwitch {
     }
 }
 
-/// The record of each session a driver moved onto another account with no switch waiting on the
-/// move: it lands as a switch's lead lands, through the switch's own landing. It holds the switch
-/// weakly, since the switch holds the provider registry whose drivers hold this record, so a strong
-/// hold would keep them all alive for good.
-pub(crate) struct SessionAccountMoveRecord {
-    switch: Weak<AccountSwitch>,
-    machine_device_id: DeviceId,
-}
-
 impl SessionAccountMoveRecord {
     /// The record landing each move through `switch` while it lives, by `machine_device_id` where
     /// no person's switch moved the session.
@@ -731,6 +732,21 @@ impl SessionAccountMoveRecord {
     }
 }
 
+impl SessionLevelMoves for ProviderSessions {
+    fn change_level(
+        &self,
+        session_id: SessionId,
+        level: PermissionLevel,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        async move {
+            ProviderSessions::change_level(self, session_id, level)
+                .await
+                .map_err(Into::into)
+        }
+        .boxed()
+    }
+}
+
 impl SessionAccountMoveRecorder for SessionAccountMoveRecord {
     /// Lands the move as [`SessionAccountMoveRecord::land`] does, its task left to run.
     fn record_account_moved(
@@ -745,15 +761,6 @@ impl SessionAccountMoveRecorder for SessionAccountMoveRecord {
     }
 }
 
-// Why the leads could not be read.
-#[derive(Debug, thiserror::Error)]
-enum SessionLeadsReadError {
-    #[error("no connection could read the sessions")]
-    Read(#[from] DatabaseReadError),
-    #[error("the sessions could not be read")]
-    Query(#[from] rusqlite::Error),
-}
-
 // Logs a session the switch skips because `error` kept its lead or level from reading.
 fn skip_unreadable(session_id: SessionId, error: &(dyn Error + 'static)) {
     tracing::warn!(
@@ -762,13 +769,6 @@ fn skip_unreadable(session_id: SessionId, error: &(dyn Error + 'static)) {
         "a session whose lead could not be read was left on its account"
     );
 }
-
-// The switch's own task ended before it answered.
-#[derive(Debug, thiserror::Error)]
-#[error("the account switch ended before it answered")]
-struct SwitchEnded;
-
-mod landing;
 
 #[cfg(test)]
 mod tests;

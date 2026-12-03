@@ -19,16 +19,6 @@ pub enum KeepAwakePurpose {
     OtherDevices,
 }
 
-impl KeepAwakePurpose {
-    // Whether the screen is kept awake too.
-    fn keeps_display_awake(self) -> bool {
-        match self {
-            Self::AgentWorks => true,
-            Self::OtherDevices => false,
-        }
-    }
-}
-
 /// The system refused to keep the machine awake; whatever the hold held before stays held.
 #[derive(Debug, thiserror::Error)]
 #[error("the system refused to keep the machine awake for {purpose:?}")]
@@ -38,18 +28,6 @@ pub struct KeepAwakeRefused {
     /// The system's refusal.
     #[source]
     pub source: keepawake::Error,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl KeepAwakeRefused {
-    /// A refusal for `purpose` that a test's stand-in guard taker answers with, its source a
-    /// fixed message rather than any system's error.
-    pub fn stand_in(purpose: KeepAwakePurpose) -> Self {
-        Self {
-            purpose,
-            source: keepawake::BuilderError::from("the test refused the hold".to_owned()).into(),
-        }
-    }
 }
 
 // One request to the hold's thread.
@@ -126,6 +104,28 @@ impl KeepAwakeHold {
             .expect("the commands are taken only by the drop")
             .send(command)
             .expect("the hold's thread runs while its handle lives");
+    }
+}
+
+impl KeepAwakePurpose {
+    // Whether the screen is kept awake too.
+    fn keeps_display_awake(self) -> bool {
+        match self {
+            Self::AgentWorks => true,
+            Self::OtherDevices => false,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl KeepAwakeRefused {
+    /// A refusal for `purpose` that a test's stand-in guard taker answers with, its source a
+    /// fixed message rather than any system's error.
+    pub fn stand_in(purpose: KeepAwakePurpose) -> Self {
+        Self {
+            purpose,
+            source: keepawake::BuilderError::from("the test refused the hold".to_owned()).into(),
+        }
     }
 }
 

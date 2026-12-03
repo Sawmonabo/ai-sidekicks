@@ -15,6 +15,40 @@ use crate::driver::codex::service::supervisor::test_service::{
 };
 use crate::driver::contract::account::ProviderMemoryImportLegs;
 use crate::driver::test_registry::NothingServed;
+// Codex's own memories land in the account's home and in the switching home, each file counted
+// once, a file the switching home already holds kept, and the person's own folder left as it was.
+// Killed by the switching home left out, by a file counted per home, by an overwrite there, and by
+// a config read sent with a folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_memories_land_in_the_account_and_switching_homes_and_count_once() {
+    let fixture = Fixture::new().await;
+    let (legs, switching_home, mut scripted) = codex_legs(&fixture).await;
+    let own = scripted.service.home().codex_home.clone();
+    write(&own.join("memories/one.md"), b"one");
+    write(&own.join("memories/two.md"), b"two");
+    let switching = switching_home.join("memories");
+    write(&switching.join("two.md"), b"another account's");
+    let account = fixture.account("codex").await;
+    let before = snapshot(&own);
+    let config = json!({"config": {}, "origins": {}});
+
+    let (outcome, ()) = tokio::join!(
+        fixture.import(&legs, &account),
+        answer_config_read(&mut scripted, &config),
+    );
+    let outcome = outcome.expect("the memory is imported");
+
+    assert_eq!(snapshot(&own), before);
+    assert_eq!(imported_count(&outcome), Some(2));
+    let memories = account.credential_home.path().join("memories");
+    assert_eq!(fs::read(memories.join("one.md")).expect("copied"), b"one");
+    assert_eq!(fs::read(memories.join("two.md")).expect("copied"), b"two");
+    assert_eq!(fs::read(switching.join("one.md")).expect("copied"), b"one");
+    assert_eq!(
+        fs::read(switching.join("two.md")).expect("kept"),
+        b"another account's"
+    );
+}
 
 // The memory import's legs over a registry holding the scripted terminal service on the person's
 // own Codex folder, which is that service's own home; answers the legs, the switching home, and
@@ -62,39 +96,4 @@ async fn answer_config_read(scripted: &mut ScriptedCodexService, config: &Value)
     scripted
         .script
         .answer(&requirements_read, &json!({"requirements": null}));
-}
-
-// Codex's own memories land in the account's home and in the switching home, each file counted
-// once, a file the switching home already holds kept, and the person's own folder left as it was.
-// Killed by the switching home left out, by a file counted per home, by an overwrite there, and by
-// a config read sent with a folder.
-#[tokio::test(flavor = "multi_thread")]
-async fn codex_memories_land_in_the_account_and_switching_homes_and_count_once() {
-    let fixture = Fixture::new().await;
-    let (legs, switching_home, mut scripted) = codex_legs(&fixture).await;
-    let own = scripted.service.home().codex_home.clone();
-    write(&own.join("memories/one.md"), b"one");
-    write(&own.join("memories/two.md"), b"two");
-    let switching = switching_home.join("memories");
-    write(&switching.join("two.md"), b"another account's");
-    let account = fixture.account("codex").await;
-    let before = snapshot(&own);
-    let config = json!({"config": {}, "origins": {}});
-
-    let (outcome, ()) = tokio::join!(
-        fixture.import(&legs, &account),
-        answer_config_read(&mut scripted, &config),
-    );
-    let outcome = outcome.expect("the memory is imported");
-
-    assert_eq!(snapshot(&own), before);
-    assert_eq!(imported_count(&outcome), Some(2));
-    let memories = account.credential_home.path().join("memories");
-    assert_eq!(fs::read(memories.join("one.md")).expect("copied"), b"one");
-    assert_eq!(fs::read(memories.join("two.md")).expect("copied"), b"two");
-    assert_eq!(fs::read(switching.join("one.md")).expect("copied"), b"one");
-    assert_eq!(
-        fs::read(switching.join("two.md")).expect("kept"),
-        b"another account's"
-    );
 }

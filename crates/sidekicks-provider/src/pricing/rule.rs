@@ -10,6 +10,22 @@ use sidekicks_contracts::session::cost::UsdMicros;
 use crate::account::usage_turns::unpriced::{UnpricedRequest, UnpricedUsageKey};
 use crate::pricing::list::PriceTable;
 
+/// What a pricer made of one request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequestPricing {
+    /// The request's figure, split across its rows.
+    Priced {
+        /// Where the figure came from.
+        cost_source: UsageCostSource,
+        /// One share per row, in the request's row order, adding up to the request's figure.
+        shares: Vec<UsdMicros>,
+    },
+    /// The table lacks a rate the request takes, so it waits for a list that carries it.
+    HeldForPrice,
+    /// The rule needs the account's sign-in kind and none is known yet, so it waits for one.
+    HeldForSignInKind,
+}
+
 /// A provider's rule for pricing its requests from the held price table.
 pub trait RequestPricer: Send + Sync {
     /// Whether the rule reads the account's sign-in kind, so the repricing reads the kind only for
@@ -36,20 +52,4 @@ pub trait RequestPricer: Send + Sync {
         request: &UnpricedRequest,
         sign_in_kind: Option<ProviderAuthMode>,
     ) -> RequestPricing;
-}
-
-/// What a pricer made of one request.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RequestPricing {
-    /// The request's figure, split across its rows.
-    Priced {
-        /// Where the figure came from.
-        cost_source: UsageCostSource,
-        /// One share per row, in the request's row order, adding up to the request's figure.
-        shares: Vec<UsdMicros>,
-    },
-    /// The table lacks a rate the request takes, so it waits for a list that carries it.
-    HeldForPrice,
-    /// The rule needs the account's sign-in kind and none is known yet, so it waits for one.
-    HeldForSignInKind,
 }

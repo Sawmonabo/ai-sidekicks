@@ -3,8 +3,6 @@
 //! form is written by hand beside its schema. A development program, run as
 //! `cargo run -p sidekicks-contracts --example emit -- <folder>`; it is never shipped.
 
-mod samples;
-
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fs;
@@ -16,6 +14,8 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::{MethodTable, ProcedureType};
 use sidekicks_contracts::schema::{close_composite_objects, generator};
 use sidekicks_contracts::typescript::{SchemaContract, TypeName, TypeScriptModule};
+
+mod samples;
 
 /// The scheme of every module schema's `$id` and of a reference into another module.
 const MODULE_ID_SCHEME: &str = "sidekicks-contracts:";

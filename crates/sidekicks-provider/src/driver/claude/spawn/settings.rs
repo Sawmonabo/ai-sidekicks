@@ -5,9 +5,6 @@
 //! and the telemetry switches; for a process pre-approved nothing, no allow rule and no sandbox,
 //! the person's own deny rules carried beside the session's.
 
-pub(crate) mod private_file;
-pub(crate) mod telemetry_switches;
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -39,6 +36,9 @@ use crate::pricing::receiver::TelemetryTarget;
 use crate::pricing::receiver::bearers::TelemetryBearer;
 use crate::run::posture::{CredentialDenyPath, CredentialDenyPathKind};
 
+pub(crate) mod private_file;
+pub(crate) mod telemetry_switches;
+
 /// How many days Claude Code keeps a conversation file before cleaning it up: long enough that a
 /// session's own history never disappears under it. Written at every start and in each account
 /// home.
@@ -59,22 +59,10 @@ const CLAUDE_REMOVAL_COMMAND: &str = "rm";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AgentViewOff;
 
-impl Serialize for AgentViewOff {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bool(true)
-    }
-}
-
 /// Messages from other sessions, always let in, so one the daemon delivers is never held for the
 /// person's approval. It writes as `"accept"`, the only value the daemon sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CrossSessionInboundAccepted;
-
-impl Serialize for CrossSessionInboundAccepted {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str("accept")
-    }
-}
 
 /// The `--settings` document. `advisor_model` is `""` when the session's advisor is off, which
 /// outranks the person's own advisor, and absent where no advisor was picked, so Claude Code's own
@@ -113,25 +101,6 @@ pub(crate) struct ClaudeSpawnSettings {
     pub(crate) otel_headers_helper: Option<NoOtelHeadersHelper>,
 }
 
-// `env` carries the telemetry token's header, so only its names are written.
-impl fmt::Debug for ClaudeSpawnSettings {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ClaudeSpawnSettings")
-            .field("cleanup_period_days", &self.cleanup_period_days)
-            .field("disable_agent_view", &self.disable_agent_view)
-            .field("cross_session_inbound", &self.cross_session_inbound)
-            .field("permissions", &self.permissions)
-            .field("advisor_model", &self.advisor_model)
-            .field("output_style", &self.output_style)
-            .field("sandbox", &self.sandbox)
-            .field("disable_all_hooks", &self.disable_all_hooks)
-            .field("env", &self.env.keys().collect::<Vec<_>>())
-            .field("otel_headers_helper", &self.otel_headers_helper)
-            .finish()
-    }
-}
-
 impl ClaudeSpawnSettings {
     /// A short process's document: the cleanup period, the agent view off, messages from other
     /// sessions let in and the app's variables, with every hook of the person's off where
@@ -162,15 +131,6 @@ impl ClaudeSpawnSettings {
         self.otel_headers_helper = Some(NoOtelHeadersHelper);
     }
 }
-
-/// The document a Claude Code subcommand run outside the launcher carries inline, every exporter
-/// off: it holds no token, so it needs no file of its own.
-pub(crate) fn compose_claude_export_off_settings() -> String {
-    let mut settings = ClaudeSpawnSettings::short_process(false);
-    settings.set_telemetry_switches(None);
-    serde_json::to_string(&settings).expect("the settings document always serializes")
-}
-
 /// What a session's permission rules are composed from.
 pub(crate) struct ClaudePermissionsRequest<'a> {
     /// The curated credential paths, denied to every file-reading tool.
@@ -208,6 +168,45 @@ pub(crate) enum ClaudeSessionAdvisor {
     Model(String),
 }
 
+impl Serialize for AgentViewOff {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(true)
+    }
+}
+
+impl Serialize for CrossSessionInboundAccepted {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str("accept")
+    }
+}
+
+// `env` carries the telemetry token's header, so only its names are written.
+impl fmt::Debug for ClaudeSpawnSettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ClaudeSpawnSettings")
+            .field("cleanup_period_days", &self.cleanup_period_days)
+            .field("disable_agent_view", &self.disable_agent_view)
+            .field("cross_session_inbound", &self.cross_session_inbound)
+            .field("permissions", &self.permissions)
+            .field("advisor_model", &self.advisor_model)
+            .field("output_style", &self.output_style)
+            .field("sandbox", &self.sandbox)
+            .field("disable_all_hooks", &self.disable_all_hooks)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("otel_headers_helper", &self.otel_headers_helper)
+            .finish()
+    }
+}
+
+/// The document a Claude Code subcommand run outside the launcher carries inline, every exporter
+/// off: it holds no token, so it needs no file of its own.
+pub(crate) fn compose_claude_export_off_settings() -> String {
+    let mut settings = ClaudeSpawnSettings::short_process(false);
+    settings.set_telemetry_switches(None);
+    serde_json::to_string(&settings).expect("the settings document always serializes")
+}
+
 impl ClaudeSessionAdvisor {
     /// The advisor a picked or resolved `advisorModel` names; `None` and `""` are off.
     pub(crate) fn of(advisor_model: Option<&str>) -> Self {
@@ -234,6 +233,54 @@ impl ClaudeSessionAdvisor {
             Self::Model(model) => Some(model.clone()),
         }
     }
+}
+
+/// The `--settings` document for a process at the session's current `posture`, advisor, output
+/// style and own rules, its commands reaching `command_channel` where one opened, asking no one
+/// for a credential unless `can_ask_for_credentials`, pre-approved what `pre_approvals` keeps, and
+/// with every variable the app sets, whatever it pre-approves. Fails as
+/// [`compose_claude_permissions`] does.
+pub(crate) fn compose_claude_spawn_settings(
+    request: &ClaudePermissionsRequest<'_>,
+    posture: Option<&ExecutionPosture>,
+    advisor: &ClaudeSessionAdvisor,
+    output_style: Option<&str>,
+    command_channel: Option<&ClaudeCommandChannel>,
+    can_ask_for_credentials: bool,
+    pre_approvals: ClaudePreApprovals<'_>,
+) -> Result<ClaudeSpawnSettings, ClaudeRulesError> {
+    let writable_roots = posture
+        .map(ExecutionPosture::writable_roots)
+        .unwrap_or_default();
+    let level = posture.map(ExecutionPosture::permission_level);
+    let mut env = compose_app_variables();
+    env.extend(compose_command_variables(
+        command_channel,
+        can_ask_for_credentials,
+    ));
+    let mut permissions = compose_claude_permissions(request, writable_roots, level)?;
+    let sandbox = match pre_approvals {
+        ClaudePreApprovals::Kept => (level == Some(PermissionLevel::Sandboxed))
+            .then(|| compose_claude_sandbox_settings(writable_roots, command_channel)),
+        // The sandbox runs a command unasked, so a process pre-approved nothing runs without it.
+        ClaudePreApprovals::DenyRulesOnly(person_deny_rules) => {
+            permissions.allow.clear();
+            permissions.deny.extend_from_slice(person_deny_rules);
+            None
+        }
+    };
+    Ok(ClaudeSpawnSettings {
+        cleanup_period_days: CLAUDE_CLEANUP_PERIOD_DAYS,
+        disable_agent_view: AgentViewOff,
+        cross_session_inbound: CrossSessionInboundAccepted,
+        permissions: Some(permissions),
+        advisor_model: advisor.setting(),
+        output_style: output_style.map(str::to_owned),
+        sandbox,
+        disable_all_hooks: false,
+        env,
+        otel_headers_helper: None,
+    })
 }
 
 /// Whether a tool ask is a removal the Reviewed ask rule matches: the shell tool running a command
@@ -322,52 +369,33 @@ pub(crate) fn compose_claude_permissions(
     Ok(ClaudePermissionsDocument { allow, ask, deny })
 }
 
-/// The `--settings` document for a process at the session's current `posture`, advisor, output
-/// style and own rules, its commands reaching `command_channel` where one opened, asking no one
-/// for a credential unless `can_ask_for_credentials`, pre-approved what `pre_approvals` keeps, and
-/// with every variable the app sets, whatever it pre-approves. Fails as
-/// [`compose_claude_permissions`] does.
-pub(crate) fn compose_claude_spawn_settings(
-    request: &ClaudePermissionsRequest<'_>,
-    posture: Option<&ExecutionPosture>,
-    advisor: &ClaudeSessionAdvisor,
-    output_style: Option<&str>,
+/// The command sandbox at Sandboxed, writable in `writable_roots` and in `command_channel`'s
+/// folder, where the wrapper and askpass a command runs under write their records, but not in its
+/// requests folder, which only the daemon writes: a process's `--settings` carries it, and a live
+/// move into Sandboxed sends it in the flag settings. The daemon never writes
+/// `allowUnsandboxedCommands`, so the person's own setting holds; the empty exclusion list adds
+/// none of the daemon's own.
+pub(crate) fn compose_claude_sandbox_settings(
+    writable_roots: &[FilesystemPath],
     command_channel: Option<&ClaudeCommandChannel>,
-    can_ask_for_credentials: bool,
-    pre_approvals: ClaudePreApprovals<'_>,
-) -> Result<ClaudeSpawnSettings, ClaudeRulesError> {
-    let writable_roots = posture
-        .map(ExecutionPosture::writable_roots)
-        .unwrap_or_default();
-    let level = posture.map(ExecutionPosture::permission_level);
-    let mut env = compose_app_variables();
-    env.extend(compose_command_variables(
-        command_channel,
-        can_ask_for_credentials,
-    ));
-    let mut permissions = compose_claude_permissions(request, writable_roots, level)?;
-    let sandbox = match pre_approvals {
-        ClaudePreApprovals::Kept => (level == Some(PermissionLevel::Sandboxed))
-            .then(|| compose_claude_sandbox_settings(writable_roots, command_channel)),
-        // The sandbox runs a command unasked, so a process pre-approved nothing runs without it.
-        ClaudePreApprovals::DenyRulesOnly(person_deny_rules) => {
-            permissions.allow.clear();
-            permissions.deny.extend_from_slice(person_deny_rules);
-            None
-        }
-    };
-    Ok(ClaudeSpawnSettings {
-        cleanup_period_days: CLAUDE_CLEANUP_PERIOD_DAYS,
-        disable_agent_view: AgentViewOff,
-        cross_session_inbound: CrossSessionInboundAccepted,
-        permissions: Some(permissions),
-        advisor_model: advisor.setting(),
-        output_style: output_style.map(str::to_owned),
-        sandbox,
-        disable_all_hooks: false,
-        env,
-        otel_headers_helper: None,
-    })
+) -> ClaudeSandboxSettings {
+    let channel_folder = |folder: &Path| folder.to_string_lossy().into_owned();
+    ClaudeSandboxSettings {
+        enabled: true,
+        fail_if_unavailable: true,
+        excluded_commands: Vec::new(),
+        filesystem: ClaudeSandboxFilesystem {
+            allow_write: writable_roots
+                .iter()
+                .map(|root| root.as_str().to_owned())
+                .chain(command_channel.map(|channel| channel_folder(channel.folder())))
+                .collect(),
+            deny_write: command_channel
+                .map(|channel| channel_folder(&channel.requests_folder()))
+                .into_iter()
+                .collect(),
+        },
+    }
 }
 
 // The variables the app sets on every Claude Code process, from its descriptor: in the
@@ -403,35 +431,6 @@ fn compose_command_variables(
                 .flat_map(|channel| channel.environment().iter().cloned()),
         )
         .collect()
-}
-
-/// The command sandbox at Sandboxed, writable in `writable_roots` and in `command_channel`'s
-/// folder, where the wrapper and askpass a command runs under write their records, but not in its
-/// requests folder, which only the daemon writes: a process's `--settings` carries it, and a live
-/// move into Sandboxed sends it in the flag settings. The daemon never writes
-/// `allowUnsandboxedCommands`, so the person's own setting holds; the empty exclusion list adds
-/// none of the daemon's own.
-pub(crate) fn compose_claude_sandbox_settings(
-    writable_roots: &[FilesystemPath],
-    command_channel: Option<&ClaudeCommandChannel>,
-) -> ClaudeSandboxSettings {
-    let channel_folder = |folder: &Path| folder.to_string_lossy().into_owned();
-    ClaudeSandboxSettings {
-        enabled: true,
-        fail_if_unavailable: true,
-        excluded_commands: Vec::new(),
-        filesystem: ClaudeSandboxFilesystem {
-            allow_write: writable_roots
-                .iter()
-                .map(|root| root.as_str().to_owned())
-                .chain(command_channel.map(|channel| channel_folder(channel.folder())))
-                .collect(),
-            deny_write: command_channel
-                .map(|channel| channel_folder(&channel.requests_folder()))
-                .into_iter()
-                .collect(),
-        },
-    }
 }
 
 // A `tool` rule on the absolute `path`, as Claude Code matches it (`Read(//c/Users/a/**)`), with

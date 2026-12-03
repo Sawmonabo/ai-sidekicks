@@ -3,23 +3,6 @@
 //! commits each run's share in one write, walks what committed and dispatches what the walk
 //! readied.
 
-mod committing;
-mod dispatching;
-mod ending;
-mod inbox;
-mod readying;
-mod reports;
-mod restart;
-mod resuming;
-mod retries;
-mod starting;
-
-#[cfg(test)]
-mod tests;
-
-pub(crate) use ending::{RunCancelIntake, RunCancelRefusal, RunCancelReply};
-pub(crate) use resuming::{RepinReadError, RepinRefusal, RunResumeIntake, RunResumeRefusal};
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::sync::Arc;
@@ -63,6 +46,20 @@ use crate::engine::waits::{PersonWaitPorts, PersonWaitRefusal};
 use crate::kinds::{NodeKindTable, StepFailure, uncoded_step_error};
 
 use self::starting::RunOpening;
+
+mod committing;
+mod dispatching;
+mod ending;
+mod inbox;
+mod readying;
+mod reports;
+mod restart;
+mod resuming;
+mod retries;
+mod starting;
+
+pub(crate) use ending::{RunCancelIntake, RunCancelRefusal, RunCancelReply};
+pub(crate) use resuming::{RepinReadError, RepinRefusal, RunResumeIntake, RunResumeRefusal};
 
 /// The most reports one turn takes, and the most inputs from its inbox, so a turn stays bounded.
 const TURN_REPORT_LIMIT: usize = 256;
@@ -645,3 +642,6 @@ fn is_undispatched(live_step: &LiveStep) -> bool {
         WorkflowStepStatus::Pending | WorkflowStepStatus::WaitingMemory
     ) && live_step.cancel.is_none()
 }
+
+#[cfg(test)]
+mod tests;

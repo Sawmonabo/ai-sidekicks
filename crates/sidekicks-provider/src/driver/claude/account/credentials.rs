@@ -63,34 +63,6 @@ const APPROVED_CUSTOM_BASES: [&str; 3] = [
     "https://claude-staging.fedstart.com",
 ];
 
-/// What an environment says of a custom sign-in host, read as Claude Code reads it.
-pub(crate) enum ClaudeCustomSignInBase {
-    /// It names none.
-    Unset,
-    /// It names one Claude Code accepts, given here without its trailing `/`.
-    Approved(&'static str),
-    /// It names one Claude Code refuses.
-    Refused,
-}
-
-/// Reads [`CUSTOM_SIGN_IN_HOST_VARIABLE`] in `environment`, a trailing `/` dropped, against the
-/// hosts Claude Code accepts. Never fails.
-pub(crate) fn read_custom_sign_in_base(environment: &[(String, String)]) -> ClaudeCustomSignInBase {
-    let Some(custom) =
-        PathRules::NATIVE.environment_value(environment, CUSTOM_SIGN_IN_HOST_VARIABLE)
-    else {
-        return ClaudeCustomSignInBase::Unset;
-    };
-    let custom = custom.strip_suffix('/').unwrap_or(custom);
-    APPROVED_CUSTOM_BASES
-        .into_iter()
-        .find(|approved| *approved == custom)
-        .map_or(
-            ClaudeCustomSignInBase::Refused,
-            ClaudeCustomSignInBase::Approved,
-        )
-}
-
 /// The variable whose token Claude Code signs in with ahead of its stored sign-in.
 pub(crate) const OAUTH_TOKEN_VARIABLE: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
@@ -117,6 +89,150 @@ const OAUTH_SCOPES_VARIABLE: &str = "CLAUDE_CODE_OAUTH_SCOPES";
 
 /// The scopes Claude Code gives the environment's token where the scopes variable names none.
 const ENVIRONMENT_TOKEN_SCOPES: [&str; 1] = ["user:inference"];
+
+/// What an environment says of a custom sign-in host, read as Claude Code reads it.
+pub(crate) enum ClaudeCustomSignInBase {
+    /// It names none.
+    Unset,
+    /// It names one Claude Code accepts, given here without its trailing `/`.
+    Approved(&'static str),
+    /// It names one Claude Code refuses.
+    Refused,
+}
+
+/// Claude Code's stored credentials as the sign-in reads read them: the claude.ai record and
+/// every MCP sign-in Claude Code saved. It derives no `Debug`, since it holds tokens.
+#[derive(Deserialize)]
+pub(crate) struct ClaudeStoredCredentials {
+    #[serde(rename = "claudeAiOauth", default)]
+    claude_ai_oauth: Option<StoredSignIn>,
+    /// Every MCP sign-in Claude Code saved, by a key of its own.
+    #[serde(rename = "mcpOAuth", default)]
+    pub(crate) mcp_oauth: BTreeMap<String, ClaudeSavedSignIn>,
+}
+
+/// The one part of Claude Code's stored credentials the read of an owner-issued client's secret
+/// takes: the secret `claude mcp add --client-secret` kept for each server, by the key Claude
+/// Code files the server's sign-in under. Every other member of the item is skipped unread.
+#[derive(Deserialize)]
+pub(crate) struct ClaudeStoredClientSecrets {
+    /// Each server's client settings, by its key.
+    #[serde(rename = "mcpOAuthClientConfig", default)]
+    pub(crate) mcp_oauth_client_config: BTreeMap<String, ClaudeStoredClientConfig>,
+}
+
+/// The client settings Claude Code keeps for one server beside its entry: the secret of the
+/// client its owner issued, held as a secret from the parse on.
+#[derive(Deserialize)]
+pub(crate) struct ClaudeStoredClientConfig {
+    /// The secret, sent with the entry's `oauth.clientId`.
+    #[serde(
+        rename = "clientSecret",
+        default,
+        deserialize_with = "read_optional_secret"
+    )]
+    pub(crate) client_secret: Option<SecretString>,
+}
+
+/// Why Claude Code's stored credentials could not be read. No case carries a stored value.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ClaudeCredentialReadError {
+    /// The credential file could not be read.
+    #[error("Claude Code's credential file could not be read")]
+    File(#[source] std::io::Error),
+    /// The stored text is not Claude Code's credentials. Only the parse error's kind and place
+    /// are kept, since its message can quote the value.
+    #[error("Claude Code's stored credentials do not parse ({category:?} at {line}:{column})")]
+    Unparsable {
+        /// What kind of parse error it was.
+        category: serde_json::error::Category,
+        /// Its line.
+        line: usize,
+        /// Its column.
+        column: usize,
+    },
+    /// The keychain refused the call, or its tool could not be run or gave no answer in time.
+    #[error("the keychain refused the call on Claude Code's item")]
+    KeychainRefused(#[source] KeychainItemRefusal),
+    /// The keychain call's thread stopped.
+    #[error("the keychain call on Claude Code's item stopped")]
+    KeychainStopped(#[source] tokio::task::JoinError),
+    /// The keychain did not answer within the call time.
+    #[error("the keychain did not answer in time for Claude Code's item")]
+    KeychainUnanswered,
+}
+
+// The members of Claude Code's config file the approval read takes; the file keeps much else.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredApiKeyResponses {
+    #[serde(default)]
+    custom_api_key_responses: Option<ApiKeyResponses>,
+}
+
+// The keys' approvals as stored; an entry that is no text matches no key, as Claude Code skips it.
+#[derive(Deserialize)]
+struct ApiKeyResponses {
+    #[serde(default)]
+    approved: Option<Vec<serde_json::Value>>,
+}
+
+/// What the read of an account's claude.ai sign-in found.
+pub(crate) enum ClaudeSignInReading {
+    /// No store holds a record with an access token.
+    Absent,
+    /// A store that may hold one could not be read: the file where no keychain answered for it,
+    /// or the keychain, which refused, stopped or did not answer in time.
+    Unreadable,
+    /// The sign-in.
+    Read(ClaudeAiSignIn),
+}
+
+/// An account's claude.ai sign-in: its access token, wiped when dropped, and the scopes it was
+/// granted. Its `Debug` prints the scopes alone.
+pub(crate) struct ClaudeAiSignIn {
+    /// The access token.
+    pub(crate) access_token: Zeroizing<String>,
+    /// The scopes the token was granted.
+    pub(crate) scopes: Vec<String>,
+    /// The token that renews the access token.
+    #[expect(
+        dead_code,
+        reason = "dictation renews the access token through this reader under Claude Code's own \
+                  refresh lock"
+    )]
+    pub(crate) refresh_token: Option<Zeroizing<String>>,
+    /// When the access token expires, in milliseconds since the epoch; `None` where it never does.
+    #[expect(
+        dead_code,
+        reason = "dictation renews the access token through this reader under Claude Code's own \
+                  refresh lock"
+    )]
+    pub(crate) expires_at: Option<i64>,
+    /// The sign-in client the token was issued to, where the record names one.
+    #[expect(
+        dead_code,
+        reason = "dictation renews the access token through this reader under Claude Code's own \
+                  refresh lock"
+    )]
+    pub(crate) client_id: Option<String>,
+}
+
+// The claude.ai record as stored; every member the read leaves out is skipped.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredSignIn {
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_at: Option<i64>,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+    #[serde(default)]
+    client_id: Option<String>,
+}
 
 /// Reads an account's claude.ai sign-in from its file, else from its keychain item, which this
 /// reader reaches through the keychain tool.
@@ -320,6 +436,24 @@ impl ClaudeKeychainItems {
     }
 }
 
+/// Reads [`CUSTOM_SIGN_IN_HOST_VARIABLE`] in `environment`, a trailing `/` dropped, against the
+/// hosts Claude Code accepts. Never fails.
+pub(crate) fn read_custom_sign_in_base(environment: &[(String, String)]) -> ClaudeCustomSignInBase {
+    let Some(custom) =
+        PathRules::NATIVE.environment_value(environment, CUSTOM_SIGN_IN_HOST_VARIABLE)
+    else {
+        return ClaudeCustomSignInBase::Unset;
+    };
+    let custom = custom.strip_suffix('/').unwrap_or(custom);
+    APPROVED_CUSTOM_BASES
+        .into_iter()
+        .find(|approved| *approved == custom)
+        .map_or(
+            ClaudeCustomSignInBase::Refused,
+            ClaudeCustomSignInBase::Approved,
+        )
+}
+
 /// The part `Stored` reads of the credentials in the file Claude Code started in `environment`
 /// keeps in its credential folder; `None` where it names no folder or the file is absent. Fails as
 /// the file cannot be read or is not Claude Code's credentials.
@@ -338,68 +472,6 @@ pub(crate) async fn read_claude_credential_file<Stored: DeserializeOwned>(
         return Ok(None);
     };
     parse_stored_credentials(&bytes).map(Some)
-}
-
-/// Claude Code's stored credentials as the sign-in reads read them: the claude.ai record and
-/// every MCP sign-in Claude Code saved. It derives no `Debug`, since it holds tokens.
-#[derive(Deserialize)]
-pub(crate) struct ClaudeStoredCredentials {
-    #[serde(rename = "claudeAiOauth", default)]
-    claude_ai_oauth: Option<StoredSignIn>,
-    /// Every MCP sign-in Claude Code saved, by a key of its own.
-    #[serde(rename = "mcpOAuth", default)]
-    pub(crate) mcp_oauth: BTreeMap<String, ClaudeSavedSignIn>,
-}
-
-/// The one part of Claude Code's stored credentials the read of an owner-issued client's secret
-/// takes: the secret `claude mcp add --client-secret` kept for each server, by the key Claude
-/// Code files the server's sign-in under. Every other member of the item is skipped unread.
-#[derive(Deserialize)]
-pub(crate) struct ClaudeStoredClientSecrets {
-    /// Each server's client settings, by its key.
-    #[serde(rename = "mcpOAuthClientConfig", default)]
-    pub(crate) mcp_oauth_client_config: BTreeMap<String, ClaudeStoredClientConfig>,
-}
-
-/// The client settings Claude Code keeps for one server beside its entry: the secret of the
-/// client its owner issued, held as a secret from the parse on.
-#[derive(Deserialize)]
-pub(crate) struct ClaudeStoredClientConfig {
-    /// The secret, sent with the entry's `oauth.clientId`.
-    #[serde(
-        rename = "clientSecret",
-        default,
-        deserialize_with = "read_optional_secret"
-    )]
-    pub(crate) client_secret: Option<SecretString>,
-}
-
-/// Why Claude Code's stored credentials could not be read. No case carries a stored value.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ClaudeCredentialReadError {
-    /// The credential file could not be read.
-    #[error("Claude Code's credential file could not be read")]
-    File(#[source] std::io::Error),
-    /// The stored text is not Claude Code's credentials. Only the parse error's kind and place
-    /// are kept, since its message can quote the value.
-    #[error("Claude Code's stored credentials do not parse ({category:?} at {line}:{column})")]
-    Unparsable {
-        /// What kind of parse error it was.
-        category: serde_json::error::Category,
-        /// Its line.
-        line: usize,
-        /// Its column.
-        column: usize,
-    },
-    /// The keychain refused the call, or its tool could not be run or gave no answer in time.
-    #[error("the keychain refused the call on Claude Code's item")]
-    KeychainRefused(#[source] KeychainItemRefusal),
-    /// The keychain call's thread stopped.
-    #[error("the keychain call on Claude Code's item stopped")]
-    KeychainStopped(#[source] tokio::task::JoinError),
-    /// The keychain did not answer within the call time.
-    #[error("the keychain did not answer in time for Claude Code's item")]
-    KeychainUnanswered,
 }
 
 /// Whether the person approved the API key `environment` sets, as Claude Code reads it: the key's
@@ -447,21 +519,6 @@ pub(crate) async fn is_claude_api_key_approved(environment: &[(String, String)])
         .is_some_and(|approved| approved.iter().any(|entry| entry.as_str() == Some(suffix)))
 }
 
-// The members of Claude Code's config file the approval read takes; the file keeps much else.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StoredApiKeyResponses {
-    #[serde(default)]
-    custom_api_key_responses: Option<ApiKeyResponses>,
-}
-
-// The keys' approvals as stored; an entry that is no text matches no key, as Claude Code skips it.
-#[derive(Deserialize)]
-struct ApiKeyResponses {
-    #[serde(default)]
-    approved: Option<Vec<serde_json::Value>>,
-}
-
 // The end of `key` Claude Code files its approval under: its last 20 UTF-16 units, a character
 // past the BMP that straddles the cut left out, since JSON cannot store the half JavaScript keeps.
 fn api_key_approval_suffix(key: &str) -> &str {
@@ -477,47 +534,6 @@ fn api_key_approval_suffix(key: &str) -> &str {
     &key[start..]
 }
 
-/// What the read of an account's claude.ai sign-in found.
-pub(crate) enum ClaudeSignInReading {
-    /// No store holds a record with an access token.
-    Absent,
-    /// A store that may hold one could not be read: the file where no keychain answered for it,
-    /// or the keychain, which refused, stopped or did not answer in time.
-    Unreadable,
-    /// The sign-in.
-    Read(ClaudeAiSignIn),
-}
-
-/// An account's claude.ai sign-in: its access token, wiped when dropped, and the scopes it was
-/// granted. Its `Debug` prints the scopes alone.
-pub(crate) struct ClaudeAiSignIn {
-    /// The access token.
-    pub(crate) access_token: Zeroizing<String>,
-    /// The scopes the token was granted.
-    pub(crate) scopes: Vec<String>,
-    /// The token that renews the access token.
-    #[expect(
-        dead_code,
-        reason = "dictation renews the access token through this reader under Claude Code's own \
-                  refresh lock"
-    )]
-    pub(crate) refresh_token: Option<Zeroizing<String>>,
-    /// When the access token expires, in milliseconds since the epoch; `None` where it never does.
-    #[expect(
-        dead_code,
-        reason = "dictation renews the access token through this reader under Claude Code's own \
-                  refresh lock"
-    )]
-    pub(crate) expires_at: Option<i64>,
-    /// The sign-in client the token was issued to, where the record names one.
-    #[expect(
-        dead_code,
-        reason = "dictation renews the access token through this reader under Claude Code's own \
-                  refresh lock"
-    )]
-    pub(crate) client_id: Option<String>,
-}
-
 impl fmt::Debug for ClaudeAiSignIn {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -525,22 +541,6 @@ impl fmt::Debug for ClaudeAiSignIn {
             .field("scopes", &self.scopes)
             .finish_non_exhaustive()
     }
-}
-
-// The claude.ai record as stored; every member the read leaves out is skipped.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StoredSignIn {
-    #[serde(default)]
-    access_token: Option<String>,
-    #[serde(default)]
-    refresh_token: Option<String>,
-    #[serde(default)]
-    expires_at: Option<i64>,
-    #[serde(default)]
-    scopes: Option<Vec<String>>,
-    #[serde(default)]
-    client_id: Option<String>,
 }
 
 // The part `Stored` reads of `bytes` as Claude Code's stored credentials, their lone surrogate

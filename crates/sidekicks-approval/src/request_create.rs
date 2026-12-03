@@ -74,27 +74,6 @@ pub(crate) struct ToolServerTool {
     pub(crate) tool: McpToolName,
 }
 
-impl ApprovalResourceDescriptor {
-    /// The descriptor as the `approval.requested` event and the card carry it, a record of its
-    /// members.
-    pub(crate) fn to_record(&self) -> JsonRecord {
-        let members = serde_json::to_value(self)
-            .expect("a descriptor of text, flags and string-keyed members always serializes");
-        serde_json::from_value(members)
-            .expect("a descriptor serializes to an object with no member __proto__")
-    }
-}
-
-impl TryFrom<&JsonRecord> for ApprovalResourceDescriptor {
-    type Error = serde_json::Error;
-
-    /// Reads the descriptor back from the record an `approval.requested` event carries; fails for
-    /// a record that holds another member or breaks a member's rule.
-    fn try_from(record: &JsonRecord) -> Result<Self, Self::Error> {
-        serde_json::to_value(record).and_then(serde_json::from_value)
-    }
-}
-
 /// One ask to raise for a person's answer; the approval service's create takes it and answers the
 /// new ask's `ApprovalRequestId`, pending until it is answered or canceled.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,4 +106,25 @@ pub(crate) struct ApprovalRequestOrigin {
     /// after a restart finds the card; `None` where the card holds no call or its input has no
     /// canonical form.
     pub(crate) input_digest: Option<Sha256Hex>,
+}
+
+impl ApprovalResourceDescriptor {
+    /// The descriptor as the `approval.requested` event and the card carry it, a record of its
+    /// members.
+    pub(crate) fn to_record(&self) -> JsonRecord {
+        let members = serde_json::to_value(self)
+            .expect("a descriptor of text, flags and string-keyed members always serializes");
+        serde_json::from_value(members)
+            .expect("a descriptor serializes to an object with no member __proto__")
+    }
+}
+
+impl TryFrom<&JsonRecord> for ApprovalResourceDescriptor {
+    type Error = serde_json::Error;
+
+    /// Reads the descriptor back from the record an `approval.requested` event carries; fails for
+    /// a record that holds another member or breaks a member's rule.
+    fn try_from(record: &JsonRecord) -> Result<Self, Self::Error> {
+        serde_json::to_value(record).and_then(serde_json::from_value)
+    }
 }

@@ -88,6 +88,20 @@ pub(super) struct WindowStartTimers {
     timers: Mutex<HashMap<ProviderAccountId, ScheduledJobHandle>>,
 }
 
+/// The wake booked on the machine's wake helper for each account's timer, while its wake switch
+/// is on.
+pub(super) struct WindowStartWakes {
+    helper: Option<Arc<dyn MachineWakeHelper>>,
+    booked: tokio::sync::Mutex<HashMap<ProviderAccountId, SystemTime>>,
+}
+
+// An account's stored windows' resets, `None` where none is stored, and its last window-start
+// turn.
+struct AccountWindows {
+    resets: Vec<Option<jiff::Timestamp>>,
+    last_sent: Option<jiff::Timestamp>,
+}
+
 impl WindowStartTimers {
     /// Timers on `scheduler`'s wall-clock timer that call `on_due`.
     pub(super) fn new(scheduler: Arc<Scheduler>, on_due: WindowStartDue) -> Self {
@@ -141,13 +155,6 @@ impl WindowStartTimers {
             timer.cancel();
         }
     }
-}
-
-/// The wake booked on the machine's wake helper for each account's timer, while its wake switch
-/// is on.
-pub(super) struct WindowStartWakes {
-    helper: Option<Arc<dyn MachineWakeHelper>>,
-    booked: tokio::sync::Mutex<HashMap<ProviderAccountId, SystemTime>>,
 }
 
 impl WindowStartWakes {
@@ -204,13 +211,6 @@ impl WindowStartWakes {
             }
         }
     }
-}
-
-// An account's stored windows' resets, `None` where none is stored, and its last window-start
-// turn.
-struct AccountWindows {
-    resets: Vec<Option<jiff::Timestamp>>,
-    last_sent: Option<jiff::Timestamp>,
 }
 
 impl AccountWindows {

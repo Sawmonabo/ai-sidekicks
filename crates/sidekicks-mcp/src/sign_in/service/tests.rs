@@ -14,55 +14,6 @@ use crate::sign_in::test_service::{
     serve_authorization_server,
 };
 
-// The values of the browser address's parameter `name`, in order.
-fn parameters(browser_url: &Url, name: &str) -> Vec<String> {
-    browser_url
-        .query_pairs()
-        .filter(|(parameter, _value)| parameter == name)
-        .map(|(_parameter, value)| value.into_owned())
-        .collect()
-}
-
-// The callback addressed to the attempt's loopback receiver.
-fn receiver_url(browser_url: &Url) -> Url {
-    let redirect = parameters(browser_url, "redirect_uri");
-    let [redirect] = redirect.as_slice() else {
-        panic!("the address names one redirect");
-    };
-    let url = Url::parse(redirect).expect("the redirect is a URL");
-    assert_eq!(url.scheme(), "http");
-    assert!(literal_ip(&url).is_some_and(is_loopback_ip));
-    url
-}
-
-// A callback without parameters gets the receiver's rejection and leaves the attempt waiting.
-async fn assert_receiver_responds(client: &Client, url: &Url) {
-    let response = client
-        .get(url.clone())
-        .send()
-        .await
-        .expect("the redirect receiver answers");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
-}
-
-// The waiting attempt's mark, once the database writer kept it, bounded on the real clock.
-async fn is_marked_unfinished(harness: &Harness, address: &McpServerAddress) -> bool {
-    for _ in 0..500 {
-        let is_marked = harness
-            .admitted_clients
-            .read(&harness.service.custody.test_digest(address).await)
-            .await
-            .expect("the admitted client reads")
-            .is_some_and(|admitted| admitted.is_own_client_unfinished);
-        if is_marked {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    false
-}
-
 /// A second press while an attempt waits is the person trying the daemon's own client again:
 /// the first attempt's listener closes, nothing is marked or appended, and the second press
 /// opens the own client's browser again. Killed by marking the replaced attempt unfinished
@@ -179,4 +130,53 @@ async fn a_named_metadata_address_that_does_not_read_logs_no_query(#[case] named
         !text.contains("metadata-secret") && !text.contains("/metadata?"),
         "{text}"
     );
+}
+
+// The values of the browser address's parameter `name`, in order.
+fn parameters(browser_url: &Url, name: &str) -> Vec<String> {
+    browser_url
+        .query_pairs()
+        .filter(|(parameter, _value)| parameter == name)
+        .map(|(_parameter, value)| value.into_owned())
+        .collect()
+}
+
+// The callback addressed to the attempt's loopback receiver.
+fn receiver_url(browser_url: &Url) -> Url {
+    let redirect = parameters(browser_url, "redirect_uri");
+    let [redirect] = redirect.as_slice() else {
+        panic!("the address names one redirect");
+    };
+    let url = Url::parse(redirect).expect("the redirect is a URL");
+    assert_eq!(url.scheme(), "http");
+    assert!(literal_ip(&url).is_some_and(is_loopback_ip));
+    url
+}
+
+// A callback without parameters gets the receiver's rejection and leaves the attempt waiting.
+async fn assert_receiver_responds(client: &Client, url: &Url) {
+    let response = client
+        .get(url.clone())
+        .send()
+        .await
+        .expect("the redirect receiver answers");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+}
+
+// The waiting attempt's mark, once the database writer kept it, bounded on the real clock.
+async fn is_marked_unfinished(harness: &Harness, address: &McpServerAddress) -> bool {
+    for _ in 0..500 {
+        let is_marked = harness
+            .admitted_clients
+            .read(&harness.service.custody.test_digest(address).await)
+            .await
+            .expect("the admitted client reads")
+            .is_some_and(|admitted| admitted.is_own_client_unfinished);
+        if is_marked {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
 }

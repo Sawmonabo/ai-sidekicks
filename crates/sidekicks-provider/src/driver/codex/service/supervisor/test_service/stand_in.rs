@@ -119,6 +119,78 @@ pub struct CodexServiceScript {
     launches: StandInLaunches,
 }
 
+/// The test's stand-in run with each home as its `CODEX_HOME`, as the daemon's own resolver runs
+/// Codex, recording each home's requests in a file of its own under `records_folder`.
+#[cfg(test)]
+pub(crate) struct ProgramPerHome {
+    /// The stand-in, run with its environment less its home.
+    pub(crate) program: TestCodexProgram,
+    /// The folder each home's record of requests is kept in.
+    pub(crate) records_folder: PathBuf,
+}
+
+// What a stand-in records of one connection's requests: the connection's place among those that
+// asked anything and whether the daemon's socket was there, both taken at its first request.
+struct ConnectionRecording {
+    record: PathBuf,
+    daemon_socket: Option<PathBuf>,
+    connections: Arc<AtomicUsize>,
+    first_request: Option<(usize, bool)>,
+}
+
+/// One connection a stand-in Codex service answered, as its record keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandInConnection {
+    /// The service process that answered it.
+    pub process_id: u32,
+    /// Whether the daemon's socket was there when the connection asked its first request.
+    pub is_daemon_socket_bound: bool,
+    /// The methods it asked, in order.
+    pub methods: Vec<String>,
+}
+
+/// One start of a stand-in service listening on a socket, as the stand-in recorded it.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct StandInLaunch {
+    /// The Codex home it served.
+    pub(crate) codex_home: PathBuf,
+    /// Its process, pinned through the record, so a later process given its id is never taken
+    /// for it.
+    pub(crate) process: ProcessRecord,
+}
+
+/// The launches a stand-in's script recorded in one folder, and the guard over them: each launch
+/// still running when it drops is ended, and the drop fails the test where one cannot be, unless
+/// the test already fails.
+pub(crate) struct StandInLaunches {
+    file: PathBuf,
+}
+
+/// A `codex` command alone on a daemon's search path, beside a person's own Codex folder, whose
+/// every service start runs a test program's stand-in service: a test reads the process each
+/// start launched and, connection by connection, what each asked. Ends every service it started
+/// that still runs when it drops.
+pub struct CodexServiceStandIn {
+    codex_home: PathBuf,
+    programs_folder: PathBuf,
+    capability_read_home: PathBuf,
+    // Declared before the folder, so the launches are read before the folder is removed.
+    script: CodexServiceScript,
+    _folder: TempDir,
+}
+
+/// A Codex service on an account home and the lasting terminal service on the person's own Codex
+/// folder, both lasting services kept in their records, started on the stand-in by one daemon
+/// whose own children `child_records` holds.
+pub struct CodexServicesBeside {
+    account: CodexServiceRegistry,
+    terminal: CodexServiceRegistry,
+    /// The process of the service on the account home, which outlives the daemon.
+    pub account_process_id: u32,
+    /// The process of the lasting terminal service, which outlives the daemon.
+    pub lasting_process_id: u32,
+}
+
 impl CodexServiceScript {
     /// The script's path, the program a service starts as Codex.
     pub fn path(&self) -> &Path {
@@ -303,16 +375,6 @@ fn record_request(record: &Path, request: &serde_json::Value) {
         .expect("the request is recorded");
 }
 
-/// The test's stand-in run with each home as its `CODEX_HOME`, as the daemon's own resolver runs
-/// Codex, recording each home's requests in a file of its own under `records_folder`.
-#[cfg(test)]
-pub(crate) struct ProgramPerHome {
-    /// The stand-in, run with its environment less its home.
-    pub(crate) program: TestCodexProgram,
-    /// The folder each home's record of requests is kept in.
-    pub(crate) records_folder: PathBuf,
-}
-
 #[cfg(test)]
 impl CodexProgramResolver for ProgramPerHome {
     fn resolve<'call>(
@@ -428,15 +490,6 @@ fn serve_as_executor_stand_in() {
     }
 }
 
-// What a stand-in records of one connection's requests: the connection's place among those that
-// asked anything and whether the daemon's socket was there, both taken at its first request.
-struct ConnectionRecording {
-    record: PathBuf,
-    daemon_socket: Option<PathBuf>,
-    connections: Arc<AtomicUsize>,
-    first_request: Option<(usize, bool)>,
-}
-
 impl ConnectionRecording {
     // Appends one line for a request of `method`: this process, the connection, the daemon
     // socket's presence at the connection's first request, and the method. Panics where the
@@ -464,34 +517,6 @@ impl ConnectionRecording {
             })
             .expect("the request is recorded");
     }
-}
-
-/// One connection a stand-in Codex service answered, as its record keeps it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StandInConnection {
-    /// The service process that answered it.
-    pub process_id: u32,
-    /// Whether the daemon's socket was there when the connection asked its first request.
-    pub is_daemon_socket_bound: bool,
-    /// The methods it asked, in order.
-    pub methods: Vec<String>,
-}
-
-/// One start of a stand-in service listening on a socket, as the stand-in recorded it.
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct StandInLaunch {
-    /// The Codex home it served.
-    pub(crate) codex_home: PathBuf,
-    /// Its process, pinned through the record, so a later process given its id is never taken
-    /// for it.
-    pub(crate) process: ProcessRecord,
-}
-
-/// The launches a stand-in's script recorded in one folder, and the guard over them: each launch
-/// still running when it drops is ended, and the drop fails the test where one cannot be, unless
-/// the test already fails.
-pub(crate) struct StandInLaunches {
-    file: PathBuf,
 }
 
 impl StandInLaunches {
@@ -549,19 +574,6 @@ impl Drop for StandInLaunches {
             ended.expect("every stand-in service the test launched ends");
         }
     }
-}
-
-/// A `codex` command alone on a daemon's search path, beside a person's own Codex folder, whose
-/// every service start runs a test program's stand-in service: a test reads the process each
-/// start launched and, connection by connection, what each asked. Ends every service it started
-/// that still runs when it drops.
-pub struct CodexServiceStandIn {
-    codex_home: PathBuf,
-    programs_folder: PathBuf,
-    capability_read_home: PathBuf,
-    // Declared before the folder, so the launches are read before the folder is removed.
-    script: CodexServiceScript,
-    _folder: TempDir,
 }
 
 impl CodexServiceStandIn {
@@ -665,18 +677,6 @@ pub fn stand_in_codex_service(
         script,
         _folder: folder,
     })
-}
-
-/// A Codex service on an account home and the lasting terminal service on the person's own Codex
-/// folder, both lasting services kept in their records, started on the stand-in by one daemon
-/// whose own children `child_records` holds.
-pub struct CodexServicesBeside {
-    account: CodexServiceRegistry,
-    terminal: CodexServiceRegistry,
-    /// The process of the service on the account home, which outlives the daemon.
-    pub account_process_id: u32,
-    /// The process of the lasting terminal service, which outlives the daemon.
-    pub lasting_process_id: u32,
 }
 
 impl CodexServicesBeside {

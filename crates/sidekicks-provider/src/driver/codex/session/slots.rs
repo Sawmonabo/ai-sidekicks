@@ -52,20 +52,6 @@ struct SessionSlot {
     owed_resumes: HashSet<CodexRecoveryGeneration>,
 }
 
-impl SessionSlot {
-    // The state holding the slot: the newest claim in flight's, else `Establishing` while its
-    // resume is owed, else `Live` for a live record.
-    fn holder(&self) -> Option<CodexSessionSlotState> {
-        self.claims
-            .last()
-            .map(|claim| claim.1)
-            .or_else(|| {
-                (!self.owed_resumes.is_empty()).then_some(CodexSessionSlotState::Establishing)
-            })
-            .or_else(|| self.live.as_ref().map(|_| CodexSessionSlotState::Live))
-    }
-}
-
 /// Every Codex session's slot.
 pub(crate) struct CodexSessionSlots {
     /// One transition at a time per session, in the order they were claimed.
@@ -97,6 +83,80 @@ pub(crate) struct CodexSessionLetGo<'deps> {
     pub(crate) pending_compactions: &'deps PendingCompactionRegistry,
     /// The provider command lists.
     pub(crate) provider_commands: &'deps CodexProviderCommandCache,
+}
+
+// A claim waiting for its turn, which leaves the slot when it is dropped before it got it.
+struct PendingClaim<'slots> {
+    slots: &'slots CodexSessionSlots,
+    session_id: SessionId,
+    claim_id: u64,
+    is_taken: bool,
+}
+
+/// The refusal of run control on `session_id` once its close began: a `CodexError::Transport`
+/// saying the session is being torn down.
+pub(crate) fn closing_session_refusal(session_id: SessionId) -> CodexError {
+    CodexError::Transport {
+        detail: format!("Codex session \"{session_id}\" is being torn down."),
+        cause: None,
+    }
+}
+
+/// Lets go of `record`'s conversation on its session's task: its routes and waits first,
+/// so nothing reaches it after; then, on a running service, its commands end and it is forgotten
+/// and unsubscribed, a failed unsubscribe reported; then its threads, compaction wait and command
+/// list are released.
+pub(crate) async fn let_go_codex_session(
+    record: &CodexSessionRecord,
+    deps: &CodexSessionLetGo<'_>,
+) {
+    let session_id = record.session_id;
+    deps.run_routes.forget_run_routes(session_id);
+    if let Ok(connection) = record.service.connection() {
+        end_codex_running_commands(&connection, &record.thread_id, true).await;
+    }
+    let_go_codex_thread(&record.service, &record.thread_id).await;
+    // A conversation the session moved off stays routed until the command it runs ends.
+    deps.release
+        .release_session_threads(&record.service, &session_id, |_| true)
+        .await;
+    deps.pending_compactions
+        .release_binding(&codex_compaction_wait_key(record, &record.thread_id));
+    deps.provider_commands.discard_listing(session_id);
+}
+
+/// Forgets `thread_id` on `service` and unsubscribes from it while the service runs, as
+/// [`unsubscribe_codex_thread`] does.
+pub(crate) async fn let_go_codex_thread(service: &CodexService, thread_id: &str) {
+    service.release_thread(thread_id);
+    if let Ok(connection) = service.connection() {
+        unsubscribe_codex_thread(&connection, thread_id).await;
+    }
+}
+
+/// Unsubscribes `connection` from `thread_id` within a short bound, so a wedged service cannot hold
+/// the caller; a refused unsubscribe is reported, since the conversation unloads with the service
+/// anyway.
+pub(crate) async fn unsubscribe_codex_thread(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+) {
+    let unsubscribed = connection
+        .request_within(
+            THREAD_UNSUBSCRIBE_METHOD,
+            &ThreadUnsubscribeParams {
+                thread_id: thread_id.to_owned(),
+            },
+            CODEX_LET_GO_TIMEOUT,
+        )
+        .await;
+    if let Err(error) = unsubscribed {
+        CodexTransportDiagnostic::TeardownStepFailed {
+            step: CodexTeardownStep::ThreadUnsubscribe,
+            error: Box::new(error),
+        }
+        .report();
+    }
 }
 
 impl CodexSessionSlots {
@@ -315,22 +375,6 @@ impl CodexSessionSlots {
     }
 }
 
-// A claim waiting for its turn, which leaves the slot when it is dropped before it got it.
-struct PendingClaim<'slots> {
-    slots: &'slots CodexSessionSlots,
-    session_id: SessionId,
-    claim_id: u64,
-    is_taken: bool,
-}
-
-impl Drop for PendingClaim<'_> {
-    fn drop(&mut self) {
-        if !self.is_taken {
-            self.slots.leave(self.session_id, self.claim_id);
-        }
-    }
-}
-
 impl CodexSessionClaim<'_> {
     /// Installs `live` as the session's record queue, replacing the one before.
     pub(crate) fn install(&self, live: CodexSessionInboundSender) {
@@ -370,77 +414,33 @@ impl Drop for CodexSessionClaim<'_> {
     }
 }
 
+impl SessionSlot {
+    // The state holding the slot: the newest claim in flight's, else `Establishing` while its
+    // resume is owed, else `Live` for a live record.
+    fn holder(&self) -> Option<CodexSessionSlotState> {
+        self.claims
+            .last()
+            .map(|claim| claim.1)
+            .or_else(|| {
+                (!self.owed_resumes.is_empty()).then_some(CodexSessionSlotState::Establishing)
+            })
+            .or_else(|| self.live.as_ref().map(|_| CodexSessionSlotState::Live))
+    }
+}
+
+impl Drop for PendingClaim<'_> {
+    fn drop(&mut self) {
+        if !self.is_taken {
+            self.slots.leave(self.session_id, self.claim_id);
+        }
+    }
+}
+
 // The refusal of a call on a session that holds no live record.
 fn no_live_session_refusal(session_id: SessionId) -> CodexError {
     CodexError::Transport {
         detail: format!("No live Codex session for \"{session_id}\"."),
         cause: None,
-    }
-}
-
-/// The refusal of run control on `session_id` once its close began: a `CodexError::Transport`
-/// saying the session is being torn down.
-pub(crate) fn closing_session_refusal(session_id: SessionId) -> CodexError {
-    CodexError::Transport {
-        detail: format!("Codex session \"{session_id}\" is being torn down."),
-        cause: None,
-    }
-}
-
-/// Lets go of `record`'s conversation on its session's task: its routes and waits first,
-/// so nothing reaches it after; then, on a running service, its commands end and it is forgotten
-/// and unsubscribed, a failed unsubscribe reported; then its threads, compaction wait and command
-/// list are released.
-pub(crate) async fn let_go_codex_session(
-    record: &CodexSessionRecord,
-    deps: &CodexSessionLetGo<'_>,
-) {
-    let session_id = record.session_id;
-    deps.run_routes.forget_run_routes(session_id);
-    if let Ok(connection) = record.service.connection() {
-        end_codex_running_commands(&connection, &record.thread_id, true).await;
-    }
-    let_go_codex_thread(&record.service, &record.thread_id).await;
-    // A conversation the session moved off stays routed until the command it runs ends.
-    deps.release
-        .release_session_threads(&record.service, &session_id, |_| true)
-        .await;
-    deps.pending_compactions
-        .release_binding(&codex_compaction_wait_key(record, &record.thread_id));
-    deps.provider_commands.discard_listing(session_id);
-}
-
-/// Forgets `thread_id` on `service` and unsubscribes from it while the service runs, as
-/// [`unsubscribe_codex_thread`] does.
-pub(crate) async fn let_go_codex_thread(service: &CodexService, thread_id: &str) {
-    service.release_thread(thread_id);
-    if let Ok(connection) = service.connection() {
-        unsubscribe_codex_thread(&connection, thread_id).await;
-    }
-}
-
-/// Unsubscribes `connection` from `thread_id` within a short bound, so a wedged service cannot hold
-/// the caller; a refused unsubscribe is reported, since the conversation unloads with the service
-/// anyway.
-pub(crate) async fn unsubscribe_codex_thread(
-    connection: &CodexAppServerConnection,
-    thread_id: &str,
-) {
-    let unsubscribed = connection
-        .request_within(
-            THREAD_UNSUBSCRIBE_METHOD,
-            &ThreadUnsubscribeParams {
-                thread_id: thread_id.to_owned(),
-            },
-            CODEX_LET_GO_TIMEOUT,
-        )
-        .await;
-    if let Err(error) = unsubscribed {
-        CodexTransportDiagnostic::TeardownStepFailed {
-            step: CodexTeardownStep::ThreadUnsubscribe,
-            error: Box::new(error),
-        }
-        .report();
     }
 }
 

@@ -137,6 +137,43 @@ pub(crate) struct ProviderAccountPlane {
     pub(crate) observation: ProviderAccountObservation,
 }
 
+/// Each provider's account legs, and each act they offer, by provider.
+#[derive(Default)]
+pub(super) struct ProviderAccountLegSet {
+    /// Every provider's account legs.
+    pub(super) account: HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>,
+    /// The limits reads the providers offer.
+    pub(super) observe: HashMap<ProviderId, Arc<dyn ProviderObserveLegs>>,
+    /// The memory imports the providers offer.
+    pub(super) memory_import: HashMap<ProviderId, Arc<dyn ProviderMemoryImportLegs>>,
+    /// The moves of running sessions onto another account the providers offer.
+    pub(super) switch: HashMap<ProviderId, Arc<dyn ProviderSwitchLegs>>,
+    /// The throwaway window-start turns the providers offer.
+    pub(super) window_turn: HashMap<ProviderId, Arc<dyn ProviderWindowTurnLegs>>,
+    /// The pasted-token limits reads by a turn the providers offer.
+    pub(super) token_limits: HashMap<ProviderId, Arc<dyn ProviderTokenLimitsLegs>>,
+    /// The interactive sign-ins the providers offer.
+    pub(super) sign_in: HashMap<ProviderId, Arc<dyn ProviderSignInLegs>>,
+    /// The pasted-token status reads the providers offer.
+    pub(super) token_status: HashMap<ProviderId, Arc<dyn ProviderTokenStatusLegs>>,
+}
+
+/// The background observer, and its follow of each metered turn and each quota reading once
+/// started, beside the sign-ins and the sweep of new accounts' homes the stop ends and the switch
+/// that moves the sessions a stop left behind.
+pub(crate) struct ProviderAccountObservation {
+    observer: Arc<ProviderAccountObserver>,
+    usage_events: Option<FollowerAttachment>,
+    sign_in: Arc<ProviderSignInBroker>,
+    account_switch: Arc<AccountSwitch>,
+    machine_device_id: DeviceId,
+    // The window projection's reads, and where each reading it keeps goes out.
+    reads: Arc<DatabaseReadPool>,
+    publisher: Arc<ProviderAccountNotifications>,
+    // The start's sweep of the homes a stop left minted for new accounts, until the stop ends it.
+    minted_home_sweep: Option<JoinHandle<()>>,
+}
+
 /// Builds the account plane over `start` and sweeps the provider tokens a stop left, then what
 /// each provider's stopped sign-in move left, and begins in the background the sweep of the homes
 /// a stop left minted for new accounts, which the start never waits on; a failed sweep is logged,
@@ -307,53 +344,6 @@ pub(super) async fn start_minted_home_sweep(
     tokio::spawn(async move { leftovers.remove_unadmitted(&account_legs, bound).await })
 }
 
-// Removes what each provider's stopped sign-in move left beside its accounts, logging each
-// leftover not removed and each provider whose sweep could not run; the next start sweeps again.
-async fn remove_sign_in_move_leftovers(
-    account_legs: &HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>,
-    registry: &ProviderAccountRegistry,
-) {
-    for (provider, legs) in account_legs {
-        match legs.remove_sign_in_move_leftovers(registry).await {
-            Ok(unremoved) => {
-                for failure in unremoved {
-                    tracing::warn!(
-                        provider = provider.as_str(),
-                        error = &failure as &(dyn std::error::Error + 'static),
-                        "a stopped sign-in move's leftover stays until the next start sweeps it"
-                    );
-                }
-            }
-            Err(error) => tracing::warn!(
-                provider = provider.as_str(),
-                error = &error as &(dyn std::error::Error + 'static),
-                "a stopped sign-in move's leftovers were not swept; the next start sweeps them"
-            ),
-        }
-    }
-}
-
-/// Each provider's account legs, and each act they offer, by provider.
-#[derive(Default)]
-pub(super) struct ProviderAccountLegSet {
-    /// Every provider's account legs.
-    pub(super) account: HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>,
-    /// The limits reads the providers offer.
-    pub(super) observe: HashMap<ProviderId, Arc<dyn ProviderObserveLegs>>,
-    /// The memory imports the providers offer.
-    pub(super) memory_import: HashMap<ProviderId, Arc<dyn ProviderMemoryImportLegs>>,
-    /// The moves of running sessions onto another account the providers offer.
-    pub(super) switch: HashMap<ProviderId, Arc<dyn ProviderSwitchLegs>>,
-    /// The throwaway window-start turns the providers offer.
-    pub(super) window_turn: HashMap<ProviderId, Arc<dyn ProviderWindowTurnLegs>>,
-    /// The pasted-token limits reads by a turn the providers offer.
-    pub(super) token_limits: HashMap<ProviderId, Arc<dyn ProviderTokenLimitsLegs>>,
-    /// The interactive sign-ins the providers offer.
-    pub(super) sign_in: HashMap<ProviderId, Arc<dyn ProviderSignInLegs>>,
-    /// The pasted-token status reads the providers offer.
-    pub(super) token_status: HashMap<ProviderId, Arc<dyn ProviderTokenStatusLegs>>,
-}
-
 /// Asks each driver in `providers` for its account legs and for each act they offer.
 pub(super) fn collect_provider_account_legs(providers: &ProviderRegistry) -> ProviderAccountLegSet {
     let mut legs_set = ProviderAccountLegSet::default();
@@ -385,22 +375,6 @@ pub(super) fn collect_provider_account_legs(providers: &ProviderRegistry) -> Pro
         legs_set.account.insert(provider.clone(), legs);
     }
     legs_set
-}
-
-/// The background observer, and its follow of each metered turn and each quota reading once
-/// started, beside the sign-ins and the sweep of new accounts' homes the stop ends and the switch
-/// that moves the sessions a stop left behind.
-pub(crate) struct ProviderAccountObservation {
-    observer: Arc<ProviderAccountObserver>,
-    usage_events: Option<FollowerAttachment>,
-    sign_in: Arc<ProviderSignInBroker>,
-    account_switch: Arc<AccountSwitch>,
-    machine_device_id: DeviceId,
-    // The window projection's reads, and where each reading it keeps goes out.
-    reads: Arc<DatabaseReadPool>,
-    publisher: Arc<ProviderAccountNotifications>,
-    // The start's sweep of the homes a stop left minted for new accounts, until the stop ends it.
-    minted_home_sweep: Option<JoinHandle<()>>,
 }
 
 impl ProviderAccountObservation {
@@ -507,31 +481,6 @@ pub(super) fn follow_usage_event(
     Ok(())
 }
 
-// Hands `observer`, inside `runtime`, the turn `event` metered as ended on its account, or the
-// run whose terminal state it records as closed; answers whether `event` was either. Fails as a
-// metered turn's payload does not read.
-fn hand_turn_end(
-    observer: &dyn AccountTurnObserver,
-    event: &CommittedEvent,
-    runtime: &Handle,
-) -> Result<bool, serde_json::Error> {
-    let event_type = event.envelope.event_type();
-    if event_type == SessionEventType::UsageTokenCountRecorded {
-        let recorded = UsageTokenCountRecordedPayload::deserialize(event.envelope.payload())?;
-        let _runtime = runtime.enter();
-        observer.turn_ended(recorded.provider_account_id);
-        return Ok(true);
-    }
-    if RunStateEventType::try_from(event_type)
-        .is_ok_and(|run_state| run_state.state().is_terminal())
-    {
-        let _runtime = runtime.enter();
-        observer.turn_closed();
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 /// Publishes the window `updated` names as the window projection now keeps it, the newest reading
 /// of that account, limit and length, or label where it has no length; nothing where the
 /// projection keeps none, as for a reading it takes no row for. Fails when the stored readings
@@ -566,4 +515,55 @@ pub(super) async fn publish_usage_window(
         });
     }
     Ok(())
+}
+
+// Hands `observer`, inside `runtime`, the turn `event` metered as ended on its account, or the
+// run whose terminal state it records as closed; answers whether `event` was either. Fails as a
+// metered turn's payload does not read.
+fn hand_turn_end(
+    observer: &dyn AccountTurnObserver,
+    event: &CommittedEvent,
+    runtime: &Handle,
+) -> Result<bool, serde_json::Error> {
+    let event_type = event.envelope.event_type();
+    if event_type == SessionEventType::UsageTokenCountRecorded {
+        let recorded = UsageTokenCountRecordedPayload::deserialize(event.envelope.payload())?;
+        let _runtime = runtime.enter();
+        observer.turn_ended(recorded.provider_account_id);
+        return Ok(true);
+    }
+    if RunStateEventType::try_from(event_type)
+        .is_ok_and(|run_state| run_state.state().is_terminal())
+    {
+        let _runtime = runtime.enter();
+        observer.turn_closed();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+// Removes what each provider's stopped sign-in move left beside its accounts, logging each
+// leftover not removed and each provider whose sweep could not run; the next start sweeps again.
+async fn remove_sign_in_move_leftovers(
+    account_legs: &HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>,
+    registry: &ProviderAccountRegistry,
+) {
+    for (provider, legs) in account_legs {
+        match legs.remove_sign_in_move_leftovers(registry).await {
+            Ok(unremoved) => {
+                for failure in unremoved {
+                    tracing::warn!(
+                        provider = provider.as_str(),
+                        error = &failure as &(dyn std::error::Error + 'static),
+                        "a stopped sign-in move's leftover stays until the next start sweeps it"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(
+                provider = provider.as_str(),
+                error = &error as &(dyn std::error::Error + 'static),
+                "a stopped sign-in move's leftovers were not swept; the next start sweeps them"
+            ),
+        }
+    }
 }

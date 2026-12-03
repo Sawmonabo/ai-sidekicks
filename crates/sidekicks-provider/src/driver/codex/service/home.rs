@@ -22,6 +22,12 @@ use crate::driver::contract::error::DriverError;
 /// The person's own Codex folder under their home, where `CODEX_HOME` names none.
 const CODEX_PERSONAL_HOME_FOLDER_NAME: &str = ".codex";
 
+/// The key of a binding's recovery data that names the home holding its conversation.
+const CONVERSATION_HOME_KEY: &str = "conversationHome";
+
+/// The value of [`CONVERSATION_HOME_KEY`] for a conversation the switching home holds.
+const SWITCHING_CONVERSATION_HOME: &str = "switching";
+
 /// What a Codex home is to the daemon.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CodexHomeKind {
@@ -57,6 +63,43 @@ pub(crate) struct CodexServiceHome {
     pub(crate) kind: CodexHomeKind,
 }
 
+/// Which home holds a conversation, kept in its binding's recovery data, so its resume and its
+/// purge reach the service that holds it whichever account it ran on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodexConversationHome {
+    /// The home of the account the binding names, which recovery data with no home member means.
+    Account,
+    /// The switching home.
+    Switching,
+}
+
+/// Which kind of service a supervisor holds, which decides how it starts, how its end is read and
+/// who may stop it. A session's recovery and a conversation's purge read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodexServiceKind {
+    /// The daemon's own service with no hook switch: on an account home or the switching home a
+    /// lasting service kept in its record, which a daemon restart keeps running and the next start
+    /// joins, and on the capability read's home and an MCP sign-in's the daemon's own child, which
+    /// the daemon's stop ends.
+    Account,
+    /// The lasting service on the person's own Codex folder that terminals join: started by the
+    /// daemon in a session of its own with the daemon's two hooks, kept in its record, outliving a
+    /// daemon restart.
+    Terminal,
+    /// A service on the person's own Codex folder that is not the daemon's: Codex's own managed
+    /// daemon while it is in use, or a lasting service answering on the socket whose record this
+    /// daemon cannot pin (an inference: a live service the daemon cannot pin is never signaled).
+    /// The daemon only connects to it and never stops it.
+    Joined,
+}
+
+/// The homes the driver's services run on: an account the app manages runs in its own folder, and
+/// the person's own Codex folder is terminal reach's alone.
+pub(crate) struct CodexHomes {
+    provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
+    personal_home: PathBuf,
+}
+
 impl CodexServiceHome {
     /// The account the home belongs to; `None` for the switching home, the person's own folder
     /// and the folders the capability read, an MCP sign-in and a pasted key's status read run in.
@@ -71,22 +114,6 @@ impl CodexServiceHome {
             | CodexHomeKind::TokenStatusRead => None,
         }
     }
-}
-
-/// The key of a binding's recovery data that names the home holding its conversation.
-const CONVERSATION_HOME_KEY: &str = "conversationHome";
-
-/// The value of [`CONVERSATION_HOME_KEY`] for a conversation the switching home holds.
-const SWITCHING_CONVERSATION_HOME: &str = "switching";
-
-/// Which home holds a conversation, kept in its binding's recovery data, so its resume and its
-/// purge reach the service that holds it whichever account it ran on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CodexConversationHome {
-    /// The home of the account the binding names, which recovery data with no home member means.
-    Account,
-    /// The switching home.
-    Switching,
 }
 
 impl CodexConversationHome {
@@ -131,26 +158,6 @@ impl CodexConversationHome {
     }
 }
 
-/// Which kind of service a supervisor holds, which decides how it starts, how its end is read and
-/// who may stop it. A session's recovery and a conversation's purge read it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CodexServiceKind {
-    /// The daemon's own service with no hook switch: on an account home or the switching home a
-    /// lasting service kept in its record, which a daemon restart keeps running and the next start
-    /// joins, and on the capability read's home and an MCP sign-in's the daemon's own child, which
-    /// the daemon's stop ends.
-    Account,
-    /// The lasting service on the person's own Codex folder that terminals join: started by the
-    /// daemon in a session of its own with the daemon's two hooks, kept in its record, outliving a
-    /// daemon restart.
-    Terminal,
-    /// A service on the person's own Codex folder that is not the daemon's: Codex's own managed
-    /// daemon while it is in use, or a lasting service answering on the socket whose record this
-    /// daemon cannot pin (an inference: a live service the daemon cannot pin is never signaled).
-    /// The daemon only connects to it and never stops it.
-    Joined,
-}
-
 impl CodexServiceKind {
     /// Whether the daemon started the process and so reads its exit as a crash and restarts it.
     pub(crate) const fn is_daemons_own(self) -> bool {
@@ -170,13 +177,6 @@ impl CodexServiceKind {
             Self::Terminal | Self::Joined => false,
         }
     }
-}
-
-/// The homes the driver's services run on: an account the app manages runs in its own folder, and
-/// the person's own Codex folder is terminal reach's alone.
-pub(crate) struct CodexHomes {
-    provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
-    personal_home: PathBuf,
 }
 
 impl CodexHomes {

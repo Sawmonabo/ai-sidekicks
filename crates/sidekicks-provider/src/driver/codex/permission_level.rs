@@ -102,18 +102,6 @@ pub(crate) struct CodexProfileFolders {
     pub(crate) command_channel_folder: PathBuf,
 }
 
-/// The root of the repository a conversation in `folders` runs in: the parent of its common git
-/// folder, which a linked worktree shares with its repository, else its working folder outside a
-/// repository.
-pub(crate) fn codex_repository_root(folders: &CodexProfileFolders) -> &Path {
-    folders
-        .git_common_folder
-        .as_deref()
-        .map_or(folders.working_directory.as_path(), |git_common_folder| {
-            git_common_folder.parent().unwrap_or(git_common_folder)
-        })
-}
-
 /// The thread members one level sets on start, resume, fork and a level move.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,6 +132,18 @@ pub(crate) struct CodexPermissionConfig {
     pub(crate) permissions: BTreeMap<String, CodexPermissionProfile>,
     /// The id of the profile the level selects.
     pub(crate) default_permissions: String,
+}
+
+/// The root of the repository a conversation in `folders` runs in: the parent of its common git
+/// folder, which a linked worktree shares with its repository, else its working folder outside a
+/// repository.
+pub(crate) fn codex_repository_root(folders: &CodexProfileFolders) -> &Path {
+    folders
+        .git_common_folder
+        .as_deref()
+        .map_or(folders.working_directory.as_path(), |git_common_folder| {
+            git_common_folder.parent().unwrap_or(git_common_folder)
+        })
 }
 
 /// The profile id a level selects for one repository: `sidekicks-<level>-<hash of the repository
@@ -241,6 +241,30 @@ pub(crate) fn compose_codex_permission_config(
     }
 }
 
+/// The levels a Codex session can run at, each named by the profile it selects: Codex's full
+/// access at YOLO, and below it the daemon's profile name, which each repository's hash completes.
+pub(crate) fn list_codex_modes() -> Vec<ProviderMode> {
+    PermissionLevel::VARIANTS
+        .iter()
+        .map(|&level| {
+            let name = match level {
+                PermissionLevel::Yolo => CODEX_FULL_ACCESS_PROFILE.to_owned(),
+                PermissionLevel::Readonly
+                | PermissionLevel::Ask
+                | PermissionLevel::Reviewed
+                | PermissionLevel::Sandboxed => {
+                    format!("sidekicks-{}", <&'static str>::from(level))
+                }
+            };
+            ProviderMode {
+                id: FreeFormText::new(<&'static str>::from(level).to_owned())
+                    .expect("a level's name is a short word"),
+                name: FreeFormText::new(name).expect("a level's profile name is a short word"),
+            }
+        })
+        .collect()
+}
+
 /// The daemon's own profile for a level, or `None` at YOLO, which runs under Codex's full access.
 /// Every level lets the commands write the channel folder but not its requests folder; the deny
 /// paths are written last, so a deny wins over every other entry for its path.
@@ -325,30 +349,6 @@ fn compose_repository_entries(
 
 fn compose_path_key(path: &Path) -> String {
     path.to_string_lossy().into_owned()
-}
-
-/// The levels a Codex session can run at, each named by the profile it selects: Codex's full
-/// access at YOLO, and below it the daemon's profile name, which each repository's hash completes.
-pub(crate) fn list_codex_modes() -> Vec<ProviderMode> {
-    PermissionLevel::VARIANTS
-        .iter()
-        .map(|&level| {
-            let name = match level {
-                PermissionLevel::Yolo => CODEX_FULL_ACCESS_PROFILE.to_owned(),
-                PermissionLevel::Readonly
-                | PermissionLevel::Ask
-                | PermissionLevel::Reviewed
-                | PermissionLevel::Sandboxed => {
-                    format!("sidekicks-{}", <&'static str>::from(level))
-                }
-            };
-            ProviderMode {
-                id: FreeFormText::new(<&'static str>::from(level).to_owned())
-                    .expect("a level's name is a short word"),
-                name: FreeFormText::new(name).expect("a level's profile name is a short word"),
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]

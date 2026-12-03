@@ -38,17 +38,6 @@ pub(crate) fn agent_id() -> AgentId {
     AgentId::new(&mint_uuid_v7().to_string()).expect("a minted UUID is an agent id")
 }
 
-fn agent_member(agent_id: AgentId) -> AgentTreeMember {
-    AgentTreeMember::Agent { agent_id }
-}
-
-fn helper_member(run_id: RunId, handle: &ChildHandle) -> AgentTreeMember {
-    AgentTreeMember::ProviderChild {
-        run_id,
-        child_handle: handle.clone(),
-    }
-}
-
 /// What a test node's first start named, each `None` where it named nothing.
 #[derive(Default)]
 pub(crate) struct NodeStart<'start> {
@@ -269,10 +258,6 @@ pub(crate) fn head(link: &ChildRunLink) -> &ChildRunHead {
     }
 }
 
-fn ancestry(link: &ChildRunLink) -> Vec<AgentTreeMember> {
-    head(link).ancestry.as_slice().to_vec()
-}
-
 /// The link a helper's handle names.
 pub(crate) fn helper_link<'tree>(
     tree: &'tree AgentChildRunLinkListResponse,
@@ -410,4 +395,19 @@ fn a_handle_resolves_to_its_node_in_its_session_only() {
         resolve(&session.session_id, &handle),
         Err(AgentTreeReadError::RunMissing { run_id }) if run_id == newest_run
     ));
+}
+
+fn ancestry(link: &ChildRunLink) -> Vec<AgentTreeMember> {
+    head(link).ancestry.as_slice().to_vec()
+}
+
+fn agent_member(agent_id: AgentId) -> AgentTreeMember {
+    AgentTreeMember::Agent { agent_id }
+}
+
+fn helper_member(run_id: RunId, handle: &ChildHandle) -> AgentTreeMember {
+    AgentTreeMember::ProviderChild {
+        run_id,
+        child_handle: handle.clone(),
+    }
 }

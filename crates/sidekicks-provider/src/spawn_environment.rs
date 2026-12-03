@@ -34,30 +34,6 @@ pub struct ReservedEnvironmentNames {
     background_work_off_switches: Vec<(&'static str, &'static str)>,
 }
 
-impl ReservedEnvironmentNames {
-    /// The names every one of `descriptors` sets, so a row naming any of them is dropped whichever
-    /// provider the session runs, and their background-work switches.
-    pub fn of_providers(descriptors: &[&ProviderDescriptor]) -> Self {
-        Self {
-            names: descriptors
-                .iter()
-                .copied()
-                .flat_map(ProviderDescriptor::app_set_environment_names)
-                .collect(),
-            background_work_off_switches: descriptors
-                .iter()
-                .filter_map(|descriptor| descriptor.background_work.as_ref())
-                .map(|work| work.off_switch)
-                .collect(),
-        }
-    }
-
-    /// The names no row may set, each a name a registered driver sets on its processes.
-    pub fn names(&self) -> &[&'static str] {
-        &self.names
-    }
-}
-
 /// What every environment the daemon builds for one session starts from.
 pub struct SessionEnvironment<'a> {
     /// The login shell's environment captured at the daemon's start, never the daemon's own.
@@ -98,14 +74,6 @@ pub(crate) struct WithheldEnvironmentNames<'a> {
     pub(crate) names: &'a [&'a str],
 }
 
-impl WithheldEnvironmentNames<'static> {
-    /// Nothing withheld beyond the driver's list.
-    pub(crate) const NONE: Self = Self {
-        prefixes: &[],
-        names: &[],
-    };
-}
-
 /// Why a provider's environment could not be built. Each names the variable and never its value,
 /// which can hold a credential.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -135,6 +103,19 @@ pub enum SpawnEnvironmentError {
         /// The variable.
         name: String,
     },
+}
+
+/// Environment name prefixes keyed under one system's rules, so a name keyed the same way is
+/// matched as that system compares names.
+struct EnvironmentPrefixes<'p> {
+    keys: Vec<Cow<'p, str>>,
+}
+
+/// Pairs keyed by their folded names, one per name, in the order each name first appeared.
+#[derive(Default)]
+struct EnvironmentByName {
+    slot_by_key: HashMap<String, usize>,
+    pairs: Vec<(String, String)>,
 }
 
 /// The provider process's whole environment: the session's, the run's credential variables, the
@@ -229,10 +210,36 @@ pub(crate) fn remove_environment_prefixes(
     environment.retain(|(name, _)| !removed_prefixes.matches(&rules.environment_name_key(name)));
 }
 
-/// Environment name prefixes keyed under one system's rules, so a name keyed the same way is
-/// matched as that system compares names.
-struct EnvironmentPrefixes<'p> {
-    keys: Vec<Cow<'p, str>>,
+impl ReservedEnvironmentNames {
+    /// The names every one of `descriptors` sets, so a row naming any of them is dropped whichever
+    /// provider the session runs, and their background-work switches.
+    pub fn of_providers(descriptors: &[&ProviderDescriptor]) -> Self {
+        Self {
+            names: descriptors
+                .iter()
+                .copied()
+                .flat_map(ProviderDescriptor::app_set_environment_names)
+                .collect(),
+            background_work_off_switches: descriptors
+                .iter()
+                .filter_map(|descriptor| descriptor.background_work.as_ref())
+                .map(|work| work.off_switch)
+                .collect(),
+        }
+    }
+
+    /// The names no row may set, each a name a registered driver sets on its processes.
+    pub fn names(&self) -> &[&'static str] {
+        &self.names
+    }
+}
+
+impl WithheldEnvironmentNames<'static> {
+    /// Nothing withheld beyond the driver's list.
+    pub(crate) const NONE: Self = Self {
+        prefixes: &[],
+        names: &[],
+    };
 }
 
 impl<'p> EnvironmentPrefixes<'p> {
@@ -361,13 +368,6 @@ fn layer_session_environment<'n>(
         }
     }
     environment
-}
-
-/// Pairs keyed by their folded names, one per name, in the order each name first appeared.
-#[derive(Default)]
-struct EnvironmentByName {
-    slot_by_key: HashMap<String, usize>,
-    pairs: Vec<(String, String)>,
 }
 
 impl EnvironmentByName {

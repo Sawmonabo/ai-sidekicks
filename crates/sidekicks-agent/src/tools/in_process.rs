@@ -55,6 +55,47 @@ pub struct InProcessAgentToolServers {
     server: AgentToolServer,
 }
 
+/// One spawn's connection to the daemon's server, and the entry that admits it.
+struct SpawnToolServers {
+    /// The server a new connection is served by.
+    server: AgentToolServer,
+    /// The route and secret stamped on each request, as the listener would hand them over.
+    route: Parts,
+    /// The spawn's own conversation as a client of its server, whose tool-list changes a
+    /// handshake's connection is told of; `None` for a spawn replaced as it opened, whose
+    /// connection is refused.
+    client: Option<Arc<ToolServerClient>>,
+    /// The connection, opened at the spawn's first message.
+    connection: Mutex<Option<Connection>>,
+    /// Keeps the spawn's entry in the table while the spawn holds its servers.
+    _entry: ToolServerEntryGuard,
+}
+
+/// One running rmcp server and the channels it reads and writes.
+struct Connection {
+    /// The provider's messages, as the server reads them.
+    incoming: mpsc::Sender<ClientJsonRpcMessage>,
+    /// The requests still waiting on the server's answer.
+    pending: Arc<PendingCalls>,
+    /// Serves the connection.
+    _serving: AbortOnDropHandle<()>,
+    /// Hands the server's answers to their requests and its own messages to the provider.
+    _routing: AbortOnDropHandle<()>,
+}
+
+/// A request handed to the server and not yet answered: dropped before its answer, it tells the
+/// server the call was canceled, which drops the call's work.
+struct OpenCall {
+    /// The request.
+    id: RequestId,
+    /// Where its answer is awaited.
+    pending: Arc<PendingCalls>,
+    /// Where the cancellation goes.
+    incoming: mpsc::Sender<ClientJsonRpcMessage>,
+    /// Whether its answer came.
+    is_settled: bool,
+}
+
 impl InProcessAgentToolServers {
     /// The in-process servers over `server`, adding each spawn's entry to `entries`.
     pub fn new(entries: Arc<ToolServerEntries>, server: AgentToolServer) -> Self {
@@ -97,55 +138,6 @@ impl InProcessToolServers for InProcessAgentToolServers {
             connection: Mutex::new(None),
             _entry: entry,
         }))
-    }
-}
-
-/// One spawn's connection to the daemon's server, and the entry that admits it.
-struct SpawnToolServers {
-    /// The server a new connection is served by.
-    server: AgentToolServer,
-    /// The route and secret stamped on each request, as the listener would hand them over.
-    route: Parts,
-    /// The spawn's own conversation as a client of its server, whose tool-list changes a
-    /// handshake's connection is told of; `None` for a spawn replaced as it opened, whose
-    /// connection is refused.
-    client: Option<Arc<ToolServerClient>>,
-    /// The connection, opened at the spawn's first message.
-    connection: Mutex<Option<Connection>>,
-    /// Keeps the spawn's entry in the table while the spawn holds its servers.
-    _entry: ToolServerEntryGuard,
-}
-
-/// One running rmcp server and the channels it reads and writes.
-struct Connection {
-    /// The provider's messages, as the server reads them.
-    incoming: mpsc::Sender<ClientJsonRpcMessage>,
-    /// The requests still waiting on the server's answer.
-    pending: Arc<PendingCalls>,
-    /// Serves the connection.
-    _serving: AbortOnDropHandle<()>,
-    /// Hands the server's answers to their requests and its own messages to the provider.
-    _routing: AbortOnDropHandle<()>,
-}
-
-impl SpawnToolServers {
-    // The live connection, opened anew when there is none or its server has ended, its server's
-    // own messages sent through `outbound`.
-    fn connection(
-        &self,
-        outbound: Arc<dyn InProcessToolServerOutbound>,
-    ) -> (mpsc::Sender<ClientJsonRpcMessage>, Arc<PendingCalls>) {
-        let mut connection = lock(&self.connection);
-        if let Some(live) = connection
-            .as_ref()
-            .filter(|live| !live.incoming.is_closed())
-        {
-            return (live.incoming.clone(), Arc::clone(&live.pending));
-        }
-        let opened = open_connection(self.server.clone(), self.client.clone(), outbound);
-        let handles = (opened.incoming.clone(), Arc::clone(&opened.pending));
-        *connection = Some(opened);
-        handles
     }
 }
 
@@ -218,17 +210,25 @@ impl SpawnInProcessToolServers for SpawnToolServers {
     }
 }
 
-/// A request handed to the server and not yet answered: dropped before its answer, it tells the
-/// server the call was canceled, which drops the call's work.
-struct OpenCall {
-    /// The request.
-    id: RequestId,
-    /// Where its answer is awaited.
-    pending: Arc<PendingCalls>,
-    /// Where the cancellation goes.
-    incoming: mpsc::Sender<ClientJsonRpcMessage>,
-    /// Whether its answer came.
-    is_settled: bool,
+impl SpawnToolServers {
+    // The live connection, opened anew when there is none or its server has ended, its server's
+    // own messages sent through `outbound`.
+    fn connection(
+        &self,
+        outbound: Arc<dyn InProcessToolServerOutbound>,
+    ) -> (mpsc::Sender<ClientJsonRpcMessage>, Arc<PendingCalls>) {
+        let mut connection = lock(&self.connection);
+        if let Some(live) = connection
+            .as_ref()
+            .filter(|live| !live.incoming.is_closed())
+        {
+            return (live.incoming.clone(), Arc::clone(&live.pending));
+        }
+        let opened = open_connection(self.server.clone(), self.client.clone(), outbound);
+        let handles = (opened.incoming.clone(), Arc::clone(&opened.pending));
+        *connection = Some(opened);
+        handles
+    }
 }
 
 impl OpenCall {

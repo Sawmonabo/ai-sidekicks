@@ -46,46 +46,6 @@ struct SealNow {
     forgets: bool,
 }
 
-impl SealNow {
-    const fn serves(key: SealKey) -> Self {
-        Self {
-            answer: TestSealAnswer::Serves,
-            key,
-            pcr_mask: 0,
-            forgets: false,
-        }
-    }
-
-    const fn bound() -> Self {
-        Self {
-            pcr_mask: PCR_7,
-            ..Self::serves(SealKey::Chip)
-        }
-    }
-
-    const fn forgets(key: SealKey) -> Self {
-        Self {
-            forgets: true,
-            ..Self::serves(key)
-        }
-    }
-
-    const fn answers(answer: TestSealAnswer) -> Self {
-        Self {
-            answer,
-            ..Self::serves(SealKey::Chip)
-        }
-    }
-
-    fn apply(self, seal: &TestSeal) {
-        seal.seal_with(self.key, self.pcr_mask);
-        if self.forgets {
-            seal.forget_the_blobs_sealed_so_far();
-        }
-        seal.answer(self.answer);
-    }
-}
-
 // What the items file holds after the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum After {
@@ -97,34 +57,36 @@ enum After {
     // Sealed, every item with the key named, as its header reads.
     SealedWith(SealKey),
 }
-
-const fn refuses(error: &'static str, errno: Option<i64>) -> SealNow {
-    SealNow::answers(TestSealAnswer::Refuses { error, errno })
+// What latches the sealed file's cause for the run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Latch {
+    // An item does not open under the probe's own key.
+    KeyChanged,
+    // The service keeps another value than the probe gave it.
+    ServiceKeepsAnotherValue,
+    // The items file cannot be read.
+    UnreadableFile,
 }
 
-// The items file's form, `None` when there is none.
-pub(super) fn form(folder: &Path) -> Option<String> {
-    let text = read_text(&folder.join(ITEMS))?;
-    let file: serde_json::Value = serde_json::from_str(&text).expect("the file is JSON");
-    file["form"].as_str().map(str::to_owned)
+// What refuses a sealed record's call with a cause checked again at the next.
+#[derive(Clone, Copy)]
+enum NotLatched {
+    // A pinned chip item does not open under a plain chip probe.
+    KeyFormThisSystemdCannotOpen,
+    // The file is plain.
+    PlainForm,
+    // A write cut short left a leftover that cannot be removed.
+    LeftoverSweep,
 }
 
-// The key each item of the sealed items file names in its header.
-fn item_keys(folder: &Path) -> Vec<Option<SealKey>> {
-    let text = read_text(&folder.join(ITEMS)).expect("the file is there");
-    let file: serde_json::Value = serde_json::from_str(&text).expect("the file is JSON");
-    file["items"]
-        .as_object()
-        .expect("the file holds its services")
-        .values()
-        .flat_map(|entries| {
-            entries
-                .as_object()
-                .expect("a service holds its items")
-                .values()
-        })
-        .map(|blob| SealHeader::read(blob.as_str().expect("a blob is text")).map(SealHeader::key))
-        .collect()
+// Where the relink meets a seal held past the check's time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Nowhere,
+    // At the relink's own check.
+    AtTheRelink,
+    // At an earlier call, which recorded the cause this run holds.
+    AtAnEarlierCall,
 }
 
 // A first start chooses a place from the probe and the existing file. Later starts keep
@@ -310,17 +272,6 @@ async fn a_sealed_file_under_a_plain_record_moves_the_record_and_seals_nothing()
     );
 }
 
-// What latches the sealed file's cause for the run.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Latch {
-    // An item does not open under the probe's own key.
-    KeyChanged,
-    // The service keeps another value than the probe gave it.
-    ServiceKeepsAnotherValue,
-    // The items file cannot be read.
-    UnreadableFile,
-}
-
 /// A sealed file whose key changed, whose service keeps another value than the probe gave it, or
 /// an items file that cannot be read, under a sealed record or none, refuses read, write and the
 /// account list with the cause's words, latched for the run with no seal or unseal past the first
@@ -452,17 +403,6 @@ async fn a_latched_cause_refuses_every_call_until_the_relink(
         read_text(&folder.path().join(RECORD)).as_deref(),
         Some(SEALED)
     );
-}
-
-// What refuses a sealed record's call with a cause checked again at the next.
-#[derive(Clone, Copy)]
-enum NotLatched {
-    // A pinned chip item does not open under a plain chip probe.
-    KeyFormThisSystemdCannotOpen,
-    // The file is plain.
-    PlainForm,
-    // A write cut short left a leftover that cannot be removed.
-    LeftoverSweep,
 }
 
 /// A pinned chip item that does not open under a plain chip probe, read as `sealServiceMissing`, a
@@ -601,16 +541,6 @@ async fn the_erase_deletes_a_sealed_file_opening_nothing() {
     assert_eq!(seal.unseals(), 0);
 }
 
-// Where the relink meets a seal held past the check's time.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Held {
-    Nowhere,
-    // At the relink's own check.
-    AtTheRelink,
-    // At an earlier call, which recorded the cause this run holds.
-    AtAnEarlierCall,
-}
-
 // Relinking keeps a file that opens. Otherwise it clears the file and its record, then
 // picks a place again within the check's time.
 #[rstest]
@@ -732,4 +662,73 @@ async fn an_item_round_trips_through_systemds_credential_service() {
         let text = read_text(&folder.path().join(ITEMS)).expect("the file is there");
         assert!(!text.contains(&value));
     }
+}
+
+impl SealNow {
+    const fn serves(key: SealKey) -> Self {
+        Self {
+            answer: TestSealAnswer::Serves,
+            key,
+            pcr_mask: 0,
+            forgets: false,
+        }
+    }
+
+    const fn bound() -> Self {
+        Self {
+            pcr_mask: PCR_7,
+            ..Self::serves(SealKey::Chip)
+        }
+    }
+
+    const fn forgets(key: SealKey) -> Self {
+        Self {
+            forgets: true,
+            ..Self::serves(key)
+        }
+    }
+
+    const fn answers(answer: TestSealAnswer) -> Self {
+        Self {
+            answer,
+            ..Self::serves(SealKey::Chip)
+        }
+    }
+
+    fn apply(self, seal: &TestSeal) {
+        seal.seal_with(self.key, self.pcr_mask);
+        if self.forgets {
+            seal.forget_the_blobs_sealed_so_far();
+        }
+        seal.answer(self.answer);
+    }
+}
+
+const fn refuses(error: &'static str, errno: Option<i64>) -> SealNow {
+    SealNow::answers(TestSealAnswer::Refuses { error, errno })
+}
+
+// The items file's form, `None` when there is none.
+pub(super) fn form(folder: &Path) -> Option<String> {
+    let text = read_text(&folder.join(ITEMS))?;
+    let file: serde_json::Value = serde_json::from_str(&text).expect("the file is JSON");
+    file["form"].as_str().map(str::to_owned)
+}
+
+// The key each item of the sealed items file names in its header.
+fn item_keys(folder: &Path) -> Vec<Option<SealKey>> {
+    let text = read_text(&folder.join(ITEMS)).expect("the file is there");
+    let file: serde_json::Value = serde_json::from_str(&text).expect("the file is JSON");
+    file["items"]
+        .as_object()
+        .expect("the file holds its services")
+        .values()
+        .flat_map(|entries| {
+            entries
+                .as_object()
+                .expect("a service holds its items")
+                .values()
+        })
+        .map(|blob| SealHeader::read(blob.as_str().expect("a blob is text")).map(SealHeader::key))
+        .collect()
 }

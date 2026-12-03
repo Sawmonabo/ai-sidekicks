@@ -83,37 +83,22 @@ pub enum AuthenticationFault {
     ProofInvalid,
 }
 
-impl AuthenticationFault {
-    // The code, the sentence for a person, and the challenge's `error` parameter.
-    fn describe(self) -> (RefusalCode, &'static str, Option<&'static str>) {
-        match self {
-            Self::NoToken => (
-                RefusalCode::AuthTokenInvalid,
-                "This route needs a DPoP-bound access token.",
-                None,
-            ),
-            Self::TokenInvalid => (
-                RefusalCode::AuthTokenInvalid,
-                "The access token is not valid.",
-                Some("invalid_token"),
-            ),
-            Self::TokenExpired => (
-                RefusalCode::AuthTokenExpired,
-                "The access token has expired.",
-                Some("invalid_token"),
-            ),
-            Self::KeyMismatch => (
-                RefusalCode::AuthDpopMismatch,
-                "The access token is bound to another key than the DPoP proof's.",
-                Some("invalid_token"),
-            ),
-            Self::ProofInvalid => (
-                RefusalCode::AuthDpopMismatch,
-                "The DPoP proof is missing, malformed, replayed, or made for another request.",
-                Some("invalid_dpop_proof"),
-            ),
-        }
-    }
+/// The account a signed-in route's caller proved it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedInUser {
+    /// The user's id, the access token's subject.
+    pub user_id: String,
+}
+
+/// A router state that can tell who signed a request in: the access token in `Authorization:
+/// DPoP` and the proof beside it. Refuses a caller that is not signed in with a 401, and a store
+/// failure with the logged 500.
+pub trait SignedInCheck {
+    /// The signed-in caller of the request `parts` holds.
+    fn check_signed_in(
+        &self,
+        parts: &Parts,
+    ) -> impl Future<Output = Result<SignedInUser, ControlPlaneRefusal>> + Send;
 }
 
 impl ControlPlaneRefusal {
@@ -161,6 +146,21 @@ impl ControlPlaneRefusal {
         log_internal_failure(request_id.map(|id| id.0.as_str()), error);
         Self::Internal(LoggedFailure(()))
     }
+}
+
+/// Builds the router the Compose relay serves: the account's routes and the app site association
+/// file, a path neither serves and a method a route does not serve refused.
+pub fn build_router(account: Router, app_site_association: Router) -> Router {
+    add_refusal_fallbacks(account.merge(app_site_association))
+}
+
+/// Answers a path none of `routes` serves with `request.methodNotFound` (404) and a method a route
+/// does not serve with `request.methodNotAllowed` (405, with the `Allow` header axum adds); it
+/// goes after every route, since the 405 covers only the routes added before it.
+pub fn add_refusal_fallbacks<S: Clone + Send + Sync + 'static>(routes: Router<S>) -> Router<S> {
+    routes
+        .fallback(refuse_method_not_found)
+        .method_not_allowed_fallback(refuse_method_not_allowed)
 }
 
 impl IntoResponse for ControlPlaneRefusal {
@@ -251,21 +251,6 @@ pub(crate) fn read_refusal_status(code: RefusalCode) -> StatusCode {
         .unwrap_or(StatusCode::UNPROCESSABLE_ENTITY)
 }
 
-/// Builds the router the Compose relay serves: the account's routes and the app site association
-/// file, a path neither serves and a method a route does not serve refused.
-pub fn build_router(account: Router, app_site_association: Router) -> Router {
-    add_refusal_fallbacks(account.merge(app_site_association))
-}
-
-/// Answers a path none of `routes` serves with `request.methodNotFound` (404) and a method a route
-/// does not serve with `request.methodNotAllowed` (405, with the `Allow` header axum adds); it
-/// goes after every route, since the 405 covers only the routes added before it.
-pub fn add_refusal_fallbacks<S: Clone + Send + Sync + 'static>(routes: Router<S>) -> Router<S> {
-    routes
-        .fallback(refuse_method_not_found)
-        .method_not_allowed_fallback(refuse_method_not_allowed)
-}
-
 async fn refuse_method_not_found() -> ControlPlaneRefusal {
     ControlPlaneRefusal::Plain(PlainRefusal {
         code: RefusalCode::RequestMethodNotFound,
@@ -280,24 +265,6 @@ async fn refuse_method_not_allowed() -> ControlPlaneRefusal {
     })
 }
 
-/// The account a signed-in route's caller proved it is.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedInUser {
-    /// The user's id, the access token's subject.
-    pub user_id: String,
-}
-
-/// A router state that can tell who signed a request in: the access token in `Authorization:
-/// DPoP` and the proof beside it. Refuses a caller that is not signed in with a 401, and a store
-/// failure with the logged 500.
-pub trait SignedInCheck {
-    /// The signed-in caller of the request `parts` holds.
-    fn check_signed_in(
-        &self,
-        parts: &Parts,
-    ) -> impl Future<Output = Result<SignedInUser, ControlPlaneRefusal>> + Send;
-}
-
 impl<S: SignedInCheck + Send + Sync> FromRequestParts<S> for SignedInUser {
     type Rejection = ControlPlaneRefusal;
 
@@ -306,5 +273,38 @@ impl<S: SignedInCheck + Send + Sync> FromRequestParts<S> for SignedInUser {
         state: &S,
     ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
         state.check_signed_in(parts)
+    }
+}
+
+impl AuthenticationFault {
+    // The code, the sentence for a person, and the challenge's `error` parameter.
+    fn describe(self) -> (RefusalCode, &'static str, Option<&'static str>) {
+        match self {
+            Self::NoToken => (
+                RefusalCode::AuthTokenInvalid,
+                "This route needs a DPoP-bound access token.",
+                None,
+            ),
+            Self::TokenInvalid => (
+                RefusalCode::AuthTokenInvalid,
+                "The access token is not valid.",
+                Some("invalid_token"),
+            ),
+            Self::TokenExpired => (
+                RefusalCode::AuthTokenExpired,
+                "The access token has expired.",
+                Some("invalid_token"),
+            ),
+            Self::KeyMismatch => (
+                RefusalCode::AuthDpopMismatch,
+                "The access token is bound to another key than the DPoP proof's.",
+                Some("invalid_token"),
+            ),
+            Self::ProofInvalid => (
+                RefusalCode::AuthDpopMismatch,
+                "The DPoP proof is missing, malformed, replayed, or made for another request.",
+                Some("invalid_dpop_proof"),
+            ),
+        }
     }
 }

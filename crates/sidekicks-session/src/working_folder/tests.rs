@@ -39,127 +39,6 @@ const REACH_BOUND: Duration = Duration::from_secs(1);
 // A workflow run of the session, which the run engine's runs table never holds.
 const WORKFLOW_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4eb2";
 
-/// The working folders and the run setup gate over the execution roots' fixture, its database
-/// holding the runs table and its mount recording the repository's common folder.
-struct Fixture {
-    roots: ExecutionRootFixture,
-    folders: Arc<SessionWorkingFolders<NullWatcher>>,
-    gate: ExecutionRootSetupGate<NullWatcher>,
-}
-
-impl Fixture {
-    async fn new() -> Self {
-        let roots = ExecutionRootFixture::with(schema_parts(), test_git_runner()).await;
-        let folders = Arc::new(SessionWorkingFolders::new(SessionWorkingFoldersDeps {
-            reads: Arc::clone(&roots.reads),
-            event_log: Arc::clone(&roots.log.service),
-            writer: Arc::clone(&roots.log.writer),
-            execution_roots: Arc::clone(&roots.service),
-            worktree_events: Arc::new(WorktreeEventEmitter::new(Arc::clone(&roots.log.service))),
-        }));
-        let gate = roots.setup_gate(
-            Arc::clone(&folders) as _,
-            Arc::new(ProjectSessionActivityReader::new(&NoPlanHolds)),
-        );
-        Self {
-            roots,
-            folders,
-            gate,
-        }
-    }
-
-    /// A `boundRoot` workspace prepared `ready` at the repository.
-    async fn ready_at_repository(&self) -> WorkspaceId {
-        let workspace_id = self.roots.bind().await;
-        self.roots
-            .prepare(workspace_id, None)
-            .await
-            .expect("the bound folder is prepared");
-        workspace_id
-    }
-
-    /// The workflow run [`WORKFLOW_RUN_ID`] of the session bound by the gate, its context written
-    /// as the start's write does.
-    async fn bind_workflow_run(&self) {
-        let binding = self
-            .gate
-            .bind_session_run(session_id(), WORKFLOW_RUN_ID, "Nightly")
-            .await
-            .expect("the workflow run binds");
-        self.roots
-            .log
-            .writer
-            .write(vec![context_statement(&binding, &WireInstant::now())])
-            .await
-            .expect("the workflow run's context is written");
-    }
-
-    /// Holds `folder` as the session's pending move, asked for `workspace_id`.
-    fn hold_move_to(&self, folder: &Path, workspace_id: WorkspaceId) {
-        self.roots
-            .rows
-            .execute(
-                "UPDATE sessions \
-                 SET pending_working_folder = ?1, pending_working_folder_workspace_id = ?2 \
-                 WHERE id = ?3",
-                params![
-                    folder.to_string_lossy(),
-                    workspace_id.text().as_str(),
-                    SESSION_ID
-                ],
-            )
-            .expect("the move is held");
-    }
-
-    fn prepared_count(&self) -> i64 {
-        self.roots
-            .count("SELECT count(*) FROM session_events WHERE type = 'workspace.prepared'")
-    }
-
-    fn pending(&self, session_id: &str) -> Option<String> {
-        self.text(&format!(
-            "SELECT pending_working_folder FROM sessions WHERE id = '{session_id}'"
-        ))
-    }
-
-    fn text(&self, sql: &str) -> Option<String> {
-        self.roots
-            .rows
-            .query_row(sql, [], |row| row.get(0))
-            .expect("the test reads a row")
-    }
-
-    // Each `session.sweptToCheckout` the session's log holds, by whether it cleared a pending move.
-    fn sweeps_of(&self, session_id: &str) -> Vec<bool> {
-        let mut statement = self
-            .roots
-            .rows
-            .prepare(
-                "SELECT json_extract(payload, '$.pendingMoveCleared') IS NOT NULL \
-                 FROM session_events WHERE session_id = ?1 AND type = 'session.sweptToCheckout' \
-                 ORDER BY sequence",
-            )
-            .expect("the sweeps are read");
-        statement
-            .query_map([session_id], |row| row.get(0))
-            .expect("the sweeps are read")
-            .collect::<rusqlite::Result<Vec<bool>>>()
-            .expect("the sweeps are read")
-    }
-}
-
-fn session_id() -> SessionId {
-    SessionId::new(SESSION_ID).expect("the id is a UUID")
-}
-
-fn wire_path(folder: &Path) -> FilesystemPath {
-    FilesystemPath::new(folder.to_string_lossy().into_owned()).expect("a test folder is a path")
-}
-
-fn path_text(folder: &Path) -> String {
-    folder.to_string_lossy().into_owned()
-}
-
 #[tokio::test]
 async fn a_pending_move_applied_under_the_callers_session_hold_never_waits_on_it() {
     // Catches a plain append inside the held move: a ready workspace's move appends
@@ -350,4 +229,125 @@ async fn a_removed_trees_sweep_passes_over_a_workflow_runs_session_until_its_run
         Some(path_text(&fixture.roots.repository))
     );
     assert_eq!(fixture.sweeps_of(SESSION_ID), vec![false]);
+}
+
+/// The working folders and the run setup gate over the execution roots' fixture, its database
+/// holding the runs table and its mount recording the repository's common folder.
+struct Fixture {
+    roots: ExecutionRootFixture,
+    folders: Arc<SessionWorkingFolders<NullWatcher>>,
+    gate: ExecutionRootSetupGate<NullWatcher>,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let roots = ExecutionRootFixture::with(schema_parts(), test_git_runner()).await;
+        let folders = Arc::new(SessionWorkingFolders::new(SessionWorkingFoldersDeps {
+            reads: Arc::clone(&roots.reads),
+            event_log: Arc::clone(&roots.log.service),
+            writer: Arc::clone(&roots.log.writer),
+            execution_roots: Arc::clone(&roots.service),
+            worktree_events: Arc::new(WorktreeEventEmitter::new(Arc::clone(&roots.log.service))),
+        }));
+        let gate = roots.setup_gate(
+            Arc::clone(&folders) as _,
+            Arc::new(ProjectSessionActivityReader::new(&NoPlanHolds)),
+        );
+        Self {
+            roots,
+            folders,
+            gate,
+        }
+    }
+
+    /// A `boundRoot` workspace prepared `ready` at the repository.
+    async fn ready_at_repository(&self) -> WorkspaceId {
+        let workspace_id = self.roots.bind().await;
+        self.roots
+            .prepare(workspace_id, None)
+            .await
+            .expect("the bound folder is prepared");
+        workspace_id
+    }
+
+    /// The workflow run [`WORKFLOW_RUN_ID`] of the session bound by the gate, its context written
+    /// as the start's write does.
+    async fn bind_workflow_run(&self) {
+        let binding = self
+            .gate
+            .bind_session_run(session_id(), WORKFLOW_RUN_ID, "Nightly")
+            .await
+            .expect("the workflow run binds");
+        self.roots
+            .log
+            .writer
+            .write(vec![context_statement(&binding, &WireInstant::now())])
+            .await
+            .expect("the workflow run's context is written");
+    }
+
+    /// Holds `folder` as the session's pending move, asked for `workspace_id`.
+    fn hold_move_to(&self, folder: &Path, workspace_id: WorkspaceId) {
+        self.roots
+            .rows
+            .execute(
+                "UPDATE sessions \
+                 SET pending_working_folder = ?1, pending_working_folder_workspace_id = ?2 \
+                 WHERE id = ?3",
+                params![
+                    folder.to_string_lossy(),
+                    workspace_id.text().as_str(),
+                    SESSION_ID
+                ],
+            )
+            .expect("the move is held");
+    }
+
+    fn prepared_count(&self) -> i64 {
+        self.roots
+            .count("SELECT count(*) FROM session_events WHERE type = 'workspace.prepared'")
+    }
+
+    fn pending(&self, session_id: &str) -> Option<String> {
+        self.text(&format!(
+            "SELECT pending_working_folder FROM sessions WHERE id = '{session_id}'"
+        ))
+    }
+
+    fn text(&self, sql: &str) -> Option<String> {
+        self.roots
+            .rows
+            .query_row(sql, [], |row| row.get(0))
+            .expect("the test reads a row")
+    }
+
+    // Each `session.sweptToCheckout` the session's log holds, by whether it cleared a pending move.
+    fn sweeps_of(&self, session_id: &str) -> Vec<bool> {
+        let mut statement = self
+            .roots
+            .rows
+            .prepare(
+                "SELECT json_extract(payload, '$.pendingMoveCleared') IS NOT NULL \
+                 FROM session_events WHERE session_id = ?1 AND type = 'session.sweptToCheckout' \
+                 ORDER BY sequence",
+            )
+            .expect("the sweeps are read");
+        statement
+            .query_map([session_id], |row| row.get(0))
+            .expect("the sweeps are read")
+            .collect::<rusqlite::Result<Vec<bool>>>()
+            .expect("the sweeps are read")
+    }
+}
+
+fn session_id() -> SessionId {
+    SessionId::new(SESSION_ID).expect("the id is a UUID")
+}
+
+fn wire_path(folder: &Path) -> FilesystemPath {
+    FilesystemPath::new(folder.to_string_lossy().into_owned()).expect("a test folder is a path")
+}
+
+fn path_text(folder: &Path) -> String {
+    folder.to_string_lossy().into_owned()
 }

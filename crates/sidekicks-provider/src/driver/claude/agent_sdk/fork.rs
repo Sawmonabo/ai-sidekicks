@@ -22,7 +22,15 @@ use crate::spawn_environment::remove_environment_prefixes;
 // Takes every input from its arguments, so none is ever read as code; sets the config folder
 // before the SDK loads, and imports the SDK by file URL, since an absolute Windows path is no
 // module specifier. A refusal exits 1 with its message alone on standard error.
-const FORK_SCRIPT: &str = r#"try { const [sdk, configFolder, sessionId, upToMessageId, title] = process.argv.slice(1); process.env.CLAUDE_CONFIG_DIR = configFolder; const { pathToFileURL } = await import("node:url"); const { forkSession } = await import(pathToFileURL(sdk).href); const forked = await forkSession(sessionId, { upToMessageId, title }); process.stdout.write(JSON.stringify({ sessionId: forked.sessionId })); } catch (error) { process.stderr.write(String(error?.message ?? error)); process.exit(1); }"#;
+const FORK_SCRIPT: &str = concat!(
+    "try { const [sdk, configFolder, sessionId, upToMessageId, title] = process.argv.slice(1); ",
+    "process.env.CLAUDE_CONFIG_DIR = configFolder; ",
+    r#"const { pathToFileURL } = await import("node:url"); "#,
+    "const { forkSession } = await import(pathToFileURL(sdk).href); ",
+    "const forked = await forkSession(sessionId, { upToMessageId, title }); ",
+    "process.stdout.write(JSON.stringify({ sessionId: forked.sessionId })); ",
+    "} catch (error) { process.stderr.write(String(error?.message ?? error)); process.exit(1); }",
+);
 
 // A small conversation's fork answers in well under a second, and a hung bun is still ended.
 const FORK_DEADLINE_FLOOR: Duration = Duration::from_secs(60);
@@ -106,6 +114,15 @@ struct ForkAnswer {
     session_id: String,
 }
 
+// The fork's own config folder, removed once the fork's processes have ended: awaited on every
+// answer the fork reaches, and on a task of its own when the fork's future is dropped first.
+struct WorkFolderRemoval {
+    // `None` once the removal ran.
+    folder: Option<PathBuf>,
+    // The tasks that end a failed run's processes.
+    tree_ends: TaskTracker,
+}
+
 /// The fork's conversation id, exactly as the SDK named the fork's file, which then stands in the
 /// project folder beside its source, or why there is none. Runs the SDK in `module` under the bun
 /// at `bun`, in a config folder made at the request's work folder that holds only a copy of the
@@ -138,15 +155,6 @@ pub(crate) async fn fork_claude_conversation(
     let forked = fork_in_work_folder(spawner, bun, module, request, &tree_ends).await;
     removal.remove().await;
     forked
-}
-
-// The fork's own config folder, removed once the fork's processes have ended: awaited on every
-// answer the fork reaches, and on a task of its own when the fork's future is dropped first.
-struct WorkFolderRemoval {
-    // `None` once the removal ran.
-    folder: Option<PathBuf>,
-    // The tasks that end a failed run's processes.
-    tree_ends: TaskTracker,
 }
 
 impl WorkFolderRemoval {

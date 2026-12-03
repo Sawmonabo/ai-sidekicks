@@ -63,105 +63,6 @@ struct Fixture {
     run_id: RunId,
 }
 
-async fn session_reading(
-    driver: impl FnOnce(Arc<RuntimeBindingStore>) -> MockProviderDriver,
-    reading: McpServerReading,
-) -> Fixture {
-    let database = TestDatabase::new(schema_parts());
-    let schema = database.opener()().expect("the test creates its database");
-    let session_id = test_session_id();
-    insert_session_row(&schema, session_id.text().as_str(), None, None);
-    insert_lead(&database, session_id, PROVIDERS[0].id);
-    let provider = first_provider();
-    let server_name = McpServerName::new("tracker".to_owned()).expect("a server name");
-    let binding = McpServerBindingRef::User {
-        provider: provider.clone(),
-        server_name: server_name.clone(),
-    };
-    let tool_servers = vec![SessionToolServer {
-        binding: binding.clone(),
-        is_enabled: true,
-    }];
-    let run_id = test_run_id();
-    schema
-        .execute(
-            "INSERT INTO runs (run_id, session_id, state, run_version)
-             VALUES (?1, ?2, 'completed', 1)",
-            params![run_id.text().as_str(), session_id.text().as_str()],
-        )
-        .expect("the session's run is stored");
-    let bindings = Arc::new(open_store(&database).await);
-    let mut leg_input = resumable_binding_input(run_id, provider.clone());
-    leg_input.spawn_config.tool_servers = Some(tool_servers.clone());
-    bindings
-        .create(leg_input)
-        .await
-        .expect("the session's leg is stored");
-    let (statuses, _subscriber, _first_observations) = open_test_tracker().await;
-    let attribution = McpSessionAttribution::new(
-        Arc::new(McpAttributionTable::default()),
-        provider,
-        None,
-        &tool_servers,
-    )
-    .expect("a session in no root attributes");
-    let leg = open_mcp_leg_status_producer(
-        &statuses,
-        attribution,
-        session_id,
-        RuntimeBindingId::new("leg-a".to_owned()).expect("a binding id"),
-    );
-    leg.report_status(McpServerStatusEmission::new(
-        server_name.clone(),
-        reading,
-        None,
-        None,
-    ));
-    let methods = Arc::new(McpServerMethods {
-        sources: Arc::new(DriverMethodSources {
-            pool: Arc::new(DatabaseReadPool::new(
-                database.path(),
-                DRIVER_METHODS_STATEMENT_CAPACITY,
-            )),
-            providers: Arc::new(registry_of_first_provider(Arc::new(driver(bindings)))),
-            read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
-            price_list: Arc::new(PortRegistration::new("price list")),
-            // No account is read, so the homes' folder is never made.
-            accounts: Arc::new(
-                open_test_registry(&database, &database.path().with_file_name("data"))
-                    .await
-                    .0,
-            ),
-        }),
-        statuses,
-        client: Arc::new(
-            McpClient::new(
-                Arc::new(PortRegistration::new("questions")),
-                this_build_release_version(),
-            )
-            .expect("the client builds"),
-        ),
-        spawner: Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts"),
-        followers: Arc::new(SessionEventFollowers::default()),
-    });
-    Fixture {
-        _database: database,
-        _leg: leg,
-        methods,
-        session_id,
-        server_name,
-        binding,
-        run_id,
-    }
-}
-
-fn refusal_of(answer: Result<impl std::fmt::Debug, HandlerError>) -> (RefusalCode, String) {
-    let Err(HandlerError::Refused(refusal)) = answer else {
-        panic!("the list is refused: {answer:?}");
-    };
-    (refusal.code, refusal.message)
-}
-
 // A server whose sign-in the provider holds is refused as not running, its message naming the
 // sign-in, and nothing is reached. Killed by the arm answering an empty list or reaching the
 // server, and by the arm refused as unavailable.
@@ -338,4 +239,103 @@ async fn on_for_a_server_the_provider_switched_off_reaches_the_driver() {
         is_enabled: true,
     }];
     assert_eq!(*lock(&calls), vec![on]);
+}
+
+async fn session_reading(
+    driver: impl FnOnce(Arc<RuntimeBindingStore>) -> MockProviderDriver,
+    reading: McpServerReading,
+) -> Fixture {
+    let database = TestDatabase::new(schema_parts());
+    let schema = database.opener()().expect("the test creates its database");
+    let session_id = test_session_id();
+    insert_session_row(&schema, session_id.text().as_str(), None, None);
+    insert_lead(&database, session_id, PROVIDERS[0].id);
+    let provider = first_provider();
+    let server_name = McpServerName::new("tracker".to_owned()).expect("a server name");
+    let binding = McpServerBindingRef::User {
+        provider: provider.clone(),
+        server_name: server_name.clone(),
+    };
+    let tool_servers = vec![SessionToolServer {
+        binding: binding.clone(),
+        is_enabled: true,
+    }];
+    let run_id = test_run_id();
+    schema
+        .execute(
+            "INSERT INTO runs (run_id, session_id, state, run_version)
+             VALUES (?1, ?2, 'completed', 1)",
+            params![run_id.text().as_str(), session_id.text().as_str()],
+        )
+        .expect("the session's run is stored");
+    let bindings = Arc::new(open_store(&database).await);
+    let mut leg_input = resumable_binding_input(run_id, provider.clone());
+    leg_input.spawn_config.tool_servers = Some(tool_servers.clone());
+    bindings
+        .create(leg_input)
+        .await
+        .expect("the session's leg is stored");
+    let (statuses, _subscriber, _first_observations) = open_test_tracker().await;
+    let attribution = McpSessionAttribution::new(
+        Arc::new(McpAttributionTable::default()),
+        provider,
+        None,
+        &tool_servers,
+    )
+    .expect("a session in no root attributes");
+    let leg = open_mcp_leg_status_producer(
+        &statuses,
+        attribution,
+        session_id,
+        RuntimeBindingId::new("leg-a".to_owned()).expect("a binding id"),
+    );
+    leg.report_status(McpServerStatusEmission::new(
+        server_name.clone(),
+        reading,
+        None,
+        None,
+    ));
+    let methods = Arc::new(McpServerMethods {
+        sources: Arc::new(DriverMethodSources {
+            pool: Arc::new(DatabaseReadPool::new(
+                database.path(),
+                DRIVER_METHODS_STATEMENT_CAPACITY,
+            )),
+            providers: Arc::new(registry_of_first_provider(Arc::new(driver(bindings)))),
+            read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
+            price_list: Arc::new(PortRegistration::new("price list")),
+            // No account is read, so the homes' folder is never made.
+            accounts: Arc::new(
+                open_test_registry(&database, &database.path().with_file_name("data"))
+                    .await
+                    .0,
+            ),
+        }),
+        statuses,
+        client: Arc::new(
+            McpClient::new(
+                Arc::new(PortRegistration::new("questions")),
+                this_build_release_version(),
+            )
+            .expect("the client builds"),
+        ),
+        spawner: Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts"),
+        followers: Arc::new(SessionEventFollowers::default()),
+    });
+    Fixture {
+        _database: database,
+        _leg: leg,
+        methods,
+        session_id,
+        server_name,
+        binding,
+        run_id,
+    }
+}
+
+fn refusal_of(answer: Result<impl std::fmt::Debug, HandlerError>) -> (RefusalCode, String) {
+    let Err(HandlerError::Refused(refusal)) = answer else {
+        panic!("the list is refused: {answer:?}");
+    };
+    (refusal.code, refusal.message)
 }

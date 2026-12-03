@@ -22,126 +22,6 @@ use crate::driver::mcp_server::read::{
 /// The attached project root.
 const ROOT: &str = "/work/app";
 
-fn server_name(name: &str) -> McpServerName {
-    McpServerName::new(name.to_owned()).expect("a test server name is a name")
-}
-
-fn declared(binding: McpServerBindingRef, config: McpServerConfigView) -> McpServerDeclaration {
-    McpServerDeclaration {
-        binding,
-        config,
-        superseded_in: Vec::new(),
-        disabled_in: Vec::new(),
-        is_read_only: false,
-        sign_in_settings: None,
-        is_switch_kept_by_daemon: false,
-        tool_defaults: McpServerToolDefaults::with_approval_mode(McpApprovalMode::Auto),
-        organization_managed: None,
-    }
-}
-
-fn program(command: &str) -> McpServerConfigView {
-    McpServerConfigView::Stdio {
-        command: command.to_owned(),
-        args: Some(vec!["serve".to_owned()]),
-        env_var_names: None,
-        enabled: None,
-        required: None,
-        startup_timeout_sec: None,
-        tool_timeout_sec: None,
-    }
-}
-
-fn started(command: &str) -> CodexServerTransport {
-    CodexServerTransport::Command {
-        command: command.to_owned(),
-        args: vec!["serve".to_owned()],
-    }
-}
-
-fn reached(url: &str) -> CodexServerTransport {
-    CodexServerTransport::Url(url.to_owned())
-}
-
-fn attached_root() -> PlacedPath {
-    PlacedPath {
-        path: FilesystemPath::new(ROOT.to_owned()).expect("the root is a path"),
-        place: None,
-    }
-}
-
-fn root_reading(provider_loaded: Vec<McpServerBindingRef>) -> McpRootReading {
-    McpRootReading {
-        root: attached_root(),
-        kept_out_server_names: Vec::new(),
-        provider_loaded,
-    }
-}
-
-fn reading_of(
-    servers: Vec<(McpServerBindingRef, CodexServerTransport)>,
-    provider_loaded: Vec<McpServerBindingRef>,
-) -> CodexMcpConfigReading {
-    CodexMcpConfigReading {
-        declarations: servers
-            .iter()
-            .map(|(binding, transport)| {
-                let config = match transport {
-                    CodexServerTransport::Command { command, .. } => program(command),
-                    CodexServerTransport::Url(url) => address(url),
-                };
-                declared(binding.clone(), config)
-            })
-            .collect(),
-        roots: vec![root_reading(provider_loaded)],
-        is_machine_managed: false,
-        server_policy: McpServerPolicy::default(),
-        transports: servers,
-        plugin_keys: Vec::new(),
-        home_kept_out_server_names: Vec::new(),
-        refused_when_sent: Vec::new(),
-        loaded_servers: Vec::new(),
-        person_plugin_keys: Vec::new(),
-    }
-}
-
-fn user(name: &str) -> McpServerBindingRef {
-    McpServerBindingRef::User {
-        provider: DESCRIPTOR.provider_id(),
-        server_name: server_name(name),
-    }
-}
-
-fn plugin(plugin: &str, name: &str) -> McpServerBindingRef {
-    McpServerBindingRef::Plugin {
-        provider: DESCRIPTOR.provider_id(),
-        scope_ref: PluginToken::new(plugin.to_owned()).expect("a plugin name"),
-        server_name: server_name(name),
-    }
-}
-
-fn parsed(text: &str) -> super::CodexMcpRequirements {
-    parse_codex_mcp_requirements(toml::from_str(text).expect("the requirements are TOML"))
-        .expect("the requirements are Codex's shape")
-        .expect("the requirements set an allow list")
-}
-
-fn address(url: &str) -> McpServerConfigView {
-    McpServerConfigView::Http {
-        url: url.to_owned(),
-        url_query_param_names: None,
-        header_names: None,
-        bearer_token_env_var: None,
-        env_http_headers: None,
-        oauth_scopes: None,
-        oauth_resource: None,
-        enabled: None,
-        required: None,
-        startup_timeout_sec: None,
-        tool_timeout_sec: None,
-    }
-}
-
 // Killed by the policy left empty, by a server the list does not name left out of the root's
 // kept-out names, by a named server whose transport the entry does not match left in, by a
 // project server of another root counted at this one, and by a kept-out server left in the
@@ -340,5 +220,125 @@ fn file_only(folder: &Path) -> CodexRequirementsSources<'_> {
     CodexRequirementsSources {
         managed_settings_folder: Some(folder),
         is_managed_preference_read: false,
+    }
+}
+
+fn server_name(name: &str) -> McpServerName {
+    McpServerName::new(name.to_owned()).expect("a test server name is a name")
+}
+
+fn declared(binding: McpServerBindingRef, config: McpServerConfigView) -> McpServerDeclaration {
+    McpServerDeclaration {
+        binding,
+        config,
+        superseded_in: Vec::new(),
+        disabled_in: Vec::new(),
+        is_read_only: false,
+        sign_in_settings: None,
+        is_switch_kept_by_daemon: false,
+        tool_defaults: McpServerToolDefaults::with_approval_mode(McpApprovalMode::Auto),
+        organization_managed: None,
+    }
+}
+
+fn program(command: &str) -> McpServerConfigView {
+    McpServerConfigView::Stdio {
+        command: command.to_owned(),
+        args: Some(vec!["serve".to_owned()]),
+        env_var_names: None,
+        enabled: None,
+        required: None,
+        startup_timeout_sec: None,
+        tool_timeout_sec: None,
+    }
+}
+
+fn started(command: &str) -> CodexServerTransport {
+    CodexServerTransport::Command {
+        command: command.to_owned(),
+        args: vec!["serve".to_owned()],
+    }
+}
+
+fn reached(url: &str) -> CodexServerTransport {
+    CodexServerTransport::Url(url.to_owned())
+}
+
+fn attached_root() -> PlacedPath {
+    PlacedPath {
+        path: FilesystemPath::new(ROOT.to_owned()).expect("the root is a path"),
+        place: None,
+    }
+}
+
+fn root_reading(provider_loaded: Vec<McpServerBindingRef>) -> McpRootReading {
+    McpRootReading {
+        root: attached_root(),
+        kept_out_server_names: Vec::new(),
+        provider_loaded,
+    }
+}
+
+fn reading_of(
+    servers: Vec<(McpServerBindingRef, CodexServerTransport)>,
+    provider_loaded: Vec<McpServerBindingRef>,
+) -> CodexMcpConfigReading {
+    CodexMcpConfigReading {
+        declarations: servers
+            .iter()
+            .map(|(binding, transport)| {
+                let config = match transport {
+                    CodexServerTransport::Command { command, .. } => program(command),
+                    CodexServerTransport::Url(url) => address(url),
+                };
+                declared(binding.clone(), config)
+            })
+            .collect(),
+        roots: vec![root_reading(provider_loaded)],
+        is_machine_managed: false,
+        server_policy: McpServerPolicy::default(),
+        transports: servers,
+        plugin_keys: Vec::new(),
+        home_kept_out_server_names: Vec::new(),
+        refused_when_sent: Vec::new(),
+        loaded_servers: Vec::new(),
+        person_plugin_keys: Vec::new(),
+    }
+}
+
+fn user(name: &str) -> McpServerBindingRef {
+    McpServerBindingRef::User {
+        provider: DESCRIPTOR.provider_id(),
+        server_name: server_name(name),
+    }
+}
+
+fn plugin(plugin: &str, name: &str) -> McpServerBindingRef {
+    McpServerBindingRef::Plugin {
+        provider: DESCRIPTOR.provider_id(),
+        scope_ref: PluginToken::new(plugin.to_owned()).expect("a plugin name"),
+        server_name: server_name(name),
+    }
+}
+
+fn parsed(text: &str) -> super::CodexMcpRequirements {
+    parse_codex_mcp_requirements(toml::from_str(text).expect("the requirements are TOML"))
+        .expect("the requirements are Codex's shape")
+        .expect("the requirements set an allow list")
+}
+
+fn address(url: &str) -> McpServerConfigView {
+    McpServerConfigView::Http {
+        url: url.to_owned(),
+        url_query_param_names: None,
+        header_names: None,
+        bearer_token_env_var: None,
+        env_http_headers: None,
+        oauth_scopes: None,
+        oauth_resource: None,
+        enabled: None,
+        required: None,
+        startup_timeout_sec: None,
+        tool_timeout_sec: None,
     }
 }

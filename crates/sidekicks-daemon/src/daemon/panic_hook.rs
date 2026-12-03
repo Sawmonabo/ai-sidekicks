@@ -36,18 +36,6 @@ static CRASH_RECORD_COUNT: AtomicU64 = AtomicU64::new(0);
 // The crash monitor each panic's record is sent to, once the service has connected to one.
 static CRASH_MONITOR: Mutex<Option<Arc<minidumper::Client>>> = Mutex::new(None);
 
-/// Sends each later panic's message and place to the crash monitor `client` reaches, before the
-/// abort that asks it for a dump, in place of the monitor an earlier call named.
-pub(crate) fn send_panics_to_monitor(client: Arc<minidumper::Client>) {
-    *lock(&CRASH_MONITOR) = Some(client);
-}
-
-/// The crash monitor's client each later panic's record is sent to, once one is named.
-#[cfg(test)]
-pub(crate) fn panic_monitor() -> Option<Arc<minidumper::Client>> {
-    lock(&CRASH_MONITOR).clone()
-}
-
 /// Installs the hook every panic runs before it unwinds: it logs the panic, its place, its thread
 /// and its backtrace, writes them to a new record in `data_folder`'s crash reports folder, flushes
 /// `log_file` and aborts the process, the one place the service ends itself.
@@ -90,6 +78,18 @@ pub(crate) fn install_panic_hook(data_folder: &Path, log_file: Option<ArcFileLog
         }
         std::process::abort();
     }));
+}
+
+/// Sends each later panic's message and place to the crash monitor `client` reaches, before the
+/// abort that asks it for a dump, in place of the monitor an earlier call named.
+pub(crate) fn send_panics_to_monitor(client: Arc<minidumper::Client>) {
+    *lock(&CRASH_MONITOR) = Some(client);
+}
+
+/// The crash monitor's client each later panic's record is sent to, once one is named.
+#[cfg(test)]
+pub(crate) fn panic_monitor() -> Option<Arc<minidumper::Client>> {
+    lock(&CRASH_MONITOR).clone()
 }
 
 // The panic's message and the place in the source it was raised at.

@@ -63,21 +63,6 @@ const UNPACKING: &str = "unpacking bun's program";
 // The job's name in the program's log.
 const BUN_INSTALL_JOB: &str = "bun install";
 
-// bun's release asset for one build: its target name, as the archive and the folder in it are
-// named, and the SHA-256 the release's `SHASUMS256.txt` lists for its archive.
-struct BunAsset {
-    arch: Arch,
-    is_musl: bool,
-    target: &'static str,
-    sha256: &'static str,
-}
-
-// bun's assets on one system, and the name its program has there.
-struct BunSystemAssets {
-    program_name: &'static str,
-    assets: &'static [BunAsset],
-}
-
 // bun's x64 build picks its processor paths at run time, so no `-baseline` asset is pinned.
 const BUN_ASSETS: PerSystem<BunSystemAssets> = PerSystem {
     macos: BunSystemAssets {
@@ -145,6 +130,21 @@ const BUN_ASSETS: PerSystem<BunSystemAssets> = PerSystem {
     },
 };
 
+// bun's release asset for one build: its target name, as the archive and the folder in it are
+// named, and the SHA-256 the release's `SHASUMS256.txt` lists for its archive.
+struct BunAsset {
+    arch: Arch,
+    is_musl: bool,
+    target: &'static str,
+    sha256: &'static str,
+}
+
+// bun's assets on one system, and the name its program has there.
+struct BunSystemAssets {
+    program_name: &'static str,
+    assets: &'static [BunAsset],
+}
+
 /// The bun release one install fetches: its version, its archive's target, its program's name
 /// and the digest its archive must have.
 #[derive(Clone, Debug)]
@@ -157,40 +157,6 @@ pub(crate) struct BunPin {
     program_name: &'static str,
     /// The archive's digest.
     digest: ExpectedDigest,
-}
-
-impl BunPin {
-    /// The pinned release's asset for this build's system, processor and C library.
-    pub(crate) fn running() -> Self {
-        let system = BUN_ASSETS.native();
-        let asset = system
-            .assets
-            .iter()
-            .find(|asset| asset.arch == RUNNING_ARCH && asset.is_musl == IS_MUSL_BUILD)
-            .expect("bun's release has an asset for every build the service ships");
-        let mut digest = [0; 32];
-        base16ct::lower::decode(asset.sha256, &mut digest)
-            .expect("each pinned SHA-256 is 64 lowercase hex digits");
-        Self {
-            version: BUN_VERSION,
-            target: asset.target,
-            program_name: system.program_name,
-            digest: ExpectedDigest::Sha256(digest),
-        }
-    }
-
-    // The archive's address under `releases_url`.
-    fn archive_url(&self, releases_url: &str) -> String {
-        format!(
-            "{releases_url}/bun-v{}/bun-{}.zip",
-            self.version, self.target
-        )
-    }
-
-    // The program's entry in the archive.
-    fn entry_name(&self) -> String {
-        format!("bun-{}/{}", self.target, self.program_name)
-    }
 }
 
 /// Where the install stands, as a step that needs bun waits on it.
@@ -253,17 +219,37 @@ pub(crate) enum BunInstallError {
     UnpackTask(#[source] tokio::task::JoinError),
 }
 
-impl BunInstallError {
-    // Whether a later run can end differently: a network, server or disk failure can, while a
-    // refused archive would only be fetched again for the same refusal.
-    fn is_passing(&self) -> bool {
-        match self {
-            Self::Download(failure) => failure.original().is_passing(),
-            Self::Folder(_) | Self::TemporaryName(_) | Self::Unpack(_) | Self::Publish(_) => true,
-            Self::Stopped | Self::Archive(_) | Self::ProgramRefused(_) | Self::UnpackTask(_) => {
-                false
-            }
+impl BunPin {
+    /// The pinned release's asset for this build's system, processor and C library.
+    pub(crate) fn running() -> Self {
+        let system = BUN_ASSETS.native();
+        let asset = system
+            .assets
+            .iter()
+            .find(|asset| asset.arch == RUNNING_ARCH && asset.is_musl == IS_MUSL_BUILD)
+            .expect("bun's release has an asset for every build the service ships");
+        let mut digest = [0; 32];
+        base16ct::lower::decode(asset.sha256, &mut digest)
+            .expect("each pinned SHA-256 is 64 lowercase hex digits");
+        Self {
+            version: BUN_VERSION,
+            target: asset.target,
+            program_name: system.program_name,
+            digest: ExpectedDigest::Sha256(digest),
         }
+    }
+
+    // The archive's address under `releases_url`.
+    fn archive_url(&self, releases_url: &str) -> String {
+        format!(
+            "{releases_url}/bun-v{}/bun-{}.zip",
+            self.version, self.target
+        )
+    }
+
+    // The program's entry in the archive.
+    fn entry_name(&self) -> String {
+        format!("bun-{}/{}", self.target, self.program_name)
     }
 }
 
@@ -382,6 +368,24 @@ impl BunInstall {
     }
 }
 
+/// Schedules `install`'s first run on `scheduler` at once. Each due run starts the install on its
+/// own task, so the scheduler's other jobs never wait on the download, and starts nothing while
+/// one is live. A run that fails for a passing cause schedules the next on the program's retry
+/// schedule; any other failure leaves the install refused until the next start. Fails when the
+/// scheduler has stopped.
+pub(crate) fn schedule_bun_install(
+    install: Arc<BunInstall>,
+    scheduler: &Arc<Scheduler>,
+) -> Result<(), ScheduleError> {
+    schedule_install_run(
+        install,
+        Arc::downgrade(scheduler),
+        scheduler,
+        Duration::ZERO,
+        0,
+    )
+}
+
 impl BunProgram for BunInstall {
     fn bun_program(&self) -> BoxFuture<'_, Result<PathBuf, BunUnavailable>> {
         let mut state = self.state.subscribe();
@@ -407,22 +411,18 @@ impl BunProgram for BunInstall {
     }
 }
 
-/// Schedules `install`'s first run on `scheduler` at once. Each due run starts the install on its
-/// own task, so the scheduler's other jobs never wait on the download, and starts nothing while
-/// one is live. A run that fails for a passing cause schedules the next on the program's retry
-/// schedule; any other failure leaves the install refused until the next start. Fails when the
-/// scheduler has stopped.
-pub(crate) fn schedule_bun_install(
-    install: Arc<BunInstall>,
-    scheduler: &Arc<Scheduler>,
-) -> Result<(), ScheduleError> {
-    schedule_install_run(
-        install,
-        Arc::downgrade(scheduler),
-        scheduler,
-        Duration::ZERO,
-        0,
-    )
+impl BunInstallError {
+    // Whether a later run can end differently: a network, server or disk failure can, while a
+    // refused archive would only be fetched again for the same refusal.
+    fn is_passing(&self) -> bool {
+        match self {
+            Self::Download(failure) => failure.original().is_passing(),
+            Self::Folder(_) | Self::TemporaryName(_) | Self::Unpack(_) | Self::Publish(_) => true,
+            Self::Stopped | Self::Archive(_) | Self::ProgramRefused(_) | Self::UnpackTask(_) => {
+                false
+            }
+        }
+    }
 }
 
 // Schedules one run `delay` from now, after `failed_tries` runs that failed for a passing cause.

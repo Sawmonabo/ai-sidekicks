@@ -51,49 +51,6 @@ use sidekicks_store::events::log_service::{EventLogReadError, EventLogService, F
 use sidekicks_store::events::session::read::session_read_bound;
 use tokio::sync::watch;
 
-/// Registers `session.event.subscribe` over `log`. Refuses a session the daemon does not hold
-/// `session.notFound` and a cursor it cannot read `session.event.cursorUnresolvable`, and fails the
-/// call when its first page cannot be read, each opening nothing. Fails the start when the method
-/// is already registered.
-pub(crate) fn register_session_event_subscribe(
-    registry: &mut MethodRegistryBuilder,
-    log: Arc<EventLogService>,
-    providers: Arc<ProviderRegistry>,
-) -> Result<(), RegistrationError> {
-    registry.register_subscription::<SessionEventSubscribe, _>(
-        move |request: SessionEventSubscribeRequest,
-              _context: HandlerContext,
-              subscription_id: SubscriptionId| {
-            let log = Arc::clone(&log);
-            let providers = Arc::clone(&providers);
-            async move {
-                let start = request
-                    .after_cursor
-                    .map_or(FollowStart::StartOfLog, FollowStart::After);
-                let cursor = log.read_follow_start(request.session_id, start).await?;
-                let record = Arc::new(SessionEventRecord::new(
-                    log,
-                    providers,
-                    request.session_id,
-                    MARKDOWN_PARSE,
-                ));
-                let feed: Box<dyn Feed<Emission = SessionStreamFrame>> =
-                    Box::new(ChangeFeed::open(record, cursor, frame_of).await?);
-                Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
-            }
-            .boxed()
-        },
-    )
-}
-
-// The frame of what the stream read: its changes, or the head it was moved to.
-fn frame_of(read: FrameRead<SessionStreamChange, EventCursor>) -> SessionStreamFrame {
-    match read {
-        FrameRead::Changes(changes) => SessionStreamFrame::Changes { changes },
-        FrameRead::Behind(head_cursor) => SessionStreamFrame::Behind { head_cursor },
-    }
-}
-
 /// Why a page of a session's event stream could not be read.
 #[derive(Debug, thiserror::Error)]
 enum SessionEventStreamError {
@@ -106,12 +63,6 @@ enum SessionEventStreamError {
     /// A read of the page's pieces, of a row met partway or of a child run's count failed.
     #[error("a read of a streamed page's pieces, a row or a child run's count failed")]
     Rows(#[from] rusqlite::Error),
-}
-
-impl From<DatabaseReadError> for SessionEventStreamError {
-    fn from(error: DatabaseReadError) -> Self {
-        Self::Log(error.into())
-    }
 }
 
 /// One session's log as its event stream reads it, stamping each event of a run as its transcript
@@ -152,6 +103,41 @@ struct TaskListDriver {
     driver: Option<Arc<dyn ProviderDriver>>,
 }
 
+/// Registers `session.event.subscribe` over `log`. Refuses a session the daemon does not hold
+/// `session.notFound` and a cursor it cannot read `session.event.cursorUnresolvable`, and fails the
+/// call when its first page cannot be read, each opening nothing. Fails the start when the method
+/// is already registered.
+pub(crate) fn register_session_event_subscribe(
+    registry: &mut MethodRegistryBuilder,
+    log: Arc<EventLogService>,
+    providers: Arc<ProviderRegistry>,
+) -> Result<(), RegistrationError> {
+    registry.register_subscription::<SessionEventSubscribe, _>(
+        move |request: SessionEventSubscribeRequest,
+              _context: HandlerContext,
+              subscription_id: SubscriptionId| {
+            let log = Arc::clone(&log);
+            let providers = Arc::clone(&providers);
+            async move {
+                let start = request
+                    .after_cursor
+                    .map_or(FollowStart::StartOfLog, FollowStart::After);
+                let cursor = log.read_follow_start(request.session_id, start).await?;
+                let record = Arc::new(SessionEventRecord::new(
+                    log,
+                    providers,
+                    request.session_id,
+                    MARKDOWN_PARSE,
+                ));
+                let feed: Box<dyn Feed<Emission = SessionStreamFrame>> =
+                    Box::new(ChangeFeed::open(record, cursor, frame_of).await?);
+                Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
+            }
+            .boxed()
+        },
+    )
+}
+
 impl SessionEventRecord {
     fn new(
         log: Arc<EventLogService>,
@@ -184,6 +170,12 @@ impl SessionEventRecord {
             *lock(&self.rows) = TranscriptStreamState::new(self.parse);
             lock(&self.left_pieces).clear();
         }
+    }
+}
+
+impl From<DatabaseReadError> for SessionEventStreamError {
+    fn from(error: DatabaseReadError) -> Self {
+        Self::Log(error.into())
     }
 }
 
@@ -397,6 +389,14 @@ impl ChangeRecord for SessionEventRecord {
             SessionEventStreamError::Log(error) => error.is_pool_closed(),
             SessionEventStreamError::Attribution(_) | SessionEventStreamError::Rows(_) => false,
         }
+    }
+}
+
+// The frame of what the stream read: its changes, or the head it was moved to.
+fn frame_of(read: FrameRead<SessionStreamChange, EventCursor>) -> SessionStreamFrame {
+    match read {
+        FrameRead::Changes(changes) => SessionStreamFrame::Changes { changes },
+        FrameRead::Behind(head_cursor) => SessionStreamFrame::Behind { head_cursor },
     }
 }
 

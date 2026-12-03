@@ -30,6 +30,12 @@ use crate::windows::error_codes::win32_code;
 /// process. Unset where an outer job refused it.
 static DAEMON_JOB: OnceLock<OwnedHandle> = OnceLock::new();
 
+/// One shell's own job, which ends the shell's whole tree as its handle closes.
+pub(crate) struct ShellJob {
+    /// The job's one handle.
+    _job: OwnedHandle,
+}
+
 /// Makes a nameless job that ends every process in it once its last handle closes and lets a child
 /// started with `CREATE_BREAKAWAY_FROM_JOB` leave it, and assigns the daemon's own process to it;
 /// a job the daemon already runs in becomes the new one's parent, and one that refuses a nested
@@ -66,12 +72,6 @@ pub(crate) fn contain_daemon_descendants() -> io::Result<()> {
         std::mem::forget(job);
     }
     Ok(())
-}
-
-/// One shell's own job, which ends the shell's whole tree as its handle closes.
-pub(crate) struct ShellJob {
-    /// The job's one handle.
-    _job: OwnedHandle,
 }
 
 /// Puts the just-started `shell` mode `pid` in a job of its own, nested in the daemon's, that lets
@@ -122,7 +122,8 @@ pub(crate) fn job_has_active_processes(job: BorrowedHandle<'_>) -> io::Result<bo
     Ok(accounting.ActiveProcesses != 0)
 }
 
-/// Makes a nameless job with `limit_flags`, which name its kill on close. Fails with the system's error.
+/// Makes a nameless job with `limit_flags`, which name its kill on close. Fails with the
+/// system's error.
 pub(crate) fn create_kill_on_close_job(limit_flags: JOB_OBJECT_LIMIT) -> io::Result<OwnedHandle> {
     // SAFETY: both arguments may be null, for default security and no name; the call answers a new
     // handle or null.

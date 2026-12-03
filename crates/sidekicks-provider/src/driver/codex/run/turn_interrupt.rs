@@ -24,6 +24,18 @@ pub(crate) enum CodexTurnInterrupt {
     AlreadyEnded,
 }
 
+/// How a conversation's newest turn stood when its running turn's interrupt was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodexRunningTurnInterrupt {
+    /// No message has reached the conversation yet, so nothing was sent.
+    NoTurn,
+    /// Nothing was sent: the newest turn was not running, or was the turn left alone. Holds the
+    /// status it was listed with, `None` for a status Codex added.
+    Untouched(Option<CodexTurnStatus>),
+    /// The newest turn was running, and Codex answered its interrupt so.
+    Running(CodexTurnInterrupt),
+}
+
 /// Asks Codex to stop the turn `turn_id` of the conversation `thread_id`, answering whether it
 /// stopped it or the turn had already ended. A turn that is not the one running fails, as every
 /// other failure of the request does.
@@ -50,18 +62,6 @@ pub(crate) async fn interrupt_codex_turn(
         }
         Err(error) => Err(error),
     }
-}
-
-/// How a conversation's newest turn stood when its running turn's interrupt was asked for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CodexRunningTurnInterrupt {
-    /// No message has reached the conversation yet, so nothing was sent.
-    NoTurn,
-    /// Nothing was sent: the newest turn was not running, or was the turn left alone. Holds the
-    /// status it was listed with, `None` for a status Codex added.
-    Untouched(Option<CodexTurnStatus>),
-    /// The newest turn was running, and Codex answered its interrupt so.
-    Running(CodexTurnInterrupt),
 }
 
 /// Interrupts the running turn of the conversation `thread_id`, read as its newest turn, unless

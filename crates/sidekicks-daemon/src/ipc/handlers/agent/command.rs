@@ -54,53 +54,6 @@ pub(crate) struct CommandMethodSources {
     pub(crate) read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
 }
 
-impl CommandMethodSources {
-    // The provider `session_id` runs on and its driver; refused `session.notFound` for a session
-    // this daemon holds no binding for, and `provider.notFound` for a provider no driver answers.
-    async fn session_driver(
-        &self,
-        session_id: SessionId,
-    ) -> Result<(ProviderId, Arc<dyn ProviderDriver>), HandlerError> {
-        let (provider, _, driver) = read_session_driver::<SessionReadError>(
-            &self.pool,
-            &self.providers,
-            self.read_damaged_from_sequence.as_ref(),
-            session_id,
-        )
-        .await?;
-        Ok((provider, driver))
-    }
-
-    // The provider's own id for the helper `child_handle` of `run_id` in `session_id`; refused
-    // `agent.childRun.notFound` for a handle that names no helper of that run, and
-    // `agent.command.notInForeground` for one that has finished.
-    async fn live_helper(
-        &self,
-        session_id: SessionId,
-        run_id: RunId,
-        child_handle: &ChildHandle,
-    ) -> Result<SubagentId, HandlerError> {
-        let read_handle = child_handle.clone();
-        let child = self
-            .pool
-            .read(
-                ReadLength::Short,
-                move |reader| -> Result<Option<ResolvedChild>, SessionReadError> {
-                    Ok(resolve_child(reader, &session_id, &read_handle)?)
-                },
-            )
-            .await?
-            .filter(|child| child.parent_run_id == run_id)
-            .ok_or_else(|| ChildRunControlError::ChildNotFound {
-                child_handle: child_handle.clone(),
-            })?;
-        if child.state.is_terminal() {
-            return Err(helper_not_in_foreground(run_id, child_handle).into());
-        }
-        Ok(child.node.subagent_id)
-    }
-}
-
 /// Why a command method's read of its session failed.
 #[derive(Debug, thiserror::Error)]
 enum SessionReadError {
@@ -116,17 +69,6 @@ enum SessionReadError {
     /// A helper's node or its own run could not be read.
     #[error(transparent)]
     Tree(#[from] AgentTreeReadError),
-}
-
-impl From<SessionReadError> for HandlerError {
-    fn from(error: SessionReadError) -> Self {
-        match error {
-            SessionReadError::Refused(refusal) => Self::Refused(refusal),
-            failure @ (SessionReadError::Read(_)
-            | SessionReadError::Pool(_)
-            | SessionReadError::Tree(_)) => Self::Internal(Box::new(failure)),
-        }
-    }
 }
 
 /// Registers `agent.command.subscribe`, `.stop`, `.background` and `.write` over `sources`; a
@@ -240,6 +182,64 @@ pub(crate) fn register_command_methods(
         }
         .boxed()
     })
+}
+
+impl From<SessionReadError> for HandlerError {
+    fn from(error: SessionReadError) -> Self {
+        match error {
+            SessionReadError::Refused(refusal) => Self::Refused(refusal),
+            failure @ (SessionReadError::Read(_)
+            | SessionReadError::Pool(_)
+            | SessionReadError::Tree(_)) => Self::Internal(Box::new(failure)),
+        }
+    }
+}
+
+impl CommandMethodSources {
+    // The provider `session_id` runs on and its driver; refused `session.notFound` for a session
+    // this daemon holds no binding for, and `provider.notFound` for a provider no driver answers.
+    async fn session_driver(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(ProviderId, Arc<dyn ProviderDriver>), HandlerError> {
+        let (provider, _, driver) = read_session_driver::<SessionReadError>(
+            &self.pool,
+            &self.providers,
+            self.read_damaged_from_sequence.as_ref(),
+            session_id,
+        )
+        .await?;
+        Ok((provider, driver))
+    }
+
+    // The provider's own id for the helper `child_handle` of `run_id` in `session_id`; refused
+    // `agent.childRun.notFound` for a handle that names no helper of that run, and
+    // `agent.command.notInForeground` for one that has finished.
+    async fn live_helper(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        child_handle: &ChildHandle,
+    ) -> Result<SubagentId, HandlerError> {
+        let read_handle = child_handle.clone();
+        let child = self
+            .pool
+            .read(
+                ReadLength::Short,
+                move |reader| -> Result<Option<ResolvedChild>, SessionReadError> {
+                    Ok(resolve_child(reader, &session_id, &read_handle)?)
+                },
+            )
+            .await?
+            .filter(|child| child.parent_run_id == run_id)
+            .ok_or_else(|| ChildRunControlError::ChildNotFound {
+                child_handle: child_handle.clone(),
+            })?;
+        if child.state.is_terminal() {
+            return Err(helper_not_in_foreground(run_id, child_handle).into());
+        }
+        Ok(child.node.subagent_id)
+    }
 }
 
 // Refuses a session this daemon holds no row for.

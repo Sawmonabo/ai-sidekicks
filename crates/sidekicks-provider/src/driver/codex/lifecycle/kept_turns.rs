@@ -63,6 +63,16 @@ pub(super) enum KeptTurnInterrupt {
     },
 }
 
+/// A connection on one running service the home's records keep.
+pub(crate) struct KeptConnection {
+    /// The service's process's id.
+    pub(crate) process_id: u32,
+    /// The connection: the daemon's own, or one of its own on a service it only joins.
+    pub(crate) connection: Arc<CodexAppServerConnection>,
+    /// The notifications of a connection of its own, in arrival order; `None` on the daemon's own.
+    pub(crate) frames: Option<mpsc::UnboundedReceiver<CodexDetachedFrame>>,
+}
+
 impl CodexDriver {
     /// Ends each turn `params` names on the service of the home that holds the session's
     /// conversation, on a task of the driver's that `params.stop` ends where it stands. Answers
@@ -90,115 +100,6 @@ impl CodexDriver {
         // interrupted run on.
         is_held.await.unwrap_or_default();
         ending
-    }
-}
-
-// Ends `params`' turns holding the session's slot, which tells `held` once taken, for at most
-// [`CODEX_DETACHED_INTERRUPT_DEADLINE`] from the claim, the join included; the slot is let go with
-// no close, so a resume that waited behind it goes on.
-async fn end_turns_holding_session(
-    slots: &CodexSessionSlots,
-    registry: &CodexServiceRegistry,
-    params: EndKeptTurnsParams,
-    held: oneshot::Sender<()>,
-) {
-    let _claim = slots.claim_closing(params.session_id).await;
-    // The entry no longer waits only once its caller left; the work goes on.
-    let _unheard = held.send(());
-    let deadline = Instant::now() + CODEX_DETACHED_INTERRUPT_DEADLINE;
-    let Some((service, connections)) = connect_kept_service(registry, &params, deadline).await
-    else {
-        return;
-    };
-    let (service, connections) = (&service, &connections);
-    let session_id = params.session_id;
-    let conversation = params.conversation.as_str();
-    join_all(params.runs.iter().flat_map(|run| {
-        // A helper's id is its own conversation's.
-        let thread_id = run
-            .subagent_id
-            .as_ref()
-            .map_or(conversation, SubagentId::as_str);
-        run.turn_ids.iter().map(move |turn_id| async move {
-            let mut ended = Ok(KeptTurnInterrupt::ThreadGone);
-            // A service that holds the conversation no longer leaves it to the next one.
-            for kept in connections {
-                ended = end_kept_turn(
-                    &kept.connection,
-                    thread_id,
-                    turn_id.as_str(),
-                    run.is_for_stop,
-                    deadline,
-                )
-                .await;
-                ended = read_end_after_close(service, kept.process_id, ended, deadline).await;
-                if !matches!(ended, Ok(KeptTurnInterrupt::ThreadGone)) {
-                    break;
-                }
-            }
-            log_kept_turn_end(session_id, thread_id, turn_id.as_str(), ended);
-        })
-    }))
-    .await;
-}
-
-/// A connection on one running service the home's records keep.
-pub(crate) struct KeptConnection {
-    /// The service's process's id.
-    pub(crate) process_id: u32,
-    /// The connection: the daemon's own, or one of its own on a service it only joins.
-    pub(crate) connection: Arc<CodexAppServerConnection>,
-    /// The notifications of a connection of its own, in arrival order; `None` on the daemon's own.
-    pub(crate) frames: Option<mpsc::UnboundedReceiver<CodexDetachedFrame>>,
-}
-
-// The service of the home that holds the session's conversation and a connection on each running
-// service its records keep, by `deadline`, as [`join_kept_service`] joins them; `None` where none
-// is joined, and where a service could not be found or reached in time while it still runs, which
-// is logged.
-async fn connect_kept_service(
-    registry: &CodexServiceRegistry,
-    params: &EndKeptTurnsParams,
-    deadline: Instant,
-) -> Option<(Arc<CodexService>, Vec<KeptConnection>)> {
-    let joined = async {
-        let service = registry
-            .service_for_conversation(
-                &params.provider_account_id,
-                CodexConversationHome::read(&params.runtime_metadata),
-            )
-            .await
-            .map_err(CodexError::Driver)?;
-        let mut connections = join_kept_service(&service, deadline).await?;
-        // Their notifications have no reader: the work only interrupts.
-        for kept in &mut connections {
-            kept.frames = None;
-        }
-        Ok((!connections.is_empty()).then_some((service, connections)))
-    };
-    let joined = tokio::time::timeout_at(deadline, joined)
-        .await
-        .unwrap_or_else(|_elapsed| {
-            Err(CodexError::Transport {
-                detail: format!(
-                    "The Codex service was not reached within {} seconds.",
-                    CODEX_DETACHED_INTERRUPT_DEADLINE.as_secs()
-                ),
-                cause: None,
-            })
-        });
-    match joined {
-        Ok(joined) => joined,
-        Err(error) => {
-            tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                session_id = %params.session_id,
-                conversation = params.conversation,
-                "the codex service running the turns a restart kept could not be joined; they run \
-                 on"
-            );
-            None
-        }
     }
 }
 
@@ -259,6 +160,168 @@ pub(crate) async fn join_kept_service(
     }
 }
 
+/// A kept turn's end `ended` on the service whose process is `process_id`, read again where its
+/// connection closed before Codex answered: the turn ended with its service once that process has
+/// ended, read from the home's records by `deadline`; any other end, and a close while the service
+/// still runs, stands as it was.
+pub(super) async fn read_end_after_close(
+    service: &CodexService,
+    process_id: u32,
+    ended: Result<KeptTurnInterrupt, CodexError>,
+    deadline: Instant,
+) -> Result<KeptTurnInterrupt, CodexError> {
+    match ended {
+        Err(
+            error @ (CodexError::Transport { .. }
+            | CodexError::Unanswered {
+                cause: CodexUnansweredCause::ConnectionClosed { .. },
+                ..
+            }),
+        ) => {
+            if has_kept_service_ended(service, process_id, deadline).await {
+                return Ok(KeptTurnInterrupt::EndedWithService);
+            }
+            Err(error)
+        }
+        ended => ended,
+    }
+}
+
+/// Ends the kept turn `turn_id` of the conversation `thread_id` over `connection` by `deadline`,
+/// the interrupt and its follow included; a refusal for a run stopping, `is_for_stop`, is followed
+/// once. Fails as a request does, and with `CodexError::Unanswered` at the deadline, which names
+/// [`CODEX_DETACHED_INTERRUPT_DEADLINE`] as its bound.
+pub(super) async fn end_kept_turn(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+    turn_id: &str,
+    is_for_stop: bool,
+    deadline: Instant,
+) -> Result<KeptTurnInterrupt, CodexError> {
+    tokio::time::timeout_at(deadline, async {
+        let answer =
+            read_kept_turn_interrupt(interrupt_codex_turn(connection, thread_id, turn_id).await)?;
+        match answer {
+            KeptTurnInterrupt::Refused { message } if is_for_stop => {
+                follow_refused_interrupt(connection, thread_id, turn_id, message).await
+            }
+            KeptTurnInterrupt::Stopped
+            | KeptTurnInterrupt::AlreadyEnded
+            | KeptTurnInterrupt::ThreadGone
+            | KeptTurnInterrupt::EndedWithService
+            | KeptTurnInterrupt::Refused { .. } => Ok(answer),
+        }
+    })
+    .await
+    .unwrap_or_else(|_elapsed| {
+        Err(CodexError::Unanswered {
+            method: TURN_INTERRUPT_METHOD.to_owned(),
+            cause: CodexUnansweredCause::Deadline {
+                timeout: CODEX_DETACHED_INTERRUPT_DEADLINE,
+            },
+        })
+    })
+}
+
+// Ends `params`' turns holding the session's slot, which tells `held` once taken, for at most
+// [`CODEX_DETACHED_INTERRUPT_DEADLINE`] from the claim, the join included; the slot is let go with
+// no close, so a resume that waited behind it goes on.
+async fn end_turns_holding_session(
+    slots: &CodexSessionSlots,
+    registry: &CodexServiceRegistry,
+    params: EndKeptTurnsParams,
+    held: oneshot::Sender<()>,
+) {
+    let _claim = slots.claim_closing(params.session_id).await;
+    // The entry no longer waits only once its caller left; the work goes on.
+    let _unheard = held.send(());
+    let deadline = Instant::now() + CODEX_DETACHED_INTERRUPT_DEADLINE;
+    let Some((service, connections)) = connect_kept_service(registry, &params, deadline).await
+    else {
+        return;
+    };
+    let (service, connections) = (&service, &connections);
+    let session_id = params.session_id;
+    let conversation = params.conversation.as_str();
+    join_all(params.runs.iter().flat_map(|run| {
+        // A helper's id is its own conversation's.
+        let thread_id = run
+            .subagent_id
+            .as_ref()
+            .map_or(conversation, SubagentId::as_str);
+        run.turn_ids.iter().map(move |turn_id| async move {
+            let mut ended = Ok(KeptTurnInterrupt::ThreadGone);
+            // A service that holds the conversation no longer leaves it to the next one.
+            for kept in connections {
+                ended = end_kept_turn(
+                    &kept.connection,
+                    thread_id,
+                    turn_id.as_str(),
+                    run.is_for_stop,
+                    deadline,
+                )
+                .await;
+                ended = read_end_after_close(service, kept.process_id, ended, deadline).await;
+                if !matches!(ended, Ok(KeptTurnInterrupt::ThreadGone)) {
+                    break;
+                }
+            }
+            log_kept_turn_end(session_id, thread_id, turn_id.as_str(), ended);
+        })
+    }))
+    .await;
+}
+
+// The service of the home that holds the session's conversation and a connection on each running
+// service its records keep, by `deadline`, as [`join_kept_service`] joins them; `None` where none
+// is joined, and where a service could not be found or reached in time while it still runs, which
+// is logged.
+async fn connect_kept_service(
+    registry: &CodexServiceRegistry,
+    params: &EndKeptTurnsParams,
+    deadline: Instant,
+) -> Option<(Arc<CodexService>, Vec<KeptConnection>)> {
+    let joined = async {
+        let service = registry
+            .service_for_conversation(
+                &params.provider_account_id,
+                CodexConversationHome::read(&params.runtime_metadata),
+            )
+            .await
+            .map_err(CodexError::Driver)?;
+        let mut connections = join_kept_service(&service, deadline).await?;
+        // Their notifications have no reader: the work only interrupts.
+        for kept in &mut connections {
+            kept.frames = None;
+        }
+        Ok((!connections.is_empty()).then_some((service, connections)))
+    };
+    let joined = tokio::time::timeout_at(deadline, joined)
+        .await
+        .unwrap_or_else(|_elapsed| {
+            Err(CodexError::Transport {
+                detail: format!(
+                    "The Codex service was not reached within {} seconds.",
+                    CODEX_DETACHED_INTERRUPT_DEADLINE.as_secs()
+                ),
+                cause: None,
+            })
+        });
+    match joined {
+        Ok(joined) => joined,
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                session_id = %params.session_id,
+                conversation = params.conversation,
+                "the codex service running the turns a restart kept could not be joined; they run \
+                 on"
+            );
+            None
+        }
+    }
+}
+
 // A connection of its own on the running service `kept`, by `deadline`, with where its
 // notifications arrive; `None` where it never answered on a socket, none listens where its record
 // says, or the join was cut while its process ended. Fails as the probe or a join cut while the
@@ -303,33 +366,6 @@ async fn join_one_kept_service(
     }
 }
 
-/// A kept turn's end `ended` on the service whose process is `process_id`, read again where its
-/// connection closed before Codex answered: the turn ended with its service once that process has
-/// ended, read from the home's records by `deadline`; any other end, and a close while the service
-/// still runs, stands as it was.
-pub(super) async fn read_end_after_close(
-    service: &CodexService,
-    process_id: u32,
-    ended: Result<KeptTurnInterrupt, CodexError>,
-    deadline: Instant,
-) -> Result<KeptTurnInterrupt, CodexError> {
-    match ended {
-        Err(
-            error @ (CodexError::Transport { .. }
-            | CodexError::Unanswered {
-                cause: CodexUnansweredCause::ConnectionClosed { .. },
-                ..
-            }),
-        ) => {
-            if has_kept_service_ended(service, process_id, deadline).await {
-                return Ok(KeptTurnInterrupt::EndedWithService);
-            }
-            Err(error)
-        }
-        ended => ended,
-    }
-}
-
 // Whether the service whose process is `process_id` on `service`'s home has ended, read again
 // from the home's records by `deadline`; `false` where it still runs, and where the read failed,
 // which is logged, or ran past `deadline`.
@@ -353,42 +389,6 @@ async fn has_kept_service_ended(
         }
         Err(_elapsed) => false,
     }
-}
-
-/// Ends the kept turn `turn_id` of the conversation `thread_id` over `connection` by `deadline`,
-/// the interrupt and its follow included; a refusal for a run stopping, `is_for_stop`, is followed
-/// once. Fails as a request does, and with `CodexError::Unanswered` at the deadline, which names
-/// [`CODEX_DETACHED_INTERRUPT_DEADLINE`] as its bound.
-pub(super) async fn end_kept_turn(
-    connection: &CodexAppServerConnection,
-    thread_id: &str,
-    turn_id: &str,
-    is_for_stop: bool,
-    deadline: Instant,
-) -> Result<KeptTurnInterrupt, CodexError> {
-    tokio::time::timeout_at(deadline, async {
-        let answer =
-            read_kept_turn_interrupt(interrupt_codex_turn(connection, thread_id, turn_id).await)?;
-        match answer {
-            KeptTurnInterrupt::Refused { message } if is_for_stop => {
-                follow_refused_interrupt(connection, thread_id, turn_id, message).await
-            }
-            KeptTurnInterrupt::Stopped
-            | KeptTurnInterrupt::AlreadyEnded
-            | KeptTurnInterrupt::ThreadGone
-            | KeptTurnInterrupt::EndedWithService
-            | KeptTurnInterrupt::Refused { .. } => Ok(answer),
-        }
-    })
-    .await
-    .unwrap_or_else(|_elapsed| {
-        Err(CodexError::Unanswered {
-            method: TURN_INTERRUPT_METHOD.to_owned(),
-            cause: CodexUnansweredCause::Deadline {
-                timeout: CODEX_DETACHED_INTERRUPT_DEADLINE,
-            },
-        })
-    })
 }
 
 // Follows a refused interrupt of a stopping run's turn once: the conversation's running turn under

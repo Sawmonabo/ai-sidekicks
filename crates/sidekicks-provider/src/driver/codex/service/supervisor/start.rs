@@ -6,12 +6,6 @@
 //! one on the person's own Codex folder, are the daemon's own children, dialed once they listen,
 //! with no relay; the terminal service on that folder starts as `terminal` says.
 
-mod account;
-pub(crate) mod kept_records;
-pub(super) mod lasting_launch;
-mod terminal;
-mod unreadable_record;
-
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -73,6 +67,12 @@ use crate::spawned_version::{
     ResolvedProviderExecutable, SpawnedProviderVersionReading, parse_cli_version_report,
 };
 
+mod account;
+pub(crate) mod kept_records;
+pub(super) mod lasting_launch;
+mod terminal;
+mod unreadable_record;
+
 /// The folder under the daemon's data folder every Codex service the daemon starts runs in, empty,
 /// since Codex takes its process folder as the project when a request names none.
 const CODEX_SERVICE_WORKING_FOLDER: &str = "codex-service";
@@ -99,25 +99,6 @@ pub(crate) enum CodexServiceProcess {
         /// Its record's file.
         record_file: LastingServiceRecordFile,
     },
-}
-
-impl CodexServiceProcess {
-    /// The process's exit, `None` for a lasting service a former daemon started, whose end reads
-    /// from its connection's end.
-    pub(super) fn exited(&self) -> Option<CodexServiceExit> {
-        match self {
-            Self::Managed(managed) => Some(managed.exited()),
-            Self::Lasting { service, .. } => service.exited(),
-        }
-    }
-
-    /// The process's id, when the system gave one.
-    pub(super) fn process_id(&self) -> Option<u32> {
-        match self {
-            Self::Managed(managed) => managed.process_id(),
-            Self::Lasting { service, .. } => Some(service.record().id()),
-        }
-    }
 }
 
 /// A service a start brought up: what it found the service to be, the process it holds, its
@@ -154,6 +135,23 @@ pub(super) struct StartFailure {
     pub(super) earlier_record_file: Option<Box<EarlierRecordFile>>,
 }
 
+// The members of a `thread/loaded/list` page the read reads.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoadedThreadsPage {
+    data: Vec<Box<RawValue>>,
+    next_cursor: Option<String>,
+}
+
+/// A launch of the native Codex program, with the command it runs, which a command run beside a
+/// service takes too.
+pub(crate) struct CodexNativeLaunch {
+    /// The launch.
+    pub(crate) launch: CodexProcessLaunch,
+    /// The native program and the arguments its start puts before the caller's.
+    pub(crate) command: CodexNativeCommand,
+}
+
 impl From<CodexError> for StartFailure {
     fn from(error: CodexError) -> Self {
         Self {
@@ -164,12 +162,23 @@ impl From<CodexError> for StartFailure {
     }
 }
 
-// The members of a `thread/loaded/list` page the read reads.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LoadedThreadsPage {
-    data: Vec<Box<RawValue>>,
-    next_cursor: Option<String>,
+impl CodexServiceProcess {
+    /// The process's exit, `None` for a lasting service a former daemon started, whose end reads
+    /// from its connection's end.
+    pub(super) fn exited(&self) -> Option<CodexServiceExit> {
+        match self {
+            Self::Managed(managed) => Some(managed.exited()),
+            Self::Lasting { service, .. } => service.exited(),
+        }
+    }
+
+    /// The process's id, when the system gave one.
+    pub(super) fn process_id(&self) -> Option<u32> {
+        match self {
+            Self::Managed(managed) => managed.process_id(),
+            Self::Lasting { service, .. } => Some(service.record().id()),
+        }
+    }
 }
 
 /// Starts or joins `service` under the start ticket `launch`; `cancel` stands the start down.
@@ -620,15 +629,6 @@ async fn compose_launch(
     launch.environment.extend(switches.environment);
     service.set_native_command(Some(command));
     Ok((launch, switches.launch))
-}
-
-/// A launch of the native Codex program, with the command it runs, which a command run beside a
-/// service takes too.
-pub(crate) struct CodexNativeLaunch {
-    /// The launch.
-    pub(crate) launch: CodexProcessLaunch,
-    /// The native program and the arguments its start puts before the caller's.
-    pub(crate) command: CodexNativeCommand,
 }
 
 /// The launch of `executable`'s native Codex program, never the npm launcher, with `arguments`

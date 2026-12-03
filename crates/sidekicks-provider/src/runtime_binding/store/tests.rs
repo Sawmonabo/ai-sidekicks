@@ -99,13 +99,13 @@ async fn an_update_records_the_left_conversation_in_its_own_write() {
     );
 }
 
-// Text a stored value holds that no read's error may repeat, put where a case says `{marker}`.
-const STORED_MARKER: &str = "stored-marker-text";
-
 // Fails when a stored column that does not read passes, or when the error, through every cause,
 // repeats what the column holds, which a parser's message quotes.
 #[tokio::test]
 async fn a_stored_column_that_does_not_read_fails_the_read_without_its_value() {
+    // Text a stored value holds that no read's error may repeat, put where a case says `{marker}`.
+    const STORED_MARKER: &str = "stored-marker-text";
+
     let database = TestDatabase::new(schema_parts());
     let store = open_store(&database).await;
     let binding = create(&store, spawn_config_on(test_provider_account_id())).await;
@@ -151,7 +151,8 @@ async fn a_stored_column_that_does_not_read_fails_the_read_without_its_value() {
 
         connection
             .execute(
-                "UPDATE runtime_bindings SET spawn_config = ?1, runtime_metadata = ?2 WHERE id = ?3",
+                "UPDATE runtime_bindings SET spawn_config = ?1, runtime_metadata = ?2 \
+                 WHERE id = ?3",
                 (&spawn_config, &runtime_metadata, binding.id.as_str()),
             )
             .expect("the original columns are restored");

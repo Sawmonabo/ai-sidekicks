@@ -65,6 +65,19 @@ pub(crate) struct CodexConversationRewind {
     tasks: TaskTracker,
 }
 
+/// What a cut sent inside the session's claim came to.
+enum CodexCut {
+    /// `thread/revert` answered; `false` where the session moved to another conversation first.
+    Sent {
+        /// Whether the cut was sent on the session's conversation.
+        is_cut: bool,
+    },
+    /// Codex holds no turn with the message: a cut it already made took it.
+    AlreadyMade,
+    /// Nothing Codex lists names a turn to cut before.
+    NoTurn,
+}
+
 impl CodexConversationRewind {
     /// A rewind claiming each session's slot through `slots`, after the config forks in flight,
     /// holding the session's turn starts through `run_start`, and cutting an oversized turn as a
@@ -272,17 +285,87 @@ impl CodexConversationRewind {
     }
 }
 
-/// What a cut sent inside the session's claim came to.
-enum CodexCut {
-    /// `thread/revert` answered; `false` where the session moved to another conversation first.
-    Sent {
-        /// Whether the cut was sent on the session's conversation.
-        is_cut: bool,
-    },
-    /// Codex holds no turn with the message: a cut it already made took it.
-    AlreadyMade,
-    /// Nothing Codex lists names a turn to cut before.
-    NoTurn,
+/// What the session recorded of the turn `message_id` started, read on the session's task.
+pub(crate) fn read_codex_message_turn(
+    record: &CodexSessionRecord,
+    message_id: &str,
+) -> CodexMessageTurn {
+    CodexMessageTurn {
+        connection: record.service.connection(),
+        thread_id: record.thread_id.clone(),
+        turn_id: record
+            .turn_id_by_client_message_id
+            .get(message_id)
+            .filter(|turn_id| record.turn_boundaries.contains(turn_id))
+            .cloned(),
+        is_cut: record.cut_client_message_ids.contains(message_id),
+    }
+}
+
+/// Records the turn of the person's message `message_id` that `thread_id`'s history listed, on
+/// the session's task; a session that moved to another conversation meanwhile records none.
+pub(crate) fn record_codex_message_turn(
+    record: &mut CodexSessionRecord,
+    thread_id: &str,
+    message_id: String,
+    turn_id: String,
+) {
+    if record.thread_id == thread_id {
+        record
+            .turn_id_by_client_message_id
+            .insert(message_id, turn_id);
+    }
+}
+
+/// Brings the record to a cut of `thread_id` before the person's message `message_id` that Codex
+/// already made, on the session's task: its turns become `listed_turn_ids`, oldest first, as Codex
+/// lists them, and the message and every message of a turn no longer kept read cut away. A
+/// session that moved to another conversation meanwhile adopts nothing.
+pub(crate) fn adopt_codex_cut(
+    record: &mut CodexSessionRecord,
+    thread_id: &str,
+    listed_turn_ids: Vec<String>,
+    message_id: String,
+) {
+    if record.thread_id != thread_id {
+        return;
+    }
+    record.turn_boundaries = listed_turn_ids;
+    forget_cut_turns(record);
+    record.cut_client_message_ids.insert(message_id);
+}
+
+/// Cuts the conversation back to before `turn_id` on the session's task and drops the turns and
+/// messages the cut removed; `false`, with nothing sent, once the session moved off `thread_id`.
+/// Fails as `thread/revert` fails, the record then left as it was.
+pub(crate) async fn revert_codex_turns(
+    record: &mut CodexSessionRecord,
+    thread_id: &str,
+    turn_id: &str,
+) -> Result<bool, CodexError> {
+    if record.thread_id != thread_id {
+        return Ok(false);
+    }
+    record
+        .service
+        .connection()?
+        .request(
+            THREAD_REVERT_METHOD,
+            &ThreadRevertParams {
+                thread_id: thread_id.to_owned(),
+                before_turn_id: turn_id.to_owned(),
+            },
+        )
+        .await?;
+    if let Some(cut) = record
+        .turn_boundaries
+        .iter()
+        .position(|boundary| boundary == turn_id)
+    {
+        record.turn_boundaries.truncate(cut);
+    }
+    forget_cut_turns(record);
+    Ok(true)
 }
 
 // Sends the cut before `turn_id` of `thread_id` on the session's task.
@@ -410,89 +493,6 @@ async fn stop_running_turns(inbound: &CodexSessionInboundSender) -> Result<bool,
     })
     .await?;
     Ok(has_stopped && after.live_turn_runs.is_empty())
-}
-
-/// What the session recorded of the turn `message_id` started, read on the session's task.
-pub(crate) fn read_codex_message_turn(
-    record: &CodexSessionRecord,
-    message_id: &str,
-) -> CodexMessageTurn {
-    CodexMessageTurn {
-        connection: record.service.connection(),
-        thread_id: record.thread_id.clone(),
-        turn_id: record
-            .turn_id_by_client_message_id
-            .get(message_id)
-            .filter(|turn_id| record.turn_boundaries.contains(turn_id))
-            .cloned(),
-        is_cut: record.cut_client_message_ids.contains(message_id),
-    }
-}
-
-/// Records the turn of the person's message `message_id` that `thread_id`'s history listed, on
-/// the session's task; a session that moved to another conversation meanwhile records none.
-pub(crate) fn record_codex_message_turn(
-    record: &mut CodexSessionRecord,
-    thread_id: &str,
-    message_id: String,
-    turn_id: String,
-) {
-    if record.thread_id == thread_id {
-        record
-            .turn_id_by_client_message_id
-            .insert(message_id, turn_id);
-    }
-}
-
-/// Brings the record to a cut of `thread_id` before the person's message `message_id` that Codex
-/// already made, on the session's task: its turns become `listed_turn_ids`, oldest first, as Codex
-/// lists them, and the message and every message of a turn no longer kept read cut away. A
-/// session that moved to another conversation meanwhile adopts nothing.
-pub(crate) fn adopt_codex_cut(
-    record: &mut CodexSessionRecord,
-    thread_id: &str,
-    listed_turn_ids: Vec<String>,
-    message_id: String,
-) {
-    if record.thread_id != thread_id {
-        return;
-    }
-    record.turn_boundaries = listed_turn_ids;
-    forget_cut_turns(record);
-    record.cut_client_message_ids.insert(message_id);
-}
-
-/// Cuts the conversation back to before `turn_id` on the session's task and drops the turns and
-/// messages the cut removed; `false`, with nothing sent, once the session moved off `thread_id`.
-/// Fails as `thread/revert` fails, the record then left as it was.
-pub(crate) async fn revert_codex_turns(
-    record: &mut CodexSessionRecord,
-    thread_id: &str,
-    turn_id: &str,
-) -> Result<bool, CodexError> {
-    if record.thread_id != thread_id {
-        return Ok(false);
-    }
-    record
-        .service
-        .connection()?
-        .request(
-            THREAD_REVERT_METHOD,
-            &ThreadRevertParams {
-                thread_id: thread_id.to_owned(),
-                before_turn_id: turn_id.to_owned(),
-            },
-        )
-        .await?;
-    if let Some(cut) = record
-        .turn_boundaries
-        .iter()
-        .position(|boundary| boundary == turn_id)
-    {
-        record.turn_boundaries.truncate(cut);
-    }
-    forget_cut_turns(record);
-    Ok(true)
 }
 
 // Moves each of the person's messages whose turn `turn_boundaries` no longer keeps from the

@@ -3,19 +3,6 @@
 //! status read of a pasted API key, on a service of its own apart from every home; and where its
 //! memory import reads and lands.
 
-pub(crate) mod api_key;
-pub(crate) mod auth_file;
-pub(super) mod helper_mode;
-mod limits;
-pub(crate) mod login;
-mod memory;
-mod sign_in;
-mod sign_out;
-pub(crate) mod switch;
-pub(crate) mod token_refresh;
-mod token_status;
-mod window_start;
-
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
@@ -55,6 +42,19 @@ use crate::driver::contract::account::{
 use crate::driver::contract::error::DriverError;
 use crate::runtime_binding::writer::RuntimeBindingWriter;
 
+pub(crate) mod api_key;
+pub(crate) mod auth_file;
+pub(super) mod helper_mode;
+mod limits;
+pub(crate) mod login;
+mod memory;
+mod sign_in;
+mod sign_out;
+pub(crate) mod switch;
+pub(crate) mod token_refresh;
+mod token_status;
+mod window_start;
+
 /// The switch every Codex process of an account home carries, which keeps its sign-in in the
 /// home's own `auth.json`.
 pub(crate) const CODEX_FILE_CREDENTIAL_STORE: &str = "cli_auth_credentials_store=\"file\"";
@@ -85,6 +85,13 @@ pub(crate) struct CodexAccountLegs {
     account_home_lock: Arc<PortRegistration<Arc<AccountHomeLock>>>,
     // The renewals in flight, one per account, made at the first once the lock is registered.
     token_renewals: OnceLock<CodexRenewalFlights>,
+}
+
+/// The service an act on an account's home runs on: the one serving there, or a short-lived one
+/// started for the act, which its release ends.
+pub(super) struct HomeService {
+    service: Arc<CodexService>,
+    is_short_lived: bool,
 }
 
 impl CodexAccountLegs {
@@ -186,13 +193,6 @@ impl CodexAccountLegs {
             is_short_lived: true,
         }
     }
-}
-
-/// The service an act on an account's home runs on: the one serving there, or a short-lived one
-/// started for the act, which its release ends.
-pub(super) struct HomeService {
-    service: Arc<CodexService>,
-    is_short_lived: bool,
 }
 
 impl HomeService {

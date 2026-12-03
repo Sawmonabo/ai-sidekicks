@@ -59,63 +59,6 @@ const CODEX_FAST_TIER_NAME: &str = "Fast";
 /// One catalog model text: an id, a name, a tier id or an effort.
 type CatalogText = FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>;
 
-/// Whether the driver delivers `flag` at its own boundary; a flag added to the set is a compile
-/// error here until it is decided.
-///
-/// Each is delivered: resuming is a thread operation of its own; steering is `turn/steer`; typed
-/// requests are answered mid-turn; tool servers' tools are called, though not every server's can
-/// be listed; each tool call is a discrete item paired with its result; model and effort ride each
-/// turn's start; a turn takes a caller's output schema; a fork at an inclusive turn boundary rolls
-/// back, a build refusing the boundary failing the fork; the session moves onto a conversation
-/// forked from its own; a thread keeps a goal it sets and clears; the daemon's tools reach the
-/// model through the session's tool-server entry; peer agents are spawned, messaged and closed
-/// within a turn; an asked compaction announces itself as an unasked one does; the skill list is
-/// read and announces its changes; the service tier rides each thread and turn, which declare it
-/// back, each model's tiers read from the catalog. This transport carries no reasoning tokens, and
-/// moves nothing to the background: a command keeps running past an interrupt, and every helper is
-/// a thread of its own that holds no other.
-const fn is_codex_flag_declared(flag: DriverCapabilityFlag) -> bool {
-    match flag {
-        DriverCapabilityFlag::Resume
-        | DriverCapabilityFlag::Steer
-        | DriverCapabilityFlag::InteractiveRequests
-        | DriverCapabilityFlag::Mcp
-        | DriverCapabilityFlag::ToolCalls
-        | DriverCapabilityFlag::ModelMutation
-        | DriverCapabilityFlag::StructuredOutput
-        | DriverCapabilityFlag::Rollback
-        | DriverCapabilityFlag::SessionFork
-        | DriverCapabilityFlag::SessionGoals
-        | DriverCapabilityFlag::CallbackTools
-        | DriverCapabilityFlag::Subagents
-        | DriverCapabilityFlag::ContextCompaction
-        | DriverCapabilityFlag::ProviderCommands
-        | DriverCapabilityFlag::OutputSpeed => true,
-        DriverCapabilityFlag::ReasoningStream
-        | DriverCapabilityFlag::CommandBackground
-        | DriverCapabilityFlag::HelperBackground => false,
-    }
-}
-
-/// Reads the capabilities of the build `version` describes: probes that same build through
-/// `exchange`, reports each flag the probe withdrew, and composes the driver's flags, tools and
-/// the version it printed. Fails with [`DriverError::CapabilityProbe`] when the probe read fails.
-pub(crate) async fn read_codex_capabilities(
-    version: &SpawnedProviderVersionReading,
-    exchange: &mut impl CapabilityProbeExchange,
-) -> Result<GetCapabilitiesResult, DriverError> {
-    read_provider_capabilities(
-        &DESCRIPTOR,
-        &CAPABILITY_PROBE_RULES,
-        &DriverCapabilityFlags::from_fn(is_codex_flag_declared),
-        CODEX_CAPABILITY_CONTRACT_VERSION,
-        codex_tool_metadata(),
-        version,
-        exchange,
-    )
-    .await
-}
-
 /// One `model/list` result: its rows and the cursor of the next page, `null` on the last.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -143,16 +86,81 @@ pub(crate) struct CodexModelCatalogReader {
     pages_read: usize,
 }
 
-impl Default for CodexModelCatalogReader {
-    fn default() -> Self {
-        Self {
-            provider: DESCRIPTOR.provider_id(),
-            models: Vec::new(),
-            seen_ids: HashSet::new(),
-            seen_cursors: HashSet::new(),
-            pages_read: 0,
+/// Reads the capabilities of the build `version` describes: probes that same build through
+/// `exchange`, reports each flag the probe withdrew, and composes the driver's flags, tools and
+/// the version it printed. Fails with [`DriverError::CapabilityProbe`] when the probe read fails.
+pub(crate) async fn read_codex_capabilities(
+    version: &SpawnedProviderVersionReading,
+    exchange: &mut impl CapabilityProbeExchange,
+) -> Result<GetCapabilitiesResult, DriverError> {
+    read_provider_capabilities(
+        &DESCRIPTOR,
+        &CAPABILITY_PROBE_RULES,
+        &DriverCapabilityFlags::from_fn(is_codex_flag_declared),
+        CODEX_CAPABILITY_CONTRACT_VERSION,
+        codex_tool_metadata(),
+        version,
+        exchange,
+    )
+    .await
+}
+
+/// Reads Codex's whole model catalog, asking `request_page` for each `model/list` result's JSON,
+/// first with no cursor and then with each cursor a page answers, until a page answers none.
+/// Fails with the first page request's failure, or as [`CodexModelCatalogReader::read_page`]
+/// fails, at most 20 pages in; never answers a short catalog.
+pub(crate) async fn read_codex_model_catalog<Page, PageReply>(
+    mut request_page: Page,
+    diagnostics: &mut OnceReportedDiagnostics,
+) -> Result<Vec<ProviderModel>, DriverError>
+where
+    Page: FnMut(Option<String>) -> PageReply,
+    PageReply: Future<Output = Result<Box<RawValue>, DriverError>>,
+{
+    let mut reader = CodexModelCatalogReader::default();
+    let mut cursor = None;
+    loop {
+        let reply = request_page(cursor).await?;
+        cursor = reader.read_page(reply.get(), diagnostics)?;
+        if cursor.is_none() {
+            return Ok(reader.into_models());
         }
     }
+}
+
+/// Reads the whole model catalog of the service `connection` reaches, as
+/// [`read_codex_model_catalog`] does; a fault in a row is reported again on each read. Fails as
+/// that read does.
+pub(crate) async fn read_codex_service_model_catalog(
+    connection: &CodexAppServerConnection,
+) -> Result<Vec<ProviderModel>, DriverError> {
+    let mut diagnostics = OnceReportedDiagnostics::default();
+    read_codex_model_catalog(
+        |cursor| async move {
+            connection
+                .request(
+                    CODEX_MODEL_LIST_METHOD,
+                    &ModelListParams {
+                        cursor,
+                        include_hidden: None,
+                        limit: None,
+                    },
+                )
+                .await
+                .map_err(DriverError::from)
+        },
+        &mut diagnostics,
+    )
+    .await
+}
+
+/// `model`'s row in a Codex catalog, `None` for a model it does not list. `model/list` lists each
+/// model once, on its default row, and its effort levels and tiers hold on either window.
+pub(crate) fn find_codex_model_row<'catalog>(
+    catalog: &'catalog [ProviderModel],
+    model: &str,
+) -> Option<&'catalog ProviderModel> {
+    find_provider_model_row(catalog, model, false)
 }
 
 impl CodexModelCatalogReader {
@@ -381,65 +389,57 @@ impl CodexModelCatalogReader {
     }
 }
 
-// The non-empty string at `key` that a catalog text holds; `None` for anything else.
-fn read_catalog_text(source: &Map<String, Value>, key: &str) -> Option<CatalogText> {
-    read_non_empty_string(source, key).and_then(|text| CatalogText::new(text.to_owned()).ok())
-}
-
-/// Reads Codex's whole model catalog, asking `request_page` for each `model/list` result's JSON,
-/// first with no cursor and then with each cursor a page answers, until a page answers none.
-/// Fails with the first page request's failure, or as [`CodexModelCatalogReader::read_page`]
-/// fails, at most 20 pages in; never answers a short catalog.
-pub(crate) async fn read_codex_model_catalog<Page, PageReply>(
-    mut request_page: Page,
-    diagnostics: &mut OnceReportedDiagnostics,
-) -> Result<Vec<ProviderModel>, DriverError>
-where
-    Page: FnMut(Option<String>) -> PageReply,
-    PageReply: Future<Output = Result<Box<RawValue>, DriverError>>,
-{
-    let mut reader = CodexModelCatalogReader::default();
-    let mut cursor = None;
-    loop {
-        let reply = request_page(cursor).await?;
-        cursor = reader.read_page(reply.get(), diagnostics)?;
-        if cursor.is_none() {
-            return Ok(reader.into_models());
+impl Default for CodexModelCatalogReader {
+    fn default() -> Self {
+        Self {
+            provider: DESCRIPTOR.provider_id(),
+            models: Vec::new(),
+            seen_ids: HashSet::new(),
+            seen_cursors: HashSet::new(),
+            pages_read: 0,
         }
     }
 }
 
-/// Reads the whole model catalog of the service `connection` reaches, as
-/// [`read_codex_model_catalog`] does; a fault in a row is reported again on each read. Fails as
-/// that read does.
-pub(crate) async fn read_codex_service_model_catalog(
-    connection: &CodexAppServerConnection,
-) -> Result<Vec<ProviderModel>, DriverError> {
-    let mut diagnostics = OnceReportedDiagnostics::default();
-    read_codex_model_catalog(
-        |cursor| async move {
-            connection
-                .request(
-                    CODEX_MODEL_LIST_METHOD,
-                    &ModelListParams {
-                        cursor,
-                        include_hidden: None,
-                        limit: None,
-                    },
-                )
-                .await
-                .map_err(DriverError::from)
-        },
-        &mut diagnostics,
-    )
-    .await
+/// Whether the driver delivers `flag` at its own boundary; a flag added to the set is a compile
+/// error here until it is decided.
+///
+/// Each is delivered: resuming is a thread operation of its own; steering is `turn/steer`; typed
+/// requests are answered mid-turn; tool servers' tools are called, though not every server's can
+/// be listed; each tool call is a discrete item paired with its result; model and effort ride each
+/// turn's start; a turn takes a caller's output schema; a fork at an inclusive turn boundary rolls
+/// back, a build refusing the boundary failing the fork; the session moves onto a conversation
+/// forked from its own; a thread keeps a goal it sets and clears; the daemon's tools reach the
+/// model through the session's tool-server entry; peer agents are spawned, messaged and closed
+/// within a turn; an asked compaction announces itself as an unasked one does; the skill list is
+/// read and announces its changes; the service tier rides each thread and turn, which declare it
+/// back, each model's tiers read from the catalog. This transport carries no reasoning tokens, and
+/// moves nothing to the background: a command keeps running past an interrupt, and every helper is
+/// a thread of its own that holds no other.
+const fn is_codex_flag_declared(flag: DriverCapabilityFlag) -> bool {
+    match flag {
+        DriverCapabilityFlag::Resume
+        | DriverCapabilityFlag::Steer
+        | DriverCapabilityFlag::InteractiveRequests
+        | DriverCapabilityFlag::Mcp
+        | DriverCapabilityFlag::ToolCalls
+        | DriverCapabilityFlag::ModelMutation
+        | DriverCapabilityFlag::StructuredOutput
+        | DriverCapabilityFlag::Rollback
+        | DriverCapabilityFlag::SessionFork
+        | DriverCapabilityFlag::SessionGoals
+        | DriverCapabilityFlag::CallbackTools
+        | DriverCapabilityFlag::Subagents
+        | DriverCapabilityFlag::ContextCompaction
+        | DriverCapabilityFlag::ProviderCommands
+        | DriverCapabilityFlag::OutputSpeed => true,
+        DriverCapabilityFlag::ReasoningStream
+        | DriverCapabilityFlag::CommandBackground
+        | DriverCapabilityFlag::HelperBackground => false,
+    }
 }
 
-/// `model`'s row in a Codex catalog, `None` for a model it does not list. `model/list` lists each
-/// model once, on its default row, and its effort levels and tiers hold on either window.
-pub(crate) fn find_codex_model_row<'catalog>(
-    catalog: &'catalog [ProviderModel],
-    model: &str,
-) -> Option<&'catalog ProviderModel> {
-    find_provider_model_row(catalog, model, false)
+// The non-empty string at `key` that a catalog text holds; `None` for anything else.
+fn read_catalog_text(source: &Map<String, Value>, key: &str) -> Option<CatalogText> {
+    read_non_empty_string(source, key).and_then(|text| CatalogText::new(text.to_owned()).ok())
 }

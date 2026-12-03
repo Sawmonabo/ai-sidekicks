@@ -22,48 +22,6 @@ use crate::search::index::applier::SearchIndexApplier;
 use crate::search::index::outbox::{AppliedOutbox, OutboxReader};
 use crate::search::index::rebuild::{SearchIndexOpening, make_index_at, open_search_index};
 use crate::search::index::schema::add_titled_session;
-// A database of `session_count` titled sessions, beside an index whose newest commit records the
-// first session's outbox rows, opened as a start opens it; and the outbox's highest id. Past one
-// session the last is deleted, so the floor log holds an entry.
-async fn index_behind_its_database(
-    database: &TestDatabase,
-    services: &TestDaemonServices,
-    folder: &Path,
-    session_count: usize,
-) -> (Arc<LiveIndexShared>, OpenIndex, u64) {
-    let connection = database.opener()().expect("the test creates its database");
-    let committed_id = add_titled_session(&connection, "session-1");
-    for number in 2..=session_count {
-        add_titled_session(&connection, &format!("session-{number}"));
-    }
-    if session_count > 1 {
-        connection
-            .execute(
-                "DELETE FROM sessions WHERE id = ?",
-                [format!("session-{session_count}")],
-            )
-            .expect("the session is deleted");
-    }
-    let highest_id_given = OutboxReader::new(&connection)
-        .highest_id_given()
-        .expect("the outbox's highest id reads");
-    let index_folder = folder.join(SEARCH_INDEX_FOLDER_NAME);
-    make_index_at(&index_folder, committed_id);
-    let SearchIndexOpening::Opened(index) = open_search_index(index_folder, highest_id_given)
-        .await
-        .expect("the index opens")
-    else {
-        panic!("an index at an id the outbox gave serves");
-    };
-    let reads = Arc::clone(&services.reads);
-    let shared = LiveIndexShared::new(Arc::clone(&reads), Arc::clone(&services.scheduler));
-    let index: Arc<SearchIndex> = Arc::from(index);
-    let open = OpenIndex {
-        applier: Arc::new(SearchIndexApplier::new(Arc::clone(&index), reads)),
-        index,
-    };
-    (shared, open, highest_id_given)
-}
 
 // A restart finds the outbox rows of its index's newest commit still there, the run before it cut
 // off before its delete, and maybe rows its index never applied: the first are deleted, the others
@@ -107,74 +65,6 @@ async fn a_restart_deletes_what_its_index_holds_and_applies_what_it_does_not(
     assert_eq!(outbox_rows, 0, "every row the index holds is deleted");
     assert_eq!(open.index.last_applied_outbox_id(), highest_id_given);
     open.index.close().expect("the index closes");
-}
-
-// Counts, and wakes `wake` at, each event the test's thread logs whose message is `message`.
-struct MessageWaker {
-    message: &'static str,
-    wake: Arc<Notify>,
-    count: Arc<AtomicUsize>,
-}
-
-impl MessageWaker {
-    // A waker for `message`, with its wake and its count.
-    fn new(message: &'static str) -> (Self, Arc<Notify>, Arc<AtomicUsize>) {
-        let wake = Arc::new(Notify::new());
-        let count = Arc::new(AtomicUsize::new(0));
-        let waker = Self {
-            message,
-            wake: Arc::clone(&wake),
-            count: Arc::clone(&count),
-        };
-        (waker, wake, count)
-    }
-}
-
-struct LogMessage(Option<String>);
-
-impl Visit for LogMessage {
-    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        if field.name() == "message" {
-            self.0 = Some(format!("{value:?}"));
-        }
-    }
-}
-
-impl<S: Subscriber> Layer<S> for MessageWaker {
-    fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
-        let mut message = LogMessage(None);
-        event.record(&mut message);
-        if message.0.as_deref() == Some(self.message) {
-            self.count.fetch_add(1, Ordering::SeqCst);
-            self.wake.notify_one();
-        }
-    }
-}
-
-// How many sessions a search for the titles' word ranks in `index` as it is now.
-fn sessions_found(index: &SearchIndex) -> usize {
-    let query = SearchQuery {
-        words: vec!["billing".to_owned()],
-        last_word_is_prefix: false,
-    };
-    index
-        .open_search(Vec::new(), 16, Some(&query))
-        .expect("the search opens")
-        .sessions_at(0, 16)
-        .expect("the sessions rank")
-        .len()
-}
-
-// Renames the outbox away, so every read of it fails, or back.
-fn move_outbox(connection: &Connection, away: bool) {
-    let (from, to) = if away {
-        ("session_search_outbox", "outbox_away")
-    } else {
-        ("outbox_away", "session_search_outbox")
-    };
-    connection
-        .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
-        .expect("the outbox is renamed");
 }
 
 // An apply after the open whose outbox read fails leaves the index at its last durable commit,
@@ -255,4 +145,115 @@ async fn a_failed_apply_keeps_the_last_commit_served_and_is_tried_again_after_it
     };
     tokio::join!(following, driving);
     open.index.close().expect("the index closes");
+}
+
+// Counts, and wakes `wake` at, each event the test's thread logs whose message is `message`.
+struct MessageWaker {
+    message: &'static str,
+    wake: Arc<Notify>,
+    count: Arc<AtomicUsize>,
+}
+
+impl MessageWaker {
+    // A waker for `message`, with its wake and its count.
+    fn new(message: &'static str) -> (Self, Arc<Notify>, Arc<AtomicUsize>) {
+        let wake = Arc::new(Notify::new());
+        let count = Arc::new(AtomicUsize::new(0));
+        let waker = Self {
+            message,
+            wake: Arc::clone(&wake),
+            count: Arc::clone(&count),
+        };
+        (waker, wake, count)
+    }
+}
+
+struct LogMessage(Option<String>);
+
+impl Visit for LogMessage {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+        if field.name() == "message" {
+            self.0 = Some(format!("{value:?}"));
+        }
+    }
+}
+
+impl<S: Subscriber> Layer<S> for MessageWaker {
+    fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
+        let mut message = LogMessage(None);
+        event.record(&mut message);
+        if message.0.as_deref() == Some(self.message) {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            self.wake.notify_one();
+        }
+    }
+}
+
+// How many sessions a search for the titles' word ranks in `index` as it is now.
+fn sessions_found(index: &SearchIndex) -> usize {
+    let query = SearchQuery {
+        words: vec!["billing".to_owned()],
+        last_word_is_prefix: false,
+    };
+    index
+        .open_search(Vec::new(), 16, Some(&query))
+        .expect("the search opens")
+        .sessions_at(0, 16)
+        .expect("the sessions rank")
+        .len()
+}
+
+// Renames the outbox away, so every read of it fails, or back.
+fn move_outbox(connection: &Connection, away: bool) {
+    let (from, to) = if away {
+        ("session_search_outbox", "outbox_away")
+    } else {
+        ("outbox_away", "session_search_outbox")
+    };
+    connection
+        .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+        .expect("the outbox is renamed");
+}
+
+// A database of `session_count` titled sessions, beside an index whose newest commit records the
+// first session's outbox rows, opened as a start opens it; and the outbox's highest id. Past one
+// session the last is deleted, so the floor log holds an entry.
+async fn index_behind_its_database(
+    database: &TestDatabase,
+    services: &TestDaemonServices,
+    folder: &Path,
+    session_count: usize,
+) -> (Arc<LiveIndexShared>, OpenIndex, u64) {
+    let connection = database.opener()().expect("the test creates its database");
+    let committed_id = add_titled_session(&connection, "session-1");
+    for number in 2..=session_count {
+        add_titled_session(&connection, &format!("session-{number}"));
+    }
+    if session_count > 1 {
+        connection
+            .execute(
+                "DELETE FROM sessions WHERE id = ?",
+                [format!("session-{session_count}")],
+            )
+            .expect("the session is deleted");
+    }
+    let highest_id_given = OutboxReader::new(&connection)
+        .highest_id_given()
+        .expect("the outbox's highest id reads");
+    let index_folder = folder.join(SEARCH_INDEX_FOLDER_NAME);
+    make_index_at(&index_folder, committed_id);
+    let SearchIndexOpening::Opened(index) = open_search_index(index_folder, highest_id_given)
+        .await
+        .expect("the index opens")
+    else {
+        panic!("an index at an id the outbox gave serves");
+    };
+    let reads = Arc::clone(&services.reads);
+    let shared = LiveIndexShared::new(Arc::clone(&reads), Arc::clone(&services.scheduler));
+    let index: Arc<SearchIndex> = Arc::from(index);
+    let open = OpenIndex {
+        applier: Arc::new(SearchIndexApplier::new(Arc::clone(&index), reads)),
+        index,
+    };
+    (shared, open, highest_id_given)
 }

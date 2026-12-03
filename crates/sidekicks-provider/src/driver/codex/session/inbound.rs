@@ -339,62 +339,6 @@ struct QueueDepth {
     next_mark: AtomicUsize,
 }
 
-/// A new queue for `session_id`.
-pub(crate) fn codex_session_inbound(
-    session_id: SessionId,
-) -> (CodexSessionInboundSender, CodexSessionInboundReceiver) {
-    let (sender, receiver) = mpsc::unbounded_channel();
-    let depth = Arc::new(QueueDepth {
-        items: AtomicUsize::new(0),
-        next_mark: AtomicUsize::new(CODEX_SESSION_INBOUND_DEPTH_MARK),
-    });
-    (
-        CodexSessionInboundSender {
-            session_id,
-            sender,
-            depth: Arc::clone(&depth),
-        },
-        CodexSessionInboundReceiver { receiver, depth },
-    )
-}
-
-impl CodexSessionInboundSender {
-    /// The session the queue is for.
-    pub(crate) fn session_id(&self) -> SessionId {
-        self.session_id
-    }
-
-    /// Queues `item`; hands it back when the session's task has ended, so nothing reads it.
-    pub(crate) fn push(&self, item: CodexSessionInbound) -> Result<(), Box<CodexSessionInbound>> {
-        // Counted before the send, so the task's count of the item taken never comes first.
-        let depth = self.depth.items.fetch_add(1, Ordering::Relaxed) + 1;
-        if let Err(refused) = self.sender.send(item) {
-            self.depth.items.fetch_sub(1, Ordering::Relaxed);
-            return Err(Box::new(refused.0));
-        }
-        let mark = self.depth.next_mark.load(Ordering::Relaxed);
-        if depth >= mark
-            && self
-                .depth
-                .next_mark
-                .compare_exchange(
-                    mark,
-                    mark.saturating_mul(2),
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-        {
-            tracing::warn!(
-                session_id = %self.session_id,
-                depth,
-                "a Codex session's inbound queue is deep; its task is behind the service"
-            );
-        }
-        Ok(())
-    }
-}
-
 /// What a session's task does with each item of its queue, and the timed work the items leave:
 /// streamed text pieces and frames the reorder buffer holds come due without a new frame.
 pub(crate) trait CodexSessionInboundHandler: Send {
@@ -439,6 +383,25 @@ pub(crate) trait CodexSessionInboundHandler: Send {
 
     /// Does the timed work due at `now`.
     fn deadline_reached(&mut self, now: Instant) -> BoxFuture<'_, ()>;
+}
+
+/// A new queue for `session_id`.
+pub(crate) fn codex_session_inbound(
+    session_id: SessionId,
+) -> (CodexSessionInboundSender, CodexSessionInboundReceiver) {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let depth = Arc::new(QueueDepth {
+        items: AtomicUsize::new(0),
+        next_mark: AtomicUsize::new(CODEX_SESSION_INBOUND_DEPTH_MARK),
+    });
+    (
+        CodexSessionInboundSender {
+            session_id,
+            sender,
+            depth: Arc::clone(&depth),
+        },
+        CodexSessionInboundReceiver { receiver, depth },
+    )
 }
 
 /// Drains `receiver` into `handler` until every sender is gone, each item and each deadline
@@ -486,6 +449,43 @@ pub(crate) async fn drain_codex_session_inbound(
             }
             CodexSessionInbound::SettingsReadingBegan => handler.settings_reading_began().await,
         }
+    }
+}
+
+impl CodexSessionInboundSender {
+    /// The session the queue is for.
+    pub(crate) fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
+    /// Queues `item`; hands it back when the session's task has ended, so nothing reads it.
+    pub(crate) fn push(&self, item: CodexSessionInbound) -> Result<(), Box<CodexSessionInbound>> {
+        // Counted before the send, so the task's count of the item taken never comes first.
+        let depth = self.depth.items.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Err(refused) = self.sender.send(item) {
+            self.depth.items.fetch_sub(1, Ordering::Relaxed);
+            return Err(Box::new(refused.0));
+        }
+        let mark = self.depth.next_mark.load(Ordering::Relaxed);
+        if depth >= mark
+            && self
+                .depth
+                .next_mark
+                .compare_exchange(
+                    mark,
+                    mark.saturating_mul(2),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            tracing::warn!(
+                session_id = %self.session_id,
+                depth,
+                "a Codex session's inbound queue is deep; its task is behind the service"
+            );
+        }
+        Ok(())
     }
 }
 

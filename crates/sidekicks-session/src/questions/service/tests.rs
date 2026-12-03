@@ -3,13 +3,6 @@
 //! queued answers of a question its agent does not wait for, a tool server's kept answer, the
 //! orphaned answer, kept while no request held its question, and a workflow wait's question.
 
-mod answers;
-mod endings;
-mod orphaned;
-mod run_turn;
-mod tool_server;
-mod waits;
-
 use futures::FutureExt as _;
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -19,6 +12,13 @@ use sidekicks_provider::port::question::{ToolServerAnswerDelivery, ToolServerQue
 use super::QuestionError;
 use super::test_fixture::{Fixture, HandedAnswers, choice_page};
 use crate::run::engine::test_fixture::stored_run_state;
+
+mod answers;
+mod endings;
+mod orphaned;
+mod run_turn;
+mod tool_server;
+mod waits;
 
 /// The secret the tests answer with, which no stored row may hold.
 const SECRET: &str = "the-secret-value-41";

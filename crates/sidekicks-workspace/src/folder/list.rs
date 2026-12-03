@@ -69,19 +69,6 @@ pub enum FolderListError {
     RepositoryCheck(#[from] SettleFailures<RepositoryCheckError>),
 }
 
-impl From<FolderListError> for HandlerError {
-    /// A refusal is answered with its code; a path the wire cannot carry or a failed repository
-    /// check is a fault.
-    fn from(error: FolderListError) -> Self {
-        match error {
-            FolderListError::Refused(refusal) => Self::Refused(refusal.into()),
-            fault @ (FolderListError::PathNotSendable(_) | FolderListError::RepositoryCheck(_)) => {
-                Self::Internal(Box::new(fault))
-            }
-        }
-    }
-}
-
 /// Why one folder's repository check failed.
 #[derive(Debug, thiserror::Error)]
 pub enum RepositoryCheckError {
@@ -248,6 +235,19 @@ impl FolderListService {
                 Ok(false)
             }
             Err(error) => Err(error.into()),
+        }
+    }
+}
+
+impl From<FolderListError> for HandlerError {
+    /// A refusal is answered with its code; a path the wire cannot carry or a failed repository
+    /// check is a fault.
+    fn from(error: FolderListError) -> Self {
+        match error {
+            FolderListError::Refused(refusal) => Self::Refused(refusal.into()),
+            fault @ (FolderListError::PathNotSendable(_) | FolderListError::RepositoryCheck(_)) => {
+                Self::Internal(Box::new(fault))
+            }
         }
     }
 }

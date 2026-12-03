@@ -52,19 +52,6 @@ const TAKE_LATEST_SQL: &str = "DELETE FROM session_exchanges WHERE rowid =
 // The record's place in its write, after the two sessions' existence checks.
 const RECORD_STATEMENT_INDEX: usize = 2;
 
-/// Deletes every exchange `session_id` is on, for the write that records the person writing in it,
-/// so the next message between the pair starts a new count at one.
-pub fn person_wrote_statement(session_id: &SessionId) -> WriteStatement {
-    WriteStatement {
-        sql: Cow::Borrowed(DELETE_SESSION_EXCHANGES_SQL),
-        bindings: StatementBindings::Named(vec![text_binding(
-            "@sessionId",
-            session_id.text().as_str(),
-        )]),
-        expected_row_count: None,
-    }
-}
-
 /// A session's exchange line as the store holds it: the other session and the messages the two
 /// traded since the person last wrote in either. The other session's name is the directory's.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +66,19 @@ pub struct ExchangePeer {
 pub struct SessionExchangeStore {
     pool: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
+}
+
+/// Deletes every exchange `session_id` is on, for the write that records the person writing in it,
+/// so the next message between the pair starts a new count at one.
+pub fn person_wrote_statement(session_id: &SessionId) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(DELETE_SESSION_EXCHANGES_SQL),
+        bindings: StatementBindings::Named(vec![text_binding(
+            "@sessionId",
+            session_id.text().as_str(),
+        )]),
+        expected_row_count: None,
+    }
 }
 
 impl SessionExchangeStore {

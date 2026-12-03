@@ -5,25 +5,6 @@ use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use super::starts_cache::BlockCuts;
 use crate::transcript::test_log::TranscriptTestLog;
 
-// A reply of three pages of paragraphs, stored as three frames.
-fn long_reply() -> String {
-    let paragraph = format!("{}\n\n", "A sentence of the reply's words. ".repeat(6));
-    paragraph.repeat(3 * PAGE_MAX_BYTES / paragraph.len() + 1)
-}
-
-// Reads the part of `row_id`'s body from `offset` against `block_cuts`, answering its next offset,
-// or the failure.
-fn read_part(
-    log: &TranscriptTestLog,
-    block_cuts: &BlockCuts,
-    row_id: &str,
-    offset: u64,
-) -> Result<Option<u64>, String> {
-    log.read_body_part(row_id, offset, block_cuts)
-        .map(|part| part["nextOffset"].as_u64())
-        .map_err(|error| error.to_string())
-}
-
 // Once an ended reply's first part has cut it, a later part decodes only the frames it covers:
 // the first frame, damaged after that read, is never decoded again. A reply still taking pieces
 // is read whole for each part, so the same damage fails its later part. Killed by an ended reply
@@ -51,4 +32,23 @@ fn an_ended_replies_later_part_reads_only_its_frames() {
         let read = read_part(&log, &block_cuts, &row_id, third);
         assert_eq!(read.is_ok(), is_ended, "ended: {is_ended}, read: {read:?}");
     }
+}
+
+// A reply of three pages of paragraphs, stored as three frames.
+fn long_reply() -> String {
+    let paragraph = format!("{}\n\n", "A sentence of the reply's words. ".repeat(6));
+    paragraph.repeat(3 * PAGE_MAX_BYTES / paragraph.len() + 1)
+}
+
+// Reads the part of `row_id`'s body from `offset` against `block_cuts`, answering its next offset,
+// or the failure.
+fn read_part(
+    log: &TranscriptTestLog,
+    block_cuts: &BlockCuts,
+    row_id: &str,
+    offset: u64,
+) -> Result<Option<u64>, String> {
+    log.read_body_part(row_id, offset, block_cuts)
+        .map(|part| part["nextOffset"].as_u64())
+        .map_err(|error| error.to_string())
 }

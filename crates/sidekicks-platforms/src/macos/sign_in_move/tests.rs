@@ -25,53 +25,6 @@ const STEP_BOUND: Duration = Duration::from_secs(60);
 // The test whose body is the keychain tool's stand-in.
 const STAND_IN_TEST: &str = "the_keychain_tool_stand_in";
 
-// A stand-in keychain answering as `switches` say, its tool this module's stand-in test.
-fn stand_in_keychain(switches: &[&str]) -> StandInKeychain {
-    StandInKeychain::new(&harness_test_name(module_path!(), STAND_IN_TEST), switches)
-}
-
-// Two sign-ins, each filed under its own account and moving to its own file in `folder`, whose
-// folder is made.
-fn two_sign_ins(folder: &Path) -> [KeychainSignIn; 2] {
-    ["first", "second"].map(|account| {
-        let file = folder.join(account).join(".credentials.json");
-        fs::create_dir(file.parent().expect("a file has a folder"))
-            .expect("the store folder is made");
-        KeychainSignIn {
-            service: SERVICE.to_owned(),
-            account: account.to_owned(),
-            file,
-        }
-    })
-}
-
-// A sign-in's text, holding a byte past 0x7E so the tool prints it as hex.
-fn sign_in_text(sign_in: &KeychainSignIn) -> String {
-    format!(
-        "{{\"token\":\"secret-of-{}\",\"note\":\"café\"}}",
-        sign_in.account
-    )
-}
-
-// Each sign-in is held exactly once, in its file when `in_files`, else in its item, with the text
-// it started with.
-fn assert_each_held_once(keychain: &StandInKeychain, sign_ins: &[KeychainSignIn], in_files: bool) {
-    for sign_in in sign_ins {
-        let item = keychain.item(&sign_in.service, &sign_in.account);
-        let file = fs::read(&sign_in.file).ok();
-        let expected = Some(sign_in_text(sign_in).into_bytes());
-        if in_files {
-            assert_eq!((item, file), (None, expected), "{}", sign_in.account);
-        } else {
-            assert_eq!((item, file), (expected, None), "{}", sign_in.account);
-        }
-    }
-}
-
-fn spawner() -> Spawner {
-    Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts")
-}
-
 /// The move into files leaves each sign-in in its file at mode 0600 and its item gone, and the
 /// move back reverses it. Mutations: write the file at 0644; skip the source's delete.
 #[tokio::test]
@@ -374,4 +327,51 @@ fn a_stopped_moves_leftover_is_swept() {
 #[ignore = "run only as the keychain tool's stand-in, through the script a move test writes"]
 fn the_keychain_tool_stand_in() {
     run_keychain_tool_stand_in();
+}
+
+// A stand-in keychain answering as `switches` say, its tool this module's stand-in test.
+fn stand_in_keychain(switches: &[&str]) -> StandInKeychain {
+    StandInKeychain::new(&harness_test_name(module_path!(), STAND_IN_TEST), switches)
+}
+
+// Two sign-ins, each filed under its own account and moving to its own file in `folder`, whose
+// folder is made.
+fn two_sign_ins(folder: &Path) -> [KeychainSignIn; 2] {
+    ["first", "second"].map(|account| {
+        let file = folder.join(account).join(".credentials.json");
+        fs::create_dir(file.parent().expect("a file has a folder"))
+            .expect("the store folder is made");
+        KeychainSignIn {
+            service: SERVICE.to_owned(),
+            account: account.to_owned(),
+            file,
+        }
+    })
+}
+
+// A sign-in's text, holding a byte past 0x7E so the tool prints it as hex.
+fn sign_in_text(sign_in: &KeychainSignIn) -> String {
+    format!(
+        "{{\"token\":\"secret-of-{}\",\"note\":\"café\"}}",
+        sign_in.account
+    )
+}
+
+// Each sign-in is held exactly once, in its file when `in_files`, else in its item, with the text
+// it started with.
+fn assert_each_held_once(keychain: &StandInKeychain, sign_ins: &[KeychainSignIn], in_files: bool) {
+    for sign_in in sign_ins {
+        let item = keychain.item(&sign_in.service, &sign_in.account);
+        let file = fs::read(&sign_in.file).ok();
+        let expected = Some(sign_in_text(sign_in).into_bytes());
+        if in_files {
+            assert_eq!((item, file), (None, expected), "{}", sign_in.account);
+        } else {
+            assert_eq!((item, file), (expected, None), "{}", sign_in.account);
+        }
+    }
+}
+
+fn spawner() -> Spawner {
+    Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts")
 }

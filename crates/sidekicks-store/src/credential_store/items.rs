@@ -48,14 +48,6 @@
 //! file holds the item from its seal through the file write, so a retry waits for it and is never
 //! overwritten by it.
 
-mod erase;
-mod place_move;
-mod sealed_file;
-mod state;
-mod status;
-#[cfg(test)]
-mod tests;
-
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -84,6 +76,12 @@ use crate::credential_store::seal::SecretSeal;
 use crate::credential_store::service::KeychainService;
 use crate::credential_store::{KeychainRefusal, SecretKeychain, holds_value};
 
+mod erase;
+mod place_move;
+mod sealed_file;
+mod state;
+mod status;
+
 // The random bytes of the check's value and of its probe account's name.
 const PROBE_VALUE_BYTES: usize = 32;
 const PROBE_ACCOUNT_BYTES: usize = 8;
@@ -91,18 +89,6 @@ const PROBE_ACCOUNT_BYTES: usize = 8;
 // The bytes of the data folder's digest that mark an install's names in the operating system's
 // store.
 const INSTALL_MARK_BYTES: usize = 4;
-
-/// The name `service`'s items are filed under in the operating system's store for the install
-/// whose data folder is `data_folder`: the service's name, a dash and a digest of the folder's
-/// path, so the same folder always names the same items and another folder never does. The path is
-/// read by its components, so a doubled separator, a `.` segment or a trailing separator names the
-/// same items, and never resolved on disk, so a removed folder still names its items.
-pub fn os_service_name(data_folder: &Path, service: KeychainService) -> String {
-    let components: PathBuf = data_folder.components().collect();
-    let digest = blake3::hash(components.as_os_str().as_encoded_bytes());
-    let mark = base16ct::lower::encode_string(&digest.as_bytes()[..INSTALL_MARK_BYTES]);
-    format!("{}-{mark}", service.as_str())
-}
 
 /// What the daemon's start hands its secret items.
 pub struct SecretItemsStart {
@@ -157,6 +143,34 @@ enum Check {
     Accepted,
     Mismatch,
     Refused(KeychainRefusal),
+}
+
+/// One keychain service's items wherever this run keeps them; every call waits for the place
+/// inside its one time.
+pub struct ItemsKeychain {
+    /// The run's secret items.
+    items: Arc<SecretItems>,
+    /// The service the items are filed under.
+    service: KeychainService,
+    /// The service's items in the operating system's store, where the machine offers one.
+    os: Option<OsSecretKeychain>,
+    /// The service's items in the items file kept plain.
+    plain: FileSecretKeychain,
+    /// The service's items in the items file sealed, where systemd's credential service is
+    /// offered.
+    sealed: Option<FileSecretKeychain>,
+}
+
+/// The name `service`'s items are filed under in the operating system's store for the install
+/// whose data folder is `data_folder`: the service's name, a dash and a digest of the folder's
+/// path, so the same folder always names the same items and another folder never does. The path is
+/// read by its components, so a doubled separator, a `.` segment or a trailing separator names the
+/// same items, and never resolved on disk, so a removed folder still names its items.
+pub fn os_service_name(data_folder: &Path, service: KeychainService) -> String {
+    let components: PathBuf = data_folder.components().collect();
+    let digest = blake3::hash(components.as_os_str().as_encoded_bytes());
+    let mark = base16ct::lower::encode_string(&digest.as_bytes()[..INSTALL_MARK_BYTES]);
+    format!("{}-{mark}", service.as_str())
 }
 
 impl SecretItems {
@@ -631,22 +645,6 @@ impl SecretItems {
     }
 }
 
-/// One keychain service's items wherever this run keeps them; every call waits for the place
-/// inside its one time.
-pub struct ItemsKeychain {
-    /// The run's secret items.
-    items: Arc<SecretItems>,
-    /// The service the items are filed under.
-    service: KeychainService,
-    /// The service's items in the operating system's store, where the machine offers one.
-    os: Option<OsSecretKeychain>,
-    /// The service's items in the items file kept plain.
-    plain: FileSecretKeychain,
-    /// The service's items in the items file sealed, where systemd's credential service is
-    /// offered.
-    sealed: Option<FileSecretKeychain>,
-}
-
 impl ItemsKeychain {
     // The service's keychain in `place`. Fails with [`KeychainRefusal`] where this machine does
     // not offer the place.
@@ -756,3 +754,6 @@ fn not_offered() -> KeychainRefusal {
         "the secrets are recorded in a place this computer does not offer",
     )
 }
+
+#[cfg(test)]
+mod tests;

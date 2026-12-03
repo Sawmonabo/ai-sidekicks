@@ -15,9 +15,6 @@ use crate::pricing::receiver::records::{
 };
 use crate::usage_delta_accountant::{MeteredUsageDelta, UsageAxisCounts, meter_from_zero};
 
-#[cfg(test)]
-pub(crate) mod tests;
-
 /// The name every server-sent event Codex logs carries, its completed responses among them.
 pub(crate) const SSE_EVENT_NAME: &str = "codex.sse_event";
 
@@ -194,3 +191,6 @@ fn read_completed_response(
         provider_account_id: None,
     }))
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

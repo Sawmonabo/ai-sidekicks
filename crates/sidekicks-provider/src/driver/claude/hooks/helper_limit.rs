@@ -4,8 +4,6 @@
 //! session's helpers are those of its own process and of each one-turn copy of it, each process's
 //! running ones the ones its own routing band holds, so the count has one source per process.
 
-pub(crate) mod copy;
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
@@ -26,6 +24,8 @@ use crate::driver::session_control::SubagentPolicy;
 #[cfg(test)]
 use crate::driver::test_registry::fixed_session_id;
 use crate::thread_frame_router::{SubagentLifecycleEmission, SubagentLifecycleEventType};
+
+pub(crate) mod copy;
 
 /// One of a session's processes whose helpers count against the session's limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -56,6 +56,43 @@ pub(crate) struct ClaudeAdmittedStart {
     pub(crate) request_id: String,
 }
 
+// A held helper-tool callback: the process that sent it, its request id and its tool call id.
+struct HeldStart {
+    process: ClaudeCountedProcess,
+    request_id: String,
+    tool_use_id: String,
+}
+
+// One counted process, with the helper-tool calls let through whose helper has not announced
+// itself yet, by tool call id.
+struct CountedProcess {
+    process: ClaudeHelperProcess,
+    admitted_starts: HashSet<String>,
+}
+
+// One session's helpers: its limit, each process counted, and the starts held, in arrival order.
+struct ClaudeSessionHelpers {
+    limit: NonZeroUsize,
+    processes: HashMap<ClaudeCountedProcess, CountedProcess>,
+    held_starts: VecDeque<HeldStart>,
+}
+
+/// How the limit answers one helper-tool callback: let it through now, or hold it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeHelperStartAnswer {
+    /// Answer now: the helper may start.
+    Admit,
+    /// Leave the callback unanswered until a running helper finishes.
+    Hold,
+}
+
+/// Every session's helper limit, the processes it counts and the starts it holds.
+#[derive(Default)]
+pub(crate) struct ClaudeHelperLimit {
+    sessions: HashMap<SessionId, ClaudeSessionHelpers>,
+    next_copy: u64,
+}
+
 /// Answers each start in `admitted` with a pass on its own process, in order; an answer that
 /// cannot be written stops that process, as [`answer_claude_request`] does.
 pub(crate) async fn answer_admitted_starts(
@@ -76,97 +113,6 @@ pub(crate) async fn answer_admitted_starts(
         )
         .await;
     }
-}
-
-// A held helper-tool callback: the process that sent it, its request id and its tool call id.
-struct HeldStart {
-    process: ClaudeCountedProcess,
-    request_id: String,
-    tool_use_id: String,
-}
-
-// One counted process, with the helper-tool calls let through whose helper has not announced
-// itself yet, by tool call id.
-struct CountedProcess {
-    process: ClaudeHelperProcess,
-    admitted_starts: HashSet<String>,
-}
-
-impl CountedProcess {
-    // How many helpers it counts now: its admitted starts and its running helpers.
-    fn count(&self) -> usize {
-        self.admitted_starts.len() + lock(&self.process.band).router.running_subagent_count()
-    }
-}
-
-// One session's helpers: its limit, each process counted, and the starts held, in arrival order.
-struct ClaudeSessionHelpers {
-    limit: NonZeroUsize,
-    processes: HashMap<ClaudeCountedProcess, CountedProcess>,
-    held_starts: VecDeque<HeldStart>,
-}
-
-impl ClaudeSessionHelpers {
-    fn new(limit: NonZeroUsize) -> Self {
-        Self {
-            limit,
-            processes: HashMap::new(),
-            held_starts: VecDeque::new(),
-        }
-    }
-
-    // How many more helpers may start now.
-    fn room(&self) -> usize {
-        let counted: usize = self.processes.values().map(CountedProcess::count).sum();
-        self.limit.get().saturating_sub(counted)
-    }
-
-    // Admits held starts, oldest first, while the session has room.
-    fn admit_held_starts(&mut self) -> Vec<ClaudeAdmittedStart> {
-        let room = self.room().min(self.held_starts.len());
-        let mut admitted = Vec::with_capacity(room);
-        for held in self.held_starts.drain(..room) {
-            let counted = self
-                .processes
-                .get_mut(&held.process)
-                .expect("a process's held starts are dropped when it stops counting");
-            counted.admitted_starts.insert(held.tool_use_id);
-            admitted.push(ClaudeAdmittedStart {
-                channel: Arc::clone(&counted.process.channel),
-                account: counted.process.account.clone(),
-                request_id: held.request_id,
-            });
-        }
-        admitted
-    }
-
-    // Puts `process` in the count afresh, dropping any starts an earlier one under its key held.
-    fn count(&mut self, key: ClaudeCountedProcess, process: ClaudeHelperProcess) {
-        self.held_starts.retain(|held| held.process != key);
-        self.processes.insert(
-            key,
-            CountedProcess {
-                process,
-                admitted_starts: HashSet::new(),
-            },
-        );
-    }
-}
-
-/// How the limit answers one helper-tool callback: let it through now, or hold it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaudeHelperStartAnswer {
-    /// Answer now: the helper may start.
-    Admit,
-    /// Leave the callback unanswered until a running helper finishes.
-    Hold,
-}
-
-/// Every session's helper limit, the processes it counts and the starts it holds.
-#[derive(Default)]
-pub(crate) struct ClaudeHelperLimit {
-    sessions: HashMap<SessionId, ClaudeSessionHelpers>,
-    next_copy: u64,
 }
 
 impl ClaudeHelperLimit {
@@ -338,6 +284,60 @@ impl ClaudeHelperLimit {
             return Vec::new();
         }
         helpers.admit_held_starts()
+    }
+}
+
+impl CountedProcess {
+    // How many helpers it counts now: its admitted starts and its running helpers.
+    fn count(&self) -> usize {
+        self.admitted_starts.len() + lock(&self.process.band).router.running_subagent_count()
+    }
+}
+
+impl ClaudeSessionHelpers {
+    fn new(limit: NonZeroUsize) -> Self {
+        Self {
+            limit,
+            processes: HashMap::new(),
+            held_starts: VecDeque::new(),
+        }
+    }
+
+    // How many more helpers may start now.
+    fn room(&self) -> usize {
+        let counted: usize = self.processes.values().map(CountedProcess::count).sum();
+        self.limit.get().saturating_sub(counted)
+    }
+
+    // Admits held starts, oldest first, while the session has room.
+    fn admit_held_starts(&mut self) -> Vec<ClaudeAdmittedStart> {
+        let room = self.room().min(self.held_starts.len());
+        let mut admitted = Vec::with_capacity(room);
+        for held in self.held_starts.drain(..room) {
+            let counted = self
+                .processes
+                .get_mut(&held.process)
+                .expect("a process's held starts are dropped when it stops counting");
+            counted.admitted_starts.insert(held.tool_use_id);
+            admitted.push(ClaudeAdmittedStart {
+                channel: Arc::clone(&counted.process.channel),
+                account: counted.process.account.clone(),
+                request_id: held.request_id,
+            });
+        }
+        admitted
+    }
+
+    // Puts `process` in the count afresh, dropping any starts an earlier one under its key held.
+    fn count(&mut self, key: ClaudeCountedProcess, process: ClaudeHelperProcess) {
+        self.held_starts.retain(|held| held.process != key);
+        self.processes.insert(
+            key,
+            CountedProcess {
+                process,
+                admitted_starts: HashSet::new(),
+            },
+        );
     }
 }
 

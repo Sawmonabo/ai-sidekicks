@@ -30,34 +30,6 @@ const THREAD: &str = "conversation-1";
 /// The turn the restart kept, under the id its start recorded.
 const KEPT_TURN: &str = "turn-kept";
 
-// Reads the interrupt the connection sent next and checks it names `turn_id` on the conversation.
-async fn next_interrupt(script: &mut ScriptedService, turn_id: &str) -> Value {
-    let interrupt = script.next_sent().await;
-    assert_eq!(interrupt["method"], "turn/interrupt");
-    assert_eq!(
-        interrupt["params"],
-        json!({ "threadId": THREAD, "turnId": turn_id })
-    );
-    interrupt
-}
-
-// One stopping lead's turn the restart kept, in a new session on the test's account.
-fn kept_lead_turn(stop: CancellationToken) -> EndKeptTurnsParams {
-    EndKeptTurnsParams {
-        session_id: new_session_id(),
-        provider_account_id: test_provider_account_id(),
-        conversation: THREAD.to_owned(),
-        runtime_metadata: Map::new(),
-        runs: vec![KeptRunTurns {
-            run_id: new_run_id(),
-            subagent_id: None,
-            turn_ids: vec![ProviderTurnId::new(KEPT_TURN.to_owned()).expect("a turn id")],
-            is_for_stop: true,
-        }],
-        stop,
-    }
-}
-
 // The entry answers once its task holds the session's slot, before the interrupt is answered, and
 // a resume's claim of the slot waits until the work lets it go, then takes it; the ending reads
 // ended only once the interrupt has answered. Killed by the claim dropped or taken after the
@@ -160,4 +132,32 @@ fn assert_kept_turn_interrupted(received: &mut UnboundedReceiver<Value>) {
                 && request["params"] == json!({ "threadId": THREAD, "turnId": KEPT_TURN })),
         "the kept turn was not interrupted on the kept service: {sent:?}"
     );
+}
+
+// Reads the interrupt the connection sent next and checks it names `turn_id` on the conversation.
+async fn next_interrupt(script: &mut ScriptedService, turn_id: &str) -> Value {
+    let interrupt = script.next_sent().await;
+    assert_eq!(interrupt["method"], "turn/interrupt");
+    assert_eq!(
+        interrupt["params"],
+        json!({ "threadId": THREAD, "turnId": turn_id })
+    );
+    interrupt
+}
+
+// One stopping lead's turn the restart kept, in a new session on the test's account.
+fn kept_lead_turn(stop: CancellationToken) -> EndKeptTurnsParams {
+    EndKeptTurnsParams {
+        session_id: new_session_id(),
+        provider_account_id: test_provider_account_id(),
+        conversation: THREAD.to_owned(),
+        runtime_metadata: Map::new(),
+        runs: vec![KeptRunTurns {
+            run_id: new_run_id(),
+            subagent_id: None,
+            turn_ids: vec![ProviderTurnId::new(KEPT_TURN.to_owned()).expect("a turn id")],
+            is_for_stop: true,
+        }],
+        stop,
+    }
 }

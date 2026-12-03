@@ -1,9 +1,6 @@
 //! The session's agent tree as a client reads it: every child at any depth with its head, the
 //! badge's figures and the refused creates; and a wire handle resolved to its node.
 
-mod ancestry;
-mod head;
-
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -38,6 +35,9 @@ use crate::agents::projection::read_agent_row;
 use crate::run::agent::{RUN_AGENT_STATEMENT_CAPACITY, RunAgentReadError, RunAgentReader};
 use crate::run::read::RunStateReader;
 use crate::usage_record::reads::TOKEN_COUNT_SUM_SQL;
+
+mod ancestry;
+mod head;
 
 // Every run of the session with the time and the log sequence of its `agent.run.queued` row, read
 // as the run's agent is; the unary `+` drops the run id column's affinity, which would keep the

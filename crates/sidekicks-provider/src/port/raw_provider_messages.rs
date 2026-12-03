@@ -1,14 +1,14 @@
 //! The daemon's raw-message bucket as the drivers and the telemetry receiver reach it: each
 //! message a provider sent, kept as text while `Record raw provider messages` is on.
 
-#[cfg(test)]
-pub(crate) mod test_port;
-
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_std::port_registration::PortRegistration;
+
+#[cfg(test)]
+pub(crate) mod test_port;
 
 /// Where a provider's raw messages are recorded.
 pub trait RawProviderMessages: Send + Sync {

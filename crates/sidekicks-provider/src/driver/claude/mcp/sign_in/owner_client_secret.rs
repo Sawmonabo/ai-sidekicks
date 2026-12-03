@@ -91,10 +91,26 @@ pub(crate) enum ClaudeOwnerSecretError {
     HelperWithoutConsent,
 }
 
-impl From<ClaudeOwnerSecretError> for DriverError {
-    fn from(error: ClaudeOwnerSecretError) -> Self {
-        Self::Internal(Box::new(error))
-    }
+// The client secrets a sign-in's credentials file holds, in Claude Code's spelling. It derives no
+// `Debug`, since it holds secrets.
+#[derive(Serialize)]
+struct WrittenClientSecrets<'secret> {
+    #[serde(rename = "mcpOAuthClientConfig")]
+    mcp_oauth_client_config: BTreeMap<&'secret str, WrittenClientSecret<'secret>>,
+}
+
+#[derive(Serialize)]
+struct WrittenClientSecret<'secret> {
+    #[serde(rename = "clientSecret")]
+    client_secret: &'secret str,
+}
+
+// What the helper prints: one object with a `clientSecret` alone. It derives no `Debug`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HelperOutput {
+    #[serde(rename = "clientSecret", deserialize_with = "read_optional_secret")]
+    client_secret: Option<SecretString>,
 }
 
 /// Reads the secret of the client the server's owner issued for `request`'s entry, the entry read
@@ -180,18 +196,10 @@ pub(crate) async fn write_claude_owner_client_secret(
     Ok(())
 }
 
-// The client secrets a sign-in's credentials file holds, in Claude Code's spelling. It derives no
-// `Debug`, since it holds secrets.
-#[derive(Serialize)]
-struct WrittenClientSecrets<'secret> {
-    #[serde(rename = "mcpOAuthClientConfig")]
-    mcp_oauth_client_config: BTreeMap<&'secret str, WrittenClientSecret<'secret>>,
-}
-
-#[derive(Serialize)]
-struct WrittenClientSecret<'secret> {
-    #[serde(rename = "clientSecret")]
-    client_secret: &'secret str,
+impl From<ClaudeOwnerSecretError> for DriverError {
+    fn from(error: ClaudeOwnerSecretError) -> Self {
+        Self::Internal(Box::new(error))
+    }
 }
 
 // The keys Claude Code may file the server `name` declared by `entry` under: the entry as Claude
@@ -323,14 +331,6 @@ async fn read_stored_client_secret(
         .await
         .map_err(ClaudeOwnerSecretError::Credentials)?
         .and_then(secret_in))
-}
-
-// What the helper prints: one object with a `clientSecret` alone. It derives no `Debug`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HelperOutput {
-    #[serde(rename = "clientSecret", deserialize_with = "read_optional_secret")]
-    client_secret: Option<SecretString>,
 }
 
 // Runs the helper at `program` with no arguments, its environment `environment` alone, in

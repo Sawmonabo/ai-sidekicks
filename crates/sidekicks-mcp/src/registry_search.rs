@@ -55,25 +55,6 @@ pub enum McpRegistrySearchError {
     Unavailable(#[source] Box<dyn Error + Send + Sync>),
 }
 
-impl From<McpRegistrySearchError> for DomainError {
-    /// A timeout answers `provider.timeout` and every other failure `provider.unavailable`, each
-    /// in plain words naming no address, the failure underneath kept as the source.
-    fn from(error: McpRegistrySearchError) -> Self {
-        match error {
-            McpRegistrySearchError::TimedOut(source) => DomainError::new(
-                "The MCP Registry didn't answer in time.",
-                RefusalCode::ProviderTimeout,
-            )
-            .with_source(source),
-            McpRegistrySearchError::Unavailable(source) => DomainError::new(
-                "The MCP Registry couldn't be reached.",
-                RefusalCode::ProviderUnavailable,
-            )
-            .with_source(source),
-        }
-    }
-}
-
 /// The registry's answer with a status other than success, a redirect among them.
 #[derive(Debug, thiserror::Error)]
 #[error("the registry answered with status {0}")]
@@ -86,93 +67,6 @@ pub struct McpRegistryClient {
     address: String,
     /// The HTTP client, built on first use.
     client: KeptOutboundClient,
-}
-
-impl McpRegistryClient {
-    /// A client of the registry at `address` (such as [`MCP_REGISTRY_ADDRESS`]); nothing is built
-    /// or sent until the first search.
-    pub fn new(address: &str) -> Self {
-        Self {
-            address: address.to_owned(),
-            client: KeptOutboundClient::new(IDLE_CONNECTIONS_PER_HOST),
-        }
-    }
-
-    /// One page of the registry's servers whose names hold `request`'s query, trimmed of the
-    /// whitespace JavaScript's `trim()` takes. A query under [`MCP_REGISTRY_MIN_QUERY_LENGTH`] code
-    /// points answers no servers and sends nothing.
-    /// Fails [`McpRegistrySearchError::TimedOut`] with no whole reply in time, and
-    /// [`McpRegistrySearchError::Unavailable`] on any other failure.
-    pub async fn search(
-        &self,
-        request: &McpRegistrySearchRequest,
-    ) -> Result<McpRegistrySearchResponse, McpRegistrySearchError> {
-        let query = request
-            .query
-            .as_str()
-            .trim_matches(is_ecmascript_whitespace);
-        if !is_within_length(query, MCP_REGISTRY_MIN_QUERY_LENGTH, usize::MAX) {
-            return Ok(McpRegistrySearchResponse {
-                servers: Vec::new(),
-                next_cursor: None,
-            });
-        }
-        let mut target = Url::parse(&format!("{}{SERVERS_PATH}", self.address))
-            .map_err(|error| McpRegistrySearchError::Unavailable(Box::new(error)))?;
-        {
-            let mut pairs = target.query_pairs_mut();
-            pairs
-                .append_pair("search", query)
-                .append_pair("version", "latest")
-                .append_pair("limit", &MCP_REGISTRY_PAGE_SIZE.to_string());
-            if let Some(cursor) = &request.cursor {
-                pairs.append_pair("cursor", cursor.as_str());
-            }
-        }
-        let response = self
-            .client
-            .client()
-            .map_err(|error| McpRegistrySearchError::Unavailable(Box::new(error)))?
-            .get(target)
-            .timeout(MCP_REGISTRY_SEARCH_TIMEOUT)
-            .send()
-            .await
-            .map_err(request_failure)?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(McpRegistrySearchError::Unavailable(Box::new(
-                UnexpectedStatus(status),
-            )));
-        }
-        let body = read_capped_body(response, MCP_REGISTRY_REPLY_MAX_BYTES)
-            .await
-            .map_err(|error| match error {
-                CappedBodyError::Read(error) => request_failure(error),
-                too_large @ CappedBodyError::TooLarge { .. } => {
-                    McpRegistrySearchError::Unavailable(Box::new(too_large))
-                }
-            })?;
-        let page: RegistryPage = serde_json::from_slice(&body)
-            .map_err(|error| McpRegistrySearchError::Unavailable(Box::new(error)))?;
-        Ok(McpRegistrySearchResponse {
-            servers: page
-                .servers
-                .into_iter()
-                .filter_map(registry_server)
-                .collect(),
-            next_cursor: page.metadata.next_cursor.and_then(NonEmptyText::new),
-        })
-    }
-}
-
-// A request's failure, its address dropped: a timeout as such, anything else as unavailable.
-fn request_failure(error: reqwest::Error) -> McpRegistrySearchError {
-    let error = error.without_url();
-    if error.is_timeout() {
-        McpRegistrySearchError::TimedOut(error)
-    } else {
-        McpRegistrySearchError::Unavailable(Box::new(error))
-    }
 }
 
 /// One page as the registry writes it; unknown members are ignored and absent lists read empty.
@@ -273,6 +167,112 @@ struct InputRecord {
     /// Whether it is a secret.
     #[serde(default)]
     is_secret: bool,
+}
+
+impl McpRegistryClient {
+    /// A client of the registry at `address` (such as [`MCP_REGISTRY_ADDRESS`]); nothing is built
+    /// or sent until the first search.
+    pub fn new(address: &str) -> Self {
+        Self {
+            address: address.to_owned(),
+            client: KeptOutboundClient::new(IDLE_CONNECTIONS_PER_HOST),
+        }
+    }
+
+    /// One page of the registry's servers whose names hold `request`'s query, trimmed of the
+    /// whitespace JavaScript's `trim()` takes. A query under [`MCP_REGISTRY_MIN_QUERY_LENGTH`] code
+    /// points answers no servers and sends nothing.
+    /// Fails [`McpRegistrySearchError::TimedOut`] with no whole reply in time, and
+    /// [`McpRegistrySearchError::Unavailable`] on any other failure.
+    pub async fn search(
+        &self,
+        request: &McpRegistrySearchRequest,
+    ) -> Result<McpRegistrySearchResponse, McpRegistrySearchError> {
+        let query = request
+            .query
+            .as_str()
+            .trim_matches(is_ecmascript_whitespace);
+        if !is_within_length(query, MCP_REGISTRY_MIN_QUERY_LENGTH, usize::MAX) {
+            return Ok(McpRegistrySearchResponse {
+                servers: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let mut target = Url::parse(&format!("{}{SERVERS_PATH}", self.address))
+            .map_err(|error| McpRegistrySearchError::Unavailable(Box::new(error)))?;
+        {
+            let mut pairs = target.query_pairs_mut();
+            pairs
+                .append_pair("search", query)
+                .append_pair("version", "latest")
+                .append_pair("limit", &MCP_REGISTRY_PAGE_SIZE.to_string());
+            if let Some(cursor) = &request.cursor {
+                pairs.append_pair("cursor", cursor.as_str());
+            }
+        }
+        let response = self
+            .client
+            .client()
+            .map_err(|error| McpRegistrySearchError::Unavailable(Box::new(error)))?
+            .get(target)
+            .timeout(MCP_REGISTRY_SEARCH_TIMEOUT)
+            .send()
+            .await
+            .map_err(request_failure)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(McpRegistrySearchError::Unavailable(Box::new(
+                UnexpectedStatus(status),
+            )));
+        }
+        let body = read_capped_body(response, MCP_REGISTRY_REPLY_MAX_BYTES)
+            .await
+            .map_err(|error| match error {
+                CappedBodyError::Read(error) => request_failure(error),
+                too_large @ CappedBodyError::TooLarge { .. } => {
+                    McpRegistrySearchError::Unavailable(Box::new(too_large))
+                }
+            })?;
+        let page: RegistryPage = serde_json::from_slice(&body)
+            .map_err(|error| McpRegistrySearchError::Unavailable(Box::new(error)))?;
+        Ok(McpRegistrySearchResponse {
+            servers: page
+                .servers
+                .into_iter()
+                .filter_map(registry_server)
+                .collect(),
+            next_cursor: page.metadata.next_cursor.and_then(NonEmptyText::new),
+        })
+    }
+}
+
+impl From<McpRegistrySearchError> for DomainError {
+    /// A timeout answers `provider.timeout` and every other failure `provider.unavailable`, each
+    /// in plain words naming no address, the failure underneath kept as the source.
+    fn from(error: McpRegistrySearchError) -> Self {
+        match error {
+            McpRegistrySearchError::TimedOut(source) => DomainError::new(
+                "The MCP Registry didn't answer in time.",
+                RefusalCode::ProviderTimeout,
+            )
+            .with_source(source),
+            McpRegistrySearchError::Unavailable(source) => DomainError::new(
+                "The MCP Registry couldn't be reached.",
+                RefusalCode::ProviderUnavailable,
+            )
+            .with_source(source),
+        }
+    }
+}
+
+// A request's failure, its address dropped: a timeout as such, anything else as unavailable.
+fn request_failure(error: reqwest::Error) -> McpRegistrySearchError {
+    let error = error.without_url();
+    if error.is_timeout() {
+        McpRegistrySearchError::TimedOut(error)
+    } else {
+        McpRegistrySearchError::Unavailable(Box::new(error))
+    }
 }
 
 // The contract's server from one listed entry, or `None` when it has no name, description or

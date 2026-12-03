@@ -9,9 +9,6 @@
 //! same entry read answers the whole address the entry declares and the redirect Codex's own
 //! client sends for it.
 
-mod callback;
-mod login_failure;
-
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::io;
@@ -54,6 +51,9 @@ use crate::driver::mcp_server::address::names_server_at;
 use crate::driver::mcp_server::sign_in_folder::SignInFolder;
 use crate::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use crate::driver::saved_secret::{read_optional_secret, read_secret};
+
+mod callback;
+mod login_failure;
 
 /// The request that starts a login to one of the home's MCP servers.
 const OAUTH_LOGIN_METHOD: &str = "mcpServer/oauth/login";
@@ -119,36 +119,60 @@ pub(crate) enum CodexSignInError {
     NoSavedSignIn,
 }
 
-impl From<CodexSignInError> for DriverError {
-    /// A login that ended in time with Codex's reason, an unreadable reply, a timeout or no saved
-    /// sign-in is the sign-in's failure of that kind; a service that closed before the login ended
-    /// answers `provider.unavailable` with how it closed bounded as `providerFailureDetail`; every
-    /// other failure is the daemon's own.
-    fn from(error: CodexSignInError) -> Self {
-        match error {
-            CodexSignInError::Failed { failure } => Self::SignInFailed(failure),
-            CodexSignInError::LoginReplyUnreadable => {
-                Self::SignInFailed(ProviderSignInFailure::ReplyUnreadable)
-            }
-            CodexSignInError::Unfinished => {
-                Self::SignInFailed(ProviderSignInFailure::DidNotFinishInTime)
-            }
-            CodexSignInError::NoSavedSignIn => {
-                Self::SignInFailed(ProviderSignInFailure::SignInNotSaved)
-            }
-            closed @ CodexSignInError::ConnectionClosed { .. } => {
-                Self::from(provider_failure_refusal(
-                    &DESCRIPTOR.provider_id(),
-                    "The Codex service running the MCP sign-in closed before the sign-in finished",
-                    RefusalCode::ProviderUnavailable,
-                    closed,
-                ))
-            }
-            other @ (CodexSignInError::FolderUnmade(_)
-            | CodexSignInError::CallerGone
-            | CodexSignInError::CredentialsUnreadable(_)) => Self::Internal(Box::new(other)),
-        }
-    }
+// Reads server entries for one sign-in or one batch of address reads, Codex's config read once at
+// each root and the plugins' files once, however many entries they hold.
+struct CodexServerEntryReader<'sources> {
+    registry: &'sources CodexServiceRegistry,
+    home_folder: &'sources Path,
+    // Each root's merged config as a sign-in reads it, by the root it was read at.
+    configs: HashMap<PathBuf, CodexSignInConfig>,
+    plugins: Option<Vec<CodexPluginServer>>,
+}
+
+// What a sign-in reads of the person's merged config at one folder: the servers it declares,
+// `None` where it declares none, and the global callback settings.
+struct CodexSignInConfig {
+    servers: Option<Map<String, Value>>,
+    callback_settings: CodexCallbackSettings,
+}
+
+// The members of the login's reply the sign-in reads.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginReply {
+    authorization_url: String,
+    #[serde(default)]
+    login_id: Option<String>,
+}
+
+// The members of a completion notice the sign-in reads.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginCompleted {
+    name: String,
+    #[serde(default)]
+    login_id: Option<String>,
+    success: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+// One saved sign-in as Codex writes it in its file. It derives no `Debug`, since it holds tokens.
+#[derive(Deserialize)]
+struct CodexSavedSignIn {
+    server_name: String,
+    server_url: String,
+    #[serde(default)]
+    issuer: Option<String>,
+    client_id: String,
+    #[serde(deserialize_with = "read_secret")]
+    access_token: SecretString,
+    #[serde(default)]
+    expires_at: Option<u64>,
+    #[serde(default, deserialize_with = "read_optional_secret")]
+    refresh_token: Option<SecretString>,
+    #[serde(default)]
+    scopes: Vec<String>,
 }
 
 /// Signs in to `request`'s server through Codex's own client on a throwaway service of
@@ -237,26 +261,6 @@ pub(crate) async fn read_codex_server_addresses(
     readings
 }
 
-// The whole address `entry`, `binding`'s, declares in its `url`. Fails with `NoPersonServerEntry`
-// where there is no entry or it names no `url`.
-fn read_entry_address(
-    entry: Option<&Map<String, Value>>,
-    binding: &McpServerBindingRef,
-) -> Result<McpServerAddressReading, DriverError> {
-    let Some(url) = entry
-        .and_then(|entry| entry.get(URL_MEMBER))
-        .and_then(Value::as_str)
-    else {
-        return Err(DriverError::from(NoPersonServerEntry {
-            binding: binding.clone(),
-        }));
-    };
-    Ok(McpServerAddress::new(url).map_or(
-        McpServerAddressReading::Unreadable,
-        McpServerAddressReading::Declared,
-    ))
-}
-
 /// The secret the client of `request`'s server entry holds, read as Codex reads it for a sign-in:
 /// from the entry its config or the plugin's file declares; `None` where the entry names no id
 /// and secret. Fails with [`DriverError::NoPersonServerEntry`] for a connector and an entry that
@@ -310,14 +314,56 @@ pub(crate) async fn read_codex_sign_in_entry(
     })
 }
 
-// Reads server entries for one sign-in or one batch of address reads, Codex's config read once at
-// each root and the plugins' files once, however many entries they hold.
-struct CodexServerEntryReader<'sources> {
-    registry: &'sources CodexServiceRegistry,
-    home_folder: &'sources Path,
-    // Each root's merged config as a sign-in reads it, by the root it was read at.
-    configs: HashMap<PathBuf, CodexSignInConfig>,
-    plugins: Option<Vec<CodexPluginServer>>,
+impl From<CodexSignInError> for DriverError {
+    /// A login that ended in time with Codex's reason, an unreadable reply, a timeout or no saved
+    /// sign-in is the sign-in's failure of that kind; a service that closed before the login ended
+    /// answers `provider.unavailable` with how it closed bounded as `providerFailureDetail`; every
+    /// other failure is the daemon's own.
+    fn from(error: CodexSignInError) -> Self {
+        match error {
+            CodexSignInError::Failed { failure } => Self::SignInFailed(failure),
+            CodexSignInError::LoginReplyUnreadable => {
+                Self::SignInFailed(ProviderSignInFailure::ReplyUnreadable)
+            }
+            CodexSignInError::Unfinished => {
+                Self::SignInFailed(ProviderSignInFailure::DidNotFinishInTime)
+            }
+            CodexSignInError::NoSavedSignIn => {
+                Self::SignInFailed(ProviderSignInFailure::SignInNotSaved)
+            }
+            closed @ CodexSignInError::ConnectionClosed { .. } => {
+                Self::from(provider_failure_refusal(
+                    &DESCRIPTOR.provider_id(),
+                    "The Codex service running the MCP sign-in closed before the sign-in finished",
+                    RefusalCode::ProviderUnavailable,
+                    closed,
+                ))
+            }
+            other @ (CodexSignInError::FolderUnmade(_)
+            | CodexSignInError::CallerGone
+            | CodexSignInError::CredentialsUnreadable(_)) => Self::Internal(Box::new(other)),
+        }
+    }
+}
+
+// The whole address `entry`, `binding`'s, declares in its `url`. Fails with `NoPersonServerEntry`
+// where there is no entry or it names no `url`.
+fn read_entry_address(
+    entry: Option<&Map<String, Value>>,
+    binding: &McpServerBindingRef,
+) -> Result<McpServerAddressReading, DriverError> {
+    let Some(url) = entry
+        .and_then(|entry| entry.get(URL_MEMBER))
+        .and_then(Value::as_str)
+    else {
+        return Err(DriverError::from(NoPersonServerEntry {
+            binding: binding.clone(),
+        }));
+    };
+    Ok(McpServerAddress::new(url).map_or(
+        McpServerAddressReading::Unreadable,
+        McpServerAddressReading::Declared,
+    ))
 }
 
 impl<'sources> CodexServerEntryReader<'sources> {
@@ -423,13 +469,6 @@ impl<'sources> CodexServerEntryReader<'sources> {
     }
 }
 
-// What a sign-in reads of the person's merged config at one folder: the servers it declares,
-// `None` where it declares none, and the global callback settings.
-struct CodexSignInConfig {
-    servers: Option<Map<String, Value>>,
-    callback_settings: CodexCallbackSettings,
-}
-
 /// The settings of a sign-in's own Codex home: sign-ins kept in a file, the person's global
 /// `callback_settings`, and `entry` as the one server `name`, its `null` members dropped since
 /// TOML has none. Fails when the entry holds a value TOML cannot write.
@@ -468,27 +507,6 @@ fn drop_nulls(value: Value) -> Value {
         ),
         scalar @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => scalar,
     }
-}
-
-// The members of the login's reply the sign-in reads.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LoginReply {
-    authorization_url: String,
-    #[serde(default)]
-    login_id: Option<String>,
-}
-
-// The members of a completion notice the sign-in reads.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LoginCompleted {
-    name: String,
-    #[serde(default)]
-    login_id: Option<String>,
-    success: bool,
-    #[serde(default)]
-    error: Option<String>,
 }
 
 // Starts the login to `name` on `service`, hands its authorization address out through
@@ -587,24 +605,6 @@ async fn read_saved_sign_in(
 
 fn unreadable(error: io::Error) -> CodexSignInError {
     CodexSignInError::CredentialsUnreadable(Box::new(error))
-}
-
-// One saved sign-in as Codex writes it in its file. It derives no `Debug`, since it holds tokens.
-#[derive(Deserialize)]
-struct CodexSavedSignIn {
-    server_name: String,
-    server_url: String,
-    #[serde(default)]
-    issuer: Option<String>,
-    client_id: String,
-    #[serde(deserialize_with = "read_secret")]
-    access_token: SecretString,
-    #[serde(default)]
-    expires_at: Option<u64>,
-    #[serde(default, deserialize_with = "read_optional_secret")]
-    refresh_token: Option<SecretString>,
-    #[serde(default)]
-    scopes: Vec<String>,
 }
 
 /// The sign-in Codex's saved sign-ins file `text` holds for the server `name` at `address`,

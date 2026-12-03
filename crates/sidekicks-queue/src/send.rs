@@ -150,6 +150,13 @@ pub(crate) struct QueueSends {
     pub(crate) route_write_pause: sidekicks_std::pause_point::PausePoint,
 }
 
+// Why a send's write did not land: a guard the caller answers itself, or a refusal or a fault.
+enum SendFailure {
+    RouteChanged,
+    RetryChanged,
+    Error(Box<QueueError>),
+}
+
 impl QueueSends {
     /// Sends over `deps`.
     pub(crate) fn new(deps: QueueSendsDeps) -> Self {
@@ -561,13 +568,6 @@ impl QueueSends {
             })
             .await
     }
-}
-
-// Why a send's write did not land: a guard the caller answers itself, or a refusal or a fault.
-enum SendFailure {
-    RouteChanged,
-    RetryChanged,
-    Error(Box<QueueError>),
 }
 
 // The account and limits the run `item` opens is admitted against and with.

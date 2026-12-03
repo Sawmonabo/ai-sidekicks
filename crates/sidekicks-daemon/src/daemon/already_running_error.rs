@@ -20,6 +20,18 @@ pub(crate) enum HeldPlace {
     Socket(PathBuf),
 }
 
+/// A start's refusal because another daemon already holds `held_place`, in the words a person
+/// reads; `source` is the failure that showed it, when one did.
+#[derive(Debug, thiserror::Error)]
+#[error("{held_place}")]
+pub(crate) struct DaemonAlreadyRunningError {
+    /// What the other daemon holds.
+    pub(crate) held_place: HeldPlace,
+    /// The failure that showed the place is held, such as a refused bind or a lock held elsewhere.
+    #[source]
+    pub(crate) source: Option<Box<dyn Error + Send + Sync>>,
+}
+
 impl Display for HeldPlace {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -31,18 +43,6 @@ impl Display for HeldPlace {
             ),
         }
     }
-}
-
-/// A start's refusal because another daemon already holds `held_place`, in the words a person
-/// reads; `source` is the failure that showed it, when one did.
-#[derive(Debug, thiserror::Error)]
-#[error("{held_place}")]
-pub(crate) struct DaemonAlreadyRunningError {
-    /// What the other daemon holds.
-    pub(crate) held_place: HeldPlace,
-    /// The failure that showed the place is held, such as a refused bind or a lock held elsewhere.
-    #[source]
-    pub(crate) source: Option<Box<dyn Error + Send + Sync>>,
 }
 
 impl From<HeldDataFolder> for DaemonAlreadyRunningError {

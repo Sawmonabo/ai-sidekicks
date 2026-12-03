@@ -86,6 +86,12 @@ const fn detection_of(flag: DriverCapabilityFlag) -> CapabilityDetection {
 
 assert_admissible_detection!(detection_of, CAPABILITY_PROBE_RULES.prohibited_names);
 
+/// One probe sent on a connection that started no conversation, its reply in the shape the probe's
+/// classifier reads: `{ result }`, or `{ error: { code, message } }` for the service's refusal.
+struct CodexCapabilityProbeExchange<'connection> {
+    connection: &'connection CodexAppServerConnection,
+}
+
 /// Starts `service` if it has not started and reads its build's capabilities, probed on a
 /// connection of the probe's own, which is closed as it is let go. Fails with the start's or the
 /// dial's error, when the service reported no build, and as the capability read does.
@@ -108,12 +114,6 @@ pub(crate) async fn probe_codex_service_capabilities(
         },
     )
     .await
-}
-
-/// One probe sent on a connection that started no conversation, its reply in the shape the probe's
-/// classifier reads: `{ result }`, or `{ error: { code, message } }` for the service's refusal.
-struct CodexCapabilityProbeExchange<'connection> {
-    connection: &'connection CodexAppServerConnection,
 }
 
 impl CapabilityProbeExchange for CodexCapabilityProbeExchange<'_> {

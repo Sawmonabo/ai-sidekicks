@@ -21,6 +21,8 @@ use crate::helpers::create_account_file;
 /// Any instant works as a scenario's start; this one is fixed so a failure reads the same twice.
 const START_MS: i64 = 1_900_000_000_000;
 
+static CLOCK_MS: AtomicI64 = AtomicI64::new(START_MS);
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Scenarios {
@@ -78,27 +80,6 @@ fn the_window_answers_every_scenario() {
             );
         }
     }
-}
-
-static CLOCK_MS: AtomicI64 = AtomicI64::new(START_MS);
-
-fn read_test_clock() -> Result<Timestamp, jiff::Error> {
-    Timestamp::from_millisecond(CLOCK_MS.load(Ordering::SeqCst))
-}
-
-fn build_sign_in_request(identity: &str) -> RateLimitCheckRequest {
-    RateLimitCheckRequest {
-        identity: identity.to_owned(),
-        endpoint: RateLimitEndpointGroup::AuthEndpoint,
-    }
-}
-
-async fn count(admission: &AccountFileAdmission, identity: &str) {
-    let answer = admission
-        .check_admission(build_sign_in_request(identity), None)
-        .await
-        .expect("the account file counts");
-    assert!(answer.allowed);
 }
 
 #[tokio::test(start_paused = true)]
@@ -166,4 +147,23 @@ async fn cleanup_ends_at_expiry_and_starts_even_if_a_count_is_dropped() {
         0,
         "its cleanup ran a window later"
     );
+}
+
+fn read_test_clock() -> Result<Timestamp, jiff::Error> {
+    Timestamp::from_millisecond(CLOCK_MS.load(Ordering::SeqCst))
+}
+
+fn build_sign_in_request(identity: &str) -> RateLimitCheckRequest {
+    RateLimitCheckRequest {
+        identity: identity.to_owned(),
+        endpoint: RateLimitEndpointGroup::AuthEndpoint,
+    }
+}
+
+async fn count(admission: &AccountFileAdmission, identity: &str) {
+    let answer = admission
+        .check_admission(build_sign_in_request(identity), None)
+        .await
+        .expect("the account file counts");
+    assert!(answer.allowed);
 }

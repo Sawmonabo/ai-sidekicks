@@ -37,31 +37,6 @@ use super::read_open_turn_steps;
 // The step bound the session sets where a case counts its turn's steps.
 const SESSION_STEP_BOUND: i64 = 3;
 
-// A stand-in gate whose terminal hook records each run's end, as the approval gate's hook cancels
-// the cards that run left pending.
-#[derive(Default)]
-struct TerminalRecorder {
-    ends: Mutex<Vec<(RunId, RunState)>>,
-}
-
-impl RunSetupGate for TerminalRecorder {
-    fn assert_run_ready<'a>(
-        &'a self,
-        _context: &'a RunSetupContext,
-    ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
-        Box::pin(std::future::ready(Ok(())))
-    }
-
-    fn on_run_terminal<'a>(
-        &'a self,
-        context: &'a RunTerminalContext,
-        _hold: Option<&'a SessionAppendHold>,
-    ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
-        lock(&self.ends).push((context.run_id, context.terminal_state));
-        Box::pin(std::future::ready(Ok(())))
-    }
-}
-
 // What a case's log holds beyond its open turn, and what it checks once the run is finalized.
 #[derive(Clone, Copy, Debug)]
 enum Logged {
@@ -421,4 +396,29 @@ fn a_held_call_settled_then_ended_counts_one_step() {
         .expect("the open turn reads")
         .expect("turn 1 is open");
     assert_eq!(open_turn.steps, 3);
+}
+
+// A stand-in gate whose terminal hook records each run's end, as the approval gate's hook cancels
+// the cards that run left pending.
+#[derive(Default)]
+struct TerminalRecorder {
+    ends: Mutex<Vec<(RunId, RunState)>>,
+}
+
+impl RunSetupGate for TerminalRecorder {
+    fn assert_run_ready<'a>(
+        &'a self,
+        _context: &'a RunSetupContext,
+    ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn on_run_terminal<'a>(
+        &'a self,
+        context: &'a RunTerminalContext,
+        _hold: Option<&'a SessionAppendHold>,
+    ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
+        lock(&self.ends).push((context.run_id, context.terminal_state));
+        Box::pin(std::future::ready(Ok(())))
+    }
 }

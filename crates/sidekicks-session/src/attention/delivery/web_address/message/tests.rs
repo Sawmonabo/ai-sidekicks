@@ -15,25 +15,6 @@ const PLAN: &str = "018f0000-0000-7000-8000-000000000003";
 const ARTIFACT: &str = "018f0000-0000-7000-8000-000000000008";
 const SENTENCE: &str = "Move the billing tables onto the second cluster tonight";
 
-/// The members every stored item carries, as an entry raised at 09:00 and still open.
-fn item(arm: Value) -> AttentionItem {
-    let mut item = json!({
-        "id": "entry-1", "momentId": "moment-1", "sessionId": SESSION,
-        "displayName": "Nightly bump", "sourceEventId": "event-1",
-        "createdAt": "2026-10-29T09:00:00.000Z", "bannerState": "pending",
-        "webAddressState": "pending", "webAddressAttemptCount": 0, "seen": false,
-    });
-    if let (Some(item), Value::Object(arm)) = (item.as_object_mut(), arm) {
-        item.extend(arm);
-    }
-    serde_json::from_value(item).expect("the test item reads")
-}
-
-fn body_of(item: &AttentionItem, subject: &AppLinkTarget) -> Value {
-    let message = WebAddressMessage::of_item(item, subject, MACHINE).expect("the item is sent");
-    serde_json::from_slice(&message.to_body()).expect("the body is JSON")
-}
-
 /// Mutation: the Notify step's notice left out of its text, or its run named as a session.
 #[test]
 fn a_notify_step_is_its_runs_name_and_its_notice() {
@@ -101,4 +82,23 @@ async fn a_message_names_its_session_and_never_a_word_of_its_transcript() {
             format!("sidekicks://session/{}", log.session_id)
         );
     }
+}
+
+/// The members every stored item carries, as an entry raised at 09:00 and still open.
+fn item(arm: Value) -> AttentionItem {
+    let mut item = json!({
+        "id": "entry-1", "momentId": "moment-1", "sessionId": SESSION,
+        "displayName": "Nightly bump", "sourceEventId": "event-1",
+        "createdAt": "2026-10-29T09:00:00.000Z", "bannerState": "pending",
+        "webAddressState": "pending", "webAddressAttemptCount": 0, "seen": false,
+    });
+    if let (Some(item), Value::Object(arm)) = (item.as_object_mut(), arm) {
+        item.extend(arm);
+    }
+    serde_json::from_value(item).expect("the test item reads")
+}
+
+fn body_of(item: &AttentionItem, subject: &AppLinkTarget) -> Value {
+    let message = WebAddressMessage::of_item(item, subject, MACHINE).expect("the item is sent");
+    serde_json::from_slice(&message.to_body()).expect("the body is JSON")
 }

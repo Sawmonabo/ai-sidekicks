@@ -435,28 +435,6 @@ impl CodexDriver {
         })
     }
 
-    // Every entry of the session's command list, from the live session's list or a fresh read on
-    // its account's service over the folder its runs work in.
-    async fn read_command_entries(
-        &self,
-        session_id: SessionId,
-        provider_account_id: ProviderAccountId,
-    ) -> Result<Vec<ProviderCommandEntry>, DriverError> {
-        let source = self
-            .resolve_command_source(session_id, provider_account_id)
-            .await?;
-        let listed = self
-            .provider_commands
-            .compose_provider_command_list(&source)
-            .await?;
-        Ok(listed
-            .bindings
-            .into_vec()
-            .into_iter()
-            .flat_map(|group| group.entries)
-            .collect())
-    }
-
     /// Follows the session's live command list until the subscription drops.
     pub(crate) fn subscribe_provider_commands(
         &self,
@@ -548,6 +526,28 @@ impl CodexDriver {
     ) -> Result<u64, Box<dyn Error + Send + Sync>> {
         self.log_expiry
             .expire(home, cutoff, || self.registry.is_home_quiet(home))
+    }
+
+    // Every entry of the session's command list, from the live session's list or a fresh read on
+    // its account's service over the folder its runs work in.
+    async fn read_command_entries(
+        &self,
+        session_id: SessionId,
+        provider_account_id: ProviderAccountId,
+    ) -> Result<Vec<ProviderCommandEntry>, DriverError> {
+        let source = self
+            .resolve_command_source(session_id, provider_account_id)
+            .await?;
+        let listed = self
+            .provider_commands
+            .compose_provider_command_list(&source)
+            .await?;
+        Ok(listed
+            .bindings
+            .into_vec()
+            .into_iter()
+            .flat_map(|group| group.entries)
+            .collect())
     }
 }
 

@@ -57,6 +57,12 @@ pub(super) struct Reservation {
     pub(super) started_generation: Option<CredentialGeneration>,
 }
 
+/// An open attempt, run to its one end on its own task; its reservation frees the account's slot
+/// once the attempt has settled.
+struct Attempt {
+    reservation: Reservation,
+}
+
 impl Reservation {
     // Takes the account's home once a renewal running there has ended, marks it as signing in,
     // notes a registered account's credential generation, starts the flow on `arm` in it, lets the
@@ -170,20 +176,6 @@ impl Reservation {
         );
         (Attempt { reservation: self }, is_cancel_asked)
     }
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        lock(&self.services.attempts)
-            .attempts
-            .remove(&self.attempt_id);
-    }
-}
-
-/// An open attempt, run to its one end on its own task; its reservation frees the account's slot
-/// once the attempt has settled.
-struct Attempt {
-    reservation: Reservation,
 }
 
 impl Attempt {
@@ -445,5 +437,13 @@ pub(super) async fn abandon(
             error = &error as &(dyn Error + 'static),
             "a sign-in's minted home kept its mark; the next start clears it"
         );
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        lock(&self.services.attempts)
+            .attempts
+            .remove(&self.attempt_id);
     }
 }

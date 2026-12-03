@@ -4,8 +4,6 @@
 //! `Allow once` on a block by Claude Code's reviewer. A choice is settled before an interrupt or a
 //! message goes, as Claude Code itself would settle it.
 
-mod lead_writes;
-
 use std::sync::{Arc, Mutex};
 
 use futures::future::try_join_all;
@@ -63,6 +61,50 @@ use crate::port::running_command_publisher::{
     CommandStopCause, RunningCommandParams, StopCommandParams,
 };
 
+mod lead_writes;
+
+#[derive(Default, serde::Deserialize)]
+struct CancelAsyncMessageReply {
+    #[serde(default, deserialize_with = "read_lenient")]
+    cancelled: Option<bool>,
+}
+
+/// What a choice Claude Code holds a run on is settled for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeChoiceSettling {
+    /// An interrupt or an undo is about to go, a refusal's end recorded by the dialogs.
+    Interrupt,
+    /// A person's interrupt is about to go, a refusal's end written by the run engine with it.
+    PersonInterrupt,
+    /// A message the person sent is about to go.
+    QueuedMessage,
+}
+
+/// Interrupt, pause, continue, withdraw, background and answers on live Claude runs.
+pub(crate) struct ClaudeRunControls {
+    /// Starts the session's own runs, and reaches its slots, routes, streams and messages.
+    pub(crate) start: ClaudeRunStart,
+    /// The choices Claude Code holds a run on.
+    pub(crate) dialogs: Arc<ClaudeProviderDialogs<ClaudeStreamDialogPorts>>,
+    /// The requests Claude Code holds runs on.
+    pub(crate) requests: Arc<ClaudeInboundRequests>,
+    /// Every session's pauses, which its hooks answer from.
+    pub(crate) pauses: Arc<Mutex<ClaudeRunPauses>>,
+    /// The words waiting for each running helper.
+    pub(crate) helper_steers: Arc<Mutex<ClaudeHelperSteers>>,
+    /// The interventions, which hold the steers a `Send now` keeps back.
+    pub(crate) interventions: Arc<ClaudeInterventions>,
+    /// Every session's command channels, which find a command run by a process apart from the
+    /// session's own.
+    pub(crate) command_channels: Arc<ClaudeCommandChannels>,
+    /// The copy kept before each edit a continued helper's held call makes, once registered.
+    pub(crate) edit_checkpoint: Arc<PortRegistration<Arc<dyn EditCheckpoint>>>,
+    /// The windows of the commands a continued helper's held calls run with no wrapper.
+    pub(crate) command_windows: Arc<ClaudeCommandWindows>,
+}
+
+lenient_object!(CancelAsyncMessageReply);
+
 /// Takes back `message_uuid`, a message written onto `live`'s process that Claude Code has not
 /// read yet; answers whether it was taken back, `false` once Claude Code had read it. Fails as the
 /// request fails.
@@ -83,14 +125,6 @@ pub(crate) async fn cancel_written_message(
     Ok(reply.cancelled == Some(true))
 }
 
-#[derive(Default, serde::Deserialize)]
-struct CancelAsyncMessageReply {
-    #[serde(default, deserialize_with = "read_lenient")]
-    cancelled: Option<bool>,
-}
-
-lenient_object!(CancelAsyncMessageReply);
-
 /// The session a choice is settled on, as the dialogs read it.
 pub(crate) fn claude_dialog_session<'a>(
     live: &'a LiveClaudeSession,
@@ -103,17 +137,6 @@ pub(crate) fn claude_dialog_session<'a>(
         offered_models: &live.initialize.models,
         provider_account_id: live.admitted_provider_account_id(),
     }
-}
-
-/// What a choice Claude Code holds a run on is settled for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaudeChoiceSettling {
-    /// An interrupt or an undo is about to go, a refusal's end recorded by the dialogs.
-    Interrupt,
-    /// A person's interrupt is about to go, a refusal's end written by the run engine with it.
-    PersonInterrupt,
-    /// A message the person sent is about to go.
-    QueuedMessage,
 }
 
 /// Settles the choice `run_id` is held on before an interrupt or a message goes, what it delivers
@@ -138,29 +161,6 @@ pub(crate) async fn settle_claude_choice(
             dialogs.settle_for_queued_message(&session, run_id).await
         }
     }
-}
-
-/// Interrupt, pause, continue, withdraw, background and answers on live Claude runs.
-pub(crate) struct ClaudeRunControls {
-    /// Starts the session's own runs, and reaches its slots, routes, streams and messages.
-    pub(crate) start: ClaudeRunStart,
-    /// The choices Claude Code holds a run on.
-    pub(crate) dialogs: Arc<ClaudeProviderDialogs<ClaudeStreamDialogPorts>>,
-    /// The requests Claude Code holds runs on.
-    pub(crate) requests: Arc<ClaudeInboundRequests>,
-    /// Every session's pauses, which its hooks answer from.
-    pub(crate) pauses: Arc<Mutex<ClaudeRunPauses>>,
-    /// The words waiting for each running helper.
-    pub(crate) helper_steers: Arc<Mutex<ClaudeHelperSteers>>,
-    /// The interventions, which hold the steers a `Send now` keeps back.
-    pub(crate) interventions: Arc<ClaudeInterventions>,
-    /// Every session's command channels, which find a command run by a process apart from the
-    /// session's own.
-    pub(crate) command_channels: Arc<ClaudeCommandChannels>,
-    /// The copy kept before each edit a continued helper's held call makes, once registered.
-    pub(crate) edit_checkpoint: Arc<PortRegistration<Arc<dyn EditCheckpoint>>>,
-    /// The windows of the commands a continued helper's held calls run with no wrapper.
-    pub(crate) command_windows: Arc<ClaudeCommandWindows>,
 }
 
 impl ClaudeRunControls {

@@ -17,6 +17,17 @@ use crate::run::engine::{RunEngine, settled};
 use crate::run::read::RunRead;
 use crate::run::state_change::{RunStateChange, RunWriteCompanions};
 
+// Lands a terminal write's link on every exit path of the write, its future dropped included,
+// since a write once queued is not withdrawn.
+struct EndingGuard<'engine> {
+    // The engine's live runs.
+    live: &'engine Mutex<LiveRuns>,
+    // The run being ended.
+    run_id: RunId,
+    // The write's link.
+    entry: Arc<EndingWrite>,
+}
+
 impl RunEngine {
     /// Writes `change`, under `hold` where the caller holds the run's session. A terminal is kept
     /// in flight for a continue to wait on and carries the settle of every intervention left with
@@ -105,17 +116,6 @@ impl RunEngine {
             .retain(|(reached_run_id, _)| reached_run_id != run_id);
         live.mark_starting_run_ended(run_id);
     }
-}
-
-// Lands a terminal write's link on every exit path of the write, its future dropped included,
-// since a write once queued is not withdrawn.
-struct EndingGuard<'engine> {
-    // The engine's live runs.
-    live: &'engine Mutex<LiveRuns>,
-    // The run being ended.
-    run_id: RunId,
-    // The write's link.
-    entry: Arc<EndingWrite>,
 }
 
 impl EndingGuard<'_> {

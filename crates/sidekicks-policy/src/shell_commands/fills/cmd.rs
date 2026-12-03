@@ -11,46 +11,6 @@
 
 use std::ops::Range;
 
-/// Whether the byte before `at` in `text` is a `^` cmd.exe reads as an escape: one outside double
-/// quotes and not itself escaped. Inside `"…"` cmd.exe reads `^` as plain text, so a regex anchor
-/// such as `grep "^{{ x }}"` stands.
-pub(super) fn follows_a_cmd_escape(text: &str, at: usize) -> bool {
-    let mut is_quoted = false;
-    let mut is_escaping = false;
-    for &byte in &text.as_bytes()[..at] {
-        if std::mem::take(&mut is_escaping) {
-            continue;
-        }
-        match byte {
-            b'"' => is_quoted = !is_quoted,
-            b'^' if !is_quoted => is_escaping = true,
-            _ => {}
-        }
-    }
-    is_escaping
-}
-
-/// Whether the fill at `placeholder` in `line` sits in the modifier text of a `%NAME:…%`
-/// reference that writes a `~` substring or `=` substitution form: cmd.exe's first phase reads it
-/// as the form's own text, so the value never reaches the command. Any `%` may open such a
-/// reference, since only the launch knows which names are defined; a name holding `=` is no
-/// variable, and modifier text writing neither form stays as written.
-pub(super) fn is_in_reference_modifier(line: &str, placeholder: &Range<usize>) -> bool {
-    line[..placeholder.start]
-        .match_indices('%')
-        .any(|(start, _)| {
-            reference_at(line, start).is_some_and(|reference| {
-                let name = &line[reference.name];
-                !name.is_empty()
-                    && !name.contains('=')
-                    && reference.modifier.is_some_and(|modifier| {
-                        modifier.contains(&placeholder.start)
-                            && modifier_form(&line[modifier]).is_some()
-                    })
-            })
-        })
-}
-
 /// How cmd.exe's second phase takes one character of the line.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CharacterReading {
@@ -162,6 +122,46 @@ struct ReferenceText {
     modifier: Option<Range<usize>>,
     /// Just past the closing `%`.
     end: usize,
+}
+
+/// Whether the byte before `at` in `text` is a `^` cmd.exe reads as an escape: one outside double
+/// quotes and not itself escaped. Inside `"…"` cmd.exe reads `^` as plain text, so a regex anchor
+/// such as `grep "^{{ x }}"` stands.
+pub(super) fn follows_a_cmd_escape(text: &str, at: usize) -> bool {
+    let mut is_quoted = false;
+    let mut is_escaping = false;
+    for &byte in &text.as_bytes()[..at] {
+        if std::mem::take(&mut is_escaping) {
+            continue;
+        }
+        match byte {
+            b'"' => is_quoted = !is_quoted,
+            b'^' if !is_quoted => is_escaping = true,
+            _ => {}
+        }
+    }
+    is_escaping
+}
+
+/// Whether the fill at `placeholder` in `line` sits in the modifier text of a `%NAME:…%`
+/// reference that writes a `~` substring or `=` substitution form: cmd.exe's first phase reads it
+/// as the form's own text, so the value never reaches the command. Any `%` may open such a
+/// reference, since only the launch knows which names are defined; a name holding `=` is no
+/// variable, and modifier text writing neither form stays as written.
+pub(super) fn is_in_reference_modifier(line: &str, placeholder: &Range<usize>) -> bool {
+    line[..placeholder.start]
+        .match_indices('%')
+        .any(|(start, _)| {
+            reference_at(line, start).is_some_and(|reference| {
+                let name = &line[reference.name];
+                !name.is_empty()
+                    && !name.contains('=')
+                    && reference.modifier.is_some_and(|modifier| {
+                        modifier.contains(&placeholder.start)
+                            && modifier_form(&line[modifier]).is_some()
+                    })
+            })
+        })
 }
 
 /// `line` with the author's `^` and `!` written so cmd.exe's delayed expansion hands the command

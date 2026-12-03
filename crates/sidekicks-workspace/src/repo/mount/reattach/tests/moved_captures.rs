@@ -23,14 +23,6 @@ use crate::git::turn_snapshot::capture_folder::{
 use crate::repo::mount::reattach::moved_captures::UncarriedCaptures;
 use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
 
-// The mounts of `project_id` still recording a carry of their captures.
-fn records(fixture: &ReattachFixture, project_id: &str) -> i64 {
-    fixture.roots.count(&format!(
-        "SELECT count(*) FROM repo_mounts WHERE project_id = '{project_id}' \
-         AND json_extract(metadata, '$.capturesMovedFrom') IS NOT NULL"
-    ))
-}
-
 // Another project's mount, moved into a folder whose carry cannot be made.
 const HELD_MOUNT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e95";
 
@@ -45,125 +37,6 @@ struct CapturedBeforeMove {
     capture_folder: CaptureFolder,
     blob: String,
     head: String,
-}
-
-// Records the mount's first commit and a past run's context, and writes a file's words into the
-// session's capture folder of the mount's repository.
-async fn capture_before_a_move(fixture: &ReattachFixture) -> CapturedBeforeMove {
-    let git = &fixture.roots.git;
-    let workspace_id = fixture.roots.bind().await;
-    let repository = fixture.roots.repository.clone();
-    let head = git_in(git, &repository, &["rev-parse", "HEAD"]).await;
-    let root_commit = git_in(git, &repository, &["rev-list", "--max-parents=0", "HEAD"]).await;
-    let old_common = repository.join(".git");
-    fixture
-        .roots
-        .rows
-        .execute_batch(&format!(
-            "UPDATE repo_mounts SET metadata = json_set(metadata, '$.rootCommit', '{root_commit}') \
-             WHERE id = '{MOUNT_ID}';
-             INSERT INTO branch_contexts (id, workspace_id, base_branch, head_branch, created_at, \
-             updated_at) VALUES ('branch-context', '{workspace_id}', 'main', 'main', \
-             '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}');
-             INSERT INTO run_execution_contexts (run_id, session_id, workspace_id, \
-             execution_mode, execution_root, checkout_root, git_common_dir, branch_context_id, \
-             created_at, released_at) VALUES ('{RUN_ID}', '{SESSION_ID}', '{workspace_id}', \
-             'boundRoot', '{root}', '{root}', '{common}', 'branch-context', '{PARENT_ROWS_AT}', \
-             '{PARENT_ROWS_AT}')",
-            root = repository.to_string_lossy(),
-            common = old_common.to_string_lossy(),
-        ))
-        .expect("the mount records its first commit and a past run its context");
-    let owner = session_storage_folder(
-        &fixture.roots.scratch.path().join("data"),
-        &SessionId::new(SESSION_ID).expect("the id is a UUID"),
-    );
-    let captured_file = fixture.roots.scratch.path().join("captured.txt");
-    std::fs::write(&captured_file, "the captured words").expect("the file is written");
-    let capture_folder =
-        CaptureFolder::open_or_create(git, None, &fixture.packing, &owner, &old_common)
-            .await
-            .expect("the capture folder is made");
-    let blob = capture_git(
-        git,
-        &capture_folder,
-        &["hash-object", "-w", &captured_file.to_string_lossy()],
-    )
-    .await;
-    CapturedBeforeMove {
-        owner,
-        old_common,
-        capture_folder,
-        blob,
-        head,
-    }
-}
-
-// Puts the rows back as a stop between the first move's write and its carry leaves them, and the
-// capture folder too from `carried_name` when given, then holds the carry as the start does and
-// answers it.
-async fn stop_before_the_carry(
-    fixture: &ReattachFixture,
-    captured: &CapturedBeforeMove,
-    carried_name: Option<&str>,
-) -> UncarriedCaptures {
-    leave_the_carry(fixture, captured, carried_name);
-    fixture
-        .service
-        .expect_moved_captures()
-        .await
-        .expect("the start holds the carry before anything captures")
-}
-
-// Puts the rows back as a stop between the first move's write and its carry leaves them, and the
-// capture folder too from `carried_name` when given.
-fn leave_the_carry(
-    fixture: &ReattachFixture,
-    captured: &CapturedBeforeMove,
-    carried_name: Option<&str>,
-) {
-    fixture
-        .roots
-        .rows
-        .execute_batch(&format!(
-            "UPDATE repo_mounts SET metadata = json_set(metadata, \
-             '$.capturesMovedFrom', json_array('{old}')) WHERE state = 'attached';
-             UPDATE run_execution_contexts SET git_common_dir = '{old}'",
-            old = captured.old_common.to_string_lossy(),
-        ))
-        .expect("the stop leaves the move's write alone");
-    if let Some(carried_name) = carried_name {
-        std::fs::rename(
-            captured.owner.join(CAPTURES_SEGMENT).join(carried_name),
-            captured.capture_folder.folder(),
-        )
-        .expect("the capture folder is as it was before the carry");
-    }
-}
-
-// The carry is done: the run's context names `common`, no mount records a carry, and the capture
-// is found and read at `common`'s capture folder with the repository's history.
-async fn assert_found_at(fixture: &ReattachFixture, captured: &CapturedBeforeMove, common: &Path) {
-    let git = &fixture.roots.git;
-    assert_eq!(
-        fixture.text(&format!(
-            "SELECT git_common_dir FROM run_execution_contexts WHERE run_id = '{RUN_ID}'"
-        )),
-        Some(common.to_string_lossy().into_owned())
-    );
-    assert_eq!(records(fixture, MOUNT_ID), 0);
-    let found = CaptureFolder::open_existing(&fixture.packing, &captured.owner, common)
-        .await
-        .expect("the captures folder reads")
-        .expect("the capture folder is found at the new folder");
-    assert_eq!(
-        capture_git(git, &found, &["cat-file", "-p", &captured.blob]).await,
-        "the captured words"
-    );
-    assert_eq!(
-        capture_git(git, &found, &["cat-file", "-t", &captured.head]).await,
-        "commit"
-    );
 }
 
 // A capture taken before a first move is found and read after a second move made before the first
@@ -541,4 +414,131 @@ async fn capture_git(
         .expect("git prints UTF-8")
         .trim()
         .to_owned()
+}
+
+// The mounts of `project_id` still recording a carry of their captures.
+fn records(fixture: &ReattachFixture, project_id: &str) -> i64 {
+    fixture.roots.count(&format!(
+        "SELECT count(*) FROM repo_mounts WHERE project_id = '{project_id}' \
+         AND json_extract(metadata, '$.capturesMovedFrom') IS NOT NULL"
+    ))
+}
+
+// Records the mount's first commit and a past run's context, and writes a file's words into the
+// session's capture folder of the mount's repository.
+async fn capture_before_a_move(fixture: &ReattachFixture) -> CapturedBeforeMove {
+    let git = &fixture.roots.git;
+    let workspace_id = fixture.roots.bind().await;
+    let repository = fixture.roots.repository.clone();
+    let head = git_in(git, &repository, &["rev-parse", "HEAD"]).await;
+    let root_commit = git_in(git, &repository, &["rev-list", "--max-parents=0", "HEAD"]).await;
+    let old_common = repository.join(".git");
+    fixture
+        .roots
+        .rows
+        .execute_batch(&format!(
+            "UPDATE repo_mounts SET metadata = json_set(metadata, '$.rootCommit', '{root_commit}') \
+             WHERE id = '{MOUNT_ID}';
+             INSERT INTO branch_contexts (id, workspace_id, base_branch, head_branch, created_at, \
+             updated_at) VALUES ('branch-context', '{workspace_id}', 'main', 'main', \
+             '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}');
+             INSERT INTO run_execution_contexts (run_id, session_id, workspace_id, \
+             execution_mode, execution_root, checkout_root, git_common_dir, branch_context_id, \
+             created_at, released_at) VALUES ('{RUN_ID}', '{SESSION_ID}', '{workspace_id}', \
+             'boundRoot', '{root}', '{root}', '{common}', 'branch-context', '{PARENT_ROWS_AT}', \
+             '{PARENT_ROWS_AT}')",
+            root = repository.to_string_lossy(),
+            common = old_common.to_string_lossy(),
+        ))
+        .expect("the mount records its first commit and a past run its context");
+    let owner = session_storage_folder(
+        &fixture.roots.scratch.path().join("data"),
+        &SessionId::new(SESSION_ID).expect("the id is a UUID"),
+    );
+    let captured_file = fixture.roots.scratch.path().join("captured.txt");
+    std::fs::write(&captured_file, "the captured words").expect("the file is written");
+    let capture_folder =
+        CaptureFolder::open_or_create(git, None, &fixture.packing, &owner, &old_common)
+            .await
+            .expect("the capture folder is made");
+    let blob = capture_git(
+        git,
+        &capture_folder,
+        &["hash-object", "-w", &captured_file.to_string_lossy()],
+    )
+    .await;
+    CapturedBeforeMove {
+        owner,
+        old_common,
+        capture_folder,
+        blob,
+        head,
+    }
+}
+
+// Puts the rows back as a stop between the first move's write and its carry leaves them, and the
+// capture folder too from `carried_name` when given, then holds the carry as the start does and
+// answers it.
+async fn stop_before_the_carry(
+    fixture: &ReattachFixture,
+    captured: &CapturedBeforeMove,
+    carried_name: Option<&str>,
+) -> UncarriedCaptures {
+    leave_the_carry(fixture, captured, carried_name);
+    fixture
+        .service
+        .expect_moved_captures()
+        .await
+        .expect("the start holds the carry before anything captures")
+}
+
+// Puts the rows back as a stop between the first move's write and its carry leaves them, and the
+// capture folder too from `carried_name` when given.
+fn leave_the_carry(
+    fixture: &ReattachFixture,
+    captured: &CapturedBeforeMove,
+    carried_name: Option<&str>,
+) {
+    fixture
+        .roots
+        .rows
+        .execute_batch(&format!(
+            "UPDATE repo_mounts SET metadata = json_set(metadata, \
+             '$.capturesMovedFrom', json_array('{old}')) WHERE state = 'attached';
+             UPDATE run_execution_contexts SET git_common_dir = '{old}'",
+            old = captured.old_common.to_string_lossy(),
+        ))
+        .expect("the stop leaves the move's write alone");
+    if let Some(carried_name) = carried_name {
+        std::fs::rename(
+            captured.owner.join(CAPTURES_SEGMENT).join(carried_name),
+            captured.capture_folder.folder(),
+        )
+        .expect("the capture folder is as it was before the carry");
+    }
+}
+
+// The carry is done: the run's context names `common`, no mount records a carry, and the capture
+// is found and read at `common`'s capture folder with the repository's history.
+async fn assert_found_at(fixture: &ReattachFixture, captured: &CapturedBeforeMove, common: &Path) {
+    let git = &fixture.roots.git;
+    assert_eq!(
+        fixture.text(&format!(
+            "SELECT git_common_dir FROM run_execution_contexts WHERE run_id = '{RUN_ID}'"
+        )),
+        Some(common.to_string_lossy().into_owned())
+    );
+    assert_eq!(records(fixture, MOUNT_ID), 0);
+    let found = CaptureFolder::open_existing(&fixture.packing, &captured.owner, common)
+        .await
+        .expect("the captures folder reads")
+        .expect("the capture folder is found at the new folder");
+    assert_eq!(
+        capture_git(git, &found, &["cat-file", "-p", &captured.blob]).await,
+        "the captured words"
+    );
+    assert_eq!(
+        capture_git(git, &found, &["cat-file", "-t", &captured.head]).await,
+        "commit"
+    );
 }

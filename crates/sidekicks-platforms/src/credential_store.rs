@@ -13,13 +13,6 @@
 //! Every call on a store blocks until the store answers, which on a locked store is when the person
 //! answers its unlock prompt, so a caller runs it on a blocking thread under its own time limit.
 
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) mod blocking;
-#[cfg(any(test, feature = "test-support"))]
-mod in_memory;
-mod pieces;
-pub(crate) mod seal;
-
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
@@ -36,6 +29,13 @@ use crate::credential_store::seal::CredentialSeal;
 use crate::macos::credential_store as native;
 #[cfg(target_os = "windows")]
 use crate::windows::credential_store as native;
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod blocking;
+#[cfg(any(test, feature = "test-support"))]
+mod in_memory;
+mod pieces;
+pub(crate) mod seal;
 
 /// How long one call on the operating system's credential store may take from its turn at the
 /// store, a prompt included; a call of the keychain tool held past it is ended.
@@ -55,6 +55,62 @@ pub enum SecretStoreOffer {
     SealService(CredentialSeal),
 }
 
+/// Opens the operating system's credential store and names it for the service log.
+#[derive(Clone, Copy, Debug)]
+pub struct StoreOpener {
+    open: fn() -> Result<CredentialStore, CredentialStoreError>,
+    description: &'static str,
+}
+
+/// The operating system's credential store, each value filed under a service and an account. Every
+/// call blocks; see the module doc.
+#[derive(Clone, Debug)]
+pub struct CredentialStore {
+    store: Arc<keyring_core::CredentialStore>,
+    // The settings every entry is built with: the platform's own, none on a test's store.
+    modifiers: &'static [(&'static str, &'static str)],
+    // The search that finds the items filed under a service, before the exact filter.
+    search_spec: fn(&str) -> Vec<(&'static str, String)>,
+    // The most bytes one entry holds, none when the store sets no cap.
+    entry_capacity: Option<usize>,
+}
+
+/// One item a store's listing found, with the handle that removes it.
+#[derive(Debug)]
+pub struct StoreAccount {
+    account: String,
+    entry: Entry,
+}
+
+/// A credential store call the store refused or could not answer. It says whether the store is
+/// locked, read from the store's own error, and never carries a stored value.
+#[derive(Debug, thiserror::Error)]
+pub struct CredentialStoreError {
+    is_locked: bool,
+    #[source]
+    failure: StoreFailure,
+}
+
+// What went wrong in the store, without the stored bytes or the matching entries its own error
+// carries.
+#[derive(Debug, thiserror::Error)]
+enum StoreFailure {
+    #[error("the store failed")]
+    Platform(#[source] PlatformError),
+    #[error("the store refused access")]
+    NoAccess(#[source] PlatformError),
+    #[error("the stored value is not UTF-8 text")]
+    BadEncoding,
+    #[error("the stored value is malformed")]
+    BadDataFormat(#[source] PlatformError),
+    #[error("{count} stored values match the entry")]
+    Ambiguous { count: usize },
+    #[error("{message}")]
+    Refused { message: String },
+    #[error("the store failed in a way this build does not know")]
+    Unknown,
+}
+
 /// What this machine offers for the daemon's secrets: its credential store on macOS and Windows,
 /// systemd's credential service on Linux.
 pub fn secret_store_offer() -> SecretStoreOffer {
@@ -71,13 +127,6 @@ pub fn secret_store_offer() -> SecretStoreOffer {
     }
 }
 
-/// Opens the operating system's credential store and names it for the service log.
-#[derive(Clone, Copy, Debug)]
-pub struct StoreOpener {
-    open: fn() -> Result<CredentialStore, CredentialStoreError>,
-    description: &'static str,
-}
-
 impl StoreOpener {
     /// Opens the store. Blocks while it does. Fails with [`CredentialStoreError`] when the store
     /// cannot be built.
@@ -89,19 +138,6 @@ impl StoreOpener {
     pub fn description(&self) -> &'static str {
         self.description
     }
-}
-
-/// The operating system's credential store, each value filed under a service and an account. Every
-/// call blocks; see the module doc.
-#[derive(Clone, Debug)]
-pub struct CredentialStore {
-    store: Arc<keyring_core::CredentialStore>,
-    // The settings every entry is built with: the platform's own, none on a test's store.
-    modifiers: &'static [(&'static str, &'static str)],
-    // The search that finds the items filed under a service, before the exact filter.
-    search_spec: fn(&str) -> Vec<(&'static str, String)>,
-    // The most bytes one entry holds, none when the store sets no cap.
-    entry_capacity: Option<usize>,
 }
 
 impl CredentialStore {
@@ -335,13 +371,6 @@ impl CredentialStore {
     }
 }
 
-/// One item a store's listing found, with the handle that removes it.
-#[derive(Debug)]
-pub struct StoreAccount {
-    account: String,
-    entry: Entry,
-}
-
 impl StoreAccount {
     /// The account the item is filed under.
     pub fn account(&self) -> &str {
@@ -353,25 +382,6 @@ impl StoreAccount {
     /// used.
     pub fn remove(&self) -> Result<bool, CredentialStoreError> {
         remove_entry(&self.entry)
-    }
-}
-
-/// A credential store call the store refused or could not answer. It says whether the store is
-/// locked, read from the store's own error, and never carries a stored value.
-#[derive(Debug, thiserror::Error)]
-pub struct CredentialStoreError {
-    is_locked: bool,
-    #[source]
-    failure: StoreFailure,
-}
-
-impl fmt::Display for CredentialStoreError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(if self.is_locked {
-            "the credential store is locked"
-        } else {
-            "the credential store cannot be used"
-        })
     }
 }
 
@@ -429,39 +439,6 @@ impl CredentialStoreError {
     }
 }
 
-// Whether the platform store's `failure` says it is locked, as the platform's module reads it.
-#[cfg(not(target_os = "linux"))]
-fn is_locked_failure(failure: &(dyn Error + 'static)) -> bool {
-    native::is_locked(failure)
-}
-
-// Linux keeps no credential store of its own: only a test's store answers there, and it is never
-// locked.
-#[cfg(target_os = "linux")]
-fn is_locked_failure(_failure: &(dyn Error + 'static)) -> bool {
-    false
-}
-
-// What went wrong in the store, without the stored bytes or the matching entries its own error
-// carries.
-#[derive(Debug, thiserror::Error)]
-enum StoreFailure {
-    #[error("the store failed")]
-    Platform(#[source] PlatformError),
-    #[error("the store refused access")]
-    NoAccess(#[source] PlatformError),
-    #[error("the stored value is not UTF-8 text")]
-    BadEncoding,
-    #[error("the stored value is malformed")]
-    BadDataFormat(#[source] PlatformError),
-    #[error("{count} stored values match the entry")]
-    Ambiguous { count: usize },
-    #[error("{message}")]
-    Refused { message: String },
-    #[error("the store failed in a way this build does not know")]
-    Unknown,
-}
-
 impl StoreFailure {
     fn platform_error(&self) -> Option<&PlatformError> {
         match self {
@@ -472,6 +449,16 @@ impl StoreFailure {
                 None
             }
         }
+    }
+}
+
+impl fmt::Display for CredentialStoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(if self.is_locked {
+            "the credential store is locked"
+        } else {
+            "the credential store cannot be used"
+        })
     }
 }
 
@@ -505,6 +492,19 @@ impl From<keyring_core::Error> for StoreFailure {
             _ => Self::Unknown,
         }
     }
+}
+
+// Whether the platform store's `failure` says it is locked, as the platform's module reads it.
+#[cfg(not(target_os = "linux"))]
+fn is_locked_failure(failure: &(dyn Error + 'static)) -> bool {
+    native::is_locked(failure)
+}
+
+// Linux keeps no credential store of its own: only a test's store answers there, and it is never
+// locked.
+#[cfg(target_os = "linux")]
+fn is_locked_failure(_failure: &(dyn Error + 'static)) -> bool {
+    false
 }
 
 // Removes `entry`'s value; `false` when none was held.

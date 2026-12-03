@@ -17,6 +17,16 @@ use crate::runtime_binding::writer::RuntimeBindingWriter;
 // The key of a binding's recovery data that names the home holding its conversation.
 const CONVERSATION_HOME_KEY: &str = "conversationHome";
 
+/// The home a switch keeps in each binding it moves off the account whose home holds the
+/// conversation, with the pool the bindings' recovery data is read through.
+#[derive(Clone)]
+pub(crate) struct ClaudeConversationHomeKeep {
+    /// Where the bindings' recovery data is read.
+    pub(crate) pool: Arc<DatabaseReadPool>,
+    /// The configuration home that holds the conversation, an absolute path.
+    pub(crate) home: PathBuf,
+}
+
 /// The configuration home `runtime_metadata` names for its conversation, an absolute path; `None`
 /// where it names none, so the conversation lives in the home of the account the binding names.
 pub(crate) fn read_claude_conversation_home(
@@ -35,16 +45,6 @@ pub(crate) fn claude_conversation_home_metadata(home: &Path) -> Map<String, Valu
         CONVERSATION_HOME_KEY.to_owned(),
         Value::from(home.to_string_lossy().into_owned()),
     )])
-}
-
-/// The home a switch keeps in each binding it moves off the account whose home holds the
-/// conversation, with the pool the bindings' recovery data is read through.
-#[derive(Clone)]
-pub(crate) struct ClaudeConversationHomeKeep {
-    /// Where the bindings' recovery data is read.
-    pub(crate) pool: Arc<DatabaseReadPool>,
-    /// The configuration home that holds the conversation, an absolute path.
-    pub(crate) home: PathBuf,
 }
 
 impl ClaudeConversationHomeKeep {

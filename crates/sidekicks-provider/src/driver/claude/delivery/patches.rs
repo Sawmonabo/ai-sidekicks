@@ -18,6 +18,9 @@ use crate::driver::claude::delivery::file_tool_writes::is_failed_notebook_edit;
 use crate::driver::unified_diff::{count_unified_diff, mark_every_line};
 use crate::record_readers::{read_count, read_non_empty_string};
 
+// A patch with the lines it adds and removes.
+type CountedPatch = (String, u64, u64);
+
 /// The patch one file-changing call's result carries, read in this order: `gitDiff`, a created
 /// file's `content`, a notebook cell's sources, then `structuredPatch`, which reads `Absent` when
 /// missing or empty and `Unreadable` when malformed. `None` for a result that names no file, or a
@@ -69,9 +72,6 @@ pub(crate) fn read_claude_patch_file(tool_use_result: &Value) -> Option<WholePat
         },
     })
 }
-
-// A patch with the lines it adds and removes.
-type CountedPatch = (String, u64, u64);
 
 // The counts of `patch` from the provider's own report where it sends both, else its lines.
 fn count_patch(patch: String, reported: Option<(u64, u64)>) -> CountedPatch {

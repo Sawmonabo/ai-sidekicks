@@ -96,6 +96,37 @@ pub mod test_registry;
 pub(crate) mod unified_diff;
 pub mod written_name;
 
+/// The longest version text a provider's reply is read as a version from, in characters.
+const VERSION_TOKEN_MAX_LEN: usize = 256;
+
+/// The one table of providers: each provider's registration, in the order the providers are listed
+/// and their drivers registered, which the daemon's start builds the registry from once, and the
+/// test registry in test builds.
+pub const PROVIDER_REGISTRATIONS: &[ProviderRegistration] = &[
+    ProviderRegistration {
+        descriptor: &claude::DESCRIPTOR,
+        build: claude::build,
+        helper_mode_account_legs: claude::helper_mode_account_legs,
+        // Claude Code runs only as the daemon's child and keeps no lasting service.
+        stop_recorded_services: None,
+    },
+    ProviderRegistration {
+        descriptor: &codex::DESCRIPTOR,
+        build: codex::build,
+        helper_mode_account_legs: codex::helper_mode_account_legs,
+        stop_recorded_services: Some(codex::stop_recorded_services),
+    },
+];
+
+/// Every provider's descriptor, in the table's order.
+pub const PROVIDERS: &[&ProviderDescriptor] =
+    &descriptors_of::<{ PROVIDER_REGISTRATIONS.len() }>(PROVIDER_REGISTRATIONS);
+
+/// The statements the drivers keep prepared on a read connection of the daemon's pool, which the
+/// pool's capacity counts.
+pub const DRIVERS_STATEMENT_CAPACITY: usize =
+    codex::calibration::store::CODEX_CALIBRATION_STATEMENT_CAPACITY;
+
 /// The fixed facts a provider's driver declares about itself, the same for every installed build,
 /// account, model and session; what depends on those comes from the driver's methods.
 #[expect(
@@ -262,6 +293,311 @@ pub(crate) struct ShellPrefixCommand {
     pub(crate) read_agent_command: fn(&str) -> Option<String>,
 }
 
+/// The forms of a provider's own command that start work outside the session that runs them:
+/// work no agent of the session holds, that `Stop` and `Interrupt` never reach and that its
+/// receipt never shows.
+pub struct BackgroundWork {
+    /// The subcommands whose work outlives the call, whatever follows them.
+    pub(crate) subcommands: &'static [&'static str],
+    /// The options, alone or with `=<value>`, that send a prompt to the background.
+    pub(crate) flags: &'static [&'static str],
+    /// The reason an agent reads when one of these commands is refused.
+    pub refusal: &'static str,
+    /// The variable and value that turn the provider's background work off, set on every
+    /// provider's process and on the commands its conversation runs, so a nested run inherits it.
+    pub(crate) off_switch: (&'static str, &'static str),
+}
+
+/// How a provider's command is found on each kind of operating system: Windows, and macOS and
+/// Linux together. `None` where the provider ships no build for that system.
+pub(crate) struct ProviderCommand {
+    /// On Windows.
+    pub(crate) windows: Option<ProviderCommandLookup>,
+    /// On macOS and Linux.
+    pub(crate) unix: Option<ProviderCommandLookup>,
+}
+
+/// Where a provider's command is looked for on one kind of operating system once the search paths
+/// hold none: the names it starts by and the folders its own installer puts it in.
+pub(crate) struct ProviderCommandLookup {
+    /// The command's names, tried in order.
+    pub(crate) names: &'static [&'static str],
+    /// The folders the provider's own installer puts its command in, searched in order.
+    pub(crate) install_folders: &'static [InstallFolder],
+}
+
+/// A folder a provider's installer puts its command in: path components under a base folder the
+/// platforms crate finds for the person, so no descriptor holds a separator.
+pub(crate) struct InstallFolder {
+    /// The folder the components are under.
+    pub(crate) base: InstallFolderBase,
+    /// The components below `base`, outermost first.
+    pub(crate) components: &'static [&'static str],
+}
+
+/// The folder an install folder sits under, which the platforms crate finds for the person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstallFolderBase {
+    /// The person's home folder.
+    Home,
+    /// The person's own programs folder, which Windows has and macOS and Linux do not.
+    UserPrograms,
+}
+
+/// What one start of a provider costs in memory before this machine has measured it, each figure
+/// the top of the range measured, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProviderMemoryEstimates {
+    /// A new process of the provider.
+    pub process_bytes: u64,
+    /// One more conversation on a process of the provider already running; `None` where each
+    /// conversation is a process of its own.
+    pub conversation_bytes: Option<u64>,
+}
+
+/// What a provider's version reply says: its canonical version, or the reply text that carried
+/// none, which the version gate keeps as the printed version with no parse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReportedVersionReading {
+    /// The version, a canonical semantic version.
+    Version(String),
+    /// The reply's text, empty where the reply held none.
+    UnreadableReply(String),
+}
+
+/// The shared services every driver's build takes, one bundle, so adding a provider never edits the
+/// daemon's start. Each field is a handle a driver reads, every one provider-neutral: a provider's
+/// own folders and settings stay in its driver, and what the daemon builds after the drivers is a
+/// port in `ports`.
+pub struct DriverServices {
+    /// The one thread every child process is spawned from.
+    pub spawner: Spawner,
+    /// The daemon's data folder.
+    pub data_folder: PathBuf,
+    /// The person's home folder.
+    pub home_folder: PathBuf,
+    /// The read pool every driver's database read goes through.
+    pub pool: Arc<DatabaseReadPool>,
+    /// Binds a message's attachments to their stored copies.
+    pub attachments: Arc<dyn AttachmentResolver>,
+    /// Opens temporary worktrees of a folder's staged changes.
+    pub staged_changes: StagedChangesWorktrees,
+    /// Resolves each posture's curated credential list.
+    pub execution_postures: Arc<ExecutionPostureService>,
+    /// The login shell's environment captured at the daemon's start, every provider process's base.
+    pub base_environment: Arc<[(String, String)]>,
+    /// The names every provider sets on its processes, which no environment row may set.
+    pub reserved_names: Arc<ReservedEnvironmentNames>,
+    /// The search a provider's command falls back to once its spawn environment's `PATH` holds
+    /// none.
+    pub command_search: Arc<ProviderCommandSearch>,
+    /// The compactions waiting for their provider's evidence, keyed by each driver's binding.
+    pub pending_compactions: PendingCompactionRegistry,
+    /// Which provider process runs each session, which each driver writes at spawn and exit.
+    pub processes: Arc<ProviderProcessRegistry>,
+    /// The daemon's record of its own children, which every provider process a driver starts as
+    /// the daemon's child is recorded in, so a start after the daemon died ends it.
+    pub child_records: Arc<dyn DaemonChildRecords>,
+    /// The processes serving the provider services the daemon holds a connection to, which each
+    /// driver's dial holds and the daemon's caller check reads.
+    pub provider_services: Arc<ProviderServiceProcesses>,
+    /// Points a session's binding at the conversation a driver moved it onto.
+    pub runtime_bindings: Arc<dyn RuntimeBindingWriter>,
+    /// The daemon-wide bound on the shell-line bytes an ask's checks parse at once.
+    pub shell_lines: Arc<ShellLineReadingBound>,
+    /// Every provider's background work, which no agent's shell line may start.
+    pub background_work: Arc<BackgroundWorkForms>,
+    /// The program's one scheduler, whose wall-clock jobs fire at their instant across sleep.
+    pub scheduler: Arc<sidekicks_std::scheduler::Scheduler>,
+    /// Whether the daemon's program runs the hook mode a provider's hook command starts, so a
+    /// driver composes and trusts a hook that runs this program only while it does.
+    pub dispatches_hook_mode: bool,
+    /// Reads where a command channel's party runs, for its admission under the provider's process.
+    pub caller_processes: Arc<dyn CallerProcessReader>,
+    /// Reads whether a running command waits for input.
+    pub input_waits: Arc<dyn InputWaitReader>,
+    /// The turn every call on the operating system's credential store takes, which a driver's
+    /// calls on its provider's own keychain items take too.
+    pub keychain_turn: KeychainTurn,
+    /// The handles the daemon builds after the drivers, each registered by its start.
+    pub ports: Arc<DriverPorts>,
+}
+
+/// What a provider's helper-mode account legs read, which the daemon program's helper modes build
+/// with no daemon serving and no database pool: only what those legs read, never a driver's.
+#[derive(Clone)]
+pub struct HelperModeServices {
+    /// The one thread the legs' short-lived provider processes are spawned from.
+    pub spawner: Spawner,
+    /// The daemon's data folder.
+    pub data_folder: PathBuf,
+    /// The person's home folder, below which a provider's command is searched for.
+    pub home_folder: PathBuf,
+    /// The search a provider's command falls back to once its environment's `PATH` holds none.
+    pub command_search: Arc<ProviderCommandSearch>,
+    /// The login shell's environment, every provider process's base.
+    pub base_environment: Arc<[(String, String)]>,
+    /// The names every provider sets on its processes, which no environment row may set.
+    pub reserved_names: Arc<ReservedEnvironmentNames>,
+}
+
+/// Where and as whom one session's provider process runs, and the settings the daemon keeps for the
+/// session, as the daemon resolves them at every spawn; a provider's own settings for the session
+/// stay with its driver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionSpawnContext {
+    /// The session's working folder, its worktree, absolute.
+    pub working_directory: PathBuf,
+    /// The repository's git folder, the common one for a linked worktree; `None` outside one.
+    pub git_common_folder: Option<PathBuf>,
+    /// The machine's `Every project` environment rows.
+    pub every_project_rows: Vec<EnvironmentRow>,
+    /// The session's project's own environment rows, which win over an `Every project` row.
+    pub project_rows: Vec<EnvironmentRow>,
+    /// The folders of the account the process runs on.
+    pub account_folders: ProviderAccountFolders,
+    /// The session's own bound on the steps one turn may take; `None` where the person set none.
+    pub step_bound: Option<SafeInt<1>>,
+    /// The session's own advisor: `None` where it has none of its own, `Some(None)` where it is
+    /// off.
+    pub advisor_model: Option<Option<String>>,
+    /// The session's own `Auto memory` switch: `None` where the person never set it, so the
+    /// provider's own settings decide.
+    pub auto_memory: Option<bool>,
+}
+
+/// The folders of an account's home, which the app manages for every account, each absolute: the
+/// configuration folder a session reads and the account's own credential store, kept apart from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderAccountFolders {
+    /// The configuration folder.
+    pub configuration_folder: PathBuf,
+    /// The account's credential store.
+    pub credential_store_folder: PathBuf,
+}
+
+/// Resolves where a session's provider process runs. The daemon registers it on
+/// [`DriverPorts::spawn_contexts`].
+pub trait SessionSpawnContextResolver: Send + Sync {
+    /// The context `session_id` runs in on `provider_account_id`'s account. Fails when the
+    /// session or its account's folders cannot be read.
+    fn resolve_spawn_context(
+        &self,
+        session_id: SessionId,
+        provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn Error + Send + Sync>>>;
+
+    /// The folder `session_id`'s runs work in, absolute: its prepared root, else the folder its
+    /// workspace was bound to, else its repository's checkout, so it answers before the session's
+    /// first run prepares a root. Fails when the session or its folders cannot be read.
+    fn resolve_run_folder(
+        &self,
+        session_id: SessionId,
+    ) -> BoxFuture<'_, Result<PathBuf, Box<dyn Error + Send + Sync>>>;
+}
+
+/// Reads the accounts a provider runs on: an account's folders before any session runs on it, its
+/// credential generation, how it signs in and its sealed token. The daemon registers it on
+/// [`DriverPorts::provider_accounts`].
+pub trait ProviderAccountReader: Send + Sync {
+    /// The folders of `provider_account_id`'s account, read with no session, before one exists.
+    /// Fails as [`AccountFoldersError`] says.
+    fn resolve_account_folders(
+        &self,
+        provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, Result<ProviderAccountFolders, AccountFoldersError>>;
+
+    /// The account `provider_id`'s runs start on when no account is named: its current account,
+    /// or why it has none. Fails when the accounts cannot be read.
+    fn current_account(
+        &self,
+        provider_id: ProviderId,
+    ) -> BoxFuture<'_, Result<CurrentProviderAccount, Box<dyn Error + Send + Sync>>>;
+
+    /// The current credential generation of `provider_account_id`'s account, from the accounts
+    /// store, which a reading of the account carries so one from before a sign-in again reads as
+    /// stale. Fails with the boxed `ProviderAccountRegistryError::NotFound` when the account is not
+    /// registered, and otherwise when it cannot be read.
+    fn read_credential_generation(
+        &self,
+        provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, Result<CredentialGeneration, Box<dyn Error + Send + Sync>>>;
+
+    /// How `provider_account_id`'s account signs in, as the provider last reported it; `None` where
+    /// no reading was stored. A pasted token's account reads `OauthToken` and a pasted API key's
+    /// `ApiKey`, and only those accounts have a credential sealed to read. Fails with the boxed
+    /// `ProviderAccountRegistryError::NotFound` when the account is not registered, and otherwise
+    /// when it cannot be read.
+    fn read_observed_auth_mode(
+        &self,
+        provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, Result<Option<ProviderAuthMode>, Box<dyn Error + Send + Sync>>>;
+
+    /// The token or API key sealed for `provider_account_id`'s account, which only the provider's
+    /// own process is handed; `None` where the account signs in through its home instead. Fails
+    /// when the keychain refuses the read.
+    fn read_sealed_token(
+        &self,
+        provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, Result<Option<SecretString>, Box<dyn Error + Send + Sync>>>;
+}
+
+/// Why an account's folders could not be resolved: the account is not registered, its home is not
+/// there to run in, or the accounts could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum AccountFoldersError {
+    /// No account of that id is registered.
+    #[error("the account is not registered")]
+    NotFound,
+    /// The account's credential home is missing or cannot be used.
+    #[error("the account's credential home is unavailable")]
+    CredentialHomeUnavailable,
+    /// The accounts could not be read.
+    #[error("the account's folders could not be read")]
+    Read(#[source] Box<dyn Error + Send + Sync>),
+}
+
+/// The account a provider's runs start on when none is named, or why there is none: no account of
+/// the provider is registered, or none of its registered accounts is current.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CurrentProviderAccount {
+    /// The provider's current account.
+    Current(ProviderAccountId),
+    /// No account of the provider is registered.
+    NoneRegistered,
+    /// Accounts of the provider are registered and none is current.
+    NoneCurrent,
+}
+
+/// One registered provider: its descriptor, the function that builds its driver from the shared
+/// services, storing its handles without I/O, the one that builds the account legs a helper mode
+/// runs with no driver, and the one that ends its recorded services.
+pub struct ProviderRegistration {
+    /// The provider's fixed facts.
+    pub descriptor: &'static ProviderDescriptor,
+    /// Builds the driver.
+    pub build: fn(&DriverServices) -> Arc<dyn ProviderDriver>,
+    /// Builds the account legs a helper mode runs, over a bundle with no pool; it does no I/O.
+    pub helper_mode_account_legs: fn(&HelperModeServices) -> Arc<dyn HelperModeAccountLegs>,
+    /// Ends, with no daemon running and no database, every lasting service the provider's records
+    /// under the data folder still name, each record removed; `None` for a provider that keeps
+    /// none. Fails with every failure met, every other record still settled.
+    pub stop_recorded_services: Option<RecordedServicesStop>,
+}
+
+/// The bundle a helper mode builds, over the handles a driver's `services` hold, for code that
+/// serves both; it clones handles and does no I/O.
+pub(crate) fn helper_mode_services_over(services: &DriverServices) -> HelperModeServices {
+    HelperModeServices {
+        spawner: services.spawner.clone(),
+        data_folder: services.data_folder.clone(),
+        home_folder: services.home_folder.clone(),
+        command_search: Arc::clone(&services.command_search),
+        base_environment: Arc::clone(&services.base_environment),
+        reserved_names: Arc::clone(&services.reserved_names),
+    }
+}
+
 /// The shell prefix contract of the provider whose id is `provider_id`; `None` for an unknown id or
 /// a provider that prefixes no command.
 pub(crate) fn shell_prefix_command_of(provider_id: &str) -> Option<&'static ShellPrefixCommand> {
@@ -397,81 +733,6 @@ impl ProviderDescriptor {
     }
 }
 
-/// The forms of a provider's own command that start work outside the session that runs them:
-/// work no agent of the session holds, that `Stop` and `Interrupt` never reach and that its
-/// receipt never shows.
-pub struct BackgroundWork {
-    /// The subcommands whose work outlives the call, whatever follows them.
-    pub(crate) subcommands: &'static [&'static str],
-    /// The options, alone or with `=<value>`, that send a prompt to the background.
-    pub(crate) flags: &'static [&'static str],
-    /// The reason an agent reads when one of these commands is refused.
-    pub refusal: &'static str,
-    /// The variable and value that turn the provider's background work off, set on every
-    /// provider's process and on the commands its conversation runs, so a nested run inherits it.
-    pub(crate) off_switch: (&'static str, &'static str),
-}
-
-/// How a provider's command is found on each kind of operating system: Windows, and macOS and
-/// Linux together. `None` where the provider ships no build for that system.
-pub(crate) struct ProviderCommand {
-    /// On Windows.
-    pub(crate) windows: Option<ProviderCommandLookup>,
-    /// On macOS and Linux.
-    pub(crate) unix: Option<ProviderCommandLookup>,
-}
-
-/// Where a provider's command is looked for on one kind of operating system once the search paths
-/// hold none: the names it starts by and the folders its own installer puts it in.
-pub(crate) struct ProviderCommandLookup {
-    /// The command's names, tried in order.
-    pub(crate) names: &'static [&'static str],
-    /// The folders the provider's own installer puts its command in, searched in order.
-    pub(crate) install_folders: &'static [InstallFolder],
-}
-
-/// A folder a provider's installer puts its command in: path components under a base folder the
-/// platforms crate finds for the person, so no descriptor holds a separator.
-pub(crate) struct InstallFolder {
-    /// The folder the components are under.
-    pub(crate) base: InstallFolderBase,
-    /// The components below `base`, outermost first.
-    pub(crate) components: &'static [&'static str],
-}
-
-/// The folder an install folder sits under, which the platforms crate finds for the person.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum InstallFolderBase {
-    /// The person's home folder.
-    Home,
-    /// The person's own programs folder, which Windows has and macOS and Linux do not.
-    UserPrograms,
-}
-
-/// What one start of a provider costs in memory before this machine has measured it, each figure
-/// the top of the range measured, in bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ProviderMemoryEstimates {
-    /// A new process of the provider.
-    pub process_bytes: u64,
-    /// One more conversation on a process of the provider already running; `None` where each
-    /// conversation is a process of its own.
-    pub conversation_bytes: Option<u64>,
-}
-
-/// The longest version text a provider's reply is read as a version from, in characters.
-const VERSION_TOKEN_MAX_LEN: usize = 256;
-
-/// What a provider's version reply says: its canonical version, or the reply text that carried
-/// none, which the version gate keeps as the printed version with no parse.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ReportedVersionReading {
-    /// The version, a canonical semantic version.
-    Version(String),
-    /// The reply's text, empty where the reply held none.
-    UnreadableReply(String),
-}
-
 impl ReportedVersionReading {
     /// `token` as the version where it is a canonical semantic version of at most
     /// [`VERSION_TOKEN_MAX_LEN`] characters, else `reply`, the text
@@ -481,288 +742,6 @@ impl ReportedVersionReading {
             Self::Version(token.to_owned())
         } else {
             Self::UnreadableReply(reply.to_owned())
-        }
-    }
-}
-
-/// The one table of providers: each provider's registration, in the order the providers are listed
-/// and their drivers registered, which the daemon's start builds the registry from once, and the
-/// test registry in test builds.
-pub const PROVIDER_REGISTRATIONS: &[ProviderRegistration] = &[
-    ProviderRegistration {
-        descriptor: &claude::DESCRIPTOR,
-        build: claude::build,
-        helper_mode_account_legs: claude::helper_mode_account_legs,
-        // Claude Code runs only as the daemon's child and keeps no lasting service.
-        stop_recorded_services: None,
-    },
-    ProviderRegistration {
-        descriptor: &codex::DESCRIPTOR,
-        build: codex::build,
-        helper_mode_account_legs: codex::helper_mode_account_legs,
-        stop_recorded_services: Some(codex::stop_recorded_services),
-    },
-];
-
-/// Every provider's descriptor, in the table's order.
-pub const PROVIDERS: &[&ProviderDescriptor] =
-    &descriptors_of::<{ PROVIDER_REGISTRATIONS.len() }>(PROVIDER_REGISTRATIONS);
-
-/// The statements the drivers keep prepared on a read connection of the daemon's pool, which the
-/// pool's capacity counts.
-pub const DRIVERS_STATEMENT_CAPACITY: usize =
-    codex::calibration::store::CODEX_CALIBRATION_STATEMENT_CAPACITY;
-
-/// The shared services every driver's build takes, one bundle, so adding a provider never edits the
-/// daemon's start. Each field is a handle a driver reads, every one provider-neutral: a provider's
-/// own folders and settings stay in its driver, and what the daemon builds after the drivers is a
-/// port in `ports`.
-pub struct DriverServices {
-    /// The one thread every child process is spawned from.
-    pub spawner: Spawner,
-    /// The daemon's data folder.
-    pub data_folder: PathBuf,
-    /// The person's home folder.
-    pub home_folder: PathBuf,
-    /// The read pool every driver's database read goes through.
-    pub pool: Arc<DatabaseReadPool>,
-    /// Binds a message's attachments to their stored copies.
-    pub attachments: Arc<dyn AttachmentResolver>,
-    /// Opens temporary worktrees of a folder's staged changes.
-    pub staged_changes: StagedChangesWorktrees,
-    /// Resolves each posture's curated credential list.
-    pub execution_postures: Arc<ExecutionPostureService>,
-    /// The login shell's environment captured at the daemon's start, every provider process's base.
-    pub base_environment: Arc<[(String, String)]>,
-    /// The names every provider sets on its processes, which no environment row may set.
-    pub reserved_names: Arc<ReservedEnvironmentNames>,
-    /// The search a provider's command falls back to once its spawn environment's `PATH` holds
-    /// none.
-    pub command_search: Arc<ProviderCommandSearch>,
-    /// The compactions waiting for their provider's evidence, keyed by each driver's binding.
-    pub pending_compactions: PendingCompactionRegistry,
-    /// Which provider process runs each session, which each driver writes at spawn and exit.
-    pub processes: Arc<ProviderProcessRegistry>,
-    /// The daemon's record of its own children, which every provider process a driver starts as
-    /// the daemon's child is recorded in, so a start after the daemon died ends it.
-    pub child_records: Arc<dyn DaemonChildRecords>,
-    /// The processes serving the provider services the daemon holds a connection to, which each
-    /// driver's dial holds and the daemon's caller check reads.
-    pub provider_services: Arc<ProviderServiceProcesses>,
-    /// Points a session's binding at the conversation a driver moved it onto.
-    pub runtime_bindings: Arc<dyn RuntimeBindingWriter>,
-    /// The daemon-wide bound on the shell-line bytes an ask's checks parse at once.
-    pub shell_lines: Arc<ShellLineReadingBound>,
-    /// Every provider's background work, which no agent's shell line may start.
-    pub background_work: Arc<BackgroundWorkForms>,
-    /// The program's one scheduler, whose wall-clock jobs fire at their instant across sleep.
-    pub scheduler: Arc<sidekicks_std::scheduler::Scheduler>,
-    /// Whether the daemon's program runs the hook mode a provider's hook command starts, so a
-    /// driver composes and trusts a hook that runs this program only while it does.
-    pub dispatches_hook_mode: bool,
-    /// Reads where a command channel's party runs, for its admission under the provider's process.
-    pub caller_processes: Arc<dyn CallerProcessReader>,
-    /// Reads whether a running command waits for input.
-    pub input_waits: Arc<dyn InputWaitReader>,
-    /// The turn every call on the operating system's credential store takes, which a driver's
-    /// calls on its provider's own keychain items take too.
-    pub keychain_turn: KeychainTurn,
-    /// The handles the daemon builds after the drivers, each registered by its start.
-    pub ports: Arc<DriverPorts>,
-}
-
-/// What a provider's helper-mode account legs read, which the daemon program's helper modes build
-/// with no daemon serving and no database pool: only what those legs read, never a driver's.
-#[derive(Clone)]
-pub struct HelperModeServices {
-    /// The one thread the legs' short-lived provider processes are spawned from.
-    pub spawner: Spawner,
-    /// The daemon's data folder.
-    pub data_folder: PathBuf,
-    /// The person's home folder, below which a provider's command is searched for.
-    pub home_folder: PathBuf,
-    /// The search a provider's command falls back to once its environment's `PATH` holds none.
-    pub command_search: Arc<ProviderCommandSearch>,
-    /// The login shell's environment, every provider process's base.
-    pub base_environment: Arc<[(String, String)]>,
-    /// The names every provider sets on its processes, which no environment row may set.
-    pub reserved_names: Arc<ReservedEnvironmentNames>,
-}
-
-/// The bundle a helper mode builds, over the handles a driver's `services` hold, for code that
-/// serves both; it clones handles and does no I/O.
-pub(crate) fn helper_mode_services_over(services: &DriverServices) -> HelperModeServices {
-    HelperModeServices {
-        spawner: services.spawner.clone(),
-        data_folder: services.data_folder.clone(),
-        home_folder: services.home_folder.clone(),
-        command_search: Arc::clone(&services.command_search),
-        base_environment: Arc::clone(&services.base_environment),
-        reserved_names: Arc::clone(&services.reserved_names),
-    }
-}
-
-/// Where and as whom one session's provider process runs, and the settings the daemon keeps for the
-/// session, as the daemon resolves them at every spawn; a provider's own settings for the session
-/// stay with its driver.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionSpawnContext {
-    /// The session's working folder, its worktree, absolute.
-    pub working_directory: PathBuf,
-    /// The repository's git folder, the common one for a linked worktree; `None` outside one.
-    pub git_common_folder: Option<PathBuf>,
-    /// The machine's `Every project` environment rows.
-    pub every_project_rows: Vec<EnvironmentRow>,
-    /// The session's project's own environment rows, which win over an `Every project` row.
-    pub project_rows: Vec<EnvironmentRow>,
-    /// The folders of the account the process runs on.
-    pub account_folders: ProviderAccountFolders,
-    /// The session's own bound on the steps one turn may take; `None` where the person set none.
-    pub step_bound: Option<SafeInt<1>>,
-    /// The session's own advisor: `None` where it has none of its own, `Some(None)` where it is
-    /// off.
-    pub advisor_model: Option<Option<String>>,
-    /// The session's own `Auto memory` switch: `None` where the person never set it, so the
-    /// provider's own settings decide.
-    pub auto_memory: Option<bool>,
-}
-
-/// The folders of an account's home, which the app manages for every account, each absolute: the
-/// configuration folder a session reads and the account's own credential store, kept apart from it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProviderAccountFolders {
-    /// The configuration folder.
-    pub configuration_folder: PathBuf,
-    /// The account's credential store.
-    pub credential_store_folder: PathBuf,
-}
-
-/// Resolves where a session's provider process runs. The daemon registers it on
-/// [`DriverPorts::spawn_contexts`].
-pub trait SessionSpawnContextResolver: Send + Sync {
-    /// The context `session_id` runs in on `provider_account_id`'s account. Fails when the
-    /// session or its account's folders cannot be read.
-    fn resolve_spawn_context(
-        &self,
-        session_id: SessionId,
-        provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn Error + Send + Sync>>>;
-
-    /// The folder `session_id`'s runs work in, absolute: its prepared root, else the folder its
-    /// workspace was bound to, else its repository's checkout, so it answers before the session's
-    /// first run prepares a root. Fails when the session or its folders cannot be read.
-    fn resolve_run_folder(
-        &self,
-        session_id: SessionId,
-    ) -> BoxFuture<'_, Result<PathBuf, Box<dyn Error + Send + Sync>>>;
-}
-
-/// Reads the accounts a provider runs on: an account's folders before any session runs on it, its
-/// credential generation, how it signs in and its sealed token. The daemon registers it on
-/// [`DriverPorts::provider_accounts`].
-pub trait ProviderAccountReader: Send + Sync {
-    /// The folders of `provider_account_id`'s account, read with no session, before one exists.
-    /// Fails as [`AccountFoldersError`] says.
-    fn resolve_account_folders(
-        &self,
-        provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<ProviderAccountFolders, AccountFoldersError>>;
-
-    /// The account `provider_id`'s runs start on when no account is named: its current account,
-    /// or why it has none. Fails when the accounts cannot be read.
-    fn current_account(
-        &self,
-        provider_id: ProviderId,
-    ) -> BoxFuture<'_, Result<CurrentProviderAccount, Box<dyn Error + Send + Sync>>>;
-
-    /// The current credential generation of `provider_account_id`'s account, from the accounts
-    /// store, which a reading of the account carries so one from before a sign-in again reads as
-    /// stale. Fails with the boxed `ProviderAccountRegistryError::NotFound` when the account is not
-    /// registered, and otherwise when it cannot be read.
-    fn read_credential_generation(
-        &self,
-        provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<CredentialGeneration, Box<dyn Error + Send + Sync>>>;
-
-    /// How `provider_account_id`'s account signs in, as the provider last reported it; `None` where
-    /// no reading was stored. A pasted token's account reads `OauthToken` and a pasted API key's
-    /// `ApiKey`, and only those accounts have a credential sealed to read. Fails with the boxed
-    /// `ProviderAccountRegistryError::NotFound` when the account is not registered, and otherwise
-    /// when it cannot be read.
-    fn read_observed_auth_mode(
-        &self,
-        provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<Option<ProviderAuthMode>, Box<dyn Error + Send + Sync>>>;
-
-    /// The token or API key sealed for `provider_account_id`'s account, which only the provider's
-    /// own process is handed; `None` where the account signs in through its home instead. Fails
-    /// when the keychain refuses the read.
-    fn read_sealed_token(
-        &self,
-        provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<Option<SecretString>, Box<dyn Error + Send + Sync>>>;
-}
-
-/// Why an account's folders could not be resolved: the account is not registered, its home is not
-/// there to run in, or the accounts could not be read.
-#[derive(Debug, thiserror::Error)]
-pub enum AccountFoldersError {
-    /// No account of that id is registered.
-    #[error("the account is not registered")]
-    NotFound,
-    /// The account's credential home is missing or cannot be used.
-    #[error("the account's credential home is unavailable")]
-    CredentialHomeUnavailable,
-    /// The accounts could not be read.
-    #[error("the account's folders could not be read")]
-    Read(#[source] Box<dyn Error + Send + Sync>),
-}
-
-impl From<AccountFoldersError> for DriverError {
-    /// An account that is not registered refuses `provider.account.notFound`, a home that cannot
-    /// be used `provider.account.credentialHome.unavailable`, and a failed read is the driver's
-    /// own failure.
-    fn from(error: AccountFoldersError) -> Self {
-        match error {
-            AccountFoldersError::NotFound => Self::from(DomainError::new(
-                "The provider account is not registered",
-                RefusalCode::ProviderAccountNotFound,
-            )),
-            AccountFoldersError::CredentialHomeUnavailable => Self::from(DomainError::new(
-                "The provider account's credential home is unavailable",
-                RefusalCode::ProviderAccountCredentialHomeUnavailable,
-            )),
-            AccountFoldersError::Read(cause) => Self::Internal(cause),
-        }
-    }
-}
-
-/// The account a provider's runs start on when none is named, or why there is none: no account of
-/// the provider is registered, or none of its registered accounts is current.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CurrentProviderAccount {
-    /// The provider's current account.
-    Current(ProviderAccountId),
-    /// No account of the provider is registered.
-    NoneRegistered,
-    /// Accounts of the provider are registered and none is current.
-    NoneCurrent,
-}
-
-impl CurrentProviderAccount {
-    /// The current account. Refuses `provider.account.notRegistered` with no account of the
-    /// provider registered and `provider.account.current.notSet` with none current.
-    pub fn into_required(self) -> Result<ProviderAccountId, DriverError> {
-        match self {
-            Self::Current(provider_account_id) => Ok(provider_account_id),
-            Self::NoneRegistered => Err(DriverError::from(DomainError::new(
-                "No account of the provider is registered",
-                RefusalCode::ProviderAccountNotRegistered,
-            ))),
-            Self::NoneCurrent => Err(DriverError::from(DomainError::new(
-                "No account of the provider is current",
-                RefusalCode::ProviderAccountCurrentNotSet,
-            ))),
         }
     }
 }
@@ -783,20 +762,41 @@ pub async fn read_current_account(
         .into_required()
 }
 
-/// One registered provider: its descriptor, the function that builds its driver from the shared
-/// services, storing its handles without I/O, the one that builds the account legs a helper mode
-/// runs with no driver, and the one that ends its recorded services.
-pub struct ProviderRegistration {
-    /// The provider's fixed facts.
-    pub descriptor: &'static ProviderDescriptor,
-    /// Builds the driver.
-    pub build: fn(&DriverServices) -> Arc<dyn ProviderDriver>,
-    /// Builds the account legs a helper mode runs, over a bundle with no pool; it does no I/O.
-    pub helper_mode_account_legs: fn(&HelperModeServices) -> Arc<dyn HelperModeAccountLegs>,
-    /// Ends, with no daemon running and no database, every lasting service the provider's records
-    /// under the data folder still name, each record removed; `None` for a provider that keeps
-    /// none. Fails with every failure met, every other record still settled.
-    pub stop_recorded_services: Option<RecordedServicesStop>,
+impl CurrentProviderAccount {
+    /// The current account. Refuses `provider.account.notRegistered` with no account of the
+    /// provider registered and `provider.account.current.notSet` with none current.
+    pub fn into_required(self) -> Result<ProviderAccountId, DriverError> {
+        match self {
+            Self::Current(provider_account_id) => Ok(provider_account_id),
+            Self::NoneRegistered => Err(DriverError::from(DomainError::new(
+                "No account of the provider is registered",
+                RefusalCode::ProviderAccountNotRegistered,
+            ))),
+            Self::NoneCurrent => Err(DriverError::from(DomainError::new(
+                "No account of the provider is current",
+                RefusalCode::ProviderAccountCurrentNotSet,
+            ))),
+        }
+    }
+}
+
+impl From<AccountFoldersError> for DriverError {
+    /// An account that is not registered refuses `provider.account.notFound`, a home that cannot
+    /// be used `provider.account.credentialHome.unavailable`, and a failed read is the driver's
+    /// own failure.
+    fn from(error: AccountFoldersError) -> Self {
+        match error {
+            AccountFoldersError::NotFound => Self::from(DomainError::new(
+                "The provider account is not registered",
+                RefusalCode::ProviderAccountNotFound,
+            )),
+            AccountFoldersError::CredentialHomeUnavailable => Self::from(DomainError::new(
+                "The provider account's credential home is unavailable",
+                RefusalCode::ProviderAccountCredentialHomeUnavailable,
+            )),
+            AccountFoldersError::Read(cause) => Self::Internal(cause),
+        }
+    }
 }
 
 /// The descriptors of the first `N` of `registrations`, in their order; `N` is at least one.

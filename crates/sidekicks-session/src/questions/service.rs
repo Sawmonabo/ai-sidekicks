@@ -70,8 +70,6 @@ use crate::run::state_change::{RunStateChange, RunWriteCompanions};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_fixture;
-#[cfg(test)]
-mod tests;
 
 /// The statements [`QuestionsService`] prepares on a read connection: a record, its pages,
 /// whether its run has an interrupt recorded, which held questions are still open, the open
@@ -859,3 +857,6 @@ pub(super) fn canceled_event(
         }),
     )
 }
+
+#[cfg(test)]
+mod tests;

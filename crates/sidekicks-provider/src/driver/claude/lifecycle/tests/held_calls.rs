@@ -34,6 +34,17 @@ const STORED_CONVERSATION: &str = "0190a5d2-7c1e-7d3a-9b2f-4c8e6a1f3b5d";
 /// How a call ends with its process.
 const ENDED_WITH_THE_PROCESS: Ending = Ending::Failed(Some(ToolCallEndCause::ProcessExit));
 
+/// How a person's close of a session holding a surviving task meets the task's stop.
+#[derive(Clone, Copy, Debug)]
+enum PersonsClose {
+    /// Claude Code takes the stop and reports the task stopped.
+    StopAnswered,
+    /// The daemon's stop began before the person's close.
+    UnderTheDaemonStop,
+    /// Claude Code never answers the stop.
+    StopUnanswered,
+}
+
 /// A live session of `fixture`'s driver on `channel` whose process holds each of `calls`, a call
 /// and its task, in the background, all opened by one lead run on `lead`; the log answers each
 /// open. Answers the session, the run and the process's start.
@@ -130,17 +141,6 @@ fn closed_calls(fixture: &ScriptedDriver) -> Vec<(String, Ending, Option<String>
         .into_iter()
         .map(|close| (close.tool_call_id, close.ending, close.content))
         .collect()
-}
-
-/// How a person's close of a session holding a surviving task meets the task's stop.
-#[derive(Clone, Copy, Debug)]
-enum PersonsClose {
-    /// Claude Code takes the stop and reports the task stopped.
-    StopAnswered,
-    /// The daemon's stop began before the person's close.
-    UnderTheDaemonStop,
-    /// Claude Code never answers the stop.
-    StopUnanswered,
 }
 
 // Fails when a person's close leaves a surviving task running on its server, stops a call that

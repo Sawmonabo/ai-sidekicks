@@ -13,13 +13,6 @@
 //!   branch contexts accumulate, one per preparation, since refreshing one in place would lose the
 //!   branches of the binding before.
 
-mod bind;
-mod bracket;
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_fixture;
-#[cfg(test)]
-mod tests;
-
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -49,7 +42,6 @@ use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::session::append_lock::SessionAppendHold;
 
-pub(crate) use self::bind::last_error_detail;
 use self::bind::{ExistingWorktree, NewWorktree, RootMaterialization};
 use self::bracket::BracketGate;
 use crate::errors::{WorkspaceRefusal, WorkspaceServiceInvariantError};
@@ -67,6 +59,13 @@ use crate::repo::errors::RepoRefusal;
 use crate::repo::root_resolver::RepoRootResolver;
 use crate::service::{WorkspaceRow, WorkspaceService, WorkspaceServiceError, wire_path};
 use crate::trust_envelope::components_equal;
+
+mod bind;
+mod bracket;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_fixture;
+
+pub(crate) use self::bind::last_error_detail;
 
 /// The statements the execution roots' reads keep prepared on each read connection: the mount's
 /// live trees and its repository's retired trees whose folders still stand.
@@ -141,118 +140,6 @@ pub enum ExecutionRootError {
         #[source]
         failure: Box<ExecutionRootError>,
     },
-}
-
-impl ExecutionRootError {
-    /// The refusal this failure answers with, inside any cleanup or bracket it is wrapped in.
-    fn refusal(&self) -> Option<&DomainError> {
-        match self {
-            Self::Refused(refusal) => Some(refusal),
-            Self::Undone(undone) => undone.original().refusal(),
-            Self::Preparation { failure, .. } => failure.refusal(),
-            Self::Workspace(_)
-            | Self::Creation(_)
-            | Self::Invariant(_)
-            | Self::Read(_)
-            | Self::Row(_)
-            | Self::Write(_)
-            | Self::Folder(_)
-            | Self::RootText(_) => None,
-        }
-    }
-}
-
-impl From<WorkspaceServiceError> for ExecutionRootError {
-    fn from(error: WorkspaceServiceError) -> Self {
-        match error {
-            WorkspaceServiceError::Refused(refusal) => Self::Refused(refusal),
-            fault @ (WorkspaceServiceError::Invariant(_)
-            | WorkspaceServiceError::Read(_)
-            | WorkspaceServiceError::Row(_)
-            | WorkspaceServiceError::HealthProjection(_)
-            | WorkspaceServiceError::Append(_)
-            | WorkspaceServiceError::Folder(_)) => Self::Workspace(fault),
-        }
-    }
-}
-
-impl From<WorktreeCreationError> for ExecutionRootError {
-    /// A refusal keeps its code, the failures of undoing the tree beside it.
-    fn from(error: WorktreeCreationError) -> Self {
-        match error {
-            WorktreeCreationError::Refused(refusal) => Self::Refused(refusal.into()),
-            WorktreeCreationError::Mount(WorktreeServiceError::MountRefused(refusal)) => {
-                Self::Refused(refusal.into())
-            }
-            WorktreeCreationError::Undone(undone) => {
-                let (original, failures, operation) = undone.into_parts();
-                Self::Undone(Box::new(CleanupFailures::new(
-                    original.into(),
-                    failures,
-                    operation,
-                )))
-            }
-            fault @ (WorktreeCreationError::Mount(_)
-            | WorktreeCreationError::Naming(_)
-            | WorktreeCreationError::LiveRunFolders(_)
-            | WorktreeCreationError::Pool(_)
-            | WorktreeCreationError::Database(_)
-            | WorktreeCreationError::Folder(_)
-            | WorktreeCreationError::TreeFolder(_)
-            | WorktreeCreationError::FolderText(_)
-            | WorktreeCreationError::Record(_)
-            | WorktreeCreationError::RowMoved(_)
-            | WorktreeCreationError::Ready(_)
-            | WorktreeCreationError::Setup(_)
-            | WorktreeCreationError::SuggestionText(_)) => Self::Creation(fault),
-        }
-    }
-}
-
-impl From<WorkspaceRefusal> for ExecutionRootError {
-    fn from(refusal: WorkspaceRefusal) -> Self {
-        Self::Refused(refusal.into())
-    }
-}
-
-impl From<WorktreeRefusal> for ExecutionRootError {
-    fn from(refusal: WorktreeRefusal) -> Self {
-        Self::Refused(refusal.into())
-    }
-}
-
-impl From<RepoRefusal> for ExecutionRootError {
-    fn from(refusal: RepoRefusal) -> Self {
-        Self::Refused(refusal.into())
-    }
-}
-
-impl From<ExecutionRootError> for HandlerError {
-    /// A refusal is answered with its code, wherever it is wrapped; a preparation that failed for
-    /// any other cause is `workspace.preparationFailed`; every other failure is a fault.
-    fn from(error: ExecutionRootError) -> Self {
-        if let ExecutionRootError::Refused(refusal) = error {
-            return Self::Refused(refusal);
-        }
-        if let Some(refusal) = error.refusal() {
-            let answer = DomainError {
-                message: refusal.message.clone(),
-                code: refusal.code,
-                detail: refusal.detail.clone(),
-                source: None,
-            };
-            return Self::Refused(answer.with_source(error));
-        }
-        if let ExecutionRootError::Preparation { workspace_id, .. } = &error {
-            let answer = DomainError::new(
-                format!("preparing workspace {workspace_id} failed inside the daemon"),
-                RefusalCode::WorkspacePreparationFailed,
-            )
-            .with_detail(json!({ "workspaceId": workspace_id }));
-            return Self::Refused(answer.with_source(error));
-        }
-        Self::Internal(Box::new(error))
-    }
 }
 
 /// A root a preparation made or a move bound, as the bracket completed it `ready`.
@@ -623,6 +510,121 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
     }
 }
 
+impl ExecutionRootError {
+    /// The refusal this failure answers with, inside any cleanup or bracket it is wrapped in.
+    fn refusal(&self) -> Option<&DomainError> {
+        match self {
+            Self::Refused(refusal) => Some(refusal),
+            Self::Undone(undone) => undone.original().refusal(),
+            Self::Preparation { failure, .. } => failure.refusal(),
+            Self::Workspace(_)
+            | Self::Creation(_)
+            | Self::Invariant(_)
+            | Self::Read(_)
+            | Self::Row(_)
+            | Self::Write(_)
+            | Self::Folder(_)
+            | Self::RootText(_) => None,
+        }
+    }
+}
+
+impl From<WorkspaceServiceError> for ExecutionRootError {
+    fn from(error: WorkspaceServiceError) -> Self {
+        match error {
+            WorkspaceServiceError::Refused(refusal) => Self::Refused(refusal),
+            fault @ (WorkspaceServiceError::Invariant(_)
+            | WorkspaceServiceError::Read(_)
+            | WorkspaceServiceError::Row(_)
+            | WorkspaceServiceError::HealthProjection(_)
+            | WorkspaceServiceError::Append(_)
+            | WorkspaceServiceError::Folder(_)) => Self::Workspace(fault),
+        }
+    }
+}
+
+impl From<WorktreeCreationError> for ExecutionRootError {
+    /// A refusal keeps its code, the failures of undoing the tree beside it.
+    fn from(error: WorktreeCreationError) -> Self {
+        match error {
+            WorktreeCreationError::Refused(refusal) => Self::Refused(refusal.into()),
+            WorktreeCreationError::Mount(WorktreeServiceError::MountRefused(refusal)) => {
+                Self::Refused(refusal.into())
+            }
+            WorktreeCreationError::Undone(undone) => {
+                let (original, failures, operation) = undone.into_parts();
+                Self::Undone(Box::new(CleanupFailures::new(
+                    original.into(),
+                    failures,
+                    operation,
+                )))
+            }
+            fault @ (WorktreeCreationError::Mount(_)
+            | WorktreeCreationError::Naming(_)
+            | WorktreeCreationError::LiveRunFolders(_)
+            | WorktreeCreationError::Pool(_)
+            | WorktreeCreationError::Database(_)
+            | WorktreeCreationError::Folder(_)
+            | WorktreeCreationError::TreeFolder(_)
+            | WorktreeCreationError::FolderText(_)
+            | WorktreeCreationError::Record(_)
+            | WorktreeCreationError::RowMoved(_)
+            | WorktreeCreationError::Ready(_)
+            | WorktreeCreationError::Setup(_)
+            | WorktreeCreationError::SuggestionText(_)) => Self::Creation(fault),
+        }
+    }
+}
+
+impl From<WorkspaceRefusal> for ExecutionRootError {
+    fn from(refusal: WorkspaceRefusal) -> Self {
+        Self::Refused(refusal.into())
+    }
+}
+
+impl From<WorktreeRefusal> for ExecutionRootError {
+    fn from(refusal: WorktreeRefusal) -> Self {
+        Self::Refused(refusal.into())
+    }
+}
+
+impl From<RepoRefusal> for ExecutionRootError {
+    fn from(refusal: RepoRefusal) -> Self {
+        Self::Refused(refusal.into())
+    }
+}
+
+impl From<ExecutionRootError> for HandlerError {
+    /// A refusal is answered with its code, wherever it is wrapped; a preparation that failed for
+    /// any other cause is `workspace.preparationFailed`; every other failure is a fault.
+    fn from(error: ExecutionRootError) -> Self {
+        if let ExecutionRootError::Refused(refusal) = error {
+            return Self::Refused(refusal);
+        }
+        if let Some(refusal) = error.refusal() {
+            let answer = DomainError {
+                message: refusal.message.clone(),
+                code: refusal.code,
+                detail: refusal.detail.clone(),
+                source: None,
+            };
+            return Self::Refused(answer.with_source(error));
+        }
+        if let ExecutionRootError::Preparation { workspace_id, .. } = &error {
+            let answer = DomainError::new(
+                format!("preparing workspace {workspace_id} failed inside the daemon"),
+                RefusalCode::WorkspacePreparationFailed,
+            )
+            .with_detail(json!({ "workspaceId": workspace_id }));
+            return Self::Refused(answer.with_source(error));
+        }
+        Self::Internal(Box::new(error))
+    }
+}
+
 fn outside_trust_envelope(reason: RepoMountOutsideTrustEnvelopeReason) -> ExecutionRootError {
     RepoRefusal::OutsideTrustEnvelope { reason }.into()
 }
+
+#[cfg(test)]
+mod tests;

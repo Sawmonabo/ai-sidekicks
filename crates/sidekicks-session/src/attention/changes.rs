@@ -23,6 +23,21 @@ const SCOPE_VERSION_SQL: &str = "SELECT version FROM attention_versions WHERE sc
 // The machine-wide row's key.
 const MACHINE_SCOPE_KEY: &str = "";
 
+/// The attention change counts a follower of the projection waits on.
+#[derive(Clone)]
+pub struct AttentionChanges {
+    counts: Arc<ChangeCounts>,
+}
+
+/// Each count holds the version of its `attention_versions` row it last saw.
+struct ChangeCounts {
+    machine: watch::Sender<u64>,
+    // Only sessions someone followed at the last `follow` or raise have an entry.
+    sessions: Mutex<HashMap<SessionId, watch::Sender<u64>>>,
+    // Raised by the record's port, never by a commit read.
+    recorded_builds: watch::Sender<u64>,
+}
+
 /// The read the database writer runs after each commit to raise the attention change counts, and
 /// the counts it raises.
 pub fn attention_changes_after_commits() -> (CommitRead, AttentionChanges) {
@@ -38,12 +53,6 @@ pub fn attention_changes_after_commits() -> (CommitRead, AttentionChanges) {
         counts.raise_moved(connection)
     });
     (read, changes)
-}
-
-/// The attention change counts a follower of the projection waits on.
-#[derive(Clone)]
-pub struct AttentionChanges {
-    counts: Arc<ChangeCounts>,
 }
 
 impl AttentionChanges {
@@ -76,15 +85,6 @@ impl AttentionChanges {
             .recorded_builds
             .send_modify(|count| *count = count.wrapping_add(1));
     }
-}
-
-/// Each count holds the version of its `attention_versions` row it last saw.
-struct ChangeCounts {
-    machine: watch::Sender<u64>,
-    // Only sessions someone followed at the last `follow` or raise have an entry.
-    sessions: Mutex<HashMap<SessionId, watch::Sender<u64>>>,
-    // Raised by the record's port, never by a commit read.
-    recorded_builds: watch::Sender<u64>,
 }
 
 impl ChangeCounts {

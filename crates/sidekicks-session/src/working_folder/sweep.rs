@@ -1,8 +1,8 @@
 //! The sweep out of a removed tree: every session standing in it, on any mount of its repository,
 //! moved to its own mount's checkout and every pending move into it cleared, one
-//! `session.sweptToCheckout` per session either touched, naming the mount the session works on. A session whose own workspace has a run
-//! still bound in the tree, by the one test the tree's removal refuses on, is passed over until
-//! that run's end, which sweeps it.
+//! `session.sweptToCheckout` per session either touched, naming the mount the session works on.
+//! A session whose own workspace has a run still bound in the tree, by the one test the tree's
+//! removal refuses on, is passed over until that run's end, which sweeps it.
 //!
 //! - Who stands in the tree is the occupancy's own read, and each session is read again under its
 //!   workspace's hold, so a session that moved out since is left where it chose.

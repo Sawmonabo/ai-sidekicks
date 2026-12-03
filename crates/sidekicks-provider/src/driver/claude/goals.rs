@@ -9,10 +9,6 @@
 //! in time is settled by a bare `/goal`, which prints the goal Claude Code holds. One command waits
 //! per session; a second replaces the first, which then reads unanswered.
 
-pub(crate) mod endings;
-pub(crate) mod file;
-pub(crate) mod records;
-
 use std::collections::HashMap;
 use std::error::Error;
 use std::io;
@@ -47,6 +43,10 @@ use crate::driver::error_causes::{RequestUnanswered, provider_failure_refusal};
 use crate::driver::session_control::DriverGoalResult;
 use crate::lenient_json::{lenient_object, read_lenient};
 use crate::outbound_text::{OutboundText, OutboundTextOrigin};
+
+pub(crate) mod endings;
+pub(crate) mod file;
+pub(crate) mod records;
 
 // Bare, as `system/init` lists `slash_commands`.
 const CLAUDE_GOAL_COMMAND_NAME: &str = "goal";

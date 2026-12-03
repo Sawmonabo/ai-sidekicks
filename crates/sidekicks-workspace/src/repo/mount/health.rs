@@ -29,10 +29,6 @@
 //!   kept or while its repository had none, records it the first time its repository has one, so
 //!   a later move can know the repository wherever its folder goes.
 
-pub(crate) mod first_verdict;
-mod hold_change;
-mod verdict;
-
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -80,6 +76,10 @@ use crate::row_guards::{
     probe_filesystem_path,
 };
 use crate::trust_envelope::{components_equal, is_contained_within};
+
+pub(crate) mod first_verdict;
+mod hold_change;
+mod verdict;
 
 /// The statements the re-probe's reads keep prepared on each read connection.
 pub const REPO_MOUNT_HEALTH_REPROBE_STATEMENT_CAPACITY: usize = 6;

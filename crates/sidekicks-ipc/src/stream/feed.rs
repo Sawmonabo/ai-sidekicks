@@ -91,16 +91,6 @@ pub struct RecordDistance<Head> {
     pub bytes: usize,
 }
 
-impl From<EventStreamDistance> for RecordDistance<EventCursor> {
-    fn from(distance: EventStreamDistance) -> Self {
-        Self {
-            head: distance.head,
-            events: distance.events,
-            bytes: distance.bytes,
-        }
-    }
-}
-
 /// One read of a change record: its changes, where it read through, and whether it stopped at its
 /// count or at one frame's bytes, so more may be stored.
 #[derive(Debug)]
@@ -135,6 +125,16 @@ pub struct CreditGate {
     /// The lane's credit; a closed semaphore is a closed subscription.
     pub credit: tokio::sync::Semaphore,
     is_spending: bool,
+}
+
+impl From<EventStreamDistance> for RecordDistance<EventCursor> {
+    fn from(distance: EventStreamDistance) -> Self {
+        Self {
+            head: distance.head,
+            events: distance.events,
+            bytes: distance.bytes,
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

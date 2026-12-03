@@ -10,26 +10,6 @@ struct CountingReader<'bytes> {
     handed_out: usize,
 }
 
-impl Read for CountingReader<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let read = self.bytes.read(buffer)?;
-        self.handed_out += read;
-        Ok(read)
-    }
-}
-
-fn utf16le_with_bom(text: &str) -> Vec<u8> {
-    let mut bytes = vec![0xFF, 0xFE];
-    for unit in text.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    bytes
-}
-
-fn utf8_with_bom(text: &str) -> Vec<u8> {
-    [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat()
-}
-
 /// A claim verifies equal to the disk whatever its endings, encoding and mark, and rebuilt in the
 /// form read from the disk it is the disk's bytes; killed by taking the claim's own bytes, by
 /// dropping the mark on one side only, and by comparing endings unnormalized.
@@ -91,4 +71,24 @@ fn a_differing_claim_is_refused_reading_no_further_than_its_first_differing_chun
     assert_eq!(same_size.handed_out, CLAIM_READ_CHUNK_BYTES * 2);
     assert_eq!(other_size_check, ClaimCheck::Differs);
     assert_eq!(other_size.handed_out, 0);
+}
+
+impl Read for CountingReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.bytes.read(buffer)?;
+        self.handed_out += read;
+        Ok(read)
+    }
+}
+
+fn utf16le_with_bom(text: &str) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+fn utf8_with_bom(text: &str) -> Vec<u8> {
+    [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat()
 }

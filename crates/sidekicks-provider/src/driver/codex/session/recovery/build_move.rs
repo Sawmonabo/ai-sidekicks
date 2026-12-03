@@ -56,6 +56,59 @@ pub(crate) enum CodexServiceRestart {
     Beside(Option<ProviderBuildChange>),
 }
 
+/// Told how a restart ended, its failure shared by every caller that waited on it.
+type RestartEnded = oneshot::Sender<Result<(), Arc<CodexError>>>;
+
+/// A restart begun on a service that has not ended, with the callers waiting for its end.
+pub(super) struct ServiceRestart {
+    /// The build change a request brought while the restart ran, run in one more restart once it
+    /// ends.
+    joined_change: Option<ProviderBuildChange>,
+    /// Each told how the last restart ended.
+    waiters: Vec<RestartEnded>,
+}
+
+/// A service's restart mark, held by the task that runs its restarts. Dropped before that task
+/// removed it, as a panic in a restart drops it, it removes the mark, so the service no longer
+/// reads as restarting and each waiter, its sender dropped, hears the restart ended unanswered.
+struct RestartMark {
+    /// The recovery whose state holds the mark.
+    recovery: Arc<CodexServiceRecovery>,
+    /// The service restarting.
+    service: Arc<CodexService>,
+    /// Whether the task removed the mark itself, its waiters then told.
+    is_removed: bool,
+}
+
+/// A terminal service's replacement under way, held by the task that runs it; dropped before that
+/// task removed it, as a panic drops it, it removes the service from those the recovery is
+/// replacing.
+struct ReplacementMark {
+    /// The recovery whose state holds the mark.
+    recovery: Arc<CodexServiceRecovery>,
+    /// The service being replaced.
+    service: Arc<CodexService>,
+    /// Whether the task removed the mark itself.
+    is_removed: bool,
+}
+
+/// A move's mark on the service a session moves toward, held while the move runs, so the service
+/// is not retired under it; dropped, it lets the service retire again.
+pub(super) struct MoveToward<'recovery> {
+    recovery: &'recovery CodexServiceRecovery,
+    service_id: CodexServiceId,
+}
+
+/// A session's slot as a move found it.
+enum ClaimedIdle<'slots> {
+    /// Idle, held in its slot, on the conversation and the service named.
+    Idle(CodexSessionClaim<'slots>, String, Arc<CodexService>),
+    /// A turn is in flight; the slot is let go.
+    Busy,
+    /// The session closed or was established anew.
+    Gone,
+}
+
 impl CodexServiceRecovery {
     /// Moves every session on each of the driver's services that serves another build than the
     /// installed one, `change`'s, onto it, each when its running reply ends or at once while idle,
@@ -582,30 +635,6 @@ impl CodexServiceRecovery {
     }
 }
 
-/// Told how a restart ended, its failure shared by every caller that waited on it.
-type RestartEnded = oneshot::Sender<Result<(), Arc<CodexError>>>;
-
-/// A restart begun on a service that has not ended, with the callers waiting for its end.
-pub(super) struct ServiceRestart {
-    /// The build change a request brought while the restart ran, run in one more restart once it
-    /// ends.
-    joined_change: Option<ProviderBuildChange>,
-    /// Each told how the last restart ended.
-    waiters: Vec<RestartEnded>,
-}
-
-/// A service's restart mark, held by the task that runs its restarts. Dropped before that task
-/// removed it, as a panic in a restart drops it, it removes the mark, so the service no longer
-/// reads as restarting and each waiter, its sender dropped, hears the restart ended unanswered.
-struct RestartMark {
-    /// The recovery whose state holds the mark.
-    recovery: Arc<CodexServiceRecovery>,
-    /// The service restarting.
-    service: Arc<CodexService>,
-    /// Whether the task removed the mark itself, its waiters then told.
-    is_removed: bool,
-}
-
 impl RestartMark {
     // Restarts the service as `restart` asks, then once more beside the home's service as it is
     // then with each change a request joined meanwhile, and tells each waiter how the last restart
@@ -688,18 +717,6 @@ impl Drop for RestartMark {
     }
 }
 
-/// A terminal service's replacement under way, held by the task that runs it; dropped before that
-/// task removed it, as a panic drops it, it removes the service from those the recovery is
-/// replacing.
-struct ReplacementMark {
-    /// The recovery whose state holds the mark.
-    recovery: Arc<CodexServiceRecovery>,
-    /// The service being replaced.
-    service: Arc<CodexService>,
-    /// Whether the task removed the mark itself.
-    is_removed: bool,
-}
-
 impl ReplacementMark {
     // Removes the mark and answers the latest build change a request brought, in one step, so a
     // request between the two is never lost.
@@ -719,13 +736,6 @@ impl Drop for ReplacementMark {
             let _unanswered = self.recovery.lock().replacing.remove(&self.service.id());
         }
     }
-}
-
-/// A move's mark on the service a session moves toward, held while the move runs, so the service
-/// is not retired under it; dropped, it lets the service retire again.
-pub(super) struct MoveToward<'recovery> {
-    recovery: &'recovery CodexServiceRecovery,
-    service_id: CodexServiceId,
 }
 
 impl<'recovery> MoveToward<'recovery> {
@@ -757,16 +767,6 @@ impl Drop for MoveToward<'_> {
             }
         }
     }
-}
-
-/// A session's slot as a move found it.
-enum ClaimedIdle<'slots> {
-    /// Idle, held in its slot, on the conversation and the service named.
-    Idle(CodexSessionClaim<'slots>, String, Arc<CodexService>),
-    /// A turn is in flight; the slot is let go.
-    Busy,
-    /// The session closed or was established anew.
-    Gone,
 }
 
 // Whether `service` serves a build other than `version`, both read as parsed versions; `false`

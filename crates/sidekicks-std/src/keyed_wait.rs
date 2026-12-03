@@ -31,6 +31,21 @@ pub struct KeyedWaits<Key, Settlement> {
     waits: Arc<Mutex<ArmedWaits<Key, Settlement>>>,
 }
 
+/// One armed wait. Dropping it before it settles withdraws it without settling any other waiter,
+/// so a caller drops it when the action failed or answered first, and awaits [`Self::settled`]
+/// otherwise.
+#[must_use = "dropping the wait withdraws it"]
+pub struct ArmedWait<Key: Eq + Hash, Settlement> {
+    /// The waits this one is registered in.
+    waits: Arc<Mutex<ArmedWaits<Key, Settlement>>>,
+    /// The key the wait was armed on.
+    key: Key,
+    /// This waiter's id among the key's waiters.
+    waiter_id: u64,
+    /// Where the settlement arrives; taken once the wait is awaited.
+    receiver: Option<oneshot::Receiver<Settlement>>,
+}
+
 impl<Key, Settlement> Clone for KeyedWaits<Key, Settlement> {
     fn clone(&self) -> Self {
         Self {
@@ -130,32 +145,6 @@ impl<Key: Eq + Hash + Clone, Settlement: Clone> KeyedWaits<Key, Settlement> {
     }
 }
 
-// Sends `settlement` to each of `waiters`, the map's lock already released.
-fn send_to_each<Settlement: Clone>(
-    waiters: impl IntoIterator<Item = oneshot::Sender<Settlement>>,
-    settlement: &Settlement,
-) {
-    for sender in waiters {
-        // A send fails only for a waiter dropping at this moment, which has withdrawn.
-        let _withdrawn = sender.send(settlement.clone());
-    }
-}
-
-/// One armed wait. Dropping it before it settles withdraws it without settling any other waiter,
-/// so a caller drops it when the action failed or answered first, and awaits [`Self::settled`]
-/// otherwise.
-#[must_use = "dropping the wait withdraws it"]
-pub struct ArmedWait<Key: Eq + Hash, Settlement> {
-    /// The waits this one is registered in.
-    waits: Arc<Mutex<ArmedWaits<Key, Settlement>>>,
-    /// The key the wait was armed on.
-    key: Key,
-    /// This waiter's id among the key's waiters.
-    waiter_id: u64,
-    /// Where the settlement arrives; taken once the wait is awaited.
-    receiver: Option<oneshot::Receiver<Settlement>>,
-}
-
 impl<Key: Eq + Hash, Settlement> ArmedWait<Key, Settlement> {
     /// Waits for the wait's settlement. Dropping the future before it ends withdraws the wait.
     pub async fn settled(mut self) -> Settlement {
@@ -178,6 +167,17 @@ impl<Key: Eq + Hash, Settlement> Drop for ArmedWait<Key, Settlement> {
                 waits.by_key.remove(&self.key);
             }
         }
+    }
+}
+
+// Sends `settlement` to each of `waiters`, the map's lock already released.
+fn send_to_each<Settlement: Clone>(
+    waiters: impl IntoIterator<Item = oneshot::Sender<Settlement>>,
+    settlement: &Settlement,
+) {
+    for sender in waiters {
+        // A send fails only for a waiter dropping at this moment, which has withdrawn.
+        let _withdrawn = sender.send(settlement.clone());
     }
 }
 

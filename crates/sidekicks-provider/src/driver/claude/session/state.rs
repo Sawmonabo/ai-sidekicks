@@ -84,20 +84,6 @@ pub(crate) struct ClaudeRoutableFrame {
     pub(crate) frame: ClaudeStreamFrame,
 }
 
-impl RoutableProviderFrame for ClaudeRoutableFrame {
-    fn raw_wire_type(&self) -> &str {
-        &self.frame.observation.frame_kind
-    }
-
-    fn family_class(&self) -> ThreadFrameFamilyClass {
-        self.family_class
-    }
-
-    fn thread_id(&self) -> Option<&str> {
-        Some(&self.thread_id)
-    }
-}
-
 /// A session's router and accountant, held together so no frame routes to an unmetered thread.
 pub(crate) struct ClaudeSessionRoutingBand {
     /// The router.
@@ -121,22 +107,6 @@ pub(crate) enum ClaudeToolCallThread {
     Session,
     /// A helper's, by the agent id its frames carry.
     Helper(String),
-}
-
-impl ClaudeSessionRoutingBand {
-    /// A band for one process, with no thread registered yet.
-    pub(crate) fn new() -> Self {
-        Self {
-            router: ThreadFrameRouter::new(
-                DESCRIPTOR.provider_id(),
-                CLAUDE_THREAD_FRAME_ROUTER_CONFIG,
-            ),
-            accountant: UsageDeltaAccountant::new(DESCRIPTOR.provider_id()),
-            usage_tally: ClaudeThreadUsageTally::default(),
-            message_call_ids: HashSet::new(),
-            daemon_tool_calls: HashMap::new(),
-        }
-    }
 }
 
 /// What a session's process was started with, kept so a later run is checked against it.
@@ -264,42 +234,6 @@ pub(crate) struct LiveClaudeSession {
     pub(crate) mcp_server_readings: Mutex<ClaudeMcpServerReadings>,
 }
 
-impl LiveClaudeSession {
-    /// The account the process runs on now.
-    pub(crate) fn admitted_provider_account_id(&self) -> ProviderAccountId {
-        self.account
-            .read()
-            .expect("a session's process is made on an account and only ever moved onto another")
-    }
-
-    /// Moves the session onto `provider_account_id`'s account, its stream with it, once the
-    /// process runs on it: what is read from here on, a relaunch among them, is that account's.
-    pub(crate) fn move_admitted_account(&self, provider_account_id: ProviderAccountId) {
-        self.account.move_to(provider_account_id);
-    }
-
-    /// Records that a run on `binding_id` took the session's turn on this process.
-    pub(crate) fn record_served_binding(&self, binding_id: RuntimeBindingId) {
-        lock(&self.served_bindings).insert(binding_id);
-    }
-
-    /// Releases the held `Allow once` presses of every binding this process served, through
-    /// `reviewer_denials` once the approvals are registered, and forgets them, once the process is
-    /// gone or no longer the session's.
-    pub(crate) fn release_served_presses(
-        &self,
-        reviewer_denials: &PortRegistration<Arc<dyn ReviewerDenialPort>>,
-    ) {
-        let Some(reviewer_denials) = reviewer_denials.port() else {
-            return;
-        };
-        let served = std::mem::take(&mut *lock(&self.served_bindings));
-        for binding_id in &served {
-            reviewer_denials.release_held_presses(binding_id);
-        }
-    }
-}
-
 /// A slot's transition in flight, set once its slot write is made or the transition ends without
 /// it; a waiter then reads the slot again.
 pub(crate) type ClaudeSlotSettled = Arc<SetOnce<()>>;
@@ -337,6 +271,58 @@ pub(crate) enum ClaudeSessionSlot {
     },
 }
 
+impl ClaudeSessionRoutingBand {
+    /// A band for one process, with no thread registered yet.
+    pub(crate) fn new() -> Self {
+        Self {
+            router: ThreadFrameRouter::new(
+                DESCRIPTOR.provider_id(),
+                CLAUDE_THREAD_FRAME_ROUTER_CONFIG,
+            ),
+            accountant: UsageDeltaAccountant::new(DESCRIPTOR.provider_id()),
+            usage_tally: ClaudeThreadUsageTally::default(),
+            message_call_ids: HashSet::new(),
+            daemon_tool_calls: HashMap::new(),
+        }
+    }
+}
+
+impl LiveClaudeSession {
+    /// The account the process runs on now.
+    pub(crate) fn admitted_provider_account_id(&self) -> ProviderAccountId {
+        self.account
+            .read()
+            .expect("a session's process is made on an account and only ever moved onto another")
+    }
+
+    /// Moves the session onto `provider_account_id`'s account, its stream with it, once the
+    /// process runs on it: what is read from here on, a relaunch among them, is that account's.
+    pub(crate) fn move_admitted_account(&self, provider_account_id: ProviderAccountId) {
+        self.account.move_to(provider_account_id);
+    }
+
+    /// Records that a run on `binding_id` took the session's turn on this process.
+    pub(crate) fn record_served_binding(&self, binding_id: RuntimeBindingId) {
+        lock(&self.served_bindings).insert(binding_id);
+    }
+
+    /// Releases the held `Allow once` presses of every binding this process served, through
+    /// `reviewer_denials` once the approvals are registered, and forgets them, once the process is
+    /// gone or no longer the session's.
+    pub(crate) fn release_served_presses(
+        &self,
+        reviewer_denials: &PortRegistration<Arc<dyn ReviewerDenialPort>>,
+    ) {
+        let Some(reviewer_denials) = reviewer_denials.port() else {
+            return;
+        };
+        let served = std::mem::take(&mut *lock(&self.served_bindings));
+        for binding_id in &served {
+            reviewer_denials.release_held_presses(binding_id);
+        }
+    }
+}
+
 impl ClaudeSessionSlot {
     /// The slot once a bring-up from this one failed: a rewind's predecessor is live again, and a
     /// create or resume leaves the slot Empty (`None`); any other slot is left as it is.
@@ -353,5 +339,19 @@ impl ClaudeSessionSlot {
                 Some(slot)
             }
         }
+    }
+}
+
+impl RoutableProviderFrame for ClaudeRoutableFrame {
+    fn raw_wire_type(&self) -> &str {
+        &self.frame.observation.frame_kind
+    }
+
+    fn family_class(&self) -> ThreadFrameFamilyClass {
+        self.family_class
+    }
+
+    fn thread_id(&self) -> Option<&str> {
+        Some(&self.thread_id)
     }
 }

@@ -23,15 +23,6 @@ pub(crate) enum Ceremony {
     Authentication,
 }
 
-impl Ceremony {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Registration => "registration",
-            Self::Authentication => "authentication",
-        }
-    }
-}
-
 /// A challenge issued: what its options carry.
 #[derive(Clone, Debug)]
 pub(crate) struct IssuedChallenge {
@@ -41,6 +32,11 @@ pub(crate) struct IssuedChallenge {
     pub(crate) transaction_id: WebAuthnTransactionId,
     /// With a statement hash, the nonce the challenge was made from.
     pub(crate) nonce: Option<ChallengeNonce>,
+}
+
+#[derive(Deserialize)]
+struct StoredChallenge {
+    challenge: String,
 }
 
 /// Why a challenge could not be issued.
@@ -147,9 +143,13 @@ pub(crate) fn consume_challenge<S: AccountStore>(
     Ok(!consumed.is_empty())
 }
 
-#[derive(Deserialize)]
-struct StoredChallenge {
-    challenge: String,
+impl Ceremony {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Registration => "registration",
+            Self::Authentication => "authentication",
+        }
+    }
 }
 
 fn challenge_key(

@@ -1,11 +1,28 @@
+use serde_json::{Value, json};
+use sidekicks_contracts::run::id::RunId;
+
 use crate::driver::claude::session::scripted::held_calls::{helper_started, init};
 use crate::driver::claude::session::scripted::{
     SCRIPTED_PROVIDER_SESSION_ID, ScriptedSession, settle,
 };
 use crate::port::run_host::test_host::RecordedDelivery;
 use crate::run::delivery::LateAppendableRow;
-use serde_json::{Value, json};
-use sidekicks_contracts::run::id::RunId;
+
+/// One child run delivery as a test reads it.
+#[derive(Debug, PartialEq)]
+pub(in super::super) struct ChildRunRead {
+    /// The helper's agent id.
+    pub(in super::super) helper: String,
+    /// The run it starts beneath.
+    pub(in super::super) parent_run_id: Option<RunId>,
+    /// The helper that launched it.
+    pub(in super::super) launcher: Option<String>,
+    /// What it was started as.
+    pub(in super::super) role: Option<String>,
+    /// The call that started it.
+    pub(in super::super) start_call: Option<String>,
+}
+
 /// A helper's `task_started`, launched by the helper `parent` where one is named, started as
 /// `role` where one is named.
 pub(in super::super) fn nested_start(
@@ -22,21 +39,6 @@ pub(in super::super) fn nested_start(
         frame["subagent_type"] = json!(role);
     }
     frame
-}
-
-/// One child run delivery as a test reads it.
-#[derive(Debug, PartialEq)]
-pub(in super::super) struct ChildRunRead {
-    /// The helper's agent id.
-    pub(in super::super) helper: String,
-    /// The run it starts beneath.
-    pub(in super::super) parent_run_id: Option<RunId>,
-    /// The helper that launched it.
-    pub(in super::super) launcher: Option<String>,
-    /// What it was started as.
-    pub(in super::super) role: Option<String>,
-    /// The call that started it.
-    pub(in super::super) start_call: Option<String>,
 }
 
 /// Each child run delivery, in order.

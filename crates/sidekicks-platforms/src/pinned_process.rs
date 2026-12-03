@@ -44,6 +44,26 @@ pub struct ProcessRecord {
     pub(crate) job: Option<String>,
 }
 
+/// What an end of a record's survivors did: whether it ended any, and each it could not end.
+#[derive(Debug, Default)]
+pub struct SurvivorsEnd {
+    /// Whether any survivor was ended.
+    pub is_any_ended: bool,
+    /// The survivors that could not be read or killed, which may still run.
+    pub unended: Vec<UnendedProcess>,
+}
+
+/// A process an end could not read or kill, so it may still run.
+#[derive(Debug, thiserror::Error)]
+#[error("process {process_id} could not be read or killed")]
+pub struct UnendedProcess {
+    /// The process's id.
+    pub process_id: u32,
+    /// Why it could not be read or killed.
+    #[source]
+    pub error: io::Error,
+}
+
 impl ProcessRecord {
     /// The process's id.
     pub fn id(&self) -> u32 {
@@ -77,26 +97,6 @@ impl ProcessRecord {
     pub fn end_survivors(&self, environment_entry: &str) -> io::Result<SurvivorsEnd> {
         end_recorded_survivors(self, environment_entry)
     }
-}
-
-/// What an end of a record's survivors did: whether it ended any, and each it could not end.
-#[derive(Debug, Default)]
-pub struct SurvivorsEnd {
-    /// Whether any survivor was ended.
-    pub is_any_ended: bool,
-    /// The survivors that could not be read or killed, which may still run.
-    pub unended: Vec<UnendedProcess>,
-}
-
-/// A process an end could not read or kill, so it may still run.
-#[derive(Debug, thiserror::Error)]
-#[error("process {process_id} could not be read or killed")]
-pub struct UnendedProcess {
-    /// The process's id.
-    pub process_id: u32,
-    /// Why it could not be read or killed.
-    #[source]
-    pub error: io::Error,
 }
 
 // A record's process id; refuses 0, which names no process.

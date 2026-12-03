@@ -6,14 +6,6 @@
 //! A process on a token account is handed that account's token there, on a pipe only it reads, and
 //! every process its telemetry switches, in the settings file it reads by path.
 
-pub(crate) mod bring_up;
-pub(crate) mod control_only;
-pub(crate) mod figures;
-pub(crate) mod initialize_reply;
-pub(crate) mod installed_build;
-pub(crate) mod one_turn;
-pub(crate) mod session_listing;
-
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -39,6 +31,14 @@ use crate::driver::contract::error::DriverError;
 use crate::port::raw_provider_messages::RawProviderMessages;
 use crate::pricing::receiver::TelemetryTarget;
 use crate::process_registry::ProviderProcessRegistry;
+
+pub(crate) mod bring_up;
+pub(crate) mod control_only;
+pub(crate) mod figures;
+pub(crate) mod initialize_reply;
+pub(crate) mod installed_build;
+pub(crate) mod one_turn;
+pub(crate) mod session_listing;
 
 /// The data folder's folder a process that keeps nothing runs in: empty, so Claude Code reads no
 /// project there, and never the system's temporary folder or the daemon's own.
@@ -101,30 +101,6 @@ pub(crate) enum ClaudeLaunchError {
     /// The build the command names could not be resolved, or its version not read.
     #[error(transparent)]
     Build(#[from] DriverError),
-}
-
-impl From<ClaudeLaunchError> for DriverError {
-    /// A failure of the build or of a request keeps its own answer; every other start failure is
-    /// internal.
-    fn from(error: ClaudeLaunchError) -> Self {
-        match error {
-            ClaudeLaunchError::Build(error) => error,
-            ClaudeLaunchError::Session(error) => error.into(),
-            error @ (ClaudeLaunchError::Stopping
-            | ClaudeLaunchError::SealedToken(_)
-            | ClaudeLaunchError::Spawn(_)
-            | ClaudeLaunchError::SettingsFile(_)
-            | ClaudeLaunchError::TelemetryBearer(_)
-            | ClaudeLaunchError::ControlOnlyFolder(_)
-            | ClaudeLaunchError::Settings(_)
-            | ClaudeLaunchError::CommandRanTurn { .. }
-            | ClaudeLaunchError::MessageUnwritten(_)
-            | ClaudeLaunchError::TurnErrored { .. }
-            | ClaudeLaunchError::TurnStopped
-            | ClaudeLaunchError::Unanswered { .. }
-            | ClaudeLaunchError::InitializeUnreadable(_)) => Self::Internal(Box::new(error)),
-        }
-    }
 }
 
 /// Starts every Claude Code process and keeps the live ones, so the daemon's stop ends them all.
@@ -263,6 +239,30 @@ impl ClaudeProcessLauncher {
 
     fn lock(&self) -> MutexGuard<'_, LiveProcesses> {
         lock(&self.live)
+    }
+}
+
+impl From<ClaudeLaunchError> for DriverError {
+    /// A failure of the build or of a request keeps its own answer; every other start failure is
+    /// internal.
+    fn from(error: ClaudeLaunchError) -> Self {
+        match error {
+            ClaudeLaunchError::Build(error) => error,
+            ClaudeLaunchError::Session(error) => error.into(),
+            error @ (ClaudeLaunchError::Stopping
+            | ClaudeLaunchError::SealedToken(_)
+            | ClaudeLaunchError::Spawn(_)
+            | ClaudeLaunchError::SettingsFile(_)
+            | ClaudeLaunchError::TelemetryBearer(_)
+            | ClaudeLaunchError::ControlOnlyFolder(_)
+            | ClaudeLaunchError::Settings(_)
+            | ClaudeLaunchError::CommandRanTurn { .. }
+            | ClaudeLaunchError::MessageUnwritten(_)
+            | ClaudeLaunchError::TurnErrored { .. }
+            | ClaudeLaunchError::TurnStopped
+            | ClaudeLaunchError::Unanswered { .. }
+            | ClaudeLaunchError::InitializeUnreadable(_)) => Self::Internal(Box::new(error)),
+        }
     }
 }
 

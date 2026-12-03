@@ -43,6 +43,20 @@ use crate::driver::claude::turn_evidence::classify_claude_turn_evidence;
 use crate::outbound_text::{OutboundText, OutboundTextOrigin};
 use crate::spawned_version::ResolvedProviderExecutable;
 
+// The members of a context-usage reply the window reads name the model by.
+#[derive(Deserialize)]
+struct ContextUsageModel {
+    #[serde(default)]
+    model: Option<Value>,
+}
+
+// The members of a frame a command's reply is read from.
+#[derive(Deserialize)]
+struct CommandReplyFrame {
+    #[serde(default)]
+    local_command_outcome: Option<Value>,
+}
+
 /// Reads a session's creation figures from one process that keeps nothing, in `place`'s folder on
 /// its model, skipping the context reads of `read_models`. Fails as the start or a request does,
 /// or when a command runs a model turn or goes unanswered.
@@ -192,13 +206,6 @@ async fn read_reply_reserve(
     })
 }
 
-// The members of a context-usage reply the window reads name the model by.
-#[derive(Deserialize)]
-struct ContextUsageModel {
-    #[serde(default)]
-    model: Option<Value>,
-}
-
 // The context read of the process's own model, then of each catalog model by its full id, never
 // an alias, each moved to with `set_model`, which costs Claude Code's one-token model check; a
 // refused move or read keeps no window.
@@ -251,13 +258,6 @@ async fn read_context_windows(
         });
     }
     Ok(reads)
-}
-
-// The members of a frame a command's reply is read from.
-#[derive(Deserialize)]
-struct CommandReplyFrame {
-    #[serde(default)]
-    local_command_outcome: Option<Value>,
 }
 
 // Sends `/<command>` for Claude Code to run, unmarked so it runs, and answers the text of its

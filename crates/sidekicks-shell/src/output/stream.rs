@@ -51,28 +51,6 @@ pub(crate) enum ShellOutputEnd {
     Closed,
 }
 
-/// What a shell's output streams read from the shell, implemented by its record in the shell
-/// table. Every read is short and never waits on output.
-pub(crate) trait ShellOutputSource: Send + Sync {
-    /// The shell's session.
-    fn session_id(&self) -> &SessionId;
-    /// The shell.
-    fn terminal_id(&self) -> &TerminalId;
-    /// Who holds the shell once any change of holder in flight has settled.
-    fn read_holder(&self) -> BoxFuture<'_, LeaseReading>;
-    /// The whole scrollback window and the output offset it ends at.
-    fn read_window(&self) -> ScrollbackRead;
-    /// At most `max` bytes of output after `offset`; `None` once the window no longer holds it.
-    fn read_output_after(&self, offset: u64, max: usize) -> Option<Vec<u8>>;
-    /// The size the shell was last drawn at.
-    fn size(&self) -> ShellSize;
-    /// Whether `transport_id` declared itself behind on this shell.
-    fn is_connection_behind(&self, transport_id: TransportId) -> bool;
-    /// Ends what the subscription carried: its connection's watch, its hold bindings and any paste
-    /// it left open. Called once, from the feed's drop, so it must not block.
-    fn end_output_subscription(&self, subscription_id: SubscriptionId, transport_id: TransportId);
-}
-
 /// Where one stream stands.
 enum StreamPlace {
     /// The scrollback goes next: on a first open past an `afterOffset` the window still holds,
@@ -100,6 +78,28 @@ pub struct ShellOutputStream {
     transport_id: TransportId,
     progress: watch::Receiver<ShellOutputEnd>,
     place: StreamPlace,
+}
+
+/// What a shell's output streams read from the shell, implemented by its record in the shell
+/// table. Every read is short and never waits on output.
+pub(crate) trait ShellOutputSource: Send + Sync {
+    /// The shell's session.
+    fn session_id(&self) -> &SessionId;
+    /// The shell.
+    fn terminal_id(&self) -> &TerminalId;
+    /// Who holds the shell once any change of holder in flight has settled.
+    fn read_holder(&self) -> BoxFuture<'_, LeaseReading>;
+    /// The whole scrollback window and the output offset it ends at.
+    fn read_window(&self) -> ScrollbackRead;
+    /// At most `max` bytes of output after `offset`; `None` once the window no longer holds it.
+    fn read_output_after(&self, offset: u64, max: usize) -> Option<Vec<u8>>;
+    /// The size the shell was last drawn at.
+    fn size(&self) -> ShellSize;
+    /// Whether `transport_id` declared itself behind on this shell.
+    fn is_connection_behind(&self, transport_id: TransportId) -> bool;
+    /// Ends what the subscription carried: its connection's watch, its hold bindings and any paste
+    /// it left open. Called once, from the feed's drop, so it must not block.
+    fn end_output_subscription(&self, subscription_id: SubscriptionId, transport_id: TransportId);
 }
 
 impl ShellOutputStream {

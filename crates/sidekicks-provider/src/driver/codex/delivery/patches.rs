@@ -30,25 +30,13 @@ enum CodexPatchChangeKind {
     Update(CodexFileMove),
 }
 
-// Codex sends the kind as {type} or as the bare word.
-fn read_change_kind(change: &Map<String, Value>) -> Option<CodexPatchChangeKind> {
-    let kind = change.get("kind")?;
-    let (word, move_path) = match kind.as_object() {
-        Some(kind) => (kind.get("type")?, kind.get("move_path")),
-        None => (kind, None),
-    };
-    match word.as_str()? {
-        "add" => Some(CodexPatchChangeKind::Add),
-        "delete" => Some(CodexPatchChangeKind::Delete),
-        "update" => Some(CodexPatchChangeKind::Update(match move_path {
-            None | Some(Value::Null) => CodexFileMove::InPlace,
-            Some(move_path) => move_path
-                .as_str()
-                .and_then(|move_path| FilesystemPath::new(move_path.to_owned()).ok())
-                .map_or(CodexFileMove::Unreadable, CodexFileMove::To),
-        })),
-        _ => None,
-    }
+/// Every file a `fileChange` item's `changes` touched, each with its whole patch and counts, or
+/// why there is none; a change that names no file, or one whose path the wire refuses, is skipped.
+pub(crate) fn read_codex_patch_files(item: &Map<String, Value>) -> Vec<WholePatchFile> {
+    item.get("changes")
+        .and_then(Value::as_array)
+        .map(|changes| changes.iter().filter_map(read_codex_patch_file).collect())
+        .unwrap_or_default()
 }
 
 /// One `FileUpdateChange` as a patch with its counts; `Absent` when it carries no `diff`, and
@@ -128,6 +116,27 @@ fn read_codex_patch_file(change: &Value) -> Option<WholePatchFile> {
     })
 }
 
+// Codex sends the kind as {type} or as the bare word.
+fn read_change_kind(change: &Map<String, Value>) -> Option<CodexPatchChangeKind> {
+    let kind = change.get("kind")?;
+    let (word, move_path) = match kind.as_object() {
+        Some(kind) => (kind.get("type")?, kind.get("move_path")),
+        None => (kind, None),
+    };
+    match word.as_str()? {
+        "add" => Some(CodexPatchChangeKind::Add),
+        "delete" => Some(CodexPatchChangeKind::Delete),
+        "update" => Some(CodexPatchChangeKind::Update(match move_path {
+            None | Some(Value::Null) => CodexFileMove::InPlace,
+            Some(move_path) => move_path
+                .as_str()
+                .and_then(|move_path| FilesystemPath::new(move_path.to_owned()).ok())
+                .map_or(CodexFileMove::Unreadable, CodexFileMove::To),
+        })),
+        _ => None,
+    }
+}
+
 fn read_unified_diff(
     path: FilesystemPath,
     old_path: Option<FilesystemPath>,
@@ -141,13 +150,4 @@ fn read_unified_diff(
         additions: counts.additions,
         deletions: counts.deletions,
     }
-}
-
-/// Every file a `fileChange` item's `changes` touched, each with its whole patch and counts, or
-/// why there is none; a change that names no file, or one whose path the wire refuses, is skipped.
-pub(crate) fn read_codex_patch_files(item: &Map<String, Value>) -> Vec<WholePatchFile> {
-    item.get("changes")
-        .and_then(Value::as_array)
-        .map(|changes| changes.iter().filter_map(read_codex_patch_file).collect())
-        .unwrap_or_default()
 }

@@ -85,6 +85,16 @@ pub(super) struct ReplayedAsk {
     pub(super) pause_number: Option<u64>,
 }
 
+/// A replay under way: the run so far, the failed steps whose route the log has yet to name, the
+/// output lengths of each step it settled by execution index, and the re-pins still to follow.
+struct Replay<'payloads> {
+    run: ReplayedRun,
+    failing: Vec<WorkflowStepKey>,
+    output_lengths: HashMap<u64, Vec<usize>>,
+    repins: std::vec::IntoIter<ReloadedRepin>,
+    payloads: &'payloads dyn StepPayloadArtifacts,
+}
+
 /// The earlier steps a node run or a retry replays, every one its started event among `events`
 /// names, each with its outputs read back through `payloads`, all from `session_id`, the run's
 /// session, where its start stored them. Fails with the reason when an output does not read.
@@ -177,16 +187,6 @@ pub(super) async fn replay_run(
         return Err("a failed step's route was never written".to_owned());
     }
     Ok(replay.run)
-}
-
-/// A replay under way: the run so far, the failed steps whose route the log has yet to name, the
-/// output lengths of each step it settled by execution index, and the re-pins still to follow.
-struct Replay<'payloads> {
-    run: ReplayedRun,
-    failing: Vec<WorkflowStepKey>,
-    output_lengths: HashMap<u64, Vec<usize>>,
-    repins: std::vec::IntoIter<ReloadedRepin>,
-    payloads: &'payloads dyn StepPayloadArtifacts,
 }
 
 impl Replay<'_> {

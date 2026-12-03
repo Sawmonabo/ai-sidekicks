@@ -75,14 +75,6 @@ mod tests {
     use super::register_highlight_read;
     use crate::highlight::colorer::{CodeHighlighter, CodeHighlighterOptions};
 
-    /// A JSON array of ones on lines of a hundred, whose every number is a span: its span list
-    /// measures past the reply's bound while its source stays inside the request's.
-    fn many_numbers_source() -> String {
-        let line = format!("{}\n", ["1"; 100].join(","));
-        let line_count = HIGHLIGHT_SOURCE_MAX_BYTES * 9 / 10 / (line.len() + 1);
-        format!("[{}1]", line.repeat(line_count).replace('\n', ",\n"))
-    }
-
     /// A read whose spans fit answers them; one whose spans measure past the reply's bound fails
     /// that read alone, as a broken answer, and the next read on the connection still answers.
     /// Mutation: let the reply's check pass an oversized list.
@@ -124,5 +116,13 @@ mod tests {
             "the numbers are colored"
         );
         highlighter.stop();
+    }
+
+    /// A JSON array of ones on lines of a hundred, whose every number is a span: its span list
+    /// measures past the reply's bound while its source stays inside the request's.
+    fn many_numbers_source() -> String {
+        let line = format!("{}\n", ["1"; 100].join(","));
+        let line_count = HIGHLIGHT_SOURCE_MAX_BYTES * 9 / 10 / (line.len() + 1);
+        format!("[{}1]", line.repeat(line_count).replace('\n', ",\n"))
     }
 }

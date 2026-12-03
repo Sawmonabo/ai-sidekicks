@@ -7,25 +7,6 @@ use crate::git::process::test_git_runner;
 use crate::git::process::test_repository::{git_in, make_test_repository};
 use crate::git::worktree::reads::{LINKED_RECORDS_FOLDER_NAME, read_record_git_file};
 
-// The `.git` files the repository's linked records name, sorted.
-async fn recorded_git_files(repository: &Path) -> Vec<PathBuf> {
-    let records = repository.join(".git").join(LINKED_RECORDS_FOLDER_NAME);
-    let mut named = Vec::new();
-    let mut entries = tokio::fs::read_dir(&records)
-        .await
-        .expect("the records are listed");
-    while let Some(entry) = entries.next_entry().await.expect("a record is read") {
-        if let Some(git_file) = read_record_git_file(&entry.path())
-            .await
-            .expect("a record's gitdir is read")
-        {
-            named.push(git_file);
-        }
-    }
-    named.sort();
-    named
-}
-
 // A repository-wide prune would drop the sibling's record, whose folder is missing. Kills a prune
 // put back in the close or the sweep, and a removal that skips a locked record.
 #[tokio::test]
@@ -109,4 +90,23 @@ async fn a_close_and_a_sweep_remove_only_the_review_trees_records() {
             .is_none(),
         "the left tree's folder is left"
     );
+}
+
+// The `.git` files the repository's linked records name, sorted.
+async fn recorded_git_files(repository: &Path) -> Vec<PathBuf> {
+    let records = repository.join(".git").join(LINKED_RECORDS_FOLDER_NAME);
+    let mut named = Vec::new();
+    let mut entries = tokio::fs::read_dir(&records)
+        .await
+        .expect("the records are listed");
+    while let Some(entry) = entries.next_entry().await.expect("a record is read") {
+        if let Some(git_file) = read_record_git_file(&entry.path())
+            .await
+            .expect("a record's gitdir is read")
+        {
+            named.push(git_file);
+        }
+    }
+    named.sort();
+    named
 }

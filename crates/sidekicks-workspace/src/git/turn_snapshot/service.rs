@@ -58,6 +58,9 @@ use crate::git::turn_snapshot::retention::{
     RunContextKey, RunContextRow, is_path_provably_absent, parse_snapshot_ref_listing,
 };
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 /// The statements the prune's context read prepares on a read connection: the one row read.
 pub const TURN_SNAPSHOT_PRUNE_STATEMENT_CAPACITY: usize = 1;
 
@@ -807,7 +810,5 @@ fn skipped(
     TurnSnapshotPruneOutcome::Skipped { reason, cause }
 }
 
-#[cfg(test)]
-pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;

@@ -46,6 +46,28 @@ pub(crate) struct FrameBatcher<Record: ChangeRecord> {
     window_end: Option<Instant>,
 }
 
+/// One frame's changes as its stream's contract holds them.
+pub type FrameChanges<Change> = BoundedVec<Change, 1, STREAM_FRAME_MAX_CHANGES>;
+
+/// One frame a change stream reads from its record.
+#[derive(Debug, PartialEq)]
+pub enum FrameRead<Change, Head> {
+    /// The changes since the previous frame, oldest first.
+    Changes(FrameChanges<Change>),
+    /// The head of the stored record the stream stood far behind, which it now reads after.
+    Behind(Head),
+}
+
+/// A change stream's feed: each frame its batcher reads from the record, made into the stream's
+/// frame by `frame_of`. A failed read ends the subscription as a fault in the daemon, and the
+/// store closing under the daemon's stop ends it as finished.
+pub struct ChangeFeed<Record: ChangeRecord, Frame> {
+    /// The frames' batcher.
+    batcher: FrameBatcher<Record>,
+    /// Makes one frame of its changes.
+    frame_of: fn(FrameRead<Record::Change, Record::Head>) -> Frame,
+}
+
 impl<Record: ChangeRecord> FrameBatcher<Record> {
     /// A batcher whose frames start after `cursor`, holding its first frame read at once, so a
     /// stream whose first read fails opens nothing. Fails with the record's error.
@@ -186,28 +208,6 @@ async fn read_far_behind_head<Record: ChangeRecord>(
             *events > STREAM_BEHIND_MAX_EVENTS || *bytes > STREAM_BEHIND_MAX_BYTES
         })
         .map(|distance| distance.head))
-}
-
-/// One frame's changes as its stream's contract holds them.
-pub type FrameChanges<Change> = BoundedVec<Change, 1, STREAM_FRAME_MAX_CHANGES>;
-
-/// One frame a change stream reads from its record.
-#[derive(Debug, PartialEq)]
-pub enum FrameRead<Change, Head> {
-    /// The changes since the previous frame, oldest first.
-    Changes(FrameChanges<Change>),
-    /// The head of the stored record the stream stood far behind, which it now reads after.
-    Behind(Head),
-}
-
-/// A change stream's feed: each frame its batcher reads from the record, made into the stream's
-/// frame by `frame_of`. A failed read ends the subscription as a fault in the daemon, and the
-/// store closing under the daemon's stop ends it as finished.
-pub struct ChangeFeed<Record: ChangeRecord, Frame> {
-    /// The frames' batcher.
-    batcher: FrameBatcher<Record>,
-    /// Makes one frame of its changes.
-    frame_of: fn(FrameRead<Record::Change, Record::Head>) -> Frame,
 }
 
 impl<Record: ChangeRecord, Frame> ChangeFeed<Record, Frame> {

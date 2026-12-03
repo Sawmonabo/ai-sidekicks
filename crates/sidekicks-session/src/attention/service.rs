@@ -72,6 +72,8 @@ use crate::attention::service::build_retirement::{
 };
 use crate::directory::lookups::SessionWriteError;
 
+mod build_retirement;
+
 /// The statements the service prepares on a read connection: the undecided entries, the sessions
 /// with entries, an entry's session, whether a provider build is due to retire, and the projection
 /// read its follow serves.
@@ -759,7 +761,5 @@ async fn run_decisions(mut task: DecisionTask, mut wakes: DecisionWakes, stop: C
         }
     }
 }
-
-mod build_retirement;
 #[cfg(test)]
 mod tests;

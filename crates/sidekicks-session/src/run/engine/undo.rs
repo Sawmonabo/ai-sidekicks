@@ -4,9 +4,6 @@
 //! new execution epoch, and moving the run through no state; and the mark that holds a turn
 //! opening on the session back while that write is in progress.
 
-#[cfg(test)]
-mod tests;
-
 use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
@@ -60,6 +57,26 @@ impl Default for RollbackCompanions {
     }
 }
 
+/// A rollback written: its event and the run as it left it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunRollback {
+    /// The `agent.run.rolledBack` written.
+    pub event: AgentRunRolledBackEvent,
+    /// The run after the rollback, at its new version and in the state it was in.
+    pub run: RunRead,
+}
+
+/// An undo's rollback write in progress on one session, from [`RunEngine::mark_undo_write`]: while
+/// it is held, a turn opening on the session that meets it waits for it to drop and then opens,
+/// never refused and never waiting on the provider's session task. Dropping it ends the write's
+/// hold on every path, a failed write and a dropped future included.
+#[must_use = "a turn opening waits for the write only while the mark is held"]
+pub struct UndoWriteMark<'engine> {
+    live: &'engine Mutex<LiveRuns>,
+    session_id: SessionId,
+    write: Arc<UndoWrite>,
+}
+
 /// Why the check before a conversation cut refused it; the provider was not asked.
 #[derive(Debug, thiserror::Error)]
 pub enum RollbackCheckError {
@@ -106,41 +123,6 @@ pub fn check_rollback(
         return Err(RollbackCheckError::TurnOpen { run_id });
     }
     check(reader)
-}
-
-/// A rollback written: its event and the run as it left it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RunRollback {
-    /// The `agent.run.rolledBack` written.
-    pub event: AgentRunRolledBackEvent,
-    /// The run after the rollback, at its new version and in the state it was in.
-    pub run: RunRead,
-}
-
-/// An undo's rollback write in progress on one session, from [`RunEngine::mark_undo_write`]: while
-/// it is held, a turn opening on the session that meets it waits for it to drop and then opens,
-/// never refused and never waiting on the provider's session task. Dropping it ends the write's
-/// hold on every path, a failed write and a dropped future included.
-#[must_use = "a turn opening waits for the write only while the mark is held"]
-pub struct UndoWriteMark<'engine> {
-    live: &'engine Mutex<LiveRuns>,
-    session_id: SessionId,
-    write: Arc<UndoWrite>,
-}
-
-impl Drop for UndoWriteMark<'_> {
-    fn drop(&mut self) {
-        {
-            let mut live = lock(self.live);
-            if let Some(writes) = live.undo_writes.get_mut(&self.session_id) {
-                writes.retain(|write| !Arc::ptr_eq(write, &self.write));
-                if writes.is_empty() {
-                    live.undo_writes.remove(&self.session_id);
-                }
-            }
-        }
-        settle(&self.write.ended, ());
-    }
 }
 
 impl RunEngine {
@@ -217,3 +199,21 @@ impl RunEngine {
             .collect())
     }
 }
+
+impl Drop for UndoWriteMark<'_> {
+    fn drop(&mut self) {
+        {
+            let mut live = lock(self.live);
+            if let Some(writes) = live.undo_writes.get_mut(&self.session_id) {
+                writes.retain(|write| !Arc::ptr_eq(write, &self.write));
+                if writes.is_empty() {
+                    live.undo_writes.remove(&self.session_id);
+                }
+            }
+        }
+        settle(&self.write.ended, ());
+    }
+}
+
+#[cfg(test)]
+mod tests;

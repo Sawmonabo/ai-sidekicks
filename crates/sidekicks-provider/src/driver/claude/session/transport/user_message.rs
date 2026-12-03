@@ -11,6 +11,14 @@ use sidekicks_ipc::domain_error::DomainError;
 
 use crate::outbound_text::{OutboundText, OutboundTextOrigin};
 
+/// The first tokens Claude Code runs as its own command that clears the conversation, matched
+/// whole and in this case.
+const CLAUDE_RESET_WORDS: [&str; 3] = ["/clear", "/reset", "/new"];
+
+/// The sentence a message refused as a reset carries.
+pub(crate) const CLAUDE_RESET_REFUSAL_SENTENCE: &str =
+    "A session is not reset in place. Start a new session instead.";
+
 /// One user message line as Claude Code's stream-json input reads it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct ClaudeUserFrame {
@@ -117,6 +125,30 @@ pub(crate) enum ClaudeMessagePriority {
     Now,
 }
 
+/// How far a failed write got: nothing written, or anything at or after the hand-off, since a
+/// partial line can be read as a whole message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeWriteDelivery {
+    /// No byte reached the process.
+    Unsent,
+    /// Some bytes may have reached it, so it may act on them.
+    Indeterminate,
+}
+
+/// The settled outcome of one write to the process's input, reported rather than raised, since a
+/// raised failure cannot tell "nothing left" from "the bytes are gone and a turn may be running".
+#[derive(Debug)]
+pub(crate) enum ClaudeWriteAttempt {
+    /// The whole line was written.
+    Written,
+    /// The write failed.
+    Failed {
+        /// How far it got.
+        delivery: ClaudeWriteDelivery,
+        /// Why.
+        cause: io::Error,
+    },
+}
 /// The user message for one piece of provider-bound text, its words unchanged, followed by its
 /// files' blocks in staging order; a message of files alone carries no words block. Only text the
 /// daemon composed to tell the agent what happened is marked composed: the person's text and a
@@ -154,14 +186,6 @@ pub(crate) fn compose_claude_user_frame(
     }
 }
 
-/// The first tokens Claude Code runs as its own command that clears the conversation, matched
-/// whole and in this case.
-const CLAUDE_RESET_WORDS: [&str; 3] = ["/clear", "/reset", "/new"];
-
-/// The sentence a message refused as a reset carries.
-pub(crate) const CLAUDE_RESET_REFUSAL_SENTENCE: &str =
-    "A session is not reset in place. Start a new session instead.";
-
 /// Whether unmarked text, a person's or a driver command's, would reset the session: its whole
 /// first token, ending at the text's end or at whitespace, is a reset word. Leading whitespace,
 /// another case or a longer word reaches the model as written, as does narration, whose composed
@@ -179,29 +203,4 @@ pub(crate) fn reset_refusal() -> DomainError {
         CLAUDE_RESET_REFUSAL_SENTENCE,
         RefusalCode::SessionMessageResetRefused,
     )
-}
-
-/// How far a failed write got: nothing written, or anything at or after the hand-off, since a
-/// partial line can be read as a whole message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaudeWriteDelivery {
-    /// No byte reached the process.
-    Unsent,
-    /// Some bytes may have reached it, so it may act on them.
-    Indeterminate,
-}
-
-/// The settled outcome of one write to the process's input, reported rather than raised, since a
-/// raised failure cannot tell "nothing left" from "the bytes are gone and a turn may be running".
-#[derive(Debug)]
-pub(crate) enum ClaudeWriteAttempt {
-    /// The whole line was written.
-    Written,
-    /// The write failed.
-    Failed {
-        /// How far it got.
-        delivery: ClaudeWriteDelivery,
-        /// Why.
-        cause: io::Error,
-    },
 }

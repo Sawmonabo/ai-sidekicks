@@ -21,6 +21,21 @@ use crate::port::running_command_publisher::CommandStart;
 /// The binding a test command starts on, which its ending is appended on.
 pub const TEST_COMMAND_BINDING: &str = "test-command-binding";
 
+/// A test command's start: which command, of which run and tool call, and when.
+pub struct TestCommandStart {
+    /// The command.
+    pub command_id: CommandId,
+    /// The run that started it.
+    pub run_id: RunId,
+    /// The tool call that started it, where one did.
+    pub tool_call_id: Option<ToolCallId>,
+    /// When it started.
+    pub started_at: WireInstant,
+}
+
+// Endings no test reads.
+struct DroppedEndings;
+
 /// A running set whose sessions run on no binding, their commands' endings appended nowhere.
 pub fn unbound_running_command_sets() -> Arc<RunningCommandSets> {
     Arc::new(RunningCommandSets::new(
@@ -37,26 +52,6 @@ pub fn test_bound_running_command_sets() -> Arc<RunningCommandSets> {
         Arc::new(DroppedEndings),
     ))
 }
-
-// The binding every test command runs on.
-fn test_command_binding() -> RuntimeBindingId {
-    RuntimeBindingId::new(TEST_COMMAND_BINDING.to_owned()).expect("a binding id")
-}
-
-/// A test command's start: which command, of which run and tool call, and when.
-pub struct TestCommandStart {
-    /// The command.
-    pub command_id: CommandId,
-    /// The run that started it.
-    pub run_id: RunId,
-    /// The tool call that started it, where one did.
-    pub tool_call_id: Option<ToolCallId>,
-    /// When it started.
-    pub started_at: WireInstant,
-}
-
-// Endings no test reads.
-struct DroppedEndings;
 
 impl CommandEndingAppender for DroppedEndings {
     fn append(
@@ -119,4 +114,9 @@ impl RunningCommandSets {
             RowState::Background,
         );
     }
+}
+
+// The binding every test command runs on.
+fn test_command_binding() -> RuntimeBindingId {
+    RuntimeBindingId::new(TEST_COMMAND_BINDING.to_owned()).expect("a binding id")
 }

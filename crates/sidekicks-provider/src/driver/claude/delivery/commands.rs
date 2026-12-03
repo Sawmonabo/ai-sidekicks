@@ -6,7 +6,6 @@
 //! the daemon. A process apart from the session's own, such as a staged review's, has a channel of
 //! its own whose commands are rows under that process's one run.
 
-mod apart_run;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io;
@@ -27,7 +26,6 @@ use sidekicks_platforms::{FolderArrivalWatch, PinnedProcess, RUNS_COMMAND_WRAPPE
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 
-pub(crate) use self::apart_run::ClaudeApartCommand;
 use self::apart_run::ClaudeApartRunCommands;
 use crate::command::askpass::command_prompt_environment;
 use crate::command::channel::follower::CommandChannelFollower;
@@ -48,6 +46,10 @@ use crate::port::running_command_publisher::{
     CommandStart, ProviderCommandEnd, ReseedScope, RunningCommandPublisher,
 };
 use crate::record_readers::filter_non_empty;
+
+mod apart_run;
+
+pub(crate) use self::apart_run::ClaudeApartCommand;
 
 /// The `task_type` of a helper's task.
 pub(crate) const CLAUDE_HELPER_TASK_TYPE: &str = "local_agent";

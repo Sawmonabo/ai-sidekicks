@@ -5,12 +5,6 @@
 //! then every method table registered over them; it hands back the parts the start runs next and
 //! the stop ends.
 
-mod data;
-pub(crate) mod error;
-pub(crate) mod mcp;
-mod recovery;
-mod worktree;
-
 use std::error::Error;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -144,6 +138,12 @@ use crate::observability::diagnostic_buckets::recorders::{
     provider_messages_folder, raw_message_recorder, tool_trace_recorder,
 };
 use crate::orchestration::goal_service::SessionGoals;
+
+mod data;
+pub(crate) mod error;
+pub(crate) mod mcp;
+mod recovery;
+mod worktree;
 
 /// What the method tables' services are built from: what the start opened, read and built before
 /// them.

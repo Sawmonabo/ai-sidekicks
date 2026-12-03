@@ -177,6 +177,12 @@ pub(crate) enum RestoreError {
     },
 }
 
+// One place the restore puts back: the mirror's copy and the place under the home folder.
+struct KeptPlace {
+    copy: PathBuf,
+    place: PathBuf,
+}
+
 /// Runs the `database restore` mode on the argument after the mode's own, the backup's folder,
 /// with `schema` the daemon's and `service_version` this build's. Writes its outcome on standard
 /// output and exits 0 once the restore is recorded; exits 1 with `daemon.dataFolder.held` while
@@ -222,34 +228,14 @@ pub fn run_database_restore(
     exit_code
 }
 
-// The mode's own start: the home folder, handed to the restore with the daemon's schema and this
-// build's service version.
-fn restore_from_home(
-    backup_folder: &Path,
-    schema: &DatabaseSchema,
-    service_version: &ReleaseVersion,
-) -> Result<(), RestoreError> {
-    let home = std::env::home_dir().ok_or(RestoreError::NoHome)?;
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(RestoreError::Runtime)?
-        .block_on(restore_backup(
-            &home,
-            backup_folder,
-            schema,
-            service_version,
-        ))
-}
-
 /// Restores the backup in `backup_folder` into the service of the home folder `home`, as the
 /// mode's doc says, `schema` the daemon's and `service_version` this build's. Fails with the step
 /// that failed; before anything is replaced with [`RestoreError::Held`] while a service holds the
 /// data folder, [`RestoreError::OtherBuild`] naming both schemas and both service versions,
 /// [`RestoreError::Place`] for a kept place that cannot be written, and
-/// [`RestoreError::StopIntent`] when the stop intent, written whole so the next start resumes none
-/// of the restored store's runs, cannot be written; and at any step with [`RestoreError::Interrupted`],
-/// naming the blocking step whose task ended first.
+/// [`RestoreError::StopIntent`] when the intent that prevents the next start from resuming the
+/// restored store's runs cannot be written whole. [`RestoreError::Interrupted`] names the
+/// blocking step whose task ended first.
 pub(crate) async fn restore_backup(
     home: &Path,
     backup_folder: &Path,
@@ -314,6 +300,26 @@ pub(crate) async fn restore_backup(
         }),
     )
     .await
+}
+
+// The mode's own start: the home folder, handed to the restore with the daemon's schema and this
+// build's service version.
+fn restore_from_home(
+    backup_folder: &Path,
+    schema: &DatabaseSchema,
+    service_version: &ReleaseVersion,
+) -> Result<(), RestoreError> {
+    let home = std::env::home_dir().ok_or(RestoreError::NoHome)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(RestoreError::Runtime)?
+        .block_on(restore_backup(
+            &home,
+            backup_folder,
+            schema,
+            service_version,
+        ))
 }
 
 // The failure of the blocking `step` whose task ended before it finished.
@@ -399,12 +405,6 @@ fn replace_store(
     rename_replacing(&restoring, store).map_err(at(store))?;
     let folder = store.parent().expect("the store's path names its folder");
     flush_folder(folder).map_err(at(folder))
-}
-
-// One place the restore puts back: the mirror's copy and the place under the home folder.
-struct KeptPlace {
-    copy: PathBuf,
-    place: PathBuf,
 }
 
 // Reads the mirror's list and answers each place whose copy the mirror holds, under `home`, once

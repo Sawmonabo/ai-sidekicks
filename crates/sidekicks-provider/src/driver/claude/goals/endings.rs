@@ -75,16 +75,32 @@ pub(crate) enum GoalEndingInput<'read> {
     Result(GoalTurnEnd),
 }
 
-impl GoalEndingInput<'_> {
-    // The kind of frame the input came on, which a log line names in place of its text.
-    const fn frame_kind(&self) -> &'static str {
-        match self {
-            Self::LeadText(_) | Self::HelperText(_) => "assistant",
-            Self::SyntheticUser(_) | Self::MetaUser => "user",
-            Self::Record(_) => GOAL_STATUS_RECORD_KIND,
-            Self::Result(_) => "result",
-        }
-    }
+/// Every session's goal while its process runs: the condition of each active goal, by session,
+/// and the newest goal each session's conversation file recorded set.
+#[derive(Default)]
+pub(crate) struct ClaudeGoalEndings {
+    active_by_session: Mutex<HashMap<SessionId, String>>,
+    recorded_sets: Mutex<RecordedGoalSets>,
+}
+
+// The newest set record read on each session, numbered in the order every session's were read.
+#[derive(Default)]
+struct RecordedGoalSets {
+    count: u64,
+    newest_by_session: HashMap<SessionId, (u64, String)>,
+}
+
+/// A point in the order of the goal sets the conversation files recorded, which a later
+/// [`ClaudeGoalEndings::was_set_since`] reads from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GoalSetMark(u64);
+
+/// What one read of the conversation file drew.
+pub(crate) struct ClaudeGoalFileEndings {
+    /// The rows its records draw, in order.
+    pub(crate) endings: Vec<GoalEnding>,
+    /// Whether it held any `goal_status` record.
+    pub(crate) has_record: bool,
 }
 
 /// The facts about a turn's end a goal row reads, beside its lead `result`.
@@ -188,6 +204,18 @@ impl ClaudeSessionGoal {
             frame_kind = input.frame_kind(),
             "a Claude Code goal shape no goal row covers was dropped"
         );
+    }
+}
+
+impl GoalEndingInput<'_> {
+    // The kind of frame the input came on, which a log line names in place of its text.
+    const fn frame_kind(&self) -> &'static str {
+        match self {
+            Self::LeadText(_) | Self::HelperText(_) => "assistant",
+            Self::SyntheticUser(_) | Self::MetaUser => "user",
+            Self::Record(_) => GOAL_STATUS_RECORD_KIND,
+            Self::Result(_) => "result",
+        }
     }
 }
 
@@ -321,26 +349,6 @@ pub(crate) fn is_goal_line(text: &str) -> bool {
     .any(|prefix| text.starts_with(prefix))
 }
 
-/// Every session's goal while its process runs: the condition of each active goal, by session,
-/// and the newest goal each session's conversation file recorded set.
-#[derive(Default)]
-pub(crate) struct ClaudeGoalEndings {
-    active_by_session: Mutex<HashMap<SessionId, String>>,
-    recorded_sets: Mutex<RecordedGoalSets>,
-}
-
-// The newest set record read on each session, numbered in the order every session's were read.
-#[derive(Default)]
-struct RecordedGoalSets {
-    count: u64,
-    newest_by_session: HashMap<SessionId, (u64, String)>,
-}
-
-/// A point in the order of the goal sets the conversation files recorded, which a later
-/// [`ClaudeGoalEndings::was_set_since`] reads from.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct GoalSetMark(u64);
-
 impl ClaudeGoalEndings {
     /// Takes the goal a session's process restored from its conversation file as it came up: the
     /// condition of the active goal, or `None`, which leaves none active.
@@ -452,12 +460,4 @@ impl ClaudeGoalEndings {
             .newest_by_session
             .remove(&session_id);
     }
-}
-
-/// What one read of the conversation file drew.
-pub(crate) struct ClaudeGoalFileEndings {
-    /// The rows its records draw, in order.
-    pub(crate) endings: Vec<GoalEnding>,
-    /// Whether it held any `goal_status` record.
-    pub(crate) has_record: bool,
 }

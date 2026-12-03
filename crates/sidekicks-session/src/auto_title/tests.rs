@@ -47,151 +47,6 @@ const WAIT: Duration = Duration::from_secs(10);
 const STORED_RENAMES_SQL: &str = "SELECT payload FROM session_events
   WHERE session_id = ?1 AND type = ?2 ORDER BY sequence";
 
-/// The self-naming service and the followers of its log.
-struct Harness {
-    database: TestDatabase,
-    followers: Arc<SessionEventFollowers>,
-    auto_title: Arc<SessionAutoTitle>,
-}
-
-/// The self-naming on a fresh database whose one provider's driver `build` makes.
-async fn harness(build: fn(&DriverServices) -> Arc<dyn ProviderDriver>) -> Harness {
-    let database = TestDatabase::new(schema_parts());
-    // Opening the writer creates the file with the daemon's schema.
-    let writer = DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
-        .await
-        .expect("the writer opens its database");
-    let followers = Arc::new(SessionEventFollowers::default());
-    // Each event changes the session's directory row, so a rename or a clear lands on its name.
-    let event_log = Arc::new(EventLogService::new(EventLogServiceDependencies {
-        writer: Arc::new(writer),
-        pool: Arc::new(DatabaseReadPool::new(
-            database.path(),
-            EVENT_LOG_STATEMENT_CAPACITY,
-        )),
-        followers: Arc::clone(&followers),
-        projection_statements: Some(Box::new(|envelope: &UnsequencedEventEnvelope| {
-            Ok(directory_statements_for(&DirectoryEvent::from(envelope))?)
-        })),
-        refuse_session_write: None,
-        read_damaged_from_sequence: None,
-    }));
-    let services = test_driver_services();
-    let providers = Arc::new(ProviderRegistry::register_from(
-        &[ProviderRegistration {
-            build,
-            stop_recorded_services: None,
-            ..PROVIDER_REGISTRATIONS[0]
-        }],
-        &services,
-    ));
-    let changes = Arc::new(SessionChanges::new(
-        Arc::new(DatabaseReadPool::new(
-            database.path(),
-            SESSION_CHANGES_STATEMENT_CAPACITY,
-        )),
-        event_log,
-        Arc::clone(&providers),
-    ));
-    let auto_title = Arc::new(SessionAutoTitle::new(
-        Arc::new(DatabaseReadPool::new(
-            database.path(),
-            SESSION_AUTO_TITLE_STATEMENT_CAPACITY,
-        )),
-        changes,
-        providers,
-    ));
-    Harness {
-        database,
-        followers,
-        auto_title,
-    }
-}
-
-/// Stores an unnamed session whose first message was `first_message`, a blank one carrying one
-/// image, its row's first message written as its send's row writes it, and whose lead run, bound
-/// to the table's first provider, completed while nothing followed the log, after a subagent run
-/// beneath it, bound to no provider, completed first; answers the lead run's binding.
-fn insert_completed_session(
-    database: &TestDatabase,
-    session_id: SessionId,
-    first_message: &str,
-) -> RuntimeBindingId {
-    let connection = database.reader();
-    let session = session_id.text();
-    insert_session_row(&connection, session.as_str(), None, None);
-    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    let run = run_id.text();
-    let subagent_run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    let subagent_run = subagent_run_id.text();
-    insert_run(database, session_id, run_id, "running");
-    insert_run(database, session_id, subagent_run_id, "running");
-    connection
-        .execute(
-            "UPDATE runs SET parent_run_id = ?1 WHERE run_id = ?2",
-            params![run.as_str(), subagent_run.as_str()],
-        )
-        .expect("the test makes the subagent's run a child of the lead's");
-    let completed = SessionEventType::AgentRunCompleted;
-    let sent = SessionEvent::UserMessageSent(UserMessageSentPayload {
-        session_id,
-        queue_item_id: None,
-        run_id: None,
-        actor: FreeFormText::new("person".to_owned()).expect("a test actor"),
-        device_id: None,
-        message: MessageText::new(first_message.to_owned()).expect("a test message"),
-        first_words: message_first_words(first_message, &[AttachmentKind::Image]),
-        origin: None,
-        answers_question_id: None,
-        plan_message: None,
-    });
-    for statement in
-        directory_statements_for(&DirectoryEvent::from(&test_envelope(session_id, &sent)))
-            .expect("the first message's row change is drafted")
-    {
-        run_statement(&connection, &statement).expect("the test records the first message");
-    }
-    for (sequence, completed_run) in [(1, subagent_run.as_str()), (2, run.as_str())] {
-        connection
-            .execute(
-                "INSERT INTO session_events (id, session_id, sequence, occurred_at,
-                   monotonic_ns, category, type, payload, run_id, run_version)
-                 VALUES (?1, ?2, ?3, '2026-10-19T09:00:00.000Z', 0, ?4, ?5, '{}', ?1, 1)",
-                params![
-                    completed_run,
-                    session.as_str(),
-                    sequence,
-                    completed.category().as_str(),
-                    completed.as_str(),
-                ],
-            )
-            .expect("the test stores the completion");
-    }
-    bind_run_to_first_provider(database, run_id)
-}
-
-/// The session's stored renames, oldest first: each name and its origin.
-fn stored_renames(database: &TestDatabase, session_id: SessionId) -> Vec<(Value, Value)> {
-    database
-        .reader()
-        .prepare(STORED_RENAMES_SQL)
-        .expect("the test reads the log")
-        .query_map(
-            params![
-                session_id.text().as_str(),
-                SessionEventType::SessionRenamed.as_str()
-            ],
-            |row| row.get::<_, String>(0),
-        )
-        .expect("the test reads the log")
-        .map(|payload| {
-            let payload: Value = serde_json::from_str(&payload.expect("a payload reads"))
-                .expect("a stored payload is JSON");
-            (payload["name"].clone(), payload["origin"].clone())
-        })
-        .collect()
-}
-
 // Killed by the fallback not being written after a pass that returned nothing, by the naming
 // writing over a name the person gave while the pass ran, by a subagent's completion naming the
 // session, which runs no pass on the lead run's driver, and by a session opened with one image
@@ -336,4 +191,149 @@ async fn auto_title_names_a_session_whose_lead_completion_landed_during_another_
         harness.auto_title.register_pass(session_id).is_some(),
         "the pass is forgotten once it ran again"
     );
+}
+
+/// The self-naming service and the followers of its log.
+struct Harness {
+    database: TestDatabase,
+    followers: Arc<SessionEventFollowers>,
+    auto_title: Arc<SessionAutoTitle>,
+}
+
+/// The self-naming on a fresh database whose one provider's driver `build` makes.
+async fn harness(build: fn(&DriverServices) -> Arc<dyn ProviderDriver>) -> Harness {
+    let database = TestDatabase::new(schema_parts());
+    // Opening the writer creates the file with the daemon's schema.
+    let writer = DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
+        .await
+        .expect("the writer opens its database");
+    let followers = Arc::new(SessionEventFollowers::default());
+    // Each event changes the session's directory row, so a rename or a clear lands on its name.
+    let event_log = Arc::new(EventLogService::new(EventLogServiceDependencies {
+        writer: Arc::new(writer),
+        pool: Arc::new(DatabaseReadPool::new(
+            database.path(),
+            EVENT_LOG_STATEMENT_CAPACITY,
+        )),
+        followers: Arc::clone(&followers),
+        projection_statements: Some(Box::new(|envelope: &UnsequencedEventEnvelope| {
+            Ok(directory_statements_for(&DirectoryEvent::from(envelope))?)
+        })),
+        refuse_session_write: None,
+        read_damaged_from_sequence: None,
+    }));
+    let services = test_driver_services();
+    let providers = Arc::new(ProviderRegistry::register_from(
+        &[ProviderRegistration {
+            build,
+            stop_recorded_services: None,
+            ..PROVIDER_REGISTRATIONS[0]
+        }],
+        &services,
+    ));
+    let changes = Arc::new(SessionChanges::new(
+        Arc::new(DatabaseReadPool::new(
+            database.path(),
+            SESSION_CHANGES_STATEMENT_CAPACITY,
+        )),
+        event_log,
+        Arc::clone(&providers),
+    ));
+    let auto_title = Arc::new(SessionAutoTitle::new(
+        Arc::new(DatabaseReadPool::new(
+            database.path(),
+            SESSION_AUTO_TITLE_STATEMENT_CAPACITY,
+        )),
+        changes,
+        providers,
+    ));
+    Harness {
+        database,
+        followers,
+        auto_title,
+    }
+}
+
+/// Stores an unnamed session whose first message was `first_message`, a blank one carrying one
+/// image, its row's first message written as its send's row writes it, and whose lead run, bound
+/// to the table's first provider, completed while nothing followed the log, after a subagent run
+/// beneath it, bound to no provider, completed first; answers the lead run's binding.
+fn insert_completed_session(
+    database: &TestDatabase,
+    session_id: SessionId,
+    first_message: &str,
+) -> RuntimeBindingId {
+    let connection = database.reader();
+    let session = session_id.text();
+    insert_session_row(&connection, session.as_str(), None, None);
+    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+    let run = run_id.text();
+    let subagent_run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+    let subagent_run = subagent_run_id.text();
+    insert_run(database, session_id, run_id, "running");
+    insert_run(database, session_id, subagent_run_id, "running");
+    connection
+        .execute(
+            "UPDATE runs SET parent_run_id = ?1 WHERE run_id = ?2",
+            params![run.as_str(), subagent_run.as_str()],
+        )
+        .expect("the test makes the subagent's run a child of the lead's");
+    let completed = SessionEventType::AgentRunCompleted;
+    let sent = SessionEvent::UserMessageSent(UserMessageSentPayload {
+        session_id,
+        queue_item_id: None,
+        run_id: None,
+        actor: FreeFormText::new("person".to_owned()).expect("a test actor"),
+        device_id: None,
+        message: MessageText::new(first_message.to_owned()).expect("a test message"),
+        first_words: message_first_words(first_message, &[AttachmentKind::Image]),
+        origin: None,
+        answers_question_id: None,
+        plan_message: None,
+    });
+    for statement in
+        directory_statements_for(&DirectoryEvent::from(&test_envelope(session_id, &sent)))
+            .expect("the first message's row change is drafted")
+    {
+        run_statement(&connection, &statement).expect("the test records the first message");
+    }
+    for (sequence, completed_run) in [(1, subagent_run.as_str()), (2, run.as_str())] {
+        connection
+            .execute(
+                "INSERT INTO session_events (id, session_id, sequence, occurred_at,
+                   monotonic_ns, category, type, payload, run_id, run_version)
+                 VALUES (?1, ?2, ?3, '2026-10-19T09:00:00.000Z', 0, ?4, ?5, '{}', ?1, 1)",
+                params![
+                    completed_run,
+                    session.as_str(),
+                    sequence,
+                    completed.category().as_str(),
+                    completed.as_str(),
+                ],
+            )
+            .expect("the test stores the completion");
+    }
+    bind_run_to_first_provider(database, run_id)
+}
+
+/// The session's stored renames, oldest first: each name and its origin.
+fn stored_renames(database: &TestDatabase, session_id: SessionId) -> Vec<(Value, Value)> {
+    database
+        .reader()
+        .prepare(STORED_RENAMES_SQL)
+        .expect("the test reads the log")
+        .query_map(
+            params![
+                session_id.text().as_str(),
+                SessionEventType::SessionRenamed.as_str()
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .expect("the test reads the log")
+        .map(|payload| {
+            let payload: Value = serde_json::from_str(&payload.expect("a payload reads"))
+                .expect("a stored payload is JSON");
+            (payload["name"].clone(), payload["origin"].clone())
+        })
+        .collect()
 }

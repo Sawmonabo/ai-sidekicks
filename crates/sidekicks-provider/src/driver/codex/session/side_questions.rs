@@ -77,6 +77,11 @@ use crate::port::inbound_dispatch::InboundDispatch;
 use crate::port::usage_sink::{MeteredUsage, MeteredUsageOwner};
 use crate::run::delivery::{InboundDelivery, SessionScopedRow};
 
+pub(crate) mod copy_turn;
+pub(crate) mod resting_copy;
+#[cfg(test)]
+pub(crate) mod test_copies;
+
 const THREAD_FORK_METHOD: &str = "thread/fork";
 
 /// The `codexErrorInfo` arms of a turn Codex's policy refused.
@@ -126,65 +131,6 @@ enum CopyFrameTaken {
     Kept(Option<Box<MeteredUsage>>),
     /// The copy's turn ended, as the frame's turn reads where it carried one.
     Ended(Option<CopyTurn>),
-}
-
-impl CodexSideQuestion {
-    // The question asked as `params` on `service`'s copy `copy_thread_id` of a conversation on
-    // `model` at the tier its fork declared, its cost based fresh, stopped through `stop`, what
-    // came of it sent on `answered`.
-    fn new(
-        service: Arc<CodexService>,
-        provider_account_id: ProviderAccountId,
-        params: &AskSideQuestionParams,
-        (copy_thread_id, model, declared_tier): (&str, String, Option<ProviderOutputSpeedState>),
-        stop: CancellationToken,
-        answered: oneshot::Sender<CodexSideQuestionOutcome>,
-    ) -> Self {
-        let meter = CopyTurnMeter::new(
-            copy_thread_id.to_owned(),
-            Some(&model),
-            declared_tier.as_ref(),
-        );
-        Self {
-            service,
-            session_id: params.session_id,
-            purpose: params.purpose,
-            binding_id: params.binding_id.clone(),
-            provider_account_id,
-            side_question_id: params.side_question_id,
-            question: SideQuestionText(
-                FreeFormText::new(params.question.clone())
-                    .expect("a side question's text was checked where it came in"),
-            ),
-            model,
-            meter,
-            answer: None,
-            answered,
-            stop,
-            turn_id: None,
-            turn_lease: None,
-        }
-    }
-
-    // Reads one frame of the copy: its reply is kept, its usage metered, and its turn's end
-    // answered.
-    fn take_frame(&mut self, method: &str, params: &RawValue) -> CopyFrameTaken {
-        match self.meter.read_frame(method, params) {
-            CopyFrameReading::Reply(text) => {
-                self.answer = Some(text);
-                CopyFrameTaken::Kept(None)
-            }
-            CopyFrameReading::Usage(delta) => CopyFrameTaken::Kept(Some(Box::new(MeteredUsage {
-                session_id: self.session_id,
-                binding_id: self.binding_id.clone(),
-                owner: MeteredUsageOwner::Session,
-                delta: *delta,
-                provider_account_id: None,
-            }))),
-            CopyFrameReading::Ended(turn) => CopyFrameTaken::Ended(turn),
-            CopyFrameReading::Other => CopyFrameTaken::Kept(None),
-        }
-    }
 }
 
 /// The side questions of one Codex driver, by the copy's conversation.
@@ -475,6 +421,106 @@ impl CodexSideQuestions {
     }
 }
 
+/// Starts the copy's one turn on `question`, its commands on the daemon's relay in
+/// `working_directory` as the session's own, and answers the turn's id.
+pub(crate) async fn start_turn(
+    connection: &CodexAppServerConnection,
+    copy_thread_id: &str,
+    working_directory: &Path,
+    question: &str,
+) -> Result<String, CodexError> {
+    let reply = connection
+        .request(
+            TURN_START_METHOD,
+            &CodexTurnStartParams {
+                thread_id: copy_thread_id.to_owned(),
+                input: vec![compose_codex_text_input(question.to_owned())],
+                approvals_reviewer: None,
+                collaboration_mode: None,
+                model: None,
+                client_user_message_id: None,
+                turn_trigger: None,
+                root_turn_id: None,
+                output_schema: None,
+                effort: None,
+                service_tier: None,
+                service_tier_for_turn: None,
+                environments: Some(compose_codex_relay_environments(working_directory)),
+            },
+        )
+        .await?;
+    read_turn_id(&reply, TURN_START_METHOD)
+}
+
+/// Waits for what came of a side question: its answer once delivered, and `None` once a close or
+/// the driver's shutdown stopped its copy, with nothing delivered. Fails as the copy's turn gave no
+/// answer: refused `session.sideQuestion.refused` where Codex's policy refused it.
+pub(crate) async fn wait_for_side_question_answer(
+    answer: CodexSideQuestionAnswer,
+) -> Result<Option<FreeFormText<{ usize::MAX }>>, CodexError> {
+    // A stopped copy drops its question unanswered.
+    answer.await.ok().transpose()
+}
+
+impl CodexSideQuestion {
+    // The question asked as `params` on `service`'s copy `copy_thread_id` of a conversation on
+    // `model` at the tier its fork declared, its cost based fresh, stopped through `stop`, what
+    // came of it sent on `answered`.
+    fn new(
+        service: Arc<CodexService>,
+        provider_account_id: ProviderAccountId,
+        params: &AskSideQuestionParams,
+        (copy_thread_id, model, declared_tier): (&str, String, Option<ProviderOutputSpeedState>),
+        stop: CancellationToken,
+        answered: oneshot::Sender<CodexSideQuestionOutcome>,
+    ) -> Self {
+        let meter = CopyTurnMeter::new(
+            copy_thread_id.to_owned(),
+            Some(&model),
+            declared_tier.as_ref(),
+        );
+        Self {
+            service,
+            session_id: params.session_id,
+            purpose: params.purpose,
+            binding_id: params.binding_id.clone(),
+            provider_account_id,
+            side_question_id: params.side_question_id,
+            question: SideQuestionText(
+                FreeFormText::new(params.question.clone())
+                    .expect("a side question's text was checked where it came in"),
+            ),
+            model,
+            meter,
+            answer: None,
+            answered,
+            stop,
+            turn_id: None,
+            turn_lease: None,
+        }
+    }
+
+    // Reads one frame of the copy: its reply is kept, its usage metered, and its turn's end
+    // answered.
+    fn take_frame(&mut self, method: &str, params: &RawValue) -> CopyFrameTaken {
+        match self.meter.read_frame(method, params) {
+            CopyFrameReading::Reply(text) => {
+                self.answer = Some(text);
+                CopyFrameTaken::Kept(None)
+            }
+            CopyFrameReading::Usage(delta) => CopyFrameTaken::Kept(Some(Box::new(MeteredUsage {
+                session_id: self.session_id,
+                binding_id: self.binding_id.clone(),
+                owner: MeteredUsageOwner::Session,
+                delta: *delta,
+                provider_account_id: None,
+            }))),
+            CopyFrameReading::Ended(turn) => CopyFrameTaken::Ended(turn),
+            CopyFrameReading::Other => CopyFrameTaken::Kept(None),
+        }
+    }
+}
+
 // Whether `purpose`'s copy runs with the session's folder untrusted: another session's ask must
 // not run what the person pre-approved for their own work there.
 fn is_project_untrusted_for(purpose: SideQuestionPurpose) -> bool {
@@ -555,37 +601,6 @@ fn compose_copy_fork(
         );
     }
     fork
-}
-
-/// Starts the copy's one turn on `question`, its commands on the daemon's relay in
-/// `working_directory` as the session's own, and answers the turn's id.
-pub(crate) async fn start_turn(
-    connection: &CodexAppServerConnection,
-    copy_thread_id: &str,
-    working_directory: &Path,
-    question: &str,
-) -> Result<String, CodexError> {
-    let reply = connection
-        .request(
-            TURN_START_METHOD,
-            &CodexTurnStartParams {
-                thread_id: copy_thread_id.to_owned(),
-                input: vec![compose_codex_text_input(question.to_owned())],
-                approvals_reviewer: None,
-                collaboration_mode: None,
-                model: None,
-                client_user_message_id: None,
-                turn_trigger: None,
-                root_turn_id: None,
-                output_schema: None,
-                effort: None,
-                service_tier: None,
-                service_tier_for_turn: None,
-                environments: Some(compose_codex_relay_environments(working_directory)),
-            },
-        )
-        .await?;
-    read_turn_id(&reply, TURN_START_METHOD)
 }
 
 // Takes the live copy off its session's routing, stops its turn where it started, as a throwaway
@@ -736,19 +751,5 @@ fn wire_handle(text: &str) -> Option<FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>>
     FreeFormText::new(cut_to_code_points(text, PROVIDER_WIRE_HANDLE_MAX_LEN).to_owned()).ok()
 }
 
-/// Waits for what came of a side question: its answer once delivered, and `None` once a close or
-/// the driver's shutdown stopped its copy, with nothing delivered. Fails as the copy's turn gave no
-/// answer: refused `session.sideQuestion.refused` where Codex's policy refused it.
-pub(crate) async fn wait_for_side_question_answer(
-    answer: CodexSideQuestionAnswer,
-) -> Result<Option<FreeFormText<{ usize::MAX }>>, CodexError> {
-    // A stopped copy drops its question unanswered.
-    answer.await.ok().transpose()
-}
-
-pub(crate) mod copy_turn;
-pub(crate) mod resting_copy;
-#[cfg(test)]
-pub(crate) mod test_copies;
 #[cfg(test)]
 mod tests;

@@ -9,30 +9,6 @@ use crate::driver::codex::session::test_fixture::TEST_THREAD;
 use crate::port::question::test_card::QuestionCard;
 use crate::port::question::{ProviderQuestion, QuestionPort};
 
-// A reply frame of `method` carrying `item_id`'s whole item, delivered `delivery` with one
-// question.
-fn reply_frame(method: &str, item_id: &str, delivery: &Value) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "method": method,
-        "params": {
-            "threadId": TEST_THREAD,
-            "turnId": TEST_TURN,
-            "item": {
-                "type": "agentMessage",
-                "id": item_id,
-                "text": "Which environment?\n- Staging\n- Production",
-                "phase": "final_answer",
-                "delivery": delivery,
-                "questions": [{
-                    "title": "Which environment?",
-                    "options": ["Staging", "Production"],
-                }],
-            },
-        },
-    })
-}
-
 // Real time under a timeout, since the session's task applies each frame on its own task. The
 // last async reply is the barrier: the test card keeps one question open per run, so it waits for
 // its run behind the first, and every earlier frame's record lands before it. Kills: the run moved
@@ -72,4 +48,28 @@ async fn an_async_question_is_recorded_once_from_its_end_with_its_run_left_runni
         session.engine.moves_of_run(session.run_id).is_empty(),
         "the run is not moved"
     );
+}
+
+// A reply frame of `method` carrying `item_id`'s whole item, delivered `delivery` with one
+// question.
+fn reply_frame(method: &str, item_id: &str, delivery: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": {
+            "threadId": TEST_THREAD,
+            "turnId": TEST_TURN,
+            "item": {
+                "type": "agentMessage",
+                "id": item_id,
+                "text": "Which environment?\n- Staging\n- Production",
+                "phase": "final_answer",
+                "delivery": delivery,
+                "questions": [{
+                    "title": "Which environment?",
+                    "options": ["Staging", "Production"],
+                }],
+            },
+        },
+    })
 }

@@ -34,6 +34,15 @@ use crate::refusals::UnreturnedReason;
 /// How long the test gives a call that does not wait for the session's hold to act.
 const HOLD_WATCH: Duration = Duration::from_millis(200);
 
+/// When a take-back meets a resume of the message's run.
+#[derive(Clone, Copy, Debug)]
+enum TakeBackMoment {
+    /// The person's change holds the session first and removes the message before letting go.
+    BeforeTheResume,
+    /// The change comes while the driver takes the resume, which the provider then refuses.
+    DuringARefusedResume,
+}
+
 // A withdraw the chain does not reach within the deadline answers not delivered, the message
 // reads not delivered and stays handed, and once the chain reaches it the withdraw makes no
 // driver call. Killed by dropping the deadline check at the withdraw's start.
@@ -76,15 +85,6 @@ async fn a_withdraw_past_its_deadline_reads_not_delivered_and_reaches_no_driver(
     );
     assert!(is_handed, "a message not given back stays handed");
     assert_eq!(withdraws.load(Ordering::SeqCst), 0);
-}
-
-/// When a take-back meets a resume of the message's run.
-#[derive(Clone, Copy, Debug)]
-enum TakeBackMoment {
-    /// The person's change holds the session first and removes the message before letting go.
-    BeforeTheResume,
-    /// The change comes while the driver takes the resume, which the provider then refuses.
-    DuringARefusedResume,
 }
 
 // A take-back and a resume of one run take the session's hold in turn: a resume never sends a

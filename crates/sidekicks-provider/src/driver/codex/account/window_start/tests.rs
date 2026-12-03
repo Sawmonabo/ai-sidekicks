@@ -52,71 +52,6 @@ const TURN_EVENTS: &str = concat!(
     "\n",
 );
 
-// Where a stand-in for Codex in `root` keeps what each call ran with: `mcp list --json`'s
-// arguments in `<record>-list`; the turn's arguments, then its home, its folder and its export's
-// tag and headers, a line each, in `record`, which it marks written and then waits for its
-// release.
-fn write_stand_in(root: &Path, record: &Path, exit_code: u8) -> std::path::PathBuf {
-    let with_suffix = |suffix: &str| root.join(format!("record-{suffix}"));
-    write_stand_in_program(
-        root,
-        "codex",
-        &StandInProgram {
-            answers_by_argument: vec![(
-                "mcp".to_owned(),
-                StandInAnswer {
-                    standard_output: r#"[{"name":"docs","enabled":true}]"#.to_owned(),
-                    argument_record: Some(with_suffix("list")),
-                    ..StandInAnswer::default()
-                },
-            )],
-            otherwise: StandInAnswer {
-                standard_output: TURN_EVENTS.to_owned(),
-                exit_code,
-                argument_record: Some(record.to_owned()),
-                recorded_environment: [
-                    "CODEX_HOME",
-                    "PWD",
-                    "OTEL_RESOURCE_ATTRIBUTES",
-                    "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
-                ]
-                .map(str::to_owned)
-                .to_vec(),
-                hold: Some(StandInHold {
-                    waiting: with_suffix("written"),
-                    release: with_suffix("release"),
-                }),
-            },
-            first_call_wait: None,
-        },
-    )
-    .expect("the stand-in is written")
-}
-
-// One completed response on the turn's thread at `model` and `tier`, with `counts`.
-fn exported_record(
-    model: &str,
-    tier: &str,
-    counts: &UsageAxisCounts,
-) -> opentelemetry_proto::tonic::logs::v1::LogRecord {
-    let mut attributes = completed_response_attributes("t", counts);
-    for attribute in &mut attributes {
-        let value = match attribute.key.as_str() {
-            "model" => model,
-            "service_tier" => tier,
-            _ => continue,
-        };
-        *attribute = KeyValue {
-            key: attribute.key.clone(),
-            value: Some(AnyValue {
-                value: Some(Value::StringValue(value.to_owned())),
-            }),
-            ..Default::default()
-        };
-    }
-    codex_record(attributes)
-}
-
 /// The counts the exporting cases' turn exports in its first completed response.
 const EXPORTED_COUNTS: UsageAxisCounts = UsageAxisCounts {
     input: Some(500),
@@ -139,26 +74,6 @@ const WARM_UP_COUNTS: UsageAxisCounts = UsageAxisCounts {
 
 // One request's spend as the test reads it: model, tier, input, cache reads, output, reasoning.
 type ReadSpend = (String, Option<String>, u64, u64, u64, u64);
-
-fn read_spend(spend: &WindowTurnSpend) -> ReadSpend {
-    let count = |count: Option<SafeInt<0>>| count.map_or(0, SafeInt::get);
-    (
-        spend
-            .model_id
-            .as_ref()
-            .map(FreeFormText::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        spend
-            .speed
-            .as_ref()
-            .map(|speed| BoundedText::as_str(speed).to_owned()),
-        count(spend.input_tokens),
-        count(spend.cache_read_tokens),
-        count(spend.output_tokens),
-        count(spend.reasoning_tokens),
-    )
-}
 
 // Before the telemetry target is registered the turn's printed counts are its spend at the small
 // model; once registered each exported response is a spend of its own, at the model and tier its
@@ -327,4 +242,88 @@ async fn one_exec_runs_in_the_account_s_home_and_its_counts_are_the_spend(
         overrides["mcp_servers"],
         json!({"docs": {"enabled": false}})
     );
+}
+
+fn read_spend(spend: &WindowTurnSpend) -> ReadSpend {
+    let count = |count: Option<SafeInt<0>>| count.map_or(0, SafeInt::get);
+    (
+        spend
+            .model_id
+            .as_ref()
+            .map(FreeFormText::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        spend
+            .speed
+            .as_ref()
+            .map(|speed| BoundedText::as_str(speed).to_owned()),
+        count(spend.input_tokens),
+        count(spend.cache_read_tokens),
+        count(spend.output_tokens),
+        count(spend.reasoning_tokens),
+    )
+}
+// Where a stand-in for Codex in `root` keeps what each call ran with: `mcp list --json`'s
+// arguments in `<record>-list`; the turn's arguments, then its home, its folder and its export's
+// tag and headers, a line each, in `record`, which it marks written and then waits for its
+// release.
+fn write_stand_in(root: &Path, record: &Path, exit_code: u8) -> std::path::PathBuf {
+    let with_suffix = |suffix: &str| root.join(format!("record-{suffix}"));
+    write_stand_in_program(
+        root,
+        "codex",
+        &StandInProgram {
+            answers_by_argument: vec![(
+                "mcp".to_owned(),
+                StandInAnswer {
+                    standard_output: r#"[{"name":"docs","enabled":true}]"#.to_owned(),
+                    argument_record: Some(with_suffix("list")),
+                    ..StandInAnswer::default()
+                },
+            )],
+            otherwise: StandInAnswer {
+                standard_output: TURN_EVENTS.to_owned(),
+                exit_code,
+                argument_record: Some(record.to_owned()),
+                recorded_environment: [
+                    "CODEX_HOME",
+                    "PWD",
+                    "OTEL_RESOURCE_ATTRIBUTES",
+                    "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                hold: Some(StandInHold {
+                    waiting: with_suffix("written"),
+                    release: with_suffix("release"),
+                }),
+            },
+            first_call_wait: None,
+        },
+    )
+    .expect("the stand-in is written")
+}
+
+// One completed response on the turn's thread at `model` and `tier`, with `counts`.
+fn exported_record(
+    model: &str,
+    tier: &str,
+    counts: &UsageAxisCounts,
+) -> opentelemetry_proto::tonic::logs::v1::LogRecord {
+    let mut attributes = completed_response_attributes("t", counts);
+    for attribute in &mut attributes {
+        let value = match attribute.key.as_str() {
+            "model" => model,
+            "service_tier" => tier,
+            _ => continue,
+        };
+        *attribute = KeyValue {
+            key: attribute.key.clone(),
+            value: Some(AnyValue {
+                value: Some(Value::StringValue(value.to_owned())),
+            }),
+            ..Default::default()
+        };
+    }
+    codex_record(attributes)
 }

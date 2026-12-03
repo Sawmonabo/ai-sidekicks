@@ -38,6 +38,16 @@ pub enum KeptSchedule {
     },
 }
 
+/// Where a sleep or a wake left a session: its provider's process up, or stopped with its
+/// conversation kept for the next wake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionSleepState {
+    /// The session's process is up; a provider whose sessions never sleep always answers this.
+    Awake,
+    /// The session's process stopped, its conversation, account and inbox kept for its wake.
+    Asleep,
+}
+
 impl KeptSchedule {
     /// When the provider said it fires: a single fire's time, or a recurring job's next run where
     /// the provider named one; `None` for a job it named no time for.
@@ -56,14 +66,4 @@ impl KeptSchedule {
             Self::Recurring { expires_at, .. } => fire < *expires_at,
         }
     }
-}
-
-/// Where a sleep or a wake left a session: its provider's process up, or stopped with its
-/// conversation kept for the next wake.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SessionSleepState {
-    /// The session's process is up; a provider whose sessions never sleep always answers this.
-    Awake,
-    /// The session's process stopped, its conversation, account and inbox kept for its wake.
-    Asleep,
 }

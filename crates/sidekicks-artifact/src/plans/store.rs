@@ -128,6 +128,9 @@ static HELD_PLANS_SQL: LazyLock<SessionScopedSql> = LazyLock::new(|| {
     })
 });
 
+/// The plans table as a run's end and the session list read it.
+pub struct StoredPlanHolds;
+
 /// The plan's row as `proposed` writes it, waiting, at `created_at`. Refused when the plan is
 /// already recorded.
 pub(crate) fn insert_plan_statement(
@@ -224,8 +227,29 @@ pub(crate) fn hold_end_write(
     (hold_end_statements(&plan_id, reason), event)
 }
 
-/// The plans table as a run's end and the session list read it.
-pub struct StoredPlanHolds;
+/// The plans of `session_id`, or of every session when it is `None`, still waiting on a request
+/// their driver holds. Fails as SQLite does, or when a stored id does not read.
+pub fn read_held_plans(
+    connection: &Connection,
+    session_id: Option<&SessionId>,
+) -> rusqlite::Result<Vec<HeldPlan>> {
+    HELD_PLANS_SQL.query(connection, session_id, held_plan_of_row)
+}
+
+/// The plans of `session_id` still waiting, whether or not they hold a request. Fails as SQLite
+/// does, or when a stored id does not read.
+pub(crate) fn read_waiting_plans_of_session(
+    connection: &Connection,
+    session_id: &SessionId,
+) -> rusqlite::Result<Vec<PlanId>> {
+    connection
+        .prepare_cached(&WAITING_PLANS_OF_SESSION_SQL)?
+        .query_map(
+            named_params! { "@sessionId": session_id.text().as_str() },
+            |row| text_column(row, 0, |text| PlanId::new(&text)),
+        )?
+        .collect()
+}
 
 impl PlanHolds for StoredPlanHolds {
     fn read_held_plans_of_run(
@@ -258,30 +282,6 @@ impl PlanHolds for StoredPlanHolds {
             waiting = <&'static str>::from(PlanState::Waiting)
         )
     }
-}
-
-/// The plans of `session_id`, or of every session when it is `None`, still waiting on a request
-/// their driver holds. Fails as SQLite does, or when a stored id does not read.
-pub fn read_held_plans(
-    connection: &Connection,
-    session_id: Option<&SessionId>,
-) -> rusqlite::Result<Vec<HeldPlan>> {
-    HELD_PLANS_SQL.query(connection, session_id, held_plan_of_row)
-}
-
-/// The plans of `session_id` still waiting, whether or not they hold a request. Fails as SQLite
-/// does, or when a stored id does not read.
-pub(crate) fn read_waiting_plans_of_session(
-    connection: &Connection,
-    session_id: &SessionId,
-) -> rusqlite::Result<Vec<PlanId>> {
-    connection
-        .prepare_cached(&WAITING_PLANS_OF_SESSION_SQL)?
-        .query_map(
-            named_params! { "@sessionId": session_id.text().as_str() },
-            |row| text_column(row, 0, |text| PlanId::new(&text)),
-        )?
-        .collect()
 }
 
 // A held plan's row, as both reads select it.

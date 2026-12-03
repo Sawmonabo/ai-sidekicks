@@ -20,6 +20,10 @@ pub(super) struct ServiceConnectionEvents {
     pub(super) dial: u64,
 }
 
+/// The events of a detached connection that starts no conversation: nothing on it belongs to a
+/// session.
+pub(crate) struct DetachedConnectionEvents;
+
 impl CodexConnectionEvents for ServiceConnectionEvents {
     fn notification(&self, method: &str, params: Box<RawValue>) {
         if let Some(service) = self.service.upgrade() {
@@ -80,10 +84,6 @@ impl CodexConnectionEvents for ServiceConnectionEvents {
         }
     }
 }
-
-/// The events of a detached connection that starts no conversation: nothing on it belongs to a
-/// session.
-pub(crate) struct DetachedConnectionEvents;
 
 impl CodexConnectionEvents for DetachedConnectionEvents {
     fn notification(&self, method: &str, _params: Box<RawValue>) {

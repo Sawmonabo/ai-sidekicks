@@ -154,8 +154,9 @@ impl AdmittedClientStore {
     }
 
     /// Clears the mark that the daemon's own client did not finish at the server `server` names,
-    /// once no provider's flow admits the server or one ended without a sign-in; a row that held only the
-    /// mark is removed. Fails with [`AdmittedClientError::Write`] when the write is not kept.
+    /// once no provider's flow admits the server or one ended without a sign-in.
+    /// A row that held only the mark is removed. Fails with [`AdmittedClientError::Write`] when
+    /// the write is not kept.
     pub(crate) async fn clear_own_client_unfinished(
         &self,
         server: &ServerAddressDigest,

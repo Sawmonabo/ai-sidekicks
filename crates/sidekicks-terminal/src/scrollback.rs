@@ -16,21 +16,6 @@ struct ScrollbackChunk {
     first_line_feed: Option<usize>,
 }
 
-impl ScrollbackChunk {
-    fn new(bytes: Bytes) -> Self {
-        let first_line_feed = bytes.iter().position(|&byte| byte == b'\n');
-        Self {
-            bytes,
-            first_line_feed,
-        }
-    }
-
-    /// Drops the chunk's first `count` bytes.
-    fn cut_front(&mut self, count: usize) {
-        *self = Self::new(self.bytes.slice(count..));
-    }
-}
-
 /// A shell's scrollback window, appended in output order. A burst larger than the window keeps its
 /// tail from its first whole line; a window holding no line break keeps its last bytes from the
 /// first character that starts in them.
@@ -164,6 +149,21 @@ impl ScrollbackWindow {
             self.byte_count -= head.bytes.len();
             self.chunks.pop_front();
         }
+    }
+}
+
+impl ScrollbackChunk {
+    fn new(bytes: Bytes) -> Self {
+        let first_line_feed = bytes.iter().position(|&byte| byte == b'\n');
+        Self {
+            bytes,
+            first_line_feed,
+        }
+    }
+
+    /// Drops the chunk's first `count` bytes.
+    fn cut_front(&mut self, count: usize) {
+        *self = Self::new(self.bytes.slice(count..));
     }
 }
 

@@ -39,9 +39,6 @@ use crate::port::command_capture::{
     CommandCapture, CommandWindowEnd, CommandWindowOpenError, CommandWindowStart,
 };
 
-#[cfg(test)]
-mod tests;
-
 /// What the daemon holds of one wrapper while its command runs.
 struct FollowedWrapper {
     /// Set once the command exited, which ends the output's tail after its last bytes.
@@ -100,6 +97,24 @@ pub(crate) struct LineCapture {
     pub(crate) noted_calls: Option<Arc<dyn NotedWrapperCalls>>,
 }
 
+/// One channel's follower: what its records reach, and the wrappers it holds.
+struct RecordFollower {
+    session_id: SessionId,
+    /// The run the channel's process runs alone; `None` for the session's own process.
+    apart_run: Option<RunId>,
+    channel: Arc<CommandChannel>,
+    set: Arc<RunningCommandSets>,
+    waits: Arc<dyn InputWaitReader>,
+    /// How each line is paired and captured.
+    line_capture: LineCapture,
+    wrappers: HashMap<PartyId, FollowedWrapper>,
+    askpasses: HashMap<PartyId, FollowedAskpass>,
+    /// Takes each followed party whose process ended, at most one entry per party followed.
+    process_ended: mpsc::UnboundedSender<EndedParty>,
+    /// How many parties were followed so far, which numbers each following.
+    followings: u64,
+}
+
 /// Follows `channel`'s records, which `watch` made before the provider started reports, into
 /// `session_id`'s rows in `set` of the process the channel serves, the one that runs `apart_run`
 /// alone or, for `None`, the session's own, the waiting checks reading through `waits` and each
@@ -141,24 +156,6 @@ pub(crate) async fn follow_channel_records(
             }
         }
     }
-}
-
-/// One channel's follower: what its records reach, and the wrappers it holds.
-struct RecordFollower {
-    session_id: SessionId,
-    /// The run the channel's process runs alone; `None` for the session's own process.
-    apart_run: Option<RunId>,
-    channel: Arc<CommandChannel>,
-    set: Arc<RunningCommandSets>,
-    waits: Arc<dyn InputWaitReader>,
-    /// How each line is paired and captured.
-    line_capture: LineCapture,
-    wrappers: HashMap<PartyId, FollowedWrapper>,
-    askpasses: HashMap<PartyId, FollowedAskpass>,
-    /// Takes each followed party whose process ended, at most one entry per party followed.
-    process_ended: mpsc::UnboundedSender<EndedParty>,
-    /// How many parties were followed so far, which numbers each following.
-    followings: u64,
 }
 
 impl RecordFollower {
@@ -585,3 +582,6 @@ async fn drain(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -12,13 +12,6 @@
 //! flushed to disk before the caller records the tree. Nothing here runs `git worktree add`,
 //! `unlock`, `prune` or `repair`.
 
-pub(crate) mod branch;
-mod flush;
-mod objects;
-mod record;
-pub(crate) mod undo;
-pub(crate) mod unmarked_names;
-
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
@@ -58,31 +51,17 @@ use crate::git::worktree::naming::read_taken_branch_line;
 use crate::git::worktree::reads::{RECORD_LOCK_FILE_NAME, has_branch, read_record_named_by};
 use crate::git::worktree::stale_record::StaleRecordTools;
 
+pub(crate) mod branch;
+mod flush;
+mod objects;
+mod record;
+pub(crate) mod undo;
+pub(crate) mod unmarked_names;
+
 const PUTTING_THE_WORKTREE_BACK: &str = "putting the worktree back";
 
 // What git writes in a lock it holds while it makes a record, its own line end included.
 const INITIALIZING_LOCK: &[u8] = b"initializing\n";
-
-/// The name a put-back gives a folder or a branch whose own is taken: `<name>-restored` first,
-/// then `<name>-restored-2`, `<name>-restored-3` and on.
-pub(crate) fn restored_name(name: &str, ordinal: u32) -> String {
-    if ordinal == 1 {
-        format!("{name}-restored")
-    } else {
-        format!("{name}-restored-{ordinal}")
-    }
-}
-
-// `folder` with its last name numbered as `restored_name` numbers it.
-fn restored_folder(folder: &Path, ordinal: u32) -> PathBuf {
-    let mut numbered = OsString::from(folder.as_os_str());
-    numbered.push(if ordinal == 1 {
-        "-restored".to_owned()
-    } else {
-        format!("-restored-{ordinal}")
-    });
-    PathBuf::from(numbered)
-}
 
 /// The git runner and folder moves a put-back runs through, and what live trees and put-backs
 /// claim, which it never takes.
@@ -390,6 +369,27 @@ pub(crate) async fn put_worktree_back_at_free_name(
             ordinal += 1;
         }
     }
+}
+
+/// The name a put-back gives a folder or a branch whose own is taken: `<name>-restored` first,
+/// then `<name>-restored-2`, `<name>-restored-3` and on.
+pub(crate) fn restored_name(name: &str, ordinal: u32) -> String {
+    if ordinal == 1 {
+        format!("{name}-restored")
+    } else {
+        format!("{name}-restored-{ordinal}")
+    }
+}
+
+// `folder` with its last name numbered as `restored_name` numbers it.
+fn restored_folder(folder: &Path, ordinal: u32) -> PathBuf {
+    let mut numbered = OsString::from(folder.as_os_str());
+    numbered.push(if ordinal == 1 {
+        "-restored".to_owned()
+    } else {
+        format!("-restored-{ordinal}")
+    });
+    PathBuf::from(numbered)
 }
 
 async fn is_folder_taken(marks: &impl PutBackMarks, folder: &Path) -> Result<bool, PutBackError> {

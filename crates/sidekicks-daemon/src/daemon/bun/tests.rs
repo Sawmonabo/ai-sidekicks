@@ -42,102 +42,6 @@ struct ArchiveServer {
     arrivals: Arc<Mutex<Vec<Instant>>>,
 }
 
-// Serves `archive` under any path, answering each request by `script` in turn, its last answer
-// repeated; each answer waits for `gate` when one is given.
-async fn serve_archive(
-    archive: Vec<u8>,
-    script: Vec<ArchiveAnswer>,
-    gate: Option<Arc<Notify>>,
-) -> ArchiveServer {
-    let requests = Arc::new(AtomicUsize::new(0));
-    let arrivals = Arc::new(Mutex::new(Vec::new()));
-    let (counted, arrived) = (Arc::clone(&requests), Arc::clone(&arrivals));
-    let router = axum::Router::new().fallback(move || {
-        let (archive, script, gate) = (archive.clone(), script.clone(), gate.clone());
-        let (counted, arrived) = (Arc::clone(&counted), Arc::clone(&arrived));
-        async move {
-            arrived.lock().expect("not poisoned").push(Instant::now());
-            let index = counted.fetch_add(1, Ordering::SeqCst).min(script.len() - 1);
-            if let Some(gate) = gate {
-                gate.notified().await;
-            }
-            match script[index] {
-                ArchiveAnswer::Archive => (StatusCode::OK, archive).into_response(),
-                ArchiveAnswer::Unavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            }
-        }
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a loopback port");
-    let address = listener.local_addr().expect("the port's address");
-    tokio::spawn(async move { axum::serve(listener, router).await });
-    ArchiveServer {
-        releases_url: format!("http://{address}"),
-        requests,
-        arrivals,
-    }
-}
-
-// This build's pin with the digest of `archive`.
-fn pin_for(archive: &[u8]) -> BunPin {
-    BunPin {
-        digest: ExpectedDigest::Sha256(Sha256::digest(archive).into()),
-        ..BunPin::running()
-    }
-}
-
-// A zip holding a decoy file first, then the program at `pin`'s entry, stored readable only.
-fn bun_archive(pin: &BunPin) -> Vec<u8> {
-    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-    let options = SimpleFileOptions::default().unix_permissions(0o644);
-    writer
-        .start_file(format!("bun-{}/LICENSE.md", pin.target), options)
-        .expect("the decoy starts");
-    writer.write_all(b"decoy").expect("the decoy is written");
-    writer
-        .start_file(pin.entry_name(), options)
-        .expect("the program starts");
-    writer
-        .write_all(PROGRAM_BYTES)
-        .expect("the program is written");
-    writer.finish().expect("the archive ends").into_inner()
-}
-
-fn start_scheduler() -> Arc<Scheduler> {
-    Arc::new(Scheduler::start(
-        Arc::new(TestWallClock::default()),
-        None,
-        watch::channel(0).1,
-    ))
-}
-
-fn install_from(tools: &Path, server: &ArchiveServer, pin: BunPin) -> Arc<BunInstall> {
-    Arc::new(BunInstall::new(
-        tools,
-        reqwest::Client::new(),
-        server.releases_url.clone(),
-        pin,
-    ))
-}
-
-// The names in `folder`, none when it is missing.
-fn names_in(folder: &Path) -> Vec<String> {
-    if !folder.try_exists().expect("the folder's presence reads") {
-        return Vec::new();
-    }
-    std::fs::read_dir(folder)
-        .expect("the folder reads")
-        .map(|entry| {
-            entry
-                .expect("the entry reads")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect()
-}
-
 // Fails when the check runs after unpacking, the temporary archive is left, the digest is compared
 // on a prefix, or the refusal is retried.
 #[tokio::test(start_paused = true)]
@@ -324,4 +228,100 @@ async fn a_held_bun_download_holds_no_other_scheduled_job() {
         .stop(Instant::now() + RUN_BOUND)
         .await
         .expect("the scheduler stops");
+}
+
+// Serves `archive` under any path, answering each request by `script` in turn, its last answer
+// repeated; each answer waits for `gate` when one is given.
+async fn serve_archive(
+    archive: Vec<u8>,
+    script: Vec<ArchiveAnswer>,
+    gate: Option<Arc<Notify>>,
+) -> ArchiveServer {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let arrivals = Arc::new(Mutex::new(Vec::new()));
+    let (counted, arrived) = (Arc::clone(&requests), Arc::clone(&arrivals));
+    let router = axum::Router::new().fallback(move || {
+        let (archive, script, gate) = (archive.clone(), script.clone(), gate.clone());
+        let (counted, arrived) = (Arc::clone(&counted), Arc::clone(&arrived));
+        async move {
+            arrived.lock().expect("not poisoned").push(Instant::now());
+            let index = counted.fetch_add(1, Ordering::SeqCst).min(script.len() - 1);
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            match script[index] {
+                ArchiveAnswer::Archive => (StatusCode::OK, archive).into_response(),
+                ArchiveAnswer::Unavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let address = listener.local_addr().expect("the port's address");
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    ArchiveServer {
+        releases_url: format!("http://{address}"),
+        requests,
+        arrivals,
+    }
+}
+
+// This build's pin with the digest of `archive`.
+fn pin_for(archive: &[u8]) -> BunPin {
+    BunPin {
+        digest: ExpectedDigest::Sha256(Sha256::digest(archive).into()),
+        ..BunPin::running()
+    }
+}
+
+// A zip holding a decoy file first, then the program at `pin`'s entry, stored readable only.
+fn bun_archive(pin: &BunPin) -> Vec<u8> {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().unix_permissions(0o644);
+    writer
+        .start_file(format!("bun-{}/LICENSE.md", pin.target), options)
+        .expect("the decoy starts");
+    writer.write_all(b"decoy").expect("the decoy is written");
+    writer
+        .start_file(pin.entry_name(), options)
+        .expect("the program starts");
+    writer
+        .write_all(PROGRAM_BYTES)
+        .expect("the program is written");
+    writer.finish().expect("the archive ends").into_inner()
+}
+
+fn start_scheduler() -> Arc<Scheduler> {
+    Arc::new(Scheduler::start(
+        Arc::new(TestWallClock::default()),
+        None,
+        watch::channel(0).1,
+    ))
+}
+
+fn install_from(tools: &Path, server: &ArchiveServer, pin: BunPin) -> Arc<BunInstall> {
+    Arc::new(BunInstall::new(
+        tools,
+        reqwest::Client::new(),
+        server.releases_url.clone(),
+        pin,
+    ))
+}
+
+// The names in `folder`, none when it is missing.
+fn names_in(folder: &Path) -> Vec<String> {
+    if !folder.try_exists().expect("the folder's presence reads") {
+        return Vec::new();
+    }
+    std::fs::read_dir(folder)
+        .expect("the folder reads")
+        .map(|entry| {
+            entry
+                .expect("the entry reads")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
 }

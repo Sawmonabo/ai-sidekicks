@@ -14,9 +14,6 @@
 //! machine probe's ceiling and one ask after that fetch; where Claude Code fetches no list, one
 //! `mcp_status`.
 
-pub(crate) mod list_fetch;
-pub(crate) mod organization_mark;
-
 use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -52,6 +49,13 @@ use crate::driver::mcp_server::address::ServerAddressIdentity;
 use crate::driver::mcp_server::read::McpProbeReading;
 use crate::driver::mcp_server::status::{McpServerReading, McpServerStatusEmission};
 
+pub(crate) mod list_fetch;
+pub(crate) mod organization_mark;
+
+/// How long the account read waits before asking `mcp_status` again while it reports fewer
+/// connectors than the account's list holds.
+const CONNECTOR_STATUS_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Where one account's read runs: the account's process environment, the account, and the empty
 /// folder under its home the process starts in.
 pub(crate) struct ClaudeAccountServersReadRequest {
@@ -75,10 +79,6 @@ pub(crate) struct ClaudeAccountServerAnswers {
     /// holds when the read stopped asking, so Claude Code had not loaded them all yet.
     pub(crate) lacks_listed_connectors: bool,
 }
-
-/// How long the account read waits before asking `mcp_status` again while it reports fewer
-/// connectors than the account's list holds.
-const CONNECTOR_STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Reads one account's answers on `channel`, its process that keeps nothing already initialized:
 /// the build's version and `get_settings`, then the connector list `read_connector_list` reads

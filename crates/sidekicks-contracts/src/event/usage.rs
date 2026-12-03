@@ -34,13 +34,6 @@ use crate::wire::list::BoundedVec;
 use crate::wire::number::Number;
 use crate::wire::text::{BoundedText, FreeFormText};
 
-/// The `limitId` of an account limit scoped to one model: the limit's kind, a colon, then the
-/// model's display name, as in `weekly_scoped:Opus`, so every reader of one window keys it alike.
-#[must_use]
-pub fn compose_scoped_limit_id(kind: &str, model_display_name: &str) -> String {
-    format!("{kind}:{model_display_name}")
-}
-
 /// Whether a usage row's input figure has the cache's read and written tokens taken out of it:
 /// taken out where the provider's breakdown showed them inside its input, else left in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -428,33 +421,6 @@ pub struct UsageContextWindowUpdatedPayload {
     pub source_position: Option<SourcePosition>,
 }
 
-/// Refuses one window count without the other.
-fn check_window_counts(has_used: bool, has_max: bool) -> garde::Result {
-    if has_used == has_max {
-        Ok(())
-    } else {
-        Err(garde::Error::new(
-            "windowUsedTokens and windowMaxTokens travel together",
-        ))
-    }
-}
-
-/// The context window reading's `dependentRequired`: the epoch stamp's pairs and the two counts.
-fn window_dependent_required() -> Value {
-    let mut dependent_required = epoch_stamp_dependent_required();
-    if let Value::Object(members) = &mut dependent_required {
-        members.insert(
-            "windowUsedTokens".to_owned(),
-            serde_json::json!(["windowMaxTokens"]),
-        );
-        members.insert(
-            "windowMaxTokens".to_owned(),
-            serde_json::json!(["windowUsedTokens"]),
-        );
-    }
-    dependent_required
-}
-
 /// One window of an account's whole set of quota readings: its limit, absent naming the default
 /// limit, and what names the window within it, its length in minutes or, where the provider sent
 /// none, its label.
@@ -485,6 +451,13 @@ pub struct UsageRateLimitWindowKey {
     )]
     #[schemars(with = "FreeFormText<PROVIDER_QUOTA_LABEL_MAX_LEN>")]
     pub label: Option<FreeFormText<PROVIDER_QUOTA_LABEL_MAX_LEN>>,
+}
+
+/// The `limitId` of an account limit scoped to one model: the limit's kind, a colon, then the
+/// model's display name, as in `weekly_scoped:Opus`, so every reader of one window keys it alike.
+#[must_use]
+pub fn compose_scoped_limit_id(kind: &str, model_display_name: &str) -> String {
+    format!("{kind}:{model_display_name}")
 }
 
 /// The `usage.rateLimit.updated` payload: a snapshot of one of an account's quotas, keyed by the
@@ -802,6 +775,33 @@ pub struct AgentTurnReroutedPayload {
     )]
     #[schemars(with = "SourcePosition")]
     pub source_position: Option<SourcePosition>,
+}
+
+/// Refuses one window count without the other.
+fn check_window_counts(has_used: bool, has_max: bool) -> garde::Result {
+    if has_used == has_max {
+        Ok(())
+    } else {
+        Err(garde::Error::new(
+            "windowUsedTokens and windowMaxTokens travel together",
+        ))
+    }
+}
+
+/// The context window reading's `dependentRequired`: the epoch stamp's pairs and the two counts.
+fn window_dependent_required() -> Value {
+    let mut dependent_required = epoch_stamp_dependent_required();
+    if let Value::Object(members) = &mut dependent_required {
+        members.insert(
+            "windowUsedTokens".to_owned(),
+            serde_json::json!(["windowMaxTokens"]),
+        );
+        members.insert(
+            "windowMaxTokens".to_owned(),
+            serde_json::json!(["windowUsedTokens"]),
+        );
+    }
+    dependent_required
 }
 
 /// The TypeScript module of the usage telemetry payloads.

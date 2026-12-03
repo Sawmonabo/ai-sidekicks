@@ -49,6 +49,21 @@ pub(crate) struct RecordedMoves {
     first_requests: Mutex<Vec<BoxFuture<'static, Result<FirstRequestAfterMove, DriverError>>>>,
 }
 
+/// A session's task: what it saw, in order, each frame by method and each move by its account,
+/// and its record, whose account and binding each move lands as the session's task lands it.
+#[derive(Clone)]
+pub(crate) struct SessionQueue {
+    seen: Arc<Mutex<Vec<String>>>,
+    /// The session.
+    pub(crate) session_id: SessionId,
+    /// The account its record runs on.
+    pub(crate) record_account: Arc<Mutex<ProviderAccountId>>,
+    /// Its record's own binding.
+    pub(crate) record_binding: RuntimeBindingId,
+    moves: Arc<RecordedMoves>,
+    recorder: Arc<PortRegistration<Arc<dyn SessionAccountMoveRecorder>>>,
+}
+
 impl RecordedMoves {
     /// Each reported move: its session, the account it moved onto, and the person it names.
     pub(crate) fn reported(&self) -> Vec<(SessionId, ProviderAccountId, Option<DeviceId>)> {
@@ -140,21 +155,6 @@ impl SessionAccountMoveRecorder for RecordedMoves {
         lock(&self.first_requests).push(first_request);
         async {}.boxed()
     }
-}
-
-/// A session's task: what it saw, in order, each frame by method and each move by its account,
-/// and its record, whose account and binding each move lands as the session's task lands it.
-#[derive(Clone)]
-pub(crate) struct SessionQueue {
-    seen: Arc<Mutex<Vec<String>>>,
-    /// The session.
-    pub(crate) session_id: SessionId,
-    /// The account its record runs on.
-    pub(crate) record_account: Arc<Mutex<ProviderAccountId>>,
-    /// Its record's own binding.
-    pub(crate) record_binding: RuntimeBindingId,
-    moves: Arc<RecordedMoves>,
-    recorder: Arc<PortRegistration<Arc<dyn SessionAccountMoveRecorder>>>,
 }
 
 impl SessionQueue {

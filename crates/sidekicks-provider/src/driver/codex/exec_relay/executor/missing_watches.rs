@@ -30,14 +30,6 @@ pub(super) struct MissingWatches {
     joining: tokio::sync::Mutex<()>,
 }
 
-impl MissingWatches {
-    /// Forgets `connection`'s observation, which went away; the union stays armed until its fire
-    /// or the next join narrows it.
-    pub(super) fn forget_connection(&self, connection: RelayConnectionId) {
-        lock(&self.table).observations.remove(&connection);
-    }
-}
-
 // Each connection's one observation, the relay's watch id of the union sent last, and the next
 // one to mint.
 struct WatchTable {
@@ -122,6 +114,14 @@ impl MissingObservation {
 #[derive(Deserialize)]
 struct WatchAnswer {
     watching: bool,
+}
+
+impl MissingWatches {
+    /// Forgets `connection`'s observation, which went away; the union stays armed until its fire
+    /// or the next join narrows it.
+    pub(super) fn forget_connection(&self, connection: RelayConnectionId) {
+        lock(&self.table).observations.remove(&connection);
+    }
 }
 
 impl CodexExecutor {

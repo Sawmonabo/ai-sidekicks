@@ -1,8 +1,6 @@
 //! The volume holding a path on Windows: its root, read by the path's verbatim form, which is its
 //! top, and its volume GUID path, read through a handle open on the path, which is its id.
 
-pub(crate) mod folder;
-
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, ErrorKind};
@@ -19,11 +17,17 @@ use crate::volume::{Volume, VolumeId};
 use crate::windows::file_facts::open_for_attributes;
 use crate::windows::real_path::{strip_verbatim_prefix, verbatim_path};
 
+pub(crate) mod folder;
+
 // The UTF-16 units a volume GUID path's prefix takes before its first separator: `\\?\`.
 const VERBATIM_PREFIX_UNITS: usize = 4;
 
 // Room for a volume GUID path and a short path under it, grown when the path is longer.
 const FIRST_PATH_UNITS: usize = 128;
+
+/// The root of a volume, read by a verbatim path, so it comes back verbatim too (`\\?\C:\`,
+/// `\\?\UNC\server\share\`): UTF-16 units ending in one NUL, the form a system call takes it in.
+pub(crate) struct VolumeRoot(Vec<u16>);
 
 /// The volume holding `path`, a real path as [`real_path`](crate::real_path) gives it: its top is
 /// the volume's root without the verbatim prefix, so it compares with `real_path`'s paths, and its
@@ -53,18 +57,6 @@ pub fn read_volume(path: &Path) -> io::Result<Volume> {
 pub(crate) fn read_share_root(path: &Path) -> io::Result<PathBuf> {
     top_of(&read_volume_root(path)?)
 }
-
-// The volume root `root` without its verbatim prefix: a root read by a verbatim path comes back
-// verbatim, and its prefix goes as `real_path`'s does.
-fn top_of(root: &VolumeRoot) -> io::Result<PathBuf> {
-    Ok(PathBuf::from(OsString::from_wide(&strip_verbatim_prefix(
-        root.units(),
-    )?)))
-}
-
-/// The root of a volume, read by a verbatim path, so it comes back verbatim too (`\\?\C:\`,
-/// `\\?\UNC\server\share\`): UTF-16 units ending in one NUL, the form a system call takes it in.
-pub(crate) struct VolumeRoot(Vec<u16>);
 
 impl VolumeRoot {
     // The root's units without its NUL.
@@ -152,4 +144,12 @@ pub(crate) fn volume_guid_path(file: &File) -> io::Result<Vec<u16>> {
         })?;
     path.truncate(VERBATIM_PREFIX_UNITS + separator + 1);
     Ok(path)
+}
+
+// The volume root `root` without its verbatim prefix: a root read by a verbatim path comes back
+// verbatim, and its prefix goes as `real_path`'s does.
+fn top_of(root: &VolumeRoot) -> io::Result<PathBuf> {
+    Ok(PathBuf::from(OsString::from_wide(&strip_verbatim_prefix(
+        root.units(),
+    )?)))
 }

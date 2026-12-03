@@ -57,6 +57,9 @@ use crate::row_guards::{COMMON_DIR_METADATA_PATH, ROOT_COMMIT_METADATA_PATH};
 use crate::schema::MountOrigin;
 use crate::service::root_mismatch;
 
+pub(crate) mod detach;
+pub mod held_folders;
+
 /// The statements the service's reads keep prepared on each read connection.
 pub const REPO_MOUNT_SERVICE_STATEMENT_CAPACITY: usize = 6;
 
@@ -304,6 +307,11 @@ struct ActiveMount {
     id: RepoMountId,
     project_id: Option<ProjectId>,
 }
+
+/// A stored machine id outside the id's length bounds.
+#[derive(Debug, thiserror::Error)]
+#[error("the stored machine id is outside its length bounds")]
+pub(crate) struct StoredMachineIdInvalid;
 
 /// Owns the `repo_mounts` table's attach, read and detach. The detach also archives the mount's
 /// `workspaces` rows and a managed mount's deletion deletes them, because each must share one
@@ -787,13 +795,6 @@ pub fn managed_folder_hold_statement(
     }
 }
 
-fn already_attached(holder: &ActiveMount) -> RepoRefusal {
-    RepoRefusal::AlreadyAttached {
-        conflicting_repo_mount_id: holder.id,
-        conflicting_project_id: holder.project_id,
-    }
-}
-
 /// A resolved root as the wire carries it. Refuses `repoMount.rootResolutionFailed` with reason
 /// `pathTooLong` for one past the wire's path cap.
 pub(crate) fn wire_root(root: &Path) -> Result<FilesystemPath, RepoRefusal> {
@@ -808,6 +809,13 @@ pub(crate) fn wire_root(root: &Path) -> Result<FilesystemPath, RepoRefusal> {
 /// A freshly minted repository mount id.
 pub(crate) fn new_repo_mount_id() -> RepoMountId {
     RepoMountId::try_from(mint_uuid_v7()).expect("a minted UUID is a repo mount id")
+}
+
+fn already_attached(holder: &ActiveMount) -> RepoRefusal {
+    RepoRefusal::AlreadyAttached {
+        conflicting_repo_mount_id: holder.id,
+        conflicting_project_id: holder.project_id,
+    }
 }
 
 // A path as its TEXT column holds it, the form every other path column keeps.
@@ -869,12 +877,5 @@ fn read_active_mount(
         .optional()?)
 }
 
-/// A stored machine id outside the id's length bounds.
-#[derive(Debug, thiserror::Error)]
-#[error("the stored machine id is outside its length bounds")]
-pub(crate) struct StoredMachineIdInvalid;
-
-pub(crate) mod detach;
-pub mod held_folders;
 #[cfg(test)]
 mod tests;

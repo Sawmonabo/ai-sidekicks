@@ -9,38 +9,18 @@ use sidekicks_contracts::run::control::ProcessExit;
 
 use super::super::service_events::CodexDriverServiceEvents;
 use super::LiveCodexSession;
-use crate::driver::codex::service::supervisor::CodexService;
-use crate::driver::codex::service::supervisor::events::{
-    CodexServiceEvents, CodexServiceRecoveryCause,
+use crate::driver::codex::service::supervisor::{
+    CodexService,
+    events::{CodexServiceEvents, CodexServiceRecoveryCause},
+    start::compose_exec_relay,
+    test_service::start_scripted_account_service_reporting_to,
 };
-use crate::driver::codex::service::supervisor::start::compose_exec_relay;
-use crate::driver::codex::service::supervisor::test_service::start_scripted_account_service_reporting_to;
 use crate::driver::codex::session::errors::CodexError;
 
 // A service's events that reach the driver's only for an executor's end, once the driver is
 // built on the service.
 #[derive(Default)]
 struct DriverExecutorEnds(OnceLock<CodexDriverServiceEvents>);
-
-impl CodexServiceEvents for DriverExecutorEnds {
-    fn process_exited(&self, _service: &Arc<CodexService>, _exit: Option<&ProcessExit>) {}
-
-    fn recovered(&self, _service: &Arc<CodexService>, _cause: CodexServiceRecoveryCause) {}
-
-    fn crash_loop(&self, _service: &Arc<CodexService>, _start_failure: Option<Arc<CodexError>>) {}
-
-    fn start_failed(&self, _service: &Arc<CodexService>) {}
-
-    fn rate_limits_observed(&self, _service: &Arc<CodexService>) {}
-
-    fn planned_restart_requested(&self, _service: &Arc<CodexService>) {}
-
-    fn executor_ended(&self, service: &Arc<CodexService>) {
-        if let Some(events) = self.0.get() {
-            events.executor_ended(service);
-        }
-    }
-}
 
 // Driven through the callback the service's relay is composed with, so killed by that callback or
 // the driver's handler restarting the service outside the recovery's mark, as the supervisor's own
@@ -69,4 +49,24 @@ async fn an_executor_s_end_restarts_its_service_under_the_recovery_s_mark() {
         parts.recovery.is_restarting(scripted.service.id()),
         "the restart runs under the recovery's mark"
     );
+}
+
+impl CodexServiceEvents for DriverExecutorEnds {
+    fn process_exited(&self, _service: &Arc<CodexService>, _exit: Option<&ProcessExit>) {}
+
+    fn recovered(&self, _service: &Arc<CodexService>, _cause: CodexServiceRecoveryCause) {}
+
+    fn crash_loop(&self, _service: &Arc<CodexService>, _start_failure: Option<Arc<CodexError>>) {}
+
+    fn start_failed(&self, _service: &Arc<CodexService>) {}
+
+    fn rate_limits_observed(&self, _service: &Arc<CodexService>) {}
+
+    fn planned_restart_requested(&self, _service: &Arc<CodexService>) {}
+
+    fn executor_ended(&self, service: &Arc<CodexService>) {
+        if let Some(events) = self.0.get() {
+            events.executor_ended(service);
+        }
+    }
 }

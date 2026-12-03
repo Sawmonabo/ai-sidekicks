@@ -104,6 +104,23 @@ pub(crate) struct PurgeFixture {
     pub(crate) home: TempDir,
 }
 
+/// A purge, the truncation it starts, and the tool-server client, shell table and home folder it
+/// works in.
+pub(crate) struct TestPurge {
+    pub(crate) purge: SessionPurge,
+    pub(crate) truncation: Arc<WriteAheadLogTruncation>,
+    pub(crate) mcp_client: Arc<McpClient>,
+    pub(crate) shells: TableFixture,
+    pub(crate) home: TempDir,
+}
+
+// What the first provider's driver was asked, in order.
+#[derive(Debug, PartialEq, Eq)]
+enum DriverCall {
+    CloseSession(SessionCloseCause),
+    PurgeSession,
+}
+
 /// A purge over a fresh database; a provider driver it calls fails the test.
 pub(crate) async fn purge_fixture() -> PurgeFixture {
     let providers = Arc::new(ProviderRegistry::register_from(
@@ -136,16 +153,6 @@ pub(crate) async fn purge_fixture_over(providers: Arc<ProviderRegistry>) -> Purg
         _shells: shells,
         home,
     }
-}
-
-/// A purge, the truncation it starts, and the tool-server client, shell table and home folder it
-/// works in.
-pub(crate) struct TestPurge {
-    pub(crate) purge: SessionPurge,
-    pub(crate) truncation: Arc<WriteAheadLogTruncation>,
-    pub(crate) mcp_client: Arc<McpClient>,
-    pub(crate) shells: TableFixture,
-    pub(crate) home: TempDir,
 }
 
 /// A purge on `database` through `log` and the drivers `providers`, clearing removed sessions from
@@ -296,115 +303,6 @@ pub(crate) fn store_session(connection: &Connection, session_id: SessionId, stat
         .expect("the test sets the session's state");
 }
 
-// An event of the session's log naming `tool`.
-async fn append_event(log: &TestLog, session_id: SessionId, tool: &str) {
-    let event = serde_json::from_value(json!({
-        "type": "agent.toolCall.invoked",
-        "payload": {
-            "sessionId": session_id,
-            "runId": mint_uuid_v7().to_string(),
-            "toolName": tool,
-        },
-    }))
-    .expect("the test writes an agent.toolCall.invoked event");
-    log.service
-        .append(
-            test_envelope(session_id, &event),
-            EventLogAppendOptions::default(),
-        )
-        .await
-        .expect("the event is appended");
-}
-
-// The session's `session.activated`, as its create's finish writes it.
-async fn append_activation(log: &TestLog, session_id: SessionId) {
-    let event = serde_json::from_value(json!({
-        "type": "session.activated",
-        "payload": {
-            "sessionId": session_id,
-            "previousState": "provisioning",
-            "newState": "active",
-        },
-    }))
-    .expect("the test writes a session.activated event");
-    log.service
-        .append(
-            test_envelope(session_id, &event),
-            EventLogAppendOptions::default(),
-        )
-        .await
-        .expect("the event is appended");
-}
-
-fn count(connection: &Connection, sql: &str, session_id: SessionId) -> i64 {
-    connection
-        .query_row(sql, [session_id.text().as_str()], |row| row.get(0))
-        .expect("the test counts rows")
-}
-
-fn event_count(connection: &Connection, session_id: SessionId) -> i64 {
-    count(
-        connection,
-        "SELECT COUNT(*) FROM session_events WHERE session_id = ?1",
-        session_id,
-    )
-}
-
-fn state_of(connection: &Connection, session_id: SessionId) -> Option<String> {
-    connection
-        .query_row(
-            "SELECT state FROM sessions WHERE id = ?1",
-            [session_id.text().as_str()],
-            |row| row.get(0),
-        )
-        .ok()
-}
-
-// The removed sessions the sentinel's receipts name, as `(session, from, to)`.
-fn receipts(connection: &Connection) -> Vec<(String, u64, u64)> {
-    let mut statement = connection
-        .prepare(
-            "SELECT payload FROM session_events WHERE session_id = ?1
-               AND type = 'session.event.compacted' ORDER BY sequence",
-        )
-        .expect("the test's read prepares");
-    statement
-        .query_map([DAEMON_SCOPE_SENTINEL_SESSION_ID.text().as_str()], |row| {
-            row.get::<_, String>(0)
-        })
-        .expect("the test reads the receipts")
-        .flat_map(|payload| {
-            let payload: serde_json::Value =
-                serde_json::from_str(&payload.expect("a payload reads")).expect("a JSON payload");
-            payload["removedSessions"]
-                .as_array()
-                .expect("a receipt names its sessions")
-                .iter()
-                .map(|removed| {
-                    (
-                        removed["sessionId"].as_str().expect("a session").to_owned(),
-                        removed["fromSeq"].as_u64().expect("a first sequence"),
-                        removed["toSeq"].as_u64().expect("a last sequence"),
-                    )
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-fn only_outcome(report: super::SessionPurgeReport) -> SessionPurgeOutcome {
-    let mut outcomes = report.outcomes;
-    assert_eq!(outcomes.len(), 1, "one session was asked for");
-    outcomes.remove(0).1
-}
-
-// What the first provider's driver was asked, in order.
-#[derive(Debug, PartialEq, Eq)]
-enum DriverCall {
-    CloseSession(SessionCloseCause),
-    PurgeSession,
-}
-
 #[tokio::test]
 async fn a_purge_keeps_rows_and_stop_intent_until_its_provider_steps_succeed() {
     let calls: Arc<Mutex<Vec<DriverCall>>> = Arc::default();
@@ -539,4 +437,106 @@ async fn a_purge_keeps_rows_and_stop_intent_until_its_provider_steps_succeed() {
         Some(StopIntent::Sessions(BTreeSet::from([other_session_id]))),
         "only the purged session's name is dropped"
     );
+}
+
+// An event of the session's log naming `tool`.
+async fn append_event(log: &TestLog, session_id: SessionId, tool: &str) {
+    let event = serde_json::from_value(json!({
+        "type": "agent.toolCall.invoked",
+        "payload": {
+            "sessionId": session_id,
+            "runId": mint_uuid_v7().to_string(),
+            "toolName": tool,
+        },
+    }))
+    .expect("the test writes an agent.toolCall.invoked event");
+    log.service
+        .append(
+            test_envelope(session_id, &event),
+            EventLogAppendOptions::default(),
+        )
+        .await
+        .expect("the event is appended");
+}
+
+// The session's `session.activated`, as its create's finish writes it.
+async fn append_activation(log: &TestLog, session_id: SessionId) {
+    let event = serde_json::from_value(json!({
+        "type": "session.activated",
+        "payload": {
+            "sessionId": session_id,
+            "previousState": "provisioning",
+            "newState": "active",
+        },
+    }))
+    .expect("the test writes a session.activated event");
+    log.service
+        .append(
+            test_envelope(session_id, &event),
+            EventLogAppendOptions::default(),
+        )
+        .await
+        .expect("the event is appended");
+}
+
+fn count(connection: &Connection, sql: &str, session_id: SessionId) -> i64 {
+    connection
+        .query_row(sql, [session_id.text().as_str()], |row| row.get(0))
+        .expect("the test counts rows")
+}
+
+fn event_count(connection: &Connection, session_id: SessionId) -> i64 {
+    count(
+        connection,
+        "SELECT COUNT(*) FROM session_events WHERE session_id = ?1",
+        session_id,
+    )
+}
+
+fn state_of(connection: &Connection, session_id: SessionId) -> Option<String> {
+    connection
+        .query_row(
+            "SELECT state FROM sessions WHERE id = ?1",
+            [session_id.text().as_str()],
+            |row| row.get(0),
+        )
+        .ok()
+}
+
+// The removed sessions the sentinel's receipts name, as `(session, from, to)`.
+fn receipts(connection: &Connection) -> Vec<(String, u64, u64)> {
+    let mut statement = connection
+        .prepare(
+            "SELECT payload FROM session_events WHERE session_id = ?1
+               AND type = 'session.event.compacted' ORDER BY sequence",
+        )
+        .expect("the test's read prepares");
+    statement
+        .query_map([DAEMON_SCOPE_SENTINEL_SESSION_ID.text().as_str()], |row| {
+            row.get::<_, String>(0)
+        })
+        .expect("the test reads the receipts")
+        .flat_map(|payload| {
+            let payload: serde_json::Value =
+                serde_json::from_str(&payload.expect("a payload reads")).expect("a JSON payload");
+            payload["removedSessions"]
+                .as_array()
+                .expect("a receipt names its sessions")
+                .iter()
+                .map(|removed| {
+                    (
+                        removed["sessionId"].as_str().expect("a session").to_owned(),
+                        removed["fromSeq"].as_u64().expect("a first sequence"),
+                        removed["toSeq"].as_u64().expect("a last sequence"),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn only_outcome(report: super::SessionPurgeReport) -> SessionPurgeOutcome {
+    let mut outcomes = report.outcomes;
+    assert_eq!(outcomes.len(), 1, "one session was asked for");
+    outcomes.remove(0).1
 }

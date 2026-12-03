@@ -8,83 +8,6 @@ use crate::workflow::definition::check::{
 use crate::workflow::definition::document::node;
 use crate::workflow::kind::WorkflowNodeKindCategory;
 
-fn edge(source: &str, source_handle: &str, target: &str, target_handle: &str) -> Value {
-    json!({
-        "id": format!("{source}-{target}"),
-        "source": source,
-        "sourceHandle": source_handle,
-        "target": target,
-        "targetHandle": target_handle,
-    })
-}
-
-fn main_edge(source: &str, target: &str) -> Value {
-    edge(source, "outputs/main/0", target, "inputs/main/0")
-}
-
-// A second `main` edge joining the same handles, under an id of its own.
-fn repeated_main_edge(source: &str, target: &str) -> Value {
-    let mut repeated = main_edge(source, target);
-    repeated["id"] = json!(format!("{source}-{target}-again"));
-    repeated
-}
-
-// The handles of the kinds the cases place; any other kind is one the catalog does not list. The
-// manual trigger's `Repository` is its `repository` param, the chat trigger has none, and only
-// `developer.git` needs a repository.
-fn handles_of(kind: &str) -> Option<Value> {
-    let main_in = json!({ "type": "main", "id": "inputs/main/0", "label": "In" });
-    let limited_in =
-        json!({ "type": "main", "id": "inputs/main/0", "label": "In", "maxConnections": 1 });
-    let main_out = json!({ "type": "main", "id": "outputs/main/0", "label": "Out" });
-    let (category, inputs, outputs) = match kind {
-        "trigger.manual" | "trigger.chat" => (
-            WorkflowNodeKindCategory::Trigger,
-            json!([]),
-            json!([main_out]),
-        ),
-        "developer.git" => (
-            WorkflowNodeKindCategory::Developer,
-            json!([main_in]),
-            json!([main_out]),
-        ),
-        "agent.run" => (
-            WorkflowNodeKindCategory::Agent,
-            json!([main_in, { "type": "tool", "id": "inputs/tool/0", "label": "Tools" }]),
-            json!([main_out]),
-        ),
-        "developer.mcpTool" => (
-            WorkflowNodeKindCategory::Developer,
-            json!([]),
-            json!([{ "type": "tool", "id": "outputs/tool/0", "label": "Tool" }]),
-        ),
-        "flow.loopItems" => (
-            WorkflowNodeKindCategory::Flow,
-            json!([main_in]),
-            json!([main_out, { "type": "main", "id": "outputs/main/1", "label": "Each" }]),
-        ),
-        "output.notify" => (
-            WorkflowNodeKindCategory::Output,
-            json!([
-                limited_in,
-                { "type": "main", "id": "inputs/main/1", "label": "Also", "maxConnections": 1 }
-            ]),
-            json!([]),
-        ),
-        _ => return None,
-    };
-    let mut handles = json!({
-        "category": category,
-        "inputs": inputs,
-        "outputs": outputs,
-        "needsRepository": kind == "developer.git",
-    });
-    if kind == "trigger.manual" {
-        handles["repositoryParam"] = json!("repository");
-    }
-    Some(handles)
-}
-
 #[rstest]
 #[case::a_cycle_of_main_edges(
     json!([node("a", "agent.run"), node("b", "agent.run")]),
@@ -213,24 +136,6 @@ fn the_connection_check_refuses_what_the_edge_adds(
     assert_eq!(found, findings);
 }
 
-fn graph(trigger: &Value, nodes: &Value, edges: &Value) -> Value {
-    let nodes = nodes.as_array().expect("the nodes are a list");
-    let node_handles: Map<String, Value> = std::iter::once(trigger)
-        .chain(nodes)
-        .filter_map(|node| {
-            let id = node["id"].as_str().expect("a node has an id");
-            let kind = node["kind"].as_str().expect("a node has a kind");
-            handles_of(kind).map(|handles| (id.to_owned(), handles))
-        })
-        .collect();
-    json!({ "trigger": trigger, "nodes": nodes, "edges": edges, "nodeHandles": node_handles })
-}
-
-fn graph_findings(input: &Value) -> Value {
-    let found = check_workflow_graph_json(&input.to_string()).expect("the input reads");
-    serde_json::from_str(&found).expect("the findings are JSON")
-}
-
 /// Under a trigger whose `Repository` is `None`, the steps that need a repository are marked in
 /// document order; a named `Repository`, disabled steps or a trigger with no `Repository` give no
 /// finding. Mutations: the param's value ignored; a disabled node counted; the node that needs none
@@ -299,4 +204,99 @@ fn a_prototype_member_among_the_node_handles_does_not_read(
     assert!(!does_not_read(input.clone()), "the legitimate graph reads");
     input["nodeHandles"]["__proto__"] = input["nodeHandles"]["a"].clone();
     assert!(does_not_read(input));
+}
+
+fn edge(source: &str, source_handle: &str, target: &str, target_handle: &str) -> Value {
+    json!({
+        "id": format!("{source}-{target}"),
+        "source": source,
+        "sourceHandle": source_handle,
+        "target": target,
+        "targetHandle": target_handle,
+    })
+}
+
+fn main_edge(source: &str, target: &str) -> Value {
+    edge(source, "outputs/main/0", target, "inputs/main/0")
+}
+
+// A second `main` edge joining the same handles, under an id of its own.
+fn repeated_main_edge(source: &str, target: &str) -> Value {
+    let mut repeated = main_edge(source, target);
+    repeated["id"] = json!(format!("{source}-{target}-again"));
+    repeated
+}
+
+// The handles of the kinds the cases place; any other kind is one the catalog does not list. The
+// manual trigger's `Repository` is its `repository` param, the chat trigger has none, and only
+// `developer.git` needs a repository.
+fn handles_of(kind: &str) -> Option<Value> {
+    let main_in = json!({ "type": "main", "id": "inputs/main/0", "label": "In" });
+    let limited_in =
+        json!({ "type": "main", "id": "inputs/main/0", "label": "In", "maxConnections": 1 });
+    let main_out = json!({ "type": "main", "id": "outputs/main/0", "label": "Out" });
+    let (category, inputs, outputs) = match kind {
+        "trigger.manual" | "trigger.chat" => (
+            WorkflowNodeKindCategory::Trigger,
+            json!([]),
+            json!([main_out]),
+        ),
+        "developer.git" => (
+            WorkflowNodeKindCategory::Developer,
+            json!([main_in]),
+            json!([main_out]),
+        ),
+        "agent.run" => (
+            WorkflowNodeKindCategory::Agent,
+            json!([main_in, { "type": "tool", "id": "inputs/tool/0", "label": "Tools" }]),
+            json!([main_out]),
+        ),
+        "developer.mcpTool" => (
+            WorkflowNodeKindCategory::Developer,
+            json!([]),
+            json!([{ "type": "tool", "id": "outputs/tool/0", "label": "Tool" }]),
+        ),
+        "flow.loopItems" => (
+            WorkflowNodeKindCategory::Flow,
+            json!([main_in]),
+            json!([main_out, { "type": "main", "id": "outputs/main/1", "label": "Each" }]),
+        ),
+        "output.notify" => (
+            WorkflowNodeKindCategory::Output,
+            json!([
+                limited_in,
+                { "type": "main", "id": "inputs/main/1", "label": "Also", "maxConnections": 1 }
+            ]),
+            json!([]),
+        ),
+        _ => return None,
+    };
+    let mut handles = json!({
+        "category": category,
+        "inputs": inputs,
+        "outputs": outputs,
+        "needsRepository": kind == "developer.git",
+    });
+    if kind == "trigger.manual" {
+        handles["repositoryParam"] = json!("repository");
+    }
+    Some(handles)
+}
+
+fn graph(trigger: &Value, nodes: &Value, edges: &Value) -> Value {
+    let nodes = nodes.as_array().expect("the nodes are a list");
+    let node_handles: Map<String, Value> = std::iter::once(trigger)
+        .chain(nodes)
+        .filter_map(|node| {
+            let id = node["id"].as_str().expect("a node has an id");
+            let kind = node["kind"].as_str().expect("a node has a kind");
+            handles_of(kind).map(|handles| (id.to_owned(), handles))
+        })
+        .collect();
+    json!({ "trigger": trigger, "nodes": nodes, "edges": edges, "nodeHandles": node_handles })
+}
+
+fn graph_findings(input: &Value) -> Value {
+    let found = check_workflow_graph_json(&input.to_string()).expect("the input reads");
+    serde_json::from_str(&found).expect("the findings are JSON")
 }

@@ -6,8 +6,6 @@
 //! kept, so every part reads only its frames, and one still taking pieces is read whole for each
 //! part. Each part carries the block starts that fall in it.
 
-pub(crate) mod starts_cache;
-
 use std::ops::ControlFlow;
 
 use rusqlite::Connection;
@@ -27,6 +25,8 @@ use crate::transcript::block_cut::{
 };
 use crate::transcript::body::starts_cache::{BlockCutKey, BlockCuts, EndedBlockCut};
 use crate::transcript::window::{TranscriptReadError, read_transcript_head};
+
+pub(crate) mod starts_cache;
 
 /// Why a row's body could not be read.
 #[derive(Debug, thiserror::Error)]

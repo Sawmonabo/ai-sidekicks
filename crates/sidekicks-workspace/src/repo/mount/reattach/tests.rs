@@ -50,12 +50,6 @@ impl RunningHolderLookup for FixedRunAgent {
     }
 }
 
-fn running_holder() -> RunningHolder {
-    RunningHolder::Agent {
-        agent_id: AgentId::new(RUNNING_AGENT_ID).expect("the id is a UUID"),
-    }
-}
-
 /// The re-attach over the execution roots' fixture, whose mount records the repository's common
 /// folder as its anchor.
 struct ReattachFixture {
@@ -157,15 +151,6 @@ impl ReattachFixture {
             self.text("SELECT group_concat(repo_mount_id) FROM workspaces"),
             self.roots.count("SELECT count(*) FROM session_events"),
         )
-    }
-}
-
-fn refusal(error: RepoMountReattachError) -> DomainError {
-    match HandlerError::from(error) {
-        HandlerError::Refused(refusal) => refusal,
-        other @ (HandlerError::Internal(_) | HandlerError::Canceled) => {
-            panic!("the re-attach is refused, not {other:?}")
-        }
     }
 }
 
@@ -456,6 +441,21 @@ async fn a_lost_mount_follows_its_repository_keeping_every_id_and_refuses_anothe
             1
         );
         mount = new_mount;
+    }
+}
+
+fn running_holder() -> RunningHolder {
+    RunningHolder::Agent {
+        agent_id: AgentId::new(RUNNING_AGENT_ID).expect("the id is a UUID"),
+    }
+}
+
+fn refusal(error: RepoMountReattachError) -> DomainError {
+    match HandlerError::from(error) {
+        HandlerError::Refused(refusal) => refusal,
+        other @ (HandlerError::Internal(_) | HandlerError::Canceled) => {
+            panic!("the re-attach is refused, not {other:?}")
+        }
     }
 }
 

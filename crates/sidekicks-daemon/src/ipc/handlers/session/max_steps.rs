@@ -69,36 +69,6 @@ mod tests {
     use super::register_session_max_steps;
     use crate::daemon::schema::schema_parts;
 
-    async fn open_methods(database: &TestDatabase) -> (Arc<DatabaseWriter>, MethodRegistry) {
-        let writer = Arc::new(
-            DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
-                .await
-                .expect("the writer opens"),
-        );
-        let mut builder = MethodRegistryBuilder::new();
-        register_session_max_steps(&mut builder, Arc::clone(&writer))
-            .expect("the method registers");
-        (writer, builder.freeze())
-    }
-
-    async fn update(registry: &MethodRegistry, params: &Value) -> Result<Reply, DispatchError> {
-        registry
-            .dispatch(
-                request(SessionMaxStepsUpdate::DESCRIPTOR.method, Some(params)),
-                context(1),
-            )
-            .await
-    }
-
-    fn stored_rows(database: &TestDatabase) -> i64 {
-        database
-            .reader()
-            .query_row("SELECT COUNT(*) FROM session_console_state", [], |row| {
-                row.get(0)
-            })
-            .expect("the test counts the rows")
-    }
-
     // A bound below one is refused at the received check, and a session the daemon holds no row
     // for is refused `session.notFound`; neither keeps a row. Killed by a write before the
     // session's check, which keeps the unknown session's row.
@@ -168,5 +138,35 @@ mod tests {
             read_session_mode(&reader, &session_id).expect("the mode reads"),
             SessionMode::Plan
         );
+    }
+
+    async fn open_methods(database: &TestDatabase) -> (Arc<DatabaseWriter>, MethodRegistry) {
+        let writer = Arc::new(
+            DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
+                .await
+                .expect("the writer opens"),
+        );
+        let mut builder = MethodRegistryBuilder::new();
+        register_session_max_steps(&mut builder, Arc::clone(&writer))
+            .expect("the method registers");
+        (writer, builder.freeze())
+    }
+
+    async fn update(registry: &MethodRegistry, params: &Value) -> Result<Reply, DispatchError> {
+        registry
+            .dispatch(
+                request(SessionMaxStepsUpdate::DESCRIPTOR.method, Some(params)),
+                context(1),
+            )
+            .await
+    }
+
+    fn stored_rows(database: &TestDatabase) -> i64 {
+        database
+            .reader()
+            .query_row("SELECT COUNT(*) FROM session_console_state", [], |row| {
+                row.get(0)
+            })
+            .expect("the test counts the rows")
     }
 }

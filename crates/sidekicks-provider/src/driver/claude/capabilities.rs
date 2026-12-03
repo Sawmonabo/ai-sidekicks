@@ -36,49 +36,29 @@ pub(crate) const CLAUDE_DEFAULT_MODEL_POINTER: &str = "default";
 /// The suffix Claude Code puts on a model id for that model's 1M-token window.
 const CLAUDE_LARGER_WINDOW_MARK: &str = "[1m]";
 
-/// `model` without the larger-window mark, the id the model is priced and attributed under.
-pub(crate) fn without_larger_window_mark(model: &str) -> &str {
-    model
-        .strip_suffix(CLAUDE_LARGER_WINDOW_MARK)
-        .unwrap_or(model)
-}
-
 /// One catalog model text: an id, a name or an effort.
 type CatalogText = FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>;
 
-/// Whether the driver delivers `flag`; a flag added to the set is a compile error here until it is
-/// decided, and the probe may still withdraw one.
-///
-/// Each is delivered: `--resume` and `--resume-session-at`; a steer is a user message the running
-/// turn reads at its next step, one not yet read taken back with `cancel_async_message`; tool
-/// permission and dialog requests are answered mid-turn; `--mcp-config` servers' tools are called;
-/// each tool call is paired with its result; thinking streams; the model moves mid-session; a run
-/// takes `--json-schema`; resume-at with `--fork-session` rolls back and forks; `/goal` sets and
-/// clears a goal; the daemon's tools reach the model; the session's helper definitions ride
-/// `initialize.agents`; compaction is the provider's own command; the command list is read; and
-/// `initialize` declares the accelerated-output state; `background_tasks` moves a command or a
-/// helper the agent waits on to the background.
-const fn is_claude_flag_declared(flag: DriverCapabilityFlag) -> bool {
-    match flag {
-        DriverCapabilityFlag::Resume
-        | DriverCapabilityFlag::Steer
-        | DriverCapabilityFlag::InteractiveRequests
-        | DriverCapabilityFlag::Mcp
-        | DriverCapabilityFlag::ToolCalls
-        | DriverCapabilityFlag::ReasoningStream
-        | DriverCapabilityFlag::ModelMutation
-        | DriverCapabilityFlag::StructuredOutput
-        | DriverCapabilityFlag::Rollback
-        | DriverCapabilityFlag::SessionFork
-        | DriverCapabilityFlag::SessionGoals
-        | DriverCapabilityFlag::CallbackTools
-        | DriverCapabilityFlag::Subagents
-        | DriverCapabilityFlag::ContextCompaction
-        | DriverCapabilityFlag::ProviderCommands
-        | DriverCapabilityFlag::OutputSpeed
-        | DriverCapabilityFlag::CommandBackground
-        | DriverCapabilityFlag::HelperBackground => true,
-    }
+/// An `initialize` reply's catalog; every other member is left unread.
+#[derive(Deserialize)]
+struct InitializeReply {
+    models: Vec<Box<RawValue>>,
+}
+
+/// One catalog row: the members the picker reads, `supportsFastMode` strictly so an unreadable one
+/// fails the catalog, the rest leniently.
+#[derive(Deserialize)]
+struct CatalogRow {
+    #[serde(default, deserialize_with = "read_lenient")]
+    value: Option<String>,
+    #[serde(rename = "resolvedModel", default, deserialize_with = "read_lenient")]
+    resolved_model: Option<String>,
+    #[serde(rename = "displayName", default, deserialize_with = "read_lenient")]
+    display_name: Option<String>,
+    #[serde(rename = "supportsFastMode", default)]
+    supports_fast_mode: Option<bool>,
+    #[serde(flatten)]
+    effort: ClaudeModelEffort,
 }
 
 /// Reads the capabilities of the build `version` describes: probes that same build through
@@ -129,28 +109,6 @@ pub(crate) fn resolve_claude_model_catalog(
         .collect())
 }
 
-/// An `initialize` reply's catalog; every other member is left unread.
-#[derive(Deserialize)]
-struct InitializeReply {
-    models: Vec<Box<RawValue>>,
-}
-
-/// One catalog row: the members the picker reads, `supportsFastMode` strictly so an unreadable one
-/// fails the catalog, the rest leniently.
-#[derive(Deserialize)]
-struct CatalogRow {
-    #[serde(default, deserialize_with = "read_lenient")]
-    value: Option<String>,
-    #[serde(rename = "resolvedModel", default, deserialize_with = "read_lenient")]
-    resolved_model: Option<String>,
-    #[serde(rename = "displayName", default, deserialize_with = "read_lenient")]
-    display_name: Option<String>,
-    #[serde(rename = "supportsFastMode", default)]
-    supports_fast_mode: Option<bool>,
-    #[serde(flatten)]
-    effort: ClaudeModelEffort,
-}
-
 /// Reads the `models` of one `initialize` reply's JSON text into the picker's models, in the
 /// provider's order, one per resolved model, a row naming the model beating the `default` pointer;
 /// the row of the model the pointer resolves to is marked default, the pointer's own row where no
@@ -198,6 +156,48 @@ pub(crate) fn normalize_claude_model_catalog(
             ..model
         })
         .collect())
+}
+
+/// `model` without the larger-window mark, the id the model is priced and attributed under.
+pub(crate) fn without_larger_window_mark(model: &str) -> &str {
+    model
+        .strip_suffix(CLAUDE_LARGER_WINDOW_MARK)
+        .unwrap_or(model)
+}
+
+/// Whether the driver delivers `flag`; a flag added to the set is a compile error here until it is
+/// decided, and the probe may still withdraw one.
+///
+/// Each is delivered: `--resume` and `--resume-session-at`; a steer is a user message the running
+/// turn reads at its next step, one not yet read taken back with `cancel_async_message`; tool
+/// permission and dialog requests are answered mid-turn; `--mcp-config` servers' tools are called;
+/// each tool call is paired with its result; thinking streams; the model moves mid-session; a run
+/// takes `--json-schema`; resume-at with `--fork-session` rolls back and forks; `/goal` sets and
+/// clears a goal; the daemon's tools reach the model; the session's helper definitions ride
+/// `initialize.agents`; compaction is the provider's own command; the command list is read; and
+/// `initialize` declares the accelerated-output state; `background_tasks` moves a command or a
+/// helper the agent waits on to the background.
+const fn is_claude_flag_declared(flag: DriverCapabilityFlag) -> bool {
+    match flag {
+        DriverCapabilityFlag::Resume
+        | DriverCapabilityFlag::Steer
+        | DriverCapabilityFlag::InteractiveRequests
+        | DriverCapabilityFlag::Mcp
+        | DriverCapabilityFlag::ToolCalls
+        | DriverCapabilityFlag::ReasoningStream
+        | DriverCapabilityFlag::ModelMutation
+        | DriverCapabilityFlag::StructuredOutput
+        | DriverCapabilityFlag::Rollback
+        | DriverCapabilityFlag::SessionFork
+        | DriverCapabilityFlag::SessionGoals
+        | DriverCapabilityFlag::CallbackTools
+        | DriverCapabilityFlag::Subagents
+        | DriverCapabilityFlag::ContextCompaction
+        | DriverCapabilityFlag::ProviderCommands
+        | DriverCapabilityFlag::OutputSpeed
+        | DriverCapabilityFlag::CommandBackground
+        | DriverCapabilityFlag::HelperBackground => true,
+    }
 }
 
 // One catalog row as a model, with whether it is the `default` pointer's row.

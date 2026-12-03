@@ -14,13 +14,6 @@ use super::ChangeFeed;
 /// How often a folder under a root on a network file system is read again for changes.
 pub(super) const NETWORK_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Whether each folder under `root` takes a watch of its own: on a system that watches one folder
-/// at a time, and under a root in `polled_roots`, whose poll reads each folder it holds one level
-/// deep, so a folder the walk filter refuses is never read.
-pub(super) fn arms_each_folder(polled_roots: &[PathBuf], root: &Path) -> bool {
-    !WATCHES_TREES || polled_roots.iter().any(|polled| polled == root)
-}
-
 /// The system's watch, and, made at the first folder that needs it, a poll of each folder under a
 /// root on a network file system; both hand their events to the one feed.
 pub(super) struct RootWatchers<W> {
@@ -95,4 +88,11 @@ impl<W: Watcher> RootWatchers<W> {
             None => Ok(()),
         }
     }
+}
+
+/// Whether each folder under `root` takes a watch of its own: on a system that watches one folder
+/// at a time, and under a root in `polled_roots`, whose poll reads each folder it holds one level
+/// deep, so a folder the walk filter refuses is never read.
+pub(super) fn arms_each_folder(polled_roots: &[PathBuf], root: &Path) -> bool {
+    !WATCHES_TREES || polled_roots.iter().any(|polled| polled == root)
 }

@@ -69,13 +69,10 @@ struct Settings {
     read_mode: ReadMode,
 }
 
-fn variable<T: FromStr>(name: &str, default: T) -> T {
-    match std::env::var(name) {
-        Ok(value) => value
-            .parse()
-            .unwrap_or_else(|_| panic!("{name}={value} does not parse")),
-        Err(_) => default,
-    }
+struct Probe {
+    name: String,
+    query: Option<SearchQuery>,
+    tag_folds: Vec<String>,
 }
 
 impl Settings {
@@ -128,137 +125,6 @@ impl Settings {
             self.read_mode,
         )
     }
-}
-
-// The `uptime` line, or why a platform without it has none; any other failure ends the run.
-fn uptime() -> String {
-    match sidekicks_platforms::uptime_line() {
-        Ok(line) => line,
-        Err(error) if error.kind() == ErrorKind::Unsupported => format!("not read: {error}"),
-        Err(error) => panic!("uptime did not run: {error}"),
-    }
-}
-
-fn report(figure: &str) {
-    println!("{figure} | uptime: {}", uptime());
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "a byte count shown in MiB to one decimal"
-)]
-fn bytes_in_mebibytes(bytes: u64) -> f64 {
-    bytes as f64 / MEBIBYTE
-}
-
-// The process's footprint now and at its peak, in MiB, with the line the `footprint` tool prints
-// for the process, or why a platform without one has none; any other failure ends the run.
-fn footprint() -> String {
-    match sidekicks_platforms::process_footprint() {
-        Ok(footprint) => format!(
-            "footprint {:.1} MiB, peak {:.1} MiB ({})",
-            bytes_in_mebibytes(footprint.current_bytes),
-            bytes_in_mebibytes(footprint.peak_bytes),
-            footprint.tool_line,
-        ),
-        Err(error) if error.kind() == ErrorKind::Unsupported => {
-            format!("footprint not read: {error}")
-        }
-        Err(error) => panic!("the footprint read failed: {error}"),
-    }
-}
-
-// The value `share` of the way up an ascending list, by nearest rank.
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "a rank within a list of a few runs, rounded up from a positive share"
-)]
-fn nearest_rank(sorted: &[f64], share: f64) -> f64 {
-    let index = ((share * sorted.len() as f64).ceil() as usize).saturating_sub(1);
-    sorted[index.min(sorted.len() - 1)]
-}
-
-fn percentiles(mut milliseconds: Vec<f64>) -> String {
-    milliseconds.sort_by(f64::total_cmp);
-    format!(
-        "p50 {:.2} ms, p95 {:.2} ms over {} runs",
-        nearest_rank(&milliseconds, 0.5),
-        nearest_rank(&milliseconds, 0.95),
-        milliseconds.len()
-    )
-}
-
-// Read caches' working sets in MiB: the 95th percentile and the largest.
-fn working_sets(mut mebibytes: Vec<f64>) -> String {
-    mebibytes.sort_by(f64::total_cmp);
-    format!(
-        "p95 {:.1} MiB, worst {:.1} MiB over {} searches",
-        nearest_rank(&mebibytes, 0.95),
-        nearest_rank(&mebibytes, 1.0),
-        mebibytes.len()
-    )
-}
-
-// What a search read through its read cache, in MiB: the bytes the cache holds and the bytes its
-// cap kept out.
-fn read_cache_mebibytes(search: &HeldSearch) -> (f64, f64) {
-    let (held, refused) = search.read_cache_bytes();
-    (
-        bytes_in_mebibytes(held as u64),
-        bytes_in_mebibytes(refused as u64),
-    )
-}
-
-fn elapsed_milliseconds(started: Instant) -> f64 {
-    started.elapsed().as_secs_f64() * 1000.0
-}
-
-fn folder_mebibytes(folder: &Path) -> f64 {
-    let entries = std::fs::read_dir(folder).expect("the folder lists");
-    let bytes: u64 = entries
-        .map(|entry| {
-            entry
-                .expect("an entry reads")
-                .metadata()
-                .expect("its size reads")
-                .len()
-        })
-        .sum();
-    bytes_in_mebibytes(bytes)
-}
-
-fn segment_count(index: &SearchIndex) -> usize {
-    index.current_version().searcher.segment_readers().len()
-}
-
-fn merge_until_done(index: &SearchIndex) {
-    let started = Instant::now();
-    let mut steps = 0;
-    loop {
-        let step = Instant::now();
-        let more = index.merge_segments().expect("a merge step runs");
-        steps += 1;
-        report(&format!(
-            "merge step {steps}: {:.0} ms, {} segments, {}",
-            elapsed_milliseconds(step),
-            segment_count(index),
-            footprint(),
-        ));
-        if !more {
-            break;
-        }
-    }
-    report(&format!(
-        "merged in {steps} steps, {:.1} s",
-        started.elapsed().as_secs_f64()
-    ));
-}
-
-// Keys past every message key of the set, so measurement rows never replace seeded ones.
-fn keys_after_the_set(settings: &Settings, offset: u64) -> u64 {
-    (settings.size.messages as u64 + offset) * 4
 }
 
 #[test]
@@ -357,83 +223,6 @@ fn steady_batches() {
     };
     index.apply(&removed).expect("the steady rows leave");
     index.close().expect("the index closes");
-}
-
-struct Probe {
-    name: String,
-    query: Option<SearchQuery>,
-    tag_folds: Vec<String>,
-}
-
-// A search for `words`, the last of them a prefix, named `name`.
-fn typed(name: &str, words: &[&str]) -> Probe {
-    Probe {
-        name: name.to_string(),
-        query: Some(query(words, true)),
-        tag_folds: Vec::new(),
-    }
-}
-
-fn probes() -> Vec<Probe> {
-    let tagged = |name: &str, words: &[&str]| Probe {
-        name: name.to_string(),
-        query: (!words.is_empty()).then(|| query(words, true)),
-        tag_folds: vec!["billing".to_string()],
-    };
-    let rare = word_at(19_000);
-    vec![
-        typed("l", &["l"]),
-        typed("lo", &["lo"]),
-        typed("nezi", &["nezi"]),
-        typed("lo kalo", &["lo", "kalo"]),
-        typed("nezi lo", &["nezi", "lo"]),
-        typed("a rare word", &[rare.as_str()]),
-        typed("lopek", &["lopek"]),
-        typed("nezin", &["nezin"]),
-        typed("blemi", &["blemi"]),
-        typed("blemido", &["blemido"]),
-        tagged("tag:billing", &[]),
-        tagged("tag:billing nezi", &["nezi"]),
-        tagged("tag:billing lo", &["lo"]),
-        tagged("tag:billing blemido", &["blemido"]),
-    ]
-}
-
-// One search's first page and the page after it, each its sessions and their hits: the held
-// search after them, the two pages' times and how many sessions they showed.
-fn time_pages(index: &SearchIndex, probe: &Probe) -> (HeldSearch, f64, f64, usize) {
-    let started = Instant::now();
-    let mut search = HeldSearch::open(
-        index,
-        probe.query.as_ref(),
-        probe.tag_folds.clone(),
-        DAEMON_FIRST_RANKED,
-    )
-    .expect("the search opens");
-    let first = search
-        .sessions_at(0, PAGE_SESSIONS)
-        .expect("the first page ranks");
-    search.hits_of(&first).expect("the first page's hits read");
-    let first_page = elapsed_milliseconds(started);
-    let started = Instant::now();
-    let next = search
-        .sessions_at(PAGE_SESSIONS, PAGE_SESSIONS)
-        .expect("the next page ranks");
-    search.hits_of(&next).expect("the next page's hits read");
-    let next_page = elapsed_milliseconds(started);
-    (search, first_page, next_page, first.len() + next.len())
-}
-
-// A held search's first two pages again, their hits read through its read cache.
-fn time_pages_again(search: &mut HeldSearch) -> f64 {
-    let started = Instant::now();
-    for from in [0, PAGE_SESSIONS] {
-        let sessions = search
-            .sessions_at(from, PAGE_SESSIONS)
-            .expect("the page ranks");
-        search.hits_of(&sessions).expect("the page's hits read");
-    }
-    elapsed_milliseconds(started)
 }
 
 #[test]
@@ -699,4 +488,215 @@ fn purge_and_merge() {
     merge_until_done(&index);
     time_counts("after merging");
     index.close().expect("the index closes");
+}
+
+fn variable<T: FromStr>(name: &str, default: T) -> T {
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse()
+            .unwrap_or_else(|_| panic!("{name}={value} does not parse")),
+        Err(_) => default,
+    }
+}
+
+// The `uptime` line, or why a platform without it has none; any other failure ends the run.
+fn uptime() -> String {
+    match sidekicks_platforms::uptime_line() {
+        Ok(line) => line,
+        Err(error) if error.kind() == ErrorKind::Unsupported => format!("not read: {error}"),
+        Err(error) => panic!("uptime did not run: {error}"),
+    }
+}
+
+fn report(figure: &str) {
+    println!("{figure} | uptime: {}", uptime());
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a byte count shown in MiB to one decimal"
+)]
+fn bytes_in_mebibytes(bytes: u64) -> f64 {
+    bytes as f64 / MEBIBYTE
+}
+
+// The process's footprint now and at its peak, in MiB, with the line the `footprint` tool prints
+// for the process, or why a platform without one has none; any other failure ends the run.
+fn footprint() -> String {
+    match sidekicks_platforms::process_footprint() {
+        Ok(footprint) => format!(
+            "footprint {:.1} MiB, peak {:.1} MiB ({})",
+            bytes_in_mebibytes(footprint.current_bytes),
+            bytes_in_mebibytes(footprint.peak_bytes),
+            footprint.tool_line,
+        ),
+        Err(error) if error.kind() == ErrorKind::Unsupported => {
+            format!("footprint not read: {error}")
+        }
+        Err(error) => panic!("the footprint read failed: {error}"),
+    }
+}
+
+// The value `share` of the way up an ascending list, by nearest rank.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a rank within a list of a few runs, rounded up from a positive share"
+)]
+fn nearest_rank(sorted: &[f64], share: f64) -> f64 {
+    let index = ((share * sorted.len() as f64).ceil() as usize).saturating_sub(1);
+    sorted[index.min(sorted.len() - 1)]
+}
+
+fn percentiles(mut milliseconds: Vec<f64>) -> String {
+    milliseconds.sort_by(f64::total_cmp);
+    format!(
+        "p50 {:.2} ms, p95 {:.2} ms over {} runs",
+        nearest_rank(&milliseconds, 0.5),
+        nearest_rank(&milliseconds, 0.95),
+        milliseconds.len()
+    )
+}
+
+// Read caches' working sets in MiB: the 95th percentile and the largest.
+fn working_sets(mut mebibytes: Vec<f64>) -> String {
+    mebibytes.sort_by(f64::total_cmp);
+    format!(
+        "p95 {:.1} MiB, worst {:.1} MiB over {} searches",
+        nearest_rank(&mebibytes, 0.95),
+        nearest_rank(&mebibytes, 1.0),
+        mebibytes.len()
+    )
+}
+
+// What a search read through its read cache, in MiB: the bytes the cache holds and the bytes its
+// cap kept out.
+fn read_cache_mebibytes(search: &HeldSearch) -> (f64, f64) {
+    let (held, refused) = search.read_cache_bytes();
+    (
+        bytes_in_mebibytes(held as u64),
+        bytes_in_mebibytes(refused as u64),
+    )
+}
+
+fn elapsed_milliseconds(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1000.0
+}
+
+fn folder_mebibytes(folder: &Path) -> f64 {
+    let entries = std::fs::read_dir(folder).expect("the folder lists");
+    let bytes: u64 = entries
+        .map(|entry| {
+            entry
+                .expect("an entry reads")
+                .metadata()
+                .expect("its size reads")
+                .len()
+        })
+        .sum();
+    bytes_in_mebibytes(bytes)
+}
+
+fn segment_count(index: &SearchIndex) -> usize {
+    index.current_version().searcher.segment_readers().len()
+}
+
+fn merge_until_done(index: &SearchIndex) {
+    let started = Instant::now();
+    let mut steps = 0;
+    loop {
+        let step = Instant::now();
+        let more = index.merge_segments().expect("a merge step runs");
+        steps += 1;
+        report(&format!(
+            "merge step {steps}: {:.0} ms, {} segments, {}",
+            elapsed_milliseconds(step),
+            segment_count(index),
+            footprint(),
+        ));
+        if !more {
+            break;
+        }
+    }
+    report(&format!(
+        "merged in {steps} steps, {:.1} s",
+        started.elapsed().as_secs_f64()
+    ));
+}
+
+// Keys past every message key of the set, so measurement rows never replace seeded ones.
+fn keys_after_the_set(settings: &Settings, offset: u64) -> u64 {
+    (settings.size.messages as u64 + offset) * 4
+}
+
+// A search for `words`, the last of them a prefix, named `name`.
+fn typed(name: &str, words: &[&str]) -> Probe {
+    Probe {
+        name: name.to_string(),
+        query: Some(query(words, true)),
+        tag_folds: Vec::new(),
+    }
+}
+
+fn probes() -> Vec<Probe> {
+    let tagged = |name: &str, words: &[&str]| Probe {
+        name: name.to_string(),
+        query: (!words.is_empty()).then(|| query(words, true)),
+        tag_folds: vec!["billing".to_string()],
+    };
+    let rare = word_at(19_000);
+    vec![
+        typed("l", &["l"]),
+        typed("lo", &["lo"]),
+        typed("nezi", &["nezi"]),
+        typed("lo kalo", &["lo", "kalo"]),
+        typed("nezi lo", &["nezi", "lo"]),
+        typed("a rare word", &[rare.as_str()]),
+        typed("lopek", &["lopek"]),
+        typed("nezin", &["nezin"]),
+        typed("blemi", &["blemi"]),
+        typed("blemido", &["blemido"]),
+        tagged("tag:billing", &[]),
+        tagged("tag:billing nezi", &["nezi"]),
+        tagged("tag:billing lo", &["lo"]),
+        tagged("tag:billing blemido", &["blemido"]),
+    ]
+}
+
+// One search's first page and the page after it, each its sessions and their hits: the held
+// search after them, the two pages' times and how many sessions they showed.
+fn time_pages(index: &SearchIndex, probe: &Probe) -> (HeldSearch, f64, f64, usize) {
+    let started = Instant::now();
+    let mut search = HeldSearch::open(
+        index,
+        probe.query.as_ref(),
+        probe.tag_folds.clone(),
+        DAEMON_FIRST_RANKED,
+    )
+    .expect("the search opens");
+    let first = search
+        .sessions_at(0, PAGE_SESSIONS)
+        .expect("the first page ranks");
+    search.hits_of(&first).expect("the first page's hits read");
+    let first_page = elapsed_milliseconds(started);
+    let started = Instant::now();
+    let next = search
+        .sessions_at(PAGE_SESSIONS, PAGE_SESSIONS)
+        .expect("the next page ranks");
+    search.hits_of(&next).expect("the next page's hits read");
+    let next_page = elapsed_milliseconds(started);
+    (search, first_page, next_page, first.len() + next.len())
+}
+
+// A held search's first two pages again, their hits read through its read cache.
+fn time_pages_again(search: &mut HeldSearch) -> f64 {
+    let started = Instant::now();
+    for from in [0, PAGE_SESSIONS] {
+        let sessions = search
+            .sessions_at(from, PAGE_SESSIONS)
+            .expect("the page ranks");
+        search.hits_of(&sessions).expect("the page's hits read");
+    }
+    elapsed_milliseconds(started)
 }

@@ -7,6 +7,13 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 
+// A repeat of the same pair and kind is one more use: `messaged` counts the messages traded.
+const RECORD_LINK_SQL: &str = "INSERT INTO session_links
+    (source_session_id, target_session_id, kind, use_count, first_at, last_at)
+  VALUES (@sourceSessionId, @targetSessionId, @kind, 1, @occurredAt, @occurredAt)
+  ON CONFLICT (source_session_id, target_session_id, kind)
+  DO UPDATE SET use_count = use_count + 1, last_at = excluded.last_at";
+
 /// One link an event records, from the session that acted to the one it acted on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedSessionLink {
@@ -20,13 +27,6 @@ pub struct RecordedSessionLink {
     /// When the event occurred, in the stored form.
     pub occurred_at: String,
 }
-
-// A repeat of the same pair and kind is one more use: `messaged` counts the messages traded.
-const RECORD_LINK_SQL: &str = "INSERT INTO session_links
-    (source_session_id, target_session_id, kind, use_count, first_at, last_at)
-  VALUES (@sourceSessionId, @targetSessionId, @kind, 1, @occurredAt, @occurredAt)
-  ON CONFLICT (source_session_id, target_session_id, kind)
-  DO UPDATE SET use_count = use_count + 1, last_at = excluded.last_at";
 
 /// The statement an event's producer puts in that event's write to record its link, or count one
 /// more use of it. Once the write commits, the producer asks the related ranking to re-score

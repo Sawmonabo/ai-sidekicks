@@ -38,6 +38,60 @@ struct ResumeHarness {
     _folder: TempDir,
 }
 
+// A resume Codex refuses while it closes the loaded conversation waits for the close and loads the
+// conversation again with the session's settings. Killed by no retry: the refusal fails the resume.
+#[tokio::test]
+async fn a_resume_refused_while_closing_is_sent_again() {
+    let mut harness = ResumeHarness::start(Map::new()).await;
+    let mut resumes = Vec::new();
+    let mut loaded_reads = 0;
+
+    let resumed = harness
+        .resume(Vec::new(), |script, sent| match sent["method"].as_str() {
+            Some("thread/loaded/list") => {
+                loaded_reads += 1;
+                // Loaded at the resume's first read, closed by the read that confirms the close.
+                let loaded = if loaded_reads == 1 {
+                    json!([TEST_THREAD])
+                } else {
+                    json!([])
+                };
+                script.answer(sent, &json!({"data": loaded, "nextCursor": null}));
+            }
+            Some("thread/resume") => {
+                resumes.push(sent.clone());
+                if resumes.len() == 1 {
+                    script.send(&json!({
+                        "jsonrpc": "2.0",
+                        "id": sent["id"],
+                        "error": {
+                            "code": -32600,
+                            "message": format!(
+                                "thread {TEST_THREAD} is closing; retry thread/resume after the \
+                                 thread is closed"
+                            ),
+                        },
+                    }));
+                } else {
+                    script.answer(sent, &resumed_thread(sent, &json!({"type": "idle"})));
+                }
+            }
+            _ => answer_resume_request(script, sent),
+        })
+        .await;
+
+    assert!(
+        matches!(resumed, DriverResumeResult::Resumed { .. }),
+        "the conversation resumes: {resumed:?}"
+    );
+    let [joined, loaded] = resumes.as_slice() else {
+        panic!("the resume is sent twice: {resumes:?}");
+    };
+    // The join of the loaded conversation sends no setting; the load after its close sends them.
+    assert_eq!(sent_settings(joined), Vec::<String>::new());
+    assert!(sent_settings(loaded).contains(&"model".to_owned()));
+}
+
 impl ResumeHarness {
     // A harness whose binding keeps `runtime_metadata`.
     async fn start(runtime_metadata: Map<String, Value>) -> Self {
@@ -172,58 +226,4 @@ fn sent_settings(sent: &Value) -> Vec<String> {
         })
         .map(|(name, _)| name.clone())
         .collect()
-}
-
-// A resume Codex refuses while it closes the loaded conversation waits for the close and loads the
-// conversation again with the session's settings. Killed by no retry: the refusal fails the resume.
-#[tokio::test]
-async fn a_resume_refused_while_closing_is_sent_again() {
-    let mut harness = ResumeHarness::start(Map::new()).await;
-    let mut resumes = Vec::new();
-    let mut loaded_reads = 0;
-
-    let resumed = harness
-        .resume(Vec::new(), |script, sent| match sent["method"].as_str() {
-            Some("thread/loaded/list") => {
-                loaded_reads += 1;
-                // Loaded at the resume's first read, closed by the read that confirms the close.
-                let loaded = if loaded_reads == 1 {
-                    json!([TEST_THREAD])
-                } else {
-                    json!([])
-                };
-                script.answer(sent, &json!({"data": loaded, "nextCursor": null}));
-            }
-            Some("thread/resume") => {
-                resumes.push(sent.clone());
-                if resumes.len() == 1 {
-                    script.send(&json!({
-                        "jsonrpc": "2.0",
-                        "id": sent["id"],
-                        "error": {
-                            "code": -32600,
-                            "message": format!(
-                                "thread {TEST_THREAD} is closing; retry thread/resume after the \
-                                 thread is closed"
-                            ),
-                        },
-                    }));
-                } else {
-                    script.answer(sent, &resumed_thread(sent, &json!({"type": "idle"})));
-                }
-            }
-            _ => answer_resume_request(script, sent),
-        })
-        .await;
-
-    assert!(
-        matches!(resumed, DriverResumeResult::Resumed { .. }),
-        "the conversation resumes: {resumed:?}"
-    );
-    let [joined, loaded] = resumes.as_slice() else {
-        panic!("the resume is sent twice: {resumes:?}");
-    };
-    // The join of the loaded conversation sends no setting; the load after its close sends them.
-    assert_eq!(sent_settings(joined), Vec::<String>::new());
-    assert!(sent_settings(loaded).contains(&"model".to_owned()));
 }

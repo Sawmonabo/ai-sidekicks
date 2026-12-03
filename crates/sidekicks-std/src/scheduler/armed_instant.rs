@@ -28,8 +28,8 @@ pub trait InstantJob: Send + Sync + 'static {
     /// The armed instant the owner keeps.
     fn armed_instant(&self) -> &ArmedInstant;
 
-    /// The work run once the wall clock reaches `instant`, which covers every earlier instant, since
-    /// a fire waiting behind a running one gives way to a later one; a failure is retried a minute
+    /// The work run once the wall clock reaches `instant`, which covers every earlier instant.
+    /// A fire waiting behind a running one gives way to a later one. A failure is retried a minute
     /// later through [`InstantJob::rearm`].
     fn fire(
         self: Arc<Self>,
@@ -87,6 +87,9 @@ struct ArmedJob {
     instant: SystemTime,
     job: ScheduledJobHandle,
 }
+
+// Clears the running mark when the piece of work it is held across panics, which ends the task.
+struct ClearRunningOnPanic<'armed>(&'armed ArmedInstant);
 
 impl ArmedInstant {
     /// Nothing armed on `scheduler` yet; the job and its retry are named `job_name` and
@@ -329,9 +332,6 @@ async fn run_owner_work<Owner: InstantJob>(working: Weak<Owner>) {
         }
     }
 }
-
-// Clears the running mark when the piece of work it is held across panics, which ends the task.
-struct ClearRunningOnPanic<'armed>(&'armed ArmedInstant);
 
 impl Drop for ClearRunningOnPanic<'_> {
     fn drop(&mut self) {

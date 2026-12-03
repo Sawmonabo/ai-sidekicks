@@ -257,26 +257,6 @@ pub enum DenialOverrideError {
     Append(#[from] SessionEventAppendError),
 }
 
-impl From<DenialOverrideError> for HandlerError {
-    /// A refusal answers by its code, the session's refusal of the record among them, and a
-    /// driver's error as a driver error answers; the rest are faults in the daemon.
-    fn from(error: DenialOverrideError) -> Self {
-        match error {
-            DenialOverrideError::Refused(refusal) => Self::Refused(refusal),
-            DenialOverrideError::Append(SessionEventAppendError::Append(
-                EventAppendError::SessionWriteRefused(refusal),
-            )) => Self::Refused(refusal.into()),
-            DenialOverrideError::Driver(driver) => driver.into(),
-            fault @ (DenialOverrideError::Read(_)
-            | DenialOverrideError::Pool(_)
-            | DenialOverrideError::StoredDenial(_)
-            | DenialOverrideError::NoBinding { .. }
-            | DenialOverrideError::Draft(_)
-            | DenialOverrideError::Append(_)) => Self::Internal(Box::new(fault)),
-        }
-    }
-}
-
 /// Records each block a provider's reviewer makes and allows one once on a person's press: the
 /// port the drivers hand their blocks to, and what the `approval.denial.override` handler calls.
 pub struct ReviewerDenials {
@@ -625,6 +605,26 @@ impl ReviewerDenialPort for ReviewerDenials {
             } => sent_to != binding_id,
             HeldPress::Answered { .. } => true,
         });
+    }
+}
+
+impl From<DenialOverrideError> for HandlerError {
+    /// A refusal answers by its code, the session's refusal of the record among them, and a
+    /// driver's error as a driver error answers; the rest are faults in the daemon.
+    fn from(error: DenialOverrideError) -> Self {
+        match error {
+            DenialOverrideError::Refused(refusal) => Self::Refused(refusal),
+            DenialOverrideError::Append(SessionEventAppendError::Append(
+                EventAppendError::SessionWriteRefused(refusal),
+            )) => Self::Refused(refusal.into()),
+            DenialOverrideError::Driver(driver) => driver.into(),
+            fault @ (DenialOverrideError::Read(_)
+            | DenialOverrideError::Pool(_)
+            | DenialOverrideError::StoredDenial(_)
+            | DenialOverrideError::NoBinding { .. }
+            | DenialOverrideError::Draft(_)
+            | DenialOverrideError::Append(_)) => Self::Internal(Box::new(fault)),
+        }
     }
 }
 

@@ -34,110 +34,33 @@ use super::{DriverCalls, Fixture, WAIT, client_key, fixture, recording_driver};
 use crate::error::QueueError;
 use crate::test_items::Form;
 
-fn new_intervention_id() -> InterventionId {
-    InterventionId::new(&mint_uuid_v7().to_string()).expect("a minted UUID is an intervention id")
+// Refuses every write that admits a message, standing in for a disk that fails it, until dropped.
+const REFUSE_ADMISSION_SQL: &str = "CREATE TRIGGER refuse_admission
+   BEFORE UPDATE OF state ON queue_items WHEN NEW.state = 'admitted'
+   BEGIN SELECT RAISE(ABORT, 'the test refuses the admission'); END";
+
+/// The choice a person's interrupt makes for the run's waiting messages.
+const NEXT_TURN: InterruptChoice = InterruptChoice {
+    pending: InterruptPendingChoice::NextTurn,
+    deliver_first: None,
+};
+
+/// Whether the interrupt whose release fails has a row to record that failure on.
+#[derive(Clone, Copy, Debug)]
+enum InterruptRow {
+    /// The interrupt's row was written, so the release records what it left unsettled.
+    Recorded,
+    /// No row was written, so the record of the unsettled release is refused.
+    Unrecorded,
 }
 
-impl Fixture {
-    /// Asks the queue to send `item_id` now on `run_id`, read at version 1, under `key`, and
-    /// answers the id the message's mark records.
-    async fn send_now(
-        &self,
-        run_id: RunId,
-        item_id: QueueItemId,
-        key: &ClientUuid,
-        intervention_id: InterventionId,
-    ) -> InterventionId {
-        let outcome = self
-            .queue
-            .send_now(SendNow {
-                run_id,
-                expected_run_version: SafeInt::new(1).expect("a test version"),
-                item_id,
-                key: key.clone(),
-                intervention_id,
-            })
-            .await
-            .expect("the queue answers");
-        let SendNowOutcome::Sent { intervention_id } = outcome else {
-            panic!("the message is sent now, got {outcome:?}");
-        };
-        intervention_id
-    }
-
-    /// Hands `run_id` what waits for it, as its next hand moment does.
-    async fn hand_waiting(&self, run_id: RunId) {
-        let hold = self.queue.session_lock.hold_session(self.session_id).await;
-        self.queue
-            .delivery
-            .hand_waiting(&hold, run_id)
-            .await
-            .expect("the run is handed what waits for it");
-    }
-
-    /// The id the message's `Send now` mark carries.
-    fn sent_now_mark(&self, item_id: QueueItemId) -> Option<InterventionId> {
-        QueueItemReader::new(&self.database.reader())
-            .get(&item_id)
-            .expect("the test reads the message")
-            .expect("the test's message is stored")
-            .sent_now_id
-    }
-
-    /// The `Send now` recorded under `key` on `run_id`.
-    fn sent_now_record(&self, run_id: RunId, key: &ClientUuid) -> Option<SentNow> {
-        read_sent_now(&self.database.reader(), &run_id, key).expect("the test reads the key")
-    }
-
-    /// The lead messages waiting for `run_id`, in the queue's order.
-    fn waiting_order(&self, run_id: RunId) -> Vec<QueueItemId> {
-        QueueItemReader::new(&self.database.reader())
-            .list_waiting_for_run(&run_id)
-            .expect("the test reads the run's queue")
-            .into_iter()
-            .map(|item| item.id)
-            .collect()
-    }
-
-    /// The session's draft, read back.
-    fn draft_text(&self) -> Option<String> {
-        self.database
-            .reader()
-            .query_row(
-                "SELECT text FROM session_drafts WHERE session_id = ?1",
-                params![self.session_id.text().as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .expect("the test reads the draft")
-    }
-
-    /// Applies an interrupt's return to the draft to `waiting`, as the interrupt does once its run
-    /// ended first.
-    async fn return_to_draft(&self, waiting: Vec<QueueItemRecord>) -> Result<(), QueueError> {
-        let choice = InterruptChoice {
-            pending: InterruptPendingChoice::ReturnToDraft,
-            deliver_first: None,
-        };
-        let hold = self.queue.session_lock.hold_session(self.session_id).await;
-        timeout(
-            WAIT,
-            self.queue.apply_choice_to_waiting(&hold, choice, waiting),
-        )
-        .await
-        .expect("the return answers")
-    }
-
-    /// Queues two messages of words for a run in `run_state`, answering the run and the messages.
-    async fn queue_two_messages(&self, run_state: &str) -> (RunId, Vec<QueueItemRecord>) {
-        let run_id = self.insert_run(run_state).await;
-        let mut waiting = Vec::new();
-        for form in [Form::Words("First"), Form::Words("Second")] {
-            let item_id = self.queue_form(run_id, form).await;
-            waiting.push(self.stored_item(item_id));
-        }
-        (run_id, waiting)
-    }
+/// Where a reorder puts a message `Send now` marked.
+#[derive(Clone, Copy, Debug)]
+enum MarkedPlace {
+    /// First, where it was.
+    KeptFirst,
+    /// After another message.
+    MovedOffFirst,
 }
 
 // `Send now` of B among A, B and C, all three handed, on a run that takes a message now takes
@@ -224,103 +147,6 @@ async fn send_now_sent_again_after_its_hand_failed_hands_the_message_again() {
     assert_eq!(calls.steers(), [handed_in_order, handed_in_order].concat());
 }
 
-impl Fixture {
-    /// Writes a person's applied interrupt of `run_id` and answers its id.
-    fn insert_interrupt(&self, run_id: RunId) -> InterventionId {
-        let intervention_id = new_intervention_id();
-        self.database
-            .reader()
-            .execute(
-                "INSERT INTO interventions (id, target_run_id, type, state, payload,
-                   expected_run_version, client_idempotency_key, created_at)
-                 VALUES (?1, ?2, 'interrupt', 'applied', '{}', 1, ?1, ?3)",
-                params![
-                    intervention_id.text().as_str(),
-                    run_id.text().as_str(),
-                    WireInstant::now().as_str()
-                ],
-            )
-            .expect("the test records the interrupt");
-        intervention_id
-    }
-}
-
-// Refuses every write that admits a message, standing in for a disk that fails it, until dropped.
-const REFUSE_ADMISSION_SQL: &str = "CREATE TRIGGER refuse_admission
-   BEFORE UPDATE OF state ON queue_items WHEN NEW.state = 'admitted'
-   BEGIN SELECT RAISE(ABORT, 'the test refuses the admission'); END";
-
-/// The choice a person's interrupt makes for the run's waiting messages.
-const NEXT_TURN: InterruptChoice = InterruptChoice {
-    pending: InterruptPendingChoice::NextTurn,
-    deliver_first: None,
-};
-
-impl Fixture {
-    /// Starts a queued lead run through the queue's admission, opening with a message queued for
-    /// it, and answers the run's and the opening's ids.
-    async fn start_lead_run(&self) -> (RunId, QueueItemId) {
-        let run_id = self.insert_run("queued").await;
-        let opening = self.queue_message(run_id).await;
-        timeout(WAIT, self.queue.lifecycle.reconcile(self.session_id))
-            .await
-            .expect("the reconcile answers")
-            .expect("the reconcile is heard")
-            .expect("the reconcile starts the queued run");
-        timeout(WAIT, self.queue.stop())
-            .await
-            .expect("the start settles");
-        (run_id, opening)
-    }
-
-    /// Holds `run_id` for the interrupt `intervention_id`, queues a message for it and ends it
-    /// `completed` while held, so its end waits for the interrupt; answers the message's id.
-    async fn end_run_held_for_interrupt(
-        &self,
-        run_id: RunId,
-        intervention_id: InterventionId,
-    ) -> QueueItemId {
-        self.queue
-            .hold_for_interrupt(run_id, intervention_id, NEXT_TURN)
-            .await
-            .expect("the queue holds the run");
-        let waiting = self.queue_message(run_id).await;
-        self.set_run_state(run_id, "completed");
-        self.settle_end(run_id).await;
-        waiting
-    }
-
-    /// The session's run ends an interrupt held back that no interrupt holds any more, read under
-    /// a hold of a lock of the test's own, so no settle of the queue's hold runs first.
-    async fn ends_left_unheld(&self) -> Vec<RunId> {
-        let lock = KeyedLock::new();
-        let hold = lock.acquire(self.session_id).await;
-        self.queue.lifecycle.ends_no_longer_held(&hold)
-    }
-
-    /// Writes or drops the refusal of every write that admits a message.
-    fn refuse_admissions(&self, is_refused: bool) {
-        let sql = if is_refused {
-            REFUSE_ADMISSION_SQL
-        } else {
-            "DROP TRIGGER refuse_admission"
-        };
-        self.database
-            .reader()
-            .execute(sql, [])
-            .expect("the test changes the admission's refusal");
-    }
-}
-
-/// Whether the interrupt whose release fails has a row to record that failure on.
-#[derive(Clone, Copy, Debug)]
-enum InterruptRow {
-    /// The interrupt's row was written, so the release records what it left unsettled.
-    Recorded,
-    /// No row was written, so the record of the unsettled release is refused.
-    Unrecorded,
-}
-
 // A run's end held back for an interrupt whose release fails to settle it, its opening's admission
 // refused, stays held back: once the cause is gone, a later hold of the session settles it, the
 // opening reads admitted into the run, the message left waiting opens a next run alone, the run
@@ -373,15 +199,6 @@ async fn a_run_end_held_for_an_interrupt_settles_at_a_later_hold(#[case] row: In
     assert_eq!(opened.target_run_id, Some(run_id));
     assert!(!fixture.queue.admission.is_admitting(run_id));
     assert_eq!(fixture.ends_left_unheld().await, []);
-}
-
-/// Where a reorder puts a message `Send now` marked.
-#[derive(Clone, Copy, Debug)]
-enum MarkedPlace {
-    /// First, where it was.
-    KeptFirst,
-    /// After another message.
-    MovedOffFirst,
 }
 
 // A reorder after `Send now` is the person's latest order: one that moves the marked message off
@@ -497,4 +314,186 @@ async fn a_late_return_writes_every_outcome_and_the_draft_or_none() {
         assert_eq!(fixture.stored_state(id), RecordedQueueItemState::Queued);
     }
     assert_eq!(fixture.draft_text(), None);
+}
+fn new_intervention_id() -> InterventionId {
+    InterventionId::new(&mint_uuid_v7().to_string()).expect("a minted UUID is an intervention id")
+}
+
+impl Fixture {
+    /// Asks the queue to send `item_id` now on `run_id`, read at version 1, under `key`, and
+    /// answers the id the message's mark records.
+    async fn send_now(
+        &self,
+        run_id: RunId,
+        item_id: QueueItemId,
+        key: &ClientUuid,
+        intervention_id: InterventionId,
+    ) -> InterventionId {
+        let outcome = self
+            .queue
+            .send_now(SendNow {
+                run_id,
+                expected_run_version: SafeInt::new(1).expect("a test version"),
+                item_id,
+                key: key.clone(),
+                intervention_id,
+            })
+            .await
+            .expect("the queue answers");
+        let SendNowOutcome::Sent { intervention_id } = outcome else {
+            panic!("the message is sent now, got {outcome:?}");
+        };
+        intervention_id
+    }
+
+    /// Hands `run_id` what waits for it, as its next hand moment does.
+    async fn hand_waiting(&self, run_id: RunId) {
+        let hold = self.queue.session_lock.hold_session(self.session_id).await;
+        self.queue
+            .delivery
+            .hand_waiting(&hold, run_id)
+            .await
+            .expect("the run is handed what waits for it");
+    }
+
+    /// The id the message's `Send now` mark carries.
+    fn sent_now_mark(&self, item_id: QueueItemId) -> Option<InterventionId> {
+        QueueItemReader::new(&self.database.reader())
+            .get(&item_id)
+            .expect("the test reads the message")
+            .expect("the test's message is stored")
+            .sent_now_id
+    }
+
+    /// The `Send now` recorded under `key` on `run_id`.
+    fn sent_now_record(&self, run_id: RunId, key: &ClientUuid) -> Option<SentNow> {
+        read_sent_now(&self.database.reader(), &run_id, key).expect("the test reads the key")
+    }
+
+    /// The lead messages waiting for `run_id`, in the queue's order.
+    fn waiting_order(&self, run_id: RunId) -> Vec<QueueItemId> {
+        QueueItemReader::new(&self.database.reader())
+            .list_waiting_for_run(&run_id)
+            .expect("the test reads the run's queue")
+            .into_iter()
+            .map(|item| item.id)
+            .collect()
+    }
+
+    /// The session's draft, read back.
+    fn draft_text(&self) -> Option<String> {
+        self.database
+            .reader()
+            .query_row(
+                "SELECT text FROM session_drafts WHERE session_id = ?1",
+                params![self.session_id.text().as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("the test reads the draft")
+    }
+
+    /// Applies an interrupt's return to the draft to `waiting`, as the interrupt does once its run
+    /// ended first.
+    async fn return_to_draft(&self, waiting: Vec<QueueItemRecord>) -> Result<(), QueueError> {
+        let choice = InterruptChoice {
+            pending: InterruptPendingChoice::ReturnToDraft,
+            deliver_first: None,
+        };
+        let hold = self.queue.session_lock.hold_session(self.session_id).await;
+        timeout(
+            WAIT,
+            self.queue.apply_choice_to_waiting(&hold, choice, waiting),
+        )
+        .await
+        .expect("the return answers")
+    }
+
+    /// Queues two messages of words for a run in `run_state`, answering the run and the messages.
+    async fn queue_two_messages(&self, run_state: &str) -> (RunId, Vec<QueueItemRecord>) {
+        let run_id = self.insert_run(run_state).await;
+        let mut waiting = Vec::new();
+        for form in [Form::Words("First"), Form::Words("Second")] {
+            let item_id = self.queue_form(run_id, form).await;
+            waiting.push(self.stored_item(item_id));
+        }
+        (run_id, waiting)
+    }
+}
+
+impl Fixture {
+    /// Writes a person's applied interrupt of `run_id` and answers its id.
+    fn insert_interrupt(&self, run_id: RunId) -> InterventionId {
+        let intervention_id = new_intervention_id();
+        self.database
+            .reader()
+            .execute(
+                "INSERT INTO interventions (id, target_run_id, type, state, payload,
+                   expected_run_version, client_idempotency_key, created_at)
+                 VALUES (?1, ?2, 'interrupt', 'applied', '{}', 1, ?1, ?3)",
+                params![
+                    intervention_id.text().as_str(),
+                    run_id.text().as_str(),
+                    WireInstant::now().as_str()
+                ],
+            )
+            .expect("the test records the interrupt");
+        intervention_id
+    }
+}
+
+impl Fixture {
+    /// Starts a queued lead run through the queue's admission, opening with a message queued for
+    /// it, and answers the run's and the opening's ids.
+    async fn start_lead_run(&self) -> (RunId, QueueItemId) {
+        let run_id = self.insert_run("queued").await;
+        let opening = self.queue_message(run_id).await;
+        timeout(WAIT, self.queue.lifecycle.reconcile(self.session_id))
+            .await
+            .expect("the reconcile answers")
+            .expect("the reconcile is heard")
+            .expect("the reconcile starts the queued run");
+        timeout(WAIT, self.queue.stop())
+            .await
+            .expect("the start settles");
+        (run_id, opening)
+    }
+
+    /// Holds `run_id` for the interrupt `intervention_id`, queues a message for it and ends it
+    /// `completed` while held, so its end waits for the interrupt; answers the message's id.
+    async fn end_run_held_for_interrupt(
+        &self,
+        run_id: RunId,
+        intervention_id: InterventionId,
+    ) -> QueueItemId {
+        self.queue
+            .hold_for_interrupt(run_id, intervention_id, NEXT_TURN)
+            .await
+            .expect("the queue holds the run");
+        let waiting = self.queue_message(run_id).await;
+        self.set_run_state(run_id, "completed");
+        self.settle_end(run_id).await;
+        waiting
+    }
+
+    /// The session's run ends an interrupt held back that no interrupt holds any more, read under
+    /// a hold of a lock of the test's own, so no settle of the queue's hold runs first.
+    async fn ends_left_unheld(&self) -> Vec<RunId> {
+        let lock = KeyedLock::new();
+        let hold = lock.acquire(self.session_id).await;
+        self.queue.lifecycle.ends_no_longer_held(&hold)
+    }
+
+    /// Writes or drops the refusal of every write that admits a message.
+    fn refuse_admissions(&self, is_refused: bool) {
+        let sql = if is_refused {
+            REFUSE_ADMISSION_SQL
+        } else {
+            "DROP TRIGGER refuse_admission"
+        };
+        self.database
+            .reader()
+            .execute(sql, [])
+            .expect("the test changes the admission's refusal");
+    }
 }

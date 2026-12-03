@@ -68,6 +68,8 @@ use crate::port::usage_sink::UsageSink;
 mod figures;
 mod ladder;
 mod schedule;
+#[cfg(test)]
+mod test_fixture;
 mod token_read;
 mod window_start;
 pub mod window_store;
@@ -194,27 +196,6 @@ pub enum ProviderAccountObserverError {
     WindowsNotRecorded(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
-impl From<ProviderAccountObserverError> for HandlerError {
-    /// An account not registered or whose home cannot be used refuses as the registry and the
-    /// folders' read answer it, and a pasted token as its custody does; every other failure is
-    /// the daemon's own.
-    fn from(error: ProviderAccountObserverError) -> Self {
-        match error {
-            ProviderAccountObserverError::Registry(failure) => failure.into(),
-            ProviderAccountObserverError::Folders(failure) => DriverError::from(failure).into(),
-            ProviderAccountObserverError::Token(failure) => failure.into(),
-            error @ (ProviderAccountObserverError::ProviderUnobserved
-            | ProviderAccountObserverError::ReadFailed(_)
-            | ProviderAccountObserverError::WindowStartFailed(_)
-            | ProviderAccountObserverError::ReadEnded(_)
-            | ProviderAccountObserverError::Schedule(_)
-            | ProviderAccountObserverError::WindowsNotRecorded(_)) => {
-                Self::Internal(Box::new(error))
-            }
-        }
-    }
-}
-
 // Who asked for a read: it decides the opt-out, the minute's floor and the stored writer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadAsker {
@@ -222,15 +203,6 @@ enum ReadAsker {
     TurnEnd,
     Dictation,
     CheckNow,
-}
-
-impl ReadAsker {
-    fn writer(self) -> HealthObserver {
-        match self {
-            Self::CheckNow => HealthObserver::Probe,
-            Self::Cadence | Self::TurnEnd | Self::Dictation => HealthObserver::Background,
-        }
-    }
 }
 
 // What the observer remembers of an account between reads.
@@ -279,6 +251,15 @@ struct ObserverShared {
     window_timers: WindowStartTimers,
     window_wakes: WindowStartWakes,
     wake_watch: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// What a metered turn's end and a run's end are handed to; the background observer takes them,
+/// each inside a tokio runtime.
+pub trait AccountTurnObserver {
+    /// A turn metered on `provider_account_id`'s account ended.
+    fn turn_ended(&self, provider_account_id: ProviderAccountId);
+    /// A run ended on some account.
+    fn turn_closed(&self);
 }
 
 impl ProviderAccountObserver {
@@ -428,15 +409,6 @@ impl ProviderAccountObserver {
     }
 }
 
-/// What a metered turn's end and a run's end are handed to; the background observer takes them,
-/// each inside a tokio runtime.
-pub trait AccountTurnObserver {
-    /// A turn metered on `provider_account_id`'s account ended.
-    fn turn_ended(&self, provider_account_id: ProviderAccountId);
-    /// A run ended on some account.
-    fn turn_closed(&self);
-}
-
 impl AccountTurnObserver for ProviderAccountObserver {
     /// Where the account's provider reads at a turn's end, the account is read in a task of its
     /// own, and its interval starts again from that read once the read answers figures; a read
@@ -471,6 +443,36 @@ impl SignedInAccountWatcher for ProviderAccountObserver {
                 error = &error as &(dyn std::error::Error + 'static),
                 "a signed-in account is not observed"
             );
+        }
+    }
+}
+
+impl ReadAsker {
+    fn writer(self) -> HealthObserver {
+        match self {
+            Self::CheckNow => HealthObserver::Probe,
+            Self::Cadence | Self::TurnEnd | Self::Dictation => HealthObserver::Background,
+        }
+    }
+}
+
+impl From<ProviderAccountObserverError> for HandlerError {
+    /// An account not registered or whose home cannot be used refuses as the registry and the
+    /// folders' read answer it, and a pasted token as its custody does; every other failure is
+    /// the daemon's own.
+    fn from(error: ProviderAccountObserverError) -> Self {
+        match error {
+            ProviderAccountObserverError::Registry(failure) => failure.into(),
+            ProviderAccountObserverError::Folders(failure) => DriverError::from(failure).into(),
+            ProviderAccountObserverError::Token(failure) => failure.into(),
+            error @ (ProviderAccountObserverError::ProviderUnobserved
+            | ProviderAccountObserverError::ReadFailed(_)
+            | ProviderAccountObserverError::WindowStartFailed(_)
+            | ProviderAccountObserverError::ReadEnded(_)
+            | ProviderAccountObserverError::Schedule(_)
+            | ProviderAccountObserverError::WindowsNotRecorded(_)) => {
+                Self::Internal(Box::new(error))
+            }
         }
     }
 }
@@ -764,7 +766,5 @@ fn log_read_failure(error: &ProviderAccountObserverError) {
     );
 }
 
-#[cfg(test)]
-mod test_fixture;
 #[cfg(test)]
 mod tests;

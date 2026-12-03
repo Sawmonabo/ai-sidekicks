@@ -92,21 +92,6 @@ pub enum BranchListError {
     Name(#[source] TextError),
 }
 
-impl From<BranchListError> for HandlerError {
-    /// A mount that is not attached refuses the call; every other failure is a fault.
-    fn from(error: BranchListError) -> Self {
-        match error {
-            BranchListError::Refused(refusal) => Self::Refused(DomainError::from(refusal)),
-            other @ (BranchListError::Pool(_)
-            | BranchListError::Database(_)
-            | BranchListError::Git(_)
-            | BranchListError::Folder(_)
-            | BranchListError::NoDefaultBranch
-            | BranchListError::Name(_)) => Self::Internal(Box::new(other)),
-        }
-    }
-}
-
 // What the rows say about the mount's branches.
 struct BranchListRows {
     repository_root: PathBuf,
@@ -195,6 +180,21 @@ impl BranchListReader {
             branches: entries,
             counts_as_of: rows.counts_as_of,
         })
+    }
+}
+
+impl From<BranchListError> for HandlerError {
+    /// A mount that is not attached refuses the call; every other failure is a fault.
+    fn from(error: BranchListError) -> Self {
+        match error {
+            BranchListError::Refused(refusal) => Self::Refused(DomainError::from(refusal)),
+            other @ (BranchListError::Pool(_)
+            | BranchListError::Database(_)
+            | BranchListError::Git(_)
+            | BranchListError::Folder(_)
+            | BranchListError::NoDefaultBranch
+            | BranchListError::Name(_)) => Self::Internal(Box::new(other)),
+        }
     }
 }
 

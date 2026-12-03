@@ -68,6 +68,40 @@ enum CodexProcessIdentity {
     },
 }
 
+/// Stops Codex's managed daemon on `codex_home`: each pid file found, of either pair, whose
+/// process is still the one it records. `control_socket` is the home's control socket, over which
+/// Windows' shutdown request goes. Answers whether any process was stopped; fails with the first
+/// stop that failed, once every one ran.
+pub(crate) async fn stop_codex_managed_daemon(
+    codex_home: &Path,
+    control_socket: &Path,
+    _start_lock: &CodexStartLock,
+) -> io::Result<bool> {
+    let folder = codex_daemon_state_folder(codex_home);
+    let mut outcome = Ok(false);
+    for (server, updater) in CODEX_PID_FILE_PAIRS {
+        for (file_name, role) in [
+            (server, ManagedProcessRole::Server),
+            (updater, ManagedProcessRole::Updater),
+        ] {
+            match stop_recorded_process(&folder.join(file_name), role, control_socket).await {
+                Ok(is_stopped) => {
+                    outcome = outcome.map(|was_stopped| was_stopped || is_stopped);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        pid_file = file_name,
+                        "a process of Codex's managed daemon could not be stopped"
+                    );
+                    outcome = outcome.and(Err(error));
+                }
+            }
+        }
+    }
+    outcome
+}
+
 impl CodexPidRecord {
     // Whether the running process `running`, whose system mark is `running_mark`, is the one this
     // record names: its boot, where the record keeps one, its start as the system writes it, and
@@ -107,40 +141,6 @@ fn macos_start(start_seconds: u64, start_microseconds: u64) -> String {
         .saturating_mul(1_000_000)
         .saturating_add(start_microseconds)
         .to_string()
-}
-
-/// Stops Codex's managed daemon on `codex_home`: each pid file found, of either pair, whose
-/// process is still the one it records. `control_socket` is the home's control socket, over which
-/// Windows' shutdown request goes. Answers whether any process was stopped; fails with the first
-/// stop that failed, once every one ran.
-pub(crate) async fn stop_codex_managed_daemon(
-    codex_home: &Path,
-    control_socket: &Path,
-    _start_lock: &CodexStartLock,
-) -> io::Result<bool> {
-    let folder = codex_daemon_state_folder(codex_home);
-    let mut outcome = Ok(false);
-    for (server, updater) in CODEX_PID_FILE_PAIRS {
-        for (file_name, role) in [
-            (server, ManagedProcessRole::Server),
-            (updater, ManagedProcessRole::Updater),
-        ] {
-            match stop_recorded_process(&folder.join(file_name), role, control_socket).await {
-                Ok(is_stopped) => {
-                    outcome = outcome.map(|was_stopped| was_stopped || is_stopped);
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        error = &error as &(dyn std::error::Error + 'static),
-                        pid_file = file_name,
-                        "a process of Codex's managed daemon could not be stopped"
-                    );
-                    outcome = outcome.and(Err(error));
-                }
-            }
-        }
-    }
-    outcome
 }
 
 // Stops the process `pid_file` records, when the file is there and its process still runs as

@@ -41,17 +41,6 @@ pub(crate) struct CodexTurnErrorReading {
     pub(crate) error_kind: Option<String>,
 }
 
-/// Codex's typed reason for an error: a string arm, the object arm's one key, or `None`.
-pub(crate) fn read_codex_error_kind(error: Option<&Value>) -> Option<String> {
-    match error?.get("codexErrorInfo")? {
-        Value::String(kind) => Some(kind.clone()),
-        Value::Object(info) if info.len() == 1 => info.keys().next().cloned(),
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
-            None
-        }
-    }
-}
-
 /// A helper-spawning tool call in flight on a thread, with the run that made it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexSpawnCall {
@@ -207,6 +196,17 @@ pub(crate) struct CodexDeliveryMemory {
     pub(crate) streamed_text: StreamedText,
     /// What each streamed item's pieces go out as, by item id.
     pub(crate) streamed_prose_by_item_id: HashMap<String, CodexStreamedProse>,
+}
+
+/// Codex's typed reason for an error: a string arm, the object arm's one key, or `None`.
+pub(crate) fn read_codex_error_kind(error: Option<&Value>) -> Option<String> {
+    match error?.get("codexErrorInfo")? {
+        Value::String(kind) => Some(kind.clone()),
+        Value::Object(info) if info.len() == 1 => info.keys().next().cloned(),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
+            None
+        }
+    }
 }
 
 impl CodexDeliveryMemory {

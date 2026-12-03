@@ -44,13 +44,6 @@ pub(crate) struct MachineSettingsMethodsDeps {
     pub(crate) find_branch_pattern_refusal: FindBranchPatternRefusal,
 }
 
-impl From<MachineSettingsFileError> for HandlerError {
-    /// A file the daemon cannot read or write is a fault in the daemon.
-    fn from(error: MachineSettingsFileError) -> Self {
-        Self::Internal(Box::new(error))
-    }
-}
-
 /// Registers `machine.settings.read`, `machine.settings.update` and `machine.settings.subscribe`.
 /// An update with a refused environment row or branch-name pattern, or a clone folder that names
 /// no complete location, is refused before anything is written. Fails the start when a method is
@@ -129,6 +122,13 @@ pub(crate) fn register_machine_settings_methods(
             .boxed()
         },
     )
+}
+
+impl From<MachineSettingsFileError> for HandlerError {
+    /// A file the daemon cannot read or write is a fault in the daemon.
+    fn from(error: MachineSettingsFileError) -> Self {
+        Self::Internal(Box::new(error))
+    }
 }
 
 // Refuses a clone folder as a clone start refuses its own: one in a WSL distribution, which this

@@ -8,8 +8,6 @@
 //! waits on a shell. Where the system has none, the daemon's own environment is the base. Either
 //! way, a host app's own session id is left out, so no process the daemon starts names its session.
 
-pub(crate) mod printing;
-
 use std::path::Path;
 use std::time::Duration;
 
@@ -25,6 +23,8 @@ use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon::login_shell_environment::printing::{CaptureMarkers, ENVIRONMENT_MODE};
+
+pub(crate) mod printing;
 
 /// How long the login shell may take before the start goes on without it.
 pub(crate) const LOGIN_SHELL_DEADLINE: Duration = Duration::from_secs(5);
@@ -51,6 +51,29 @@ const LEFT_OUT_NAMES: [&str; 4] = ["SHLVL", "PWD", "OLDPWD", RESOLVING_ENVIRONME
 
 // The random bytes in each marker, fresh at every start, so no startup file prints one by chance.
 const MARKER_RANDOM_BYTES: usize = 16;
+
+/// What one run of the login shell gave.
+#[derive(Debug, PartialEq, Eq)]
+enum CaptureOutcome {
+    /// The pairs it printed between the markers.
+    Captured(Vec<(String, String)>),
+    /// Why it gave none, finishing the sentence "The login shell …".
+    Failed(String),
+}
+
+// How the login shell is started for one capture: under its login name or not, and its arguments.
+struct CaptureLaunch {
+    is_named_as_login: bool,
+    arguments: Vec<String>,
+}
+
+// What a login gives before any profile runs.
+struct DefaultEnvironment {
+    home_folder: String,
+    shell: Option<String>,
+    account_name: String,
+    temporary_folder: Option<String>,
+}
 
 /// Captures the base environment of every provider's process as name-value pairs, unless `stop`
 /// is canceled first. Never fails for a shell that fails, stalls, prints no markers or is
@@ -139,15 +162,6 @@ async fn capture_login_shell_environment(
         "The login shell {reason}, so providers start with the account's default environment."
     );
     account.pairs()
-}
-
-/// What one run of the login shell gave.
-#[derive(Debug, PartialEq, Eq)]
-enum CaptureOutcome {
-    /// The pairs it printed between the markers.
-    Captured(Vec<(String, String)>),
-    /// Why it gave none, finishing the sentence "The login shell …".
-    Failed(String),
 }
 
 async fn run_login_shell(
@@ -242,12 +256,6 @@ async fn run_capture(
         );
     }
     outcome
-}
-
-// How the login shell is started for one capture: under its login name or not, and its arguments.
-struct CaptureLaunch {
-    is_named_as_login: bool,
-    arguments: Vec<String>,
 }
 
 // The arguments each shell takes to run `program`'s `environment` mode for `token` as a login and
@@ -461,14 +469,6 @@ fn leave_out_windows_drives(mut pairs: Vec<(String, String)>) -> Vec<(String, St
         }
     }
     pairs
-}
-
-// What a login gives before any profile runs.
-struct DefaultEnvironment {
-    home_folder: String,
-    shell: Option<String>,
-    account_name: String,
-    temporary_folder: Option<String>,
 }
 
 impl DefaultEnvironment {

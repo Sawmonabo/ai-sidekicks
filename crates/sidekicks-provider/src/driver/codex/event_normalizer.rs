@@ -73,6 +73,44 @@ pub(crate) const CODEX_THREAD_SETTINGS_UPDATED_METHOD: &str = "thread/settings/u
 pub(crate) const CODEX_MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD: &str =
     "mcpServer/startupStatus/updated";
 
+const CONNECTION: ThreadFrameFamilyClass = ThreadFrameFamilyClass::Connection;
+const LIFECYCLE: ThreadFrameFamilyClass = ThreadFrameFamilyClass::Thread {
+    capability: ThreadScopedFrameCapability::Lifecycle,
+};
+const CONTENT: ThreadFrameFamilyClass = ThreadFrameFamilyClass::Thread {
+    capability: ThreadScopedFrameCapability::Content,
+};
+const USAGE: ThreadFrameFamilyClass = ThreadFrameFamilyClass::Thread {
+    capability: ThreadScopedFrameCapability::Usage,
+};
+const ASK: ThreadFrameFamilyClass = ThreadFrameFamilyClass::Thread {
+    capability: ThreadScopedFrameCapability::InteractiveRequest,
+};
+
+const VOICE_CALL_READING: &str = "a voice call's frames, routed by thread to that session's call";
+const STREAMED_PROSE_READING: &str = "the item's prose, streamed as stored pieces of its message";
+const AUTH_RECOVERY_READING: &str = "Codex recovering its own sign-in, written to the daemon's log";
+
+// Each method by its text, built once; the key is untrusted text from the service.
+static CODEX_INBOUND_METHOD_BY_TEXT: LazyLock<HashMap<&'static str, CodexInboundMethod>> =
+    LazyLock::new(|| {
+        CodexInboundMethod::VARIANTS
+            .iter()
+            .map(|inbound_method| (inbound_method.method(), *inbound_method))
+            .collect()
+    });
+
+/// Every notification the service is asked never to send, sent as `optOutNotificationMethods` at
+/// `initialize`: the service schema's notifications, in its order, less every one the table reads.
+pub(crate) static CODEX_OPT_OUT_NOTIFICATION_METHODS: LazyLock<Vec<&'static str>> =
+    LazyLock::new(|| {
+        SERVER_NOTIFICATION_METHODS
+            .iter()
+            .copied()
+            .filter(|method| !is_read_notification(method))
+            .collect()
+    });
+
 /// Which root a frame arrives on: a server request must be answered, a notification is not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CodexFrameRoot {
@@ -100,24 +138,6 @@ struct CodexFrameRow {
     family: ThreadFrameFamilyClass,
     reading: CodexFrameReading,
 }
-
-const CONNECTION: ThreadFrameFamilyClass = ThreadFrameFamilyClass::Connection;
-const LIFECYCLE: ThreadFrameFamilyClass = ThreadFrameFamilyClass::Thread {
-    capability: ThreadScopedFrameCapability::Lifecycle,
-};
-const CONTENT: ThreadFrameFamilyClass = ThreadFrameFamilyClass::Thread {
-    capability: ThreadScopedFrameCapability::Content,
-};
-const USAGE: ThreadFrameFamilyClass = ThreadFrameFamilyClass::Thread {
-    capability: ThreadScopedFrameCapability::Usage,
-};
-const ASK: ThreadFrameFamilyClass = ThreadFrameFamilyClass::Thread {
-    capability: ThreadScopedFrameCapability::InteractiveRequest,
-};
-
-const VOICE_CALL_READING: &str = "a voice call's frames, routed by thread to that session's call";
-const STREAMED_PROSE_READING: &str = "the item's prose, streamed as stored pieces of its message";
-const AUTH_RECOVERY_READING: &str = "Codex recovering its own sign-in, written to the daemon's log";
 
 /// Every method the daemon reads from the Codex service, one variant each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, VariantArray)]
@@ -182,14 +202,52 @@ pub(crate) enum CodexInboundMethod {
     ItemCommandExecutionOutputDelta,
 }
 
-// Each method by its text, built once; the key is untrusted text from the service.
-static CODEX_INBOUND_METHOD_BY_TEXT: LazyLock<HashMap<&'static str, CodexInboundMethod>> =
-    LazyLock::new(|| {
-        CodexInboundMethod::VARIANTS
-            .iter()
-            .map(|inbound_method| (inbound_method.method(), *inbound_method))
-            .collect()
-    });
+/// A frame that becomes one session event. `normalized_kind` is `None` for an event no
+/// normalized kind names (a goal's change, Codex's own reviewer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodexEventEmission {
+    /// The root the frame arrived on.
+    pub(crate) root: CodexFrameRoot,
+    /// The event's category, its type's own.
+    pub(crate) category: EventCategory,
+    /// The event's type.
+    pub(crate) event_type: SessionEventType,
+    /// The normalized kind the row names, if any.
+    pub(crate) normalized_kind: Option<NormalizedEventKind>,
+}
+
+/// A frame the driver reads for its own state or the daemon's log, which becomes no event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodexReadFrameDisposition {
+    /// The root the frame arrived on.
+    pub(crate) root: CodexFrameRoot,
+    /// What reads it.
+    pub(crate) reason: &'static str,
+}
+
+/// A frame's event, its reading, or the diagnostic it was routed to.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CodexFrameEmissionRoute {
+    /// The frame becomes an event.
+    Emit(CodexEventEmission),
+    /// The frame is read and becomes no event.
+    Read(CodexReadFrameDisposition),
+    /// The frame went to the diagnostic branch, which logged this record unless its method was
+    /// already reported on the connection.
+    Diagnostic(DriverDiagnosticRecord),
+}
+
+// The one member of an elicitation's params the approval check reads.
+#[derive(Deserialize)]
+struct ElicitationParams {
+    #[serde(rename = "_meta")]
+    meta: Option<ElicitationMeta>,
+}
+
+#[derive(Deserialize)]
+struct ElicitationMeta {
+    codex_approval_kind: Option<String>,
+}
 
 impl CodexInboundMethod {
     fn from_method(method: &str) -> Option<Self> {
@@ -439,59 +497,6 @@ const fn notification(family: ThreadFrameFamilyClass, reading: CodexFrameReading
     }
 }
 
-/// Every notification the service is asked never to send, sent as `optOutNotificationMethods` at
-/// `initialize`: the service schema's notifications, in its order, less every one the table reads.
-pub(crate) static CODEX_OPT_OUT_NOTIFICATION_METHODS: LazyLock<Vec<&'static str>> =
-    LazyLock::new(|| {
-        SERVER_NOTIFICATION_METHODS
-            .iter()
-            .copied()
-            .filter(|method| !is_read_notification(method))
-            .collect()
-    });
-
-// Whether the table holds `method` as a notification it reads.
-fn is_read_notification(method: &str) -> bool {
-    CodexInboundMethod::from_method(method).is_some_and(|inbound_method| {
-        inbound_method.row().root == CodexFrameRoot::ServerNotification
-    })
-}
-
-/// A frame that becomes one session event. `normalized_kind` is `None` for an event no
-/// normalized kind names (a goal's change, Codex's own reviewer).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CodexEventEmission {
-    /// The root the frame arrived on.
-    pub(crate) root: CodexFrameRoot,
-    /// The event's category, its type's own.
-    pub(crate) category: EventCategory,
-    /// The event's type.
-    pub(crate) event_type: SessionEventType,
-    /// The normalized kind the row names, if any.
-    pub(crate) normalized_kind: Option<NormalizedEventKind>,
-}
-
-/// A frame the driver reads for its own state or the daemon's log, which becomes no event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CodexReadFrameDisposition {
-    /// The root the frame arrived on.
-    pub(crate) root: CodexFrameRoot,
-    /// What reads it.
-    pub(crate) reason: &'static str,
-}
-
-/// A frame's event, its reading, or the diagnostic it was routed to.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum CodexFrameEmissionRoute {
-    /// The frame becomes an event.
-    Emit(CodexEventEmission),
-    /// The frame is read and becomes no event.
-    Read(CodexReadFrameDisposition),
-    /// The frame went to the diagnostic branch, which logged this record unless its method was
-    /// already reported on the connection.
-    Diagnostic(DriverDiagnosticRecord),
-}
-
 /// The driver core's entry point onto the table for the frame whose method is `method`, for the
 /// account `provider_account_id` names, `None` on a service no account owns. Never fails: a
 /// method outside the table, or an opted-out notification that arrived anyway, is routed to a
@@ -559,21 +564,16 @@ pub(crate) fn classify_codex_frame_family_for_routing(method: &str) -> ThreadFra
     })
 }
 
+// Whether the table holds `method` as a notification it reads.
+fn is_read_notification(method: &str) -> bool {
+    CodexInboundMethod::from_method(method).is_some_and(|inbound_method| {
+        inbound_method.row().root == CodexFrameRoot::ServerNotification
+    })
+}
+
 /// The value Codex puts in an elicitation's `_meta.codex_approval_kind` when the elicitation is its
 /// own approval of a tool-server call rather than the server's question.
 const CODEX_TOOL_CALL_APPROVAL_KIND: &str = "mcp_tool_call";
-
-// The one member of an elicitation's params the approval check reads.
-#[derive(Deserialize)]
-struct ElicitationParams {
-    #[serde(rename = "_meta")]
-    meta: Option<ElicitationMeta>,
-}
-
-#[derive(Deserialize)]
-struct ElicitationMeta {
-    codex_approval_kind: Option<String>,
-}
 
 /// Whether an elicitation, its params given as the service sent their JSON text, is Codex's own
 /// approval of a tool-server call. Params that do not read as an object with that kind answer

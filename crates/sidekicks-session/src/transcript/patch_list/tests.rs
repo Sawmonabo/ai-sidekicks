@@ -15,140 +15,6 @@ use crate::transcript::body::starts_cache::BlockCuts;
 use crate::transcript::test_log::{TranscriptTestLog, wire_message};
 use crate::transcript::window::{TranscriptReadError, read_transcript_window};
 
-fn list(log: &TranscriptTestLog, tool_call_id: &str, cursor: Option<&Value>) -> Value {
-    let page = list_patches(
-        &log.session_log.reader(),
-        &|_: &SessionId| None,
-        &request(log, tool_call_id, cursor),
-    )
-    .expect("the patches read");
-    wire_message(&page).0
-}
-
-// The session's first window page, as JSON.
-fn window(log: &TranscriptTestLog) -> Value {
-    let request = serde_json::from_value(json!({ "sessionId": log.session_log.session_id }))
-        .expect("the test's request reads");
-    let window = read_transcript_window(
-        &log.session_log.reader(),
-        &|_: &SessionId| None,
-        &|_| None,
-        &request,
-        MARKDOWN_PARSE,
-    )
-    .expect("the window reads");
-    wire_message(&window).0
-}
-
-fn request(
-    log: &TranscriptTestLog,
-    tool_call_id: &str,
-    cursor: Option<&Value>,
-) -> TranscriptPatchListRequest {
-    let mut request = json!({
-        "sessionId": log.session_log.session_id,
-        "toolCallId": tool_call_id,
-    });
-    if let Some(cursor) = cursor {
-        request["cursor"] = cursor.clone();
-    }
-    serde_json::from_value(request).expect("the test's request reads")
-}
-
-// The `omittedPatches` entry naming each of `files`, sized as its text.
-fn named(files: &[Value]) -> Value {
-    files
-        .iter()
-        .map(|file| {
-            let text = file["patch"].as_str().or(file["rawPatch"].as_str());
-            let mut entry = json!({ "path": file["path"], "size": text.map_or(0, str::len) });
-            if !file["oldPath"].is_null() {
-                entry["oldPath"] = file["oldPath"].clone();
-            }
-            entry
-        })
-        .collect()
-}
-
-// Writes a completion of `tool_call_id` holding `files`; returns its sequence and event id.
-fn completion_of(log: &TranscriptTestLog, tool_call_id: &str, files: &[Value]) -> (i64, String) {
-    let body = json!({ "files": files }).to_string();
-    log.session_log.tool_completion(
-        log.session_log.run_id,
-        tool_call_id,
-        Some(named(files)),
-        Some(&body),
-    )
-}
-
-// The stored parts of file `file_index`'s text of the completion at `completion`: each one's
-// sequence, the offset its text starts at, its decoded length and its stored body.
-fn text_parts(
-    log: &TranscriptTestLog,
-    completion: i64,
-    file_index: i64,
-) -> Vec<(i64, usize, usize, String, Vec<u8>)> {
-    let reader = log.session_log.reader();
-    let mut statement = reader
-        .prepare(&format!(
-            "SELECT event.sequence, event.patch_text_offset, {}
-               FROM session_events AS event
-              WHERE event.joins_sequence = ?1 AND event.patch_file_index = ?2
-                AND event.patch_text_offset IS NOT NULL
-              ORDER BY event.sequence",
-            stored_body_columns_sql("event"),
-        ))
-        .expect("the test's read prepares");
-    statement
-        .query_map([completion, file_index], |row| {
-            let columns = StoredBodyColumns::read(row, 2)?;
-            let stored = columns.stored.clone().expect("a part stores a body");
-            let body = columns.decode(2)?.expect("a part stores a body");
-            let text = text_of_part(&body).expect("a part reads as string content");
-            let offset: i64 = row.get(1)?;
-            let offset = usize::try_from(offset).expect("an offset is not negative");
-            Ok((row.get(0)?, offset, text.len(), body, stored))
-        })
-        .expect("the test reads the parts")
-        .collect::<rusqlite::Result<_>>()
-        .expect("the test reads the parts")
-}
-
-// One page read: the cursor it was asked from, the page, and the range of one file's text it
-// answered, where it answered any.
-type PageRead = (Option<Value>, Value, Option<(usize, usize)>);
-
-// Each page's read and the range of `file_index`'s text it answered, from the first file on
-// until no page follows.
-fn pages_of(log: &TranscriptTestLog, tool_call_id: &str, file_index: u64) -> Vec<PageRead> {
-    let mut pages = Vec::new();
-    let mut cursor: Option<Value> = None;
-    loop {
-        let page = list(log, tool_call_id, cursor.as_ref());
-        let start = cursor
-            .as_ref()
-            .filter(|cursor| cursor["fileIndex"] == file_index)
-            .and_then(|cursor| cursor["offset"].as_u64())
-            .map_or(0, |offset| usize::try_from(offset).expect("an offset fits"));
-        let first = cursor
-            .as_ref()
-            .and_then(|cursor| cursor["fileIndex"].as_u64())
-            .unwrap_or(0);
-        let files = page["files"].as_array().expect("a page holds files");
-        let range = usize::try_from(file_index.checked_sub(first).unwrap_or(u64::MAX))
-            .ok()
-            .and_then(|place| files.get(place))
-            .and_then(|file| file["patch"].as_str().or(file["rawPatch"].as_str()))
-            .map(|text| (start, start + text.len()));
-        let next = page["next"].clone();
-        pages.push((cursor, page, range));
-        if next.is_null() {
-            return pages;
-        }
-        cursor = Some(next);
-    }
-}
-
 // Killed by a moved file's old path dropped, by a text part over a page or cut inside
 // an escape or a character, by a cursor inside a character accepted, by the parts' bodies not
 // joining back into the file list, by an absent file read as another, by a page loading a part
@@ -387,4 +253,138 @@ fn patch_list_keeps_two_completions_of_one_call_in_one_turn_apart() {
         list(&log, "call-1", None),
         json!({ "files": [file("/repo/b.rs"), file("/repo/c.rs")], "next": null })
     );
+}
+
+fn list(log: &TranscriptTestLog, tool_call_id: &str, cursor: Option<&Value>) -> Value {
+    let page = list_patches(
+        &log.session_log.reader(),
+        &|_: &SessionId| None,
+        &request(log, tool_call_id, cursor),
+    )
+    .expect("the patches read");
+    wire_message(&page).0
+}
+
+// The session's first window page, as JSON.
+fn window(log: &TranscriptTestLog) -> Value {
+    let request = serde_json::from_value(json!({ "sessionId": log.session_log.session_id }))
+        .expect("the test's request reads");
+    let window = read_transcript_window(
+        &log.session_log.reader(),
+        &|_: &SessionId| None,
+        &|_| None,
+        &request,
+        MARKDOWN_PARSE,
+    )
+    .expect("the window reads");
+    wire_message(&window).0
+}
+
+fn request(
+    log: &TranscriptTestLog,
+    tool_call_id: &str,
+    cursor: Option<&Value>,
+) -> TranscriptPatchListRequest {
+    let mut request = json!({
+        "sessionId": log.session_log.session_id,
+        "toolCallId": tool_call_id,
+    });
+    if let Some(cursor) = cursor {
+        request["cursor"] = cursor.clone();
+    }
+    serde_json::from_value(request).expect("the test's request reads")
+}
+
+// The `omittedPatches` entry naming each of `files`, sized as its text.
+fn named(files: &[Value]) -> Value {
+    files
+        .iter()
+        .map(|file| {
+            let text = file["patch"].as_str().or(file["rawPatch"].as_str());
+            let mut entry = json!({ "path": file["path"], "size": text.map_or(0, str::len) });
+            if !file["oldPath"].is_null() {
+                entry["oldPath"] = file["oldPath"].clone();
+            }
+            entry
+        })
+        .collect()
+}
+
+// Writes a completion of `tool_call_id` holding `files`; returns its sequence and event id.
+fn completion_of(log: &TranscriptTestLog, tool_call_id: &str, files: &[Value]) -> (i64, String) {
+    let body = json!({ "files": files }).to_string();
+    log.session_log.tool_completion(
+        log.session_log.run_id,
+        tool_call_id,
+        Some(named(files)),
+        Some(&body),
+    )
+}
+
+// The stored parts of file `file_index`'s text of the completion at `completion`: each one's
+// sequence, the offset its text starts at, its decoded length and its stored body.
+fn text_parts(
+    log: &TranscriptTestLog,
+    completion: i64,
+    file_index: i64,
+) -> Vec<(i64, usize, usize, String, Vec<u8>)> {
+    let reader = log.session_log.reader();
+    let mut statement = reader
+        .prepare(&format!(
+            "SELECT event.sequence, event.patch_text_offset, {}
+               FROM session_events AS event
+              WHERE event.joins_sequence = ?1 AND event.patch_file_index = ?2
+                AND event.patch_text_offset IS NOT NULL
+              ORDER BY event.sequence",
+            stored_body_columns_sql("event"),
+        ))
+        .expect("the test's read prepares");
+    statement
+        .query_map([completion, file_index], |row| {
+            let columns = StoredBodyColumns::read(row, 2)?;
+            let stored = columns.stored.clone().expect("a part stores a body");
+            let body = columns.decode(2)?.expect("a part stores a body");
+            let text = text_of_part(&body).expect("a part reads as string content");
+            let offset: i64 = row.get(1)?;
+            let offset = usize::try_from(offset).expect("an offset is not negative");
+            Ok((row.get(0)?, offset, text.len(), body, stored))
+        })
+        .expect("the test reads the parts")
+        .collect::<rusqlite::Result<_>>()
+        .expect("the test reads the parts")
+}
+
+// One page read: the cursor it was asked from, the page, and the range of one file's text it
+// answered, where it answered any.
+type PageRead = (Option<Value>, Value, Option<(usize, usize)>);
+
+// Each page's read and the range of `file_index`'s text it answered, from the first file on
+// until no page follows.
+fn pages_of(log: &TranscriptTestLog, tool_call_id: &str, file_index: u64) -> Vec<PageRead> {
+    let mut pages = Vec::new();
+    let mut cursor: Option<Value> = None;
+    loop {
+        let page = list(log, tool_call_id, cursor.as_ref());
+        let start = cursor
+            .as_ref()
+            .filter(|cursor| cursor["fileIndex"] == file_index)
+            .and_then(|cursor| cursor["offset"].as_u64())
+            .map_or(0, |offset| usize::try_from(offset).expect("an offset fits"));
+        let first = cursor
+            .as_ref()
+            .and_then(|cursor| cursor["fileIndex"].as_u64())
+            .unwrap_or(0);
+        let files = page["files"].as_array().expect("a page holds files");
+        let range = usize::try_from(file_index.checked_sub(first).unwrap_or(u64::MAX))
+            .ok()
+            .and_then(|place| files.get(place))
+            .and_then(|file| file["patch"].as_str().or(file["rawPatch"].as_str()))
+            .map(|text| (start, start + text.len()));
+        let next = page["next"].clone();
+        pages.push((cursor, page, range));
+        if next.is_null() {
+            return pages;
+        }
+        cursor = Some(next);
+    }
 }

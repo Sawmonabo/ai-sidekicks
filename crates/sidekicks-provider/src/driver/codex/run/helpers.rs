@@ -73,18 +73,6 @@ impl CodexRunControl {
         stopped
     }
 
-    // Clears the daemon's interrupt mark on the helper route of `run_id` unless `stopped` says
-    // Codex stopped a running turn, whose end alone is the interrupt's.
-    fn settle_helper_interrupt(
-        &self,
-        run_id: RunId,
-        stopped: &Result<HelperStopOutcome, CodexError>,
-    ) {
-        if !matches!(stopped, Ok(HelperStopOutcome::Interrupted)) {
-            self.dependencies.run_routes.end_helper_interrupt(run_id);
-        }
-    }
-
     /// The connection of the session's live conversation, reached as run control reaches it;
     /// `None` for a session not live (asleep, closing or starting again). Fails as the session's
     /// reading fails or its service has no connection.
@@ -187,6 +175,18 @@ impl CodexRunControl {
             }
         }
         Ok(())
+    }
+
+    // Clears the daemon's interrupt mark on the helper route of `run_id` unless `stopped` says
+    // Codex stopped a running turn, whose end alone is the interrupt's.
+    fn settle_helper_interrupt(
+        &self,
+        run_id: RunId,
+        stopped: &Result<HelperStopOutcome, CodexError>,
+    ) {
+        if !matches!(stopped, Ok(HelperStopOutcome::Interrupted)) {
+            self.dependencies.run_routes.end_helper_interrupt(run_id);
+        }
     }
 
     // Stops the helper conversation `thread_id` by its newest turn, within the detached interrupt's
@@ -331,15 +331,6 @@ mod tests {
         Outcome(HelperStopOutcome),
         Refused,
         PastDeadline,
-    }
-
-    // The stop of the helper on `HELPER_THREAD` in `session`, whose own run is `run_id`.
-    fn helper_stop(session: &TestCodexSession, run_id: RunId) -> HelperStopParams {
-        HelperStopParams {
-            session_id: session.task.record.session_id,
-            run_id,
-            subagent_id: SubagentId::new(HELPER_THREAD.to_owned()).expect("a helper id"),
-        }
     }
 
     // Which of the two helper stops a test takes.
@@ -542,5 +533,14 @@ mod tests {
             session.scripted.script.sent.try_recv().is_err(),
             "nothing more was sent"
         );
+    }
+
+    // The stop of the helper on `HELPER_THREAD` in `session`, whose own run is `run_id`.
+    fn helper_stop(session: &TestCodexSession, run_id: RunId) -> HelperStopParams {
+        HelperStopParams {
+            session_id: session.task.record.session_id,
+            run_id,
+            subagent_id: SubagentId::new(HELPER_THREAD.to_owned()).expect("a helper id"),
+        }
     }
 }

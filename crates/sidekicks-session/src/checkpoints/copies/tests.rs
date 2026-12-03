@@ -1,18 +1,9 @@
-use sidekicks_platforms::{is_superuser, make_unreadable};
 use std::ffi::OsString;
 use std::fs;
 
-use super::{CopyStore, FileCopyError};
+use sidekicks_platforms::{is_superuser, make_unreadable};
 
-// The names in the store's copies folder, in order.
-fn copy_names(store: &CopyStore) -> Vec<OsString> {
-    let mut names: Vec<OsString> = fs::read_dir(&store.folder)
-        .expect("the copies folder lists")
-        .map(|entry| entry.expect("an entry reads").file_name())
-        .collect();
-    names.sort();
-    names
-}
+use super::{CopyStore, FileCopyError};
 
 // Kills an error mapped to `Gone`.
 #[test]
@@ -31,4 +22,14 @@ fn an_unreadable_file_is_an_error_never_an_absence() {
         .expect_err("an unreadable file is no absence");
     assert!(matches!(failure, FileCopyError::Io(_)), "{failure:?}");
     assert!(copy_names(&store).is_empty(), "nothing is copied");
+}
+
+// The names in the store's copies folder, in order.
+fn copy_names(store: &CopyStore) -> Vec<OsString> {
+    let mut names: Vec<OsString> = fs::read_dir(&store.folder)
+        .expect("the copies folder lists")
+        .map(|entry| entry.expect("an entry reads").file_name())
+        .collect();
+    names.sort();
+    names
 }

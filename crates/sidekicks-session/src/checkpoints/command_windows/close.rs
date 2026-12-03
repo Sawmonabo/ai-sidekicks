@@ -168,7 +168,10 @@ impl WindowRecorder {
                         Ok(facts) => Some(facts),
                         Err(error) if is_gone(&error) => None,
                         Err(error) => {
-                            tracing::warn!(%error, "a shadow's current file facts could not be read");
+                            tracing::warn!(
+                                %error,
+                                "a shadow's current file facts could not be read"
+                            );
                             return (shadow, ShadowComparison::Unverified);
                         }
                     };

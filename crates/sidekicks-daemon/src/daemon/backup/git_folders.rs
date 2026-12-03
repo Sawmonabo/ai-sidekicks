@@ -144,7 +144,8 @@ impl LiveGitFolders for BackupGitFolders {
                 tracing::warn!(
                     folder = %git_folder.display(),
                     error = &error as &(dyn Error + 'static),
-                    "the backup's scratch folder could not be made, so a git folder's last copy is kept"
+                    "the backup's scratch folder could not be made, \
+                     so a git folder's last copy is kept"
                 );
                 return Ok(CopiedIndexCheck::Unread);
             }
@@ -166,7 +167,8 @@ impl LiveGitFolders for BackupGitFolders {
                 tracing::warn!(
                     folder = %git_folder.display(),
                     error = &error as &(dyn Error + 'static),
-                    "a git folder's index could not be read against its copy, so its last copy is kept"
+                    "a git folder's index could not be read against its copy, \
+                     so its last copy is kept"
                 );
                 Ok(CopiedIndexCheck::Unread)
             }

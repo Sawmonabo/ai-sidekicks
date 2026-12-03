@@ -32,6 +32,14 @@ struct RunningExportRecord {
     job_id: String,
 }
 
+/// The folder of an export a restart cut short, set aside beside where it was until
+/// [`CutShortExport::remove`] removes it, with the record that names it.
+pub(crate) struct CutShortExport {
+    data_folder: PathBuf,
+    aside: PathBuf,
+    record: Vec<u8>,
+}
+
 // Records the export of `job_id` into `destination` as running: the record in the data folder,
 // then the marker in its folder, each written whole and flushed, so no marked folder goes unnamed.
 pub(super) async fn record_running_export(
@@ -83,20 +91,6 @@ pub(super) async fn remove_failed_export(
     remove_marked_export(destination).await
 }
 
-// Removes an unfinished export's `folder` with its marker last, so a removal cut short leaves the
-// folder marked. A folder already gone is `Ok`; fails with the first removal's error.
-async fn remove_marked_export(folder: &Path) -> io::Result<()> {
-    let Some(mut entries) = tokio::fs::read_dir(folder).await.none_if_missing()? else {
-        return Ok(());
-    };
-    while let Some(entry) = entries.next_entry().await? {
-        if entry.file_name() != UNFINISHED_MARKER_FILE_NAME {
-            remove_tree_awaited(&entry.path()).await?;
-        }
-    }
-    remove_tree_awaited(folder).await
-}
-
 // Removes the running export's record; a record left behind names a folder without its marker,
 // which the next start keeps.
 pub(super) async fn forget_running_export(data_folder: &Path) {
@@ -108,14 +102,6 @@ pub(super) async fn forget_running_export(data_folder: &Path) {
             "the running export's record could not be removed"
         );
     }
-}
-
-/// The folder of an export a restart cut short, set aside beside where it was until
-/// [`CutShortExport::remove`] removes it, with the record that names it.
-pub(crate) struct CutShortExport {
-    data_folder: PathBuf,
-    aside: PathBuf,
-    record: Vec<u8>,
 }
 
 /// Renames the folder of the export a restart cut short, which the record in `data_folder` names,
@@ -205,6 +191,20 @@ impl CutShortExport {
             ),
         }
     }
+}
+
+// Removes an unfinished export's `folder` with its marker last, so a removal cut short leaves the
+// folder marked. A folder already gone is `Ok`; fails with the first removal's error.
+async fn remove_marked_export(folder: &Path) -> io::Result<()> {
+    let Some(mut entries) = tokio::fs::read_dir(folder).await.none_if_missing()? else {
+        return Ok(());
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        if entry.file_name() != UNFINISHED_MARKER_FILE_NAME {
+            remove_tree_awaited(&entry.path()).await?;
+        }
+    }
+    remove_tree_awaited(folder).await
 }
 
 // Where the folder of `job_id`'s cut-short export is set aside: beside it, under its name with the

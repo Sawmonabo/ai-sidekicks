@@ -98,6 +98,42 @@ pub(crate) struct TranscriptFileWriter {
     publish_pause: sidekicks_std::pause_point::PausePoint,
 }
 
+/// Who a run's turns are headed by: the session's own runs name the person and the agent, a
+/// helper's run its agent where the run names one.
+#[derive(Clone, Debug, Default)]
+struct RunHeader {
+    number: u64,
+    helper: Option<HelperName>,
+}
+
+/// A helper run's agent, by the name it was resolved under; `None` for a provider's own subagent.
+#[derive(Clone, Debug)]
+struct HelperName(Option<String>);
+
+/// Plain transcript text written as it is handed on: a header line opens each turn, a blank line
+/// sets each turn and each segment apart, and every block ends with a line break.
+struct PlainTranscript<Out> {
+    out: Out,
+    has_written: bool,
+    is_turn_start: bool,
+    ends_in_line_break: bool,
+}
+
+/// The names of the files a person's message carried, read from its queued item and the
+/// session's manifests on the transcript's own connection.
+struct AttachmentNames<'reader> {
+    connection: &'reader Connection,
+    session_id: SessionId,
+}
+
+/// Renders the transcript into the file as each piece is handed on.
+struct TranscriptFileSink<'reader> {
+    text: PlainTranscript<BufWriter<File>>,
+    attachments: AttachmentNames<'reader>,
+    run: RunHeader,
+    turn_role: Option<CanonicalTranscriptRole>,
+}
+
 #[cfg_attr(
     not(test),
     expect(
@@ -196,6 +232,8 @@ pub(crate) async fn remove_session_storage_folder(
     sidekicks_std::file::remove_tree_awaited(&folder).await
 }
 
+// What a rendering failure names as its operation.
+const RENDERING: &str = "writing a transcript file";
 // Renders `source_session_id`'s transcript, past `after_sequence` where given, into a new file
 // beside `file_path`, named `<temporary_stem>.<this attempt's own>.tmp`, and answers its path,
 // `None` when `file_path` is already there. A failure removes the file it made.
@@ -249,9 +287,6 @@ fn write_temporary_file(
     }
 }
 
-// What a rendering failure names as its operation.
-const RENDERING: &str = "writing a transcript file";
-
 // Streams `session_id`'s transcript, past `after_sequence` where given, into `file` and flushes
 // it to disk.
 fn render_transcript(
@@ -289,18 +324,6 @@ fn render_transcript(
     Ok(())
 }
 
-/// Who a run's turns are headed by: the session's own runs name the person and the agent, a
-/// helper's run its agent where the run names one.
-#[derive(Clone, Debug, Default)]
-struct RunHeader {
-    number: u64,
-    helper: Option<HelperName>,
-}
-
-/// A helper run's agent, by the name it was resolved under; `None` for a provider's own subagent.
-#[derive(Clone, Debug)]
-struct HelperName(Option<String>);
-
 impl RunHeader {
     // The header of `queued`'s run, numbered `number`.
     fn of(number: u64, queued: &AgentRunQueuedPayload) -> Self {
@@ -325,15 +348,6 @@ impl RunHeader {
             (None, CanonicalTranscriptRole::Assistant) => format!("[agent \u{b7} run {number}]"),
         }
     }
-}
-
-/// Plain transcript text written as it is handed on: a header line opens each turn, a blank line
-/// sets each turn and each segment apart, and every block ends with a line break.
-struct PlainTranscript<Out> {
-    out: Out,
-    has_written: bool,
-    is_turn_start: bool,
-    ends_in_line_break: bool,
 }
 
 impl<Out: Write> PlainTranscript<Out> {
@@ -463,13 +477,6 @@ fn tool_result_line(
     }
 }
 
-/// The names of the files a person's message carried, read from its queued item and the
-/// session's manifests on the transcript's own connection.
-struct AttachmentNames<'reader> {
-    connection: &'reader Connection,
-    session_id: SessionId,
-}
-
 impl AttachmentNames<'_> {
     /// The names of the files the message queued as `queue_item_id` was sent with, in staging
     /// order; a file whose manifest records no name is named by its id.
@@ -494,14 +501,6 @@ impl AttachmentNames<'_> {
             })
             .collect()
     }
-}
-
-/// Renders the transcript into the file as each piece is handed on.
-struct TranscriptFileSink<'reader> {
-    text: PlainTranscript<BufWriter<File>>,
-    attachments: AttachmentNames<'reader>,
-    run: RunHeader,
-    turn_role: Option<CanonicalTranscriptRole>,
 }
 
 impl SessionTranscriptSink for TranscriptFileSink<'_> {

@@ -33,86 +33,6 @@ const WAIT: Duration = Duration::from_secs(10);
 // How long a copy held by a lock is watched to show it waits rather than ends.
 const HELD_SPAN: Duration = Duration::from_millis(300);
 
-fn write_statement(sql: &str) -> WriteStatement {
-    WriteStatement {
-        sql: sql.to_owned().into(),
-        bindings: StatementBindings::Positional(Vec::new()),
-        expected_row_count: None,
-    }
-}
-
-// A database of about 600 pages, so a copy takes several steps.
-fn filled_database() -> TestDatabase {
-    let database = TestDatabase::new(schema_parts());
-    open_database(&database.path(), &schema_parts().into_schema())
-        .expect("the store opens")
-        .execute_batch(
-            "CREATE TABLE filler (id INTEGER PRIMARY KEY, body BLOB);
-             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600)
-             INSERT INTO filler SELECT i, zeroblob(4000) FROM n;",
-        )
-        .expect("the filler is written");
-    database
-}
-
-// Runs one copy of the store at `source` into `destination` on a blocking thread, as the writer's
-// thread does, answering on the returned channel.
-fn start_copy(
-    source: PathBuf,
-    destination: PathBuf,
-    cancel: CancellationToken,
-    lock_bound: Duration,
-    mut requests: mpsc::Receiver<ThreadRequest>,
-) -> std_mpsc::Receiver<(BackupAnswer, bool)> {
-    let (answer, answered) = std_mpsc::channel();
-    let runtime = Handle::current();
-    tokio::task::spawn_blocking(move || {
-        let connection = open_database(&source, &schema_parts().into_schema())
-            .expect("the writer's connection opens");
-        let order = CopyOrder {
-            destination: &destination,
-            cancel: &cancel,
-            lock_bound,
-            meter: None,
-        };
-        let stop = ThreadStop::new();
-        let mut commits = ThreadCommits::new(Vec::new());
-        let mut serving = ThreadServing {
-            connection: &connection,
-            encoder: &mut BodyEncoder::new(),
-            requests: &mut requests,
-            stop: &stop,
-            runtime: &runtime,
-            commits: &mut commits,
-        };
-        answer
-            .send(copy_database(&order, &mut serving))
-            .expect("the test waits for the copy");
-    });
-    answered
-}
-
-// A connection holding the destination's file under an exclusive lock, so each step meets it.
-fn lock_destination(destination: &Path) -> Connection {
-    let blocker = Connection::open(destination).expect("the destination opens");
-    blocker
-        .execute_batch("BEGIN EXCLUSIVE")
-        .expect("the destination is locked");
-    blocker
-}
-
-fn checkpoint_request() -> (ThreadRequest, oneshot::Receiver<RequestedCheckpointAnswer>) {
-    let (reply, answer) = oneshot::channel();
-    (
-        ThreadRequest::Checkpoint {
-            mode: CheckpointMode::Passive,
-            meter: None,
-            reply,
-        },
-        answer,
-    )
-}
-
 // A write and a checkpoint queued while the copy steps are served between its steps: the write
 // lands in the copy, which passes SQLite's whole check, and the copy took no more steps than its
 // pages need, so neither restarted it. Both answers are there when the copy returns, so a copy
@@ -335,4 +255,84 @@ async fn a_canceled_copy_stops_before_its_next_step() {
         BackupCopy::Stopped
     ));
     assert!(!is_queue_gone);
+}
+
+fn write_statement(sql: &str) -> WriteStatement {
+    WriteStatement {
+        sql: sql.to_owned().into(),
+        bindings: StatementBindings::Positional(Vec::new()),
+        expected_row_count: None,
+    }
+}
+
+// A database of about 600 pages, so a copy takes several steps.
+fn filled_database() -> TestDatabase {
+    let database = TestDatabase::new(schema_parts());
+    open_database(&database.path(), &schema_parts().into_schema())
+        .expect("the store opens")
+        .execute_batch(
+            "CREATE TABLE filler (id INTEGER PRIMARY KEY, body BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600)
+             INSERT INTO filler SELECT i, zeroblob(4000) FROM n;",
+        )
+        .expect("the filler is written");
+    database
+}
+
+// Runs one copy of the store at `source` into `destination` on a blocking thread, as the writer's
+// thread does, answering on the returned channel.
+fn start_copy(
+    source: PathBuf,
+    destination: PathBuf,
+    cancel: CancellationToken,
+    lock_bound: Duration,
+    mut requests: mpsc::Receiver<ThreadRequest>,
+) -> std_mpsc::Receiver<(BackupAnswer, bool)> {
+    let (answer, answered) = std_mpsc::channel();
+    let runtime = Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let connection = open_database(&source, &schema_parts().into_schema())
+            .expect("the writer's connection opens");
+        let order = CopyOrder {
+            destination: &destination,
+            cancel: &cancel,
+            lock_bound,
+            meter: None,
+        };
+        let stop = ThreadStop::new();
+        let mut commits = ThreadCommits::new(Vec::new());
+        let mut serving = ThreadServing {
+            connection: &connection,
+            encoder: &mut BodyEncoder::new(),
+            requests: &mut requests,
+            stop: &stop,
+            runtime: &runtime,
+            commits: &mut commits,
+        };
+        answer
+            .send(copy_database(&order, &mut serving))
+            .expect("the test waits for the copy");
+    });
+    answered
+}
+
+// A connection holding the destination's file under an exclusive lock, so each step meets it.
+fn lock_destination(destination: &Path) -> Connection {
+    let blocker = Connection::open(destination).expect("the destination opens");
+    blocker
+        .execute_batch("BEGIN EXCLUSIVE")
+        .expect("the destination is locked");
+    blocker
+}
+
+fn checkpoint_request() -> (ThreadRequest, oneshot::Receiver<RequestedCheckpointAnswer>) {
+    let (reply, answer) = oneshot::channel();
+    (
+        ThreadRequest::Checkpoint {
+            mode: CheckpointMode::Passive,
+            meter: None,
+            reply,
+        },
+        answer,
+    )
 }

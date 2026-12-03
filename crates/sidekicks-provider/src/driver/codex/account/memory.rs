@@ -37,16 +37,6 @@ pub(crate) enum CodexMemoryStore {
     Second,
 }
 
-impl CodexMemoryStore {
-    /// The store's folder in a Codex home.
-    pub(crate) fn folder_name(self) -> &'static str {
-        match self {
-            Self::First => "memories",
-            Self::Second => "memories_v2",
-        }
-    }
-}
-
 // What a Codex config sets of the memory feature and the memory stores; an absent or `null` key
 // is unset, and every other key is left unread.
 #[derive(Deserialize)]
@@ -60,14 +50,6 @@ struct CodexMemoryConfig {
 struct CodexMemoryFeature {
     memories: Option<bool>,
     memory_tool: Option<bool>,
-}
-
-impl CodexMemoryFeature {
-    // The switch, the legacy key winning where both are set: Codex applies the keys in sorted
-    // order, so `memory_tool` lands after `memories`.
-    fn switch(&self) -> Option<bool> {
-        self.memory_tool.or(self.memories)
-    }
 }
 
 // The memory table: the store it names and whether both stores are written.
@@ -102,6 +84,16 @@ pub(crate) struct CodexMemorySettings {
     dual_write: Option<bool>,
 }
 
+impl CodexMemoryStore {
+    /// The store's folder in a Codex home.
+    pub(crate) fn folder_name(self) -> &'static str {
+        match self {
+            Self::First => "memories",
+            Self::Second => "memories_v2",
+        }
+    }
+}
+
 impl CodexMemorySettings {
     /// Reads the settings from `config`, a `config/read` reply's effective config, and
     /// `requirements`, a `configRequirements/read` reply, whose pin of the memory feature wins
@@ -124,20 +116,6 @@ impl CodexMemorySettings {
             dual_write: memories.and_then(|table| table.dual_write),
         })
     }
-}
-
-// `value`, Codex's `reply`, read as `Shape`; fails with the path of a value of a type Codex does
-// not read there, never the value, which may be a secret.
-fn read_reply<Shape: DeserializeOwned>(value: Value, reply: &str) -> io::Result<Shape> {
-    serde_path_to_error::deserialize(value).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "Codex's {reply} holds a value of a type Codex does not read at `{}`",
-                error.path()
-            ),
-        )
-    })
 }
 
 /// The store Codex reads and writes in `codex_home` under `settings`: the one `memories.version`
@@ -181,6 +159,28 @@ pub(super) fn codex_memory_import_stores(
         source: personal_home.join(folder),
         destinations: vec![home.path().join(folder), switching_home.join(folder)],
     }])
+}
+
+impl CodexMemoryFeature {
+    // The switch, the legacy key winning where both are set: Codex applies the keys in sorted
+    // order, so `memory_tool` lands after `memories`.
+    fn switch(&self) -> Option<bool> {
+        self.memory_tool.or(self.memories)
+    }
+}
+
+// `value`, Codex's `reply`, read as `Shape`; fails with the path of a value of a type Codex does
+// not read there, never the value, which may be a secret.
+fn read_reply<Shape: DeserializeOwned>(value: Value, reply: &str) -> io::Result<Shape> {
+    serde_path_to_error::deserialize(value).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Codex's {reply} holds a value of a type Codex does not read at `{}`",
+                error.path()
+            ),
+        )
+    })
 }
 
 // The store Codex picks for the person's own folder `personal_home`, by the config Codex loads

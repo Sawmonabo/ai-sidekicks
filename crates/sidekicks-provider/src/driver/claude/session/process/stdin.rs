@@ -37,6 +37,9 @@ pub(crate) struct ClaudeInputWriter {
     closed: CancellationToken,
 }
 
+// Takes a caller's line back when its future is dropped while the line still waits.
+struct TakeBackOnDrop(Arc<AtomicU8>);
+
 impl ClaudeInputWriter {
     /// Starts the one task that writes `input`, which it closes once the queue is closed or a
     /// write fails.
@@ -106,9 +109,6 @@ impl ClaudeInputWriter {
         self.closed.cancel();
     }
 }
-
-// Takes a caller's line back when its future is dropped while the line still waits.
-struct TakeBackOnDrop(Arc<AtomicU8>);
 
 impl Drop for TakeBackOnDrop {
     fn drop(&mut self) {

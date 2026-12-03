@@ -65,41 +65,6 @@ pub fn create_held_file<Name: AsRef<Path>>(
     })
 }
 
-// Whether the name `path` no longer names the open file `file`, as a sweep that removed it leaves
-// it: nothing is there, another entry is, or the name is refused while `file` is marked for
-// deletion, as Windows refuses a removed name another handle still holds. Fails with any other
-// error reading the name or the file, a refusal of a file not so marked among them.
-fn is_name_lost(path: &Path, file: &File) -> io::Result<bool> {
-    is_named_identity_lost(named_identity(path), open_file_identity(file)?, || {
-        is_marked_for_deletion(file)
-    })
-}
-
-// `is_name_lost` on the identity the name read, `named`, the held file's, `held`, and the held
-// file's mark for deletion, read only for a refused name.
-fn is_named_identity_lost(
-    named: io::Result<EntryIdentity>,
-    held: EntryIdentity,
-    is_marked: impl FnOnce() -> io::Result<bool>,
-) -> io::Result<bool> {
-    match named {
-        Ok(named) => Ok(named != held),
-        Err(gone) if gone.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(refused) if refused.kind() == io::ErrorKind::PermissionDenied => {
-            if is_marked()? {
-                Ok(true)
-            } else {
-                Err(refused)
-            }
-        }
-        Err(failure) => Err(failure),
-    }
-}
-
-fn lost_names_failure() -> io::Error {
-    io::Error::other("every name the file was made under was removed before it was locked")
-}
-
 /// Removes the file at `path` unless another handle holds it locked, removing the name while its
 /// own lock is still held, so a writer whose lock waited on it finds its name gone; answers whether
 /// another handle held it (a file already gone was not held). Opens the file for writing too, since
@@ -143,6 +108,41 @@ pub fn is_held(path: &Path) -> io::Result<bool> {
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(TryLockError::Error(failure)) => Err(failure),
     }
+}
+
+// Whether the name `path` no longer names the open file `file`, as a sweep that removed it leaves
+// it: nothing is there, another entry is, or the name is refused while `file` is marked for
+// deletion, as Windows refuses a removed name another handle still holds. Fails with any other
+// error reading the name or the file, a refusal of a file not so marked among them.
+fn is_name_lost(path: &Path, file: &File) -> io::Result<bool> {
+    is_named_identity_lost(named_identity(path), open_file_identity(file)?, || {
+        is_marked_for_deletion(file)
+    })
+}
+
+// `is_name_lost` on the identity the name read, `named`, the held file's, `held`, and the held
+// file's mark for deletion, read only for a refused name.
+fn is_named_identity_lost(
+    named: io::Result<EntryIdentity>,
+    held: EntryIdentity,
+    is_marked: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    match named {
+        Ok(named) => Ok(named != held),
+        Err(gone) if gone.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(refused) if refused.kind() == io::ErrorKind::PermissionDenied => {
+            if is_marked()? {
+                Ok(true)
+            } else {
+                Err(refused)
+            }
+        }
+        Err(failure) => Err(failure),
+    }
+}
+
+fn lost_names_failure() -> io::Error {
+    io::Error::other("every name the file was made under was removed before it was locked")
 }
 
 #[cfg(test)]

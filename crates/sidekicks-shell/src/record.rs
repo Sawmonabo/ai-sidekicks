@@ -91,50 +91,6 @@ pub(crate) struct ShellMarkState {
     seen: watch::Sender<ShellMarksSeen>,
 }
 
-impl ShellMarkState {
-    /// Whether the shell reports its prompt and command marks: false until its first prompt mark
-    /// carrying its nonce arrives.
-    pub(crate) fn is_reporting(&self) -> bool {
-        self.is_reporting.load(Ordering::SeqCst)
-    }
-
-    /// Whether something was typed into the shell since its last prompt mark, so a run takes only
-    /// a shell sitting idle at its prompt.
-    pub(crate) fn has_input_since_prompt(&self) -> bool {
-        self.has_input_since_prompt.load(Ordering::SeqCst)
-    }
-
-    /// Notes a write to the shell's input, which leaves it no longer idle until its next prompt.
-    pub(crate) fn note_input(&self) {
-        self.has_input_since_prompt.store(true, Ordering::SeqCst);
-    }
-
-    /// The end of the last command the shell ran, once one has ended.
-    pub(crate) fn last_command_end(&self) -> Option<TerminalCommandEnd> {
-        lock(&self.last_command_end).clone()
-    }
-
-    /// The marks the shell has reported, changed once for each read that took one out.
-    pub(crate) fn subscribe(&self) -> watch::Receiver<ShellMarksSeen> {
-        self.seen.subscribe()
-    }
-
-    /// The mark filter the terminal's read loop takes the shell's marks out with, by `nonce`;
-    /// `list` is the shell's session's list, sent again once per read that ended a command.
-    pub(crate) fn mark_filter(
-        self: &Arc<Self>,
-        nonce: &str,
-        list: ShellListFollowers,
-    ) -> ShellMarkFilter {
-        ShellMarkFilter {
-            reader: ShellMarkReader::new(nonce),
-            marks: Vec::new(),
-            state: Arc::clone(self),
-            list,
-        }
-    }
-}
-
 /// The read loop's filter that takes a shell's marks out of its output before the screen copy and
 /// the scrollback see it, noting each in the shell's mark state and sending the session's list
 /// again once per read that ended a command.
@@ -143,63 +99,6 @@ pub(crate) struct ShellMarkFilter {
     marks: Vec<ShellMark>,
     state: Arc<ShellMarkState>,
     list: ShellListFollowers,
-}
-
-impl OutputFilter for ShellMarkFilter {
-    fn filter(&mut self, chunk: &[u8], kept: &mut Vec<u8>) {
-        self.marks.clear();
-        self.reader.read(chunk, kept, &mut self.marks);
-        if self.marks.is_empty() {
-            return;
-        }
-        if self
-            .marks
-            .iter()
-            .any(|mark| matches!(mark, ShellMark::Prompt { .. }))
-        {
-            self.state
-                .has_input_since_prompt
-                .store(false, Ordering::SeqCst);
-            self.state.is_reporting.store(true, Ordering::SeqCst);
-        }
-        // An end mark with no exit code follows a prompt at which no command ran, so it ends none.
-        let last_exit_code = self.marks.iter().rev().find_map(|mark| match mark {
-            ShellMark::CommandEnd {
-                exit_code: Some(exit_code),
-                ..
-            } => Some(*exit_code),
-            ShellMark::Prompt { .. }
-            | ShellMark::CommandStart { .. }
-            | ShellMark::CommandEnd {
-                exit_code: None, ..
-            } => None,
-        });
-        if let Some(exit_code) = last_exit_code {
-            *lock(&self.state.last_command_end) = Some(TerminalCommandEnd {
-                exit_code: ExitCode::new(exit_code)
-                    .expect("a mark's exit code has at most ten digits, far inside 2^53"),
-                ended_at: WireInstant::now(),
-            });
-            self.list.mark_changed();
-        }
-        let marks = &self.marks;
-        self.state.seen.send_modify(|seen| {
-            for mark in marks {
-                match *mark {
-                    ShellMark::Prompt { .. } => seen.prompts += 1,
-                    ShellMark::CommandStart { .. } => seen.command_starts += 1,
-                    ShellMark::CommandEnd { exit_code, .. } => {
-                        seen.command_ends += 1;
-                        seen.last_exit_code = exit_code;
-                    }
-                }
-            }
-        });
-    }
-
-    fn finish(&mut self, kept: &mut Vec<u8>) {
-        self.reader.finish(kept);
-    }
 }
 
 /// How a shell's record stands, read and changed only under its lock, never held across an await
@@ -531,6 +430,50 @@ impl ShellRecord {
     }
 }
 
+impl ShellMarkState {
+    /// Whether the shell reports its prompt and command marks: false until its first prompt mark
+    /// carrying its nonce arrives.
+    pub(crate) fn is_reporting(&self) -> bool {
+        self.is_reporting.load(Ordering::SeqCst)
+    }
+
+    /// Whether something was typed into the shell since its last prompt mark, so a run takes only
+    /// a shell sitting idle at its prompt.
+    pub(crate) fn has_input_since_prompt(&self) -> bool {
+        self.has_input_since_prompt.load(Ordering::SeqCst)
+    }
+
+    /// Notes a write to the shell's input, which leaves it no longer idle until its next prompt.
+    pub(crate) fn note_input(&self) {
+        self.has_input_since_prompt.store(true, Ordering::SeqCst);
+    }
+
+    /// The end of the last command the shell ran, once one has ended.
+    pub(crate) fn last_command_end(&self) -> Option<TerminalCommandEnd> {
+        lock(&self.last_command_end).clone()
+    }
+
+    /// The marks the shell has reported, changed once for each read that took one out.
+    pub(crate) fn subscribe(&self) -> watch::Receiver<ShellMarksSeen> {
+        self.seen.subscribe()
+    }
+
+    /// The mark filter the terminal's read loop takes the shell's marks out with, by `nonce`;
+    /// `list` is the shell's session's list, sent again once per read that ended a command.
+    pub(crate) fn mark_filter(
+        self: &Arc<Self>,
+        nonce: &str,
+        list: ShellListFollowers,
+    ) -> ShellMarkFilter {
+        ShellMarkFilter {
+            reader: ShellMarkReader::new(nonce),
+            marks: Vec::new(),
+            state: Arc::clone(self),
+            list,
+        }
+    }
+}
+
 impl ShellOutputSource for ShellRecord {
     fn session_id(&self) -> &SessionId {
         &self.session_id
@@ -589,6 +532,63 @@ impl ShellOutputSource for ShellRecord {
                 );
             }
         });
+    }
+}
+
+impl OutputFilter for ShellMarkFilter {
+    fn filter(&mut self, chunk: &[u8], kept: &mut Vec<u8>) {
+        self.marks.clear();
+        self.reader.read(chunk, kept, &mut self.marks);
+        if self.marks.is_empty() {
+            return;
+        }
+        if self
+            .marks
+            .iter()
+            .any(|mark| matches!(mark, ShellMark::Prompt { .. }))
+        {
+            self.state
+                .has_input_since_prompt
+                .store(false, Ordering::SeqCst);
+            self.state.is_reporting.store(true, Ordering::SeqCst);
+        }
+        // An end mark with no exit code follows a prompt at which no command ran, so it ends none.
+        let last_exit_code = self.marks.iter().rev().find_map(|mark| match mark {
+            ShellMark::CommandEnd {
+                exit_code: Some(exit_code),
+                ..
+            } => Some(*exit_code),
+            ShellMark::Prompt { .. }
+            | ShellMark::CommandStart { .. }
+            | ShellMark::CommandEnd {
+                exit_code: None, ..
+            } => None,
+        });
+        if let Some(exit_code) = last_exit_code {
+            *lock(&self.state.last_command_end) = Some(TerminalCommandEnd {
+                exit_code: ExitCode::new(exit_code)
+                    .expect("a mark's exit code has at most ten digits, far inside 2^53"),
+                ended_at: WireInstant::now(),
+            });
+            self.list.mark_changed();
+        }
+        let marks = &self.marks;
+        self.state.seen.send_modify(|seen| {
+            for mark in marks {
+                match *mark {
+                    ShellMark::Prompt { .. } => seen.prompts += 1,
+                    ShellMark::CommandStart { .. } => seen.command_starts += 1,
+                    ShellMark::CommandEnd { exit_code, .. } => {
+                        seen.command_ends += 1;
+                        seen.last_exit_code = exit_code;
+                    }
+                }
+            }
+        });
+    }
+
+    fn finish(&mut self, kept: &mut Vec<u8>) {
+        self.reader.finish(kept);
     }
 }
 

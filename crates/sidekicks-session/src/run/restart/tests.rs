@@ -18,67 +18,6 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
 use sidekicks_store::database::writer::test_file::test_session_id;
 
-fn ends(settlement: RestartSettlement, turn_end: RestartTurnEnd) -> RestartDecision {
-    RestartDecision {
-        settlement,
-        open_turn_end: Some(turn_end),
-        turn_cause: TurnEndCause::DaemonRestart,
-    }
-}
-
-// A live run `state`, a child where `has_parent`, as a restart or a stop finds it.
-fn live_run(state: RunState, has_parent: bool) -> LiveRun {
-    LiveRun {
-        run_id: RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),
-        run: RunRead {
-            version: 4,
-            session_id: test_session_id(),
-            state,
-        },
-        parent_run_id: has_parent
-            .then(|| RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id")),
-        reached_by: None,
-    }
-}
-
-// Each record as the interrupt a restart or a stop finds pending.
-fn pending_interrupts(pending_records: &[&str]) -> Vec<PendingInterrupt> {
-    pending_records
-        .iter()
-        .map(|record| PendingInterrupt {
-            intervention_id: InterventionId::try_from(mint_uuid_v7())
-                .expect("a minted UUID is an intervention id"),
-            state: UnresolvedInterventionState::Accepted,
-            actor: InterventionActor::Daemon(DaemonInterventionActor::Value),
-            record: serde_json::from_str::<InterruptInterventionRecord>(record)
-                .expect("the test's record reads as stored"),
-            expected_run_version: SafeInt::new(4).expect("a test version"),
-            client_idempotency_key: ClientUuid::new(mint_uuid_v7().to_string())
-                .expect("a minted UUID is a client key"),
-        })
-        .collect()
-}
-
-fn stopped_at_token_limit() -> RestartDecision {
-    ends(
-        RestartSettlement::Stopped {
-            trigger: StopTrigger::TokenLimit,
-        },
-        RestartTurnEnd::Interrupted,
-    )
-}
-
-fn interrupted(trigger: Option<InterruptReason>) -> RestartDecision {
-    ends(
-        RestartSettlement::Interrupted { trigger },
-        RestartTurnEnd::Interrupted,
-    )
-}
-
-fn failed_with_its_turn() -> RestartDecision {
-    ends(RestartSettlement::Failed, RestartTurnEnd::Failed)
-}
-
 // The restart preserves queued work and a lead's pause, and resolves competing stops by their
 // recorded kind and priority.
 #[rstest]
@@ -285,4 +224,65 @@ fn a_pending_stop_wins_over_the_resume_before_any_pause(
         decide_resumed_move(state_before, is_child, is_stopping, answer),
         expected
     );
+}
+
+fn ends(settlement: RestartSettlement, turn_end: RestartTurnEnd) -> RestartDecision {
+    RestartDecision {
+        settlement,
+        open_turn_end: Some(turn_end),
+        turn_cause: TurnEndCause::DaemonRestart,
+    }
+}
+
+// A live run `state`, a child where `has_parent`, as a restart or a stop finds it.
+fn live_run(state: RunState, has_parent: bool) -> LiveRun {
+    LiveRun {
+        run_id: RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),
+        run: RunRead {
+            version: 4,
+            session_id: test_session_id(),
+            state,
+        },
+        parent_run_id: has_parent
+            .then(|| RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id")),
+        reached_by: None,
+    }
+}
+
+// Each record as the interrupt a restart or a stop finds pending.
+fn pending_interrupts(pending_records: &[&str]) -> Vec<PendingInterrupt> {
+    pending_records
+        .iter()
+        .map(|record| PendingInterrupt {
+            intervention_id: InterventionId::try_from(mint_uuid_v7())
+                .expect("a minted UUID is an intervention id"),
+            state: UnresolvedInterventionState::Accepted,
+            actor: InterventionActor::Daemon(DaemonInterventionActor::Value),
+            record: serde_json::from_str::<InterruptInterventionRecord>(record)
+                .expect("the test's record reads as stored"),
+            expected_run_version: SafeInt::new(4).expect("a test version"),
+            client_idempotency_key: ClientUuid::new(mint_uuid_v7().to_string())
+                .expect("a minted UUID is a client key"),
+        })
+        .collect()
+}
+
+fn stopped_at_token_limit() -> RestartDecision {
+    ends(
+        RestartSettlement::Stopped {
+            trigger: StopTrigger::TokenLimit,
+        },
+        RestartTurnEnd::Interrupted,
+    )
+}
+
+fn interrupted(trigger: Option<InterruptReason>) -> RestartDecision {
+    ends(
+        RestartSettlement::Interrupted { trigger },
+        RestartTurnEnd::Interrupted,
+    )
+}
+
+fn failed_with_its_turn() -> RestartDecision {
+    ends(RestartSettlement::Failed, RestartTurnEnd::Failed)
 }

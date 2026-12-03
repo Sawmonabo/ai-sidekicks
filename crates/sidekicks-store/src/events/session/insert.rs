@@ -35,51 +35,6 @@ use crate::transcript::rejoin::ROW_ENDING_EVENT_TYPES_SQL;
 /// daemon's start makes, so zero is the start.
 static DAEMON_START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// Nanoseconds since the daemon's start on the monotonic clock, the value a row's `monotonic_ns`
-/// stores.
-pub fn monotonic_ns_now() -> i64 {
-    i64::try_from(DAEMON_START.elapsed().as_nanos())
-        .expect("an i64 of nanoseconds covers 292 years of uptime")
-}
-
-/// A `session_events` row as bound, before its sequence exists: the event in its stored form,
-/// shared with the commit hook that publishes it, beside what only the row holds.
-#[derive(Debug)]
-pub struct SessionEventRow {
-    /// The event as stored, its `occurredAt` in the form `YYYY-MM-DDTHH:MM:SS.sssZ`.
-    pub envelope: Arc<UnsequencedEventEnvelope>,
-    /// The payload as JSON text, serialized on the appending task.
-    pub payload: String,
-    /// [`monotonic_ns_now`] when the event was appended.
-    pub monotonic_ns: i64,
-    /// The event's body, kept out of the payload and encoded as the row is written, `None` when it
-    /// carries none.
-    pub content_payload: Option<StoredBody>,
-}
-
-/// Why a row was not written.
-#[derive(Debug, thiserror::Error)]
-pub enum SessionEventInsertError {
-    /// SQLite refused a statement, or the stored head is not an integer.
-    #[error("the session_events row write failed")]
-    Database(#[from] rusqlite::Error),
-    /// The session's stored head has no next sequence a safe integer holds, so a further sequence
-    /// would read back as another.
-    #[error(
-        "session {}'s head sequence {head} has no next sequence within the safe integers",
-        .session_id
-    )]
-    NoNextSequence {
-        /// The session.
-        session_id: SessionId,
-        /// Its stored head sequence.
-        head: i64,
-    },
-    /// zstd refused to compress the event's body.
-    #[error("the event's body could not be compressed")]
-    BodyEncoding(#[source] std::io::Error),
-}
-
 const INSERT_SESSION_EVENT_SQL: &str = "INSERT INTO session_events (
        id, session_id, sequence, occurred_at, monotonic_ns,
        category, type, actor, payload,
@@ -140,6 +95,51 @@ static ADVANCE_PROJECTION_CURSOR_SQL: LazyLock<String> = LazyLock::new(|| {
         updated_at = excluded.updated_at"
     )
 });
+
+/// A `session_events` row as bound, before its sequence exists: the event in its stored form,
+/// shared with the commit hook that publishes it, beside what only the row holds.
+#[derive(Debug)]
+pub struct SessionEventRow {
+    /// The event as stored, its `occurredAt` in the form `YYYY-MM-DDTHH:MM:SS.sssZ`.
+    pub envelope: Arc<UnsequencedEventEnvelope>,
+    /// The payload as JSON text, serialized on the appending task.
+    pub payload: String,
+    /// [`monotonic_ns_now`] when the event was appended.
+    pub monotonic_ns: i64,
+    /// The event's body, kept out of the payload and encoded as the row is written, `None` when it
+    /// carries none.
+    pub content_payload: Option<StoredBody>,
+}
+
+/// Why a row was not written.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionEventInsertError {
+    /// SQLite refused a statement, or the stored head is not an integer.
+    #[error("the session_events row write failed")]
+    Database(#[from] rusqlite::Error),
+    /// The session's stored head has no next sequence a safe integer holds, so a further sequence
+    /// would read back as another.
+    #[error(
+        "session {}'s head sequence {head} has no next sequence within the safe integers",
+        .session_id
+    )]
+    NoNextSequence {
+        /// The session.
+        session_id: SessionId,
+        /// Its stored head sequence.
+        head: i64,
+    },
+    /// zstd refused to compress the event's body.
+    #[error("the event's body could not be compressed")]
+    BodyEncoding(#[source] std::io::Error),
+}
+
+/// Nanoseconds since the daemon's start on the monotonic clock, the value a row's `monotonic_ns`
+/// stores.
+pub fn monotonic_ns_now() -> i64 {
+    i64::try_from(DAEMON_START.elapsed().as_nanos())
+        .expect("an i64 of nanoseconds covers 292 years of uptime")
+}
 
 /// Inserts `row` at its session's next sequence on the writer's `connection`, its body encoded by
 /// `encoder`, advances the session's projection cursor to it, and returns that sequence. Run inside

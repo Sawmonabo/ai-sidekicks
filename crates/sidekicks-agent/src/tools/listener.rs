@@ -192,8 +192,8 @@ async fn read_kept_port(port_file: &Path) -> Result<Option<u16>, ToolServerListe
 
 // The listener at the kept `port`, `None` where another program holds it. The first bind is
 // refused wherever any socket holds the port, a wildcard holder among them. A second bind can pass
-// closing connections. On platforms that need a probe, skip the retry if a listener answers. On Linux,
-// the bind decides ownership even when WSL forwards a connect after the listener closed.
+// closing connections. On platforms that need a probe, skip the retry if a listener answers.
+// On Linux, the bind decides ownership even when WSL forwards a connect after the listener closed.
 async fn bind_kept_port(port: u16) -> Result<Option<TcpListener>, ToolServerListenerError> {
     match bind_loopback_listener(port, false) {
         Ok(listener) => return Ok(Some(listener)),

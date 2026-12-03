@@ -15,21 +15,6 @@ use sidekicks_provider::account::wake_helper::{ScriptedWakeHelper, WakeHelperCal
 use super::MethodInputs;
 use crate::ipc::handlers::provider_account::registration::WAKE_HELPER_REMOVED_REASON;
 
-impl MethodInputs {
-    // Turns `account_id`'s wake switch to `is_on`.
-    async fn switch_wake(
-        &self,
-        account_id: &ProviderAccountId,
-        is_on: bool,
-    ) -> ProviderAccountUpdateResponse {
-        self.call(
-            ProviderAccountUpdate::DESCRIPTOR.method,
-            &json!({ "accountId": account_id.as_str(), "wakeForWindowStartEnabled": is_on }),
-        )
-        .await
-    }
-}
-
 // A wake switch turned on whose install the person refuses stays off, in the reply and the stored
 // row, and the reply names why. Killed by the refusal dropped, where the switch is stored on with
 // no helper to wake the computer.
@@ -85,4 +70,19 @@ async fn the_last_wake_switch_off_removes_the_helper_with_its_reason() {
     };
     assert_eq!(reason.as_str(), WAKE_HELPER_REMOVED_REASON);
     assert_eq!(helper.calls(), [WakeHelperCall::Uninstall]);
+}
+
+impl MethodInputs {
+    // Turns `account_id`'s wake switch to `is_on`.
+    async fn switch_wake(
+        &self,
+        account_id: &ProviderAccountId,
+        is_on: bool,
+    ) -> ProviderAccountUpdateResponse {
+        self.call(
+            ProviderAccountUpdate::DESCRIPTOR.method,
+            &json!({ "accountId": account_id.as_str(), "wakeForWindowStartEnabled": is_on }),
+        )
+        .await
+    }
 }

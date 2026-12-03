@@ -45,7 +45,6 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument as _;
 
 use crate::mutex_lock::lock;
-pub use crate::scheduler::condition::JobCondition;
 use crate::scheduler::condition::ParkedRuns;
 use crate::scheduler::owner_tasks::OwnerTasks;
 
@@ -55,6 +54,8 @@ mod condition;
 mod owner_tasks;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_wall_clock;
+
+pub use crate::scheduler::condition::JobCondition;
 
 // Wakes a receiver may fall behind before it reads a lag; wakes are rare.
 const WAKE_SIGNAL_CAPACITY: usize = 16;
@@ -184,16 +185,6 @@ enum RunDue {
 enum RunKind {
     Timer,
     Job,
-}
-
-impl RunKind {
-    // The kind as the program's log names it.
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Timer => "timer",
-            Self::Job => "job",
-        }
-    }
 }
 
 struct PendingRun {
@@ -502,13 +493,6 @@ impl Scheduler {
     }
 }
 
-impl Drop for Scheduler {
-    // A scheduler dropped without a stop still ends its task.
-    fn drop(&mut self) {
-        self.shared.stop.cancel();
-    }
-}
-
 impl ScheduledJobHandle {
     /// Waits until the job's instant is settled: the refusal when the operating system would not
     /// arm the wall-clock timer for it, which drops the job, or `None` once it ran, was canceled or
@@ -546,6 +530,13 @@ impl ScheduledJobHandle {
         if was_pending {
             shared.head_changed.notify_one();
         }
+    }
+}
+
+impl Drop for Scheduler {
+    // A scheduler dropped without a stop still ends its task.
+    fn drop(&mut self) {
+        self.shared.stop.cancel();
     }
 }
 
@@ -833,6 +824,16 @@ impl SchedulerShared {
         if let Some(sender) = &state.wake_sender {
             // A send fails only when no receiver is attached, and then no one waits for the wake.
             let _unheard = sender.send(WakeSignal);
+        }
+    }
+}
+
+impl RunKind {
+    // The kind as the program's log names it.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Timer => "timer",
+            Self::Job => "job",
         }
     }
 }

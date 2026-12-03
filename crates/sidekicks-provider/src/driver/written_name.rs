@@ -28,33 +28,6 @@ pub enum WrittenNameSpelling {
     ResponsesToolNameSafe,
 }
 
-impl WrittenNameSpelling {
-    /// `text` spelled this way, onto the end of `written`.
-    pub(crate) fn spell_onto(self, written: &mut String, text: &str) {
-        match self {
-            Self::Unchanged => written.push_str(text),
-            Self::ToolNameSafe => push_safe_characters(written, text, true),
-            Self::ResponsesToolNameSafe if text.is_empty() => written.push('_'),
-            Self::ResponsesToolNameSafe => push_safe_characters(written, text, false),
-        }
-    }
-}
-
-// Each character of `text` onto `written`: itself within `A-Za-z0-9_`, and `-` too where
-// `is_hyphen_kept`, else `_`.
-fn push_safe_characters(written: &mut String, text: &str, is_hyphen_kept: bool) {
-    written.extend(text.chars().map(|character| {
-        if character.is_ascii_alphanumeric()
-            || character == '_'
-            || (is_hyphen_kept && character == '-')
-        {
-            character
-        } else {
-            '_'
-        }
-    }));
-}
-
 /// A provider's own writer of a whole tool-server name, given the server's name and the name, for
 /// a provider that cuts or qualifies the name beyond spelling its parts.
 pub type WrittenNameFit = fn(server: &str, name: &str) -> String;
@@ -81,6 +54,18 @@ pub struct WrittenNameForm {
     pub fit: Option<WrittenNameFit>,
 }
 
+impl WrittenNameSpelling {
+    /// `text` spelled this way, onto the end of `written`.
+    pub(crate) fn spell_onto(self, written: &mut String, text: &str) {
+        match self {
+            Self::Unchanged => written.push_str(text),
+            Self::ToolNameSafe => push_safe_characters(written, text, true),
+            Self::ResponsesToolNameSafe if text.is_empty() => written.push('_'),
+            Self::ResponsesToolNameSafe => push_safe_characters(written, text, false),
+        }
+    }
+}
+
 impl WrittenNameForm {
     /// `name` written in this form: the fit's name where the form has one and a server is given,
     /// else the opening, then `server` spelled as the form spells it and the joiner where a
@@ -99,6 +84,21 @@ impl WrittenNameForm {
         written.push_str(self.closing);
         written
     }
+}
+
+// Each character of `text` onto `written`: itself within `A-Za-z0-9_`, and `-` too where
+// `is_hyphen_kept`, else `_`.
+fn push_safe_characters(written: &mut String, text: &str, is_hyphen_kept: bool) {
+    written.extend(text.chars().map(|character| {
+        if character.is_ascii_alphanumeric()
+            || character == '_'
+            || (is_hyphen_kept && character == '-')
+        {
+            character
+        } else {
+            '_'
+        }
+    }));
 }
 
 #[cfg(test)]

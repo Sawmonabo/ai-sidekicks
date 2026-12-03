@@ -4,8 +4,6 @@
 //! process is handed. The lead is read from the session's log; a session opens and resumes at the
 //! permission level stored on it, at the posture that level runs at in the session's repository.
 
-pub mod function_legs;
-
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -61,6 +59,7 @@ use sidekicks_workspace::project::records::{ProjectReadError, ProjectRecords};
 use sidekicks_workspace::row_guards::{BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH};
 use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
 
+use self::function_legs::SessionFunctionLegsFor;
 use crate::console_state::{
     read_session_advisor_model, read_session_auto_memory, read_session_max_steps_per_turn,
     read_session_mode,
@@ -70,7 +69,7 @@ use crate::run::agent::{SessionLead, read_session_lead};
 use crate::run::binding_cursors::{RunBindingCursorError, RunBindingCursors};
 use crate::run::stored_leg::read_session_leg;
 
-use self::function_legs::SessionFunctionLegsFor;
+pub mod function_legs;
 
 /// The statements the port prepares on a pooled connection: the lead, the working folder, the run
 /// folder, the level, the mode, the step bound, the advisor, the auto-memory switch, and the

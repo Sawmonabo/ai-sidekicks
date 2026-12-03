@@ -42,116 +42,6 @@ const PLANTED_SECRETS: [&str; 5] = [
 // The id of the one file a test stores.
 const MANIFEST_ID: &str = "0192f0c1-7a3b-7c00-8000-000000000001";
 
-// Stores `bytes` as one of the session's files named `file_name` under the manifest id
-// `manifest_id`, answering it.
-async fn store_file(
-    log: &TranscriptTestLog,
-    payloads: &PayloadStore,
-    spool: &Path,
-    bytes: &[u8],
-    file_name: &str,
-    manifest_id: &str,
-) -> String {
-    let content_hash = ContentHash::of_sha256(&Sha256::digest(bytes));
-    fs::write(spool, bytes).expect("the spool is written");
-    payloads
-        .admit(spool.to_path_buf(), &content_hash, async { Ok(()) })
-        .await
-        .expect("the bytes are stored");
-    log.session_log
-        .writer
-        .execute(
-            "INSERT INTO artifact_manifests (id, session_id, artifact_type, content_hash, \
-             size_bytes, metadata, created_at) VALUES (?1, ?2, 'file', ?3, ?4, ?5, \
-             '2026-10-21T09:00:00.000Z')",
-            params![
-                manifest_id,
-                log.session_log.session_id.text().as_str(),
-                content_hash.as_str(),
-                i64::try_from(bytes.len()).expect("a small file"),
-                serde_json::json!({ "fileName": file_name }).to_string(),
-            ],
-        )
-        .expect("the manifest is written");
-    manifest_id.to_owned()
-}
-
-// Writes the account's credential home and the data folder's secrets beside the store, each
-// holding a planted secret, and answers the home's path.
-fn plant_secrets(log: &TranscriptTestLog, homes: &Path) -> String {
-    let [home_marker, credential, pasted_token, workflow_secret, key] = PLANTED_SECRETS;
-    let home = homes.join(home_marker);
-    fs::create_dir_all(&home).expect("the account's home is made");
-    fs::write(
-        home.join(".credentials.json"),
-        serde_json::json!({ "accessToken": credential, "privateKey": key }).to_string(),
-    )
-    .expect("the credential is written");
-    let data_folder = log.session_log.database.path();
-    let data_folder = data_folder
-        .parent()
-        .expect("the store sits in its data folder");
-    fs::write(
-        data_folder.join("secrets.json"),
-        serde_json::json!({ "items": { "pasted": pasted_token, "deploy": workflow_secret } })
-            .to_string(),
-    )
-    .expect("the secrets file is written");
-    home.to_string_lossy().into_owned()
-}
-
-fn seed_rows(log: &TranscriptTestLog, home: &str) {
-    insert_session_row(
-        &log.session_log.writer,
-        log.session_log.session_id.text().as_str(),
-        None,
-        None,
-    );
-    log.session_log
-        .writer
-        .execute(
-            "INSERT INTO queue_items (id, session_id, state, payload, position, created_at, \
-             updated_at) VALUES ('queued-1', ?1, 'canceled', ?2, 0, '2026-10-21T09:00:00.000Z', \
-             '2026-10-21T09:00:00.000Z')",
-            params![
-                log.session_log.session_id.text().as_str(),
-                serde_json::json!({ "text": "a message canceled before it was sent" }).to_string(),
-            ],
-        )
-        .expect("the queue item is written");
-    log.session_log
-        .writer
-        .execute(
-            "INSERT INTO interventions (id, target_run_id, type, state, payload, \
-             expected_run_version, client_idempotency_key, created_at) VALUES ('stop-1', ?1, \
-             'interrupt', 'rejected', ?2, 0, 'key-1', '2026-10-21T09:00:00.000Z')",
-            params![
-                log.session_log.run_id.text().as_str(),
-                serde_json::json!({ "reason": "a refused interrupt's own words" }).to_string(),
-            ],
-        )
-        .expect("the intervention is written");
-    log.session_log
-        .writer
-        .execute(
-            "INSERT INTO provider_accounts (account_id, provider, display_label, \
-             display_label_folded, credential_home_path, billing_mode, observed_account_plan, \
-             created_at, updated_at) VALUES ('account-1', 'claude', 'Work', 'work', ?1, \
-             'unknown', 'max', '2026-10-21T09:00:00.000Z', '2026-10-21T09:00:00.000Z')",
-            [home],
-        )
-        .expect("the account is written");
-}
-
-async fn wait_until_finished(exports: &DataExports, job_id: DataExportJobId) -> DataExportProgress {
-    let mut progress = exports.follow(job_id).expect("the job is known");
-    let ended = progress
-        .wait_for(|progress| progress.as_ref().is_some_and(is_finished))
-        .await
-        .expect("the job reports its end");
-    ended.clone().expect("an ended job has progress")
-}
-
 // A seeded store's export holds the session's events with a compressed body decoded, its queue
 // item and intervention, its file, the account with no home path and the README, and no byte of
 // a credential, pasted token, workflow secret or key; a second start while one runs and a start
@@ -273,44 +163,6 @@ async fn an_export_holds_every_part_decoded_and_no_credential() {
             }
         }
     }
-}
-
-// The exports of `log`'s store, with an empty artifact store in `store_folder`.
-fn exports_of(log: &TranscriptTestLog, store_folder: &Path) -> DataExports {
-    DataExports::new(DataExportDeps {
-        reads: Arc::new(DatabaseReadPool::new(
-            log.session_log.database.path(),
-            ARTIFACT_STATEMENT_CAPACITY,
-        )),
-        read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
-        payloads: Arc::new(
-            PayloadStore::new(store_folder.join("objects")).expect("the payload store opens"),
-        ),
-        data_folder: store_folder.to_path_buf(),
-    })
-}
-
-// Exports `log`'s store into a new folder and answers the session's file's lines.
-async fn export_session_lines(log: &TranscriptTestLog) -> Vec<String> {
-    let folder = tempfile::tempdir().expect("the test's folder is made");
-    let exports = exports_of(log, folder.path());
-    let destination = folder.path().join("sidekicks-export");
-    let job_id = exports
-        .start(destination.clone())
-        .expect("the export starts");
-    let ended = wait_until_finished(&exports, job_id).await;
-    assert!(
-        matches!(ended, DataExportProgress::Completed { .. }),
-        "{ended:?}"
-    );
-    fs::read_to_string(destination.join("sessions").join(format!(
-        "{}.jsonl",
-        log.session_log.session_id.text().as_str()
-    )))
-    .expect("the session's file reads")
-    .lines()
-    .map(str::to_owned)
-    .collect()
 }
 
 // A reply too long for a page, stored as three pieces of several frames each, is written a frame
@@ -628,4 +480,152 @@ async fn a_chats_export_carries_every_version_of_its_folder_once() {
             );
         }
     }
+}
+
+// The exports of `log`'s store, with an empty artifact store in `store_folder`.
+fn exports_of(log: &TranscriptTestLog, store_folder: &Path) -> DataExports {
+    DataExports::new(DataExportDeps {
+        reads: Arc::new(DatabaseReadPool::new(
+            log.session_log.database.path(),
+            ARTIFACT_STATEMENT_CAPACITY,
+        )),
+        read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
+        payloads: Arc::new(
+            PayloadStore::new(store_folder.join("objects")).expect("the payload store opens"),
+        ),
+        data_folder: store_folder.to_path_buf(),
+    })
+}
+
+// Exports `log`'s store into a new folder and answers the session's file's lines.
+async fn export_session_lines(log: &TranscriptTestLog) -> Vec<String> {
+    let folder = tempfile::tempdir().expect("the test's folder is made");
+    let exports = exports_of(log, folder.path());
+    let destination = folder.path().join("sidekicks-export");
+    let job_id = exports
+        .start(destination.clone())
+        .expect("the export starts");
+    let ended = wait_until_finished(&exports, job_id).await;
+    assert!(
+        matches!(ended, DataExportProgress::Completed { .. }),
+        "{ended:?}"
+    );
+    fs::read_to_string(destination.join("sessions").join(format!(
+        "{}.jsonl",
+        log.session_log.session_id.text().as_str()
+    )))
+    .expect("the session's file reads")
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+// Stores `bytes` as one of the session's files named `file_name` under the manifest id
+// `manifest_id`, answering it.
+async fn store_file(
+    log: &TranscriptTestLog,
+    payloads: &PayloadStore,
+    spool: &Path,
+    bytes: &[u8],
+    file_name: &str,
+    manifest_id: &str,
+) -> String {
+    let content_hash = ContentHash::of_sha256(&Sha256::digest(bytes));
+    fs::write(spool, bytes).expect("the spool is written");
+    payloads
+        .admit(spool.to_path_buf(), &content_hash, async { Ok(()) })
+        .await
+        .expect("the bytes are stored");
+    log.session_log
+        .writer
+        .execute(
+            "INSERT INTO artifact_manifests (id, session_id, artifact_type, content_hash, \
+             size_bytes, metadata, created_at) VALUES (?1, ?2, 'file', ?3, ?4, ?5, \
+             '2026-10-21T09:00:00.000Z')",
+            params![
+                manifest_id,
+                log.session_log.session_id.text().as_str(),
+                content_hash.as_str(),
+                i64::try_from(bytes.len()).expect("a small file"),
+                serde_json::json!({ "fileName": file_name }).to_string(),
+            ],
+        )
+        .expect("the manifest is written");
+    manifest_id.to_owned()
+}
+
+// Writes the account's credential home and the data folder's secrets beside the store, each
+// holding a planted secret, and answers the home's path.
+fn plant_secrets(log: &TranscriptTestLog, homes: &Path) -> String {
+    let [home_marker, credential, pasted_token, workflow_secret, key] = PLANTED_SECRETS;
+    let home = homes.join(home_marker);
+    fs::create_dir_all(&home).expect("the account's home is made");
+    fs::write(
+        home.join(".credentials.json"),
+        serde_json::json!({ "accessToken": credential, "privateKey": key }).to_string(),
+    )
+    .expect("the credential is written");
+    let data_folder = log.session_log.database.path();
+    let data_folder = data_folder
+        .parent()
+        .expect("the store sits in its data folder");
+    fs::write(
+        data_folder.join("secrets.json"),
+        serde_json::json!({ "items": { "pasted": pasted_token, "deploy": workflow_secret } })
+            .to_string(),
+    )
+    .expect("the secrets file is written");
+    home.to_string_lossy().into_owned()
+}
+
+fn seed_rows(log: &TranscriptTestLog, home: &str) {
+    insert_session_row(
+        &log.session_log.writer,
+        log.session_log.session_id.text().as_str(),
+        None,
+        None,
+    );
+    log.session_log
+        .writer
+        .execute(
+            "INSERT INTO queue_items (id, session_id, state, payload, position, created_at, \
+             updated_at) VALUES ('queued-1', ?1, 'canceled', ?2, 0, '2026-10-21T09:00:00.000Z', \
+             '2026-10-21T09:00:00.000Z')",
+            params![
+                log.session_log.session_id.text().as_str(),
+                serde_json::json!({ "text": "a message canceled before it was sent" }).to_string(),
+            ],
+        )
+        .expect("the queue item is written");
+    log.session_log
+        .writer
+        .execute(
+            "INSERT INTO interventions (id, target_run_id, type, state, payload, \
+             expected_run_version, client_idempotency_key, created_at) VALUES ('stop-1', ?1, \
+             'interrupt', 'rejected', ?2, 0, 'key-1', '2026-10-21T09:00:00.000Z')",
+            params![
+                log.session_log.run_id.text().as_str(),
+                serde_json::json!({ "reason": "a refused interrupt's own words" }).to_string(),
+            ],
+        )
+        .expect("the intervention is written");
+    log.session_log
+        .writer
+        .execute(
+            "INSERT INTO provider_accounts (account_id, provider, display_label, \
+             display_label_folded, credential_home_path, billing_mode, observed_account_plan, \
+             created_at, updated_at) VALUES ('account-1', 'claude', 'Work', 'work', ?1, \
+             'unknown', 'max', '2026-10-21T09:00:00.000Z', '2026-10-21T09:00:00.000Z')",
+            [home],
+        )
+        .expect("the account is written");
+}
+
+async fn wait_until_finished(exports: &DataExports, job_id: DataExportJobId) -> DataExportProgress {
+    let mut progress = exports.follow(job_id).expect("the job is known");
+    let ended = progress
+        .wait_for(|progress| progress.as_ref().is_some_and(is_finished))
+        .await
+        .expect("the job reports its end");
+    ended.clone().expect("an ended job has progress")
 }

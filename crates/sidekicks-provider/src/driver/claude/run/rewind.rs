@@ -99,27 +99,6 @@ enum ClaudeRewindRefusal {
     Expired,
 }
 
-impl ClaudeRewindRefusal {
-    /// Whether Claude Code marks a cut it refused for this reason as one a caller may send again.
-    fn may_be_sent_again(self) -> bool {
-        match self {
-            Self::CommandsQueued
-            | Self::TurnRunning
-            | Self::TargetNotFound
-            | Self::PersistFailed
-            | Self::StateChanged
-            | Self::Expired => true,
-            Self::PromptPending
-            | Self::StaleTarget
-            | Self::UnseenLaterTurn
-            | Self::PollToolResultTarget
-            | Self::TargetSplitsToolCall
-            | Self::DeliveredPollEventsInRange
-            | Self::UsageLimited => false,
-        }
-    }
-}
-
 // What one `rewind_conversation` answered.
 enum ClaudeCutAnswer {
     // The cut landed, with the text of the message it removed where Claude Code returned it.
@@ -133,37 +112,6 @@ struct ClaudeCutRefusal {
     reason: Option<String>,
     refusal: Option<ClaudeRewindRefusal>,
     is_target_not_found: bool,
-}
-
-impl ClaudeCutRefusal {
-    // Whether Claude Code found no entry for the cut's target: its flag, or the code.
-    fn is_target_missing(&self) -> bool {
-        self.is_target_not_found || self.refusal == Some(ClaudeRewindRefusal::TargetNotFound)
-    }
-
-    // A cut refused for a code Claude Code marks sendable again, with its target found, goes once
-    // more; a missing target is no resend, and a word outside the set is final.
-    fn may_be_sent_again(&self) -> bool {
-        !self.is_target_missing()
-            && self
-                .refusal
-                .is_some_and(ClaudeRewindRefusal::may_be_sent_again)
-    }
-
-    // A missing target is `TargetNotHeld`, which the daemon reads the cut's own rows for; any
-    // other refusal is `Degraded`. Each names Claude Code's reason.
-    fn into_result(self) -> RewindConversationResult {
-        let is_target_missing = self.is_target_missing();
-        let fallback_action = self
-            .reason
-            .filter(|reason| !reason.is_empty())
-            .map(|reason| format!("rewind-refused: {reason}"));
-        if is_target_missing {
-            RewindConversationResult::TargetNotHeld { fallback_action }
-        } else {
-            RewindConversationResult::Degraded { fallback_action }
-        }
-    }
 }
 
 /// The person's undo and the cut of a turn too long to fit, on live Claude Code sessions.
@@ -429,6 +377,58 @@ impl ClaudeConversationCuts {
 
     fn lock_prompts(&self) -> std::sync::MutexGuard<'_, ClaudeSentPrompts> {
         lock(&self.prompts)
+    }
+}
+
+impl ClaudeRewindRefusal {
+    /// Whether Claude Code marks a cut it refused for this reason as one a caller may send again.
+    fn may_be_sent_again(self) -> bool {
+        match self {
+            Self::CommandsQueued
+            | Self::TurnRunning
+            | Self::TargetNotFound
+            | Self::PersistFailed
+            | Self::StateChanged
+            | Self::Expired => true,
+            Self::PromptPending
+            | Self::StaleTarget
+            | Self::UnseenLaterTurn
+            | Self::PollToolResultTarget
+            | Self::TargetSplitsToolCall
+            | Self::DeliveredPollEventsInRange
+            | Self::UsageLimited => false,
+        }
+    }
+}
+
+impl ClaudeCutRefusal {
+    // Whether Claude Code found no entry for the cut's target: its flag, or the code.
+    fn is_target_missing(&self) -> bool {
+        self.is_target_not_found || self.refusal == Some(ClaudeRewindRefusal::TargetNotFound)
+    }
+
+    // A cut refused for a code Claude Code marks sendable again, with its target found, goes once
+    // more; a missing target is no resend, and a word outside the set is final.
+    fn may_be_sent_again(&self) -> bool {
+        !self.is_target_missing()
+            && self
+                .refusal
+                .is_some_and(ClaudeRewindRefusal::may_be_sent_again)
+    }
+
+    // A missing target is `TargetNotHeld`, which the daemon reads the cut's own rows for; any
+    // other refusal is `Degraded`. Each names Claude Code's reason.
+    fn into_result(self) -> RewindConversationResult {
+        let is_target_missing = self.is_target_missing();
+        let fallback_action = self
+            .reason
+            .filter(|reason| !reason.is_empty())
+            .map(|reason| format!("rewind-refused: {reason}"));
+        if is_target_missing {
+            RewindConversationResult::TargetNotHeld { fallback_action }
+        } else {
+            RewindConversationResult::Degraded { fallback_action }
+        }
     }
 }
 

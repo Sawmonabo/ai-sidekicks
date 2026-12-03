@@ -31,88 +31,6 @@ const MOUNT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e72";
 const WORKSPACE_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e73";
 const NON_HOLDER_SESSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e74";
 
-/// The service over a test database whose sessions `SESSION_ID` and `OTHER_SESSION_ID` exist, and
-/// a connection the test writes rows through.
-async fn open_service(database: &TestDatabase) -> (Arc<WorkspaceService>, Connection) {
-    let log = open_log(database, None).await;
-    let reads = Arc::new(DatabaseReadPool::new(
-        database.path(),
-        WORKSPACE_SERVICE_STATEMENT_CAPACITY,
-    ));
-    let service = WorkspaceService::new(WorkspaceServiceDeps {
-        reads: Arc::clone(&reads),
-        events: Arc::new(WorkspaceEventEmitter::new(log.service)),
-        resolver: RepoRootResolver::new(test_git_runner()),
-        writer: log.writer,
-        occupancy: MountOccupancyReader::new(reads),
-    });
-    let rows = database.reader();
-    insert_session_row(&rows, SESSION_ID, None, None);
-    insert_session_row(&rows, OTHER_SESSION_ID, None, None);
-    (Arc::new(service), rows)
-}
-
-/// A repository made in a fresh temporary folder, every link resolved, kept while the folder is.
-async fn new_repository() -> (tempfile::TempDir, PathBuf) {
-    let temporary = tempfile::tempdir().expect("the temporary folder is made");
-    let root = real_path(temporary.path())
-        .expect("the temporary folder resolves")
-        .join("repository");
-    test_git_runner()
-        .run(None, GitCall::read([OsStr::new("init"), root.as_os_str()]))
-        .await
-        .expect("the repository is made");
-    (temporary, root)
-}
-
-/// Stores a project and its attached mount `MOUNT_ID` at `root`.
-fn insert_attached_mount(rows: &Connection, root: &Path) {
-    let root = root.to_string_lossy();
-    let active = <&'static str>::from(ProjectState::Active);
-    rows.execute_batch(&format!(
-        "INSERT INTO projects (id, name, slug, folder_path, state, setup, created_at, updated_at) \
-         VALUES ('project', 'app', 'app', '{root}', '{active}', '{{}}', '{PARENT_ROWS_AT}', \
-         '{PARENT_ROWS_AT}');
-         INSERT INTO repo_mounts (id, machine_id, local_path, canonical_root, project_id, \
-         attached_at, updated_at) VALUES ('{MOUNT_ID}', 'machine', '{root}', '{root}', \
-         'project', '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}')"
-    ))
-    .expect("the attached mount is admitted");
-}
-
-fn bind_request(session_id: &str) -> WorkspaceBindRequest {
-    WorkspaceBindRequest {
-        session_id: SessionId::new(session_id).expect("the id is a UUID"),
-        repo_mount_id: RepoMountId::new(MOUNT_ID).expect("the id is a UUID"),
-        execution_mode: ExecutionMode::BoundRoot,
-        directory: None,
-    }
-}
-
-fn list_request() -> WorkspaceListRequest {
-    WorkspaceListRequest {
-        session_id: SessionId::new(SESSION_ID).expect("the id is a UUID"),
-        repo_mount_id: None,
-    }
-}
-
-fn count(rows: &Connection, sql: &str) -> i64 {
-    rows.query_row(sql, [], |row| row.get(0))
-        .expect("the test counts rows")
-}
-
-fn refusal_code(error: &WorkspaceServiceError) -> RefusalCode {
-    match error {
-        WorkspaceServiceError::Refused(refusal) => refusal.code,
-        other @ (WorkspaceServiceError::Invariant(_)
-        | WorkspaceServiceError::Read(_)
-        | WorkspaceServiceError::Row(_)
-        | WorkspaceServiceError::HealthProjection(_)
-        | WorkspaceServiceError::Append(_)
-        | WorkspaceServiceError::Folder(_)) => panic!("the call is refused, not {other:?}"),
-    }
-}
-
 #[tokio::test]
 async fn a_bind_to_a_chat_folder_admits_each_holder_and_refuses_any_other_writing_nothing() {
     // Catches the bind refusing a holder that is not the chat the folder is made for, and a chat
@@ -230,4 +148,86 @@ async fn the_list_refuses_a_session_the_directory_does_not_hold() {
         .expect_err("an unknown session is refused");
 
     assert_eq!(refusal_code(&refused), RefusalCode::SessionNotFound);
+}
+
+/// The service over a test database whose sessions `SESSION_ID` and `OTHER_SESSION_ID` exist, and
+/// a connection the test writes rows through.
+async fn open_service(database: &TestDatabase) -> (Arc<WorkspaceService>, Connection) {
+    let log = open_log(database, None).await;
+    let reads = Arc::new(DatabaseReadPool::new(
+        database.path(),
+        WORKSPACE_SERVICE_STATEMENT_CAPACITY,
+    ));
+    let service = WorkspaceService::new(WorkspaceServiceDeps {
+        reads: Arc::clone(&reads),
+        events: Arc::new(WorkspaceEventEmitter::new(log.service)),
+        resolver: RepoRootResolver::new(test_git_runner()),
+        writer: log.writer,
+        occupancy: MountOccupancyReader::new(reads),
+    });
+    let rows = database.reader();
+    insert_session_row(&rows, SESSION_ID, None, None);
+    insert_session_row(&rows, OTHER_SESSION_ID, None, None);
+    (Arc::new(service), rows)
+}
+
+/// A repository made in a fresh temporary folder, every link resolved, kept while the folder is.
+async fn new_repository() -> (tempfile::TempDir, PathBuf) {
+    let temporary = tempfile::tempdir().expect("the temporary folder is made");
+    let root = real_path(temporary.path())
+        .expect("the temporary folder resolves")
+        .join("repository");
+    test_git_runner()
+        .run(None, GitCall::read([OsStr::new("init"), root.as_os_str()]))
+        .await
+        .expect("the repository is made");
+    (temporary, root)
+}
+
+/// Stores a project and its attached mount `MOUNT_ID` at `root`.
+fn insert_attached_mount(rows: &Connection, root: &Path) {
+    let root = root.to_string_lossy();
+    let active = <&'static str>::from(ProjectState::Active);
+    rows.execute_batch(&format!(
+        "INSERT INTO projects (id, name, slug, folder_path, state, setup, created_at, updated_at) \
+         VALUES ('project', 'app', 'app', '{root}', '{active}', '{{}}', '{PARENT_ROWS_AT}', \
+         '{PARENT_ROWS_AT}');
+         INSERT INTO repo_mounts (id, machine_id, local_path, canonical_root, project_id, \
+         attached_at, updated_at) VALUES ('{MOUNT_ID}', 'machine', '{root}', '{root}', \
+         'project', '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}')"
+    ))
+    .expect("the attached mount is admitted");
+}
+
+fn bind_request(session_id: &str) -> WorkspaceBindRequest {
+    WorkspaceBindRequest {
+        session_id: SessionId::new(session_id).expect("the id is a UUID"),
+        repo_mount_id: RepoMountId::new(MOUNT_ID).expect("the id is a UUID"),
+        execution_mode: ExecutionMode::BoundRoot,
+        directory: None,
+    }
+}
+
+fn list_request() -> WorkspaceListRequest {
+    WorkspaceListRequest {
+        session_id: SessionId::new(SESSION_ID).expect("the id is a UUID"),
+        repo_mount_id: None,
+    }
+}
+
+fn count(rows: &Connection, sql: &str) -> i64 {
+    rows.query_row(sql, [], |row| row.get(0))
+        .expect("the test counts rows")
+}
+
+fn refusal_code(error: &WorkspaceServiceError) -> RefusalCode {
+    match error {
+        WorkspaceServiceError::Refused(refusal) => refusal.code,
+        other @ (WorkspaceServiceError::Invariant(_)
+        | WorkspaceServiceError::Read(_)
+        | WorkspaceServiceError::Row(_)
+        | WorkspaceServiceError::HealthProjection(_)
+        | WorkspaceServiceError::Append(_)
+        | WorkspaceServiceError::Folder(_)) => panic!("the call is refused, not {other:?}"),
+    }
 }

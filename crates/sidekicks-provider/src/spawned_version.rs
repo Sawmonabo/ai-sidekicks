@@ -72,11 +72,6 @@ pub(crate) trait ProviderVersionHandshake:
 {
 }
 
-impl<Handshake> ProviderVersionHandshake for Handshake where
-    Handshake: AsyncFnOnce(&ProviderVersionHandshakeRequest) -> Result<String, DriverError>
-{
-}
-
 /// One spawned-build reading: the build that answered the handshake and what it reported. Never
 /// kept across spawns, so a later read sees a build replaced in the meantime.
 #[derive(Clone, Debug)]
@@ -85,6 +80,12 @@ pub(crate) struct SpawnedProviderVersionReading {
     pub(crate) resolved_executable_path: PathBuf,
     /// The version it reported.
     pub(crate) report: DriverCliVersionReport,
+}
+
+// Why the search path gave no build: the last candidate's resolve error, or none was found.
+struct SearchPathMiss {
+    cause: io::Error,
+    is_build_found: bool,
 }
 
 /// The version a provider printed: the text as printed, and the first `X.Y.Z` word in it as its
@@ -230,10 +231,9 @@ pub(crate) fn to_binding_version_carriers(
     }
 }
 
-// Why the search path gave no build: the last candidate's resolve error, or none was found.
-struct SearchPathMiss {
-    cause: io::Error,
-    is_build_found: bool,
+impl<Handshake> ProviderVersionHandshake for Handshake where
+    Handshake: AsyncFnOnce(&ProviderVersionHandshakeRequest) -> Result<String, DriverError>
+{
 }
 
 // The first build `command` names along `environment`'s `PATH`, resolved to its real path. Fails

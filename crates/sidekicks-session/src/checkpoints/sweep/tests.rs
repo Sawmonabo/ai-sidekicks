@@ -59,110 +59,6 @@ pub(super) fn sweep_over(fixture: &Fixture) -> (CheckpointSweep, Arc<TestWallClo
     (sweep, clock)
 }
 
-// One whole pass, its clock set past the test's writes.
-async fn pass(sweep: &CheckpointSweep, clock: &TestWallClock) -> CheckpointSweepCounts {
-    clock.set_now(SystemTime::now() + SETTLED_READ_DELAY);
-    let (counts, failure) = sweep.run_pass(&CancellationToken::new()).await;
-    if let Some(failure) = failure {
-        panic!("the pass runs, got {failure:?}");
-    }
-    counts
-}
-
-// Opens a window, lets its command begin covered, and closes it as exited once `during` ran.
-async fn run_window(fixture: &Fixture, during: impl AsyncFnOnce()) -> PortWindowId {
-    let window = fixture.open_window().await;
-    fixture.windows.command_began(&window, true).await;
-    during().await;
-    fixture
-        .close(
-            window.clone(),
-            CommandWindowEnd::Exited {
-                exit_code: Some(0),
-                signal: None,
-            },
-        )
-        .await;
-    window
-}
-
-// The one capture folder under `owner`, the large files' and the copies' folders aside.
-fn capture_folder_of(owner: &Path) -> PathBuf {
-    let mut folders: Vec<PathBuf> = fs::read_dir(owner.join(CAPTURES_SEGMENT))
-        .expect("the captures folder is listed")
-        .map(|entry| entry.expect("the entry reads").path())
-        .filter(|path| {
-            path.file_name()
-                .is_some_and(|name| name != "large" && name != "copies")
-        })
-        .collect();
-    assert_eq!(folders.len(), 1, "one capture folder: {folders:?}");
-    folders.remove(0)
-}
-
-// Whether git in `folder` answers `arguments` without failing.
-async fn git_succeeds(git: &GitRunner, folder: &Path, arguments: &[&str]) -> bool {
-    git.run(None, GitCall::read(in_folder(folder, arguments)))
-        .await
-        .is_ok()
-}
-
-// Writes `text` as a blob packed alone into the capture folder `folder`, its loose copy removed,
-// and answers its id.
-async fn pack_lone_blob(git: &GitRunner, folder: &Path, text: &str) -> String {
-    let blob = git_in_with_input(git, folder, &["hash-object", "-w", "--stdin"], text).await;
-    let listed = format!("{blob}\n");
-    git_in_with_input(
-        git,
-        folder,
-        &["pack-objects", "-q", "objects/pack/pack"],
-        &listed,
-    )
-    .await;
-    git_in(git, folder, &["prune-packed"]).await;
-    blob
-}
-
-// The window's capture columns named `columns`, in order.
-fn window_columns<const N: usize>(
-    fixture: &Fixture,
-    window: &PortWindowId,
-    columns: [&str; N],
-) -> [String; N] {
-    let sql = format!(
-        "SELECT {} FROM checkpoint_commands WHERE window_id = ?1",
-        columns.join(", ")
-    );
-    fixture
-        .database
-        .reader()
-        .query_row(&sql, [window.as_str()], |row| {
-            let mut values = Vec::with_capacity(N);
-            for index in 0..N {
-                values.push(row.get::<_, String>(index)?);
-            }
-            Ok(values)
-        })
-        .expect("the window's row reads")
-        .try_into()
-        .expect("one value per column")
-}
-
-// Sets every pack of the capture folder `folder` two hours back, by path, since git writes them
-// read-only.
-fn age_packs(folder: &Path) {
-    let aged = FileTimes::new().set_modified(SystemTime::now() - PACK_AGE);
-    for entry in fs::read_dir(folder.join("objects").join("pack")).expect("the packs are listed") {
-        let path = entry.expect("the entry reads").path();
-        if path
-            .extension()
-            .is_some_and(|extension| extension == "pack")
-        {
-            fs::set_times(&path, aged).expect("the pack is aged");
-        }
-    }
-}
-
 // Kills: the owed rows not read, a row deleted while its folder stays (the absent volume's row
 // goes), and a folder on an absent volume removed.
 #[tokio::test]
@@ -381,4 +277,108 @@ async fn a_deleted_runs_objects_go_and_every_capture_the_store_holds_stays_whole
         listing.lines().all(|line| !line.starts_with('?')),
         "every kept capture is whole: {listing}"
     );
+}
+
+// One whole pass, its clock set past the test's writes.
+async fn pass(sweep: &CheckpointSweep, clock: &TestWallClock) -> CheckpointSweepCounts {
+    clock.set_now(SystemTime::now() + SETTLED_READ_DELAY);
+    let (counts, failure) = sweep.run_pass(&CancellationToken::new()).await;
+    if let Some(failure) = failure {
+        panic!("the pass runs, got {failure:?}");
+    }
+    counts
+}
+
+// Opens a window, lets its command begin covered, and closes it as exited once `during` ran.
+async fn run_window(fixture: &Fixture, during: impl AsyncFnOnce()) -> PortWindowId {
+    let window = fixture.open_window().await;
+    fixture.windows.command_began(&window, true).await;
+    during().await;
+    fixture
+        .close(
+            window.clone(),
+            CommandWindowEnd::Exited {
+                exit_code: Some(0),
+                signal: None,
+            },
+        )
+        .await;
+    window
+}
+
+// The one capture folder under `owner`, the large files' and the copies' folders aside.
+fn capture_folder_of(owner: &Path) -> PathBuf {
+    let mut folders: Vec<PathBuf> = fs::read_dir(owner.join(CAPTURES_SEGMENT))
+        .expect("the captures folder is listed")
+        .map(|entry| entry.expect("the entry reads").path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name != "large" && name != "copies")
+        })
+        .collect();
+    assert_eq!(folders.len(), 1, "one capture folder: {folders:?}");
+    folders.remove(0)
+}
+
+// Whether git in `folder` answers `arguments` without failing.
+async fn git_succeeds(git: &GitRunner, folder: &Path, arguments: &[&str]) -> bool {
+    git.run(None, GitCall::read(in_folder(folder, arguments)))
+        .await
+        .is_ok()
+}
+
+// Writes `text` as a blob packed alone into the capture folder `folder`, its loose copy removed,
+// and answers its id.
+async fn pack_lone_blob(git: &GitRunner, folder: &Path, text: &str) -> String {
+    let blob = git_in_with_input(git, folder, &["hash-object", "-w", "--stdin"], text).await;
+    let listed = format!("{blob}\n");
+    git_in_with_input(
+        git,
+        folder,
+        &["pack-objects", "-q", "objects/pack/pack"],
+        &listed,
+    )
+    .await;
+    git_in(git, folder, &["prune-packed"]).await;
+    blob
+}
+
+// The window's capture columns named `columns`, in order.
+fn window_columns<const N: usize>(
+    fixture: &Fixture,
+    window: &PortWindowId,
+    columns: [&str; N],
+) -> [String; N] {
+    let sql = format!(
+        "SELECT {} FROM checkpoint_commands WHERE window_id = ?1",
+        columns.join(", ")
+    );
+    fixture
+        .database
+        .reader()
+        .query_row(&sql, [window.as_str()], |row| {
+            let mut values = Vec::with_capacity(N);
+            for index in 0..N {
+                values.push(row.get::<_, String>(index)?);
+            }
+            Ok(values)
+        })
+        .expect("the window's row reads")
+        .try_into()
+        .expect("one value per column")
+}
+
+// Sets every pack of the capture folder `folder` two hours back, by path, since git writes them
+// read-only.
+fn age_packs(folder: &Path) {
+    let aged = FileTimes::new().set_modified(SystemTime::now() - PACK_AGE);
+    for entry in fs::read_dir(folder.join("objects").join("pack")).expect("the packs are listed") {
+        let path = entry.expect("the entry reads").path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "pack")
+        {
+            fs::set_times(&path, aged).expect("the pack is aged");
+        }
+    }
 }

@@ -7,11 +7,6 @@
 //! folder's `projects` folder, and for that to appear in the config folder; where none runs, the
 //! transcript is read once at the notice.
 
-mod fold;
-mod project_key;
-#[cfg(test)]
-mod tests;
-
 use std::collections::HashMap;
 use std::error::Error;
 use std::io::{self, SeekFrom};
@@ -32,6 +27,9 @@ use crate::driver::claude::session::conversation_file::lines::ConversationLines;
 use crate::port::session_message_reading_publisher::{
     SessionMessageReading, SessionMessageReadingPublisher,
 };
+
+mod fold;
+mod project_key;
 
 /// The size of each chunk a read of the transcript at a notice takes, so a long transcript is read
 /// in bounded pieces.
@@ -549,3 +547,6 @@ fn fold_chunk(
     replies.publish(delivered);
     true
 }
+
+#[cfg(test)]
+mod tests;

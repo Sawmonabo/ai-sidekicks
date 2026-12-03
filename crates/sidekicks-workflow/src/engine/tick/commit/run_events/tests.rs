@@ -42,77 +42,6 @@ const RUN_ID_TEXT: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e82";
 const OTHER_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e90";
 const OTHER_SESSION_ID: &str = "00000000-0000-7000-8000-0000000000aa";
 
-/// The session the test's first run lives in.
-fn test_session_id() -> SessionId {
-    SessionId::new(TEST_SESSION_ID).expect("the test's session id")
-}
-
-/// The wait columns of the step at `execution_index` in `run`, each as stored text or NULL.
-fn wait_columns(harness: &TurnHarness, run: &str, execution_index: u32) -> Vec<Option<String>> {
-    harness
-        .rows
-        .query_row(
-            "SELECT wait_cause, wait_started_at, wait_deadline_at, wait_account_id, resume_at, \
-             wait_id FROM workflow_steps WHERE workflow_run_id = ?1 AND execution_index = ?2",
-            params![run, execution_index],
-            |row| (0..6).map(|column| row.get(column)).collect(),
-        )
-        .expect("the step's wait columns read")
-}
-
-/// The status, person-wait start and person-wait milliseconds of the run `run`.
-fn run_row(harness: &TurnHarness, run: &str) -> (String, Option<String>, i64, Option<String>) {
-    harness
-        .rows
-        .query_row(
-            "SELECT status, person_wait_since, person_wait_ms, finished_at FROM workflow_runs \
-             WHERE id = ?1",
-            params![run],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .expect("the run's row reads")
-}
-
-/// The stored events of `session`, each its sequence, type and payload, in sequence order.
-fn session_events(harness: &TurnHarness, session: &str) -> Vec<(i64, String, Value)> {
-    harness
-        .events()
-        .into_iter()
-        .filter(|(_, _, _, payload)| payload["sessionId"] == json!(session))
-        .map(|(sequence, event_type, _, payload)| (sequence, event_type, payload))
-        .collect()
-}
-
-/// The step of the test node at `execution_index`, waiting on `cause`, stored in `run`.
-fn store_waiting(harness: &TurnHarness, run: &str, execution_index: u32, cause: WorkflowWaitCause) {
-    insert_step(
-        &harness.rows,
-        run,
-        &TestStep {
-            execution_index,
-            status: WorkflowStepStatus::Waiting,
-            wait_cause: Some(cause),
-            wait_account_id: (cause == WorkflowWaitCause::Account).then_some("account-1"),
-            resume_at: None,
-        },
-    );
-}
-
-/// The wait id the test rows give the person wait of the step at `execution_index`.
-fn stored_wait_id(execution_index: u32) -> UuidTextForm {
-    UuidTextForm::new(&format!("00000000-0000-7000-8000-{execution_index:012x}"))
-        .expect("the test's wait id")
-}
-
-fn item(json: Value) -> WorkflowItem {
-    WorkflowItem {
-        json: AnyValue(json),
-        binary: None,
-        paired_item: None,
-        error: None,
-    }
-}
-
 /// What an answer case answers, and when.
 #[derive(Clone, Copy, Debug)]
 enum AnswerCase {
@@ -415,4 +344,75 @@ async fn keep_going_moves_every_held_step_in_one_write() {
     );
     assert_eq!(session_events(&harness, TEST_SESSION_ID).len(), 4);
     assert_eq!(session_events(&harness, OTHER_SESSION_ID).len(), 2);
+}
+
+/// The session the test's first run lives in.
+fn test_session_id() -> SessionId {
+    SessionId::new(TEST_SESSION_ID).expect("the test's session id")
+}
+
+/// The wait columns of the step at `execution_index` in `run`, each as stored text or NULL.
+fn wait_columns(harness: &TurnHarness, run: &str, execution_index: u32) -> Vec<Option<String>> {
+    harness
+        .rows
+        .query_row(
+            "SELECT wait_cause, wait_started_at, wait_deadline_at, wait_account_id, resume_at, \
+             wait_id FROM workflow_steps WHERE workflow_run_id = ?1 AND execution_index = ?2",
+            params![run, execution_index],
+            |row| (0..6).map(|column| row.get(column)).collect(),
+        )
+        .expect("the step's wait columns read")
+}
+
+/// The status, person-wait start and person-wait milliseconds of the run `run`.
+fn run_row(harness: &TurnHarness, run: &str) -> (String, Option<String>, i64, Option<String>) {
+    harness
+        .rows
+        .query_row(
+            "SELECT status, person_wait_since, person_wait_ms, finished_at FROM workflow_runs \
+             WHERE id = ?1",
+            params![run],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("the run's row reads")
+}
+
+/// The stored events of `session`, each its sequence, type and payload, in sequence order.
+fn session_events(harness: &TurnHarness, session: &str) -> Vec<(i64, String, Value)> {
+    harness
+        .events()
+        .into_iter()
+        .filter(|(_, _, _, payload)| payload["sessionId"] == json!(session))
+        .map(|(sequence, event_type, _, payload)| (sequence, event_type, payload))
+        .collect()
+}
+
+/// The step of the test node at `execution_index`, waiting on `cause`, stored in `run`.
+fn store_waiting(harness: &TurnHarness, run: &str, execution_index: u32, cause: WorkflowWaitCause) {
+    insert_step(
+        &harness.rows,
+        run,
+        &TestStep {
+            execution_index,
+            status: WorkflowStepStatus::Waiting,
+            wait_cause: Some(cause),
+            wait_account_id: (cause == WorkflowWaitCause::Account).then_some("account-1"),
+            resume_at: None,
+        },
+    );
+}
+
+/// The wait id the test rows give the person wait of the step at `execution_index`.
+fn stored_wait_id(execution_index: u32) -> UuidTextForm {
+    UuidTextForm::new(&format!("00000000-0000-7000-8000-{execution_index:012x}"))
+        .expect("the test's wait id")
+}
+
+fn item(json: Value) -> WorkflowItem {
+    WorkflowItem {
+        json: AnyValue(json),
+        binary: None,
+        paired_item: None,
+        error: None,
+    }
 }

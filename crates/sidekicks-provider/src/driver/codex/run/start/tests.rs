@@ -21,22 +21,6 @@ use crate::port::run_host::test_host::EngineCall;
 /// How long a test waits before it counts a hold on the session's task as a deadlock.
 const DEADLOCK_BOUND: Duration = Duration::from_secs(10);
 
-fn turn_request() -> CodexTurnRequest {
-    CodexTurnRequest {
-        messages: vec![CodexTurnMessage {
-            text: "Go on.".to_owned(),
-            skills: Vec::new(),
-            attachments: Vec::new(),
-        }],
-        client_message_ids: vec!["message-1".to_owned()],
-        model: None,
-        output_speed: None,
-        output_speed_for_turn: None,
-        output_schema: None,
-        level: Some(PermissionLevel::Ask),
-    }
-}
-
 // Kills: the starting run left among the runs whose turn is starting after Codex answered (the
 // reply-first order), the open of a turn Codex started by itself taking a turn a run's start
 // claims (the frame-first order), the turn opened without the queue item of the first message its
@@ -253,4 +237,20 @@ async fn a_start_withdrawn_in_flight_interrupts_the_turn_codex_named() {
         panic!("the start is withdrawn: {started:?}");
     };
     assert_eq!(withdrawn, run_id);
+}
+
+fn turn_request() -> CodexTurnRequest {
+    CodexTurnRequest {
+        messages: vec![CodexTurnMessage {
+            text: "Go on.".to_owned(),
+            skills: Vec::new(),
+            attachments: Vec::new(),
+        }],
+        client_message_ids: vec!["message-1".to_owned()],
+        model: None,
+        output_speed: None,
+        output_speed_for_turn: None,
+        output_schema: None,
+        level: Some(PermissionLevel::Ask),
+    }
 }

@@ -65,16 +65,6 @@ pub(crate) struct ClaudeModelEffort {
     supported_effort_levels: Option<LenientList<String>>,
 }
 
-impl ClaudeModelEffort {
-    /// The levels the model takes, `None` when it has no effort axis: it says it takes no effort,
-    /// or lists no level.
-    pub(crate) fn into_levels(self) -> Option<Vec<String>> {
-        self.supported_effort_levels
-            .map(|levels| levels.0)
-            .filter(|levels| self.supports_effort != Some(false) && !levels.is_empty())
-    }
-}
-
 #[derive(Deserialize)]
 struct CommandRow {
     #[serde(default, deserialize_with = "read_lenient")]
@@ -106,12 +96,6 @@ pub(crate) struct ClaudeListedCommand {
 }
 
 lenient_object!(ModelRow, CommandRow, AgentRow);
-
-fn read_reply(reply: Option<&RawValue>) -> InitializeReply {
-    reply
-        .and_then(|reply| serde_json::from_str(reply.get()).ok())
-        .unwrap_or_default()
-}
 
 /// What `reply` declares about the process's models, styles, fast mode, commands and agents.
 pub(crate) fn read_claude_initialize_declaration(
@@ -154,6 +138,21 @@ pub(crate) fn read_claude_initialize_declaration(
             .collect(),
         agents: read_listed_agents(reply.agents),
     }
+}
+impl ClaudeModelEffort {
+    /// The levels the model takes, `None` when it has no effort axis: it says it takes no effort,
+    /// or lists no level.
+    pub(crate) fn into_levels(self) -> Option<Vec<String>> {
+        self.supported_effort_levels
+            .map(|levels| levels.0)
+            .filter(|levels| self.supports_effort != Some(false) && !levels.is_empty())
+    }
+}
+
+fn read_reply(reply: Option<&RawValue>) -> InitializeReply {
+    reply
+        .and_then(|reply| serde_json::from_str(reply.get()).ok())
+        .unwrap_or_default()
 }
 
 // The agents a reply's `agents` member offers, in its order, a row naming no agent skipped and an

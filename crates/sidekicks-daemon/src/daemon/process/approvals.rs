@@ -90,6 +90,29 @@ pub(crate) struct Approvals {
     pub(crate) machines: Arc<MachineRegistry>,
 }
 
+// Why the driver of a session whose rule is revoked could not be read.
+#[derive(Debug, thiserror::Error)]
+enum SessionDriverReadError {
+    // `session.notFound` or `provider.notFound`.
+    #[error(transparent)]
+    Refused(#[from] DomainError),
+    // The read did not reach the database.
+    #[error("the session's provider could not be read")]
+    Pool(#[from] DatabaseReadError),
+    // SQLite refused the read.
+    #[error("the session's provider could not be read")]
+    Database(#[from] rusqlite::Error),
+}
+
+/// The approval side's follows of the log, held for the stop.
+pub(crate) struct ApprovalAttachments {
+    // The reviewer's blocks' wakes, stopped first so no block waits on a stopped follow.
+    denials: FollowerAttachment,
+    sweep: ApprovalSweep,
+    rule_ending: SessionRuleEnding,
+    run_holds: RunHoldFollowing,
+}
+
 /// Builds the approval side over `deps`, its run holds reaching `engine`, which the run engine's
 /// own build hands it before the engine exists.
 pub(crate) fn build_approvals(engine: Weak<RunEngine>, deps: &ApprovalStart) -> Approvals {
@@ -153,61 +176,6 @@ pub(crate) fn build_approvals(engine: Weak<RunEngine>, deps: &ApprovalStart) -> 
     }
 }
 
-// Why the driver of a session whose rule is revoked could not be read.
-#[derive(Debug, thiserror::Error)]
-enum SessionDriverReadError {
-    // `session.notFound` or `provider.notFound`.
-    #[error(transparent)]
-    Refused(#[from] DomainError),
-    // The read did not reach the database.
-    #[error("the session's provider could not be read")]
-    Pool(#[from] DatabaseReadError),
-    // SQLite refused the read.
-    #[error("the session's provider could not be read")]
-    Database(#[from] rusqlite::Error),
-}
-
-// Takes a revoked rule out of force at the provider the session's lead runs on, read through
-// `reads` and found in `providers`, through its driver; a refusal of the read is the driver's
-// refusal, any other failure its own.
-fn revoke_at_session_provider(
-    reads: Arc<DatabaseReadPool>,
-    providers: Arc<ProviderRegistry>,
-    read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
-) -> RevokeAtProvider {
-    Box::new(move |params| {
-        let reads = Arc::clone(&reads);
-        let providers = Arc::clone(&providers);
-        let read_damaged_from_sequence = Arc::clone(&read_damaged_from_sequence);
-        async move {
-            let (_provider, _account, driver) = read_session_driver::<SessionDriverReadError>(
-                &reads,
-                &providers,
-                &*read_damaged_from_sequence,
-                params.session_id,
-            )
-            .await
-            .map_err(|error| match error {
-                SessionDriverReadError::Refused(refusal) => DriverError::from(refusal),
-                other @ (SessionDriverReadError::Pool(_) | SessionDriverReadError::Database(_)) => {
-                    DriverError::Internal(Box::new(other))
-                }
-            })?;
-            driver.revoke_rule(params).await
-        }
-        .boxed()
-    })
-}
-
-/// The approval side's follows of the log, held for the stop.
-pub(crate) struct ApprovalAttachments {
-    // The reviewer's blocks' wakes, stopped first so no block waits on a stopped follow.
-    denials: FollowerAttachment,
-    sweep: ApprovalSweep,
-    rule_ending: SessionRuleEnding,
-    run_holds: RunHoldFollowing,
-}
-
 /// Starts the approval side's follows of `followers`: the closed sessions' sweep and rule ends,
 /// the holds of each run that runs again with an ask open, and the reviewer's blocks' wakes. Called
 /// once the start's recovery pass has settled the runs, inside the daemon's runtime.
@@ -245,6 +213,38 @@ impl ApprovalAttachments {
         .filter_map(|(task, stopped)| stopped.err().map(|error| TaskStopFailure { task, error }))
         .collect()
     }
+}
+
+// Takes a revoked rule out of force at the provider the session's lead runs on, read through
+// `reads` and found in `providers`, through its driver; a refusal of the read is the driver's
+// refusal, any other failure its own.
+fn revoke_at_session_provider(
+    reads: Arc<DatabaseReadPool>,
+    providers: Arc<ProviderRegistry>,
+    read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
+) -> RevokeAtProvider {
+    Box::new(move |params| {
+        let reads = Arc::clone(&reads);
+        let providers = Arc::clone(&providers);
+        let read_damaged_from_sequence = Arc::clone(&read_damaged_from_sequence);
+        async move {
+            let (_provider, _account, driver) = read_session_driver::<SessionDriverReadError>(
+                &reads,
+                &providers,
+                &*read_damaged_from_sequence,
+                params.session_id,
+            )
+            .await
+            .map_err(|error| match error {
+                SessionDriverReadError::Refused(refusal) => DriverError::from(refusal),
+                other @ (SessionDriverReadError::Pool(_) | SessionDriverReadError::Database(_)) => {
+                    DriverError::Internal(Box::new(other))
+                }
+            })?;
+            driver.revoke_rule(params).await
+        }
+        .boxed()
+    })
 }
 
 #[cfg(test)]

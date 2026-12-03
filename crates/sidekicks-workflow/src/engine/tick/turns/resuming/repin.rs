@@ -78,6 +78,18 @@ pub(crate) enum RepinReadError {
     Plan(#[from] PartialRunPlanError),
 }
 
+/// Why a Resume may not move a run to another version.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RepinRefusal {
+    /// The named attempt is still in flight: running, held, pending or waiting, or it settled in
+    /// the Resume's turn ahead of the Resume, so its row is not yet written.
+    AttemptInFlight(WorkflowStepKey),
+    /// The target lacks a node whose outputs the run holds, or cannot reach a step it completed.
+    VersionUnaccountable,
+    /// The target lacks the nodes of these failed steps, which the Resume would run again.
+    FailedNodesMissing(Vec<WorkflowNodeId>),
+}
+
 impl EngineTick {
     /// The move of the run of `live`, which a Resume lifts, to `target`, or why it is refused with
     /// nothing written: `workflow.version.notFound` for a version no saved version of the run's
@@ -168,18 +180,6 @@ fn read_held_nodes(
             text_column(row, 0, closed_word)
         })?
         .collect()
-}
-
-/// Why a Resume may not move a run to another version.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum RepinRefusal {
-    /// The named attempt is still in flight: running, held, pending or waiting, or it settled in
-    /// the Resume's turn ahead of the Resume, so its row is not yet written.
-    AttemptInFlight(WorkflowStepKey),
-    /// The target lacks a node whose outputs the run holds, or cannot reach a step it completed.
-    VersionUnaccountable,
-    /// The target lacks the nodes of these failed steps, which the Resume would run again.
-    FailedNodesMissing(Vec<WorkflowNodeId>),
 }
 
 /// Why the run, whose live steps are `live_steps`, may not move to `target` on Resume, `None` where

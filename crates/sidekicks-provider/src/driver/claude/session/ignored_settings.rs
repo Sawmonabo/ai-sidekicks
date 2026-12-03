@@ -9,8 +9,6 @@
 //! no longer carries is let go with the notice that its file loads cleanly, so its return raises
 //! it again. A settings change is read again after a quiet second.
 
-mod doctor;
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,6 +48,8 @@ use crate::port::inbound_dispatch::InboundDispatch;
 use crate::run::delivery::InboundDelivery;
 use crate::spawned_version::ResolvedProviderExecutable;
 
+mod doctor;
+
 // How long the settings files stay unchanged before a change is read, so a save that truncates
 // and then writes is read once, whole.
 const SETTINGS_QUIET_TIME: Duration = Duration::from_secs(1);
@@ -79,6 +79,64 @@ pub(crate) struct ClaudeSettingsReport {
     pub(crate) dropped: Vec<ClaudeDroppedSetting>,
     /// The source that sets the retention in force and its value; `None` where none sets it.
     pub(crate) retention: Option<(String, f64)>,
+}
+
+/// Every session's followed process and the settings notices its starts raised, posted through
+/// the run engine's dispatch, and the `claude doctor` runs they share.
+pub(crate) struct ClaudeIgnoredSettings {
+    doctor: ClaudeDoctorReadings,
+    dispatch: Arc<dyn InboundDispatch>,
+    daemon_settings_folder: PathBuf,
+    starts: AtomicU64,
+    sessions: Mutex<HashMap<SessionId, ClaudeSessionSettings>>,
+}
+
+/// One session's followed process, while one runs, and the notices its starts raised.
+#[derive(Default)]
+struct ClaudeSessionSettings {
+    watch: Option<Arc<ClaudeSettingsWatch>>,
+    // Held across a whole reading, so two readings never post out of order.
+    notices: Arc<tokio::sync::Mutex<ClaudeRaisedSettingsNotices>>,
+}
+
+/// One process whose settings are read: where it reads them from, the build it runs, its start
+/// and the session's notices.
+pub(crate) struct ClaudeSettingsWatch {
+    session_id: SessionId,
+    channel: Arc<dyn ClaudeProcessChannel>,
+    sources: ClaudeSettingsSourcesReading,
+    executable: Arc<ResolvedProviderExecutable>,
+    // Set as the process is followed; never 0.
+    start: u64,
+    // Counts the settings changes, so only the last of a burst is read.
+    changes: AtomicU64,
+    notices: Arc<tokio::sync::Mutex<ClaudeRaisedSettingsNotices>>,
+}
+
+/// Which reading raised a notice.
+#[derive(Clone, Copy)]
+enum ClaudeSettingsReader {
+    /// The process's `get_settings` reply.
+    Reply,
+    /// `claude doctor`.
+    Doctor,
+}
+
+/// A standing notice, by the file and the key it names.
+type ClaudeNoticePlace = (Option<FilesystemPath>, Option<ComposedText>);
+
+/// The notices a session's starts raised that still stand, by the reading that last carried each;
+/// whether the daemon knows what stands, which it does not before the session's first reading
+/// since the daemon started; the start whose readings post, 0 for none; whether that start's
+/// first reading began; and the settings content the newest doctor reading is of.
+#[derive(Default)]
+struct ClaudeRaisedSettingsNotices {
+    by_reply: Vec<SettingsIgnoredAtKeyNotice>,
+    by_doctor: Vec<SettingsIgnoredAtKeyNotice>,
+    is_known: bool,
+    start: u64,
+    has_reading_begun: bool,
+    doctor_content: Option<blake3::Hash>,
 }
 
 /// Reads what `reply` says the process runs without; a row naming no file or no words is passed
@@ -112,38 +170,6 @@ pub(crate) fn read_claude_settings_report(reply: &ClaudeSettingsReply) -> Claude
             Some((source.get("source")?.as_str()?.to_owned(), days))
         });
     ClaudeSettingsReport { dropped, retention }
-}
-
-/// Every session's followed process and the settings notices its starts raised, posted through
-/// the run engine's dispatch, and the `claude doctor` runs they share.
-pub(crate) struct ClaudeIgnoredSettings {
-    doctor: ClaudeDoctorReadings,
-    dispatch: Arc<dyn InboundDispatch>,
-    daemon_settings_folder: PathBuf,
-    starts: AtomicU64,
-    sessions: Mutex<HashMap<SessionId, ClaudeSessionSettings>>,
-}
-
-/// One session's followed process, while one runs, and the notices its starts raised.
-#[derive(Default)]
-struct ClaudeSessionSettings {
-    watch: Option<Arc<ClaudeSettingsWatch>>,
-    // Held across a whole reading, so two readings never post out of order.
-    notices: Arc<tokio::sync::Mutex<ClaudeRaisedSettingsNotices>>,
-}
-
-/// One process whose settings are read: where it reads them from, the build it runs, its start
-/// and the session's notices.
-pub(crate) struct ClaudeSettingsWatch {
-    session_id: SessionId,
-    channel: Arc<dyn ClaudeProcessChannel>,
-    sources: ClaudeSettingsSourcesReading,
-    executable: Arc<ResolvedProviderExecutable>,
-    // Set as the process is followed; never 0.
-    start: u64,
-    // Counts the settings changes, so only the last of a burst is read.
-    changes: AtomicU64,
-    notices: Arc<tokio::sync::Mutex<ClaudeRaisedSettingsNotices>>,
 }
 
 impl ClaudeSettingsWatch {
@@ -443,34 +469,8 @@ fn settings_loaded(
     })
 }
 
-/// Which reading raised a notice.
-#[derive(Clone, Copy)]
-enum ClaudeSettingsReader {
-    /// The process's `get_settings` reply.
-    Reply,
-    /// `claude doctor`.
-    Doctor,
-}
-
-/// A standing notice, by the file and the key it names.
-type ClaudeNoticePlace = (Option<FilesystemPath>, Option<ComposedText>);
-
 fn place_of(notice: &SettingsIgnoredAtKeyNotice) -> ClaudeNoticePlace {
     (notice.file.clone(), notice.key.clone())
-}
-
-/// The notices a session's starts raised that still stand, by the reading that last carried each;
-/// whether the daemon knows what stands, which it does not before the session's first reading
-/// since the daemon started; the start whose readings post, 0 for none; whether that start's
-/// first reading began; and the settings content the newest doctor reading is of.
-#[derive(Default)]
-struct ClaudeRaisedSettingsNotices {
-    by_reply: Vec<SettingsIgnoredAtKeyNotice>,
-    by_doctor: Vec<SettingsIgnoredAtKeyNotice>,
-    is_known: bool,
-    start: u64,
-    has_reading_begun: bool,
-    doctor_content: Option<blake3::Hash>,
 }
 
 impl ClaudeRaisedSettingsNotices {

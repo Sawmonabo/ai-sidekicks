@@ -62,38 +62,6 @@ pub struct AfterReply(Arc<Mutex<Option<ReplyAction>>>);
 // What a handler leaves to run after its reply.
 type ReplyAction = Box<dyn FnOnce() + Send>;
 
-impl AfterReply {
-    /// Leaves `action` to run after the reply, in place of any left before.
-    pub fn set(&self, action: impl FnOnce() + Send + 'static) {
-        *lock(&self.0) = Some(Box::new(action));
-    }
-
-    /// Runs the action left, if any, once.
-    pub fn run(&self) {
-        let action = lock(&self.0).take();
-        if let Some(action) = action {
-            action();
-        }
-    }
-}
-
-impl fmt::Debug for AfterReply {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("AfterReply")
-    }
-}
-
-impl HandlerContext {
-    /// The device the call came from, for `method`'s handler. Fails `Internal` when the connection
-    /// carries none: a handler that needs one was wired on a repairing service's socket, a fault in
-    /// the daemon.
-    pub fn calling_device(&self, method: &'static str) -> Result<DeviceId, HandlerError> {
-        self.device_id
-            .clone()
-            .ok_or_else(|| HandlerError::Internal(Box::new(CallingDeviceMissing { method })))
-    }
-}
-
 /// A call whose handler needs the calling device arrived on a connection that carries none.
 #[derive(Debug, thiserror::Error)]
 #[error("{method} needs the calling device")]
@@ -145,16 +113,6 @@ pub enum DispatchError {
         /// The answer as it would have been written.
         value: serde_json::Value,
     },
-}
-
-impl From<HandlerError> for DispatchError {
-    fn from(error: HandlerError) -> Self {
-        match error {
-            HandlerError::Refused(error) => Self::Refused(error),
-            HandlerError::Internal(error) => Self::Internal(error),
-            HandlerError::Canceled => Self::Canceled,
-        }
-    }
 }
 
 /// One call as the gateway hands it over: the method's wire name, its params as received (absent
@@ -258,6 +216,58 @@ struct RegisteredMethod {
 #[derive(Default)]
 pub struct MethodRegistryBuilder {
     methods: HashMap<&'static str, RegisteredMethod>,
+}
+
+/// The registry frozen at start: no lock, read by every gate.
+pub struct MethodRegistry {
+    methods: HashMap<&'static str, RegisteredMethod>,
+}
+
+/// A subscribe handler's typed feed, each emission held to its rules and written for the wire.
+struct CheckedFeed<Emission> {
+    feed: Box<dyn Feed<Emission = Emission>>,
+}
+
+impl AfterReply {
+    /// Leaves `action` to run after the reply, in place of any left before.
+    pub fn set(&self, action: impl FnOnce() + Send + 'static) {
+        *lock(&self.0) = Some(Box::new(action));
+    }
+
+    /// Runs the action left, if any, once.
+    pub fn run(&self) {
+        let action = lock(&self.0).take();
+        if let Some(action) = action {
+            action();
+        }
+    }
+}
+
+impl fmt::Debug for AfterReply {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("AfterReply")
+    }
+}
+
+impl HandlerContext {
+    /// The device the call came from, for `method`'s handler. Fails `Internal` when the connection
+    /// carries none: a handler that needs one was wired on a repairing service's socket, a fault in
+    /// the daemon.
+    pub fn calling_device(&self, method: &'static str) -> Result<DeviceId, HandlerError> {
+        self.device_id
+            .clone()
+            .ok_or_else(|| HandlerError::Internal(Box::new(CallingDeviceMissing { method })))
+    }
+}
+
+impl From<HandlerError> for DispatchError {
+    fn from(error: HandlerError) -> Self {
+        match error {
+            HandlerError::Refused(error) => Self::Refused(error),
+            HandlerError::Internal(error) => Self::Internal(error),
+            HandlerError::Canceled => Self::Canceled,
+        }
+    }
 }
 
 impl MethodRegistryBuilder {
@@ -404,11 +414,6 @@ impl MethodRegistryBuilder {
     }
 }
 
-/// The registry frozen at start: no lock, read by every gate.
-pub struct MethodRegistry {
-    methods: HashMap<&'static str, RegisteredMethod>,
-}
-
 impl MethodRegistry {
     /// The table entry of `method`, or `None` when no handler is registered under it.
     pub fn descriptor(&self, method: &str) -> Option<&'static MethodDescriptor> {
@@ -551,11 +556,6 @@ fn mint_subscription_id() -> SubscriptionId {
     )]
     let uuid = Uuid::now_v7();
     SubscriptionId::try_from(uuid).expect("a version 7 UUID is a subscription id")
-}
-
-/// A subscribe handler's typed feed, each emission held to its rules and written for the wire.
-struct CheckedFeed<Emission> {
-    feed: Box<dyn Feed<Emission = Emission>>,
 }
 
 impl<Emission> EncodedFeed for CheckedFeed<Emission>

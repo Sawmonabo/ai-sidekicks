@@ -116,86 +116,6 @@ impl Fixture {
     }
 }
 
-fn sequence(value: u64) -> SafeInt<0> {
-    SafeInt::new(value).expect("a test sequence is a safe integer")
-}
-
-/// An edit's version of `path` with `content`.
-fn version(path: &str, content: CheckpointVersionContent) -> CheckpointVersion {
-    CheckpointVersion {
-        path: FilesystemPath::new(path.to_owned()).expect("a test path"),
-        leg: CheckpointVersionLeg::Edit,
-        content,
-        parent_real_path: FilesystemPath::new("/repo".to_owned()).expect("a test path"),
-        window_id: None,
-        tool_call_id: None,
-    }
-}
-
-/// A command window of `checkpoint_id` whose before-capture failed.
-fn uncaptured_window(
-    window_id: CommandWindowId,
-    checkpoint_id: &SnapshotId,
-) -> CommandWindowOpening {
-    CommandWindowOpening {
-        window_id,
-        checkpoint_id: checkpoint_id.clone(),
-        tree_before: None,
-        head_before: None,
-        commit_before: None,
-        git_common_dir: None,
-        ignored_folders: Vec::new(),
-        command: "make".to_owned(),
-        tool_call_id: None,
-    }
-}
-
-fn test_path(path: &str) -> FilesystemPath {
-    FilesystemPath::new(path.to_owned()).expect("a test path")
-}
-
-/// A current shadow of `path` in `session_id` holding `content` and `facts`.
-fn shadow(
-    session_id: SessionId,
-    path: &str,
-    content: ShadowContent,
-    facts: Option<FileFacts>,
-) -> Shadow {
-    Shadow {
-        shadow_id: ShadowId::mint(),
-        session_id,
-        path: FilesystemPath::new(path.to_owned()).expect("a test path"),
-        content,
-        facts,
-        taken_at: jiff::Timestamp::from_nanosecond(1_790_000_000_123_456_789)
-            .expect("a test instant"),
-        time_precision: Duration::from_nanos(1_000),
-    }
-}
-
-/// A shadow kept without a clone because its read failed.
-fn failed() -> ShadowContent {
-    ShadowContent::NotKept {
-        reason: NotKeptReason::Failed,
-    }
-}
-
-/// A copy whose hash is `digit` repeated, put back with `mode`.
-fn copy(digit: char, mode: CopyMode) -> CheckpointVersionContent {
-    CheckpointVersionContent::Copy {
-        hash: Sha256Hex::new(digit.to_string().repeat(64)).expect("a test hash"),
-        mode,
-    }
-}
-
-/// The SQLite extended code a write SQLite failed at a statement carries.
-fn extended_code(error: &WriteError) -> Option<i32> {
-    error
-        .failed_statement()
-        .and_then(|(_, failure)| failure.sqlite_error())
-        .map(|failure| failure.extended_code)
-}
-
 #[tokio::test]
 async fn an_undo_puts_back_the_earliest_version_after_the_point() {
     let fixture = Fixture::new().await;
@@ -416,4 +336,84 @@ async fn a_retired_shadow_is_deleted_only_while_nothing_uses_it() {
         .await
         .expect_err("a retire with no current shadow is refused");
     assert_eq!(refusal.refused_statement_index(), Some(0));
+}
+
+fn sequence(value: u64) -> SafeInt<0> {
+    SafeInt::new(value).expect("a test sequence is a safe integer")
+}
+
+/// An edit's version of `path` with `content`.
+fn version(path: &str, content: CheckpointVersionContent) -> CheckpointVersion {
+    CheckpointVersion {
+        path: FilesystemPath::new(path.to_owned()).expect("a test path"),
+        leg: CheckpointVersionLeg::Edit,
+        content,
+        parent_real_path: FilesystemPath::new("/repo".to_owned()).expect("a test path"),
+        window_id: None,
+        tool_call_id: None,
+    }
+}
+
+/// A command window of `checkpoint_id` whose before-capture failed.
+fn uncaptured_window(
+    window_id: CommandWindowId,
+    checkpoint_id: &SnapshotId,
+) -> CommandWindowOpening {
+    CommandWindowOpening {
+        window_id,
+        checkpoint_id: checkpoint_id.clone(),
+        tree_before: None,
+        head_before: None,
+        commit_before: None,
+        git_common_dir: None,
+        ignored_folders: Vec::new(),
+        command: "make".to_owned(),
+        tool_call_id: None,
+    }
+}
+
+fn test_path(path: &str) -> FilesystemPath {
+    FilesystemPath::new(path.to_owned()).expect("a test path")
+}
+
+/// A current shadow of `path` in `session_id` holding `content` and `facts`.
+fn shadow(
+    session_id: SessionId,
+    path: &str,
+    content: ShadowContent,
+    facts: Option<FileFacts>,
+) -> Shadow {
+    Shadow {
+        shadow_id: ShadowId::mint(),
+        session_id,
+        path: FilesystemPath::new(path.to_owned()).expect("a test path"),
+        content,
+        facts,
+        taken_at: jiff::Timestamp::from_nanosecond(1_790_000_000_123_456_789)
+            .expect("a test instant"),
+        time_precision: Duration::from_nanos(1_000),
+    }
+}
+
+/// A shadow kept without a clone because its read failed.
+fn failed() -> ShadowContent {
+    ShadowContent::NotKept {
+        reason: NotKeptReason::Failed,
+    }
+}
+
+/// A copy whose hash is `digit` repeated, put back with `mode`.
+fn copy(digit: char, mode: CopyMode) -> CheckpointVersionContent {
+    CheckpointVersionContent::Copy {
+        hash: Sha256Hex::new(digit.to_string().repeat(64)).expect("a test hash"),
+        mode,
+    }
+}
+
+/// The SQLite extended code a write SQLite failed at a statement carries.
+fn extended_code(error: &WriteError) -> Option<i32> {
+    error
+        .failed_statement()
+        .and_then(|(_, failure)| failure.sqlite_error())
+        .map(|failure| failure.extended_code)
 }

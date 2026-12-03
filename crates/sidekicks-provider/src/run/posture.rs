@@ -34,44 +34,9 @@ pub const CURATED_CREDENTIAL_POLICY_REF: &str = "curated-credentials";
 /// provider conversation's command environment, compared under the host's environment-name rule.
 pub(crate) const CURATED_CREDENTIAL_ENV_VARS: &[&str] = &["GITHUB_TOKEN", "NPM_TOKEN"];
 
-/// The posture a session's process runs at at `level` in the repository whose git folder, the
-/// common one for a linked worktree, is `git_folder`: at Sandboxed that folder is writable, its
-/// `hooks` and `config` aside, so a commit from a linked worktree lands; no other level names a
-/// writable root.
-pub fn compose_execution_posture(
-    level: PermissionLevel,
-    git_folder: FilesystemPath,
-) -> ExecutionPosture {
-    compose_folderless_posture(level).unwrap_or_else(|| ExecutionPosture::Sandboxed {
-        credential_policy_ref: curated_policy_ref(),
-        writable_roots: vec![git_folder],
-    })
-}
-
-/// The posture a session's process runs at at `level` where that posture names no folder; `None`
-/// at Sandboxed, whose posture [`compose_execution_posture`] builds on the repository's git folder.
-pub fn compose_folderless_posture(level: PermissionLevel) -> Option<ExecutionPosture> {
-    let credential_policy_ref = curated_policy_ref();
-    match level {
-        PermissionLevel::Readonly => Some(ExecutionPosture::Readonly {
-            credential_policy_ref,
-            writable_roots: no_writable_roots(),
-        }),
-        PermissionLevel::Ask => Some(ExecutionPosture::Ask {
-            credential_policy_ref,
-            writable_roots: Vec::new(),
-        }),
-        PermissionLevel::Reviewed => Some(ExecutionPosture::Reviewed {
-            credential_policy_ref,
-            writable_roots: Vec::new(),
-        }),
-        PermissionLevel::Sandboxed => None,
-        PermissionLevel::Yolo => Some(ExecutionPosture::Yolo {
-            credential_policy_ref,
-            writable_roots: no_writable_roots(),
-        }),
-    }
-}
+/// How many times a run's gate reads its session's posture before it gives up on a level that
+/// moves or is stored during each of its reads.
+const GATE_ROUNDS: usize = 3;
 
 /// Whether a denied path is a folder, covering everything under it, or one file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +67,41 @@ pub(crate) struct ResolvedCredentialPolicy {
     pub(crate) deny_paths: Vec<CredentialDenyPath>,
     /// The variables removed from every provider process's environment.
     pub(crate) deny_env_vars: &'static [&'static str],
+}
+
+/// Checks and resolves every run's posture as a run setup gate, keeps the resolved posture for the
+/// run's `agent.run.running` stamp until the run ends, follows a session's level move onto its
+/// runs, and resolves the curated credential list.
+pub struct ExecutionPostureService {
+    // The curated list's entries, each path expanded against the home folder.
+    deny_entries: [CredentialDenyPath; 3],
+    // The drivers' private-file folders, denied beside the entries once the drivers are built.
+    private_folders: SetOnce<Vec<PathBuf>>,
+    // The runs' and the moved sessions' postures, under one lock so a move and a gate's insert
+    // never interleave.
+    postures: Mutex<ResolvedPostures>,
+    // Where a session's stored level is read; held weakly, since its owner holds this service.
+    stored_postures: SetOnce<Weak<dyn StoredSessionPosture>>,
+}
+
+// Whole entries only, so a panic elsewhere leaves nothing half written.
+#[derive(Default)]
+struct ResolvedPostures {
+    // One entry per run past its gate and not yet ended.
+    by_run: HashMap<RunId, LiveRunPosture>,
+    // One entry per session whose level moved while its process ran, until that process is gone
+    // or the session closes.
+    moved_by_session: HashMap<SessionId, ExecutionPosture>,
+    // How many times each session's level was stored since the daemon started, until the session
+    // closes or is purged: a run of such a session gates at its stored level, which its admission
+    // may have read before the store, and a gate that read the stored level before a store reads
+    // it again. A session absent here gates at the posture its run was requested at.
+    stores_by_session: HashMap<SessionId, u64>,
+}
+
+struct LiveRunPosture {
+    session_id: SessionId,
+    posture: ExecutionPosture,
 }
 
 /// Why a posture was refused; the run or the level move it belongs to is refused, never carried on
@@ -155,40 +155,6 @@ pub(crate) enum CredentialPolicyResolveError {
     },
 }
 
-/// Checks and resolves every run's posture as a run setup gate, keeps the resolved posture for the
-/// run's `agent.run.running` stamp until the run ends, follows a session's level move onto its
-/// runs, and resolves the curated credential list.
-pub struct ExecutionPostureService {
-    // The curated list's entries, each path expanded against the home folder.
-    deny_entries: [CredentialDenyPath; 3],
-    // The drivers' private-file folders, denied beside the entries once the drivers are built.
-    private_folders: SetOnce<Vec<PathBuf>>,
-    // The runs' and the moved sessions' postures, under one lock so a move and a gate's insert
-    // never interleave.
-    postures: Mutex<ResolvedPostures>,
-    // Where a session's stored level is read; held weakly, since its owner holds this service.
-    stored_postures: SetOnce<Weak<dyn StoredSessionPosture>>,
-}
-
-// Whole entries only, so a panic elsewhere leaves nothing half written.
-#[derive(Default)]
-struct ResolvedPostures {
-    // One entry per run past its gate and not yet ended.
-    by_run: HashMap<RunId, LiveRunPosture>,
-    // One entry per session whose level moved while its process ran, until that process is gone
-    // or the session closes.
-    moved_by_session: HashMap<SessionId, ExecutionPosture>,
-    // How many times each session's level was stored since the daemon started, until the session
-    // closes or is purged: a run of such a session gates at its stored level, which its admission
-    // may have read before the store, and a gate that read the stored level before a store reads
-    // it again. A session absent here gates at the posture its run was requested at.
-    stores_by_session: HashMap<SessionId, u64>,
-}
-
-/// How many times a run's gate reads its session's posture before it gives up on a level that
-/// moves or is stored during each of its reads.
-const GATE_ROUNDS: usize = 3;
-
 /// Why a run's gate could not settle the run's posture, a posture's own rejection aside.
 #[derive(Debug, thiserror::Error)]
 enum PostureGateError {
@@ -215,9 +181,77 @@ pub trait StoredSessionPosture: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<ExecutionPosture>, Box<dyn Error + Send + Sync>>>;
 }
 
-struct LiveRunPosture {
-    session_id: SessionId,
-    posture: ExecutionPosture,
+/// The posture a session's process runs at at `level` in the repository whose git folder, the
+/// common one for a linked worktree, is `git_folder`: at Sandboxed that folder is writable, its
+/// `hooks` and `config` aside, so a commit from a linked worktree lands; no other level names a
+/// writable root.
+pub fn compose_execution_posture(
+    level: PermissionLevel,
+    git_folder: FilesystemPath,
+) -> ExecutionPosture {
+    compose_folderless_posture(level).unwrap_or_else(|| ExecutionPosture::Sandboxed {
+        credential_policy_ref: curated_policy_ref(),
+        writable_roots: vec![git_folder],
+    })
+}
+
+/// The posture a session's process runs at at `level` where that posture names no folder; `None`
+/// at Sandboxed, whose posture [`compose_execution_posture`] builds on the repository's git folder.
+pub fn compose_folderless_posture(level: PermissionLevel) -> Option<ExecutionPosture> {
+    let credential_policy_ref = curated_policy_ref();
+    match level {
+        PermissionLevel::Readonly => Some(ExecutionPosture::Readonly {
+            credential_policy_ref,
+            writable_roots: no_writable_roots(),
+        }),
+        PermissionLevel::Ask => Some(ExecutionPosture::Ask {
+            credential_policy_ref,
+            writable_roots: Vec::new(),
+        }),
+        PermissionLevel::Reviewed => Some(ExecutionPosture::Reviewed {
+            credential_policy_ref,
+            writable_roots: Vec::new(),
+        }),
+        PermissionLevel::Sandboxed => None,
+        PermissionLevel::Yolo => Some(ExecutionPosture::Yolo {
+            credential_policy_ref,
+            writable_roots: no_writable_roots(),
+        }),
+    }
+}
+
+/// The posture with every writable root resolved to its canonical path, as a run's gate and a
+/// session's level move resolve it; a reference to any list but the curated one, or a root that is
+/// relative or does not resolve, is refused. A read-only or YOLO posture carries no roots by its
+/// type.
+pub async fn resolve_posture(
+    posture: &ExecutionPosture,
+) -> Result<ExecutionPosture, ExecutionPostureRejection> {
+    require_curated_policy_ref(posture.credential_policy_ref().as_str())?;
+    Ok(match posture {
+        ExecutionPosture::Readonly { .. } | ExecutionPosture::Yolo { .. } => posture.clone(),
+        ExecutionPosture::Ask {
+            credential_policy_ref,
+            writable_roots,
+        } => ExecutionPosture::Ask {
+            credential_policy_ref: credential_policy_ref.clone(),
+            writable_roots: canonical_writable_roots(writable_roots).await?,
+        },
+        ExecutionPosture::Reviewed {
+            credential_policy_ref,
+            writable_roots,
+        } => ExecutionPosture::Reviewed {
+            credential_policy_ref: credential_policy_ref.clone(),
+            writable_roots: canonical_writable_roots(writable_roots).await?,
+        },
+        ExecutionPosture::Sandboxed {
+            credential_policy_ref,
+            writable_roots,
+        } => ExecutionPosture::Sandboxed {
+            credential_policy_ref: credential_policy_ref.clone(),
+            writable_roots: canonical_writable_roots(writable_roots).await?,
+        },
+    })
 }
 
 impl ExecutionPostureService {
@@ -428,40 +462,6 @@ impl RunSetupGate for ExecutionPostureService {
         self.postures().by_run.remove(&context.run_id);
         Box::pin(std::future::ready(Ok(())))
     }
-}
-
-/// The posture with every writable root resolved to its canonical path, as a run's gate and a
-/// session's level move resolve it; a reference to any list but the curated one, or a root that is
-/// relative or does not resolve, is refused. A read-only or YOLO posture carries no roots by its
-/// type.
-pub async fn resolve_posture(
-    posture: &ExecutionPosture,
-) -> Result<ExecutionPosture, ExecutionPostureRejection> {
-    require_curated_policy_ref(posture.credential_policy_ref().as_str())?;
-    Ok(match posture {
-        ExecutionPosture::Readonly { .. } | ExecutionPosture::Yolo { .. } => posture.clone(),
-        ExecutionPosture::Ask {
-            credential_policy_ref,
-            writable_roots,
-        } => ExecutionPosture::Ask {
-            credential_policy_ref: credential_policy_ref.clone(),
-            writable_roots: canonical_writable_roots(writable_roots).await?,
-        },
-        ExecutionPosture::Reviewed {
-            credential_policy_ref,
-            writable_roots,
-        } => ExecutionPosture::Reviewed {
-            credential_policy_ref: credential_policy_ref.clone(),
-            writable_roots: canonical_writable_roots(writable_roots).await?,
-        },
-        ExecutionPosture::Sandboxed {
-            credential_policy_ref,
-            writable_roots,
-        } => ExecutionPosture::Sandboxed {
-            credential_policy_ref: credential_policy_ref.clone(),
-            writable_roots: canonical_writable_roots(writable_roots).await?,
-        },
-    })
 }
 
 fn require_curated_policy_ref(

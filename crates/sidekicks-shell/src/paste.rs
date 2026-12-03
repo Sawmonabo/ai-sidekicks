@@ -61,6 +61,94 @@ struct ShellPaste {
     has_logged_drop: bool,
 }
 
+/// The paste a shell has open and the pane it belongs to.
+struct OpenPaste {
+    paste_id: ClientUuid,
+    owner: SubscriptionId,
+    /// Whether the owner's subscription ended before the paste's last part came.
+    is_left: bool,
+    paste: ShellPaste,
+}
+
+/// A shell's pastes, at most one of them open at a time.
+#[derive(Default)]
+pub(crate) struct ShellPastes {
+    open: Option<OpenPaste>,
+}
+
+impl ShellPastes {
+    /// What one part puts on the shell's input, in order: the close of the open paste when this
+    /// part starts another, then the part itself. `is_bracketed`, whether the program asked for
+    /// bracketed paste, is read only for a first part; the caller reads it from the screen before
+    /// it takes the lock it keeps these pastes under, since the screen's answers reach
+    /// [`Self::hold_answer`] under the screen's lock.
+    pub(crate) fn encode_part(
+        &mut self,
+        part: ShellPastePart,
+        is_bracketed: bool,
+    ) -> Vec<PasteInput> {
+        let mut inputs = Vec::with_capacity(2);
+        let open = match self.open.take() {
+            Some(open) if open.paste_id == part.paste_id => Some(open),
+            displaced => {
+                inputs.extend(displaced.and_then(|displaced| displaced.paste.close()));
+                None
+            }
+        };
+        let mut paste = open.map_or_else(|| ShellPaste::new(is_bracketed), |open| open.paste);
+        inputs.push(paste.encode_part(part.data, part.is_last_part));
+        if !part.is_last_part {
+            self.open = Some(OpenPaste {
+                paste_id: part.paste_id,
+                owner: part.output_subscription_id,
+                is_left: false,
+                paste,
+            });
+        }
+        inputs
+    }
+
+    /// Leaves open the paste open through the pane `output_subscription_id`, whose subscription
+    /// ended, for the pane's next subscription to continue.
+    pub(crate) fn leave(&mut self, output_subscription_id: SubscriptionId) {
+        if let Some(open) = &mut self.open
+            && open.owner == output_subscription_id
+        {
+            open.is_left = true;
+        }
+    }
+
+    /// What closes the open paste, whichever pane it came through; none when none is open or it
+    /// has no marks.
+    pub(crate) fn close_all(&mut self) -> Option<PasteInput> {
+        self.open.take().and_then(|open| open.paste.close())
+    }
+
+    /// What closes the open paste unless it was left open for its pane's next subscription; none
+    /// when that one is kept, none is open, or it has no marks.
+    pub(crate) fn close_unless_left(&mut self) -> Option<PasteInput> {
+        if self.open.as_ref().is_some_and(|open| open.is_left) {
+            return None;
+        }
+        self.close_all()
+    }
+
+    /// Holds an answer to the program until the open paste's end mark when that paste is marked
+    /// as pasted, the close carrying it after the mark, and drops one past the terminal's bound on
+    /// waiting answers; hands `answer` back for the caller to queue when no marked paste is open.
+    pub(crate) fn hold_answer(&mut self, answer: Bytes) -> Option<Bytes> {
+        match &mut self.open {
+            Some(open) => open.paste.hold_answer(answer),
+            None => Some(answer),
+        }
+    }
+
+    /// Forgets the open paste and the answers it held, for a shell that takes no more input.
+    pub(crate) fn clear(&mut self) {
+        self.open = None;
+    }
+}
+
 impl ShellPaste {
     fn new(is_bracketed: bool) -> Self {
         Self {
@@ -178,94 +266,6 @@ fn pending_end_marks_length(pasted: &[u8]) -> usize {
         }
     }
     pasted.len() - held_from
-}
-
-/// The paste a shell has open and the pane it belongs to.
-struct OpenPaste {
-    paste_id: ClientUuid,
-    owner: SubscriptionId,
-    /// Whether the owner's subscription ended before the paste's last part came.
-    is_left: bool,
-    paste: ShellPaste,
-}
-
-/// A shell's pastes, at most one of them open at a time.
-#[derive(Default)]
-pub(crate) struct ShellPastes {
-    open: Option<OpenPaste>,
-}
-
-impl ShellPastes {
-    /// What one part puts on the shell's input, in order: the close of the open paste when this
-    /// part starts another, then the part itself. `is_bracketed`, whether the program asked for
-    /// bracketed paste, is read only for a first part; the caller reads it from the screen before
-    /// it takes the lock it keeps these pastes under, since the screen's answers reach
-    /// [`Self::hold_answer`] under the screen's lock.
-    pub(crate) fn encode_part(
-        &mut self,
-        part: ShellPastePart,
-        is_bracketed: bool,
-    ) -> Vec<PasteInput> {
-        let mut inputs = Vec::with_capacity(2);
-        let open = match self.open.take() {
-            Some(open) if open.paste_id == part.paste_id => Some(open),
-            displaced => {
-                inputs.extend(displaced.and_then(|displaced| displaced.paste.close()));
-                None
-            }
-        };
-        let mut paste = open.map_or_else(|| ShellPaste::new(is_bracketed), |open| open.paste);
-        inputs.push(paste.encode_part(part.data, part.is_last_part));
-        if !part.is_last_part {
-            self.open = Some(OpenPaste {
-                paste_id: part.paste_id,
-                owner: part.output_subscription_id,
-                is_left: false,
-                paste,
-            });
-        }
-        inputs
-    }
-
-    /// Leaves open the paste open through the pane `output_subscription_id`, whose subscription
-    /// ended, for the pane's next subscription to continue.
-    pub(crate) fn leave(&mut self, output_subscription_id: SubscriptionId) {
-        if let Some(open) = &mut self.open
-            && open.owner == output_subscription_id
-        {
-            open.is_left = true;
-        }
-    }
-
-    /// What closes the open paste, whichever pane it came through; none when none is open or it
-    /// has no marks.
-    pub(crate) fn close_all(&mut self) -> Option<PasteInput> {
-        self.open.take().and_then(|open| open.paste.close())
-    }
-
-    /// What closes the open paste unless it was left open for its pane's next subscription; none
-    /// when that one is kept, none is open, or it has no marks.
-    pub(crate) fn close_unless_left(&mut self) -> Option<PasteInput> {
-        if self.open.as_ref().is_some_and(|open| open.is_left) {
-            return None;
-        }
-        self.close_all()
-    }
-
-    /// Holds an answer to the program until the open paste's end mark when that paste is marked
-    /// as pasted, the close carrying it after the mark, and drops one past the terminal's bound on
-    /// waiting answers; hands `answer` back for the caller to queue when no marked paste is open.
-    pub(crate) fn hold_answer(&mut self, answer: Bytes) -> Option<Bytes> {
-        match &mut self.open {
-            Some(open) => open.paste.hold_answer(answer),
-            None => Some(answer),
-        }
-    }
-
-    /// Forgets the open paste and the answers it held, for a shell that takes no more input.
-    pub(crate) fn clear(&mut self) {
-        self.open = None;
-    }
 }
 
 #[cfg(test)]

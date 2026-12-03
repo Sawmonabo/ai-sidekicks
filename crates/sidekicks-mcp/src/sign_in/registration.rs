@@ -59,13 +59,6 @@ const ADJUSTABLE_REGISTRATION_ERRORS: [&str; 2] =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayAddress(Url);
 
-impl RelayAddress {
-    /// The relay reached at `address`.
-    pub fn new(address: Url) -> Self {
-        Self(address)
-    }
-}
-
 /// What a sign-in asks of its client: the server, the redirect address its receiver listens on
 /// (an owner-issued one or the daemon's loopback one), the client the server's owner issued for
 /// it, if any, with its secret, and the scopes it asks for.
@@ -113,31 +106,17 @@ pub(crate) enum SignInClient {
     },
 }
 
-impl std::fmt::Debug for SignInClient {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::OwnClient(config) => formatter
-                .debug_tuple("OwnClient")
-                .field(&config.client_id)
-                .finish(),
-            Self::Failed { source } => formatter
-                .debug_struct("Failed")
-                .field("source", source)
-                .finish(),
-            Self::Unsupported { reason } => formatter
-                .debug_struct("Unsupported")
-                .field("reason", reason)
-                .finish(),
-            Self::OwnClientUnfinished => formatter.write_str("OwnClientUnfinished"),
-            Self::ProviderFlow {
-                admitted_provider,
-                refusal_if_none_admits,
-            } => formatter
-                .debug_struct("ProviderFlow")
-                .field("admitted_provider", admitted_provider)
-                .field("refusal_if_none_admits", refusal_if_none_admits)
-                .finish(),
-        }
+// A callback the relay's document lists: the shared `http://127.0.0.1:<port>/callback`, or
+// `/callback/<id>` with its own id.
+enum ListedCallback<'address> {
+    Shared,
+    Own(&'address str),
+}
+
+impl RelayAddress {
+    /// The relay reached at `address`.
+    pub fn new(address: Url) -> Self {
+        Self(address)
     }
 }
 
@@ -230,6 +209,34 @@ pub(crate) fn classify_pushed_authorization_refusal(
         PushedAuthorizationRefusal::Other { .. } => SignInClient::Failed {
             source: Box::new(refusal),
         },
+    }
+}
+
+impl std::fmt::Debug for SignInClient {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OwnClient(config) => formatter
+                .debug_tuple("OwnClient")
+                .field(&config.client_id)
+                .finish(),
+            Self::Failed { source } => formatter
+                .debug_struct("Failed")
+                .field("source", source)
+                .finish(),
+            Self::Unsupported { reason } => formatter
+                .debug_struct("Unsupported")
+                .field("reason", reason)
+                .finish(),
+            Self::OwnClientUnfinished => formatter.write_str("OwnClientUnfinished"),
+            Self::ProviderFlow {
+                admitted_provider,
+                refusal_if_none_admits,
+            } => formatter
+                .debug_struct("ProviderFlow")
+                .field("admitted_provider", admitted_provider)
+                .field("refusal_if_none_admits", refusal_if_none_admits)
+                .finish(),
+        }
     }
 }
 
@@ -362,13 +369,6 @@ fn client_document_address(
         segments.push("client.json");
     }
     Some(document.into())
-}
-
-// A callback the relay's document lists: the shared `http://127.0.0.1:<port>/callback`, or
-// `/callback/<id>` with its own id.
-enum ListedCallback<'address> {
-    Shared,
-    Own(&'address str),
 }
 
 // The callback a redirect the relay's document lists carries; nothing for any other address,

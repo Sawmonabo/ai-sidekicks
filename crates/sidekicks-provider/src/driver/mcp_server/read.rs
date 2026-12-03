@@ -48,17 +48,6 @@ pub enum McpProbeScope {
     Bindings(Vec<McpServerBindingRef>),
 }
 
-impl McpProbeScope {
-    /// Whether the scope takes `binding`.
-    pub(crate) fn contains(&self, binding: &McpServerBindingRef) -> bool {
-        match self {
-            Self::None => false,
-            Self::EveryBinding => true,
-            Self::Bindings(bindings) => bindings.contains(binding),
-        }
-    }
-}
-
 /// One binding the probe starts, and what the provider must be sent to start it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct McpProbeTarget {
@@ -142,35 +131,6 @@ pub struct McpServerToolDefaults {
     pub disabled_tools: Vec<McpToolName>,
 }
 
-impl McpServerToolDefaults {
-    /// Defaults that give every tool `approval_mode` and switch none off.
-    pub fn with_approval_mode(approval_mode: McpApprovalMode) -> Self {
-        Self {
-            approval_mode,
-            tool_approval_modes: BTreeMap::new(),
-            enabled_tools: None,
-            disabled_tools: Vec::new(),
-        }
-    }
-
-    /// Whether the declaration leaves `tool` on: allowed, where an allow list is set, and not
-    /// denied.
-    pub fn is_tool_enabled(&self, tool: &McpToolName) -> bool {
-        self.enabled_tools
-            .as_ref()
-            .is_none_or(|allowed| allowed.contains(tool))
-            && !self.disabled_tools.contains(tool)
-    }
-
-    /// The approval mode the declaration gives `tool`.
-    pub fn tool_approval_mode(&self, tool: &McpToolName) -> McpApprovalMode {
-        self.tool_approval_modes
-            .get(tool)
-            .copied()
-            .unwrap_or(self.approval_mode)
-    }
-}
-
 /// The sign-in settings a declaration names: the owner's client, its callback, and where the
 /// authorization server's metadata is read; never the client's secret.
 #[derive(Clone, PartialEq, Eq)]
@@ -186,24 +146,6 @@ pub struct McpServerSignInSettings {
     /// Whether the sign-in also asks for `offline_access` where the authorization server's
     /// metadata lists it.
     pub asks_offline_access_where_listed: bool,
-}
-
-impl fmt::Debug for McpServerSignInSettings {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("McpServerSignInSettings")
-            .field("client_id", &self.client_id)
-            .field("callback_url", &self.callback_url)
-            .field(
-                "has_authorization_server_metadata_url",
-                &self.authorization_server_metadata_url.is_some(),
-            )
-            .field(
-                "asks_offline_access_where_listed",
-                &self.asks_offline_access_where_listed,
-            )
-            .finish()
-    }
 }
 
 /// What a driver read at one attached root.
@@ -263,4 +205,62 @@ pub struct McpProbeReading {
     pub failure_text: Option<String>,
     /// The names of the server's tools.
     pub tool_names: Vec<McpToolName>,
+}
+
+impl McpProbeScope {
+    /// Whether the scope takes `binding`.
+    pub(crate) fn contains(&self, binding: &McpServerBindingRef) -> bool {
+        match self {
+            Self::None => false,
+            Self::EveryBinding => true,
+            Self::Bindings(bindings) => bindings.contains(binding),
+        }
+    }
+}
+
+impl McpServerToolDefaults {
+    /// Defaults that give every tool `approval_mode` and switch none off.
+    pub fn with_approval_mode(approval_mode: McpApprovalMode) -> Self {
+        Self {
+            approval_mode,
+            tool_approval_modes: BTreeMap::new(),
+            enabled_tools: None,
+            disabled_tools: Vec::new(),
+        }
+    }
+
+    /// Whether the declaration leaves `tool` on: allowed, where an allow list is set, and not
+    /// denied.
+    pub fn is_tool_enabled(&self, tool: &McpToolName) -> bool {
+        self.enabled_tools
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(tool))
+            && !self.disabled_tools.contains(tool)
+    }
+
+    /// The approval mode the declaration gives `tool`.
+    pub fn tool_approval_mode(&self, tool: &McpToolName) -> McpApprovalMode {
+        self.tool_approval_modes
+            .get(tool)
+            .copied()
+            .unwrap_or(self.approval_mode)
+    }
+}
+
+impl fmt::Debug for McpServerSignInSettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("McpServerSignInSettings")
+            .field("client_id", &self.client_id)
+            .field("callback_url", &self.callback_url)
+            .field(
+                "has_authorization_server_metadata_url",
+                &self.authorization_server_metadata_url.is_some(),
+            )
+            .field(
+                "asks_offline_access_where_listed",
+                &self.asks_offline_access_where_listed,
+            )
+            .finish()
+    }
 }

@@ -46,6 +46,12 @@ struct DenyEntry {
     source: PathBuf,
 }
 
+// Each config file read once, `None` for one that is not there.
+#[derive(Default)]
+struct ConfigFiles {
+    read: HashMap<PathBuf, Option<toml::Table>>,
+}
+
 /// The paths Codex's permission profiles deny: for each account home and the person's own Codex
 /// folder, every `deny` filesystem entry of the profile its layers select, the system's under its
 /// own, listed as global; and for each trusted project read over each of those homes, every one
@@ -117,23 +123,6 @@ pub(crate) async fn read_codex_protected_paths(
     Ok(entries)
 }
 
-// Whether the project's `.codex` folder is one of the Codex homes, whose config is read as the
-// home's and which Codex never reads as a project's.
-async fn is_any_codex_home(codex_homes: &[&Path], project_folder: &Path) -> bool {
-    for codex_home in codex_homes {
-        if is_codex_home_project(project_folder, codex_home).await {
-            return true;
-        }
-    }
-    false
-}
-
-// Each config file read once, `None` for one that is not there.
-#[derive(Default)]
-struct ConfigFiles {
-    read: HashMap<PathBuf, Option<toml::Table>>,
-}
-
 impl ConfigFiles {
     // The deny entries in force over `layers`, lowest precedence first.
     async fn resolve_denies(
@@ -157,6 +146,17 @@ impl ConfigFiles {
             .collect();
         resolve_layer_denies(&read_layers)
     }
+}
+
+// Whether the project's `.codex` folder is one of the Codex homes, whose config is read as the
+// home's and which Codex never reads as a project's.
+async fn is_any_codex_home(codex_homes: &[&Path], project_folder: &Path) -> bool {
+    for codex_home in codex_homes {
+        if is_codex_home_project(project_folder, codex_home).await {
+            return true;
+        }
+    }
+    false
 }
 
 // The deny entries of the profile `layers` select, each named by the highest layer that wrote it

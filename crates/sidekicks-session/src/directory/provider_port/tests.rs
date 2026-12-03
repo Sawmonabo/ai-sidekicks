@@ -49,106 +49,6 @@ use crate::run::epochs::ExecutionEpochs;
 use crate::run::schema::schema_parts;
 use crate::run::stored_leg::read_session_leg;
 
-// A relaunch reads no project's sessions.
-struct Unread;
-
-impl ProjectSessionActivity for Unread {
-    fn read_session_facts(
-        &self,
-        _reader: &Connection,
-        _project_ids: Option<&[ProjectId]>,
-    ) -> rusqlite::Result<Vec<ProjectSessionFacts>> {
-        Ok(Vec::new())
-    }
-}
-
-// A port over a session whose leg runs on `conversation-1`.
-struct PortOverLeg {
-    port: SessionDirectoryProviderPort,
-    pool: Arc<DatabaseReadPool>,
-    epochs: Arc<Mutex<ExecutionEpochs>>,
-    leg_id: RuntimeBindingId,
-}
-
-// A port over a session whose leg was stored with `spawn_config`.
-async fn port_over_a_leg(
-    database: &TestDatabase,
-    session_id: SessionId,
-    git: GitRunner,
-    spawn_config: RuntimeBindingSpawnConfig,
-    settings: Arc<dyn MachineSettingsReader>,
-) -> PortOverLeg {
-    // One writer for the file, as the daemon keeps one.
-    let writer = Arc::new(
-        DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
-            .await
-            .expect("the writer opens its database"),
-    );
-    let run_id = test_run_id();
-    insert_run(database, session_id, run_id, "running");
-    let pool = Arc::new(DatabaseReadPool::new(
-        database.path(),
-        SESSION_DIRECTORY_PROVIDER_PORT_STATEMENT_CAPACITY
-            + RUN_BINDING_CURSORS_STATEMENT_CAPACITY
-            + PROJECT_RECORDS_STATEMENT_CAPACITY
-            + MCP_BINDING_STORE_STATEMENT_CAPACITY
-            + RUNTIME_BINDING_STORE_STATEMENT_CAPACITY,
-    ));
-    let store = RuntimeBindingStore::new(Arc::clone(&pool), Arc::clone(&writer));
-    let epochs = Arc::new(Mutex::new(ExecutionEpochs::new(
-        NonZeroUsize::new(8).expect("the cap is not zero"),
-    )));
-    let binding_cursors = Arc::new(RunBindingCursors::new(
-        Arc::clone(&pool),
-        Arc::new(|_: &SessionId| None),
-        Arc::new(store),
-        Arc::clone(&epochs),
-    ));
-    let leg = CreateRuntimeBindingInput {
-        run_id,
-        ..binding_input(spawn_config, spawned_build("1.0.0", "/opt/provider/bin"))
-    };
-    let leg_id = leg.id.clone();
-    binding_cursors
-        .create(session_id, leg)
-        .await
-        .expect("the leg is recorded");
-    // The session is in no project, so its relaunch's leg attributes at no root.
-    let (mcp_status, _subscriber, _first_observations) = open_test_tracker().await;
-    let mcp_attribution = Arc::new(McpAttributionTable::default());
-    let mcp_store = McpBindingStore::new(writer, Arc::clone(&pool));
-    let provider_accounts = Arc::new(PortRegistration::new("provider accounts"));
-    let port = SessionDirectoryProviderPort::new(SessionDirectoryProviderPortDeps {
-        pool: Arc::clone(&pool),
-        read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
-        binding_cursors,
-        git,
-        settings,
-        project_records: Arc::new(ProjectRecords::new(Arc::clone(&pool), Arc::new(Unread))),
-        mcp_status,
-        provider_accounts,
-        mcp_attribution: Arc::clone(&mcp_attribution),
-        mcp_tool_servers: Arc::new(McpSessionToolServers::new(mcp_attribution, mcp_store)),
-    });
-    PortOverLeg {
-        port,
-        pool,
-        epochs,
-        leg_id,
-    }
-}
-
-// A relaunch's `Resumed` on `binding_id`, running conversation `resume_handle`, naming no runs.
-fn resumed_on(binding_id: RuntimeBindingId, resume_handle: &str) -> DriverResumeResult {
-    DriverResumeResult::Resumed {
-        binding_id,
-        session_position: SafeInt::new(1).expect("a position"),
-        resume_handle: NonEmptyText::new(resume_handle.to_owned()).expect("a resume handle"),
-        spawned_version: spawned_build("1.1.0", "/opt/provider/bin"),
-        runs: Vec::new(),
-    }
-}
-
 // The relaunch's cursor is open once the opening answers, before the resume's result, and its
 // binding is recorded as the session's leg. Killed by the opening that opens no cursor, by the
 // handle comparison inverted, which records the conversation the leg still runs on as left, or
@@ -373,4 +273,104 @@ fn insert_workspace(
             ],
         )
         .expect("the test stores a workspace");
+}
+
+// A relaunch reads no project's sessions.
+struct Unread;
+
+impl ProjectSessionActivity for Unread {
+    fn read_session_facts(
+        &self,
+        _reader: &Connection,
+        _project_ids: Option<&[ProjectId]>,
+    ) -> rusqlite::Result<Vec<ProjectSessionFacts>> {
+        Ok(Vec::new())
+    }
+}
+
+// A port over a session whose leg runs on `conversation-1`.
+struct PortOverLeg {
+    port: SessionDirectoryProviderPort,
+    pool: Arc<DatabaseReadPool>,
+    epochs: Arc<Mutex<ExecutionEpochs>>,
+    leg_id: RuntimeBindingId,
+}
+
+// A port over a session whose leg was stored with `spawn_config`.
+async fn port_over_a_leg(
+    database: &TestDatabase,
+    session_id: SessionId,
+    git: GitRunner,
+    spawn_config: RuntimeBindingSpawnConfig,
+    settings: Arc<dyn MachineSettingsReader>,
+) -> PortOverLeg {
+    // One writer for the file, as the daemon keeps one.
+    let writer = Arc::new(
+        DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
+            .await
+            .expect("the writer opens its database"),
+    );
+    let run_id = test_run_id();
+    insert_run(database, session_id, run_id, "running");
+    let pool = Arc::new(DatabaseReadPool::new(
+        database.path(),
+        SESSION_DIRECTORY_PROVIDER_PORT_STATEMENT_CAPACITY
+            + RUN_BINDING_CURSORS_STATEMENT_CAPACITY
+            + PROJECT_RECORDS_STATEMENT_CAPACITY
+            + MCP_BINDING_STORE_STATEMENT_CAPACITY
+            + RUNTIME_BINDING_STORE_STATEMENT_CAPACITY,
+    ));
+    let store = RuntimeBindingStore::new(Arc::clone(&pool), Arc::clone(&writer));
+    let epochs = Arc::new(Mutex::new(ExecutionEpochs::new(
+        NonZeroUsize::new(8).expect("the cap is not zero"),
+    )));
+    let binding_cursors = Arc::new(RunBindingCursors::new(
+        Arc::clone(&pool),
+        Arc::new(|_: &SessionId| None),
+        Arc::new(store),
+        Arc::clone(&epochs),
+    ));
+    let leg = CreateRuntimeBindingInput {
+        run_id,
+        ..binding_input(spawn_config, spawned_build("1.0.0", "/opt/provider/bin"))
+    };
+    let leg_id = leg.id.clone();
+    binding_cursors
+        .create(session_id, leg)
+        .await
+        .expect("the leg is recorded");
+    // The session is in no project, so its relaunch's leg attributes at no root.
+    let (mcp_status, _subscriber, _first_observations) = open_test_tracker().await;
+    let mcp_attribution = Arc::new(McpAttributionTable::default());
+    let mcp_store = McpBindingStore::new(writer, Arc::clone(&pool));
+    let provider_accounts = Arc::new(PortRegistration::new("provider accounts"));
+    let port = SessionDirectoryProviderPort::new(SessionDirectoryProviderPortDeps {
+        pool: Arc::clone(&pool),
+        read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
+        binding_cursors,
+        git,
+        settings,
+        project_records: Arc::new(ProjectRecords::new(Arc::clone(&pool), Arc::new(Unread))),
+        mcp_status,
+        provider_accounts,
+        mcp_attribution: Arc::clone(&mcp_attribution),
+        mcp_tool_servers: Arc::new(McpSessionToolServers::new(mcp_attribution, mcp_store)),
+    });
+    PortOverLeg {
+        port,
+        pool,
+        epochs,
+        leg_id,
+    }
+}
+
+// A relaunch's `Resumed` on `binding_id`, running conversation `resume_handle`, naming no runs.
+fn resumed_on(binding_id: RuntimeBindingId, resume_handle: &str) -> DriverResumeResult {
+    DriverResumeResult::Resumed {
+        binding_id,
+        session_position: SafeInt::new(1).expect("a position"),
+        resume_handle: NonEmptyText::new(resume_handle.to_owned()).expect("a resume handle"),
+        spawned_version: spawned_build("1.1.0", "/opt/provider/bin"),
+        runs: Vec::new(),
+    }
 }

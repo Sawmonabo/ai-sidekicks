@@ -40,6 +40,15 @@ pub(crate) struct CodexDetachedFrames {
     frames: Mutex<Option<mpsc::UnboundedSender<CodexDetachedFrame>>>,
 }
 
+/// What a throwaway turn's read came to: its last reply, and how the turn ended, `None` where the
+/// connection dropped first.
+pub(crate) struct DetachedTurnRead {
+    /// The turn's last reply.
+    pub(crate) answer: Option<String>,
+    /// The turn's end, as its frame read.
+    pub(crate) turn: Option<CopyTurn>,
+}
+
 impl CodexDetachedFrames {
     /// The connection's events, and where its notifications arrive.
     pub(crate) fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<CodexDetachedFrame>) {
@@ -51,31 +60,6 @@ impl CodexDetachedFrames {
             frames,
         )
     }
-}
-
-impl CodexConnectionEvents for CodexDetachedFrames {
-    // A pass that already ended has no use for a late frame.
-    fn notification(&self, method: &str, params: Box<RawValue>) {
-        if let Some(frames) = lock(&self.frames).as_ref() {
-            let _unread = frames.send((method.to_owned(), params));
-        }
-    }
-
-    // A drop ends the pass's requests and its wait for the next frame.
-    fn dropped(&self, _reason: &str) {
-        lock(&self.frames).take();
-    }
-
-    // The throwaway conversation asks for nothing.
-    fn held_requests_dropped(&self, _dropped: Vec<CodexForgottenRequest>) {}
-
-    // The pass's request fails with Codex's own words.
-    fn service_draining(&self, _message: &str) {}
-
-    // The pass's request fails at its own deadline, and nothing ends the service for it.
-    fn request_timed_out(&self, _silent_for: Duration) {}
-
-    fn answered_after_timeout(&self) {}
 }
 
 /// Stops the throwaway turn `turn_id` names on `thread_id` over `connection`, within a bound of
@@ -102,15 +86,6 @@ pub(crate) async fn stop_detached_turn(
             "a codex throwaway turn was not stopped within its bound"
         ),
     }
-}
-
-/// What a throwaway turn's read came to: its last reply, and how the turn ended, `None` where the
-/// connection dropped first.
-pub(crate) struct DetachedTurnRead {
-    /// The turn's last reply.
-    pub(crate) answer: Option<String>,
-    /// The turn's end, as its frame read.
-    pub(crate) turn: Option<CopyTurn>,
 }
 
 /// Reads `meter`'s thread's frames until its turn's end or the connection's drop, each usage
@@ -160,6 +135,31 @@ pub(crate) async fn file_received_usage(
             filing.file(*delta, service, folder).await;
         }
     }
+}
+
+impl CodexConnectionEvents for CodexDetachedFrames {
+    // A pass that already ended has no use for a late frame.
+    fn notification(&self, method: &str, params: Box<RawValue>) {
+        if let Some(frames) = lock(&self.frames).as_ref() {
+            let _unread = frames.send((method.to_owned(), params));
+        }
+    }
+
+    // A drop ends the pass's requests and its wait for the next frame.
+    fn dropped(&self, _reason: &str) {
+        lock(&self.frames).take();
+    }
+
+    // The throwaway conversation asks for nothing.
+    fn held_requests_dropped(&self, _dropped: Vec<CodexForgottenRequest>) {}
+
+    // The pass's request fails with Codex's own words.
+    fn service_draining(&self, _message: &str) {}
+
+    // The pass's request fails at its own deadline, and nothing ends the service for it.
+    fn request_timed_out(&self, _silent_for: Duration) {}
+
+    fn answered_after_timeout(&self) {}
 }
 
 // One frame read through `meter` where it is of its thread; a frame of another reads as nothing.

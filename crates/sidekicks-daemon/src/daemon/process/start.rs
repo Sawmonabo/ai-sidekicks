@@ -1,9 +1,6 @@
 //! The daemon's start: its steps, in the order each service needs the ones before it, each part
 //! kept in the process as it is taken, so a failed step's release lets it go.
 
-pub(crate) mod error;
-pub(crate) mod options;
-
 use std::error::Error;
 use std::sync::{Arc, OnceLock};
 
@@ -89,6 +86,9 @@ use crate::ipc::local_gateway::{GatewayServices, LocalGateway};
 use crate::observability::diagnostic_buckets::expiry::{
     DiagnosticExpiryDeps, live_diagnostic_files,
 };
+
+pub(crate) mod error;
+pub(crate) mod options;
 
 impl DaemonProcess {
     // The start's steps, each part kept in the process as it is taken, so a failure releases it.

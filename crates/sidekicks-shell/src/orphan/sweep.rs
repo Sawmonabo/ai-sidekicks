@@ -35,6 +35,23 @@ pub struct OrphanSweepResult {
     pub skipped: Vec<UnendedProcess>,
 }
 
+/// The sweep's blocking task ended before it finished.
+#[derive(Debug, thiserror::Error)]
+#[error("the orphan sweep ended before it finished")]
+pub struct OrphanSweepInterrupted(#[source] JoinError);
+
+/// Ends the shells' holds a previous run left, kills each child it left running in the boot
+/// `boot_id` and discards every other entry. A process that cannot be read or killed is skipped
+/// and answered; fails only when the sweep's task ends early.
+pub(crate) async fn sweep_orphans(
+    leftover: OrphanRegistryLeftover,
+    boot_id: String,
+) -> Result<OrphanSweepResult, OrphanSweepInterrupted> {
+    tokio::task::spawn_blocking(move || sweep(leftover, &boot_id))
+        .await
+        .map_err(OrphanSweepInterrupted)
+}
+
 impl OrphanSweepResult {
     /// Writes what the sweep did to the service log.
     pub(crate) fn log(&self) {
@@ -58,23 +75,6 @@ impl OrphanSweepResult {
             ),
         }
     }
-}
-
-/// The sweep's blocking task ended before it finished.
-#[derive(Debug, thiserror::Error)]
-#[error("the orphan sweep ended before it finished")]
-pub struct OrphanSweepInterrupted(#[source] JoinError);
-
-/// Ends the shells' holds a previous run left, kills each child it left running in the boot
-/// `boot_id` and discards every other entry. A process that cannot be read or killed is skipped
-/// and answered; fails only when the sweep's task ends early.
-pub(crate) async fn sweep_orphans(
-    leftover: OrphanRegistryLeftover,
-    boot_id: String,
-) -> Result<OrphanSweepResult, OrphanSweepInterrupted> {
-    tokio::task::spawn_blocking(move || sweep(leftover, &boot_id))
-        .await
-        .map_err(OrphanSweepInterrupted)
 }
 
 fn sweep(leftover: OrphanRegistryLeftover, boot_id: &str) -> OrphanSweepResult {

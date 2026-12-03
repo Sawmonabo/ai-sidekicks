@@ -51,6 +51,21 @@ use crate::sign_in::service::{
     read_named_metadata,
 };
 
+/// The token endpoint's answer when the fake refuses a code: the server's own words, which no
+/// event may carry.
+pub(crate) const REFUSED_CODE_DESCRIPTION: &str = "the fake server refused this code";
+
+/// The secret the fake issues with every client it registers, which the client sends in each
+/// token request's form; made up for the test.
+pub(crate) const REGISTERED_CLIENT_SECRET: &str = "test-registered-client-secret";
+
+/// The path the fake serves its metadata at besides its well-known one, which a test entry names
+/// as its metadata address.
+pub(crate) const NAMED_METADATA_PATH: &str = "/metadata";
+
+/// The prefix of every path discovery asks for.
+const WELL_KNOWN_PREFIX: &str = "/.well-known/";
+
 /// A service over a test database, event log and keychain, with the folders and database it
 /// needs kept alive beside it.
 pub(crate) struct Harness {
@@ -71,6 +86,54 @@ pub(crate) struct Harness {
 
 /// An owner's client secret read that finds none, for a test whose sign-ins hold no owner's client.
 pub(crate) struct NoOwnerClientSecrets;
+
+/// How the fake authorization server answers; by default it lists `S256` as its PKCE method,
+/// answers discovery, registers every client, publishes no pushed-request endpoint, answers every
+/// token request with tokens and every revocation with 200.
+#[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each switch is one way the fake answers, set on its own"
+)]
+pub(crate) struct FakeServerAnswers {
+    /// Whether its metadata says it sends `iss` with every response.
+    pub(crate) is_issuer_in_response: bool,
+    /// The PKCE methods its metadata lists; it names the field only when there are some.
+    pub(crate) pkce_methods: &'static [&'static str],
+    /// The authorization endpoint its metadata names; its own `/authorize` for `None`.
+    pub(crate) authorization_endpoint: Option<&'static str>,
+    /// Whether it refuses every registration with 403.
+    pub(crate) is_registration_refused: bool,
+    /// Whether it refuses every token request with `invalid_grant`.
+    pub(crate) is_code_refused: bool,
+    /// The `error` its pushed-request endpoint refuses every request with; it publishes no such
+    /// endpoint for `None`.
+    pub(crate) pushed_request_refusal: Option<&'static str>,
+    /// The status its revocation endpoint answers.
+    pub(crate) revocation_status: StatusCode,
+    /// Whether it answers 500 on every well-known path, so discovery finds nothing; its metadata
+    /// is still served at [`NAMED_METADATA_PATH`].
+    pub(crate) is_discovery_refused: bool,
+}
+
+/// One form an OAuth endpoint received: its fields, in order.
+pub(crate) type TokenForm = Vec<(String, String)>;
+
+/// A fake authorization server on a loopback port: its address and the requests it got.
+pub(crate) struct FakeAuthorizationServer {
+    /// The server's address, which is also its issuer.
+    pub(crate) base: String,
+    /// The token requests it got.
+    pub(crate) token_requests: Arc<AtomicUsize>,
+    /// The form of each token request, in order.
+    pub(crate) token_forms: Arc<Mutex<Vec<TokenForm>>>,
+    /// The form of each revocation request, in order.
+    pub(crate) revocation_forms: Arc<Mutex<Vec<TokenForm>>>,
+    /// The `Authorization` each revocation request carried, in order.
+    pub(crate) revocation_authorizations: Arc<Mutex<Vec<Option<String>>>>,
+    /// The `DPoP` proof each revocation request carried, in order.
+    pub(crate) revocation_proofs: Arc<Mutex<Vec<Option<String>>>>,
+}
 
 impl OwnerClientSecretReads for NoOwnerClientSecrets {
     fn read_owner_client_secret<'read>(
@@ -171,61 +234,6 @@ impl Harness {
     }
 }
 
-/// One form an OAuth endpoint received: its fields, in order.
-pub(crate) type TokenForm = Vec<(String, String)>;
-
-/// A fake authorization server on a loopback port: its address and the requests it got.
-pub(crate) struct FakeAuthorizationServer {
-    /// The server's address, which is also its issuer.
-    pub(crate) base: String,
-    /// The token requests it got.
-    pub(crate) token_requests: Arc<AtomicUsize>,
-    /// The form of each token request, in order.
-    pub(crate) token_forms: Arc<Mutex<Vec<TokenForm>>>,
-    /// The form of each revocation request, in order.
-    pub(crate) revocation_forms: Arc<Mutex<Vec<TokenForm>>>,
-    /// The `Authorization` each revocation request carried, in order.
-    pub(crate) revocation_authorizations: Arc<Mutex<Vec<Option<String>>>>,
-    /// The `DPoP` proof each revocation request carried, in order.
-    pub(crate) revocation_proofs: Arc<Mutex<Vec<Option<String>>>>,
-}
-
-/// The path the fake serves its metadata at besides its well-known one, which a test entry names
-/// as its metadata address.
-pub(crate) const NAMED_METADATA_PATH: &str = "/metadata";
-
-/// The prefix of every path discovery asks for.
-const WELL_KNOWN_PREFIX: &str = "/.well-known/";
-
-/// How the fake authorization server answers; by default it lists `S256` as its PKCE method,
-/// answers discovery, registers every client, publishes no pushed-request endpoint, answers every
-/// token request with tokens and every revocation with 200.
-#[derive(Clone, Copy)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each switch is one way the fake answers, set on its own"
-)]
-pub(crate) struct FakeServerAnswers {
-    /// Whether its metadata says it sends `iss` with every response.
-    pub(crate) is_issuer_in_response: bool,
-    /// The PKCE methods its metadata lists; it names the field only when there are some.
-    pub(crate) pkce_methods: &'static [&'static str],
-    /// The authorization endpoint its metadata names; its own `/authorize` for `None`.
-    pub(crate) authorization_endpoint: Option<&'static str>,
-    /// Whether it refuses every registration with 403.
-    pub(crate) is_registration_refused: bool,
-    /// Whether it refuses every token request with `invalid_grant`.
-    pub(crate) is_code_refused: bool,
-    /// The `error` its pushed-request endpoint refuses every request with; it publishes no such
-    /// endpoint for `None`.
-    pub(crate) pushed_request_refusal: Option<&'static str>,
-    /// The status its revocation endpoint answers.
-    pub(crate) revocation_status: StatusCode,
-    /// Whether it answers 500 on every well-known path, so discovery finds nothing; its metadata
-    /// is still served at [`NAMED_METADATA_PATH`].
-    pub(crate) is_discovery_refused: bool,
-}
-
 impl Default for FakeServerAnswers {
     fn default() -> Self {
         Self {
@@ -240,14 +248,6 @@ impl Default for FakeServerAnswers {
         }
     }
 }
-
-/// The token endpoint's answer when the fake refuses a code: the server's own words, which no
-/// event may carry.
-pub(crate) const REFUSED_CODE_DESCRIPTION: &str = "the fake server refused this code";
-
-/// The secret the fake issues with every client it registers, which the client sends in each
-/// token request's form; made up for the test.
-pub(crate) const REGISTERED_CLIENT_SECRET: &str = "test-registered-client-secret";
 
 /// Serves a fake authorization server that publishes its metadata, listing the scopes `read` and
 /// `write`, with a revocation endpoint and client secrets taken in the token request's form, and
@@ -404,20 +404,6 @@ pub(crate) async fn serve_authorization_server(
     }
 }
 
-fn form_of(body: &[u8]) -> TokenForm {
-    url::form_urlencoded::parse(body)
-        .map(|(name, value)| (name.into_owned(), value.into_owned()))
-        .collect()
-}
-
-fn answer(status: u16, body: String) -> Response {
-    Response::builder()
-        .status(StatusCode::from_u16(status).expect("a status"))
-        .header("content-type", "application/json")
-        .body(Body::from(body))
-        .expect("a response")
-}
-
 /// The provider every test binding names.
 pub(crate) fn provider() -> ProviderId {
     ProviderId::new("provider-a".to_owned()).expect("a provider id")
@@ -458,4 +444,18 @@ pub(crate) async fn launch_to_browser(harness: &Harness, target: &SignInTarget) 
         Ok(browser_url) => Url::parse(browser_url.as_str()).expect("a web address parses"),
         Err(refusal) => unreachable!("the launch was refused: {refusal}"),
     }
+}
+
+fn form_of(body: &[u8]) -> TokenForm {
+    url::form_urlencoded::parse(body)
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect()
+}
+
+fn answer(status: u16, body: String) -> Response {
+    Response::builder()
+        .status(StatusCode::from_u16(status).expect("a status"))
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .expect("a response")
 }

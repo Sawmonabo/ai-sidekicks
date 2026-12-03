@@ -38,34 +38,44 @@ const INHERITED_DESCRIPTOR: RawFd = 3;
 type AddChdirCall =
     unsafe extern "C" fn(*mut libc::posix_spawn_file_actions_t, *const std::ffi::c_char) -> c_int;
 
-/// macOS's call that adds a folder change to a spawn's file actions, found by name at run time the
-/// first time: `posix_spawn_file_actions_addchdir`, which macOS 26 is the first to export, else the
-/// `_np` name every macOS since 10.15 exports, so the program loads on every macOS the product
-/// runs on. `Unsupported` on a macOS with neither.
-#[cfg(target_os = "macos")]
-fn add_chdir_call() -> io::Result<AddChdirCall> {
-    use std::sync::OnceLock;
-
-    use crate::macos::loaded_images::look_up_symbol;
-
-    static CALL: OnceLock<Option<AddChdirCall>> = OnceLock::new();
-    CALL.get_or_init(|| {
-        let symbol = look_up_symbol(c"posix_spawn_file_actions_addchdir")
-            .or_else(|| look_up_symbol(c"posix_spawn_file_actions_addchdir_np"))?;
-        // SAFETY: either symbol is libSystem's function of exactly this signature.
-        Some(unsafe { std::mem::transmute::<*mut libc::c_void, AddChdirCall>(symbol) })
-    })
-    .ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "this macOS has no call adding a folder change to a spawn",
-        )
-    })
-}
-
 /// A spawn's attributes, destroyed when this drops. Nothing the system keeps points at the value,
 /// so it moves freely: macOS's is a pointer to memory the system owns, glibc's a plain struct.
 pub(crate) struct SpawnAttributes(libc::posix_spawnattr_t);
+
+/// A spawn's file actions, run in order in the child before its program, destroyed when this
+/// drops; free to move, as [`SpawnAttributes`] is.
+pub(crate) struct SpawnFileActions(libc::posix_spawn_file_actions_t);
+
+/// Where one standard stream of a child [`spawn_session_leader`] starts reads or writes.
+pub(crate) enum SpawnStream<'a> {
+    /// The null device, read-only for standard input and write-only for the outputs; only macOS's
+    /// lasting and session children take it.
+    #[cfg(target_os = "macos")]
+    NullDevice,
+    /// A descriptor of this process, duplicated onto the stream.
+    Descriptor(BorrowedFd<'a>),
+}
+
+/// What [`spawn_session_leader`] starts.
+pub(crate) struct SessionLeaderSpawn<'a> {
+    /// The program, an absolute path.
+    pub(crate) program: &'a Path,
+    /// The first word of its command line, the name it reads as its own.
+    pub(crate) argument_zero: &'a OsStr,
+    /// The words after the first.
+    pub(crate) arguments: &'a [String],
+    /// Its whole environment, each entry `NAME=VALUE`.
+    pub(crate) environment: Vec<OsString>,
+    /// The folder it starts in; `None` keeps this process's.
+    pub(crate) working_folder: Option<&'a Path>,
+    /// Its standard input, output and error, in that order.
+    pub(crate) streams: [SpawnStream<'a>; 3],
+    /// One more descriptor it keeps open, at the number [`inherited_descriptor_in_child`] gives.
+    pub(crate) inherited: Option<BorrowedFd<'a>>,
+    /// The signals set back to their default action in it, which matters for one this process
+    /// ignores, since a handler never survives the exec.
+    pub(crate) default_signals: &'a [Signal],
+}
 
 impl SpawnAttributes {
     /// Fresh attributes, every flag clear. Fails with the error code the system answers.
@@ -103,10 +113,6 @@ impl Drop for SpawnAttributes {
         unsafe { libc::posix_spawnattr_destroy(self.as_mut_ptr()) };
     }
 }
-
-/// A spawn's file actions, run in order in the child before its program, destroyed when this
-/// drops; free to move, as [`SpawnAttributes`] is.
-pub(crate) struct SpawnFileActions(libc::posix_spawn_file_actions_t);
 
 impl SpawnFileActions {
     /// An empty list of file actions. Fails with the error code the system answers.
@@ -164,37 +170,6 @@ pub(crate) fn check_spawn_status(status: c_int) -> io::Result<()> {
     } else {
         Err(io::Error::from_raw_os_error(status))
     }
-}
-
-/// Where one standard stream of a child [`spawn_session_leader`] starts reads or writes.
-pub(crate) enum SpawnStream<'a> {
-    /// The null device, read-only for standard input and write-only for the outputs; only macOS's
-    /// lasting and session children take it.
-    #[cfg(target_os = "macos")]
-    NullDevice,
-    /// A descriptor of this process, duplicated onto the stream.
-    Descriptor(BorrowedFd<'a>),
-}
-
-/// What [`spawn_session_leader`] starts.
-pub(crate) struct SessionLeaderSpawn<'a> {
-    /// The program, an absolute path.
-    pub(crate) program: &'a Path,
-    /// The first word of its command line, the name it reads as its own.
-    pub(crate) argument_zero: &'a OsStr,
-    /// The words after the first.
-    pub(crate) arguments: &'a [String],
-    /// Its whole environment, each entry `NAME=VALUE`.
-    pub(crate) environment: Vec<OsString>,
-    /// The folder it starts in; `None` keeps this process's.
-    pub(crate) working_folder: Option<&'a Path>,
-    /// Its standard input, output and error, in that order.
-    pub(crate) streams: [SpawnStream<'a>; 3],
-    /// One more descriptor it keeps open, at the number [`inherited_descriptor_in_child`] gives.
-    pub(crate) inherited: Option<BorrowedFd<'a>>,
-    /// The signals set back to their default action in it, which matters for one this process
-    /// ignores, since a handler never survives the exec.
-    pub(crate) default_signals: &'a [Signal],
 }
 
 /// The number a child [`spawn_session_leader`] starts holds `descriptor` at when it inherits it:
@@ -448,4 +423,29 @@ pub(crate) fn end_spawned_child(id: u32) -> io::Result<()> {
         }
         Err(_no_runtime) => reap_spawned_child(id).map(drop),
     }
+}
+
+/// macOS's call that adds a folder change to a spawn's file actions, found by name at run time the
+/// first time: `posix_spawn_file_actions_addchdir`, which macOS 26 is the first to export, else the
+/// `_np` name every macOS since 10.15 exports, so the program loads on every macOS the product
+/// runs on. `Unsupported` on a macOS with neither.
+#[cfg(target_os = "macos")]
+fn add_chdir_call() -> io::Result<AddChdirCall> {
+    use std::sync::OnceLock;
+
+    use crate::macos::loaded_images::look_up_symbol;
+
+    static CALL: OnceLock<Option<AddChdirCall>> = OnceLock::new();
+    CALL.get_or_init(|| {
+        let symbol = look_up_symbol(c"posix_spawn_file_actions_addchdir")
+            .or_else(|| look_up_symbol(c"posix_spawn_file_actions_addchdir_np"))?;
+        // SAFETY: either symbol is libSystem's function of exactly this signature.
+        Some(unsafe { std::mem::transmute::<*mut libc::c_void, AddChdirCall>(symbol) })
+    })
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this macOS has no call adding a folder change to a spawn",
+        )
+    })
 }

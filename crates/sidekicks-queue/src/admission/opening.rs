@@ -54,6 +54,22 @@ struct OpeningsTable {
     reserved_by_run: HashMap<RunId, QueueItemId>,
 }
 
+// A daemon turn's run that got no place at the memory gate: it waited past the delivery timeout,
+// or the run was let go while it waited.
+#[derive(Debug, thiserror::Error)]
+#[error("run {run_id} got no place at the memory gate")]
+struct NotPlaced {
+    run_id: RunId,
+}
+
+/// The reservation of a run whose start or continue has not yet read its opening: dropped, with
+/// no write, at whatever exit leaves before that read, and handed to the read by
+/// [`QueueAdmission::take_opening`], which consumes it.
+pub(super) struct PendingReservation<'admission> {
+    admission: &'admission QueueAdmission,
+    run_id: RunId,
+}
+
 impl RunOpenings {
     /// The opening of `run_id`, if one is recorded; a reservation is never one.
     pub(super) fn get(&self, run_id: RunId) -> Option<QueueItemRecord> {
@@ -88,14 +104,6 @@ impl OpeningMessages for RunOpenings {
     fn take_reserved(&self, run_id: RunId) -> Option<QueueItemId> {
         self.lock().reserved_by_run.remove(&run_id)
     }
-}
-
-/// The reservation of a run whose start or continue has not yet read its opening: dropped, with
-/// no write, at whatever exit leaves before that read, and handed to the read by
-/// [`QueueAdmission::take_opening`], which consumes it.
-pub(super) struct PendingReservation<'admission> {
-    admission: &'admission QueueAdmission,
-    run_id: RunId,
 }
 
 impl PendingReservation<'_> {
@@ -425,14 +433,6 @@ impl DaemonTurnBindingResolver for QueueAdmission {
         }
         .boxed()
     }
-}
-
-// A daemon turn's run that got no place at the memory gate: it waited past the delivery timeout,
-// or the run was let go while it waited.
-#[derive(Debug, thiserror::Error)]
-#[error("run {run_id} got no place at the memory gate")]
-struct NotPlaced {
-    run_id: RunId,
 }
 
 // A daemon turn on `session_id` whose admission failed: a refusal kept for the client to read by

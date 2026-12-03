@@ -48,9 +48,6 @@ use crate::tools::entries::{
 use crate::tools::group::{AgentTool, AgentToolGroup, ToolGroupLoading};
 use crate::tools::session::rules::SHARED_RULES;
 
-#[cfg(test)]
-pub(in crate::tools) mod tests;
-
 /// How often a held call tells its caller it is still running, inside both providers' idle limits.
 const PROGRESS_PERIOD: Duration = Duration::from_secs(45);
 
@@ -74,6 +71,27 @@ pub struct ToolServerPath {
     pub conversation: ToolServerConversation,
     /// The tool server's name on the session's route.
     pub server_name: String,
+}
+
+/// The daemon's server for its own agent tools, one for every session and provider: it reads each
+/// request's spawn entry, asks the spawn's driver which run made a call, and dispatches the call
+/// through the entry's dispatcher, so the host's approval seam and activity records run on it.
+/// A clone shares every part, one for each request the listener serves.
+#[derive(Clone)]
+pub struct AgentToolServer {
+    /// Every live spawn's entry.
+    entries: Arc<ToolServerEntries>,
+    /// Each provider's driver and fixed facts.
+    providers: Arc<ProviderRegistry>,
+    /// Records a call whose arguments the received check refused.
+    host: Arc<CallbackToolHost>,
+}
+
+// A request's route: where it came and the spawn entry its secret admits there.
+struct AdmittedRoute {
+    path: ToolServerPath,
+    entry: Arc<ToolServerEntry>,
+    descriptor: &'static ProviderDescriptor,
 }
 
 impl ToolServerPath {
@@ -112,27 +130,6 @@ impl fmt::Display for ToolServerPath {
             self.session_id, self.conversation, self.server_name
         )
     }
-}
-
-/// The daemon's server for its own agent tools, one for every session and provider: it reads each
-/// request's spawn entry, asks the spawn's driver which run made a call, and dispatches the call
-/// through the entry's dispatcher, so the host's approval seam and activity records run on it.
-/// A clone shares every part, one for each request the listener serves.
-#[derive(Clone)]
-pub struct AgentToolServer {
-    /// Every live spawn's entry.
-    entries: Arc<ToolServerEntries>,
-    /// Each provider's driver and fixed facts.
-    providers: Arc<ProviderRegistry>,
-    /// Records a call whose arguments the received check refused.
-    host: Arc<CallbackToolHost>,
-}
-
-// A request's route: where it came and the spawn entry its secret admits there.
-struct AdmittedRoute {
-    path: ToolServerPath,
-    entry: Arc<ToolServerEntry>,
-    descriptor: &'static ProviderDescriptor,
 }
 
 impl AgentToolServer {
@@ -397,32 +394,6 @@ impl AgentToolServer {
     }
 }
 
-// The tool server the path of the HTTP parts the request whose `extensions` hold them names, and
-// their `Authorization` header. Fails for a request with no parts or a path naming no tool server.
-fn request_route(extensions: &Extensions) -> Result<(ToolServerPath, Option<&[u8]>), McpError> {
-    let parts = extensions
-        .get::<Parts>()
-        .ok_or_else(|| McpError::invalid_request("the request came on no tool route", None))?;
-    let path = ToolServerPath::parse(parts.uri.path()).ok_or_else(|| {
-        McpError::invalid_request("the request's path names no tool server", None)
-    })?;
-    let authorization = parts
-        .headers
-        .get(AUTHORIZATION)
-        .map(http::HeaderValue::as_bytes);
-    Ok((path, authorization))
-}
-
-// The refusal of a request whose secret no live spawn admits.
-fn not_admitted() -> McpError {
-    McpError::invalid_request("the request's secret admits no live spawn", None)
-}
-
-// The refusal of a call naming a tool the entry does not offer.
-fn no_such_tool(name: &str) -> McpError {
-    McpError::invalid_params(format!("the session offers no tool named {name}"), None)
-}
-
 impl ServerHandler for AgentToolServer {
     fn get_info(&self) -> InitializeResult {
         InitializeResult::new(
@@ -514,6 +485,32 @@ impl ServerHandler for AgentToolServer {
     }
 }
 
+// The tool server the path of the HTTP parts the request whose `extensions` hold them names, and
+// their `Authorization` header. Fails for a request with no parts or a path naming no tool server.
+fn request_route(extensions: &Extensions) -> Result<(ToolServerPath, Option<&[u8]>), McpError> {
+    let parts = extensions
+        .get::<Parts>()
+        .ok_or_else(|| McpError::invalid_request("the request came on no tool route", None))?;
+    let path = ToolServerPath::parse(parts.uri.path()).ok_or_else(|| {
+        McpError::invalid_request("the request's path names no tool server", None)
+    })?;
+    let authorization = parts
+        .headers
+        .get(AUTHORIZATION)
+        .map(http::HeaderValue::as_bytes);
+    Ok((path, authorization))
+}
+
+// The refusal of a request whose secret no live spawn admits.
+fn not_admitted() -> McpError {
+    McpError::invalid_request("the request's secret admits no live spawn", None)
+}
+
+// The refusal of a call naming a tool the entry does not offer.
+fn no_such_tool(name: &str) -> McpError {
+    McpError::invalid_params(format!("the session offers no tool named {name}"), None)
+}
+
 // The groups the session's spawn lists on the tool server `server_name`: every group for a
 // provider that marks what it loads up front, and only the up-front groups on the daemon's own
 // entry, the deferred ones on any other, for a provider that defers whole entries.
@@ -572,3 +569,5 @@ fn compose_call_result(result: CallbackToolResult) -> CallToolResult {
         }
     }
 }
+#[cfg(test)]
+pub(in crate::tools) mod tests;

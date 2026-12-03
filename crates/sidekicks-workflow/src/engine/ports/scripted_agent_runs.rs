@@ -42,6 +42,12 @@ pub(crate) struct ScriptedAgentRunner {
     requested: tokio::sync::Notify,
 }
 
+/// A run of a [`ScriptedAgentRunner`], reading the controls the test sets.
+struct ScriptedAgentRun {
+    /// The runner's controls.
+    controls: Arc<ScriptedAgentRunControls>,
+}
+
 impl ScriptedAgentRunner {
     /// A runner whose runs start at the gate at `admission`: `None` holds, `Some(Admitted)` admits
     /// at once.
@@ -142,12 +148,6 @@ impl AgentStepRunner for ScriptedAgentRunner {
         let is_stored = sidekicks_std::mutex_lock::lock(&self.stored).contains(step);
         Box::pin(async move { Ok(is_stored.then(|| self.made_run())) })
     }
-}
-
-/// A run of a [`ScriptedAgentRunner`], reading the controls the test sets.
-struct ScriptedAgentRun {
-    /// The runner's controls.
-    controls: Arc<ScriptedAgentRunControls>,
 }
 
 impl AgentStepRun for ScriptedAgentRun {

@@ -6,9 +6,6 @@
 //! bookkeeping, runs in a task of its own, each read takes its range by offset, and each removal
 //! runs on a blocking thread, none of them under a caller's lock or the store's own.
 
-#[cfg(test)]
-mod tests;
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fs::File;
@@ -46,17 +43,6 @@ pub(crate) const TOOL_CALL_ARGUMENT_BOUNDS: ToolCallArgumentBounds = ToolCallArg
     calls: 256,
     bytes: 16 * 1024 * 1024,
 };
-
-/// Removes every file of arguments a previous run left in `data_folder`, at the daemon's start,
-/// before any process runs. Fails with the system's error when the folder cannot be removed.
-pub async fn remove_left_tool_call_arguments(data_folder: &Path) -> io::Result<()> {
-    remove_tree_awaited(&tool_call_arguments_folder(data_folder)).await
-}
-
-/// The folder in `data_folder` that holds each process's file of arguments past the bounds.
-pub(crate) fn tool_call_arguments_folder(data_folder: &Path) -> PathBuf {
-    data_folder.join(TOOL_CALL_ARGUMENTS_FOLDER_NAME)
-}
 
 /// One process's kept arguments; a clone is another handle on the same store.
 #[derive(Clone)]
@@ -161,6 +147,17 @@ struct UnusedArgumentFile {
     session_id: SessionId,
     runtime: Handle,
     file: ArgumentFile,
+}
+
+/// Removes every file of arguments a previous run left in `data_folder`, at the daemon's start,
+/// before any process runs. Fails with the system's error when the folder cannot be removed.
+pub async fn remove_left_tool_call_arguments(data_folder: &Path) -> io::Result<()> {
+    remove_tree_awaited(&tool_call_arguments_folder(data_folder)).await
+}
+
+/// The folder in `data_folder` that holds each process's file of arguments past the bounds.
+pub(crate) fn tool_call_arguments_folder(data_folder: &Path) -> PathBuf {
+    data_folder.join(TOOL_CALL_ARGUMENTS_FOLDER_NAME)
 }
 
 impl ToolCallArgumentStore {
@@ -609,3 +606,5 @@ fn read_range(file: &File, range: DiskRange) -> io::Result<Vec<u8>> {
     read_exact_at(file, &mut bytes, range.offset)?;
     Ok(bytes)
 }
+#[cfg(test)]
+mod tests;

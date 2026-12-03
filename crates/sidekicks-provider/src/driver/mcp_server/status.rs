@@ -44,30 +44,6 @@ pub struct McpServerStatusEmission {
     pub(crate) tool_names: Option<Vec<McpToolName>>,
 }
 
-impl McpServerStatusEmission {
-    /// The server's name, which the daemon attributes to the binding a session serves it from.
-    pub fn server_name(&self) -> &McpServerName {
-        &self.server_name
-    }
-
-    /// An emission as a driver's status reader builds one, for the tests of the crates that
-    /// apply emissions.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn new(
-        server_name: McpServerName,
-        reading: McpServerReading,
-        failure_text: Option<String>,
-        tool_names: Option<Vec<McpToolName>>,
-    ) -> Self {
-        Self {
-            server_name,
-            reading,
-            failure_text,
-            tool_names,
-        }
-    }
-}
-
 /// One server's reading as the daemon reads it, stamped with the leg the producer was bound to.
 /// A run has many bindings, so readings key per binding and server: a relaunched leg's census
 /// replaces its predecessor's without touching a live leg's rows.
@@ -85,25 +61,6 @@ pub struct McpServerStatusUpdate {
     pub failure_text: Option<String>,
     /// The names of the server's tools; `None` where the report carries no list.
     pub tool_names: Option<Vec<McpToolName>>,
-}
-
-impl McpServerStatusUpdate {
-    /// Stamps a driver's emission with the session and binding of the leg its producer was bound
-    /// to.
-    pub fn new(
-        session_id: SessionId,
-        binding_id: RuntimeBindingId,
-        emission: McpServerStatusEmission,
-    ) -> Self {
-        Self {
-            session_id,
-            binding_id,
-            server_name: emission.server_name,
-            reading: emission.reading,
-            failure_text: emission.failure_text,
-            tool_names: emission.tool_names,
-        }
-    }
 }
 
 /// The status sink the daemon hands a driver, bound to the leg at spawn. Neither method returns
@@ -136,6 +93,49 @@ pub(crate) struct McpServerStatusIngestResult {
     pub(crate) emissions: Vec<McpServerStatusEmission>,
     /// The rows refused, each with its reason.
     pub(crate) rejections: Vec<McpServerStatusIngestRejection>,
+}
+
+impl McpServerStatusEmission {
+    /// The server's name, which the daemon attributes to the binding a session serves it from.
+    pub fn server_name(&self) -> &McpServerName {
+        &self.server_name
+    }
+
+    /// An emission as a driver's status reader builds one, for the tests of the crates that
+    /// apply emissions.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new(
+        server_name: McpServerName,
+        reading: McpServerReading,
+        failure_text: Option<String>,
+        tool_names: Option<Vec<McpToolName>>,
+    ) -> Self {
+        Self {
+            server_name,
+            reading,
+            failure_text,
+            tool_names,
+        }
+    }
+}
+
+impl McpServerStatusUpdate {
+    /// Stamps a driver's emission with the session and binding of the leg its producer was bound
+    /// to.
+    pub fn new(
+        session_id: SessionId,
+        binding_id: RuntimeBindingId,
+        emission: McpServerStatusEmission,
+    ) -> Self {
+        Self {
+            session_id,
+            binding_id,
+            server_name: emission.server_name,
+            reading: emission.reading,
+            failure_text: emission.failure_text,
+            tool_names: emission.tool_names,
+        }
+    }
 }
 
 /// Bounds one reported server: its name, its reading and its raw error text, carrying the tool

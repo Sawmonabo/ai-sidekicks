@@ -4,16 +4,6 @@
 //! the names a person may give a server, how the daemon reaches a session's server to list what
 //! it offers, and a session's own switch of its servers.
 
-pub(crate) mod config;
-pub(crate) mod connectors;
-mod live_switch;
-pub(crate) mod machine_probe;
-pub(crate) mod organization;
-pub(crate) mod precedence;
-mod resources;
-pub(crate) mod server_name;
-pub(crate) mod sign_in;
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -47,6 +37,16 @@ use crate::driver::mcp_server::read::{
 };
 use crate::driver::mcp_server::status::{FAILURE_TEXT_MAX_CODE_POINTS, McpServerReading};
 
+pub(crate) mod config;
+pub(crate) mod connectors;
+mod live_switch;
+pub(crate) mod machine_probe;
+pub(crate) mod organization;
+pub(crate) mod precedence;
+mod resources;
+pub(crate) mod server_name;
+pub(crate) mod sign_in;
+
 /// A process of a sign-in once its `initialize` is answered: the process to send
 /// requests on and close, and what it writes, in order, which its one reader takes.
 pub(crate) struct ClaudeMcpProcess {
@@ -54,17 +54,6 @@ pub(crate) struct ClaudeMcpProcess {
     pub(crate) channel: Arc<dyn ClaudeProcessChannel>,
     /// What the process writes: its frames, the requests it waits on, and its end.
     pub(crate) arrivals: mpsc::UnboundedReceiver<ClaudeShortProcessArrival>,
-}
-
-impl From<ClaudeShortProcess> for ClaudeMcpProcess {
-    /// The short process taken apart into its process and its one reader's arrivals.
-    fn from(short: ClaudeShortProcess) -> Self {
-        let ClaudeShortProcess { process, arrivals } = short;
-        Self {
-            channel: process,
-            arrivals: arrivals.into_inner(),
-        }
-    }
 }
 
 /// Answers which MCP servers Claude Code declares and loads on this computer for `request`: the
@@ -259,6 +248,26 @@ pub(crate) async fn read_claude_mcp_servers(
     })
 }
 
+/// Asks each live session's process for its MCP servers' status again, each reply reported to its
+/// leg; a session whose process does not answer reports nothing.
+pub(crate) async fn reread_claude_live_mcp_statuses(driver: &ClaudeDriver) {
+    let live_sessions = driver
+        .composed_parts()
+        .map(|parts| parts.slots().live_sessions())
+        .unwrap_or_default();
+    join_all(live_sessions.iter().map(|live| live.read_mcp_status())).await;
+}
+impl From<ClaudeShortProcess> for ClaudeMcpProcess {
+    /// The short process taken apart into its process and its one reader's arrivals.
+    fn from(short: ClaudeShortProcess) -> Self {
+        let ClaudeShortProcess { process, arrivals } = short;
+        Self {
+            channel: process,
+            arrivals: arrivals.into_inner(),
+        }
+    }
+}
+
 /// Adds to each root of `reading` the servers the config file of each of `accounts`, the one a
 /// process on its home reads, switches off there, and answers each account's process environment.
 /// An account that is gone, or whose home is, has no such file and adds none. Fails as an
@@ -286,14 +295,4 @@ async fn add_account_switch_offs(
         environments.push((provider_account_id.clone(), environment));
     }
     Ok(environments)
-}
-
-/// Asks each live session's process for its MCP servers' status again, each reply reported to its
-/// leg; a session whose process does not answer reports nothing.
-pub(crate) async fn reread_claude_live_mcp_statuses(driver: &ClaudeDriver) {
-    let live_sessions = driver
-        .composed_parts()
-        .map(|parts| parts.slots().live_sessions())
-        .unwrap_or_default();
-    join_all(live_sessions.iter().map(|live| live.read_mcp_status())).await;
 }

@@ -32,6 +32,19 @@ pub(crate) struct CodexHookTools {
     dispatch: CodexHookDispatch,
 }
 
+/// One spawn's hooks entry, answering for the conversations of its session alone.
+struct CodexSessionHookTools {
+    session_id: SessionId,
+    /// The service the spawn's conversation is loaded on.
+    service: Arc<CodexService>,
+    tools: Arc<CodexHookTools>,
+}
+
+/// Refuses a model's own call to one of the hooks entry's tools, which Codex reports as the
+/// pre-tool hook firing for `mcp__sidekicks_hooks__<tool>`; any other call is left to the next
+/// answerer. Never fails.
+pub(crate) struct CodexHookOnlyTools;
+
 impl CodexHookTools {
     /// Answers through a dispatch point asking `answerers` in order.
     pub(crate) fn new(answerers: Vec<Arc<dyn CodexHookAnswerer>>) -> Self {
@@ -53,14 +66,6 @@ impl CodexHookTools {
             tools: Arc::clone(self),
         })
     }
-}
-
-/// One spawn's hooks entry, answering for the conversations of its session alone.
-struct CodexSessionHookTools {
-    session_id: SessionId,
-    /// The service the spawn's conversation is loaded on.
-    service: Arc<CodexService>,
-    tools: Arc<CodexHookTools>,
 }
 
 impl HookToolServer for CodexSessionHookTools {
@@ -121,11 +126,6 @@ impl HookToolServer for CodexSessionHookTools {
         .boxed()
     }
 }
-
-/// Refuses a model's own call to one of the hooks entry's tools, which Codex reports as the
-/// pre-tool hook firing for `mcp__sidekicks_hooks__<tool>`; any other call is left to the next
-/// answerer. Never fails.
-pub(crate) struct CodexHookOnlyTools;
 
 impl CodexHookAnswerer for CodexHookOnlyTools {
     fn answer<'a>(

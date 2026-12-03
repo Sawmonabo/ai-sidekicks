@@ -38,21 +38,6 @@ pub(crate) struct AdmittedUpload {
     open_uploads: OpenUploads,
 }
 
-impl AdmittedUpload {
-    /// Sets the declared bytes the upload has yet to write, as its chunks land.
-    pub(crate) fn set_remaining_bytes(&self, remaining_bytes: u64) {
-        self.remaining_bytes
-            .store(remaining_bytes, Ordering::Relaxed);
-    }
-}
-
-impl Drop for AdmittedUpload {
-    fn drop(&mut self) {
-        lock_open_uploads(&self.open_uploads)
-            .retain(|upload| !Arc::ptr_eq(upload, &self.remaining_bytes));
-    }
-}
-
 impl UploadAdmission {
     /// An admission over the spools written in `spool_folder`, created at the first admission,
     /// reading the volume's free room with `read_volume_free_bytes`.
@@ -124,6 +109,21 @@ impl UploadAdmission {
     }
 }
 
+impl AdmittedUpload {
+    /// Sets the declared bytes the upload has yet to write, as its chunks land.
+    pub(crate) fn set_remaining_bytes(&self, remaining_bytes: u64) {
+        self.remaining_bytes
+            .store(remaining_bytes, Ordering::Relaxed);
+    }
+}
+
+impl Drop for AdmittedUpload {
+    fn drop(&mut self) {
+        lock_open_uploads(&self.open_uploads)
+            .retain(|upload| !Arc::ptr_eq(upload, &self.remaining_bytes));
+    }
+}
+
 fn lock_open_uploads(open_uploads: &OpenUploads) -> MutexGuard<'_, Vec<Arc<AtomicU64>>> {
     // The list holds no invariant a panicking holder could break.
     lock(open_uploads)
@@ -142,11 +142,6 @@ mod tests {
 
     /// The free room the test's volume reports.
     const FREE_BYTES: u64 = 1_000;
-
-    /// An admission over a fresh folder whose volume always has [`FREE_BYTES`] free.
-    fn test_admission(folder: &tempfile::TempDir) -> UploadAdmission {
-        UploadAdmission::new(folder.path().join("spool"), |_folder| Ok(FREE_BYTES))
-    }
 
     #[tokio::test]
     async fn a_refused_admission_holds_nothing_and_a_release_admits_the_next() {
@@ -215,5 +210,10 @@ mod tests {
             second.await.expect("the second admission ends"),
         ];
         assert_eq!(admitted.iter().flatten().count(), 1);
+    }
+
+    /// An admission over a fresh folder whose volume always has [`FREE_BYTES`] free.
+    fn test_admission(folder: &tempfile::TempDir) -> UploadAdmission {
+        UploadAdmission::new(folder.path().join("spool"), |_folder| Ok(FREE_BYTES))
     }
 }

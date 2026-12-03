@@ -1,5 +1,5 @@
-//! A relayed command's end. On POSIX, Codex's terminate kills the wrapper's process group alone, which
-//! leaves the command's own group running, so the relay first has every party under the wrapper
+//! A relayed command's end. On POSIX, Codex's terminate kills the wrapper's process group alone.
+//! The command's own group keeps running, so the relay first has every party under the wrapper
 //! end, then the wrapper end its command's whole session, and passes the terminate on once the
 //! command ended or the hold ran out; a stop the person or an undo asks takes the same ladder and
 //! waits longer for its end. The native console command ends with Codex's job.

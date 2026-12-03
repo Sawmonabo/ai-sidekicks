@@ -7,10 +7,6 @@
 //! a step past it stops the move there, so nothing moves on after the caller has stopped waiting.
 //! One item's read and delete for a provider's driver go through the same tool.
 
-mod keychain_item;
-#[cfg(test)]
-mod tests;
-
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -27,8 +23,29 @@ use crate::{
     flush_folder, remove_atomic_write_leftovers, replace_file_atomically,
 };
 
+mod keychain_item;
+
 // The mode a sign-in's file is written with: its owner reads and writes it, no one else.
 const SIGN_IN_FILE_MODE: u32 = 0o600;
+
+// A sign-in's file, each call run on a blocking thread.
+struct SignInFile {
+    path: PathBuf,
+    step_bound: Duration,
+}
+
+// Where a sign-in is held: a keychain item or a file. Each call is one step of a move, held to the
+// move's step bound.
+trait SignInPlace {
+    // The sign-in held here, `None` when none is.
+    async fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, SignInMoveError>;
+    // Holds `sign_in` here, in place of anything held before.
+    async fn write(&self, sign_in: &[u8]) -> Result<(), SignInMoveError>;
+    // Deletes the sign-in held here, nothing when none is.
+    async fn delete(&self) -> Result<(), SignInMoveError>;
+    // The place in words for an error, never its contents.
+    fn describe(&self) -> String;
+}
 
 /// The sign-in move, which this system supplies.
 #[derive(Clone, Debug)]
@@ -147,19 +164,6 @@ fn sign_in_item<'a>(
     )
 }
 
-// Where a sign-in is held: a keychain item or a file. Each call is one step of a move, held to the
-// move's step bound.
-trait SignInPlace {
-    // The sign-in held here, `None` when none is.
-    async fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, SignInMoveError>;
-    // Holds `sign_in` here, in place of anything held before.
-    async fn write(&self, sign_in: &[u8]) -> Result<(), SignInMoveError>;
-    // Deletes the sign-in held here, nothing when none is.
-    async fn delete(&self) -> Result<(), SignInMoveError>;
-    // The place in words for an error, never its contents.
-    fn describe(&self) -> String;
-}
-
 // Moves the sign-in at `source` to `destination`, each step held to the caller's bound: read from
 // `source`, written, read back and compared in constant time, and only then deleted from `source`,
 // so a stop at any step leaves it whole in one place or both; a refusal once the copy is written
@@ -244,12 +248,6 @@ fn is_held(held: Option<&[u8]>, sign_in: &[u8]) -> bool {
     held.is_some_and(|held| bool::from(held.ct_eq(sign_in)))
 }
 
-// A sign-in's file, each call run on a blocking thread.
-struct SignInFile {
-    path: PathBuf,
-    step_bound: Duration,
-}
-
 impl SignInFile {
     fn new(sign_in: &KeychainSignIn, step_bound: Duration) -> Self {
         Self {
@@ -315,3 +313,6 @@ impl SignInPlace for SignInFile {
         String::from("the sign-in file")
     }
 }
+
+#[cfg(test)]
+mod tests;

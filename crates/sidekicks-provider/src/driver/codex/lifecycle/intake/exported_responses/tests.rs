@@ -43,6 +43,56 @@ struct StoredRows {
 
 type Answer<'answer, Value> = BoxFuture<'answer, Result<Value, Box<dyn Error + Send + Sync>>>;
 
+// A rollout response is filed on the run the stored rows name at its record's time, a spawned
+// helper's at the root tier those rows carry then and any other at its own; a record that cannot
+// be read leaves it unfiled, for its caller to charge outside any session. Killed by reading the
+// run or the tier at any time but the record's (the helper's own start reads the standard tier),
+// by keeping a helper's own tier, by dropping the run read, and by pricing past a failed read.
+#[rstest]
+#[case::helper_at_the_root_tier(true, false, true, Some("priority"))]
+#[case::own_thread_at_its_own_tier(false, false, true, Some("flex"))]
+#[case::unreadable_record(true, true, false, None)]
+#[tokio::test]
+async fn a_rollout_response_is_filed_from_the_stored_rows_at_its_record_s_time(
+    #[case] is_root_tier: bool,
+    #[case] is_unreadable: bool,
+    #[case] is_priced: bool,
+    #[case] tier: Option<&str>,
+) {
+    let run = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+    let rows = StoredRows {
+        run: Some(run),
+        root_tiers: vec![(0, "default"), (PRIORITY_FROM_MS, "priority")],
+        is_unreadable,
+        read_at_ms: Mutex::new(Vec::new()),
+    };
+    let mut exported = rollout_response(is_root_tier);
+
+    let answer = read_rollout_filing(&rows, new_session_id(), &mut exported).await;
+
+    assert_eq!(answer, is_priced);
+    if !is_priced {
+        return;
+    }
+    assert!(
+        lock(&rows.read_at_ms)
+            .iter()
+            .all(|at_ms| *at_ms == RECORD_AT_MS)
+    );
+    assert_eq!(
+        exported
+            .response
+            .service_tier
+            .as_ref()
+            .map(BoundedText::as_str),
+        tier
+    );
+    assert_eq!(
+        exported.rollout.and_then(|rollout| rollout.filing_run),
+        Some(run)
+    );
+}
+
 impl StoredRows {
     fn read<Value: Send + 'static>(&self, value: Value) -> Answer<'_, Value> {
         let is_unreadable = self.is_unreadable;
@@ -146,54 +196,4 @@ fn rollout_response(is_root_tier: bool) -> CodexExportedResponse {
             filing_run: None,
         }),
     }
-}
-
-// A rollout response is filed on the run the stored rows name at its record's time, a spawned
-// helper's at the root tier those rows carry then and any other at its own; a record that cannot
-// be read leaves it unfiled, for its caller to charge outside any session. Killed by reading the
-// run or the tier at any time but the record's (the helper's own start reads the standard tier),
-// by keeping a helper's own tier, by dropping the run read, and by pricing past a failed read.
-#[rstest]
-#[case::helper_at_the_root_tier(true, false, true, Some("priority"))]
-#[case::own_thread_at_its_own_tier(false, false, true, Some("flex"))]
-#[case::unreadable_record(true, true, false, None)]
-#[tokio::test]
-async fn a_rollout_response_is_filed_from_the_stored_rows_at_its_record_s_time(
-    #[case] is_root_tier: bool,
-    #[case] is_unreadable: bool,
-    #[case] is_priced: bool,
-    #[case] tier: Option<&str>,
-) {
-    let run = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    let rows = StoredRows {
-        run: Some(run),
-        root_tiers: vec![(0, "default"), (PRIORITY_FROM_MS, "priority")],
-        is_unreadable,
-        read_at_ms: Mutex::new(Vec::new()),
-    };
-    let mut exported = rollout_response(is_root_tier);
-
-    let answer = read_rollout_filing(&rows, new_session_id(), &mut exported).await;
-
-    assert_eq!(answer, is_priced);
-    if !is_priced {
-        return;
-    }
-    assert!(
-        lock(&rows.read_at_ms)
-            .iter()
-            .all(|at_ms| *at_ms == RECORD_AT_MS)
-    );
-    assert_eq!(
-        exported
-            .response
-            .service_tier
-            .as_ref()
-            .map(BoundedText::as_str),
-        tier
-    );
-    assert_eq!(
-        exported.rollout.and_then(|rollout| rollout.filing_run),
-        Some(run)
-    );
 }

@@ -79,31 +79,6 @@ struct Row {
     pushed_refusal: Option<PushedAuthorizationRefusal>,
 }
 
-impl Row {
-    fn with(registration: Option<RegistrationEndpoint>) -> Self {
-        Self {
-            registration,
-            pkce: Pkce::S256,
-            takes_public_clients: true,
-            has_relay: true,
-            owner_client_id: None,
-            redirect_address: LOOPBACK_REDIRECT,
-            admitted: Admitted::Nothing,
-            pushed_refusal: None,
-        }
-    }
-}
-
-// A server that publishes metadata whose registration endpoint answers `answers` in turn, which
-// also takes the relay's document for a public client, on a computer with a relay.
-fn answering(answers: &'static [(u16, &'static str)]) -> Row {
-    Row::with(Some(RegistrationEndpoint::Answering(answers)))
-}
-
-fn without_endpoint() -> Row {
-    Row::with(Some(RegistrationEndpoint::Absent))
-}
-
 /// The arm a row ends in, as the test compares it: the own client by its `client_id`, the
 /// provider's flow by the admitted provider.
 #[derive(Debug, PartialEq, Eq)]
@@ -115,125 +90,12 @@ enum Arm {
     ProviderFlow(Option<String>, SignInUnsupportedReason),
 }
 
-fn own(client_id: &str) -> Arm {
-    Arm::OwnClient(client_id.to_owned())
-}
-
-fn provider_flow() -> Arm {
-    Arm::ProviderFlow(None, SignInUnsupportedReason::NoProviderFlow)
-}
-
-fn arm_of(client: SignInClient) -> Arm {
-    match client {
-        SignInClient::OwnClient(config) => Arm::OwnClient(config.client_id),
-        SignInClient::Failed { .. } => Arm::Failed,
-        SignInClient::Unsupported { reason } => Arm::Unsupported(reason),
-        SignInClient::OwnClientUnfinished => Arm::OwnClientUnfinished,
-        SignInClient::ProviderFlow {
-            admitted_provider,
-            refusal_if_none_admits,
-        } => Arm::ProviderFlow(
-            admitted_provider.map(|provider| provider.as_str().to_owned()),
-            refusal_if_none_admits,
-        ),
-    }
-}
-
 /// What the fake authorization server serves and what it was sent.
 struct FakeServer {
     metadata: Option<Value>,
     answers: VecDeque<(u16, &'static str)>,
     /// The `application_type` of each registration request, in order.
     application_types: Vec<String>,
-}
-
-// A fake authorization server on a loopback port serving `registration`'s metadata, returning
-// its base address and its record.
-async fn serve(row: &Row) -> (String, Arc<Mutex<FakeServer>>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a local port");
-    let base = format!(
-        "http://{}",
-        listener.local_addr().expect("the port's address")
-    );
-    let (registration_endpoint, answers) = match row.registration {
-        Some(RegistrationEndpoint::Answering(answers)) => (
-            Some(format!("{base}/register")),
-            answers.iter().copied().collect(),
-        ),
-        Some(RegistrationEndpoint::Unreachable) => {
-            let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
-            let port = closed.local_addr().expect("the port's address").port();
-            drop(closed);
-            (
-                Some(format!("http://127.0.0.1:{port}/register")),
-                VecDeque::new(),
-            )
-        }
-        Some(RegistrationEndpoint::Absent) | None => (None, VecDeque::new()),
-    };
-    let metadata = row.registration.map(|_| {
-        let mut metadata = json!({
-            "issuer": base,
-            "authorization_endpoint": format!("{base}/authorize"),
-            "token_endpoint": format!("{base}/token"),
-            "response_types_supported": ["code"],
-            "client_id_metadata_document_supported": true,
-            "token_endpoint_auth_methods_supported":
-                if row.takes_public_clients { json!(["none"]) } else { json!(["private_key_jwt"]) },
-        });
-        if let Some(endpoint) = registration_endpoint {
-            metadata["registration_endpoint"] = json!(endpoint);
-        }
-        match row.pkce {
-            Pkce::S256 => metadata["code_challenge_methods_supported"] = json!(["S256"]),
-            Pkce::PlainOnly => metadata["code_challenge_methods_supported"] = json!(["plain"]),
-        }
-        metadata
-    });
-    let server = Arc::new(Mutex::new(FakeServer {
-        metadata,
-        answers,
-        application_types: Vec::new(),
-    }));
-    let (read, registered) = (Arc::clone(&server), Arc::clone(&server));
-    let router = Router::new()
-        .route(
-            "/.well-known/oauth-authorization-server",
-            get(move || async move {
-                match lock(&read).metadata.clone() {
-                    Some(metadata) => answer(200, &metadata.to_string()),
-                    None => answer(404, "{}"),
-                }
-            }),
-        )
-        .route(
-            "/register",
-            post(move |body: Bytes| async move {
-                let request: Value = serde_json::from_slice(&body).expect("a JSON registration");
-                let mut server = lock(&registered);
-                server.application_types.push(
-                    request["application_type"]
-                        .as_str()
-                        .unwrap_or("absent")
-                        .to_owned(),
-                );
-                let (status, body) = server.answers.pop_front().unwrap_or((500, "{}"));
-                answer(status, body)
-            }),
-        )
-        .fallback(|| async { answer(404, "{}") });
-    tokio::spawn(async move { axum::serve(listener, router).await });
-    (base, server)
-}
-
-fn answer(status: u16, body: &str) -> Response {
-    Response::builder()
-        .status(StatusCode::from_u16(status).expect("a status"))
-        .header("content-type", "application/json")
-        .body(Body::from(body.to_owned()))
-        .expect("a response")
 }
 
 // Each case's comment names the mistake it catches. The servers that register also advertise the
@@ -365,4 +227,142 @@ async fn each_registration_row_ends_in_its_arm(
 
     assert_eq!(arm_of(client), expected_arm);
     assert_eq!(lock(&server).application_types, expected_application_types);
+}
+
+impl Row {
+    fn with(registration: Option<RegistrationEndpoint>) -> Self {
+        Self {
+            registration,
+            pkce: Pkce::S256,
+            takes_public_clients: true,
+            has_relay: true,
+            owner_client_id: None,
+            redirect_address: LOOPBACK_REDIRECT,
+            admitted: Admitted::Nothing,
+            pushed_refusal: None,
+        }
+    }
+}
+
+// A server that publishes metadata whose registration endpoint answers `answers` in turn, which
+// also takes the relay's document for a public client, on a computer with a relay.
+fn answering(answers: &'static [(u16, &'static str)]) -> Row {
+    Row::with(Some(RegistrationEndpoint::Answering(answers)))
+}
+
+fn without_endpoint() -> Row {
+    Row::with(Some(RegistrationEndpoint::Absent))
+}
+
+fn own(client_id: &str) -> Arm {
+    Arm::OwnClient(client_id.to_owned())
+}
+
+fn provider_flow() -> Arm {
+    Arm::ProviderFlow(None, SignInUnsupportedReason::NoProviderFlow)
+}
+
+fn arm_of(client: SignInClient) -> Arm {
+    match client {
+        SignInClient::OwnClient(config) => Arm::OwnClient(config.client_id),
+        SignInClient::Failed { .. } => Arm::Failed,
+        SignInClient::Unsupported { reason } => Arm::Unsupported(reason),
+        SignInClient::OwnClientUnfinished => Arm::OwnClientUnfinished,
+        SignInClient::ProviderFlow {
+            admitted_provider,
+            refusal_if_none_admits,
+        } => Arm::ProviderFlow(
+            admitted_provider.map(|provider| provider.as_str().to_owned()),
+            refusal_if_none_admits,
+        ),
+    }
+}
+
+// A fake authorization server on a loopback port serving `registration`'s metadata, returning
+// its base address and its record.
+async fn serve(row: &Row) -> (String, Arc<Mutex<FakeServer>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a local port");
+    let base = format!(
+        "http://{}",
+        listener.local_addr().expect("the port's address")
+    );
+    let (registration_endpoint, answers) = match row.registration {
+        Some(RegistrationEndpoint::Answering(answers)) => (
+            Some(format!("{base}/register")),
+            answers.iter().copied().collect(),
+        ),
+        Some(RegistrationEndpoint::Unreachable) => {
+            let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+            let port = closed.local_addr().expect("the port's address").port();
+            drop(closed);
+            (
+                Some(format!("http://127.0.0.1:{port}/register")),
+                VecDeque::new(),
+            )
+        }
+        Some(RegistrationEndpoint::Absent) | None => (None, VecDeque::new()),
+    };
+    let metadata = row.registration.map(|_| {
+        let mut metadata = json!({
+            "issuer": base,
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+            "response_types_supported": ["code"],
+            "client_id_metadata_document_supported": true,
+            "token_endpoint_auth_methods_supported":
+                if row.takes_public_clients { json!(["none"]) } else { json!(["private_key_jwt"]) },
+        });
+        if let Some(endpoint) = registration_endpoint {
+            metadata["registration_endpoint"] = json!(endpoint);
+        }
+        match row.pkce {
+            Pkce::S256 => metadata["code_challenge_methods_supported"] = json!(["S256"]),
+            Pkce::PlainOnly => metadata["code_challenge_methods_supported"] = json!(["plain"]),
+        }
+        metadata
+    });
+    let server = Arc::new(Mutex::new(FakeServer {
+        metadata,
+        answers,
+        application_types: Vec::new(),
+    }));
+    let (read, registered) = (Arc::clone(&server), Arc::clone(&server));
+    let router = Router::new()
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(move || async move {
+                match lock(&read).metadata.clone() {
+                    Some(metadata) => answer(200, &metadata.to_string()),
+                    None => answer(404, "{}"),
+                }
+            }),
+        )
+        .route(
+            "/register",
+            post(move |body: Bytes| async move {
+                let request: Value = serde_json::from_slice(&body).expect("a JSON registration");
+                let mut server = lock(&registered);
+                server.application_types.push(
+                    request["application_type"]
+                        .as_str()
+                        .unwrap_or("absent")
+                        .to_owned(),
+                );
+                let (status, body) = server.answers.pop_front().unwrap_or((500, "{}"));
+                answer(status, body)
+            }),
+        )
+        .fallback(|| async { answer(404, "{}") });
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    (base, server)
+}
+
+fn answer(status: u16, body: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::from_u16(status).expect("a status"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_owned()))
+        .expect("a response")
 }

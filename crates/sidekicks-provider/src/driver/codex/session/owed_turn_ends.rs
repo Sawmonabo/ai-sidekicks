@@ -17,6 +17,17 @@ use crate::driver::codex::session::state::CodexSessionRecord;
 use crate::driver::codex::transport::connection::read_codex_object;
 use crate::driver::codex::turn_evidence::CodexTurnStatus;
 
+/// How a turn as `thread/turns/list` lists it stands: its status, whether it carries the time it
+/// ended, which only a turn something stopped or finished carries, and the first turn of its chain.
+pub(crate) struct CodexListedTurnState {
+    /// Its status; `None` for a word Codex does not send or a turn that reads as no object.
+    pub(crate) status: Option<CodexTurnStatus>,
+    /// Whether it carries `completedAt`: a turn a cold load marked interrupted carries none.
+    pub(crate) has_completed_at: bool,
+    /// The first turn of the chain of work that led to it; `None` where Codex names none.
+    pub(super) root_turn_id: Option<String>,
+}
+
 /// Routes the `turn/completed` of each turn in `listed_turns` that `record` holds live or ending
 /// and that the listing shows over, through `routing` to `delivery`, in listing order. Answers
 /// the frames the ends produced.
@@ -85,17 +96,6 @@ pub(crate) async fn end_owed_codex_helper_turn(
 /// Whether a turn as `thread/turns/list` lists it still runs.
 pub(crate) fn is_codex_turn_in_progress(turn: &RawValue) -> bool {
     read_codex_listed_turn(turn).status == Some(CodexTurnStatus::InProgress)
-}
-
-/// How a turn as `thread/turns/list` lists it stands: its status, whether it carries the time it
-/// ended, which only a turn something stopped or finished carries, and the first turn of its chain.
-pub(crate) struct CodexListedTurnState {
-    /// Its status; `None` for a word Codex does not send or a turn that reads as no object.
-    pub(crate) status: Option<CodexTurnStatus>,
-    /// Whether it carries `completedAt`: a turn a cold load marked interrupted carries none.
-    pub(crate) has_completed_at: bool,
-    /// The first turn of the chain of work that led to it; `None` where Codex names none.
-    pub(super) root_turn_id: Option<String>,
 }
 
 /// Reads the listed turn `turn` for how it stands.

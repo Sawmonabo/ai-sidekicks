@@ -24,16 +24,6 @@ pub enum ExpectedDigest {
     Sha512([u8; 64]),
 }
 
-impl ExpectedDigest {
-    // The digest's bytes.
-    fn as_bytes(&self) -> &[u8] {
-        match self {
-            Self::Sha256(digest) => digest,
-            Self::Sha512(digest) => digest,
-        }
-    }
-}
-
 /// Why a checked download failed, told apart by whether trying again can mend it.
 #[derive(Debug, thiserror::Error)]
 pub enum CheckedDownloadError {
@@ -59,6 +49,12 @@ pub enum CheckedDownloadError {
         /// The digest of the bytes received.
         received: String,
     },
+}
+
+// The hash of the bytes read so far, of the algorithm the expected digest names.
+enum RunningDigest {
+    Sha256(Sha256),
+    Sha512(Sha512),
 }
 
 impl CheckedDownloadError {
@@ -148,10 +144,14 @@ async fn write_checked(
     Ok(())
 }
 
-// The hash of the bytes read so far, of the algorithm the expected digest names.
-enum RunningDigest {
-    Sha256(Sha256),
-    Sha512(Sha512),
+impl ExpectedDigest {
+    // The digest's bytes.
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Sha256(digest) => digest,
+            Self::Sha512(digest) => digest,
+        }
+    }
 }
 
 impl RunningDigest {

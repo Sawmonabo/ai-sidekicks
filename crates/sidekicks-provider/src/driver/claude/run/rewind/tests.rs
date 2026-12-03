@@ -19,48 +19,21 @@ use crate::run::turn_end::TurnOutcome;
 // The person's message every test cuts back to.
 const TARGET_MESSAGE_ID: &str = "target-message";
 
-// The cuts over the scripted session's own routes, prompts, dialogs and streams.
-fn cuts_of(session: &ScriptedSession) -> Arc<ClaudeConversationCuts> {
-    Arc::new(ClaudeConversationCuts {
-        routes: Arc::clone(&session.start.routes),
-        prompts: Arc::clone(&session.start.prompts),
-        dialogs: Arc::clone(&session.parts.run_controls.dialogs),
-        streams: Arc::clone(&session.start.streams),
-    })
+// Which of a merged command's three members the undo goes back to.
+#[derive(Clone, Copy, Debug)]
+enum MergedMember {
+    Middle,
+    // The member whose uuid the command's entry carries.
+    Last,
 }
 
-// Scripts the answers of the session's next cuts, in order.
-fn script_cut_answers(session: &ScriptedSession, answers: &[Value]) {
-    for answer in answers {
-        session
-            .channel
-            .answer("rewind_conversation", ScriptedAnswer::Reply(answer.clone()));
-    }
-}
-
-// The cuts written so far, in order.
-fn cut_requests(session: &ScriptedSession) -> Vec<Value> {
-    session
-        .channel
-        .control_requests()
-        .into_iter()
-        .filter(|request| request["subtype"] == "rewind_conversation")
-        .collect()
-}
-
-// Runs the person's undo back to the target off the test's task, with no approvals registered.
-fn spawn_rewind(session: &ScriptedSession) -> tokio::task::JoinHandle<RewindConversationResult> {
-    let cuts = cuts_of(session);
-    let live = Arc::clone(&session.live);
-    tokio::spawn(async move {
-        cuts.rewind(
-            &live,
-            TARGET_MESSAGE_ID,
-            &PortRegistration::new("reviewer denials"),
-        )
-        .await
-        .expect("the cut is answered")
-    })
+// How the undo's cut settles in the run-end test.
+#[derive(Clone, Copy, Debug)]
+enum CutSettling {
+    // Applied, after Claude Code sent the interrupted turn's `result` ahead of the answer.
+    AppliedAfterResult,
+    // Refused for good.
+    Refused,
 }
 
 // Killed by sending no second cut, by sending it before the turn settles, and by sending it with
@@ -146,14 +119,6 @@ async fn a_final_refusal_or_a_second_one_is_never_sent_again(
     );
 }
 
-// Which of a merged command's three members the undo goes back to.
-#[derive(Clone, Copy, Debug)]
-enum MergedMember {
-    Middle,
-    // The member whose uuid the command's entry carries.
-    Last,
-}
-
 // Claude Code's conversation file holds the three messages as one command, `user` entry `u-3`, and
 // finds no entry for the earlier two. The middle member's undo is cut once more
 // before the command; the last member's lands on its first send. Killed by no second send, by a
@@ -229,15 +194,6 @@ async fn an_undo_to_a_merged_message_is_cut_before_its_command_from_any_member(
             assert_eq!(result, applied_result);
         }
     }
-}
-
-// How the undo's cut settles in the run-end test.
-#[derive(Clone, Copy, Debug)]
-enum CutSettling {
-    // Applied, after Claude Code sent the interrupted turn's `result` ahead of the answer.
-    AppliedAfterResult,
-    // Refused for good.
-    Refused,
 }
 
 // Killed by ending the lead run through the superseded run's `Failed` end, by dropping the end's
@@ -320,4 +276,48 @@ async fn an_undo_cut_settles_the_lead_runs_end_as_its_answer_says(#[case] settli
     session.frame(&result);
     settle().await;
     assert_eq!(session.engine.moves_of_run(lead).len(), 1);
+}
+
+// The cuts over the scripted session's own routes, prompts, dialogs and streams.
+fn cuts_of(session: &ScriptedSession) -> Arc<ClaudeConversationCuts> {
+    Arc::new(ClaudeConversationCuts {
+        routes: Arc::clone(&session.start.routes),
+        prompts: Arc::clone(&session.start.prompts),
+        dialogs: Arc::clone(&session.parts.run_controls.dialogs),
+        streams: Arc::clone(&session.start.streams),
+    })
+}
+
+// Scripts the answers of the session's next cuts, in order.
+fn script_cut_answers(session: &ScriptedSession, answers: &[Value]) {
+    for answer in answers {
+        session
+            .channel
+            .answer("rewind_conversation", ScriptedAnswer::Reply(answer.clone()));
+    }
+}
+
+// The cuts written so far, in order.
+fn cut_requests(session: &ScriptedSession) -> Vec<Value> {
+    session
+        .channel
+        .control_requests()
+        .into_iter()
+        .filter(|request| request["subtype"] == "rewind_conversation")
+        .collect()
+}
+
+// Runs the person's undo back to the target off the test's task, with no approvals registered.
+fn spawn_rewind(session: &ScriptedSession) -> tokio::task::JoinHandle<RewindConversationResult> {
+    let cuts = cuts_of(session);
+    let live = Arc::clone(&session.live);
+    tokio::spawn(async move {
+        cuts.rewind(
+            &live,
+            TARGET_MESSAGE_ID,
+            &PortRegistration::new("reviewer denials"),
+        )
+        .await
+        .expect("the cut is answered")
+    })
 }

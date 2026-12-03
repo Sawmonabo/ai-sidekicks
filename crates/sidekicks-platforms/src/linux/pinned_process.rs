@@ -275,70 +275,6 @@ pub(crate) fn end_recorded_survivors(
     Ok(end)
 }
 
-// Kills process `id` when it is a survivor of `record`'s group carrying `environment_entry`:
-// pinned first, its environment read, then checked again through its pin, so the environment read
-// is the pinned process's own; `false` when it is no such survivor.
-fn end_survivor(record: &ProcessRecord, id: u32, environment_entry: &str) -> io::Result<bool> {
-    // A process whose stat file `/proc` hides is another user's, read as no member.
-    let fields = match read_process_stat_fields(id, [GROUP_FIELD, SESSION_FIELD, START_FIELD]) {
-        Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(false),
-        read => read?,
-    };
-    let Some([group, session, start]) = fields else {
-        return Ok(false);
-    };
-    let recorded_id = i64::from(record.id);
-    let start = parse_stat_number::<u64>(&start)?;
-    if parse_stat_number::<i64>(&group)? != recorded_id
-        || parse_stat_number::<i64>(&session)? != recorded_id
-        || start < record.start
-    {
-        return Ok(false);
-    }
-    let Some(member) = pin_running_process(id)? else {
-        return Ok(false);
-    };
-    let is_pinned_member = |member: &PinnedProcess| -> io::Result<bool> {
-        Ok(member.record()?.is_some_and(|read| read.start == start))
-    };
-    if !is_pinned_member(&member)? {
-        return Ok(false);
-    }
-    let carries_entry = read_process_start(id)?.is_some_and(|start| {
-        start
-            .environment
-            .iter()
-            .any(|entry| entry == environment_entry)
-    });
-    if !carries_entry || !is_pinned_member(&member)? {
-        return Ok(false);
-    }
-    member.send_through_descriptor(Signal::SIGKILL, 0)
-}
-
-// Whether a process holds `id`, one whose stat file `/proc` hides included.
-fn is_id_held(id: u32) -> io::Result<bool> {
-    match read_process_file(id, "stat") {
-        Ok(stat) => Ok(stat.is_some()),
-        Err(error) if error.kind() == ErrorKind::PermissionDenied => Ok(true),
-        Err(error) => Err(error),
-    }
-}
-
-// A stat file's number field read as `Number`; fails with `InvalidData` when it is not one.
-fn parse_stat_number<Number: std::str::FromStr<Err = std::num::ParseIntError>>(
-    field: &str,
-) -> io::Result<Number> {
-    field
-        .parse()
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
-}
-
-// The machine's current boot, the kernel's boot id.
-fn current_boot() -> io::Result<String> {
-    Ok(std::fs::read_to_string(BOOT_ID_FILE)?.trim().to_owned())
-}
-
 /// Process `id` as it runs now, pinned by a descriptor; `None` for an id of 0 or past `i32::MAX`,
 /// or when no process has the id, a thread's id included. Fails with the system's error.
 pub fn pin_running_process(id: u32) -> io::Result<Option<PinnedProcess>> {
@@ -353,16 +289,6 @@ pub fn pin_running_process(id: u32) -> io::Result<Option<PinnedProcess>> {
         Err(error) if names_no_process(&error) => Ok(None),
         Err(error) => Err(error),
     }
-}
-
-// Whether a descriptor's open failed because the id names no running process: `ESRCH` for an id
-// no task holds, and for an id that names a thread other than its process's first, `EINVAL` before
-// Linux 6.9 and `ENOENT` from it.
-fn names_no_process(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(libc::ESRCH | libc::EINVAL | libc::ENOENT)
-    )
 }
 
 /// The caller's own child `id`, pinned; the child is not yet reaped, so no other process can take
@@ -427,6 +353,80 @@ pub(crate) fn open_process_descriptor(id: u32) -> io::Result<OwnedFd> {
     let descriptor = RawFd::try_from(descriptor).map_err(io::Error::other)?;
     // SAFETY: the call succeeded, so `descriptor` is a new open descriptor nothing else owns.
     Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
+}
+
+// Kills process `id` when it is a survivor of `record`'s group carrying `environment_entry`:
+// pinned first, its environment read, then checked again through its pin, so the environment read
+// is the pinned process's own; `false` when it is no such survivor.
+fn end_survivor(record: &ProcessRecord, id: u32, environment_entry: &str) -> io::Result<bool> {
+    // A process whose stat file `/proc` hides is another user's, read as no member.
+    let fields = match read_process_stat_fields(id, [GROUP_FIELD, SESSION_FIELD, START_FIELD]) {
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(false),
+        read => read?,
+    };
+    let Some([group, session, start]) = fields else {
+        return Ok(false);
+    };
+    let recorded_id = i64::from(record.id);
+    let start = parse_stat_number::<u64>(&start)?;
+    if parse_stat_number::<i64>(&group)? != recorded_id
+        || parse_stat_number::<i64>(&session)? != recorded_id
+        || start < record.start
+    {
+        return Ok(false);
+    }
+    let Some(member) = pin_running_process(id)? else {
+        return Ok(false);
+    };
+    let is_pinned_member = |member: &PinnedProcess| -> io::Result<bool> {
+        Ok(member.record()?.is_some_and(|read| read.start == start))
+    };
+    if !is_pinned_member(&member)? {
+        return Ok(false);
+    }
+    let carries_entry = read_process_start(id)?.is_some_and(|start| {
+        start
+            .environment
+            .iter()
+            .any(|entry| entry == environment_entry)
+    });
+    if !carries_entry || !is_pinned_member(&member)? {
+        return Ok(false);
+    }
+    member.send_through_descriptor(Signal::SIGKILL, 0)
+}
+
+// Whether a process holds `id`, one whose stat file `/proc` hides included.
+fn is_id_held(id: u32) -> io::Result<bool> {
+    match read_process_file(id, "stat") {
+        Ok(stat) => Ok(stat.is_some()),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+// A stat file's number field read as `Number`; fails with `InvalidData` when it is not one.
+fn parse_stat_number<Number: std::str::FromStr<Err = std::num::ParseIntError>>(
+    field: &str,
+) -> io::Result<Number> {
+    field
+        .parse()
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+}
+
+// The machine's current boot, the kernel's boot id.
+fn current_boot() -> io::Result<String> {
+    Ok(std::fs::read_to_string(BOOT_ID_FILE)?.trim().to_owned())
+}
+
+// Whether a descriptor's open failed because the id names no running process: `ESRCH` for an id
+// no task holds, and for an id that names a thread other than its process's first, `EINVAL` before
+// Linux 6.9 and `ENOENT` from it.
+fn names_no_process(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ESRCH | libc::EINVAL | libc::ENOENT)
+    )
 }
 
 #[cfg(test)]

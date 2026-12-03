@@ -12,10 +12,6 @@
 //!   tree is adopted, so every failure before that keeps the stash and names the command that
 //!   recovers it.
 
-mod free_name;
-pub mod interrupted;
-mod undo;
-
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -69,6 +65,12 @@ use crate::git::worktree::setup::{MadeWorktree, WorktreeSetupError, WorktreeSetu
 use crate::git::worktree::status::NewWorktreeSuggestionSource;
 use crate::trust_envelope::is_contained_within;
 
+mod free_name;
+pub mod interrupted;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_sources;
+mod undo;
+
 // `creating -> failed`, for a recorded tree that could not reach `ready`. It appends no event: the
 // caller's failed preparation records the failure on the workspace.
 static MARK_FAILED_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -80,6 +82,10 @@ static MARK_FAILED_SQL: LazyLock<String> = LazyLock::new(|| {
   WHERE id = @worktree_id AND state = '{creating}'"
     )
 });
+
+/// The statements the worktree creator prepares on a read connection: the live tree on a branch
+/// and the trees a stop left being made.
+pub const WORKTREE_CREATOR_STATEMENT_CAPACITY: usize = 2;
 
 /// A run of another session live in a folder: the session, the run, an agent's or a workflow's,
 /// and the folder as recorded.
@@ -252,10 +258,6 @@ struct MadeTree {
     name: WorktreeName,
     hook_output: Option<String>,
 }
-
-/// The statements the worktree creator prepares on a read connection: the live tree on a branch
-/// and the trees a stop left being made.
-pub const WORKTREE_CREATOR_STATEMENT_CAPACITY: usize = 2;
 
 /// Makes worktrees and answers the create form's suggestion, through one name plan. Each `UPDATE`
 /// carries its legal predecessor in its `WHERE`, so the transition table lives in the statements.
@@ -800,7 +802,5 @@ fn branch_ref_name(name: &WorktreeName) -> GitRefName {
     GitRefName::new(name.branch_name.clone()).expect("a branch name git's rule took is text")
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_sources;
 #[cfg(test)]
 mod tests;

@@ -105,22 +105,6 @@ pub enum McpInventoryError {
     },
 }
 
-impl From<McpInventoryError> for HandlerError {
-    /// The reply to an inventory failure: a refusal by its code, a driver's read as the driver's
-    /// error answers a call, and every other source that could not be read a fault inside the
-    /// daemon.
-    fn from(error: McpInventoryError) -> Self {
-        match error {
-            McpInventoryError::Refused(refusal) => Self::Refused(DomainError::from(refusal)),
-            McpInventoryError::Driver { source, .. } => Self::from(source),
-            fault @ (McpInventoryError::Projects(_)
-            | McpInventoryError::ProjectRoot(_)
-            | McpInventoryError::Accounts(_)
-            | McpInventoryError::AccountId { .. }) => Self::Internal(Box::new(fault)),
-        }
-    }
-}
-
 /// The inventory `mcp.server.list` and `mcp.server.read` answer from. It keeps nothing between
 /// reads.
 pub struct McpInventoryService {
@@ -136,18 +120,6 @@ struct McpInventoryContext {
     attached_projects: Vec<(ProjectId, PlacedPath)>,
     extra_roots: Vec<PlacedPath>,
     accounts: Vec<AccountHome>,
-}
-
-impl McpInventoryContext {
-    // Every root the drivers read: the attached projects', then the ones the read adds.
-    fn attached_roots(&self) -> Vec<PlacedPath> {
-        self.attached_projects
-            .iter()
-            .map(|(_project_id, root)| root)
-            .chain(&self.extra_roots)
-            .cloned()
-            .collect()
-    }
 }
 
 impl McpInventoryService {
@@ -695,6 +667,34 @@ impl McpInventoryService {
                 tools,
             }
         ))
+    }
+}
+
+impl From<McpInventoryError> for HandlerError {
+    /// The reply to an inventory failure: a refusal by its code, a driver's read as the driver's
+    /// error answers a call, and every other source that could not be read a fault inside the
+    /// daemon.
+    fn from(error: McpInventoryError) -> Self {
+        match error {
+            McpInventoryError::Refused(refusal) => Self::Refused(DomainError::from(refusal)),
+            McpInventoryError::Driver { source, .. } => Self::from(source),
+            fault @ (McpInventoryError::Projects(_)
+            | McpInventoryError::ProjectRoot(_)
+            | McpInventoryError::Accounts(_)
+            | McpInventoryError::AccountId { .. }) => Self::Internal(Box::new(fault)),
+        }
+    }
+}
+
+impl McpInventoryContext {
+    // Every root the drivers read: the attached projects', then the ones the read adds.
+    fn attached_roots(&self) -> Vec<PlacedPath> {
+        self.attached_projects
+            .iter()
+            .map(|(_project_id, root)| root)
+            .chain(&self.extra_roots)
+            .cloned()
+            .collect()
     }
 }
 

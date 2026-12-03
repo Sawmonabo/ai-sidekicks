@@ -74,37 +74,10 @@ const GATE_SESSION_OPEN_GUARD_INDEX: usize = 0;
 const GATE_HOLDER_GUARD_INDEX: usize = 1;
 const GATE_INSERT_INDEX: usize = 2;
 
-// A guard that refuses its write once the card's holder no longer stands in `session_id`: a step
-// card's run has finished or is gone, or a chain card's question no longer waits.
-fn wait_holder_statement(
-    session_id: &SessionId,
-    workflow_run_id: &WorkflowRunId,
-    node_id: Option<&WorkflowNodeId>,
-) -> WriteStatement {
-    let sql = match node_id {
-        Some(_) => STEP_CARD_RUN_GOING_SQL.as_str(),
-        None => CHAIN_CARD_QUESTION_WAITING_SQL.as_str(),
-    };
-    WriteStatement {
-        sql: Cow::Borrowed(sql),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@workflow_run_id", workflow_run_id.text().as_str()),
-            text_binding("@session_id", session_id.text().as_str()),
-        ]),
-        expected_row_count: Some(1),
-    }
-}
-
 /// How one write of a raise ended: its card raised, or its insert lost to another raise's card.
 enum GateWrite {
     Raised(ApprovalRequestId),
     LostInsert(SessionEventAppendError),
-}
-
-// The statement that records a workflow wait's new pending card, refused by changing no row
-// where the wait's card is already open.
-fn insert_wait_request_statement(request: &InsertedApprovalRequest) -> WriteStatement {
-    request_statement(&INSERT_WAIT_REQUEST_SQL, request)
 }
 
 /// The card a workflow wait raises: a step's approval, or a chain's question, which names no node.
@@ -159,6 +132,26 @@ pub struct ApprovalWaitAnswer {
     pub event: SessionEvent,
 }
 
+/// How a workflow wait took an answer to its card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalWaitOutcome {
+    /// The step's write committed with the answer's write, settling the card.
+    Settled,
+    /// No step waits on the wait any more, so nothing was written.
+    NotWaiting,
+}
+
+/// The workflow waits' intake of an answer to a card a wait holds, registered through the
+/// approval service's `PortRegistration` by the workflow engine.
+pub trait ApprovalWaits: Send + Sync {
+    /// Settles the card `answer` names in its step's write and answers how the wait took it. An
+    /// error when the wait could not take it.
+    fn answer_wait(
+        &self,
+        answer: ApprovalWaitAnswer,
+    ) -> BoxFuture<'_, Result<ApprovalWaitOutcome, Box<dyn Error + Send + Sync>>>;
+}
+
 impl ApprovalWaitAnswer {
     /// The answer `resolution` to the wait-held card `stored`, the event `payload` and the write
     /// that settles the card.
@@ -194,26 +187,6 @@ impl ApprovalWaitAnswer {
             event: resolved_event(resolution.decision)(payload),
         }
     }
-}
-
-/// How a workflow wait took an answer to its card.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ApprovalWaitOutcome {
-    /// The step's write committed with the answer's write, settling the card.
-    Settled,
-    /// No step waits on the wait any more, so nothing was written.
-    NotWaiting,
-}
-
-/// The workflow waits' intake of an answer to a card a wait holds, registered through the
-/// approval service's `PortRegistration` by the workflow engine.
-pub trait ApprovalWaits: Send + Sync {
-    /// Settles the card `answer` names in its step's write and answers how the wait took it. An
-    /// error when the wait could not take it.
-    fn answer_wait(
-        &self,
-        answer: ApprovalWaitAnswer,
-    ) -> BoxFuture<'_, Result<ApprovalWaitOutcome, Box<dyn Error + Send + Sync>>>;
 }
 
 impl ApprovalService {
@@ -416,6 +389,33 @@ impl ApprovalService {
             }
         }
     }
+}
+
+// A guard that refuses its write once the card's holder no longer stands in `session_id`: a step
+// card's run has finished or is gone, or a chain card's question no longer waits.
+fn wait_holder_statement(
+    session_id: &SessionId,
+    workflow_run_id: &WorkflowRunId,
+    node_id: Option<&WorkflowNodeId>,
+) -> WriteStatement {
+    let sql = match node_id {
+        Some(_) => STEP_CARD_RUN_GOING_SQL.as_str(),
+        None => CHAIN_CARD_QUESTION_WAITING_SQL.as_str(),
+    };
+    WriteStatement {
+        sql: Cow::Borrowed(sql),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@workflow_run_id", workflow_run_id.text().as_str()),
+            text_binding("@session_id", session_id.text().as_str()),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
+
+// The statement that records a workflow wait's new pending card, refused by changing no row
+// where the wait's card is already open.
+fn insert_wait_request_statement(request: &InsertedApprovalRequest) -> WriteStatement {
+    request_statement(&INSERT_WAIT_REQUEST_SQL, request)
 }
 
 #[cfg(test)]

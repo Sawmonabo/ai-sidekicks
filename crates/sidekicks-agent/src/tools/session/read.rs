@@ -135,23 +135,6 @@ pub struct SessionReadArguments {
     pub cursor: Option<PageCursor>,
 }
 
-impl SessionReadArguments {
-    /// Refuses `lines` or `search` without `output`, and `turns` beside `around`.
-    fn combines_its_fields(&self) -> garde::Result {
-        if self.output.is_none() && (self.lines.is_some() || self.search.is_some()) {
-            return Err(garde::Error::new(
-                "lines and search read an output, so they need output",
-            ));
-        }
-        if self.turns.is_some() && self.around.is_some() {
-            return Err(garde::Error::new(
-                "turns and around each pick the turns; name one",
-            ));
-        }
-        Ok(())
-    }
-}
-
 /// What a read takes beside the messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -194,13 +177,21 @@ pub enum LineRange {
 )]
 pub struct LineRangeError;
 
-/// A line number or count as written: digits from 1 with no leading zero.
-fn read_line_number(text: &str) -> Result<NonZeroU64, LineRangeError> {
-    let is_written = text.bytes().all(|byte| byte.is_ascii_digit()) && !text.starts_with('0');
-    if !is_written || text.is_empty() {
-        return Err(LineRangeError);
+impl SessionReadArguments {
+    /// Refuses `lines` or `search` without `output`, and `turns` beside `around`.
+    fn combines_its_fields(&self) -> garde::Result {
+        if self.output.is_none() && (self.lines.is_some() || self.search.is_some()) {
+            return Err(garde::Error::new(
+                "lines and search read an output, so they need output",
+            ));
+        }
+        if self.turns.is_some() && self.around.is_some() {
+            return Err(garde::Error::new(
+                "turns and around each pick the turns; name one",
+            ));
+        }
+        Ok(())
     }
-    text.parse().map_err(|_overflow| LineRangeError)
 }
 
 impl FromStr for LineRange {
@@ -305,4 +296,12 @@ pub fn no_matching_lines(output: &str) -> String {
 /// The result of reading an output's lines with no search when none is in the range.
 pub fn no_lines_in_range(output: &str) -> String {
     format!("Output {output} has no lines in that range.")
+}
+/// A line number or count as written: digits from 1 with no leading zero.
+fn read_line_number(text: &str) -> Result<NonZeroU64, LineRangeError> {
+    let is_written = text.bytes().all(|byte| byte.is_ascii_digit()) && !text.starts_with('0');
+    if !is_written || text.is_empty() {
+        return Err(LineRangeError);
+    }
+    text.parse().map_err(|_overflow| LineRangeError)
 }

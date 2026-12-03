@@ -1,6 +1,13 @@
 //! The provider-neutral reading of how a model turn ended, which each driver's classifier fills
 //! from its own settling frame.
 
+/// A settling frame the driver's classifier does not recognize.
+pub(crate) const UNRECOGNIZED_TURN_EVIDENCE: TurnEvidenceClassification =
+    TurnEvidenceClassification {
+        recognized: false,
+        observations: Vec::new(),
+    };
+
 /// The closed set of typed evidence that a model turn happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TurnEvidenceClass {
@@ -38,10 +45,3 @@ pub(crate) fn observed_turn_evidence(
         observations: distinct,
     }
 }
-
-/// A settling frame the driver's classifier does not recognize.
-pub(crate) const UNRECOGNIZED_TURN_EVIDENCE: TurnEvidenceClassification =
-    TurnEvidenceClassification {
-        recognized: false,
-        observations: Vec::new(),
-    };

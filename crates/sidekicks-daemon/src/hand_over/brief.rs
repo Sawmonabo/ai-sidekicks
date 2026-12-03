@@ -63,6 +63,26 @@ pub(crate) enum HandOverBriefExportError {
     Transcript(#[from] TranscriptFileError),
 }
 
+/// Why a hand-over brief could not be composed; the move it was for then fails.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum HandOverBriefComposeError {
+    /// The read pool is closed, a connection did not open, or a read did not finish.
+    #[error(transparent)]
+    Pool(#[from] DatabaseReadError),
+    /// The session's working folder could not be read.
+    #[error(transparent)]
+    WorkingFolder(#[from] WorkingFolderReadError),
+    /// The session has no working folder in place, so there is no branch or change to read.
+    #[error("the session has no working folder to read its branch and changes from")]
+    NoWorkingFolder,
+    /// git could not read the working folder's branch, status or diff.
+    #[error("the working folder's branch or changes could not be read")]
+    Git(#[source] GitError),
+    /// The session's log could not be read, or a row did not read as its type's.
+    #[error(transparent)]
+    Transcript(#[from] CanonicalTranscriptFoldError),
+}
+
 /// Takes `params`' session's summary through `driver`, then writes the session's transcript as a
 /// new file in its storage folder through `writer`, so the file holds the log as it stands once
 /// the summary is taken: the whole conversation, or with `after_sequence` the runs created after
@@ -89,26 +109,6 @@ pub(crate) async fn export_hand_over_brief(
         summary,
         transcript_file,
     })
-}
-
-/// Why a hand-over brief could not be composed; the move it was for then fails.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum HandOverBriefComposeError {
-    /// The read pool is closed, a connection did not open, or a read did not finish.
-    #[error(transparent)]
-    Pool(#[from] DatabaseReadError),
-    /// The session's working folder could not be read.
-    #[error(transparent)]
-    WorkingFolder(#[from] WorkingFolderReadError),
-    /// The session has no working folder in place, so there is no branch or change to read.
-    #[error("the session has no working folder to read its branch and changes from")]
-    NoWorkingFolder,
-    /// git could not read the working folder's branch, status or diff.
-    #[error("the working folder's branch or changes could not be read")]
-    Git(#[source] GitError),
-    /// The session's log could not be read, or a row did not read as its type's.
-    #[error(transparent)]
-    Transcript(#[from] CanonicalTranscriptFoldError),
 }
 
 /// Composes the hand-over brief of `session_id` for a target model whose context window is

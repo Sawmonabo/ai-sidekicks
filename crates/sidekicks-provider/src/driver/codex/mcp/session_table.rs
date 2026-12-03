@@ -31,6 +31,27 @@ pub(crate) struct CodexLoadedServers {
     servers: BTreeMap<String, McpServerEntry>,
 }
 
+/// Everything one call's `mcp_servers` table is composed from.
+#[derive(Clone, Copy)]
+pub(crate) struct CodexSessionTableInput<'input> {
+    /// The session's own tool servers, each with the person's switch.
+    pub(crate) tool_servers: &'input [SessionToolServer],
+    /// What the call's own `config/read` loads.
+    pub(crate) loaded: &'input CodexLoadedServers,
+    /// The whole entry of each server [`codex_unloaded_bindings`] names, read for this call from
+    /// the person's own Codex folder; a binding the folder declares no transport for has none.
+    pub(crate) unloaded_entries: &'input [(McpServerBindingRef, McpServerEntry)],
+    /// The daemon's tool-server entries the spawn opened, once the route's owner registered it.
+    pub(crate) route: Option<&'input OpenedToolServerRoute>,
+    /// The root of the repository the conversation runs in, which a
+    /// `local` or `project` binding must name to be switched on here.
+    pub(crate) repository_root: &'input Path,
+    /// Whether the call is a side question's copy, which reaches no tool server.
+    pub(crate) is_copy_fork: bool,
+    /// The wrap each stdio server the session switches on runs in, at `Sandboxed` only.
+    pub(crate) sandbox_wrap: Option<&'input CodexSandboxWrap>,
+}
+
 impl CodexLoadedServers {
     /// The servers `config`, Codex's effective config for a folder, loads: each member of its
     /// `mcp_servers` table, an entry that is no table read with no members.
@@ -76,27 +97,6 @@ impl CodexLoadedServers {
     fn names(&self) -> impl Iterator<Item = &str> {
         self.servers.keys().map(String::as_str)
     }
-}
-
-/// Everything one call's `mcp_servers` table is composed from.
-#[derive(Clone, Copy)]
-pub(crate) struct CodexSessionTableInput<'input> {
-    /// The session's own tool servers, each with the person's switch.
-    pub(crate) tool_servers: &'input [SessionToolServer],
-    /// What the call's own `config/read` loads.
-    pub(crate) loaded: &'input CodexLoadedServers,
-    /// The whole entry of each server [`codex_unloaded_bindings`] names, read for this call from
-    /// the person's own Codex folder; a binding the folder declares no transport for has none.
-    pub(crate) unloaded_entries: &'input [(McpServerBindingRef, McpServerEntry)],
-    /// The daemon's tool-server entries the spawn opened, once the route's owner registered it.
-    pub(crate) route: Option<&'input OpenedToolServerRoute>,
-    /// The root of the repository the conversation runs in, which a
-    /// `local` or `project` binding must name to be switched on here.
-    pub(crate) repository_root: &'input Path,
-    /// Whether the call is a side question's copy, which reaches no tool server.
-    pub(crate) is_copy_fork: bool,
-    /// The wrap each stdio server the session switches on runs in, at `Sandboxed` only.
-    pub(crate) sandbox_wrap: Option<&'input CodexSandboxWrap>,
 }
 
 /// The `mcp_servers` table of one call: each loaded server `{"enabled": false}` unless the
@@ -241,127 +241,6 @@ mod tests {
     /// The repository every test conversation runs in, from a linked worktree of it.
     const REPOSITORY: &str = "/work/app";
 
-    // The daemon's entries a spawn opens, each at a fixed address under a fixed secret, as the
-    // route opens every name it is handed.
-    fn opened_route() -> OpenedToolServerRoute {
-        OpenedToolServerRoute::new(
-            CODEX_OPENED_TOOL_SERVER_NAMES
-                .iter()
-                .map(|server_name| ToolServerRouteEntry {
-                    server_name: (*server_name).to_owned(),
-                    url: format!("http://127.0.0.1:1/tools/{server_name}"),
-                    http_headers: vec![(
-                        "Authorization".to_owned(),
-                        "Bearer spawn-secret".to_owned(),
-                    )],
-                    tool_input_schema_max_bytes: 4_096,
-                })
-                .collect(),
-            Box::new(()),
-        )
-    }
-
-    // The binding `json`, a Codex binding in the wire's form.
-    fn binding(json: Value) -> McpServerBindingRef {
-        serde_json::from_value(json).expect("the test's binding reads")
-    }
-
-    fn user(name: &str) -> McpServerBindingRef {
-        binding(json!({ "scope": "user", "provider": "codex", "serverName": name }))
-    }
-
-    fn local(name: &str, root: &str) -> McpServerBindingRef {
-        binding(json!({
-            "scope": "local", "provider": "codex", "scopeRef": root, "serverName": name
-        }))
-    }
-
-    fn project(name: &str, root: &str) -> McpServerBindingRef {
-        binding(json!({
-            "scope": "project", "provider": "codex", "scopeRef": root, "serverName": name
-        }))
-    }
-
-    fn switched(binding: McpServerBindingRef, is_enabled: bool) -> SessionToolServer {
-        SessionToolServer {
-            binding,
-            is_enabled,
-        }
-    }
-
-    // What a read loads: each of `names`, an address server.
-    fn loaded(names: &[&str]) -> CodexLoadedServers {
-        let servers: Map<String, Value> = names
-            .iter()
-            .map(|name| {
-                (
-                    (*name).to_owned(),
-                    json!({ "url": "https://example.com/mcp" }),
-                )
-            })
-            .collect();
-        CodexLoadedServers::of_config(json!({ "mcp_servers": servers }))
-    }
-
-    fn docs_entry() -> McpServerEntry {
-        McpServerEntry::from_json(json!({ "command": "docs-server", "args": ["--stdio"] }))
-    }
-
-    // The table composed for one call from a linked worktree of `REPOSITORY`, with the daemon's
-    // route registered.
-    fn compose(
-        tool_servers: &[SessionToolServer],
-        loaded: &CodexLoadedServers,
-        is_copy_fork: bool,
-    ) -> Value {
-        let folders = CodexProfileFolders {
-            working_directory: PathBuf::from("/work/app-feature"),
-            git_common_folder: Some(Path::new(REPOSITORY).join(".git")),
-            deny_paths: Vec::new(),
-            command_channel_folder: PathBuf::from("/work/channel"),
-        };
-        let repository_root = codex_repository_root(&folders);
-        let unloaded: Vec<(McpServerBindingRef, McpServerEntry)> =
-            codex_unloaded_bindings(tool_servers, loaded, repository_root)
-                .map(|binding| (binding.clone(), docs_entry()))
-                .collect();
-        let route = opened_route();
-        Value::Object(compose_codex_session_table(CodexSessionTableInput {
-            tool_servers,
-            loaded,
-            unloaded_entries: &unloaded,
-            route: Some(&route),
-            repository_root,
-            is_copy_fork,
-            sandbox_wrap: None,
-        }))
-    }
-
-    fn daemon_entry() -> Value {
-        json!({
-            "url": "http://127.0.0.1:1/tools/sidekicks",
-            "http_headers": { "Authorization": "Bearer spawn-secret" },
-            "enabled": true,
-            "default_tools_approval_mode": "approve",
-            "tool_timeout_sec": 300,
-            "tool_input_schema_max_bytes": 5_000,
-            "omit_tools_from": ["deferred"],
-        })
-    }
-
-    fn hooks_entry() -> Value {
-        json!({
-            "url": "http://127.0.0.1:1/tools/sidekicks_hooks",
-            "http_headers": { "Authorization": "Bearer spawn-secret" },
-            "enabled": true,
-            "required": true,
-            "default_tools_approval_mode": "approve",
-            "tool_timeout_sec": 1_000_000_000_000_u64,
-            "tool_input_schema_max_bytes": 5_000,
-            "omit_tools_from": ["direct", "deferred", "code_mode"],
-        })
-    }
-
     #[test]
     fn a_linked_worktree_switches_only_servers_enabled_for_its_repository() {
         let tool_servers = [
@@ -485,5 +364,126 @@ mod tests {
         wrapped_docs.insert("enabled".to_owned(), Value::Bool(true));
         assert_eq!(table["docs"], Value::Object(wrapped_docs));
         assert_eq!(table["github"]["command"], json!("/opt/codex/bin/codex"));
+    }
+
+    // The daemon's entries a spawn opens, each at a fixed address under a fixed secret, as the
+    // route opens every name it is handed.
+    fn opened_route() -> OpenedToolServerRoute {
+        OpenedToolServerRoute::new(
+            CODEX_OPENED_TOOL_SERVER_NAMES
+                .iter()
+                .map(|server_name| ToolServerRouteEntry {
+                    server_name: (*server_name).to_owned(),
+                    url: format!("http://127.0.0.1:1/tools/{server_name}"),
+                    http_headers: vec![(
+                        "Authorization".to_owned(),
+                        "Bearer spawn-secret".to_owned(),
+                    )],
+                    tool_input_schema_max_bytes: 4_096,
+                })
+                .collect(),
+            Box::new(()),
+        )
+    }
+
+    // The binding `json`, a Codex binding in the wire's form.
+    fn binding(json: Value) -> McpServerBindingRef {
+        serde_json::from_value(json).expect("the test's binding reads")
+    }
+
+    fn user(name: &str) -> McpServerBindingRef {
+        binding(json!({ "scope": "user", "provider": "codex", "serverName": name }))
+    }
+
+    fn local(name: &str, root: &str) -> McpServerBindingRef {
+        binding(json!({
+            "scope": "local", "provider": "codex", "scopeRef": root, "serverName": name
+        }))
+    }
+
+    fn project(name: &str, root: &str) -> McpServerBindingRef {
+        binding(json!({
+            "scope": "project", "provider": "codex", "scopeRef": root, "serverName": name
+        }))
+    }
+
+    fn switched(binding: McpServerBindingRef, is_enabled: bool) -> SessionToolServer {
+        SessionToolServer {
+            binding,
+            is_enabled,
+        }
+    }
+
+    // What a read loads: each of `names`, an address server.
+    fn loaded(names: &[&str]) -> CodexLoadedServers {
+        let servers: Map<String, Value> = names
+            .iter()
+            .map(|name| {
+                (
+                    (*name).to_owned(),
+                    json!({ "url": "https://example.com/mcp" }),
+                )
+            })
+            .collect();
+        CodexLoadedServers::of_config(json!({ "mcp_servers": servers }))
+    }
+
+    fn docs_entry() -> McpServerEntry {
+        McpServerEntry::from_json(json!({ "command": "docs-server", "args": ["--stdio"] }))
+    }
+
+    // The table composed for one call from a linked worktree of `REPOSITORY`, with the daemon's
+    // route registered.
+    fn compose(
+        tool_servers: &[SessionToolServer],
+        loaded: &CodexLoadedServers,
+        is_copy_fork: bool,
+    ) -> Value {
+        let folders = CodexProfileFolders {
+            working_directory: PathBuf::from("/work/app-feature"),
+            git_common_folder: Some(Path::new(REPOSITORY).join(".git")),
+            deny_paths: Vec::new(),
+            command_channel_folder: PathBuf::from("/work/channel"),
+        };
+        let repository_root = codex_repository_root(&folders);
+        let unloaded: Vec<(McpServerBindingRef, McpServerEntry)> =
+            codex_unloaded_bindings(tool_servers, loaded, repository_root)
+                .map(|binding| (binding.clone(), docs_entry()))
+                .collect();
+        let route = opened_route();
+        Value::Object(compose_codex_session_table(CodexSessionTableInput {
+            tool_servers,
+            loaded,
+            unloaded_entries: &unloaded,
+            route: Some(&route),
+            repository_root,
+            is_copy_fork,
+            sandbox_wrap: None,
+        }))
+    }
+
+    fn daemon_entry() -> Value {
+        json!({
+            "url": "http://127.0.0.1:1/tools/sidekicks",
+            "http_headers": { "Authorization": "Bearer spawn-secret" },
+            "enabled": true,
+            "default_tools_approval_mode": "approve",
+            "tool_timeout_sec": 300,
+            "tool_input_schema_max_bytes": 5_000,
+            "omit_tools_from": ["deferred"],
+        })
+    }
+
+    fn hooks_entry() -> Value {
+        json!({
+            "url": "http://127.0.0.1:1/tools/sidekicks_hooks",
+            "http_headers": { "Authorization": "Bearer spawn-secret" },
+            "enabled": true,
+            "required": true,
+            "default_tools_approval_mode": "approve",
+            "tool_timeout_sec": 1_000_000_000_000_u64,
+            "tool_input_schema_max_bytes": 5_000,
+            "omit_tools_from": ["direct", "deferred", "code_mode"],
+        })
     }
 }

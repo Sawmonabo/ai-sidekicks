@@ -24,22 +24,6 @@ use crate::transcript::test_log::{
     STALLING_TEXT, TranscriptTestLog, stalling_parse, wire_block_starts, wire_message,
 };
 
-fn anchored_read(session_id: &SessionId, sequence: i64) -> TranscriptReadRequest {
-    serde_json::from_value(json!({
-        "sessionId": session_id,
-        "aroundCursor": encode_event_cursor(sequence).expect("a test position is a cursor"),
-        "limit": 3,
-    }))
-    .expect("the test's request reads")
-}
-
-fn refusal_code(result: Result<TranscriptReadResponse, TranscriptReadError>) -> RefusalCode {
-    let Err(TranscriptReadError::Refused(refusal)) = result else {
-        panic!("the read is refused");
-    };
-    refusal.code
-}
-
 #[test]
 fn an_anchored_read_lands_a_standing_row_and_refuses_one_that_left() {
     let database = TestDatabase::new(schema_parts());
@@ -122,56 +106,6 @@ fn an_anchored_read_lands_a_standing_row_and_refuses_one_that_left() {
         )),
         RefusalCode::SessionNotFound
     );
-}
-
-fn cursor(position: i64) -> Value {
-    json!(encode_event_cursor(position).expect("a test position is a cursor"))
-}
-
-// The page `request` reads on `log`'s session, its replies cut by `parse`, as JSON, beside its
-// attachments.
-fn read_with_attachments(
-    log: &TranscriptTestLog,
-    request: Value,
-    parse: BlockParse,
-) -> (Value, Vec<bytes::Bytes>) {
-    let mut request = request;
-    request["sessionId"] = json!(log.session_log.session_id);
-    let request: TranscriptReadRequest =
-        serde_json::from_value(request).expect("the test's request reads");
-    let response = read_transcript_window(
-        &log.session_log.reader(),
-        &|_: &SessionId| None,
-        &|_| None,
-        &request,
-        parse,
-    )
-    .expect("the window reads");
-    wire_message(&response)
-}
-
-// The page `request` reads on `log`'s session, as JSON.
-fn read(log: &TranscriptTestLog, request: Value) -> Value {
-    read_with_attachments(log, request, MARKDOWN_PARSE).0
-}
-
-// Each row of `page`: a tool row as `tool`, any other as its inline body.
-fn row_bodies(page: &Value) -> Vec<String> {
-    page["entries"]
-        .as_array()
-        .expect("a page holds entries")
-        .iter()
-        .map(|row| {
-            if row["type"] == "agent.toolCall.completed" {
-                "tool".to_owned()
-            } else {
-                row["content"]["body"]
-                    .as_str()
-                    .expect("the row's body travels inline")
-                    .to_owned()
-            }
-        })
-        .collect()
 }
 
 // One step of a reply's log.
@@ -278,35 +212,6 @@ fn compressed_replies_and_tool_output_read_back_whole_in_parts() {
     assert!(content.get("body").is_none(), "{content}");
 
     assert_body_parts(&log, &row_id, &whole);
-}
-
-fn assert_body_parts(log: &TranscriptTestLog, row_id: &str, expected: &str) {
-    let block_cuts = BlockCuts::default();
-    let mut read_back = String::new();
-    let mut offset = Some(0);
-    let mut parts = 0;
-    while let Some(part_offset) = offset {
-        let part = log
-            .read_body_part(row_id, part_offset, &block_cuts)
-            .expect("the body part reads");
-        assert_eq!(part["offset"], part_offset);
-        assert_eq!(part["contentLength"], expected.len());
-        read_back.push_str(part["body"].as_str().expect("the part is available"));
-        offset = part["nextOffset"].as_u64();
-        parts += 1;
-    }
-    assert!(parts > 1);
-    assert_eq!(read_back, expected);
-}
-
-// The first row of `page` whose inline body is `body`.
-fn row_with_body<'page>(page: &'page Value, body: &str) -> &'page Value {
-    page["entries"]
-        .as_array()
-        .expect("a page holds entries")
-        .iter()
-        .find(|row| row["content"]["body"] == body)
-        .expect("the row is on the page")
 }
 
 // Killed by the window's cut call removed, by an open row cut as ended, whose last starts could
@@ -426,36 +331,6 @@ fn a_read_past_its_cap_of_task_list_stretches_continues_empty_after_them() {
     assert_eq!(sequences, [read_opening]);
 }
 
-// Writes one reply per size in `sizes`, each its own message, whose body is its index in two
-// digits then filler to that size; answers each reply's sequence.
-fn write_replies(log: &TranscriptTestLog, sizes: impl IntoIterator<Item = usize>) -> Vec<i64> {
-    sizes
-        .into_iter()
-        .enumerate()
-        .map(|(index, size)| {
-            assert!(size <= TRANSCRIPT_ROW_BODY_INLINE_MAX_BYTES);
-            let body = format!("{index:02}{}", "x".repeat(size - 2));
-            log.session_log
-                .reply(&format!("m{index}"), Some((0, 1)), &body)
-                .0
-        })
-        .collect()
-}
-
-// The index each row of `page` was written at.
-fn row_indices(page: &Value) -> Vec<usize> {
-    row_bodies(page)
-        .iter()
-        .map(|body| body[..2].parse().expect("each body starts with its index"))
-        .collect()
-}
-
-// Forty replies, each larger than the one before, that together pass the budget well before the
-// limit.
-fn growing_replies(log: &TranscriptTestLog) -> Vec<i64> {
-    write_replies(log, (0..40).map(|index| 30_000 + 60 * index))
-}
-
 // Killed by the forward count taken from the newest, largest rows, which keeps fewer rows, and by
 // the cut continuing after the whole stretch, which skips the rows it cut.
 #[test]
@@ -527,4 +402,129 @@ fn an_anchored_page_the_budget_cuts_keeps_the_rows_nearest_its_anchor_and_contin
     }
     let earlier: Vec<usize> = pages.into_iter().rev().flatten().collect();
     assert_eq!(earlier, (0..6).collect::<Vec<_>>());
+}
+
+// Writes one reply per size in `sizes`, each its own message, whose body is its index in two
+// digits then filler to that size; answers each reply's sequence.
+fn write_replies(log: &TranscriptTestLog, sizes: impl IntoIterator<Item = usize>) -> Vec<i64> {
+    sizes
+        .into_iter()
+        .enumerate()
+        .map(|(index, size)| {
+            assert!(size <= TRANSCRIPT_ROW_BODY_INLINE_MAX_BYTES);
+            let body = format!("{index:02}{}", "x".repeat(size - 2));
+            log.session_log
+                .reply(&format!("m{index}"), Some((0, 1)), &body)
+                .0
+        })
+        .collect()
+}
+
+// The index each row of `page` was written at.
+fn row_indices(page: &Value) -> Vec<usize> {
+    row_bodies(page)
+        .iter()
+        .map(|body| body[..2].parse().expect("each body starts with its index"))
+        .collect()
+}
+
+// Forty replies, each larger than the one before, that together pass the budget well before the
+// limit.
+fn growing_replies(log: &TranscriptTestLog) -> Vec<i64> {
+    write_replies(log, (0..40).map(|index| 30_000 + 60 * index))
+}
+
+fn assert_body_parts(log: &TranscriptTestLog, row_id: &str, expected: &str) {
+    let block_cuts = BlockCuts::default();
+    let mut read_back = String::new();
+    let mut offset = Some(0);
+    let mut parts = 0;
+    while let Some(part_offset) = offset {
+        let part = log
+            .read_body_part(row_id, part_offset, &block_cuts)
+            .expect("the body part reads");
+        assert_eq!(part["offset"], part_offset);
+        assert_eq!(part["contentLength"], expected.len());
+        read_back.push_str(part["body"].as_str().expect("the part is available"));
+        offset = part["nextOffset"].as_u64();
+        parts += 1;
+    }
+    assert!(parts > 1);
+    assert_eq!(read_back, expected);
+}
+
+// The first row of `page` whose inline body is `body`.
+fn row_with_body<'page>(page: &'page Value, body: &str) -> &'page Value {
+    page["entries"]
+        .as_array()
+        .expect("a page holds entries")
+        .iter()
+        .find(|row| row["content"]["body"] == body)
+        .expect("the row is on the page")
+}
+
+fn cursor(position: i64) -> Value {
+    json!(encode_event_cursor(position).expect("a test position is a cursor"))
+}
+
+// The page `request` reads on `log`'s session, its replies cut by `parse`, as JSON, beside its
+// attachments.
+fn read_with_attachments(
+    log: &TranscriptTestLog,
+    request: Value,
+    parse: BlockParse,
+) -> (Value, Vec<bytes::Bytes>) {
+    let mut request = request;
+    request["sessionId"] = json!(log.session_log.session_id);
+    let request: TranscriptReadRequest =
+        serde_json::from_value(request).expect("the test's request reads");
+    let response = read_transcript_window(
+        &log.session_log.reader(),
+        &|_: &SessionId| None,
+        &|_| None,
+        &request,
+        parse,
+    )
+    .expect("the window reads");
+    wire_message(&response)
+}
+
+// The page `request` reads on `log`'s session, as JSON.
+fn read(log: &TranscriptTestLog, request: Value) -> Value {
+    read_with_attachments(log, request, MARKDOWN_PARSE).0
+}
+
+// Each row of `page`: a tool row as `tool`, any other as its inline body.
+fn row_bodies(page: &Value) -> Vec<String> {
+    page["entries"]
+        .as_array()
+        .expect("a page holds entries")
+        .iter()
+        .map(|row| {
+            if row["type"] == "agent.toolCall.completed" {
+                "tool".to_owned()
+            } else {
+                row["content"]["body"]
+                    .as_str()
+                    .expect("the row's body travels inline")
+                    .to_owned()
+            }
+        })
+        .collect()
+}
+
+fn anchored_read(session_id: &SessionId, sequence: i64) -> TranscriptReadRequest {
+    serde_json::from_value(json!({
+        "sessionId": session_id,
+        "aroundCursor": encode_event_cursor(sequence).expect("a test position is a cursor"),
+        "limit": 3,
+    }))
+    .expect("the test's request reads")
+}
+
+fn refusal_code(result: Result<TranscriptReadResponse, TranscriptReadError>) -> RefusalCode {
+    let Err(TranscriptReadError::Refused(refusal)) = result else {
+        panic!("the read is refused");
+    };
+    refusal.code
 }

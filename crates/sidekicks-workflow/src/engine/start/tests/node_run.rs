@@ -27,6 +27,71 @@ use crate::test_rows::{
 /// A session other than the one the node runs start in.
 const OTHER_SESSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e62";
 
+// The copied output keeps both of A's original ports when the node run loads its reused steps.
+#[tokio::test]
+async fn a_reused_artifact_output_is_read_back_and_split() {
+    let fixture = Fixture::new(&chain_body(), TestSession::WithoutFolder, None).await;
+    let outputs = vec![vec![large("kept")], vec![large("dropped")]];
+    store_other_sessions_output(&fixture, &outputs).await;
+
+    let (run, ..) = started_node_run(
+        fixture
+            .starter
+            .start_node_run(
+                node_start(None),
+                node_run("B", WorkflowNodeExecuteScope::FromHere),
+            )
+            .await,
+    );
+
+    let replayed = run.node_run.expect("a node run hands its seed on");
+    let a = replayed
+        .reused
+        .iter()
+        .find(|step| step.seed.node_id.as_str() == "A")
+        .expect("A is replayed");
+    assert_eq!(a.seed.record.outputs, outputs);
+    assert_eq!(a.session_id, session_id());
+    let writes = fixture.payloads.writes();
+    assert_eq!(writes.len(), 2);
+    let copy = &writes[1];
+    assert_eq!(
+        (copy.session_id, &copy.step, &copy.bytes),
+        (session_id(), &earlier_key("A", 1), &writes[0].bytes)
+    );
+    let WorkflowPayloadRef::Artifact { artifact_id, .. } = a.seed.record.output_ref else {
+        panic!("the copy is an artifact");
+    };
+    assert_eq!(artifact_id, copy.artifact_id);
+}
+
+/// A reused output of another session that cannot be stored in the run's session fails the
+/// start, which writes no run, no event and no folder. Mutation: in `store_in_session`, keep the
+/// other session's ref when the copy fails (the run starts).
+#[tokio::test]
+async fn a_reused_output_not_stored_again_fails_the_start() {
+    let fixture = Fixture::new(&chain_body(), TestSession::WithoutFolder, None).await;
+    let outputs = vec![vec![large("kept")], vec![large("dropped")]];
+    store_other_sessions_output(&fixture, &outputs).await;
+    fixture.payloads.refuse_writes_past(1);
+
+    let outcome = fixture
+        .starter
+        .start_node_run(
+            node_start(None),
+            node_run("B", WorkflowNodeExecuteScope::FromHere),
+        )
+        .await;
+
+    assert!(matches!(
+        outcome,
+        Err(WorkflowRunStartError::ReusedOutputStore(_))
+    ));
+    assert_eq!(fixture.count("SELECT COUNT(*) FROM workflow_runs"), 1);
+    assert_eq!(fixture.count("SELECT COUNT(*) FROM session_events"), 0);
+    assert_eq!(runs_folders(&fixture.data_folder()), Vec::<PathBuf>::new());
+}
+
 /// The version `start → A → B`, `A` of the two-output kind feeding `B` from its first output.
 fn chain_body() -> Value {
     let edge = |source: &str, target: &str| {
@@ -130,69 +195,4 @@ async fn store_other_sessions_output(fixture: &Fixture, outputs: &[Vec<WorkflowI
     .await
     .expect("the earlier output is stored");
     set_payload_ref(&fixture.rows, "A", 1, "output_ref", &earlier_ref);
-}
-
-// The copied output keeps both of A's original ports when the node run loads its reused steps.
-#[tokio::test]
-async fn a_reused_artifact_output_is_read_back_and_split() {
-    let fixture = Fixture::new(&chain_body(), TestSession::WithoutFolder, None).await;
-    let outputs = vec![vec![large("kept")], vec![large("dropped")]];
-    store_other_sessions_output(&fixture, &outputs).await;
-
-    let (run, ..) = started_node_run(
-        fixture
-            .starter
-            .start_node_run(
-                node_start(None),
-                node_run("B", WorkflowNodeExecuteScope::FromHere),
-            )
-            .await,
-    );
-
-    let replayed = run.node_run.expect("a node run hands its seed on");
-    let a = replayed
-        .reused
-        .iter()
-        .find(|step| step.seed.node_id.as_str() == "A")
-        .expect("A is replayed");
-    assert_eq!(a.seed.record.outputs, outputs);
-    assert_eq!(a.session_id, session_id());
-    let writes = fixture.payloads.writes();
-    assert_eq!(writes.len(), 2);
-    let copy = &writes[1];
-    assert_eq!(
-        (copy.session_id, &copy.step, &copy.bytes),
-        (session_id(), &earlier_key("A", 1), &writes[0].bytes)
-    );
-    let WorkflowPayloadRef::Artifact { artifact_id, .. } = a.seed.record.output_ref else {
-        panic!("the copy is an artifact");
-    };
-    assert_eq!(artifact_id, copy.artifact_id);
-}
-
-/// A reused output of another session that cannot be stored in the run's session fails the
-/// start, which writes no run, no event and no folder. Mutation: in `store_in_session`, keep the
-/// other session's ref when the copy fails (the run starts).
-#[tokio::test]
-async fn a_reused_output_not_stored_again_fails_the_start() {
-    let fixture = Fixture::new(&chain_body(), TestSession::WithoutFolder, None).await;
-    let outputs = vec![vec![large("kept")], vec![large("dropped")]];
-    store_other_sessions_output(&fixture, &outputs).await;
-    fixture.payloads.refuse_writes_past(1);
-
-    let outcome = fixture
-        .starter
-        .start_node_run(
-            node_start(None),
-            node_run("B", WorkflowNodeExecuteScope::FromHere),
-        )
-        .await;
-
-    assert!(matches!(
-        outcome,
-        Err(WorkflowRunStartError::ReusedOutputStore(_))
-    ));
-    assert_eq!(fixture.count("SELECT COUNT(*) FROM workflow_runs"), 1);
-    assert_eq!(fixture.count("SELECT COUNT(*) FROM session_events"), 0);
-    assert_eq!(runs_folders(&fixture.data_folder()), Vec::<PathBuf>::new());
 }

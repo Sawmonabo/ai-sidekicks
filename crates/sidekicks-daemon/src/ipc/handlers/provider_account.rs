@@ -41,8 +41,6 @@ pub(crate) mod notifications;
 mod probe;
 mod registration;
 mod sign_in;
-#[cfg(test)]
-mod tests;
 
 /// What the `provider.account.*` methods act through.
 pub(crate) struct ProviderAccountMethodSources {
@@ -136,3 +134,6 @@ impl ProviderAccountMethodSources {
             });
     }
 }
+
+#[cfg(test)]
+mod tests;

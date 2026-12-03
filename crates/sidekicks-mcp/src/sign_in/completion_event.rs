@@ -44,19 +44,6 @@ impl SignInFailureReason {
     }
 }
 
-impl From<ProviderSignInFailure> for SignInFailureReason {
-    /// The reason a provider's own flow ended without a sign-in, kind for kind.
-    fn from(failure: ProviderSignInFailure) -> Self {
-        match failure {
-            ProviderSignInFailure::CallbackCarriedError => Self::CallbackCarriedError,
-            ProviderSignInFailure::CodeNotRedeemed => Self::CodeNotRedeemed,
-            ProviderSignInFailure::SignInNotSaved => Self::SignInNotSaved,
-            ProviderSignInFailure::DidNotFinishInTime => Self::DidNotFinishInTime,
-            ProviderSignInFailure::ReplyUnreadable => Self::ReplyUnreadable,
-        }
-    }
-}
-
 /// Appends the one `mcp.server.signIn.completed` of `binding`'s sign-in: a success when `failure`
 /// is `None`, else a failure carrying its reason. Fails with [`SessionEventEmitError`] when the
 /// event is not drafted or not kept.
@@ -86,4 +73,17 @@ pub(crate) async fn append_sign_in_completed(
         .append(draft, SessionEventLinkage::default())
         .await?;
     Ok(())
+}
+
+impl From<ProviderSignInFailure> for SignInFailureReason {
+    /// The reason a provider's own flow ended without a sign-in, kind for kind.
+    fn from(failure: ProviderSignInFailure) -> Self {
+        match failure {
+            ProviderSignInFailure::CallbackCarriedError => Self::CallbackCarriedError,
+            ProviderSignInFailure::CodeNotRedeemed => Self::CodeNotRedeemed,
+            ProviderSignInFailure::SignInNotSaved => Self::SignInNotSaved,
+            ProviderSignInFailure::DidNotFinishInTime => Self::DidNotFinishInTime,
+            ProviderSignInFailure::ReplyUnreadable => Self::ReplyUnreadable,
+        }
+    }
 }

@@ -2,11 +2,6 @@
 //! machine probe's newest reading, the live notice each change sends on `mcp.subscribe`, and each
 //! binding's first observation in this process, handed on to be recorded.
 
-mod legs;
-pub mod machine_probe;
-pub mod normalizer;
-pub mod notices;
-
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -34,6 +29,11 @@ use self::legs::{ChangeOrigin, LegId, McpLegs, ObservationOutcome, StatusChange}
 use self::notices::{McpNoticeBoard, McpNoticeKey, McpNoticeKind, McpNoticeOrigin};
 use crate::binding::store::McpBindingKey;
 
+mod legs;
+pub mod machine_probe;
+pub mod normalizer;
+pub mod notices;
+
 /// A binding's status as the inventory reads it.
 pub(crate) struct McpBindingStatusReading {
     /// The most severe status among the legs in the aggregate, else the machine probe's newest
@@ -60,6 +60,14 @@ pub struct McpServerStatusTracker {
     /// which bindings it has recorded, so one whose write failed is tried again at its next
     /// reading. `None` once the daemon's stop ended the drain. Locked after `legs`, never before.
     first_observations: Mutex<Option<KeyedLatestValueOutlet<McpBindingKey, McpServerBindingRef>>>,
+}
+
+/// What one leg's producer reports through. A retired leg is remembered while any of its sinks is
+/// open, so a late reading is ignored, and forgotten when its last sink drops, so memory stays
+/// bounded by the legs that can still report.
+pub(crate) struct McpLegStatusSink {
+    tracker: Arc<McpServerStatusTracker>,
+    leg: LegId,
 }
 
 impl McpServerStatusTracker {
@@ -261,14 +269,6 @@ impl McpServerStatusTracker {
         self.board
             .send(&key, &McpSubscribeEmission::StatusChanged(notice));
     }
-}
-
-/// What one leg's producer reports through. A retired leg is remembered while any of its sinks is
-/// open, so a late reading is ignored, and forgotten when its last sink drops, so memory stays
-/// bounded by the legs that can still report.
-pub(crate) struct McpLegStatusSink {
-    tracker: Arc<McpServerStatusTracker>,
-    leg: LegId,
 }
 
 impl McpLegStatusSink {

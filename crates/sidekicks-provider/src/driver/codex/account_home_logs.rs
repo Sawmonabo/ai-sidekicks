@@ -32,50 +32,20 @@ const ROWS_PER_DELETE: usize = 1_000;
 const DELETE_OLDER_ROWS_SQL: &str =
     "DELETE FROM logs WHERE rowid IN (SELECT rowid FROM logs WHERE ts < ?1 LIMIT ?2)";
 
-// Deletes from the log database in the Codex home `home` every row written in a second before
-// `cutoff`'s, a bounded batch per statement, through a connection of its own that overwrites the
-// freed pages, and answers the rows it deleted; nothing when the database is absent. Blocking.
-// Fails when the database cannot be opened or a batch deleted, leaving the batches before it
-// deleted.
-fn expire_account_home_logs(
-    home: &Path,
-    cutoff: SystemTime,
-) -> Result<u64, Box<dyn Error + Send + Sync>> {
-    let database = home.join(LOGS_DATABASE_FILE_NAME);
-    if std::fs::symlink_metadata(&database)
-        .none_if_missing()?
-        .is_none()
-    {
-        return Ok(0);
-    }
-    // A cutoff before 1970 is older than any row.
-    let Ok(cutoff_second) = cutoff.duration_since(UNIX_EPOCH) else {
-        return Ok(0);
-    };
-    let cutoff_second = i64::try_from(cutoff_second.as_secs())?;
-    let connection = Connection::open_with_flags(
-        &database,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    connection.busy_timeout(BUSY_TIMEOUT)?;
-    connection.pragma_update(None, "secure_delete", "ON")?;
-    let mut delete = connection.prepare(DELETE_OLDER_ROWS_SQL)?;
-    let batch_limit = i64::try_from(ROWS_PER_DELETE)?;
-    let mut deleted = 0;
-    loop {
-        let batch = delete.execute(params![cutoff_second, batch_limit])?;
-        deleted += u64::try_from(batch)?;
-        if batch < ROWS_PER_DELETE {
-            return Ok(deleted);
-        }
-    }
-}
-
 /// The expiry of Codex's log rows in its account homes, remembering how each quiet home's log
 /// database looked once its last rebuild ended, so one nothing wrote to since is not rebuilt again.
 #[derive(Default)]
 pub(crate) struct AccountHomeLogExpiry {
     rebuilt: Mutex<HashMap<PathBuf, LogDatabaseStamp>>,
+}
+
+// A log database's length and last write, with its log's length, none when it has no log: a
+// write by any connection changes one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LogDatabaseStamp {
+    length: u64,
+    modified: SystemTime,
+    log_length: u64,
 }
 
 impl AccountHomeLogExpiry {
@@ -157,13 +127,43 @@ impl AccountHomeLogExpiry {
     }
 }
 
-// A log database's length and last write, with its log's length, none when it has no log: a
-// write by any connection changes one of them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LogDatabaseStamp {
-    length: u64,
-    modified: SystemTime,
-    log_length: u64,
+// Deletes from the log database in the Codex home `home` every row written in a second before
+// `cutoff`'s, a bounded batch per statement, through a connection of its own that overwrites the
+// freed pages, and answers the rows it deleted; nothing when the database is absent. Blocking.
+// Fails when the database cannot be opened or a batch deleted, leaving the batches before it
+// deleted.
+fn expire_account_home_logs(
+    home: &Path,
+    cutoff: SystemTime,
+) -> Result<u64, Box<dyn Error + Send + Sync>> {
+    let database = home.join(LOGS_DATABASE_FILE_NAME);
+    if std::fs::symlink_metadata(&database)
+        .none_if_missing()?
+        .is_none()
+    {
+        return Ok(0);
+    }
+    // A cutoff before 1970 is older than any row.
+    let Ok(cutoff_second) = cutoff.duration_since(UNIX_EPOCH) else {
+        return Ok(0);
+    };
+    let cutoff_second = i64::try_from(cutoff_second.as_secs())?;
+    let connection = Connection::open_with_flags(
+        &database,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    connection.pragma_update(None, "secure_delete", "ON")?;
+    let mut delete = connection.prepare(DELETE_OLDER_ROWS_SQL)?;
+    let batch_limit = i64::try_from(ROWS_PER_DELETE)?;
+    let mut deleted = 0;
+    loop {
+        let batch = delete.execute(params![cutoff_second, batch_limit])?;
+        deleted += u64::try_from(batch)?;
+        if batch < ROWS_PER_DELETE {
+            return Ok(deleted);
+        }
+    }
 }
 
 // The stamp of the log database `database`; none when it is absent.

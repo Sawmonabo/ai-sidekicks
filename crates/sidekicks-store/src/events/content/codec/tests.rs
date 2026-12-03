@@ -15,40 +15,6 @@ use super::{
 use crate::database::schema::schema_parts;
 use crate::events::test_log::SessionTestLog;
 
-// A body of `length` UTF-8 bytes whose characters are one, two and three bytes wide, so a frame
-// cut by bytes alone would split one.
-fn mixed_text(length: usize) -> String {
-    let mut text = String::with_capacity(length + 3);
-    let characters = ['a', 'é', '€'];
-    let mut index = 0;
-    while text.len() < length {
-        text.push(characters[index % characters.len()]);
-        index += 1;
-    }
-    let end = text.floor_char_boundary(length);
-    text.truncate(end);
-    while text.len() < length {
-        text.push('a');
-    }
-    text
-}
-
-// Each frame of `stored`, as its decoded size.
-fn frame_sizes(stored: &[u8]) -> Vec<u64> {
-    let mut rest = stored;
-    let mut sizes = Vec::new();
-    while !rest.is_empty() {
-        let frame = zstd_safe::find_frame_compressed_size(rest).expect("a whole frame");
-        sizes.push(
-            zstd_safe::get_frame_content_size(rest)
-                .expect("a frame header")
-                .expect("a frame records its size"),
-        );
-        rest = &rest[frame..];
-    }
-    sizes
-}
-
 // Killed by moving the threshold either way or storing a long body as it is.
 #[rstest]
 #[case::just_under_a_kibibyte(1023, None)]
@@ -146,15 +112,6 @@ fn a_body_that_does_not_match_its_payload_is_refused() {
         matches!(refused, Err(BodyDecodeError::Stream(_))),
         "{refused:?}"
     );
-}
-
-// One zstd frame of no text whose header states `size` bytes of it: the magic number, a descriptor
-// flagging a single segment and an 8-byte size, the size, and one empty last block.
-fn frame_stating(size: u64) -> Vec<u8> {
-    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0b1110_0000];
-    frame.extend_from_slice(&size.to_le_bytes());
-    frame.extend_from_slice(&[1, 0, 0]);
-    frame
 }
 
 // A body whose frame header states far more text than memory holds, and its payload the same, is
@@ -330,4 +287,47 @@ fn a_long_body_streams_from_its_column_a_frame_at_a_time_until_a_damaged_frame()
         "{refused:?}"
     );
     assert_eq!(damaged_frames, frames[..1]);
+}
+
+// A body of `length` UTF-8 bytes whose characters are one, two and three bytes wide, so a frame
+// cut by bytes alone would split one.
+fn mixed_text(length: usize) -> String {
+    let mut text = String::with_capacity(length + 3);
+    let characters = ['a', 'é', '€'];
+    let mut index = 0;
+    while text.len() < length {
+        text.push(characters[index % characters.len()]);
+        index += 1;
+    }
+    let end = text.floor_char_boundary(length);
+    text.truncate(end);
+    while text.len() < length {
+        text.push('a');
+    }
+    text
+}
+
+// Each frame of `stored`, as its decoded size.
+fn frame_sizes(stored: &[u8]) -> Vec<u64> {
+    let mut rest = stored;
+    let mut sizes = Vec::new();
+    while !rest.is_empty() {
+        let frame = zstd_safe::find_frame_compressed_size(rest).expect("a whole frame");
+        sizes.push(
+            zstd_safe::get_frame_content_size(rest)
+                .expect("a frame header")
+                .expect("a frame records its size"),
+        );
+        rest = &rest[frame..];
+    }
+    sizes
+}
+
+// One zstd frame of no text whose header states `size` bytes of it: the magic number, a descriptor
+// flagging a single segment and an 8-byte size, the size, and one empty last block.
+fn frame_stating(size: u64) -> Vec<u8> {
+    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0b1110_0000];
+    frame.extend_from_slice(&size.to_le_bytes());
+    frame.extend_from_slice(&[1, 0, 0]);
+    frame
 }

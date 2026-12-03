@@ -3,12 +3,6 @@
 //! `attention.seen.update`, a session or workflow run marked seen; `attention.delivery.list`, what
 //! each delivery channel holds and last did; and the web address's methods.
 
-mod banner_settle;
-mod delivery;
-mod seen_update;
-mod subscribe;
-mod web_address;
-
 use std::sync::Arc;
 
 use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
@@ -20,6 +14,12 @@ use crate::ipc::handlers::attention::delivery::register_delivery_methods;
 use crate::ipc::handlers::attention::seen_update::register_seen_update;
 use crate::ipc::handlers::attention::subscribe::register_attention_subscribe;
 use crate::ipc::handlers::attention::web_address::register_web_address_methods;
+
+mod banner_settle;
+mod delivery;
+mod seen_update;
+mod subscribe;
+mod web_address;
 
 /// Registers the attention methods over `attention` and the delivery methods over `web_address`,
 /// each refusing by the codes its method lists. Fails the start when a method is already

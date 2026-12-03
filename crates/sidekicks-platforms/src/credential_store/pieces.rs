@@ -31,6 +31,18 @@ const HEADER_LENGTH: usize = FORMAT_TAG.len() + GENERATION_LENGTH + COUNT_LENGTH
 /// every other write can be told apart and removed.
 pub(super) type Generation = [u8; GENERATION_LENGTH];
 
+/// A head's header and first piece, read from what its entry holds.
+pub(super) struct Head<'stored> {
+    /// The generation of the head's pieces.
+    generation: Generation,
+    /// How many pieces follow the head.
+    count: u64,
+    /// The SHA-256 of the whole value.
+    digest: [u8; DIGEST_LENGTH],
+    /// The first piece, which the head holds itself.
+    first: &'stored [u8],
+}
+
 /// A fresh generation for a write's pieces. Fails when the system offers no randomness.
 pub(super) fn fresh_generation() -> Result<Generation, getrandom::Error> {
     let mut generation = Generation::default();
@@ -93,18 +105,6 @@ pub(super) fn piece_of(account: &str) -> Option<(&str, Generation)> {
 /// Whether a stored entry is a head rather than a whole value.
 pub(super) fn is_head(stored: &[u8]) -> bool {
     stored.starts_with(FORMAT_TAG)
-}
-
-/// A head's header and first piece, read from what its entry holds.
-pub(super) struct Head<'stored> {
-    /// The generation of the head's pieces.
-    generation: Generation,
-    /// How many pieces follow the head.
-    count: u64,
-    /// The SHA-256 of the whole value.
-    digest: [u8; DIGEST_LENGTH],
-    /// The first piece, which the head holds itself.
-    first: &'stored [u8],
 }
 
 impl<'stored> Head<'stored> {

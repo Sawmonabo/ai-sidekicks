@@ -30,39 +30,6 @@ use crate::runtime_binding::store::mint_runtime_binding_id;
 /// The helper's conversation.
 const HELPER_THREAD: &str = "thread-helper";
 
-// Answers a service's requests as a resume in place and a helper's reopen send them, keeping the
-// conversation of each helper reopened, until the caller stops polling.
-async fn serve_resumes(
-    script: &mut ScriptedService,
-    settings: &CodexThreadSettings,
-    helper_resumes: &mut Vec<Value>,
-) {
-    loop {
-        let sent = script.next_sent().await;
-        let thread_id = sent["params"]["threadId"].clone();
-        let answer = match sent["method"].as_str() {
-            Some("config/read") => json!({"config": {}, "origins": {}}),
-            Some("thread/resume") if thread_id == TEST_THREAD => fork_reply(TEST_THREAD, settings),
-            Some("thread/resume") => {
-                helper_resumes.push(thread_id.clone());
-                json!({
-                    "thread": {"id": thread_id, "sessionId": "codex-session"},
-                    "initialTurnsPage": {
-                        "data": [{"id": "turn-helper", "items": [], "status": "inProgress"}],
-                        "nextCursor": null,
-                    },
-                })
-            }
-            Some("thread/turns/list") => no_turns(),
-            Some("thread/settings/update") => json!({}),
-            Some("account/read") => json!({"account": null}),
-            Some("account/rateLimits/read") => json!({"rateLimits": null}),
-            method => panic!("the service was not asked {method:?}"),
-        };
-        script.answer(&sent, &answer);
-    }
-}
-
 // Move one, from A to B, waits for the helper a terminal holds on A; move two, from B to C, takes
 // that wait over before it lets B's conversations go; the terminal then lets the helper go before
 // move two resumes. The helper ends reopened on C alone: never on B, though the session's record
@@ -179,4 +146,37 @@ async fn a_helper_held_through_two_moves_reopens_on_the_last_service_alone() {
             .threads_of(&session_id)
             .contains(&HELPER_THREAD.to_owned())
     );
+}
+
+// Answers a service's requests as a resume in place and a helper's reopen send them, keeping the
+// conversation of each helper reopened, until the caller stops polling.
+async fn serve_resumes(
+    script: &mut ScriptedService,
+    settings: &CodexThreadSettings,
+    helper_resumes: &mut Vec<Value>,
+) {
+    loop {
+        let sent = script.next_sent().await;
+        let thread_id = sent["params"]["threadId"].clone();
+        let answer = match sent["method"].as_str() {
+            Some("config/read") => json!({"config": {}, "origins": {}}),
+            Some("thread/resume") if thread_id == TEST_THREAD => fork_reply(TEST_THREAD, settings),
+            Some("thread/resume") => {
+                helper_resumes.push(thread_id.clone());
+                json!({
+                    "thread": {"id": thread_id, "sessionId": "codex-session"},
+                    "initialTurnsPage": {
+                        "data": [{"id": "turn-helper", "items": [], "status": "inProgress"}],
+                        "nextCursor": null,
+                    },
+                })
+            }
+            Some("thread/turns/list") => no_turns(),
+            Some("thread/settings/update") => json!({}),
+            Some("account/read") => json!({"account": null}),
+            Some("account/rateLimits/read") => json!({"rateLimits": null}),
+            method => panic!("the service was not asked {method:?}"),
+        };
+        script.answer(&sent, &answer);
+    }
 }

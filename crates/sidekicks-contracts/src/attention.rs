@@ -2,8 +2,6 @@
 //! methods: banner settling, seen marking, and delivery by web address or email digest, whose
 //! secrets the daemon seals and never sends back.
 
-pub mod provider_build;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::{IntoStaticStr, VariantArray};
@@ -21,6 +19,8 @@ use crate::wire::text::{FreeFormText, NonEmptyText};
 use crate::wire::{Never, NullableSchema, literal, nullable};
 use crate::workflow::definition::document::WorkflowNodeId;
 use crate::workflow::run::id::WorkflowRunId;
+
+pub mod provider_build;
 
 ts_constants! {
     /// The longest id an attention entry carries: its own, its moment's, its run's and its source

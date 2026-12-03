@@ -12,56 +12,14 @@ use crate::driver::daemon_stop::{DaemonStopIntent, daemon_stop_deadline};
 use crate::driver::test_registry::new_session_id;
 use crate::runtime_binding::test_store::test_provider_account_id;
 
+mod account_home;
+mod former_services;
+mod hooks;
+mod socket_link;
+mod stand_in;
+mod switching_home;
+
 const THREAD: &str = "thread-1";
-
-// Holds `THREAD` on the scripted service for a session, answering the first list read with one
-// running command.
-async fn hold_with_a_running_command(scripted: &mut ScriptedCodexService) {
-    let session_id = new_session_id();
-    let release = Arc::clone(&scripted.dependencies.release);
-    let service = Arc::clone(&scripted.service);
-    let held = tokio::spawn(async move {
-        release
-            .let_go(&service, THREAD.to_owned(), session_id)
-            .await;
-    });
-    let list = scripted
-        .next_request("thread/backgroundTerminals/list")
-        .await;
-    scripted
-        .script
-        .answer(&list, &json!({"data": [{"processId": "41"}]}));
-    held.await.expect("the hold ends");
-}
-
-// Lets the held conversation go: it goes idle with no command left, and Codex unsubscribes it.
-async fn let_the_hold_go(scripted: &mut ScriptedCodexService) {
-    scripted
-        .script
-        .send(&json!({"jsonrpc": "2.0", "method": "thread/status/changed",
-        "params": {"threadId": THREAD, "status": {"type": "idle"}}}));
-    let list = scripted
-        .next_request("thread/backgroundTerminals/list")
-        .await;
-    scripted.script.answer(&list, &json!({"data": []}));
-    let unsubscribe = scripted.next_request("thread/unsubscribe").await;
-    scripted
-        .script
-        .answer(&unsubscribe, &json!({"status": "unsubscribed"}));
-}
-
-// Turns the folder's terminal service off, which answers before the service is free: it leaves
-// the folder at once, and its retirement's task is answered.
-fn switch_off(registry: &CodexServiceRegistry) -> JoinHandle<()> {
-    let retiring = registry
-        .stop_terminal_service()
-        .expect("the folder's terminal service is retired");
-    assert!(
-        registry.services().is_empty(),
-        "the service still holds the folder"
-    );
-    retiring
-}
 
 // Fails when the switch-off waits for the service to be free before it answers, or when its
 // retirement reads the conversations inside the service, or stops it, before a conversation a
@@ -124,9 +82,51 @@ async fn a_failed_switch_off_wait_puts_the_service_back_only_into_an_empty_slot(
     );
 }
 
-mod account_home;
-mod former_services;
-mod hooks;
-mod socket_link;
-mod stand_in;
-mod switching_home;
+// Holds `THREAD` on the scripted service for a session, answering the first list read with one
+// running command.
+async fn hold_with_a_running_command(scripted: &mut ScriptedCodexService) {
+    let session_id = new_session_id();
+    let release = Arc::clone(&scripted.dependencies.release);
+    let service = Arc::clone(&scripted.service);
+    let held = tokio::spawn(async move {
+        release
+            .let_go(&service, THREAD.to_owned(), session_id)
+            .await;
+    });
+    let list = scripted
+        .next_request("thread/backgroundTerminals/list")
+        .await;
+    scripted
+        .script
+        .answer(&list, &json!({"data": [{"processId": "41"}]}));
+    held.await.expect("the hold ends");
+}
+
+// Lets the held conversation go: it goes idle with no command left, and Codex unsubscribes it.
+async fn let_the_hold_go(scripted: &mut ScriptedCodexService) {
+    scripted
+        .script
+        .send(&json!({"jsonrpc": "2.0", "method": "thread/status/changed",
+        "params": {"threadId": THREAD, "status": {"type": "idle"}}}));
+    let list = scripted
+        .next_request("thread/backgroundTerminals/list")
+        .await;
+    scripted.script.answer(&list, &json!({"data": []}));
+    let unsubscribe = scripted.next_request("thread/unsubscribe").await;
+    scripted
+        .script
+        .answer(&unsubscribe, &json!({"status": "unsubscribed"}));
+}
+
+// Turns the folder's terminal service off, which answers before the service is free: it leaves
+// the folder at once, and its retirement's task is answered.
+fn switch_off(registry: &CodexServiceRegistry) -> JoinHandle<()> {
+    let retiring = registry
+        .stop_terminal_service()
+        .expect("the folder's terminal service is retired");
+    assert!(
+        registry.services().is_empty(),
+        "the service still holds the folder"
+    );
+    retiring
+}

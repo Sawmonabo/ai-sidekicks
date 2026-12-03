@@ -55,6 +55,31 @@ const CURRENT_ACCOUNT_GUARD_SQL: &str = "SELECT 1 FROM provider_accounts
   WHERE account_id = @accountId AND provider = @provider AND is_default = 1
     AND removal_intent = 0";
 
+/// The daemon's accounts reader, over its read connections, its keychain service for provider
+/// tokens and the registry's cache of each account's kind of sign-in.
+pub struct ProviderAccounts {
+    reads: Arc<DatabaseReadPool>,
+    provider_tokens: Arc<dyn SecretKeychain>,
+    observed_auth_modes: Arc<ObservedAuthModes>,
+}
+
+impl ProviderAccounts {
+    /// A reader over `reads`, sized with [`PROVIDER_ACCOUNTS_STATEMENT_CAPACITY`] among the rest,
+    /// reading sealed tokens from `provider_tokens` and caching each account's kind of sign-in in
+    /// `observed_auth_modes`, which the registry writing the same database drops.
+    pub fn new(
+        reads: Arc<DatabaseReadPool>,
+        provider_tokens: Arc<dyn SecretKeychain>,
+        observed_auth_modes: Arc<ObservedAuthModes>,
+    ) -> Self {
+        Self {
+            reads,
+            provider_tokens,
+            observed_auth_modes,
+        }
+    }
+}
+
 /// `provider`'s current account, or why it has none: no account but those marked for removal, or
 /// some and none current. Fails when the read fails or the stored id is not an account id.
 pub fn select_current_account(
@@ -95,31 +120,6 @@ pub fn current_account_guard(
             text_binding("@provider", provider.as_str()),
         ]),
         expected_row_count: Some(1),
-    }
-}
-
-/// The daemon's accounts reader, over its read connections, its keychain service for provider
-/// tokens and the registry's cache of each account's kind of sign-in.
-pub struct ProviderAccounts {
-    reads: Arc<DatabaseReadPool>,
-    provider_tokens: Arc<dyn SecretKeychain>,
-    observed_auth_modes: Arc<ObservedAuthModes>,
-}
-
-impl ProviderAccounts {
-    /// A reader over `reads`, sized with [`PROVIDER_ACCOUNTS_STATEMENT_CAPACITY`] among the rest,
-    /// reading sealed tokens from `provider_tokens` and caching each account's kind of sign-in in
-    /// `observed_auth_modes`, which the registry writing the same database drops.
-    pub fn new(
-        reads: Arc<DatabaseReadPool>,
-        provider_tokens: Arc<dyn SecretKeychain>,
-        observed_auth_modes: Arc<ObservedAuthModes>,
-    ) -> Self {
-        Self {
-            reads,
-            provider_tokens,
-            observed_auth_modes,
-        }
     }
 }
 

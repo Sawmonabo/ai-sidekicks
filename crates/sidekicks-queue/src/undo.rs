@@ -61,40 +61,6 @@ pub struct UndoStopSet {
     pub agents: Vec<Descendant>,
 }
 
-impl UndoStopSet {
-    /// What the person is asked to agree to stop: the commands, a wrapper whose command the
-    /// provider has not named counted as a command by its process id, and the agents; the lead's
-    /// own turn is the caller's to add.
-    pub fn named_stops(&self) -> SessionRestoreStops {
-        SessionRestoreStops {
-            command_ids: self.commands.clone(),
-            unnamed_command_wrappers: self.unpaired_wrappers.clone(),
-            agents: self
-                .agents
-                .iter()
-                .map(|agent| agent.member.clone())
-                .collect(),
-            lead_run_id: None,
-        }
-    }
-
-    /// Whether the set names a command, an unnamed command's wrapper or an agent `consented` does
-    /// not, compared by id.
-    pub fn has_grown_past(&self, consented: &SessionRestoreStops) -> bool {
-        self.commands
-            .iter()
-            .any(|command_id| !consented.command_ids.contains(command_id))
-            || self
-                .unpaired_wrappers
-                .iter()
-                .any(|party| !consented.unnamed_command_wrappers.contains(party))
-            || self
-                .agents
-                .iter()
-                .any(|agent| !consented.agents.contains(&agent.member))
-    }
-}
-
 /// A wrapper an undo waits on: a running command's, or one whose command the provider has not
 /// named.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -218,26 +184,6 @@ struct StopProgress {
 struct LoggedEnds {
     ended_commands: HashSet<String>,
     running_runs: Vec<RunId>,
-}
-
-impl UndoStopError {
-    // The error as the wait after the stops met it: a failed read is marked as one after them.
-    fn after_stops(self) -> Self {
-        match self {
-            Self::Pool(_)
-            | Self::Database(_)
-            | Self::Log(_)
-            | Self::ToolCalls(_)
-            | Self::Agents(_)
-            | Self::PointNotFound { .. } => Self::AfterStops(Box::new(self)),
-            Self::Sweep(_)
-            | Self::Refused(_)
-            | Self::Grew { .. }
-            | Self::AfterStops(_)
-            | Self::NotStopped { .. }
-            | Self::StillRunning { .. } => self,
-        }
-    }
 }
 
 impl UndoStops {
@@ -587,6 +533,60 @@ impl UndoStops {
                 .map(|(member, _)| member)
                 .collect(),
         }
+    }
+}
+
+impl UndoStopError {
+    // The error as the wait after the stops met it: a failed read is marked as one after them.
+    fn after_stops(self) -> Self {
+        match self {
+            Self::Pool(_)
+            | Self::Database(_)
+            | Self::Log(_)
+            | Self::ToolCalls(_)
+            | Self::Agents(_)
+            | Self::PointNotFound { .. } => Self::AfterStops(Box::new(self)),
+            Self::Sweep(_)
+            | Self::Refused(_)
+            | Self::Grew { .. }
+            | Self::AfterStops(_)
+            | Self::NotStopped { .. }
+            | Self::StillRunning { .. } => self,
+        }
+    }
+}
+
+impl UndoStopSet {
+    /// What the person is asked to agree to stop: the commands, a wrapper whose command the
+    /// provider has not named counted as a command by its process id, and the agents; the lead's
+    /// own turn is the caller's to add.
+    pub fn named_stops(&self) -> SessionRestoreStops {
+        SessionRestoreStops {
+            command_ids: self.commands.clone(),
+            unnamed_command_wrappers: self.unpaired_wrappers.clone(),
+            agents: self
+                .agents
+                .iter()
+                .map(|agent| agent.member.clone())
+                .collect(),
+            lead_run_id: None,
+        }
+    }
+
+    /// Whether the set names a command, an unnamed command's wrapper or an agent `consented` does
+    /// not, compared by id.
+    pub fn has_grown_past(&self, consented: &SessionRestoreStops) -> bool {
+        self.commands
+            .iter()
+            .any(|command_id| !consented.command_ids.contains(command_id))
+            || self
+                .unpaired_wrappers
+                .iter()
+                .any(|party| !consented.unnamed_command_wrappers.contains(party))
+            || self
+                .agents
+                .iter()
+                .any(|agent| !consented.agents.contains(&agent.member))
     }
 }
 

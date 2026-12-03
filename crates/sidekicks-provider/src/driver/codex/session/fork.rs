@@ -5,8 +5,6 @@
 //! conversation the session leaves is let go, so a daemon restart never resumes a conversation the
 //! session moved off; that one is let go once no command of it runs.
 
-pub(crate) mod config_change;
-
 use std::sync::Arc;
 
 use serde_json::value::RawValue;
@@ -63,6 +61,8 @@ use crate::port::tool_server_route::ToolServerRoute;
 use crate::runtime_binding::resume::ResumeFunctionLegs;
 use crate::runtime_binding::store::{RuntimeBindingRebind, mint_runtime_binding_id};
 use crate::runtime_binding::writer::RuntimeBindingWriter;
+
+pub(crate) mod config_change;
 
 const THREAD_FORK_METHOD: &str = "thread/fork";
 
@@ -149,54 +149,6 @@ pub(crate) async fn establish_codex_fork(
         task.record.is_config_fork_owed |= was_config_fork_owed;
     }
     forked
-}
-
-async fn fork_onto_settings(
-    task: &mut CodexSessionTask<'_>,
-    dependencies: &CodexForkDependencies,
-    before_turn_id: Option<&str>,
-    binding_id: Option<RuntimeBindingId>,
-) -> Result<CodexRoutedFrames, CodexError> {
-    let service = Arc::clone(&task.record.service);
-    let connection = service.connection()?;
-    // Frames of the fork that arrive before it is registered are held for it.
-    let _claim = service.begin_thread_claim();
-    let boundary = before_turn_id.map_or(CodexForkBoundary::Whole, CodexForkBoundary::BeforeTurn);
-    let mut tool_servers = open_fork_tool_servers(task.record, dependencies)?;
-    let moved = async {
-        let forked = request_codex_fork(
-            record_fork_source(task.record),
-            dependencies,
-            tool_servers.as_ref(),
-            &service,
-            &connection,
-            boundary,
-        )
-        .await?;
-        if forked.thread_id == task.record.thread_id
-            || task.routing.is_metered_thread(&forked.thread_id)
-        {
-            return Err(CodexError::Transport {
-                detail: "The Codex fork did not start a new conversation.".to_owned(),
-                cause: None,
-            });
-        }
-        let turn_ids = read_codex_fork_or_let_go(
-            &task.record.thread_settings,
-            task.record.session_mode,
-            &service,
-            &connection,
-            &forked,
-        )
-        .await?;
-        let routed =
-            move_record_to_fork(task, dependencies, &forked, binding_id, &mut tool_servers).await?;
-        task.record.turn_boundaries = turn_ids;
-        Ok::<_, CodexError>(routed)
-    }
-    .await;
-    roll_back_unused_tool_servers(tool_servers);
-    moved
 }
 
 /// Forks the session's conversation after the turn at `params.position` and moves the session,
@@ -424,6 +376,54 @@ pub(crate) async fn read_codex_fork_or_let_go(
         let_go_codex_thread(service, &forked.thread_id).await;
     }
     turn_ids
+}
+
+async fn fork_onto_settings(
+    task: &mut CodexSessionTask<'_>,
+    dependencies: &CodexForkDependencies,
+    before_turn_id: Option<&str>,
+    binding_id: Option<RuntimeBindingId>,
+) -> Result<CodexRoutedFrames, CodexError> {
+    let service = Arc::clone(&task.record.service);
+    let connection = service.connection()?;
+    // Frames of the fork that arrive before it is registered are held for it.
+    let _claim = service.begin_thread_claim();
+    let boundary = before_turn_id.map_or(CodexForkBoundary::Whole, CodexForkBoundary::BeforeTurn);
+    let mut tool_servers = open_fork_tool_servers(task.record, dependencies)?;
+    let moved = async {
+        let forked = request_codex_fork(
+            record_fork_source(task.record),
+            dependencies,
+            tool_servers.as_ref(),
+            &service,
+            &connection,
+            boundary,
+        )
+        .await?;
+        if forked.thread_id == task.record.thread_id
+            || task.routing.is_metered_thread(&forked.thread_id)
+        {
+            return Err(CodexError::Transport {
+                detail: "The Codex fork did not start a new conversation.".to_owned(),
+                cause: None,
+            });
+        }
+        let turn_ids = read_codex_fork_or_let_go(
+            &task.record.thread_settings,
+            task.record.session_mode,
+            &service,
+            &connection,
+            &forked,
+        )
+        .await?;
+        let routed =
+            move_record_to_fork(task, dependencies, &forked, binding_id, &mut tool_servers).await?;
+        task.record.turn_boundaries = turn_ids;
+        Ok::<_, CodexError>(routed)
+    }
+    .await;
+    roll_back_unused_tool_servers(tool_servers);
+    moved
 }
 
 // What a fork of the record's own conversation carries.

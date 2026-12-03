@@ -67,53 +67,6 @@ struct ScriptedStatusLegs {
     is_hand_failing: Mutex<bool>,
 }
 
-impl ProviderTokenStatusLegs for ScriptedStatusLegs {
-    fn read_token_status<'call>(
-        &'call self,
-        _provider_account_id: &'call ProviderAccountId,
-        _folders: &'call ProviderAccountFolders,
-        _token: &'call SecretString,
-    ) -> BoxFuture<'call, Result<Option<ProviderAuthMode>, DriverError>> {
-        *lock(&self.calls) += 1;
-        let answer = *lock(&self.answer);
-        match answer {
-            StatusAnswer::Accepts(mode) => async move { Ok(Some(mode)) }.boxed(),
-            StatusAnswer::Refuses => async { Ok(None) }.boxed(),
-            StatusAnswer::NeverAnswers => {
-                self.stalled.notify_one();
-                futures::future::pending().boxed()
-            }
-        }
-    }
-
-    fn hand_resupplied_token<'call>(
-        &'call self,
-        provider_account_id: &'call ProviderAccountId,
-        _folders: &'call ProviderAccountFolders,
-        token: &'call SecretString,
-    ) -> BoxFuture<'call, Result<(), DriverError>> {
-        async move {
-            let account = self
-                .registry
-                .read(provider_account_id.clone())
-                .await
-                .expect("the account is registered");
-            let sealed = sealed_value(self.keychain.inner(), provider_account_id).await;
-            lock(&self.hands).push(SeenHand {
-                account_id: provider_account_id.clone(),
-                token: token.expose_secret().to_owned(),
-                sealed,
-                generation: account.credential_generation.get(),
-            });
-            if *lock(&self.is_hand_failing) {
-                return Err(DriverError::Internal("the test fails the hand".into()));
-            }
-            Ok(())
-        }
-        .boxed()
-    }
-}
-
 struct Fixture {
     _database: TestDatabase,
     data_folder: tempfile::TempDir,
@@ -212,6 +165,53 @@ impl Fixture {
             .await
             .expect("the accounts read");
         accounts.registered.contains(account_id) || accounts.marked.contains(account_id)
+    }
+}
+
+impl ProviderTokenStatusLegs for ScriptedStatusLegs {
+    fn read_token_status<'call>(
+        &'call self,
+        _provider_account_id: &'call ProviderAccountId,
+        _folders: &'call ProviderAccountFolders,
+        _token: &'call SecretString,
+    ) -> BoxFuture<'call, Result<Option<ProviderAuthMode>, DriverError>> {
+        *lock(&self.calls) += 1;
+        let answer = *lock(&self.answer);
+        match answer {
+            StatusAnswer::Accepts(mode) => async move { Ok(Some(mode)) }.boxed(),
+            StatusAnswer::Refuses => async { Ok(None) }.boxed(),
+            StatusAnswer::NeverAnswers => {
+                self.stalled.notify_one();
+                futures::future::pending().boxed()
+            }
+        }
+    }
+
+    fn hand_resupplied_token<'call>(
+        &'call self,
+        provider_account_id: &'call ProviderAccountId,
+        _folders: &'call ProviderAccountFolders,
+        token: &'call SecretString,
+    ) -> BoxFuture<'call, Result<(), DriverError>> {
+        async move {
+            let account = self
+                .registry
+                .read(provider_account_id.clone())
+                .await
+                .expect("the account is registered");
+            let sealed = sealed_value(self.keychain.inner(), provider_account_id).await;
+            lock(&self.hands).push(SeenHand {
+                account_id: provider_account_id.clone(),
+                token: token.expose_secret().to_owned(),
+                sealed,
+                generation: account.credential_generation.get(),
+            });
+            if *lock(&self.is_hand_failing) {
+                return Err(DriverError::Internal("the test fails the hand".into()));
+            }
+            Ok(())
+        }
+        .boxed()
     }
 }
 

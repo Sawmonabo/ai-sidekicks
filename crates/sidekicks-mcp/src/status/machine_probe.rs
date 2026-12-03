@@ -57,15 +57,15 @@ impl McpMachineProbeGate {
     }
 }
 
+/// Waits until the probe `receiver` was handed for has ended.
+pub(crate) async fn wait_for_machine_probe(mut receiver: watch::Receiver<()>) {
+    // Nothing is ever sent, so the wait ends only when the running probe's hold drops the sender.
+    while receiver.changed().await.is_ok() {}
+}
+
 impl Drop for McpMachineProbeHold<'_> {
     fn drop(&mut self) {
         // The sender drops with its entry, which ends every waiter's wait.
         lock(&self.gate.running).remove(&self.provider);
     }
-}
-
-/// Waits until the probe `receiver` was handed for has ended.
-pub(crate) async fn wait_for_machine_probe(mut receiver: watch::Receiver<()>) {
-    // Nothing is ever sent, so the wait ends only when the running probe's hold drops the sender.
-    while receiver.changed().await.is_ok() {}
 }

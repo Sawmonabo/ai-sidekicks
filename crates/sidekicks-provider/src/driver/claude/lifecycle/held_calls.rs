@@ -54,6 +54,14 @@ use crate::port::tool_server_route::ToolServerConversation;
 /// rest, from the moment the resumed process is up to the last answer.
 pub(super) const HELD_TASK_STOP_BOUND: Duration = Duration::from_secs(2);
 
+/// The held background tasks of an undo's cut turns whose stop Claude Code refused or did not
+/// answer within the bound, so their calls stay open and the undo does not go on.
+#[derive(Debug, thiserror::Error)]
+#[error("Claude Code did not take the stop of background task {}", .task_ids.join(", "))]
+struct HeldTasksNotStopped {
+    task_ids: Vec<String>,
+}
+
 /// Sends Claude Code's `stop_task` for each of `task_ids` on `channel`, all at once, and waits for
 /// their answers; the caller bounds the wait, and dropping it withdraws the stops still waiting. A
 /// refused or failed stop is logged.
@@ -83,14 +91,6 @@ async fn stop_held_task(channel: &dyn ClaudeProcessChannel, task_id: String) -> 
             false
         }
     }
-}
-
-/// The held background tasks of an undo's cut turns whose stop Claude Code refused or did not
-/// answer within the bound, so their calls stay open and the undo does not go on.
-#[derive(Debug, thiserror::Error)]
-#[error("Claude Code did not take the stop of background task {}", .task_ids.join(", "))]
-struct HeldTasksNotStopped {
-    task_ids: Vec<String>,
 }
 
 impl ClaudeDriver {

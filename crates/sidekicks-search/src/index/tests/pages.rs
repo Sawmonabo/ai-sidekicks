@@ -17,55 +17,6 @@ use super::support::{
 const SESSION: u64 = 1;
 const ROW_KEY: u64 = 4;
 
-// Rows of other sessions holding the query's words, so N, each phrase's n and the average length
-// are ones a miscount would change.
-fn other_rows() -> Vec<IndexRow> {
-    vec![
-        event(8, 2, "words before deploy"),
-        event(12, 2, "alpha and beta apart"),
-        event(16, 3, "rollback words words"),
-        event(20, 3, "beta words"),
-    ]
-}
-
-// The row at `ROW_KEY` as its documents, its pages in order.
-fn long_row(pages: &[&str]) -> Vec<LongRowDocument> {
-    let mut long_row = LongRowDocuments::new(ROW_KEY, IndexRowKind::Event, SESSION);
-    let mut documents = Vec::new();
-    for page in pages {
-        long_row.add_page(page, &mut |document| documents.push(document));
-    }
-    long_row.finish(&mut |document| documents.push(document));
-    documents
-}
-
-// The sessions `words` ranks and each one's hit rows, through a held search as the daemon reads it.
-fn search(index: &SearchIndex, words: &SearchQuery) -> (Vec<u64>, Vec<Vec<u64>>) {
-    let mut search = index
-        .open_search(Vec::new(), FIRST_RANKED_SESSIONS, Some(words))
-        .expect("the search opens");
-    let sessions = search.sessions_at(0, 10).expect("the sessions rank");
-    let hits = search.hits_of(&sessions).expect("the hits read");
-    (sessions, hits)
-}
-
-// Every matching row's score by key, as the collector scores it; none when a word matches no row.
-fn scores(index: &SearchIndex, words: &SearchQuery) -> Vec<(u64, u64)> {
-    let version = index.current_version();
-    let Some(prepared) =
-        PreparedQuery::prepare(&version, query_phrases(words)).expect("the query prepares")
-    else {
-        return Vec::new();
-    };
-    let mut scores: Vec<(u64, u64)> = row_scores(&version, &prepared)
-        .expect("the rows score")
-        .into_iter()
-        .map(|(key, score)| (key, score.to_bits()))
-        .collect();
-    scores.sort_unstable();
-    scores
-}
-
 // A row is visible only after its last document commits, and a replacement removes all its pages.
 #[test]
 fn a_paged_row_searches_as_one_row_then_leaves_no_old_pages() {
@@ -161,4 +112,53 @@ fn a_page_ends_before_the_word_it_would_cut() {
     assert_eq!(find_page_end("one two thr"), "one two ".len());
     assert_eq!(find_page_end("one two "), "one two ".len());
     assert_eq!(find_page_end("unbroken"), "unbroken".len());
+}
+
+// Rows of other sessions holding the query's words, so N, each phrase's n and the average length
+// are ones a miscount would change.
+fn other_rows() -> Vec<IndexRow> {
+    vec![
+        event(8, 2, "words before deploy"),
+        event(12, 2, "alpha and beta apart"),
+        event(16, 3, "rollback words words"),
+        event(20, 3, "beta words"),
+    ]
+}
+
+// The row at `ROW_KEY` as its documents, its pages in order.
+fn long_row(pages: &[&str]) -> Vec<LongRowDocument> {
+    let mut long_row = LongRowDocuments::new(ROW_KEY, IndexRowKind::Event, SESSION);
+    let mut documents = Vec::new();
+    for page in pages {
+        long_row.add_page(page, &mut |document| documents.push(document));
+    }
+    long_row.finish(&mut |document| documents.push(document));
+    documents
+}
+
+// The sessions `words` ranks and each one's hit rows, through a held search as the daemon reads it.
+fn search(index: &SearchIndex, words: &SearchQuery) -> (Vec<u64>, Vec<Vec<u64>>) {
+    let mut search = index
+        .open_search(Vec::new(), FIRST_RANKED_SESSIONS, Some(words))
+        .expect("the search opens");
+    let sessions = search.sessions_at(0, 10).expect("the sessions rank");
+    let hits = search.hits_of(&sessions).expect("the hits read");
+    (sessions, hits)
+}
+
+// Every matching row's score by key, as the collector scores it; none when a word matches no row.
+fn scores(index: &SearchIndex, words: &SearchQuery) -> Vec<(u64, u64)> {
+    let version = index.current_version();
+    let Some(prepared) =
+        PreparedQuery::prepare(&version, query_phrases(words)).expect("the query prepares")
+    else {
+        return Vec::new();
+    };
+    let mut scores: Vec<(u64, u64)> = row_scores(&version, &prepared)
+        .expect("the rows score")
+        .into_iter()
+        .map(|(key, score)| (key, score.to_bits()))
+        .collect();
+    scores.sort_unstable();
+    scores
 }

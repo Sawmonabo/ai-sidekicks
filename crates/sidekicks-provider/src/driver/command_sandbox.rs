@@ -19,15 +19,6 @@ pub(crate) struct CommandSandboxNeeds {
     pub(crate) service_readiness: bool,
 }
 
-impl CommandSandboxNeeds {
-    /// A sandbox that needs nothing the computer can lack.
-    pub(crate) const NOTHING: Self = Self {
-        programs: &[],
-        user_namespace: false,
-        service_readiness: false,
-    };
-}
-
 /// Whether a provider's command sandbox runs on the running system, as the computer's facts tell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CommandSandboxAvailability {
@@ -49,6 +40,15 @@ pub(crate) enum MissingSandboxPrerequisite {
     Program(&'static str),
     /// A user namespace, which the computer refuses this person.
     UserNamespace,
+}
+
+impl CommandSandboxNeeds {
+    /// A sandbox that needs nothing the computer can lack.
+    pub(crate) const NOTHING: Self = Self {
+        programs: &[],
+        user_namespace: false,
+        service_readiness: false,
+    };
 }
 
 impl ProviderDescriptor {

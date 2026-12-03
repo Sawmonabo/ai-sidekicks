@@ -43,148 +43,6 @@ const TAIL_MAX_BYTES: usize = 255 - (SHORT_ID_LENGTH + 1);
 /// from its first message, and a worktree tail cut from its title, which is shaped to ASCII first.
 pub const DERIVED_NAME_MAX_CODE_POINTS: usize = 40;
 
-/// The daemon's worktrees folder in the data folder inside `home_folder`, holding one folder per
-/// project.
-pub fn worktrees_folder(home_folder: &Path) -> PathBuf {
-    home_folder
-        .join(DAEMON_DATA_FOLDER_NAME)
-        .join(WORKTREES_FOLDER_NAME)
-}
-
-/// The last 8 hex characters of an id, hyphens stripped and lowercased: a v7 id's random tail.
-pub(crate) fn short_id_of(identifier: &str) -> String {
-    let hex: Vec<char> = identifier
-        .chars()
-        .filter(|character| *character != '-')
-        .collect();
-    hex[hex.len().saturating_sub(SHORT_ID_LENGTH)..]
-        .iter()
-        .collect::<String>()
-        .to_lowercase()
-}
-
-/// Git's taken-branch line in a failed branch creation's `stderr`, printed under `LC_ALL=C`: its
-/// last `fatal: ` line whole when it says a branch of that name exists, or that one exists the new
-/// branch would hold or sit inside, with or without the files backend's lock clause. `None` for any
-/// other failure.
-pub(crate) fn read_taken_branch_line(stderr: &str) -> Option<&str> {
-    let line = last_fatal_line(stderr)?;
-    let words = strip_lock_clause(line.strip_prefix(GIT_FATAL_PREFIX)?);
-    let is_named_branch = words
-        .strip_prefix("a branch named '")
-        .is_some_and(|rest| rest.ends_with("' already exists"));
-    let is_nested_branch = words.strip_prefix("'refs/heads/").is_some_and(|rest| {
-        rest.split_once("' exists; cannot create 'refs/heads/")
-            .is_some_and(|(_held, created)| created.ends_with('\''))
-    });
-    (is_named_branch || is_nested_branch).then_some(line)
-}
-
-/// Git's line refusing `worktree add` at `folder` because something already stands there, printed
-/// under `LC_ALL=C` with the folder quoted as given: its last `fatal: ` line whole. `None` for any
-/// other failure, a taken branch's `already exists` line among them.
-pub(crate) fn read_taken_folder_line<'a>(stderr: &'a str, folder: &Path) -> Option<&'a str> {
-    let line = last_fatal_line(stderr)?;
-    let taken_words = format!("'{}' already exists", folder.display());
-    (line.strip_prefix(GIT_FATAL_PREFIX)? == taken_words).then_some(line)
-}
-
-// A tail shaped as typed: lowercased, every character outside `a-z 0-9 . _ -` turned into a
-// hyphen, and any leading `.`, `_` or `-` dropped, so it is empty or starts with a letter or digit.
-fn shape_typed_tail(typed: &str) -> String {
-    let shaped: String = typed
-        .to_lowercase()
-        .chars()
-        .map(|character| match character {
-            'a'..='z' | '0'..='9' | '.' | '_' | '-' => character,
-            _ => '-',
-        })
-        .collect();
-    shaped.trim_start_matches(['.', '_', '-']).to_owned()
-}
-
-// Trailing `-`, `.` and `.lock`, which git refuses at a name's end, trimmed until none is left.
-fn trim_tail_end(tail: &str) -> &str {
-    let mut trimmed = tail;
-    loop {
-        let next = trimmed.trim_end_matches(['-', '.']);
-        let next = next.strip_suffix(".lock").unwrap_or(next);
-        if next.len() == trimmed.len() {
-            return trimmed;
-        }
-        trimmed = next;
-    }
-}
-
-// Cut at the last hyphen within `max_len`; a single word longer than that is cut at `max_len`.
-fn cut_at_word_break(tail: &str, max_len: usize) -> &str {
-    if tail.len() <= max_len {
-        return tail;
-    }
-    let clipped = &tail[..tail.floor_char_boundary(max_len)];
-    if tail[clipped.len()..].starts_with('-') {
-        return clipped;
-    }
-    match clipped.rfind('-') {
-        Some(last_break) if last_break > 0 => &clipped[..last_break],
-        Some(_) | None => clipped,
-    }
-}
-
-// A tail with its collision suffix, the tail cut first so both fit the folder name's bound.
-fn with_suffix(tail: &str, suffix: &str) -> String {
-    let tail_max_len = TAIL_MAX_BYTES - suffix.len();
-    if tail.len() <= tail_max_len {
-        return format!("{tail}{suffix}");
-    }
-    format!(
-        "{}{suffix}",
-        trim_tail_end(cut_at_word_break(tail, tail_max_len))
-    )
-}
-
-// Runs of `-` and of `.` each folded into one.
-fn collapse_repeats(tail: &str) -> String {
-    let mut collapsed = String::with_capacity(tail.len());
-    for character in tail.chars() {
-        let is_repeat = matches!(character, '-' | '.') && collapsed.ends_with(character);
-        if !is_repeat {
-            collapsed.push(character);
-        }
-    }
-    collapsed
-}
-
-/// The tail a session's title words suggest, as the naming sources read them: shaped as typed,
-/// repeated `-` and `.` collapsed, a trailing `-`, `.` or `.lock` trimmed, and cut at a word break
-/// within [`DERIVED_NAME_MAX_CODE_POINTS`]. Empty when no usable words remain.
-pub(crate) fn suggest_tail_for(title_words: &str) -> String {
-    let collapsed = collapse_repeats(&shape_typed_tail(title_words));
-    trim_tail_end(cut_at_word_break(
-        trim_tail_end(&collapsed),
-        DERIVED_NAME_MAX_CODE_POINTS,
-    ))
-    .to_owned()
-}
-
-/// The tail a run's tree takes when no title gives one: `run-<run-short-id>`. Fails with
-/// `worktree.createFailed` (`BranchNameUnderivable`) when there is no run either.
-pub(crate) fn derive_run_tail(
-    title_tail: &str,
-    run_id: Option<&str>,
-) -> Result<String, WorktreeRefusal> {
-    if !title_tail.is_empty() {
-        return Ok(title_tail.to_owned());
-    }
-    match run_id.filter(|run_id| !run_id.is_empty()) {
-        Some(run_id) => Ok(format!("run-{}", short_id_of(run_id))),
-        None => Err(WorktreeRefusal::CreateFailed {
-            reason: WorktreeCreateFailureReason::BranchNameUnderivable,
-            source: None,
-        }),
-    }
-}
-
 /// A project's naming facts: its slug, fixed at attach, and its own branch pattern if set.
 #[derive(Clone, Debug)]
 pub struct WorktreeProjectNaming {
@@ -263,6 +121,57 @@ pub(crate) struct WorktreeNamePlan {
     base: WorktreeNameBase,
     branch: PlannedBranch,
     folder_tail: String,
+}
+
+/// Builds name plans from the project's and the machine's patterns.
+#[derive(Clone)]
+pub struct WorktreeNaming {
+    worktrees_folder: PathBuf,
+    sources: Arc<dyn WorktreeNamingSources>,
+}
+
+impl WorktreeNaming {
+    /// Naming under the daemon's `worktrees_folder`, reading what other owners keep from `sources`.
+    pub fn new(worktrees_folder: PathBuf, sources: Arc<dyn WorktreeNamingSources>) -> Self {
+        Self {
+            worktrees_folder,
+            sources,
+        }
+    }
+
+    /// The base every plan for a tree of `session_id` on the project of `repo_mount_id` starts
+    /// from. Fails when the project's naming or the machine's pattern cannot be read.
+    pub(crate) async fn base_for(
+        &self,
+        repo_mount_id: &RepoMountId,
+        session_id: &SessionId,
+    ) -> Result<WorktreeNameBase, WorktreeNamingError> {
+        let project = self.sources.read_project_naming(repo_mount_id).await?;
+        let pattern = match project.branch_pattern {
+            Some(pattern) => pattern,
+            None => self.sources.read_machine_branch_pattern().await?,
+        };
+        Ok(WorktreeNameBase {
+            pattern,
+            session_short_id: short_id_of(session_id.text().as_str()),
+            project_folder: self.worktrees_folder.join(project.slug),
+        })
+    }
+
+    /// The tail `session_id`'s title words suggest, shaped by [`suggest_tail_for`]; the words are
+    /// those of `fallback_message` when the session has neither a name nor a first message yet.
+    /// Empty when no usable words remain. Fails when the session is unknown or its read fails.
+    pub(crate) async fn read_suggested_tail(
+        &self,
+        session_id: &SessionId,
+        fallback_message: Option<&str>,
+    ) -> Result<String, WorktreeNamingError> {
+        let title_words = self
+            .sources
+            .read_session_title_words(session_id, fallback_message)
+            .await?;
+        Ok(suggest_tail_for(&title_words))
+    }
 }
 
 impl WorktreeNamePlan {
@@ -356,22 +265,80 @@ impl WorktreeNamePlan {
     }
 }
 
-// The pattern's text before and after `{title}`, each with `{session}` filled in.
-fn split_pattern(pattern: &BranchNamePattern, session_short_id: &str) -> (String, String) {
-    let (before, after) = pattern
-        .as_str()
-        .split_once(BRANCH_NAME_TITLE_PLACEHOLDER)
-        .expect("a saved branch-name pattern holds {title} once");
-    let fill = |part: &str| {
-        fill_branch_name_pattern(
-            part,
-            BranchNamePatternValues {
-                title: "",
-                session: session_short_id,
-            },
-        )
-    };
-    (fill(before), fill(after))
+/// The daemon's worktrees folder in the data folder inside `home_folder`, holding one folder per
+/// project.
+pub fn worktrees_folder(home_folder: &Path) -> PathBuf {
+    home_folder
+        .join(DAEMON_DATA_FOLDER_NAME)
+        .join(WORKTREES_FOLDER_NAME)
+}
+
+/// The last 8 hex characters of an id, hyphens stripped and lowercased: a v7 id's random tail.
+pub(crate) fn short_id_of(identifier: &str) -> String {
+    let hex: Vec<char> = identifier
+        .chars()
+        .filter(|character| *character != '-')
+        .collect();
+    hex[hex.len().saturating_sub(SHORT_ID_LENGTH)..]
+        .iter()
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// Git's taken-branch line in a failed branch creation's `stderr`, printed under `LC_ALL=C`: its
+/// last `fatal: ` line whole when it says a branch of that name exists, or that one exists the new
+/// branch would hold or sit inside, with or without the files backend's lock clause. `None` for any
+/// other failure.
+pub(crate) fn read_taken_branch_line(stderr: &str) -> Option<&str> {
+    let line = last_fatal_line(stderr)?;
+    let words = strip_lock_clause(line.strip_prefix(GIT_FATAL_PREFIX)?);
+    let is_named_branch = words
+        .strip_prefix("a branch named '")
+        .is_some_and(|rest| rest.ends_with("' already exists"));
+    let is_nested_branch = words.strip_prefix("'refs/heads/").is_some_and(|rest| {
+        rest.split_once("' exists; cannot create 'refs/heads/")
+            .is_some_and(|(_held, created)| created.ends_with('\''))
+    });
+    (is_named_branch || is_nested_branch).then_some(line)
+}
+
+/// Git's line refusing `worktree add` at `folder` because something already stands there, printed
+/// under `LC_ALL=C` with the folder quoted as given: its last `fatal: ` line whole. `None` for any
+/// other failure, a taken branch's `already exists` line among them.
+pub(crate) fn read_taken_folder_line<'a>(stderr: &'a str, folder: &Path) -> Option<&'a str> {
+    let line = last_fatal_line(stderr)?;
+    let taken_words = format!("'{}' already exists", folder.display());
+    (line.strip_prefix(GIT_FATAL_PREFIX)? == taken_words).then_some(line)
+}
+
+/// The tail a session's title words suggest, as the naming sources read them: shaped as typed,
+/// repeated `-` and `.` collapsed, a trailing `-`, `.` or `.lock` trimmed, and cut at a word break
+/// within [`DERIVED_NAME_MAX_CODE_POINTS`]. Empty when no usable words remain.
+pub(crate) fn suggest_tail_for(title_words: &str) -> String {
+    let collapsed = collapse_repeats(&shape_typed_tail(title_words));
+    trim_tail_end(cut_at_word_break(
+        trim_tail_end(&collapsed),
+        DERIVED_NAME_MAX_CODE_POINTS,
+    ))
+    .to_owned()
+}
+
+/// The tail a run's tree takes when no title gives one: `run-<run-short-id>`. Fails with
+/// `worktree.createFailed` (`BranchNameUnderivable`) when there is no run either.
+pub(crate) fn derive_run_tail(
+    title_tail: &str,
+    run_id: Option<&str>,
+) -> Result<String, WorktreeRefusal> {
+    if !title_tail.is_empty() {
+        return Ok(title_tail.to_owned());
+    }
+    match run_id.filter(|run_id| !run_id.is_empty()) {
+        Some(run_id) => Ok(format!("run-{}", short_id_of(run_id))),
+        None => Err(WorktreeRefusal::CreateFailed {
+            reason: WorktreeCreateFailureReason::BranchNameUnderivable,
+            source: None,
+        }),
+    }
 }
 
 /// Whether `folder` is `<worktrees_folder>/<project slug>/<name>`, the only shape a name plan
@@ -393,53 +360,86 @@ pub(crate) fn is_named_worktree_folder(worktrees_folder: &Path, folder: &Path) -
         })
 }
 
-/// Builds name plans from the project's and the machine's patterns.
-#[derive(Clone)]
-pub struct WorktreeNaming {
-    worktrees_folder: PathBuf,
-    sources: Arc<dyn WorktreeNamingSources>,
+// A tail shaped as typed: lowercased, every character outside `a-z 0-9 . _ -` turned into a
+// hyphen, and any leading `.`, `_` or `-` dropped, so it is empty or starts with a letter or digit.
+fn shape_typed_tail(typed: &str) -> String {
+    let shaped: String = typed
+        .to_lowercase()
+        .chars()
+        .map(|character| match character {
+            'a'..='z' | '0'..='9' | '.' | '_' | '-' => character,
+            _ => '-',
+        })
+        .collect();
+    shaped.trim_start_matches(['.', '_', '-']).to_owned()
 }
 
-impl WorktreeNaming {
-    /// Naming under the daemon's `worktrees_folder`, reading what other owners keep from `sources`.
-    pub fn new(worktrees_folder: PathBuf, sources: Arc<dyn WorktreeNamingSources>) -> Self {
-        Self {
-            worktrees_folder,
-            sources,
+// Trailing `-`, `.` and `.lock`, which git refuses at a name's end, trimmed until none is left.
+fn trim_tail_end(tail: &str) -> &str {
+    let mut trimmed = tail;
+    loop {
+        let next = trimmed.trim_end_matches(['-', '.']);
+        let next = next.strip_suffix(".lock").unwrap_or(next);
+        if next.len() == trimmed.len() {
+            return trimmed;
+        }
+        trimmed = next;
+    }
+}
+
+// Cut at the last hyphen within `max_len`; a single word longer than that is cut at `max_len`.
+fn cut_at_word_break(tail: &str, max_len: usize) -> &str {
+    if tail.len() <= max_len {
+        return tail;
+    }
+    let clipped = &tail[..tail.floor_char_boundary(max_len)];
+    if tail[clipped.len()..].starts_with('-') {
+        return clipped;
+    }
+    match clipped.rfind('-') {
+        Some(last_break) if last_break > 0 => &clipped[..last_break],
+        Some(_) | None => clipped,
+    }
+}
+
+// A tail with its collision suffix, the tail cut first so both fit the folder name's bound.
+fn with_suffix(tail: &str, suffix: &str) -> String {
+    let tail_max_len = TAIL_MAX_BYTES - suffix.len();
+    if tail.len() <= tail_max_len {
+        return format!("{tail}{suffix}");
+    }
+    format!(
+        "{}{suffix}",
+        trim_tail_end(cut_at_word_break(tail, tail_max_len))
+    )
+}
+
+// Runs of `-` and of `.` each folded into one.
+fn collapse_repeats(tail: &str) -> String {
+    let mut collapsed = String::with_capacity(tail.len());
+    for character in tail.chars() {
+        let is_repeat = matches!(character, '-' | '.') && collapsed.ends_with(character);
+        if !is_repeat {
+            collapsed.push(character);
         }
     }
+    collapsed
+}
 
-    /// The base every plan for a tree of `session_id` on the project of `repo_mount_id` starts
-    /// from. Fails when the project's naming or the machine's pattern cannot be read.
-    pub(crate) async fn base_for(
-        &self,
-        repo_mount_id: &RepoMountId,
-        session_id: &SessionId,
-    ) -> Result<WorktreeNameBase, WorktreeNamingError> {
-        let project = self.sources.read_project_naming(repo_mount_id).await?;
-        let pattern = match project.branch_pattern {
-            Some(pattern) => pattern,
-            None => self.sources.read_machine_branch_pattern().await?,
-        };
-        Ok(WorktreeNameBase {
-            pattern,
-            session_short_id: short_id_of(session_id.text().as_str()),
-            project_folder: self.worktrees_folder.join(project.slug),
-        })
-    }
-
-    /// The tail `session_id`'s title words suggest, shaped by [`suggest_tail_for`]; the words are
-    /// those of `fallback_message` when the session has neither a name nor a first message yet.
-    /// Empty when no usable words remain. Fails when the session is unknown or its read fails.
-    pub(crate) async fn read_suggested_tail(
-        &self,
-        session_id: &SessionId,
-        fallback_message: Option<&str>,
-    ) -> Result<String, WorktreeNamingError> {
-        let title_words = self
-            .sources
-            .read_session_title_words(session_id, fallback_message)
-            .await?;
-        Ok(suggest_tail_for(&title_words))
-    }
+// The pattern's text before and after `{title}`, each with `{session}` filled in.
+fn split_pattern(pattern: &BranchNamePattern, session_short_id: &str) -> (String, String) {
+    let (before, after) = pattern
+        .as_str()
+        .split_once(BRANCH_NAME_TITLE_PLACEHOLDER)
+        .expect("a saved branch-name pattern holds {title} once");
+    let fill = |part: &str| {
+        fill_branch_name_pattern(
+            part,
+            BranchNamePatternValues {
+                title: "",
+                session: session_short_id,
+            },
+        )
+    };
+    (fill(before), fill(after))
 }

@@ -4,15 +4,6 @@
 //! failed lead continue, the interrupts' queue and an interrupt's late return to the draft, a plan
 //! message's withdrawal and an undo in the modules below.
 
-mod cancel;
-mod helper_continue;
-mod interrupt;
-mod run_ends;
-mod sends;
-mod starts;
-mod undo;
-mod withdrawal;
-
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -83,6 +74,15 @@ use crate::provider_session::test_opening::{
 };
 use crate::run_token_limit::RunTokenLimitReader;
 use crate::test_items::{Form, insert_form};
+
+mod cancel;
+mod helper_continue;
+mod interrupt;
+mod run_ends;
+mod sends;
+mod starts;
+mod undo;
+mod withdrawal;
 
 /// The statements the tests' read pool prepares, every reader's together.
 const READ_STATEMENT_CAPACITY: usize = 32;

@@ -51,17 +51,6 @@ pub(crate) struct CodexSightedResponse {
     pub(crate) web_searches: Option<u64>,
 }
 
-impl CodexSightedResponse {
-    /// `response`, which an export stated, with its export sighting.
-    pub(crate) fn exported(response: CodexCompletedResponse) -> Self {
-        Self {
-            sighting: response.export_sighting(),
-            response,
-            web_searches: None,
-        }
-    }
-}
-
 /// The driver's charge of the responses no session takes, shared by every launch and session.
 pub(crate) struct CodexSessionlessSpend {
     request_held: Arc<PortRegistration<Arc<dyn RequestHeldListener>>>,
@@ -85,6 +74,17 @@ pub(crate) struct CodexLaunchCharge {
 struct CodexLaunchRegionAndAccounts {
     region: OnceLock<Option<CodexRegionWord>>,
     accounts: CodexAccountTimeline,
+}
+
+impl CodexSightedResponse {
+    /// `response`, which an export stated, with its export sighting.
+    pub(crate) fn exported(response: CodexCompletedResponse) -> Self {
+        Self {
+            sighting: response.export_sighting(),
+            response,
+            web_searches: None,
+        }
+    }
 }
 
 impl CodexLaunchCharge {

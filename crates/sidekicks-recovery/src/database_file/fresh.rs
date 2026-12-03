@@ -36,6 +36,55 @@ use crate::database_file::sqlite_shell::{
 };
 use crate::database_file::store_folder;
 
+// The tables `.recover` puts rows in that it found no table for, matched with `ESCAPE '\'`; the
+// aside copy keeps their bytes.
+const LOST_AND_FOUND_TABLE_PATTERN: &str = r"lost\_and\_found%";
+
+// The stored columns of an event, every one but none SQLite computes, in the append's order.
+const STORED_EVENT_COLUMNS: &str = "id, session_id, sequence, occurred_at, monotonic_ns, category,
+  type, actor, payload, correlation_id, causation_id, version, content_payload, run_id,
+  run_version, turn_number, join_key, joins_sequence, target_run_id, tool_call_id,
+  patch_file_index, patch_text_offset, workflow_run_id";
+
+const SNAPSHOT_COLUMNS: &str = "id, session_id, as_of_sequence, state_blob, created_at";
+
+const CHECKPOINT_COLUMNS: &str =
+    "id, session_id, checkpoint_type, as_of_sequence, state_blob, created_at";
+
+// What every step that writes runs first: foreign keys checked as the daemon's connections check
+// them.
+const WRITING_STEP_PREAMBLE: &str = "PRAGMA foreign_keys = ON;\n";
+
+// What a read of a file's schema fingerprint answers.
+const READ_FINGERPRINT_SQL: &str = "PRAGMA user_version;\n";
+
+// Every table, index, trigger and view but SQLite's own and the recovery's tables of lost rows,
+// by type, name and stored text.
+const SELECT_SCHEMA_OBJECTS_SQL: &str = r"SELECT type, name, sql FROM main.sqlite_schema
+  WHERE name NOT LIKE 'sqlite\_%' ESCAPE '\' AND name NOT LIKE 'lost\_and\_found%' ESCAPE '\'";
+
+// The fresh file's schema objects, then the recovery's tables of lost rows, each row saying which.
+static SELECT_SCHEMA_AND_LOST_TABLES_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r"SELECT 'object' AS kind, type, name, sql FROM ({SELECT_SCHEMA_OBJECTS_SQL})
+UNION ALL
+SELECT 'lost', type, name, NULL FROM main.sqlite_schema
+  WHERE type = 'table' AND name LIKE '{LOST_AND_FOUND_TABLE_PATTERN}' ESCAPE '\';
+"
+    )
+});
+
+// The most new cursors one statement writes.
+const CURSOR_ROWS_PER_STATEMENT: usize = 500;
+
+// What each step is doing, as a failure names it.
+const READING_BACKUP_FINGERPRINT_STEP: &str = "reading the newest backup's schema fingerprint";
+const TAKING_BACKUP_SESSIONS_STEP: &str = "taking sessions from the newest backup";
+const READING_SCHEMA_STEP: &str = "reading the fresh file's schema";
+const LISTING_CURSORLESS_STEP: &str = "listing the sessions the recovery left without a cursor";
+const MARKING_STEP: &str = "dropping the lost rows and marking every session for a rebuild";
+const CHECKING_INTEGRITY_STEP: &str = "checking the fresh file's integrity";
+
 /// The fresh file a repair readies, the backup copy it may take sessions from, and the shell its
 /// steps run in.
 pub struct FreshFilePreparation<'a> {
@@ -97,55 +146,6 @@ pub enum FreshFileError {
     #[error("the recovered file fails its integrity check: {0}")]
     Integrity(String),
 }
-
-// The tables `.recover` puts rows in that it found no table for, matched with `ESCAPE '\'`; the
-// aside copy keeps their bytes.
-const LOST_AND_FOUND_TABLE_PATTERN: &str = r"lost\_and\_found%";
-
-// The stored columns of an event, every one but none SQLite computes, in the append's order.
-const STORED_EVENT_COLUMNS: &str = "id, session_id, sequence, occurred_at, monotonic_ns, category,
-  type, actor, payload, correlation_id, causation_id, version, content_payload, run_id,
-  run_version, turn_number, join_key, joins_sequence, target_run_id, tool_call_id,
-  patch_file_index, patch_text_offset, workflow_run_id";
-
-const SNAPSHOT_COLUMNS: &str = "id, session_id, as_of_sequence, state_blob, created_at";
-
-const CHECKPOINT_COLUMNS: &str =
-    "id, session_id, checkpoint_type, as_of_sequence, state_blob, created_at";
-
-// What every step that writes runs first: foreign keys checked as the daemon's connections check
-// them.
-const WRITING_STEP_PREAMBLE: &str = "PRAGMA foreign_keys = ON;\n";
-
-// What a read of a file's schema fingerprint answers.
-const READ_FINGERPRINT_SQL: &str = "PRAGMA user_version;\n";
-
-// Every table, index, trigger and view but SQLite's own and the recovery's tables of lost rows,
-// by type, name and stored text.
-const SELECT_SCHEMA_OBJECTS_SQL: &str = r"SELECT type, name, sql FROM main.sqlite_schema
-  WHERE name NOT LIKE 'sqlite\_%' ESCAPE '\' AND name NOT LIKE 'lost\_and\_found%' ESCAPE '\'";
-
-// The fresh file's schema objects, then the recovery's tables of lost rows, each row saying which.
-static SELECT_SCHEMA_AND_LOST_TABLES_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        r"SELECT 'object' AS kind, type, name, sql FROM ({SELECT_SCHEMA_OBJECTS_SQL})
-UNION ALL
-SELECT 'lost', type, name, NULL FROM main.sqlite_schema
-  WHERE type = 'table' AND name LIKE '{LOST_AND_FOUND_TABLE_PATTERN}' ESCAPE '\';
-"
-    )
-});
-
-// The most new cursors one statement writes.
-const CURSOR_ROWS_PER_STATEMENT: usize = 500;
-
-// What each step is doing, as a failure names it.
-const READING_BACKUP_FINGERPRINT_STEP: &str = "reading the newest backup's schema fingerprint";
-const TAKING_BACKUP_SESSIONS_STEP: &str = "taking sessions from the newest backup";
-const READING_SCHEMA_STEP: &str = "reading the fresh file's schema";
-const LISTING_CURSORLESS_STEP: &str = "listing the sessions the recovery left without a cursor";
-const MARKING_STEP: &str = "dropping the lost rows and marking every session for a rebuild";
-const CHECKING_INTEGRITY_STEP: &str = "checking the fresh file's integrity";
 
 // One object of a file's schema: its type, name and stored text.
 type SchemaObject = (String, String, Option<String>);

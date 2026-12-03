@@ -26,21 +26,22 @@ enum ExpectedSource {
     KeptAsIs,
 }
 
-fn volume_folder(volume_id: &str) -> VolumeFolder {
-    VolumeFolder {
-        volume_id: VolumeId::from_str(volume_id).expect("a volume id"),
-        folder: FilesystemPath::new(VOLUME_FOLDER.to_owned()).expect("a folder"),
-    }
-}
-
 // Each row of the table of where a run copies a clone root from: the volume folder while it is
 // there, the restored copy where the volume folder is not and a restored copy is, and nowhere
 // otherwise or when the read failed. Killed by an absent volume's copy emptied, by a restored copy
 // passed over, and by a present volume folder passed over.
 #[rstest]
-#[case::present_folder_and_restored(Some(VolumeFolderState::Mounted { is_present: true }), true, ExpectedSource::VolumeFolder)]
+#[case::present_folder_and_restored(
+    Some(VolumeFolderState::Mounted { is_present: true }),
+    true,
+    ExpectedSource::VolumeFolder,
+)]
 #[case::absent_volume_and_restored(Some(VolumeFolderState::Absent), true, ExpectedSource::Place)]
-#[case::missing_folder(Some(VolumeFolderState::Mounted { is_present: false }), false, ExpectedSource::KeptAsIs)]
+#[case::missing_folder(
+    Some(VolumeFolderState::Mounted { is_present: false }),
+    false,
+    ExpectedSource::KeptAsIs,
+)]
 #[case::failed_read_and_restored(None, true, ExpectedSource::KeptAsIs)]
 fn a_clone_root_is_copied_from_where_its_clones_are(
     #[case] state: Option<VolumeFolderState>,
@@ -145,4 +146,11 @@ fn the_roots_hold_each_workflow_runs_capture_folder_and_nothing_else_of_it() {
     )
     .expect("a root");
     assert_eq!(roots, [expected]);
+}
+
+fn volume_folder(volume_id: &str) -> VolumeFolder {
+    VolumeFolder {
+        volume_id: VolumeId::from_str(volume_id).expect("a volume id"),
+        folder: FilesystemPath::new(VOLUME_FOLDER.to_owned()).expect("a folder"),
+    }
 }

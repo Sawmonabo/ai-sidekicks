@@ -13,43 +13,6 @@ use crate::driver::claude::session::scripted::{ScriptedSession, binding_id, sett
 use crate::driver::claude::spawn::environment::claude_config_folder;
 use crate::run::delivery::LateAppendableRow;
 
-// The ending Claude Code saved for the helper's background call `h-export`, its task `h-task`.
-fn helper_saved_ending() -> Value {
-    json!({
-        "toolUseId": "h-export",
-        "status": "completed",
-        "statusMessage": "exported",
-        "serverName": "files",
-        "toolName": "export",
-    })
-}
-
-// The helper `helper` starting, then calling a tool server's tool that runs in the background as
-// the task `h-task`.
-fn hold_a_helper_call(session: &ScriptedSession) {
-    session.frame(&helper_started("helper", "local_agent", "agent-call"));
-    session.frame(&tool_call(
-        "message-h",
-        "h-export",
-        "mcp__files__export",
-        Some("helper"),
-    ));
-    session.frame(&helper_started("h-task", "mcp_task", "h-export"));
-}
-
-// Each trace's call and result, by call.
-fn traced(session: &ScriptedSession) -> Vec<(String, String)> {
-    let mut traced: Vec<_> = session
-        .ports
-        .tool_traces
-        .traces()
-        .into_iter()
-        .map(|trace| (trace.tool_call_id, trace.result.get().to_owned()))
-        .collect();
-    traced.sort();
-    traced
-}
-
 // Fails when a held call's stand-in is not its `backgrounded` row, when its survival is not read
 // from what Claude Code kept before its words, when a process that ends unasked leaves its held
 // calls unsettled or settles them other than by what Claude Code kept, or when a call its saved
@@ -215,4 +178,41 @@ async fn an_unmarked_exit_settles_each_held_call_by_what_claude_code_kept() {
         ],
         "only the calls a saved ending closed are traced"
     );
+}
+
+// The ending Claude Code saved for the helper's background call `h-export`, its task `h-task`.
+fn helper_saved_ending() -> Value {
+    json!({
+        "toolUseId": "h-export",
+        "status": "completed",
+        "statusMessage": "exported",
+        "serverName": "files",
+        "toolName": "export",
+    })
+}
+
+// The helper `helper` starting, then calling a tool server's tool that runs in the background as
+// the task `h-task`.
+fn hold_a_helper_call(session: &ScriptedSession) {
+    session.frame(&helper_started("helper", "local_agent", "agent-call"));
+    session.frame(&tool_call(
+        "message-h",
+        "h-export",
+        "mcp__files__export",
+        Some("helper"),
+    ));
+    session.frame(&helper_started("h-task", "mcp_task", "h-export"));
+}
+
+// Each trace's call and result, by call.
+fn traced(session: &ScriptedSession) -> Vec<(String, String)> {
+    let mut traced: Vec<_> = session
+        .ports
+        .tool_traces
+        .traces()
+        .into_iter()
+        .map(|trace| (trace.tool_call_id, trace.result.get().to_owned()))
+        .collect();
+    traced.sort();
+    traced
 }

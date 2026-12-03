@@ -59,6 +59,27 @@ impl CodexFrameDelivery {
             .await;
     }
 
+    /// Writes a reviewer flag about the event it points at; one whose event was never written gets
+    /// no flag, and that is reported.
+    pub(in crate::driver::codex::delivery) async fn send_review_flag(
+        &self,
+        record: &CodexSessionRecord,
+        flag: CodexReviewFlag,
+    ) {
+        let Some(row) = flag.row() else {
+            report_unattributed(flag.method, flag.turn_id.as_deref());
+            return;
+        };
+        let delivery = InboundDelivery::UnstampedRow {
+            binding: DeliveryBinding {
+                binding_id: flag.run.binding_id.clone(),
+                operation: None,
+            },
+            row,
+        };
+        self.send(record, delivery, flag.method).await;
+    }
+
     async fn deliver_review(
         &self,
         record: &mut CodexSessionRecord,
@@ -101,27 +122,6 @@ impl CodexFrameDelivery {
                 }
             }
         }
-    }
-
-    /// Writes a reviewer flag about the event it points at; one whose event was never written gets
-    /// no flag, and that is reported.
-    pub(in crate::driver::codex::delivery) async fn send_review_flag(
-        &self,
-        record: &CodexSessionRecord,
-        flag: CodexReviewFlag,
-    ) {
-        let Some(row) = flag.row() else {
-            report_unattributed(flag.method, flag.turn_id.as_deref());
-            return;
-        };
-        let delivery = InboundDelivery::UnstampedRow {
-            binding: DeliveryBinding {
-                binding_id: flag.run.binding_id.clone(),
-                operation: None,
-            },
-            row,
-        };
-        self.send(record, delivery, flag.method).await;
     }
 
     // Hands a block to the approval service, reporting a record that could not be read or a

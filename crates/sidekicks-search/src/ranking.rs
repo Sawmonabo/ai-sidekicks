@@ -303,10 +303,6 @@ pub mod exports {
         static BUFFERS: RefCell<Buffers> = RefCell::new(Buffers::default());
     }
 
-    fn length(count: u32) -> usize {
-        usize::try_from(count).expect("a wasm32 usize holds every u32")
-    }
-
     /// Sizes the scratch buffer to `units` UTF-16 units and returns its address, where a call to
     /// `score` reads the candidate then the query, or `score_list` the query.
     #[unsafe(no_mangle)]
@@ -408,6 +404,10 @@ pub mod exports {
             }
             matched
         })
+    }
+
+    fn length(count: u32) -> usize {
+        usize::try_from(count).expect("a wasm32 usize holds every u32")
     }
 }
 

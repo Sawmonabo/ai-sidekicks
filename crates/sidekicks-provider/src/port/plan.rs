@@ -27,11 +27,6 @@ pub struct ProviderPlan {
     pub holds_request: bool,
 }
 
-/// Mints a new plan's id, which its driver sets on the plan before handing it over.
-pub fn mint_plan_id() -> PlanId {
-    PlanId::try_from(mint_uuid_v7()).expect("a minted UUIDv7 is a plan id")
-}
-
 /// A held plan request the provider let go before any verdict.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderPlanHoldEnd {
@@ -60,4 +55,9 @@ pub trait PlanPort: Send + Sync {
         &self,
         hold_end: ProviderPlanHoldEnd,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
+}
+
+/// Mints a new plan's id, which its driver sets on the plan before handing it over.
+pub fn mint_plan_id() -> PlanId {
+    PlanId::try_from(mint_uuid_v7()).expect("a minted UUIDv7 is a plan id")
 }

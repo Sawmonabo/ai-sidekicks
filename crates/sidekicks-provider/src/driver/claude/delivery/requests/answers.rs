@@ -13,7 +13,9 @@ use futures::future::try_join_all;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::approval::RememberedScopeKind;
 use sidekicks_contracts::question::{QuestionAnswer, QuestionPrompt};
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::PathRules;
+use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_workspace::git::GIT_ENTRY_NAME;
 
 use crate::driver::claude::hooks::pause::ClaudeHookAnswer;
@@ -31,8 +33,6 @@ use crate::port::permission_ask::{
 };
 use crate::port::repository_reader::{RepositoryReader, RepositoryReading};
 use crate::port::session_rules::SessionRulePort;
-use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 
 // The input members a file tool names its file or folder by, in the order they are read.
 const CLAUDE_PATH_MEMBERS: [&str; 3] = ["file_path", "notebook_path", "path"];
@@ -66,6 +66,37 @@ pub(crate) struct ClaudeHeldAsk {
     pub(crate) action: ProviderAskAction,
     /// The call's tool-use id, whose command's window a refusal closes.
     pub(crate) tool_use_id: Option<String>,
+}
+
+/// What a made rule is kept with: the session's rules in force, the working folders' repositories,
+/// the home folder of the place the sessions run in and how it spells paths.
+pub(crate) struct ClaudeAnswerRules {
+    /// The approval pipeline's read of the rules in force.
+    pub(crate) session_rules: Arc<PortRegistration<Arc<dyn SessionRulePort>>>,
+    /// The daemon's reads of the working folders' repositories.
+    pub(crate) repositories: Arc<PortRegistration<Arc<dyn RepositoryReader>>>,
+    /// The home folder of the place the sessions run in.
+    pub(crate) home_folder: PathBuf,
+    /// How that place spells and compares paths.
+    pub(crate) path_rules: PathRules,
+}
+
+/// Why a made rule could not be kept.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ClaudeAnswerRuleError {
+    /// The session's rules in force could not be read.
+    #[error("the session's standing rules could not be read")]
+    SessionRulesUnreadable(#[source] Box<dyn Error + Send + Sync>),
+    /// The rule could not be handed to Claude Code or written.
+    #[error(transparent)]
+    Permissions(#[from] ClaudePermissionsError),
+    /// The daemon's repository reads are not registered, so no project rule's file is known.
+    #[error(transparent)]
+    RepositoriesUnregistered(#[from] PortRegistrationError),
+    /// A working folder's repository, or the owner of an entry it is placed by, could not be read,
+    /// so where the project rule's file lies is not known.
+    #[error("a project folder's repository could not be read")]
+    RepositoryUnreadable(#[source] DomainError),
 }
 
 /// Why an ask's answer could not be composed; nothing was written.
@@ -247,37 +278,6 @@ fn with_edited_action(
     };
     input.insert(member.to_owned(), Value::from(edited_action));
     Ok(input)
-}
-
-/// What a made rule is kept with: the session's rules in force, the working folders' repositories,
-/// the home folder of the place the sessions run in and how it spells paths.
-pub(crate) struct ClaudeAnswerRules {
-    /// The approval pipeline's read of the rules in force.
-    pub(crate) session_rules: Arc<PortRegistration<Arc<dyn SessionRulePort>>>,
-    /// The daemon's reads of the working folders' repositories.
-    pub(crate) repositories: Arc<PortRegistration<Arc<dyn RepositoryReader>>>,
-    /// The home folder of the place the sessions run in.
-    pub(crate) home_folder: PathBuf,
-    /// How that place spells and compares paths.
-    pub(crate) path_rules: PathRules,
-}
-
-/// Why a made rule could not be kept.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ClaudeAnswerRuleError {
-    /// The session's rules in force could not be read.
-    #[error("the session's standing rules could not be read")]
-    SessionRulesUnreadable(#[source] Box<dyn Error + Send + Sync>),
-    /// The rule could not be handed to Claude Code or written.
-    #[error(transparent)]
-    Permissions(#[from] ClaudePermissionsError),
-    /// The daemon's repository reads are not registered, so no project rule's file is known.
-    #[error(transparent)]
-    RepositoriesUnregistered(#[from] PortRegistrationError),
-    /// A working folder's repository, or the owner of an entry it is placed by, could not be read,
-    /// so where the project rule's file lies is not known.
-    #[error("a project folder's repository could not be read")]
-    RepositoryUnreadable(#[source] DomainError),
 }
 
 impl ClaudeAnswerRules {

@@ -19,6 +19,18 @@ use sidekicks_std::file::atomic_write::{AtomicWriteError, write_and_flush, write
 use crate::daemon::process::database::DatabaseFileOpenError;
 use crate::daemon::process::start::error::DaemonStartError;
 
+/// The record in the status file of each stop of a running service: each step it waits on as it
+/// starts, then, as the stop returns, why the person's Stop failed or no file. Only a begun stop
+/// writes, so a failed start's release and the erase's steps record no step.
+pub(crate) struct StopRecord {
+    /// Where the status file sits, which a failed start's release also records in.
+    pub(crate) run_folder: DaemonRunFolder,
+    /// This service's own process, which the record names.
+    process: ProcessIdentity,
+    /// When the stop began, on the wall clock; `None` until it begins.
+    stop_started: Option<WireInstant>,
+}
+
 /// Writes `status`, a failed start or a failed stop, to the run folder's status file, replacing it
 /// whole and flushed to disk, readable by the person alone; on Linux the file is sticky, so a
 /// session manager that cleans the runtime folder keeps it. Runs on the blocking pool, whole before
@@ -50,18 +62,6 @@ pub(crate) fn write_stopping(
     let contents = serde_json::to_vec(&ServiceStatusFile::Stopping(stopping.clone()))
         .expect("the status file serializes as JSON");
     write_without_flush(&run_folder.status_path, &contents, RUN_FOLDER_FILE_MODE)
-}
-
-/// The record in the status file of each stop of a running service: each step it waits on as it
-/// starts, then, as the stop returns, why the person's Stop failed or no file. Only a begun stop
-/// writes, so a failed start's release and the erase's steps record no step.
-pub(crate) struct StopRecord {
-    /// Where the status file sits, which a failed start's release also records in.
-    pub(crate) run_folder: DaemonRunFolder,
-    /// This service's own process, which the record names.
-    process: ProcessIdentity,
-    /// When the stop began, on the wall clock; `None` until it begins.
-    stop_started: Option<WireInstant>,
 }
 
 impl StopRecord {

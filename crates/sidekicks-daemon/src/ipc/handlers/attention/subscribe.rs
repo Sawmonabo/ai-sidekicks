@@ -105,10 +105,6 @@ mod tests {
     // Long enough for an aborted follow to be dropped on a loaded machine.
     const WAIT: Duration = Duration::from_secs(10);
 
-    fn device(id: &str) -> DeviceId {
-        DeviceId::new(id.to_owned()).expect("a test device id")
-    }
-
     // Only this machine's own subscription to every entry holds back the windowless start, and only
     // while it is attached. Killed by the device check dropped (both hold, or neither) and by the
     // hold outliving the detach (no start after it).
@@ -190,5 +186,9 @@ mod tests {
         })
         .await
         .expect("the start goes ahead once this machine's subscription detaches");
+    }
+
+    fn device(id: &str) -> DeviceId {
+        DeviceId::new(id.to_owned()).expect("a test device id")
     }
 }

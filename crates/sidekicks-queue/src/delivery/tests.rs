@@ -3,13 +3,6 @@
 //! by behavior: hands, take-backs, the interrupt's end, messages a provider process or a resume
 //! keeps, and the undo's hold.
 
-mod hands;
-mod interrupt_end;
-mod kept_messages;
-mod run_end;
-mod undo_hold;
-mod withdraws;
-
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,6 +50,13 @@ use crate::provider_session::test_opening::{
 };
 use crate::session_lock::QueueSessionLock;
 
+mod hands;
+mod interrupt_end;
+mod kept_messages;
+mod run_end;
+mod undo_hold;
+mod withdraws;
+
 /// The statements the tests' read pool prepares: the delivery's reads and the recorder's.
 const READ_STATEMENT_CAPACITY: usize = 8;
 
@@ -85,34 +85,6 @@ const HANDS_AT_TOOL_BOUNDARY: MessageHanding = MessageHanding {
 struct OpeningStandIn {
     openings: Mutex<HashSet<QueueItemId>>,
     after_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
-
-impl OpeningStandIn {
-    /// Runs `step` at the next read of a waiting message's opening.
-    fn after_next_read(&self, step: impl FnOnce() + Send + 'static) {
-        *self.after_read.lock().expect("the test's step is writable") = Some(Box::new(step));
-    }
-}
-
-impl OpeningMessages for OpeningStandIn {
-    fn is_opening(&self, item: &QueueItemRecord) -> bool {
-        let after_read = self
-            .after_read
-            .lock()
-            .expect("the test's step is readable")
-            .take();
-        if let Some(after_read) = after_read {
-            after_read();
-        }
-        self.openings
-            .lock()
-            .expect("the test's openings are readable")
-            .contains(&item.id)
-    }
-
-    fn take_reserved(&self, _run_id: RunId) -> Option<QueueItemId> {
-        None
-    }
 }
 
 /// A delivery over a session whose lead run runs, bound to the stand-in driver, its provider
@@ -184,6 +156,33 @@ async fn fixture(driver: MockProviderDriver) -> Fixture {
     }
 }
 
+impl OpeningStandIn {
+    /// Runs `step` at the next read of a waiting message's opening.
+    fn after_next_read(&self, step: impl FnOnce() + Send + 'static) {
+        *self.after_read.lock().expect("the test's step is writable") = Some(Box::new(step));
+    }
+}
+
+impl OpeningMessages for OpeningStandIn {
+    fn is_opening(&self, item: &QueueItemRecord) -> bool {
+        let after_read = self
+            .after_read
+            .lock()
+            .expect("the test's step is readable")
+            .take();
+        if let Some(after_read) = after_read {
+            after_read();
+        }
+        self.openings
+            .lock()
+            .expect("the test's openings are readable")
+            .contains(&item.id)
+    }
+
+    fn take_reserved(&self, _run_id: RunId) -> Option<QueueItemId> {
+        None
+    }
+}
 /// A driver answering `handing` for how its provider takes messages.
 fn driver_handing(handing: MessageHanding) -> MockProviderDriver {
     let mut driver = MockProviderDriver::new();

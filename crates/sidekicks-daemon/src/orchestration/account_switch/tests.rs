@@ -114,13 +114,6 @@ enum ScriptedMove {
     Refused,
 }
 
-fn refused_login() -> DriverError {
-    DriverError::from(DomainError::new(
-        "The provider refused the login",
-        RefusalCode::ProviderAccountNotAuthenticated,
-    ))
-}
-
 // Switch legs recording each call, and whether its target was in flight while it ran, and
 // answering each session as scripted once a gate the test set, if any, opens; a session not
 // scripted lands with its first request run.
@@ -208,242 +201,6 @@ struct Fixture {
     switch: Arc<AccountSwitch>,
     move_record: SessionAccountMoveRecord,
     machine_device_id: DeviceId,
-}
-
-// Over a driver whose level list for any account and model leaves out `reviewed`.
-async fn fixture() -> Fixture {
-    fixture_switching_through(None).await
-}
-
-// As `fixture`, the first provider's sessions moved through `switch_legs` where given.
-async fn fixture_switching_through(switch_legs: Option<Arc<dyn ProviderSwitchLegs>>) -> Fixture {
-    let database = TestDatabase::new(schema_parts());
-    let log = open_log(&database, None).await;
-    let data_folder = tempfile::tempdir().expect("the test makes a data folder");
-    let reads = Arc::new(DatabaseReadPool::new(
-        database.path(),
-        READ_STATEMENT_CAPACITY,
-    ));
-    let accounts = Arc::new(ProviderAccountRegistry::new(
-        Arc::clone(&reads),
-        Arc::clone(&log.writer),
-        data_folder.path().to_path_buf(),
-    ));
-    let mut driver = MockProviderDriver::new();
-    driver.expect_list_modes().returning(|_params| {
-        let ask = FreeFormText::new("ask".to_owned()).expect("a mode id");
-        futures::future::ready(Ok(vec![ProviderMode {
-            id: ask.clone(),
-            name: ask,
-        }]))
-        .boxed()
-    });
-    let accounts_in_flight = Arc::new(AccountsInFlight::default());
-    let legs = Arc::new(RecordedSwitchLegs {
-        accounts_in_flight: Arc::clone(&accounts_in_flight),
-        ..RecordedSwitchLegs::default()
-    });
-    let level_moves = Arc::new(RecordedLevelMoves::default());
-    let appender = Arc::new(SessionEventAppender::new(
-        Arc::clone(&log.service),
-        SESSION_EVENT_VERSION.clone(),
-    ));
-    let machine_device_id = actor();
-    let bindings = Arc::new(RuntimeBindingStore::new(
-        Arc::clone(&reads),
-        Arc::clone(&log.writer),
-    ));
-    let switch = Arc::new(AccountSwitch::new(AccountSwitchDeps {
-        accounts: Arc::clone(&accounts),
-        accounts_in_flight: Arc::clone(&accounts_in_flight),
-        account_reader: Arc::new(ProviderAccounts::new(
-            Arc::clone(&reads),
-            Arc::new(NoTokens),
-            accounts.observed_auth_modes(),
-        )),
-        switch_legs: HashMap::from([(
-            first_provider(),
-            switch_legs.unwrap_or_else(|| Arc::clone(&legs) as Arc<dyn ProviderSwitchLegs>),
-        )]),
-        providers: Arc::new(registry_of_first_provider(Arc::new(driver))),
-        level_moves: Arc::clone(&level_moves) as Arc<dyn SessionLevelMoves>,
-        appender,
-        reads: Arc::clone(&reads),
-        read_damaged_from_sequence: Arc::new(|_: &SessionId| None::<i64>),
-    }));
-    let move_record = SessionAccountMoveRecord::new(&switch, machine_device_id.clone());
-    Fixture {
-        database,
-        _log: log,
-        _data_folder: data_folder,
-        accounts,
-        bindings,
-        legs,
-        level_moves,
-        accounts_in_flight,
-        switch,
-        move_record,
-        machine_device_id,
-    }
-}
-
-fn actor() -> DeviceId {
-    DeviceId::new(mint_uuid_v7().to_string()).expect("a minted UUID is a device id")
-}
-
-impl Fixture {
-    // Registers an account of the first provider in `health`; the provider's first is current.
-    async fn register(&self, health: ProviderAccountHealthState) -> ProviderAccountId {
-        let minted = self
-            .accounts
-            .mint(first_provider())
-            .expect("the account mints");
-        self.accounts
-            .admit(
-                &minted,
-                &AccountAdmission {
-                    display_label: None,
-                    billing_mode: BillingMode::Subscription,
-                    health: Some(HealthObservation {
-                        state: ProviderAccountHealthState::Authenticated,
-                        observed_at: WireInstant::now(),
-                    }),
-                    observed_auth_mode: None,
-                },
-            )
-            .await
-            .expect("the account is admitted");
-        let account_id = minted.account_id().clone();
-        if health != ProviderAccountHealthState::Authenticated {
-            self.accounts
-                .record_health(
-                    &account_id,
-                    &HealthObservation {
-                        state: health,
-                        observed_at: WireInstant::now(),
-                    },
-                    HealthObserver::Background,
-                )
-                .await
-                .expect("the reading is stored");
-        }
-        account_id
-    }
-
-    // An active session whose lead runs on `provider`, pinned to `pin` or following the current
-    // account, at `level`, with a binding of a run of its on `runs_on` where `has_run`.
-    async fn session(
-        &self,
-        provider: &str,
-        runs_on: &ProviderAccountId,
-        pin: Option<&ProviderAccountId>,
-        level: PermissionLevel,
-        has_run: bool,
-    ) -> SessionId {
-        let lead = json!({
-            "agentId": mint_uuid_v7().to_string(),
-            "binding": {
-                "providerName": provider,
-                "modelId": "model-1",
-                "effort": null,
-                "providerAccountId": pin.map(ProviderAccountId::as_str),
-            },
-        });
-        self.session_led_by(lead, runs_on, level, has_run).await
-    }
-
-    // An active session whose log names `lead` as its lead, at `level`, with a binding of a run of
-    // its on `runs_on` where `has_run`.
-    async fn session_led_by(
-        &self,
-        lead: Value,
-        runs_on: &ProviderAccountId,
-        level: PermissionLevel,
-        has_run: bool,
-    ) -> SessionId {
-        let session_id =
-            SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
-        let connection = self.database.reader();
-        insert_session_row(&connection, session_id.text().as_str(), None, None);
-        connection
-            .execute(
-                "UPDATE sessions SET permission_level = ?1 WHERE id = ?2",
-                params![<&str>::from(level), session_id.text().as_str()],
-            )
-            .expect("the test sets the level");
-        connection
-            .execute(
-                "INSERT INTO session_events
-                   (id, session_id, sequence, occurred_at, monotonic_ns, category, type, payload)
-                 VALUES (?1, ?2, 0, '2026-11-01T09:00:00.000Z', 0, 'sessionLifecycle',
-                         'session.created', ?3)",
-                params![
-                    mint_uuid_v7().to_string(),
-                    session_id.text().as_str(),
-                    json!({ "mainAgent": lead }).to_string(),
-                ],
-            )
-            .expect("the test creates the session's lead");
-        drop(connection);
-        if has_run {
-            let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-            insert_run(&self.database, session_id, run_id, "running");
-            self.bindings
-                .create(CreateRuntimeBindingInput {
-                    run_id,
-                    ..binding_input(
-                        spawn_config_on(runs_on.clone()),
-                        spawned_build("1.0.0", "/opt/provider/bin"),
-                    )
-                })
-                .await
-                .expect("the run's binding is recorded");
-        }
-        session_id
-    }
-
-    // Each event the switch appended to `session_id`'s log after its creation: its type and
-    // payload, in order.
-    fn appended(&self, session_id: SessionId) -> Vec<(String, Value)> {
-        let connection = self.database.reader();
-        let mut statement = connection
-            .prepare(
-                "SELECT type, payload FROM session_events
-                  WHERE session_id = ?1 AND type != 'session.created' ORDER BY sequence",
-            )
-            .expect("the read prepares");
-        statement
-            .query_map([session_id.text().as_str()], |row| {
-                let payload: String = row.get(1)?;
-                Ok((
-                    row.get(0)?,
-                    serde_json::from_str(&payload).expect("a stored payload is JSON"),
-                ))
-            })
-            .expect("the read runs")
-            .collect::<rusqlite::Result<_>>()
-            .expect("each row reads")
-    }
-
-    async fn current(&self) -> Vec<ProviderAccountId> {
-        self.accounts
-            .list(Some(first_provider()))
-            .await
-            .expect("the accounts list")
-            .into_iter()
-            .filter(|account| account.is_default)
-            .map(|account| account.account_id)
-            .collect()
-    }
-}
-
-fn refusal_code(error: HandlerError) -> RefusalCode {
-    match error {
-        HandlerError::Refused(refusal) => refusal.code,
-        other @ (HandlerError::Internal(_) | HandlerError::Canceled) => {
-            panic!("the switch failed otherwise: {other}")
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -811,4 +568,247 @@ async fn a_switch_holds_its_account_in_flight_until_every_move_has_landed() {
         refusal_code(error),
         RefusalCode::ProviderAccountSignInInFlight
     );
+}
+
+fn refusal_code(error: HandlerError) -> RefusalCode {
+    match error {
+        HandlerError::Refused(refusal) => refusal.code,
+        other @ (HandlerError::Internal(_) | HandlerError::Canceled) => {
+            panic!("the switch failed otherwise: {other}")
+        }
+    }
+}
+
+// Over a driver whose level list for any account and model leaves out `reviewed`.
+async fn fixture() -> Fixture {
+    fixture_switching_through(None).await
+}
+
+// As `fixture`, the first provider's sessions moved through `switch_legs` where given.
+async fn fixture_switching_through(switch_legs: Option<Arc<dyn ProviderSwitchLegs>>) -> Fixture {
+    let database = TestDatabase::new(schema_parts());
+    let log = open_log(&database, None).await;
+    let data_folder = tempfile::tempdir().expect("the test makes a data folder");
+    let reads = Arc::new(DatabaseReadPool::new(
+        database.path(),
+        READ_STATEMENT_CAPACITY,
+    ));
+    let accounts = Arc::new(ProviderAccountRegistry::new(
+        Arc::clone(&reads),
+        Arc::clone(&log.writer),
+        data_folder.path().to_path_buf(),
+    ));
+    let mut driver = MockProviderDriver::new();
+    driver.expect_list_modes().returning(|_params| {
+        let ask = FreeFormText::new("ask".to_owned()).expect("a mode id");
+        futures::future::ready(Ok(vec![ProviderMode {
+            id: ask.clone(),
+            name: ask,
+        }]))
+        .boxed()
+    });
+    let accounts_in_flight = Arc::new(AccountsInFlight::default());
+    let legs = Arc::new(RecordedSwitchLegs {
+        accounts_in_flight: Arc::clone(&accounts_in_flight),
+        ..RecordedSwitchLegs::default()
+    });
+    let level_moves = Arc::new(RecordedLevelMoves::default());
+    let appender = Arc::new(SessionEventAppender::new(
+        Arc::clone(&log.service),
+        SESSION_EVENT_VERSION.clone(),
+    ));
+    let machine_device_id = actor();
+    let bindings = Arc::new(RuntimeBindingStore::new(
+        Arc::clone(&reads),
+        Arc::clone(&log.writer),
+    ));
+    let switch = Arc::new(AccountSwitch::new(AccountSwitchDeps {
+        accounts: Arc::clone(&accounts),
+        accounts_in_flight: Arc::clone(&accounts_in_flight),
+        account_reader: Arc::new(ProviderAccounts::new(
+            Arc::clone(&reads),
+            Arc::new(NoTokens),
+            accounts.observed_auth_modes(),
+        )),
+        switch_legs: HashMap::from([(
+            first_provider(),
+            switch_legs.unwrap_or_else(|| Arc::clone(&legs) as Arc<dyn ProviderSwitchLegs>),
+        )]),
+        providers: Arc::new(registry_of_first_provider(Arc::new(driver))),
+        level_moves: Arc::clone(&level_moves) as Arc<dyn SessionLevelMoves>,
+        appender,
+        reads: Arc::clone(&reads),
+        read_damaged_from_sequence: Arc::new(|_: &SessionId| None::<i64>),
+    }));
+    let move_record = SessionAccountMoveRecord::new(&switch, machine_device_id.clone());
+    Fixture {
+        database,
+        _log: log,
+        _data_folder: data_folder,
+        accounts,
+        bindings,
+        legs,
+        level_moves,
+        accounts_in_flight,
+        switch,
+        move_record,
+        machine_device_id,
+    }
+}
+
+fn actor() -> DeviceId {
+    DeviceId::new(mint_uuid_v7().to_string()).expect("a minted UUID is a device id")
+}
+
+impl Fixture {
+    // Registers an account of the first provider in `health`; the provider's first is current.
+    async fn register(&self, health: ProviderAccountHealthState) -> ProviderAccountId {
+        let minted = self
+            .accounts
+            .mint(first_provider())
+            .expect("the account mints");
+        self.accounts
+            .admit(
+                &minted,
+                &AccountAdmission {
+                    display_label: None,
+                    billing_mode: BillingMode::Subscription,
+                    health: Some(HealthObservation {
+                        state: ProviderAccountHealthState::Authenticated,
+                        observed_at: WireInstant::now(),
+                    }),
+                    observed_auth_mode: None,
+                },
+            )
+            .await
+            .expect("the account is admitted");
+        let account_id = minted.account_id().clone();
+        if health != ProviderAccountHealthState::Authenticated {
+            self.accounts
+                .record_health(
+                    &account_id,
+                    &HealthObservation {
+                        state: health,
+                        observed_at: WireInstant::now(),
+                    },
+                    HealthObserver::Background,
+                )
+                .await
+                .expect("the reading is stored");
+        }
+        account_id
+    }
+
+    // An active session whose lead runs on `provider`, pinned to `pin` or following the current
+    // account, at `level`, with a binding of a run of its on `runs_on` where `has_run`.
+    async fn session(
+        &self,
+        provider: &str,
+        runs_on: &ProviderAccountId,
+        pin: Option<&ProviderAccountId>,
+        level: PermissionLevel,
+        has_run: bool,
+    ) -> SessionId {
+        let lead = json!({
+            "agentId": mint_uuid_v7().to_string(),
+            "binding": {
+                "providerName": provider,
+                "modelId": "model-1",
+                "effort": null,
+                "providerAccountId": pin.map(ProviderAccountId::as_str),
+            },
+        });
+        self.session_led_by(lead, runs_on, level, has_run).await
+    }
+
+    // An active session whose log names `lead` as its lead, at `level`, with a binding of a run of
+    // its on `runs_on` where `has_run`.
+    async fn session_led_by(
+        &self,
+        lead: Value,
+        runs_on: &ProviderAccountId,
+        level: PermissionLevel,
+        has_run: bool,
+    ) -> SessionId {
+        let session_id =
+            SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
+        let connection = self.database.reader();
+        insert_session_row(&connection, session_id.text().as_str(), None, None);
+        connection
+            .execute(
+                "UPDATE sessions SET permission_level = ?1 WHERE id = ?2",
+                params![<&str>::from(level), session_id.text().as_str()],
+            )
+            .expect("the test sets the level");
+        connection
+            .execute(
+                "INSERT INTO session_events
+                   (id, session_id, sequence, occurred_at, monotonic_ns, category, type, payload)
+                 VALUES (?1, ?2, 0, '2026-11-01T09:00:00.000Z', 0, 'sessionLifecycle',
+                         'session.created', ?3)",
+                params![
+                    mint_uuid_v7().to_string(),
+                    session_id.text().as_str(),
+                    json!({ "mainAgent": lead }).to_string(),
+                ],
+            )
+            .expect("the test creates the session's lead");
+        drop(connection);
+        if has_run {
+            let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+            insert_run(&self.database, session_id, run_id, "running");
+            self.bindings
+                .create(CreateRuntimeBindingInput {
+                    run_id,
+                    ..binding_input(
+                        spawn_config_on(runs_on.clone()),
+                        spawned_build("1.0.0", "/opt/provider/bin"),
+                    )
+                })
+                .await
+                .expect("the run's binding is recorded");
+        }
+        session_id
+    }
+
+    // Each event the switch appended to `session_id`'s log after its creation: its type and
+    // payload, in order.
+    fn appended(&self, session_id: SessionId) -> Vec<(String, Value)> {
+        let connection = self.database.reader();
+        let mut statement = connection
+            .prepare(
+                "SELECT type, payload FROM session_events
+                  WHERE session_id = ?1 AND type != 'session.created' ORDER BY sequence",
+            )
+            .expect("the read prepares");
+        statement
+            .query_map([session_id.text().as_str()], |row| {
+                let payload: String = row.get(1)?;
+                Ok((
+                    row.get(0)?,
+                    serde_json::from_str(&payload).expect("a stored payload is JSON"),
+                ))
+            })
+            .expect("the read runs")
+            .collect::<rusqlite::Result<_>>()
+            .expect("each row reads")
+    }
+
+    async fn current(&self) -> Vec<ProviderAccountId> {
+        self.accounts
+            .list(Some(first_provider()))
+            .await
+            .expect("the accounts list")
+            .into_iter()
+            .filter(|account| account.is_default)
+            .map(|account| account.account_id)
+            .collect()
+    }
+}
+
+fn refused_login() -> DriverError {
+    DriverError::from(DomainError::new(
+        "The provider refused the login",
+        RefusalCode::ProviderAccountNotAuthenticated,
+    ))
 }

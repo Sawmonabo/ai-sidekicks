@@ -31,6 +31,181 @@ use crate::engine::ports::kept_payloads::KeptPayloads;
 use crate::kinds::{NodeKind, NodeKindTable, PassThroughExecutor, command_test_kind, test_kind};
 use crate::schema::schema_parts;
 
+/// A shell-line bound far past every command line here.
+pub(super) const SHELL_LINE_LIMIT: usize = 4_096;
+
+/// A save writes its version and clears its workflow's draft as one write; a save refused for a
+/// name another workflow holds, in another letter case, writes no version, keeps the workflow's
+/// name and leaves its draft held, whether the check before the write or the one inside it refuses
+/// it. Mutations: drop the draft's clear from the save; fold no case in either name check; answer
+/// the in-write name check's refusal as a stale version.
+#[tokio::test]
+async fn a_save_clears_its_draft_and_a_refused_name_leaves_nothing() {
+    let database = TestDatabase::new(schema_parts());
+    let (store, drafts, _payloads) = open_stores(&database, SHELL_LINE_LIMIT).await;
+    let nightly = create(&store, "Nightly").await;
+    let weekly = create(&store, "Weekly").await;
+    hold_draft(&drafts, nightly).await;
+    hold_draft(&drafts, weekly).await;
+
+    let saved = store
+        .update(&update(nightly, "Nightly"), &author())
+        .await
+        .expect("the save commits");
+    assert_eq!(saved.version_number.get(), 2);
+    let cleared = drafts.read(Some(nightly)).await.expect("the draft reads");
+    assert_eq!(cleared.draft, None);
+
+    let request = update(weekly, "NIGHTLY");
+    let refusals = [
+        store.update(&request, &author()).await,
+        // The write alone, as when the name is taken after the check before it.
+        store.write_update(&request, &author()).await,
+    ];
+    for refused in refusals {
+        let refused = refused.expect_err("a name another workflow holds is refused");
+        let WorkflowDefinitionStoreError::Refused(DefinitionRefusal::Refused { findings }) =
+            refused
+        else {
+            panic!("the save is refused with findings, not {refused:?}");
+        };
+        assert_eq!(
+            findings,
+            vec![WorkflowDefinitionFinding::NameTaken {
+                node_ids: Vec::new()
+            }]
+        );
+    }
+    let rows = database.reader();
+    assert_eq!(version_count(&rows, weekly), 1);
+    assert_eq!(definition_name(&rows, weekly), "Weekly");
+    let held = drafts.read(Some(weekly)).await.expect("the draft reads");
+    assert!(held.draft.is_some(), "a refused save leaves its draft held");
+}
+
+/// A save refuses a secret named inside an expression, even in a param its kind marks sensitive,
+/// and a plain secret reference in a param its kind does not mark, each once on its node however
+/// many values break it, and writes no workflow. Mutations: drop the param check from the save;
+/// raise one finding per refused value.
+#[rstest]
+#[case::an_expression_in_a_sensitive_param(
+    json!({ "token": "=secret://shared/x", "url": "={{ 'secret://shared/y' }}" }),
+    json!([{ "rule": "secretInExpression", "nodeIds": ["call"] }]),
+)]
+#[case::a_reference_in_a_plain_param(
+    json!({ "token": "secret://shared/x", "url": "secret://shared/x" }),
+    json!([{ "rule": "secretOutsideSensitiveField", "nodeIds": ["call"] }]),
+)]
+#[tokio::test]
+async fn a_save_refuses_a_secret_its_params_cannot_resolve(
+    #[case] params: Value,
+    #[case] expected: Value,
+) {
+    let database = TestDatabase::new(schema_parts());
+    let (store, _drafts, _payloads) = open_stores(&database, SHELL_LINE_LIMIT).await;
+    let mut document = document("Calls", "notes.md");
+    document["nodes"][0] = json!({
+        "id": "call", "kind": "http.call", "kindVersion": 1, "name": "Call",
+        "order": 0, "params": params,
+    });
+    document["edges"][0]["target"] = json!("call");
+
+    let refused = store
+        .create(
+            &WorkflowDefinitionCreateRequest {
+                document: serde_json::from_value(document).expect("the test's document reads"),
+                origin: WorkflowCreateOrigin::FileImport {},
+            },
+            &author(),
+            None,
+        )
+        .await;
+
+    let Err(WorkflowDefinitionStoreError::Refused(DefinitionRefusal::Refused { findings })) =
+        refused
+    else {
+        panic!("the save is refused with findings, not {refused:?}");
+    };
+    assert_eq!(
+        serde_json::to_value(&findings).expect("the findings write as JSON"),
+        expected
+    );
+    let definitions: i64 = database
+        .reader()
+        .query_row("SELECT COUNT(*) FROM workflow_definitions", [], |row| {
+            row.get(0)
+        })
+        .expect("the test counts the workflows");
+    assert_eq!(definitions, 0, "a refused save writes no workflow");
+}
+
+/// A save refuses a tool binding carrying a policy as the request's own read refuses an unknown
+/// member, naming the field at its place in the request, a param id holding a dot as one step, and
+/// writes no workflow; the binding without it saves. Mutations: let a binding no finding names pass
+/// the save; split the check's path at each dot.
+#[rstest]
+#[case::a_reference_only("tool", None)]
+#[case::under_a_dotted_param_id("tool.backup", Some("allow"))]
+#[tokio::test]
+async fn a_save_refuses_a_tool_binding_carrying_a_policy(
+    #[case] param_id: &str,
+    #[case] approval_mode: Option<&str>,
+) {
+    let database = TestDatabase::new(schema_parts());
+    let (store, _drafts, _payloads) = open_stores(&database, SHELL_LINE_LIMIT).await;
+    let mut tool = json!({
+        "binding": { "scope": "user", "provider": "codex", "serverName": "github" },
+        "toolName": "search",
+    });
+    if let Some(approval_mode) = approval_mode {
+        tool["approvalMode"] = json!(approval_mode);
+    }
+    let mut document = document("Calls", "notes.md");
+    document["nodes"][0] = json!({
+        "id": "call", "kind": "http.call", "kindVersion": 1, "name": "Call",
+        "order": 0, "params": { param_id: tool },
+    });
+    document["edges"][0]["target"] = json!("call");
+
+    let saved = store
+        .create(
+            &WorkflowDefinitionCreateRequest {
+                document: serde_json::from_value(document).expect("the test's document reads"),
+                origin: WorkflowCreateOrigin::FileImport {},
+            },
+            &author(),
+            None,
+        )
+        .await;
+
+    if approval_mode.is_none() {
+        assert!(saved.is_ok(), "{saved:?}");
+        return;
+    }
+    let Err(WorkflowDefinitionStoreError::Refused(DefinitionRefusal::Unreadable { issues })) =
+        saved
+    else {
+        panic!("the save is refused as unreadable, not {saved:?}");
+    };
+    let [issue] = issues.as_slice() else {
+        panic!("one field is named: {issues:?}");
+    };
+    assert_eq!(
+        serde_json::to_value(&issue.path).expect("a path writes as JSON"),
+        json!(["document", "nodes", 0, "params", param_id, "approvalMode"])
+    );
+    assert!(
+        issue.message.starts_with("breaks the schema's"),
+        "{issue:?}"
+    );
+    let definitions: i64 = database
+        .reader()
+        .query_row("SELECT COUNT(*) FROM workflow_definitions", [], |row| {
+            row.get(0)
+        })
+        .expect("the test counts the workflows");
+    assert_eq!(definitions, 0, "a refused save writes no workflow");
+}
 /// A document of `name` whose trigger feeds its one node, which the graph check passes.
 fn document(name: &str, path: &str) -> Value {
     json!({
@@ -54,9 +229,6 @@ fn document(name: &str, path: &str) -> Value {
 fn saved_document(name: &str, path: &str) -> WorkflowDocument {
     serde_json::from_value(document(name, path)).expect("the test's document reads")
 }
-
-/// A shell-line bound far past every command line here.
-pub(super) const SHELL_LINE_LIMIT: usize = 4_096;
 
 /// The store and the draft store over one test database holding the workflow tables, the store
 /// reading command lines inside a bound of `shell_line_limit` bytes, knowing two kinds, the
@@ -187,55 +359,6 @@ fn update(definition_id: WorkflowDefinitionId, name: &str) -> WorkflowDefinition
     }
 }
 
-/// A save writes its version and clears its workflow's draft as one write; a save refused for a
-/// name another workflow holds, in another letter case, writes no version, keeps the workflow's
-/// name and leaves its draft held, whether the check before the write or the one inside it refuses
-/// it. Mutations: drop the draft's clear from the save; fold no case in either name check; answer
-/// the in-write name check's refusal as a stale version.
-#[tokio::test]
-async fn a_save_clears_its_draft_and_a_refused_name_leaves_nothing() {
-    let database = TestDatabase::new(schema_parts());
-    let (store, drafts, _payloads) = open_stores(&database, SHELL_LINE_LIMIT).await;
-    let nightly = create(&store, "Nightly").await;
-    let weekly = create(&store, "Weekly").await;
-    hold_draft(&drafts, nightly).await;
-    hold_draft(&drafts, weekly).await;
-
-    let saved = store
-        .update(&update(nightly, "Nightly"), &author())
-        .await
-        .expect("the save commits");
-    assert_eq!(saved.version_number.get(), 2);
-    let cleared = drafts.read(Some(nightly)).await.expect("the draft reads");
-    assert_eq!(cleared.draft, None);
-
-    let request = update(weekly, "NIGHTLY");
-    let refusals = [
-        store.update(&request, &author()).await,
-        // The write alone, as when the name is taken after the check before it.
-        store.write_update(&request, &author()).await,
-    ];
-    for refused in refusals {
-        let refused = refused.expect_err("a name another workflow holds is refused");
-        let WorkflowDefinitionStoreError::Refused(DefinitionRefusal::Refused { findings }) =
-            refused
-        else {
-            panic!("the save is refused with findings, not {refused:?}");
-        };
-        assert_eq!(
-            findings,
-            vec![WorkflowDefinitionFinding::NameTaken {
-                node_ids: Vec::new()
-            }]
-        );
-    }
-    let rows = database.reader();
-    assert_eq!(version_count(&rows, weekly), 1);
-    assert_eq!(definition_name(&rows, weekly), "Weekly");
-    let held = drafts.read(Some(weekly)).await.expect("the draft reads");
-    assert!(held.draft.is_some(), "a refused save leaves its draft held");
-}
-
 fn definition_name(rows: &Connection, definition_id: WorkflowDefinitionId) -> String {
     rows.query_row(
         "SELECT name FROM workflow_definitions WHERE id = ?1",
@@ -243,128 +366,4 @@ fn definition_name(rows: &Connection, definition_id: WorkflowDefinitionId) -> St
         |row| row.get(0),
     )
     .expect("the test reads the workflow")
-}
-
-/// A save refuses a secret named inside an expression, even in a param its kind marks sensitive,
-/// and a plain secret reference in a param its kind does not mark, each once on its node however
-/// many values break it, and writes no workflow. Mutations: drop the param check from the save;
-/// raise one finding per refused value.
-#[rstest]
-#[case::an_expression_in_a_sensitive_param(
-    json!({ "token": "=secret://shared/x", "url": "={{ 'secret://shared/y' }}" }),
-    json!([{ "rule": "secretInExpression", "nodeIds": ["call"] }]),
-)]
-#[case::a_reference_in_a_plain_param(
-    json!({ "token": "secret://shared/x", "url": "secret://shared/x" }),
-    json!([{ "rule": "secretOutsideSensitiveField", "nodeIds": ["call"] }]),
-)]
-#[tokio::test]
-async fn a_save_refuses_a_secret_its_params_cannot_resolve(
-    #[case] params: Value,
-    #[case] expected: Value,
-) {
-    let database = TestDatabase::new(schema_parts());
-    let (store, _drafts, _payloads) = open_stores(&database, SHELL_LINE_LIMIT).await;
-    let mut document = document("Calls", "notes.md");
-    document["nodes"][0] = json!({
-        "id": "call", "kind": "http.call", "kindVersion": 1, "name": "Call",
-        "order": 0, "params": params,
-    });
-    document["edges"][0]["target"] = json!("call");
-
-    let refused = store
-        .create(
-            &WorkflowDefinitionCreateRequest {
-                document: serde_json::from_value(document).expect("the test's document reads"),
-                origin: WorkflowCreateOrigin::FileImport {},
-            },
-            &author(),
-            None,
-        )
-        .await;
-
-    let Err(WorkflowDefinitionStoreError::Refused(DefinitionRefusal::Refused { findings })) =
-        refused
-    else {
-        panic!("the save is refused with findings, not {refused:?}");
-    };
-    assert_eq!(
-        serde_json::to_value(&findings).expect("the findings write as JSON"),
-        expected
-    );
-    let definitions: i64 = database
-        .reader()
-        .query_row("SELECT COUNT(*) FROM workflow_definitions", [], |row| {
-            row.get(0)
-        })
-        .expect("the test counts the workflows");
-    assert_eq!(definitions, 0, "a refused save writes no workflow");
-}
-
-/// A save refuses a tool binding carrying a policy as the request's own read refuses an unknown
-/// member, naming the field at its place in the request, a param id holding a dot as one step, and
-/// writes no workflow; the binding without it saves. Mutations: let a binding no finding names pass
-/// the save; split the check's path at each dot.
-#[rstest]
-#[case::a_reference_only("tool", None)]
-#[case::under_a_dotted_param_id("tool.backup", Some("allow"))]
-#[tokio::test]
-async fn a_save_refuses_a_tool_binding_carrying_a_policy(
-    #[case] param_id: &str,
-    #[case] approval_mode: Option<&str>,
-) {
-    let database = TestDatabase::new(schema_parts());
-    let (store, _drafts, _payloads) = open_stores(&database, SHELL_LINE_LIMIT).await;
-    let mut tool = json!({
-        "binding": { "scope": "user", "provider": "codex", "serverName": "github" },
-        "toolName": "search",
-    });
-    if let Some(approval_mode) = approval_mode {
-        tool["approvalMode"] = json!(approval_mode);
-    }
-    let mut document = document("Calls", "notes.md");
-    document["nodes"][0] = json!({
-        "id": "call", "kind": "http.call", "kindVersion": 1, "name": "Call",
-        "order": 0, "params": { param_id: tool },
-    });
-    document["edges"][0]["target"] = json!("call");
-
-    let saved = store
-        .create(
-            &WorkflowDefinitionCreateRequest {
-                document: serde_json::from_value(document).expect("the test's document reads"),
-                origin: WorkflowCreateOrigin::FileImport {},
-            },
-            &author(),
-            None,
-        )
-        .await;
-
-    if approval_mode.is_none() {
-        assert!(saved.is_ok(), "{saved:?}");
-        return;
-    }
-    let Err(WorkflowDefinitionStoreError::Refused(DefinitionRefusal::Unreadable { issues })) =
-        saved
-    else {
-        panic!("the save is refused as unreadable, not {saved:?}");
-    };
-    let [issue] = issues.as_slice() else {
-        panic!("one field is named: {issues:?}");
-    };
-    assert_eq!(
-        serde_json::to_value(&issue.path).expect("a path writes as JSON"),
-        json!(["document", "nodes", 0, "params", param_id, "approvalMode"])
-    );
-    assert!(
-        issue.message.starts_with("breaks the schema's"),
-        "{issue:?}"
-    );
-    let definitions: i64 = database
-        .reader()
-        .query_row("SELECT COUNT(*) FROM workflow_definitions", [], |row| {
-            row.get(0)
-        })
-        .expect("the test counts the workflows");
-    assert_eq!(definitions, 0, "a refused save writes no workflow");
 }

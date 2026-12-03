@@ -8,53 +8,6 @@ use crate::git::process::test_repository::{commit_empty, git_in, make_test_repos
 use crate::git::process::{GitRunner, test_git_runner};
 use crate::git::worktree::errors::{WorktreeCreateFailureReason, WorktreeRefusal};
 
-// A repository at `<scratch>/app` with `a.txt` and `b.txt` committed on `main`, and a linked tree
-// at `<scratch>/tree` on a new branch `feature` cut from it.
-async fn repository_with_tree(git: &GitRunner, scratch: &Path) {
-    let repository = make_test_repository(git, scratch, "app").await;
-    // The stashes the carry makes are commits too, so none is signed whatever the person's config.
-    git_in(git, &repository, &["config", "commit.gpgSign", "false"]).await;
-    std::fs::write(repository.join("a.txt"), "a\n").expect("a.txt is written");
-    std::fs::write(repository.join("b.txt"), "b\n").expect("b.txt is written");
-    git_in(git, &repository, &["add", "a.txt", "b.txt"]).await;
-    commit_empty(git, &repository, "files").await;
-    let tree = scratch.join("tree");
-    git_in(
-        git,
-        &repository,
-        &[
-            "worktree",
-            "add",
-            "--quiet",
-            "-b",
-            "feature",
-            &tree.to_string_lossy(),
-        ],
-    )
-    .await;
-}
-
-// Staged, unstaged and untracked work in the checkout.
-async fn make_work(git: &GitRunner, repository: &Path) {
-    std::fs::write(repository.join("a.txt"), "a staged\n").expect("a.txt is changed");
-    git_in(git, repository, &["add", "a.txt"]).await;
-    std::fs::write(repository.join("b.txt"), "b unstaged\n").expect("b.txt is changed");
-    std::fs::write(repository.join("c.txt"), "c untracked\n").expect("c.txt is written");
-}
-
-// Each stash's commit, newest first.
-async fn stash_commits(git: &GitRunner, repository: &Path) -> Vec<String> {
-    git_in(git, repository, &["stash", "list", "--format=%H"])
-        .await
-        .lines()
-        .map(str::to_owned)
-        .collect()
-}
-
-fn new_worktree_id() -> WorktreeId {
-    WorktreeId::new(&mint_uuid_v7().to_string()).expect("a minted id is a worktree id")
-}
-
 // Kills: a match by `contains`, `pop` in place of `apply`, `--index` dropped, and a drop by the
 // newest selector rather than the carried commit.
 #[tokio::test]
@@ -143,4 +96,51 @@ async fn a_failed_apply_keeps_the_stash_and_names_how_to_apply_it() {
         recovery.contains(&format!("git stash apply --index {}", kept[0])),
         "the recovery names the kept stash's commit: {recovery}"
     );
+}
+
+// A repository at `<scratch>/app` with `a.txt` and `b.txt` committed on `main`, and a linked tree
+// at `<scratch>/tree` on a new branch `feature` cut from it.
+async fn repository_with_tree(git: &GitRunner, scratch: &Path) {
+    let repository = make_test_repository(git, scratch, "app").await;
+    // The stashes the carry makes are commits too, so none is signed whatever the person's config.
+    git_in(git, &repository, &["config", "commit.gpgSign", "false"]).await;
+    std::fs::write(repository.join("a.txt"), "a\n").expect("a.txt is written");
+    std::fs::write(repository.join("b.txt"), "b\n").expect("b.txt is written");
+    git_in(git, &repository, &["add", "a.txt", "b.txt"]).await;
+    commit_empty(git, &repository, "files").await;
+    let tree = scratch.join("tree");
+    git_in(
+        git,
+        &repository,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "feature",
+            &tree.to_string_lossy(),
+        ],
+    )
+    .await;
+}
+
+// Staged, unstaged and untracked work in the checkout.
+async fn make_work(git: &GitRunner, repository: &Path) {
+    std::fs::write(repository.join("a.txt"), "a staged\n").expect("a.txt is changed");
+    git_in(git, repository, &["add", "a.txt"]).await;
+    std::fs::write(repository.join("b.txt"), "b unstaged\n").expect("b.txt is changed");
+    std::fs::write(repository.join("c.txt"), "c untracked\n").expect("c.txt is written");
+}
+
+// Each stash's commit, newest first.
+async fn stash_commits(git: &GitRunner, repository: &Path) -> Vec<String> {
+    git_in(git, repository, &["stash", "list", "--format=%H"])
+        .await
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn new_worktree_id() -> WorktreeId {
+    WorktreeId::new(&mint_uuid_v7().to_string()).expect("a minted id is a worktree id")
 }

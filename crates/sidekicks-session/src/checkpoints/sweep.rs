@@ -6,8 +6,6 @@
 //! each session due a walk for the copies and clones no row names. A session marked for its purge
 //! is left to the purge.
 
-mod orphans;
-
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -51,6 +49,8 @@ use crate::checkpoints::store::shadows::{
 };
 use crate::checkpoints::sweep::orphans::OrphanWalks;
 use crate::checkpoints::volume_folders::{VolumeFolderRemoval, remove_volume_folder};
+
+mod orphans;
 
 /// How often the sweep runs after its first pass at the daemon's start.
 pub const CHECKPOINT_SWEEP_INTERVAL: Duration = Duration::from_hours(1);

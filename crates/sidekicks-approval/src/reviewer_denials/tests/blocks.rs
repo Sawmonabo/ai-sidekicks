@@ -16,63 +16,6 @@ use crate::reviewer_denials::ReviewerDenialError;
 use crate::service::tests::from_json;
 use crate::store::{InsertedApprovalRequest, insert_request_statement};
 
-impl Fixture {
-    /// Raises one card on the fixture's run, its row written as the approval service writes it.
-    async fn raise_card(&self) {
-        let card = InsertedApprovalRequest {
-            approval_request_id: from_json(json!(mint_uuid_v7())),
-            session_id: self.session_id,
-            holder: ApprovalHolder::Run {
-                run_id: self.run_id,
-            },
-            requested_by: from_json(json!("agent")),
-            category: ApprovalCategory::ToolExecution,
-            scope: from_json(json!("Bash")),
-            resource_descriptor: from_json(json!({
-                "subject": "git push",
-                "standingAllowOffered": true,
-                "projectScopeOffered": false,
-                "editable": true,
-            })),
-            ask_id: None,
-            tool_call_id: None,
-            input_digest: None,
-            created_at: WireInstant::now(),
-        };
-        self.log
-            .writer
-            .write(vec![insert_request_statement(&card)])
-            .await
-            .expect("the test raises the card");
-    }
-
-    /// Each card's state and its whole row, in raise order.
-    fn cards(&self) -> Vec<(String, String)> {
-        self.database
-            .reader()
-            .prepare(
-                "SELECT state, json_array(id, session_id, run_id, requested_by, category, scope,
-                   resource_descriptor, ask_id, state, created_at, updated_at)
-                 FROM approval_requests ORDER BY created_at, id",
-            )
-            .expect("the test's read prepares")
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .expect("the test reads the cards")
-            .collect::<Result<_, _>>()
-            .expect("each card reads")
-    }
-
-    /// How many answers the cards hold.
-    fn answers(&self) -> i64 {
-        self.database
-            .reader()
-            .query_row("SELECT count(*) FROM approval_resolutions", [], |row| {
-                row.get(0)
-            })
-            .expect("the test counts the answers")
-    }
-}
-
 // Two blocks of one call that arrived before its row wait for it, and its commit records both on
 // it, each its own block. Killed by settling one waiter per key, and by a block that does not wait.
 #[tokio::test]
@@ -262,4 +205,61 @@ async fn a_block_leaves_a_raised_card_as_it_was() {
     assert_eq!(raised[0].0, "pending");
     assert_eq!(fixture.cards(), raised);
     assert_eq!(fixture.answers(), 0);
+}
+
+impl Fixture {
+    /// Raises one card on the fixture's run, its row written as the approval service writes it.
+    async fn raise_card(&self) {
+        let card = InsertedApprovalRequest {
+            approval_request_id: from_json(json!(mint_uuid_v7())),
+            session_id: self.session_id,
+            holder: ApprovalHolder::Run {
+                run_id: self.run_id,
+            },
+            requested_by: from_json(json!("agent")),
+            category: ApprovalCategory::ToolExecution,
+            scope: from_json(json!("Bash")),
+            resource_descriptor: from_json(json!({
+                "subject": "git push",
+                "standingAllowOffered": true,
+                "projectScopeOffered": false,
+                "editable": true,
+            })),
+            ask_id: None,
+            tool_call_id: None,
+            input_digest: None,
+            created_at: WireInstant::now(),
+        };
+        self.log
+            .writer
+            .write(vec![insert_request_statement(&card)])
+            .await
+            .expect("the test raises the card");
+    }
+
+    /// Each card's state and its whole row, in raise order.
+    fn cards(&self) -> Vec<(String, String)> {
+        self.database
+            .reader()
+            .prepare(
+                "SELECT state, json_array(id, session_id, run_id, requested_by, category, scope,
+                   resource_descriptor, ask_id, state, created_at, updated_at)
+                 FROM approval_requests ORDER BY created_at, id",
+            )
+            .expect("the test's read prepares")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("the test reads the cards")
+            .collect::<Result<_, _>>()
+            .expect("each card reads")
+    }
+
+    /// How many answers the cards hold.
+    fn answers(&self) -> i64 {
+        self.database
+            .reader()
+            .query_row("SELECT count(*) FROM approval_resolutions", [], |row| {
+                row.get(0)
+            })
+            .expect("the test counts the answers")
+    }
 }

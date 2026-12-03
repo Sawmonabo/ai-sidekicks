@@ -25,72 +25,6 @@ use crate::questions::schema::schema_parts;
 // Past the renewal interval, so a paused clock reaches a renewal before the wait ends.
 const WAIT: Duration = Duration::from_secs(30);
 
-fn name_of(entry: &SessionListEntry) -> Option<&str> {
-    match entry {
-        SessionListEntry::Project(project) => project.name.as_ref().map(FreeFormText::as_str),
-        SessionListEntry::Chat(chat) => chat.name.as_ref().map(FreeFormText::as_str),
-    }
-}
-
-fn rename(connection: &Connection, session_id: SessionId, name: &str) {
-    connection
-        .execute(
-            "UPDATE sessions SET name = ?1 WHERE id = ?2",
-            params![name, session_id.text().as_str()],
-        )
-        .expect("the test renames the session's row");
-}
-
-// An event of the session's log, so its follower names the session.
-async fn append_event(log: &TestLog, session_id: SessionId) {
-    let event = serde_json::from_value(json!({
-        "type": "agent.toolCall.invoked",
-        "payload": {
-            "sessionId": session_id,
-            "runId": mint_uuid_v7().to_string(),
-            "toolName": "Read",
-        },
-    }))
-    .expect("the test writes an agent.toolCall.invoked event");
-    log.service
-        .append(
-            test_envelope(session_id, &event),
-            EventLogAppendOptions::default(),
-        )
-        .await
-        .expect("the event is appended");
-}
-
-async fn next_change(
-    subscriber: &mut SessionListSubscriber,
-    gate: &CreditGate,
-) -> SessionListChange {
-    timeout(WAIT, subscriber.next(gate))
-        .await
-        .expect("a change comes")
-        .expect("the list reads")
-        .expect("the stream goes on")
-}
-
-// The first upsert of `session_id`, passing over every other change.
-async fn upsert_of(
-    subscriber: &mut SessionListSubscriber,
-    gate: &CreditGate,
-    session_id: SessionId,
-) -> SessionListEntry {
-    loop {
-        if let SessionListChange::Upsert { entry, .. } = next_change(subscriber, gate).await {
-            let is_session = match &*entry {
-                SessionListEntry::Project(project) => project.session_id == session_id,
-                SessionListEntry::Chat(chat) => chat.session_id == session_id,
-            };
-            if is_session {
-                return *entry;
-            }
-        }
-    }
-}
-
 // Catches the follower attached only once the list is held, which would miss a change committed
 // while the opening read ran, and a second subscription reading the rows again rather than waiting
 // for the read under way: the held opening serves the session as read, then its newest entry.
@@ -195,6 +129,72 @@ async fn a_slow_subscriber_sends_the_newest_entry_once_and_a_purge_removes_it() 
         }
         other @ (SessionListChange::Page { .. } | SessionListChange::Upsert { .. }) => {
             panic!("a purged session leaves the list, not {other:?}")
+        }
+    }
+}
+
+fn name_of(entry: &SessionListEntry) -> Option<&str> {
+    match entry {
+        SessionListEntry::Project(project) => project.name.as_ref().map(FreeFormText::as_str),
+        SessionListEntry::Chat(chat) => chat.name.as_ref().map(FreeFormText::as_str),
+    }
+}
+
+fn rename(connection: &Connection, session_id: SessionId, name: &str) {
+    connection
+        .execute(
+            "UPDATE sessions SET name = ?1 WHERE id = ?2",
+            params![name, session_id.text().as_str()],
+        )
+        .expect("the test renames the session's row");
+}
+
+// An event of the session's log, so its follower names the session.
+async fn append_event(log: &TestLog, session_id: SessionId) {
+    let event = serde_json::from_value(json!({
+        "type": "agent.toolCall.invoked",
+        "payload": {
+            "sessionId": session_id,
+            "runId": mint_uuid_v7().to_string(),
+            "toolName": "Read",
+        },
+    }))
+    .expect("the test writes an agent.toolCall.invoked event");
+    log.service
+        .append(
+            test_envelope(session_id, &event),
+            EventLogAppendOptions::default(),
+        )
+        .await
+        .expect("the event is appended");
+}
+
+async fn next_change(
+    subscriber: &mut SessionListSubscriber,
+    gate: &CreditGate,
+) -> SessionListChange {
+    timeout(WAIT, subscriber.next(gate))
+        .await
+        .expect("a change comes")
+        .expect("the list reads")
+        .expect("the stream goes on")
+}
+
+// The first upsert of `session_id`, passing over every other change.
+async fn upsert_of(
+    subscriber: &mut SessionListSubscriber,
+    gate: &CreditGate,
+    session_id: SessionId,
+) -> SessionListEntry {
+    loop {
+        if let SessionListChange::Upsert { entry, .. } = next_change(subscriber, gate).await {
+            let is_session = match &*entry {
+                SessionListEntry::Project(project) => project.session_id == session_id,
+                SessionListEntry::Chat(chat) => chat.session_id == session_id,
+            };
+            if is_session {
+                return *entry;
+            }
         }
     }
 }

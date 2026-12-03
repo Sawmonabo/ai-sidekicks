@@ -17,21 +17,6 @@ use crate::method_descriptor::EmptyPayload;
 use crate::schema::push_all_of;
 use crate::typescript::{Definition, TypeScriptModule};
 
-/// Refuses an envelope of any category but `mcpGovernance`.
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "garde passes a check's context by reference"
-)]
-fn is_mcp_governance(envelope: &EventEnvelope, (): &()) -> garde::Result {
-    if envelope.category == EventCategory::McpGovernance {
-        Ok(())
-    } else {
-        Err(garde::Error::new(
-            "an MCP governance event is of the mcpGovernance category",
-        ))
-    }
-}
-
 /// A stored session event of the `mcpGovernance` category: the event envelope, its `category`
 /// held to `mcpGovernance` by its check, and its `type` and `payload` kept as written.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
@@ -95,6 +80,21 @@ pub enum McpSubscribeEmission {
     StatusChanged(McpServerStatusChangedNotice),
     /// A stored governance event.
     GovernanceEvent(#[garde(dive)] McpGovernanceEvent),
+}
+
+/// Refuses an envelope of any category but `mcpGovernance`.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "garde passes a check's context by reference"
+)]
+fn is_mcp_governance(envelope: &EventEnvelope, (): &()) -> garde::Result {
+    if envelope.category == EventCategory::McpGovernance {
+        Ok(())
+    } else {
+        Err(garde::Error::new(
+            "an MCP governance event is of the mcpGovernance category",
+        ))
+    }
 }
 
 methods! {

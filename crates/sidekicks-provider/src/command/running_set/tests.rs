@@ -44,6 +44,18 @@ type Appended = (RuntimeBindingId, AgentCommandEndedPayload, Option<String>);
 /// Endings handed to the test as they are appended.
 struct SentEndings(mpsc::UnboundedSender<Appended>);
 
+/// What a scripted driver was asked, in order, and the refusal its next stop answers.
+#[derive(Default)]
+struct DriverScript {
+    asked: Mutex<Vec<&'static str>>,
+    stop_refusal: Mutex<Option<DriverError>>,
+}
+
+struct Fixture {
+    sets: RunningCommandSets,
+    endings: mpsc::UnboundedReceiver<Appended>,
+}
+
 impl CommandEndingAppender for SentEndings {
     fn append(
         &self,
@@ -56,13 +68,6 @@ impl CommandEndingAppender for SentEndings {
             .expect("the test reads every ending");
         async {}.boxed()
     }
-}
-
-/// What a scripted driver was asked, in order, and the refusal its next stop answers.
-#[derive(Default)]
-struct DriverScript {
-    asked: Mutex<Vec<&'static str>>,
-    stop_refusal: Mutex<Option<DriverError>>,
 }
 
 impl DriverScript {
@@ -103,11 +108,6 @@ fn scripted_driver(script: &Arc<DriverScript>, moved: bool) -> MockProviderDrive
         async { Ok(()) }.boxed()
     });
     driver
-}
-
-struct Fixture {
-    sets: RunningCommandSets,
-    endings: mpsc::UnboundedReceiver<Appended>,
 }
 
 fn binding(id: &str) -> RuntimeBindingId {

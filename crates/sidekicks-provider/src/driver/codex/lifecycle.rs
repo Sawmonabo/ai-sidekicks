@@ -3,19 +3,6 @@
 //! composed once the run engine and the other handles the daemon registers after the drivers are
 //! built, on the first call that needs a session.
 
-pub(super) mod account_move;
-mod controls;
-mod effects;
-pub(super) mod intake;
-pub(crate) mod kept_turns;
-pub(super) mod naming;
-mod runs;
-mod service_events;
-pub(super) mod sessions;
-#[cfg(test)]
-mod tests;
-mod views;
-
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -104,6 +91,17 @@ use crate::process_registry::ProviderProcessRegistry;
 use crate::run::posture::ExecutionPostureService;
 use crate::runtime_binding::writer::RuntimeBindingWriter;
 use crate::spawn_environment::ReservedEnvironmentNames;
+
+pub(super) mod account_move;
+mod controls;
+mod effects;
+pub(super) mod intake;
+pub(crate) mod kept_turns;
+pub(super) mod naming;
+mod runs;
+mod service_events;
+pub(super) mod sessions;
+mod views;
 
 /// The folder under the daemon's data folder that holds each session's helper role files.
 const CODEX_HELPER_ROLES_FOLDER_NAME: &str = "codex-helper-roles";
@@ -409,6 +407,33 @@ impl CodexDriver {
         Ok(parts)
     }
 
+    /// Delivers `delivery` into a session the daemon hosts through the peer delivery, or into a
+    /// conversation a person typed in a terminal on a seat of its own on the terminal service.
+    /// Fails as the driver's pieces cannot be composed and as the delivery fails.
+    pub(crate) async fn deliver_session_message(
+        &self,
+        delivery: SessionMessageDelivery,
+    ) -> Result<SessionMessageSent, DriverError> {
+        match delivery.target.clone() {
+            SessionMessageTarget::Hosted(session_id) => {
+                self.parts()?
+                    .peer_delivery
+                    .deliver(session_id, delivery)
+                    .await
+            }
+            SessionMessageTarget::Terminal(thread_id) => {
+                self.registry
+                    .deliver_session_message_to_terminal(
+                        &thread_id,
+                        delivery,
+                        &self.ports.session_message_readings,
+                        &self.tasks,
+                    )
+                    .await
+            }
+        }
+    }
+
     // Every piece a session shares, over the registered run engine.
     fn compose(&self) -> Result<CodexDriverParts, DriverError> {
         let ports = &self.ports;
@@ -608,33 +633,6 @@ impl CodexDriver {
         })
     }
 
-    /// Delivers `delivery` into a session the daemon hosts through the peer delivery, or into a
-    /// conversation a person typed in a terminal on a seat of its own on the terminal service.
-    /// Fails as the driver's pieces cannot be composed and as the delivery fails.
-    pub(crate) async fn deliver_session_message(
-        &self,
-        delivery: SessionMessageDelivery,
-    ) -> Result<SessionMessageSent, DriverError> {
-        match delivery.target.clone() {
-            SessionMessageTarget::Hosted(session_id) => {
-                self.parts()?
-                    .peer_delivery
-                    .deliver(session_id, delivery)
-                    .await
-            }
-            SessionMessageTarget::Terminal(thread_id) => {
-                self.registry
-                    .deliver_session_message_to_terminal(
-                        &thread_id,
-                        delivery,
-                        &self.ports.session_message_readings,
-                        &self.tasks,
-                    )
-                    .await
-            }
-        }
-    }
-
     /// Hands an opened session to a task of its own, the only reader of its queue, which applies
     /// the frames its opening released first.
     fn spawn_session_task(&self, parts: &Arc<CodexDriverParts>, opened: CodexOpenedSession) {
@@ -693,11 +691,6 @@ impl CodexDriver {
     }
 }
 
-// A failure the caller cannot act on beyond reporting it.
-fn internal(error: impl std::error::Error + Send + Sync + 'static) -> DriverError {
-    DriverError::Internal(Box::new(error))
-}
-
 /// The answerers every hooks entry's dispatch point asks, in order: a model's call to a hook tool
 /// is refused before any other answerer reads it.
 pub(super) fn compose_hook_answerers(
@@ -708,3 +701,11 @@ pub(super) fn compose_hook_answerers(
         Arc::clone(stopped_helpers) as _,
     ]
 }
+
+// A failure the caller cannot act on beyond reporting it.
+fn internal(error: impl std::error::Error + Send + Sync + 'static) -> DriverError {
+    DriverError::Internal(Box::new(error))
+}
+
+#[cfg(test)]
+mod tests;

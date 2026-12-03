@@ -85,6 +85,36 @@ pub(crate) async fn prepare_run_folder(run_folder: &DaemonRunFolder) -> Result<(
     Ok(())
 }
 
+/// Binds the daemon's socket in the prepared run folder through `start_gateway`, then writes
+/// `session_token`, which the gateway's handshake checks, readable by the person alone and
+/// replacing the previous bind's file all at once. Fails with [`RunFolderError::AlreadyRunning`]
+/// when another start bound the socket first; a failed write stops the gateway again.
+pub(crate) async fn bind_socket(
+    start_gateway: impl FnOnce() -> io::Result<LocalGateway>,
+    run_folder: &DaemonRunFolder,
+    session_token: String,
+) -> Result<LocalGateway, RunFolderError> {
+    let gateway = match start_gateway() {
+        Ok(gateway) => gateway,
+        // Another start bound the socket between this start's check of the folder and its bind.
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+            return Err(DaemonAlreadyRunningError {
+                held_place: HeldPlace::Socket(run_folder.socket_path.clone()),
+                source: Some(Box::new(error)),
+            }
+            .into());
+        }
+        Err(error) => return Err(RunFolderError::Bind(error)),
+    };
+    if let Err(error) =
+        write_file_atomically(&run_folder.token_path, session_token, RUN_FOLDER_FILE_MODE).await
+    {
+        gateway.stop().await;
+        return Err(error.into());
+    }
+    Ok(gateway)
+}
+
 // Removes the socket file at `path` when nobody answers on it, `entry` being what stands there.
 async fn clear_left_socket(path: &Path, entry: SocketPathEntry) -> Result<(), RunFolderError> {
     match entry {
@@ -114,36 +144,6 @@ async fn clear_left_socket(path: &Path, entry: SocketPathEntry) -> Result<(), Ru
         }
         Err(error) => Err(RunFolderError::LeftSocket(error)),
     }
-}
-
-/// Binds the daemon's socket in the prepared run folder through `start_gateway`, then writes
-/// `session_token`, which the gateway's handshake checks, readable by the person alone and
-/// replacing the previous bind's file all at once. Fails with [`RunFolderError::AlreadyRunning`]
-/// when another start bound the socket first; a failed write stops the gateway again.
-pub(crate) async fn bind_socket(
-    start_gateway: impl FnOnce() -> io::Result<LocalGateway>,
-    run_folder: &DaemonRunFolder,
-    session_token: String,
-) -> Result<LocalGateway, RunFolderError> {
-    let gateway = match start_gateway() {
-        Ok(gateway) => gateway,
-        // Another start bound the socket between this start's check of the folder and its bind.
-        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
-            return Err(DaemonAlreadyRunningError {
-                held_place: HeldPlace::Socket(run_folder.socket_path.clone()),
-                source: Some(Box::new(error)),
-            }
-            .into());
-        }
-        Err(error) => return Err(RunFolderError::Bind(error)),
-    };
-    if let Err(error) =
-        write_file_atomically(&run_folder.token_path, session_token, RUN_FOLDER_FILE_MODE).await
-    {
-        gateway.stop().await;
-        return Err(error.into());
-    }
-    Ok(gateway)
 }
 
 #[cfg(test)]

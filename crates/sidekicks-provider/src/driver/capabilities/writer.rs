@@ -201,6 +201,10 @@ struct CapabilitySnapshot {
     tools: Vec<ProviderToolMetadata>,
 }
 
+/// No reader of the record, for tests that record no build or read none.
+#[cfg(test)]
+pub(crate) struct NoRecordReaders;
+
 impl DriverCapabilitiesWriter {
     /// A writer reading through `reads` and writing through `writer`, which carries
     /// `record_readers`' statements in each write that records a provider's new build and tells
@@ -601,10 +605,6 @@ pub(crate) async fn test_capabilities_writer(
     );
     DriverCapabilitiesWriter::new(Arc::new(reads), Arc::new(writer), record_readers)
 }
-
-/// No reader of the record, for tests that record no build or read none.
-#[cfg(test)]
-pub(crate) struct NoRecordReaders;
 
 #[cfg(test)]
 impl BuildRecordReaders for NoRecordReaders {

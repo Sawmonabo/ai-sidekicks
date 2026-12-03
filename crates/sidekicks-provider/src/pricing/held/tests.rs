@@ -72,122 +72,11 @@ struct TestPricer {
     priced: Mutex<Vec<(UnpricedUsageKey, UnpricedRequest)>>,
 }
 
-impl RequestPricer for TestPricer {
-    fn needs_sign_in_kind(&self) -> bool {
-        self.needs_sign_in_kind
-    }
-
-    fn prices_key(&self, table: &PriceTable, key: &UnpricedUsageKey) -> bool {
-        key.model_id
-            .as_ref()
-            .is_some_and(|model_id| table.row(model_id.as_str()).is_some())
-    }
-
-    fn price(
-        &self,
-        _table: &PriceTable,
-        key: &UnpricedUsageKey,
-        request: &UnpricedRequest,
-        sign_in_kind: Option<ProviderAuthMode>,
-    ) -> RequestPricing {
-        lock(&self.priced).push((key.clone(), request.clone()));
-        if self.needs_sign_in_kind && sign_in_kind.is_none() {
-            return RequestPricing::HeldForSignInKind;
-        }
-        RequestPricing::Priced {
-            cost_source: UsageCostSource::DerivedExact,
-            shares: request
-                .rows
-                .iter()
-                .map(|row| UsdMicros(row.tokens[0].expect("the test's rows count input")))
-                .collect(),
-        }
-    }
-}
-
 // The usage record's cost write: each request recorded, and its rows' figures set through the
 // projection of the cost event it appends. No other usage double writes a cost.
 struct CostRecord {
     writer: Arc<DatabaseWriter>,
     recorded: Mutex<Vec<PricedRequest>>,
-}
-
-impl UsageSink for CostRecord {
-    fn record_metered(&self, _metered: MeteredUsage) -> BoxedAnswer<'_, Option<RecordedUsage>> {
-        async { Err("the cost record meters nothing".into()) }.boxed()
-    }
-
-    fn record_cost(&self, request: PricedRequest) -> BoxedAnswer<'_, ()> {
-        async move {
-            let figures = request.rows.iter().map(|priced| {
-                let event_id = priced.row.event_id.as_str();
-                json!({"eventId": event_id, "costUsdMicros": priced.cost_usd_micros})
-            });
-            let event: SessionEvent = serde_json::from_value(json!({
-                "type": "usage.cost.updated",
-                "payload": {
-                    "sessionId": request.session_id,
-                    "costUsdMicros": request.rows.iter()
-                        .map(|priced| i64::from(priced.cost_usd_micros.0)).sum::<i64>(),
-                    "costSource": request.cost_source,
-                    "pricedEvents": figures.collect::<Vec<_>>(),
-                    "modelId": request.model_id.as_str(),
-                },
-            }))?;
-            let envelope = test_envelope(request.session_id, &event);
-            self.writer
-                .write(usage_turn_projection_statements(
-                    &envelope,
-                    &instant(THIS_START),
-                )?)
-                .await?;
-            lock(&self.recorded).push(request);
-            Ok(())
-        }
-        .boxed()
-    }
-
-    fn record_quota_windows(
-        &self,
-        _provider: ProviderId,
-        _provider_account_id: ProviderAccountId,
-        _windows: Vec<ProviderQuotaWindow>,
-    ) -> BoxedAnswer<'_, ()> {
-        async { Err("the cost record keeps no window".into()) }.boxed()
-    }
-
-    fn record_whole_quota_windows(
-        &self,
-        _provider: ProviderId,
-        _provider_account_id: ProviderAccountId,
-        _windows: Vec<ProviderQuotaWindow>,
-    ) -> BoxedAnswer<'_, ()> {
-        async { Err("the cost record keeps no window".into()) }.boxed()
-    }
-
-    fn read_prior_emitted(
-        &self,
-        _session_id: SessionId,
-        _thread_id: String,
-    ) -> BoxedAnswer<'_, UsageAxisCounts> {
-        async { Err("the cost record keeps no sum".into()) }.boxed()
-    }
-
-    fn read_thread_speed_at(
-        &self,
-        _session_id: SessionId,
-        _at: sidekicks_contracts::wire::instant::WireInstant,
-    ) -> BoxedAnswer<'_, Option<String>> {
-        async { Ok(None) }.boxed()
-    }
-
-    fn read_run_at(
-        &self,
-        _session_id: SessionId,
-        _at: sidekicks_contracts::wire::instant::WireInstant,
-    ) -> BoxedAnswer<'_, Option<sidekicks_contracts::run::id::RunId>> {
-        async { Ok(None) }.boxed()
-    }
 }
 
 // A session log beside the accounts `account-a` of `table-rule` and `account-b` of
@@ -376,6 +265,117 @@ impl Bench {
             .changed()
             .await
             .expect("the list sends the copy it took");
+    }
+}
+
+impl RequestPricer for TestPricer {
+    fn needs_sign_in_kind(&self) -> bool {
+        self.needs_sign_in_kind
+    }
+
+    fn prices_key(&self, table: &PriceTable, key: &UnpricedUsageKey) -> bool {
+        key.model_id
+            .as_ref()
+            .is_some_and(|model_id| table.row(model_id.as_str()).is_some())
+    }
+
+    fn price(
+        &self,
+        _table: &PriceTable,
+        key: &UnpricedUsageKey,
+        request: &UnpricedRequest,
+        sign_in_kind: Option<ProviderAuthMode>,
+    ) -> RequestPricing {
+        lock(&self.priced).push((key.clone(), request.clone()));
+        if self.needs_sign_in_kind && sign_in_kind.is_none() {
+            return RequestPricing::HeldForSignInKind;
+        }
+        RequestPricing::Priced {
+            cost_source: UsageCostSource::DerivedExact,
+            shares: request
+                .rows
+                .iter()
+                .map(|row| UsdMicros(row.tokens[0].expect("the test's rows count input")))
+                .collect(),
+        }
+    }
+}
+
+impl UsageSink for CostRecord {
+    fn record_metered(&self, _metered: MeteredUsage) -> BoxedAnswer<'_, Option<RecordedUsage>> {
+        async { Err("the cost record meters nothing".into()) }.boxed()
+    }
+
+    fn record_cost(&self, request: PricedRequest) -> BoxedAnswer<'_, ()> {
+        async move {
+            let figures = request.rows.iter().map(|priced| {
+                let event_id = priced.row.event_id.as_str();
+                json!({"eventId": event_id, "costUsdMicros": priced.cost_usd_micros})
+            });
+            let event: SessionEvent = serde_json::from_value(json!({
+                "type": "usage.cost.updated",
+                "payload": {
+                    "sessionId": request.session_id,
+                    "costUsdMicros": request.rows.iter()
+                        .map(|priced| i64::from(priced.cost_usd_micros.0)).sum::<i64>(),
+                    "costSource": request.cost_source,
+                    "pricedEvents": figures.collect::<Vec<_>>(),
+                    "modelId": request.model_id.as_str(),
+                },
+            }))?;
+            let envelope = test_envelope(request.session_id, &event);
+            self.writer
+                .write(usage_turn_projection_statements(
+                    &envelope,
+                    &instant(THIS_START),
+                )?)
+                .await?;
+            lock(&self.recorded).push(request);
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn record_quota_windows(
+        &self,
+        _provider: ProviderId,
+        _provider_account_id: ProviderAccountId,
+        _windows: Vec<ProviderQuotaWindow>,
+    ) -> BoxedAnswer<'_, ()> {
+        async { Err("the cost record keeps no window".into()) }.boxed()
+    }
+
+    fn record_whole_quota_windows(
+        &self,
+        _provider: ProviderId,
+        _provider_account_id: ProviderAccountId,
+        _windows: Vec<ProviderQuotaWindow>,
+    ) -> BoxedAnswer<'_, ()> {
+        async { Err("the cost record keeps no window".into()) }.boxed()
+    }
+
+    fn read_prior_emitted(
+        &self,
+        _session_id: SessionId,
+        _thread_id: String,
+    ) -> BoxedAnswer<'_, UsageAxisCounts> {
+        async { Err("the cost record keeps no sum".into()) }.boxed()
+    }
+
+    fn read_thread_speed_at(
+        &self,
+        _session_id: SessionId,
+        _at: sidekicks_contracts::wire::instant::WireInstant,
+    ) -> BoxedAnswer<'_, Option<String>> {
+        async { Ok(None) }.boxed()
+    }
+
+    fn read_run_at(
+        &self,
+        _session_id: SessionId,
+        _at: sidekicks_contracts::wire::instant::WireInstant,
+    ) -> BoxedAnswer<'_, Option<sidekicks_contracts::run::id::RunId>> {
+        async { Ok(None) }.boxed()
     }
 }
 

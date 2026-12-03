@@ -40,6 +40,28 @@ pub enum StatementBindings {
     Named(Vec<(Cow<'static, str>, Value)>),
 }
 
+/// One SQL statement for the writer to run.
+#[derive(Clone, Debug)]
+pub struct WriteStatement {
+    /// The statement's text, also the key of its cached preparation.
+    pub sql: Cow<'static, str>,
+    /// The values it binds.
+    pub bindings: StatementBindings,
+    /// The rows the statement must change, or return when it reads; any other count refuses the
+    /// write and rolls it back whole.
+    pub expected_row_count: Option<usize>,
+}
+
+/// What one statement did: the rows it changed, or returned when it reads, and those rows, owned so
+/// the writer's thread can send them back.
+#[derive(Clone, Debug, Default)]
+pub struct StatementResult {
+    /// The rows changed, or returned when it reads.
+    pub row_count: usize,
+    /// Each returned row's values, in the statement's column order.
+    pub rows: Vec<Vec<Value>>,
+}
+
 /// Named bindings in the form rusqlite binds them, each name with its `@`, for a statement run
 /// outside the writer as the writer runs it.
 pub fn named_bindings<'values>(
@@ -84,28 +106,6 @@ pub fn place_value(place: Option<&Place>) -> Value {
     Value::from(place.map(|place| {
         serde_json::to_string(place).expect("a place is a string or a one-member object")
     }))
-}
-
-/// One SQL statement for the writer to run.
-#[derive(Clone, Debug)]
-pub struct WriteStatement {
-    /// The statement's text, also the key of its cached preparation.
-    pub sql: Cow<'static, str>,
-    /// The values it binds.
-    pub bindings: StatementBindings,
-    /// The rows the statement must change, or return when it reads; any other count refuses the
-    /// write and rolls it back whole.
-    pub expected_row_count: Option<usize>,
-}
-
-/// What one statement did: the rows it changed, or returned when it reads, and those rows, owned so
-/// the writer's thread can send them back.
-#[derive(Clone, Debug, Default)]
-pub struct StatementResult {
-    /// The rows changed, or returned when it reads.
-    pub row_count: usize,
-    /// Each returned row's values, in the statement's column order.
-    pub rows: Vec<Vec<Value>>,
 }
 
 /// Runs `statement` through `connection`'s statement cache with its bindings, as the writer runs

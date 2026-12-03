@@ -3,6 +3,8 @@
 //! messages that answer one its agent does not wait for, and the answer kept while no provider
 //! request held its question.
 
+use sidekicks_contracts::question::QuestionResolveState;
+
 pub(crate) mod answer_text;
 pub mod orphaned_answers;
 pub mod projection;
@@ -14,8 +16,6 @@ pub mod service;
 pub(crate) mod store;
 pub(crate) mod waiting_for_run;
 pub mod waits;
-
-use sidekicks_contracts::question::QuestionResolveState;
 
 /// A settled question's state as the store writes it: answered, or canceled with the turn or the
 /// wait that held it.

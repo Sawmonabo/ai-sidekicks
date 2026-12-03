@@ -29,6 +29,22 @@ pub(crate) struct DeclaredOutputSpeed {
     pub(crate) reason: Option<String>,
 }
 
+/// Receives, once per run, the declared output-speed state that run runs at, read once the run's
+/// carrier has settled; the run engine compares it with the level the run carried.
+#[expect(
+    dead_code,
+    reason = "the run engine's notice that a run did not get the fast output it asked for"
+)]
+pub(crate) type RunOutputSpeedSettledListener =
+    Arc<dyn Fn(SessionId, RunId, ProviderOutputSpeedState) + Send + Sync>;
+
+/// The code-point lengths a rejected declaration reports in place of its values.
+#[derive(Clone, Copy)]
+struct RejectedLengths {
+    declared: Option<usize>,
+    reason: Option<usize>,
+}
+
 /// The held state for one declaration, its level carried verbatim so a level no vocabulary lists
 /// is kept rather than coerced. A declaration the contract's bounds refuse reads as `None`, with an
 /// `output_speed_state_rejected` diagnostic naming the failing field and lengths, never the values.
@@ -63,13 +79,6 @@ pub(crate) fn read_declared_output_speed(
     Some(ProviderOutputSpeedState { declared, reason })
 }
 
-/// The code-point lengths a rejected declaration reports in place of its values.
-#[derive(Clone, Copy)]
-struct RejectedLengths {
-    declared: Option<usize>,
-    reason: Option<usize>,
-}
-
 fn report_rejected_state(
     provider: ProviderId,
     session_id: &SessionId,
@@ -96,12 +105,3 @@ fn report_rejected_state(
         .collect(),
     });
 }
-
-/// Receives, once per run, the declared output-speed state that run runs at, read once the run's
-/// carrier has settled; the run engine compares it with the level the run carried.
-#[expect(
-    dead_code,
-    reason = "the run engine's notice that a run did not get the fast output it asked for"
-)]
-pub(crate) type RunOutputSpeedSettledListener =
-    Arc<dyn Fn(SessionId, RunId, ProviderOutputSpeedState) + Send + Sync>;

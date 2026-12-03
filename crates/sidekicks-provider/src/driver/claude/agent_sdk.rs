@@ -95,17 +95,6 @@ enum AgentSdkFetchState {
     Failed(Arc<AgentSdkFetchError>),
 }
 
-impl AgentSdkFetchState {
-    // The fetch's answer once it has one.
-    fn settled(&self) -> Option<Result<AgentSdkModule, Arc<AgentSdkFetchError>>> {
-        match self {
-            Self::Fetching => None,
-            Self::Fetched(module) => Some(Ok(module.clone())),
-            Self::Failed(failure) => Some(Err(Arc::clone(failure))),
-        }
-    }
-}
-
 // What a fetch asked for finds of a refused fetch: kept for a session start's fetch, which only
 // readies the file, or fetched again for the undo, which needs it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -181,30 +170,39 @@ pub(crate) enum AgentSdkFetchError {
     Ended,
 }
 
-impl AgentSdkFetchError {
-    // Whether a later try can end differently: a network, server or disk failure can, while a
-    // refused record or tarball would only be fetched again for the same refusal.
-    fn is_passing(&self) -> bool {
-        match self {
-            Self::Record(failure) => failure.is_passing(),
-            Self::RecordBody(failure) => match failure {
-                CappedBodyError::Read(_) => true,
-                CappedBodyError::TooLarge { .. } => false,
-            },
-            Self::Download(failure) => failure.original().is_passing(),
-            Self::Folder(_) | Self::TemporaryName(_) | Self::Unpack(_) | Self::Publish(_) => true,
-            Self::RecordParse(_)
-            | Self::NoPairedRelease { .. }
-            | Self::Integrity
-            | Self::ForeignTarball
-            | Self::Archive(_)
-            | Self::ArchiveTooLarge
-            | Self::EntryRefused(_)
-            | Self::MissingEntry
-            | Self::Task(_)
-            | Self::Ended => false,
-        }
-    }
+// What one version's fetch task holds: no table, so its tasks keep none alive.
+struct AgentSdkAttempt {
+    client: Client,
+    record_url: Url,
+    sdk_folder: PathBuf,
+    claude_code_version: Version,
+    fetches: Weak<Mutex<HashMap<Version, AgentSdkFetch>>>,
+}
+
+// The release a Claude Code version pairs with: its tarball and the digest it must have.
+struct AgentSdkRelease {
+    tarball_url: Url,
+    digest: [u8; 64],
+}
+
+// The record's releases, each kept only for its Claude Code and its `dist`, which is parsed only
+// for the chosen release, so one malformed release does not fail the record.
+#[derive(Deserialize)]
+struct PackageRecord {
+    versions: HashMap<String, ReleaseRecord>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseRecord {
+    #[serde(rename = "claudeCodeVersion")]
+    claude_code_version: Option<serde_json::Value>,
+    dist: Option<Box<RawValue>>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseDist {
+    tarball: String,
+    integrity: Option<String>,
 }
 
 impl ClaudeAgentSdk {
@@ -308,39 +306,41 @@ impl ClaudeAgentSdk {
     }
 }
 
-// What one version's fetch task holds: no table, so its tasks keep none alive.
-struct AgentSdkAttempt {
-    client: Client,
-    record_url: Url,
-    sdk_folder: PathBuf,
-    claude_code_version: Version,
-    fetches: Weak<Mutex<HashMap<Version, AgentSdkFetch>>>,
+impl AgentSdkFetchState {
+    // The fetch's answer once it has one.
+    fn settled(&self) -> Option<Result<AgentSdkModule, Arc<AgentSdkFetchError>>> {
+        match self {
+            Self::Fetching => None,
+            Self::Fetched(module) => Some(Ok(module.clone())),
+            Self::Failed(failure) => Some(Err(Arc::clone(failure))),
+        }
+    }
 }
 
-// The release a Claude Code version pairs with: its tarball and the digest it must have.
-struct AgentSdkRelease {
-    tarball_url: Url,
-    digest: [u8; 64],
-}
-
-// The record's releases, each kept only for its Claude Code and its `dist`, which is parsed only
-// for the chosen release, so one malformed release does not fail the record.
-#[derive(Deserialize)]
-struct PackageRecord {
-    versions: HashMap<String, ReleaseRecord>,
-}
-
-#[derive(Deserialize)]
-struct ReleaseRecord {
-    #[serde(rename = "claudeCodeVersion")]
-    claude_code_version: Option<serde_json::Value>,
-    dist: Option<Box<RawValue>>,
-}
-
-#[derive(Deserialize)]
-struct ReleaseDist {
-    tarball: String,
-    integrity: Option<String>,
+impl AgentSdkFetchError {
+    // Whether a later try can end differently: a network, server or disk failure can, while a
+    // refused record or tarball would only be fetched again for the same refusal.
+    fn is_passing(&self) -> bool {
+        match self {
+            Self::Record(failure) => failure.is_passing(),
+            Self::RecordBody(failure) => match failure {
+                CappedBodyError::Read(_) => true,
+                CappedBodyError::TooLarge { .. } => false,
+            },
+            Self::Download(failure) => failure.original().is_passing(),
+            Self::Folder(_) | Self::TemporaryName(_) | Self::Unpack(_) | Self::Publish(_) => true,
+            Self::RecordParse(_)
+            | Self::NoPairedRelease { .. }
+            | Self::Integrity
+            | Self::ForeignTarball
+            | Self::Archive(_)
+            | Self::ArchiveTooLarge
+            | Self::EntryRefused(_)
+            | Self::MissingEntry
+            | Self::Task(_)
+            | Self::Ended => false,
+        }
+    }
 }
 
 // Runs tries until one answers or is refused, waiting on the retry schedule after each passing

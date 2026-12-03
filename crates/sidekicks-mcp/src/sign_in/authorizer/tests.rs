@@ -48,158 +48,6 @@ struct Renewals {
     answers: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// A loopback endpoint that grants a fresh token pair for each renewal, with a revocation
-/// endpoint beside it. Returns their base address and the requests they record.
-async fn serve_token_endpoint() -> (String, Renewals) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a local port");
-    let base = format!(
-        "http://{}",
-        listener.local_addr().expect("the port's address")
-    );
-    let renewals = Renewals::default();
-    let received = renewals.refresh_tokens.clone();
-    let revoked_tokens = renewals.revoked_tokens.clone();
-    let revoked = renewals.revoked.clone();
-    let arrived = renewals.arrived.clone();
-    let answers = renewals.answers.clone();
-    let router = Router::new()
-        .route(
-            "/revoke",
-            post(move |body: String| async move {
-                revoked_tokens.lock().expect("never poisoned").extend(
-                    url::form_urlencoded::parse(body.as_bytes())
-                        .find(|(name, _)| name == "token")
-                        .map(|(_, value)| value.into_owned()),
-                );
-                revoked.notify_one();
-                StatusCode::OK
-            }),
-        )
-        .route(
-            "/token",
-            post(move |body: String| async move {
-                arrived.notify_one();
-                let _answer = answers.lock().await;
-                let refresh_token = url::form_urlencoded::parse(body.as_bytes())
-                    .find(|(name, _)| name == "refresh_token")
-                    .map(|(_, value)| value.into_owned())
-                    .expect("a renewal sends its refresh token");
-                let count = {
-                    let mut received = received.lock().expect("never poisoned");
-                    received.push(refresh_token);
-                    received.len()
-                };
-                let answer = json!({
-                    "access_token": format!("test-access-token-{}", count + 1),
-                    "token_type": "Bearer",
-                    "refresh_token": format!("test-refresh-token-{}", count + 1),
-                    "expires_in": 3600,
-                });
-                Response::builder()
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(answer.to_string()))
-                    .expect("a token answer")
-            }),
-        );
-    tokio::spawn(async move { axum::serve(listener, router).await });
-    (base, renewals)
-}
-
-/// A bearer sign-in to the server at `base`'s `/mcp`, held as `test-access-token-1` with
-/// `test-refresh-token-1` and already run out, renewed at `base`'s `/token`, and the authorizer
-/// made for it; every token is made up for the test.
-async fn expired_sign_in(base: &str) -> (TempDir, Arc<SignInCustody>, SignInAuthorizer) {
-    let (data_folder, custody, authorizer) =
-        expired_sign_in_issued_by(base, None, None, None).await;
-    (
-        data_folder,
-        custody,
-        authorizer.expect("the authorizer is made"),
-    )
-}
-
-/// The sign-in [`expired_sign_in`] holds, issued by `held_issuer` and, given `dpop_key`, a
-/// `DPoP` sign-in bound to it, and the authorizer made for it against metadata naming `issuer`.
-async fn expired_sign_in_issued_by(
-    base: &str,
-    held_issuer: Option<&str>,
-    issuer: Option<&str>,
-    dpop_key: Option<Arc<DpopKeyScalar>>,
-) -> (
-    TempDir,
-    Arc<SignInCustody>,
-    Result<SignInAuthorizer, SignInAuthorizationError>,
-) {
-    let (data_folder, _platform_store, keychain) = test_keychain(KeychainService::McpSignIns);
-    let custody = SignInCustody::new(keychain);
-    let address = McpServerAddress::new(&format!("{base}/mcp")).expect("a server address");
-    let token_response = serde_json::from_value(json!({
-        "access_token": "test-access-token-1",
-        "token_type": if dpop_key.is_some() { "DPoP" } else { "Bearer" },
-        "refresh_token": "test-refresh-token-1",
-        "expires_in": 3600,
-    }))
-    .expect("a token response reads");
-    // Received at the epoch's first second, so the hour it lasted is long over.
-    let credentials = StoredCredentials::new(
-        "test-client".to_owned(),
-        Some(token_response),
-        vec![],
-        Some(1),
-    )
-    .with_issuer(held_issuer.map(str::to_owned));
-    custody
-        .test_attempt_store(&address, dpop_key, None)
-        .await
-        .save(credentials)
-        .await
-        .expect("the sign-in is kept");
-    let authorizer = authorizer_for(&custody, base, issuer).await;
-    (data_folder, custody, authorizer)
-}
-
-/// The authorizer of the server at `base`'s `/mcp` under the sign-in `custody` holds for it,
-/// against metadata naming `issuer` and `base`'s endpoints.
-async fn authorizer_for(
-    custody: &Arc<SignInCustody>,
-    base: &str,
-    issuer: Option<&str>,
-) -> Result<SignInAuthorizer, SignInAuthorizationError> {
-    let address = McpServerAddress::new(&format!("{base}/mcp")).expect("a server address");
-    let mut metadata = AuthorizationMetadata::default();
-    metadata.issuer = issuer.map(str::to_owned);
-    metadata.authorization_endpoint = format!("{base}/authorize");
-    metadata.token_endpoint = format!("{base}/token");
-    metadata.additional_fields.insert(
-        "revocation_endpoint".to_owned(),
-        json!(format!("{base}/revoke")),
-    );
-    SignInAuthorizer::new(
-        custody,
-        &OAuthHttpPools::new().expect("the pools build"),
-        &address,
-        metadata,
-        Arc::new(NoOwnerClientSecrets),
-        CancellationToken::new(),
-    )
-    .await
-}
-
-/// The `Authorization` value `authorizer` sets on a request to `base`'s server.
-async fn presented_authorization(authorizer: &SignInAuthorizer, base: &str) -> HeaderValue {
-    let headers = authorizer
-        .authorize(&Method::POST, &format!("{base}/mcp"), None)
-        .await
-        .expect("the request is authorized");
-    headers
-        .into_iter()
-        .find(|(name, _)| *name == AUTHORIZATION)
-        .map(|(_, value)| value)
-        .expect("an Authorization header")
-}
-
 // Mutations: take no hold around the token's read in `SignInAuthorizer::current_token`, or renew
 // in `SignInAuthorizer::renew_refused` without comparing the refused token with the held one.
 #[tokio::test]
@@ -379,4 +227,156 @@ async fn a_sign_out_during_a_renewal_lands_at_once_and_its_rotated_token_is_revo
             .is_none()
     );
     assert!(!custody.signed_in_servers().borrow().contains(&digest));
+}
+
+/// A loopback endpoint that grants a fresh token pair for each renewal, with a revocation
+/// endpoint beside it. Returns their base address and the requests they record.
+async fn serve_token_endpoint() -> (String, Renewals) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a local port");
+    let base = format!(
+        "http://{}",
+        listener.local_addr().expect("the port's address")
+    );
+    let renewals = Renewals::default();
+    let received = renewals.refresh_tokens.clone();
+    let revoked_tokens = renewals.revoked_tokens.clone();
+    let revoked = renewals.revoked.clone();
+    let arrived = renewals.arrived.clone();
+    let answers = renewals.answers.clone();
+    let router = Router::new()
+        .route(
+            "/revoke",
+            post(move |body: String| async move {
+                revoked_tokens.lock().expect("never poisoned").extend(
+                    url::form_urlencoded::parse(body.as_bytes())
+                        .find(|(name, _)| name == "token")
+                        .map(|(_, value)| value.into_owned()),
+                );
+                revoked.notify_one();
+                StatusCode::OK
+            }),
+        )
+        .route(
+            "/token",
+            post(move |body: String| async move {
+                arrived.notify_one();
+                let _answer = answers.lock().await;
+                let refresh_token = url::form_urlencoded::parse(body.as_bytes())
+                    .find(|(name, _)| name == "refresh_token")
+                    .map(|(_, value)| value.into_owned())
+                    .expect("a renewal sends its refresh token");
+                let count = {
+                    let mut received = received.lock().expect("never poisoned");
+                    received.push(refresh_token);
+                    received.len()
+                };
+                let answer = json!({
+                    "access_token": format!("test-access-token-{}", count + 1),
+                    "token_type": "Bearer",
+                    "refresh_token": format!("test-refresh-token-{}", count + 1),
+                    "expires_in": 3600,
+                });
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(answer.to_string()))
+                    .expect("a token answer")
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    (base, renewals)
+}
+
+/// A bearer sign-in to the server at `base`'s `/mcp`, held as `test-access-token-1` with
+/// `test-refresh-token-1` and already run out, renewed at `base`'s `/token`, and the authorizer
+/// made for it; every token is made up for the test.
+async fn expired_sign_in(base: &str) -> (TempDir, Arc<SignInCustody>, SignInAuthorizer) {
+    let (data_folder, custody, authorizer) =
+        expired_sign_in_issued_by(base, None, None, None).await;
+    (
+        data_folder,
+        custody,
+        authorizer.expect("the authorizer is made"),
+    )
+}
+
+/// The sign-in [`expired_sign_in`] holds, issued by `held_issuer` and, given `dpop_key`, a
+/// `DPoP` sign-in bound to it, and the authorizer made for it against metadata naming `issuer`.
+async fn expired_sign_in_issued_by(
+    base: &str,
+    held_issuer: Option<&str>,
+    issuer: Option<&str>,
+    dpop_key: Option<Arc<DpopKeyScalar>>,
+) -> (
+    TempDir,
+    Arc<SignInCustody>,
+    Result<SignInAuthorizer, SignInAuthorizationError>,
+) {
+    let (data_folder, _platform_store, keychain) = test_keychain(KeychainService::McpSignIns);
+    let custody = SignInCustody::new(keychain);
+    let address = McpServerAddress::new(&format!("{base}/mcp")).expect("a server address");
+    let token_response = serde_json::from_value(json!({
+        "access_token": "test-access-token-1",
+        "token_type": if dpop_key.is_some() { "DPoP" } else { "Bearer" },
+        "refresh_token": "test-refresh-token-1",
+        "expires_in": 3600,
+    }))
+    .expect("a token response reads");
+    // Received at the epoch's first second, so the hour it lasted is long over.
+    let credentials = StoredCredentials::new(
+        "test-client".to_owned(),
+        Some(token_response),
+        vec![],
+        Some(1),
+    )
+    .with_issuer(held_issuer.map(str::to_owned));
+    custody
+        .test_attempt_store(&address, dpop_key, None)
+        .await
+        .save(credentials)
+        .await
+        .expect("the sign-in is kept");
+    let authorizer = authorizer_for(&custody, base, issuer).await;
+    (data_folder, custody, authorizer)
+}
+
+/// The authorizer of the server at `base`'s `/mcp` under the sign-in `custody` holds for it,
+/// against metadata naming `issuer` and `base`'s endpoints.
+async fn authorizer_for(
+    custody: &Arc<SignInCustody>,
+    base: &str,
+    issuer: Option<&str>,
+) -> Result<SignInAuthorizer, SignInAuthorizationError> {
+    let address = McpServerAddress::new(&format!("{base}/mcp")).expect("a server address");
+    let mut metadata = AuthorizationMetadata::default();
+    metadata.issuer = issuer.map(str::to_owned);
+    metadata.authorization_endpoint = format!("{base}/authorize");
+    metadata.token_endpoint = format!("{base}/token");
+    metadata.additional_fields.insert(
+        "revocation_endpoint".to_owned(),
+        json!(format!("{base}/revoke")),
+    );
+    SignInAuthorizer::new(
+        custody,
+        &OAuthHttpPools::new().expect("the pools build"),
+        &address,
+        metadata,
+        Arc::new(NoOwnerClientSecrets),
+        CancellationToken::new(),
+    )
+    .await
+}
+
+/// The `Authorization` value `authorizer` sets on a request to `base`'s server.
+async fn presented_authorization(authorizer: &SignInAuthorizer, base: &str) -> HeaderValue {
+    let headers = authorizer
+        .authorize(&Method::POST, &format!("{base}/mcp"), None)
+        .await
+        .expect("the request is authorized");
+    headers
+        .into_iter()
+        .find(|(name, _)| *name == AUTHORIZATION)
+        .map(|(_, value)| value)
+        .expect("an Authorization header")
 }

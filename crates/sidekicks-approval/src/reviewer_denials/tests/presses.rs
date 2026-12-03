@@ -25,47 +25,6 @@ use sidekicks_store::database::writer::test_file::test_session_id;
 use super::{ANSWER_WAIT, Fixture, PROVIDER_RECORD};
 use crate::reviewer_denials::{DenialOverrideError, ReviewerDenials};
 
-/// A driver whose override answers each call with the next of `answers`, counting its calls.
-fn driver_answering(
-    calls: &Arc<AtomicUsize>,
-    answers: impl Fn(usize) -> Result<(), DriverError> + Send + Sync + 'static,
-) -> MockProviderDriver {
-    let calls = Arc::clone(calls);
-    let mut driver = MockProviderDriver::new();
-    driver.expect_override_denial().returning(move |_| {
-        let answer = answers(calls.fetch_add(1, Ordering::SeqCst));
-        async move { answer }.boxed()
-    });
-    driver
-}
-
-/// The code of a refusal; `None` for any other failure.
-fn refusal_code(error: DenialOverrideError) -> Option<RefusalCode> {
-    if let DenialOverrideError::Refused(refusal) = error {
-        Some(refusal.code)
-    } else {
-        None
-    }
-}
-
-/// A driver whose one override pushes the run and the provider's record it was handed to
-/// `handed`.
-fn driver_recording(handed: &Arc<Mutex<Vec<(RunId, String)>>>) -> MockProviderDriver {
-    let handed = Arc::clone(handed);
-    let mut driver = MockProviderDriver::new();
-    driver
-        .expect_override_denial()
-        .times(1)
-        .returning(move |params| {
-            handed
-                .lock()
-                .expect("the test's list locks")
-                .push((params.run_id, params.provider_denial.get().to_owned()));
-            async { Ok(()) }.boxed()
-        });
-    driver
-}
-
 // Two presses, at once and in turn, hand the block to the provider once, and every answer carries
 // the first press's instant. Killed by dropping the earlier override's read, and by dropping the
 // press hold.
@@ -148,17 +107,6 @@ async fn a_refused_press_never_reaches_the_driver(
 
     assert_eq!(refusal_code(refused), Some(code));
     assert_eq!(fixture.overrides(), Vec::<String>::new());
-}
-
-fn close_session(fixture: &Fixture) {
-    fixture
-        .database
-        .reader()
-        .execute(
-            "UPDATE sessions SET state = 'closed' WHERE id = ?1",
-            [fixture.session_id.text().as_str()],
-        )
-        .expect("the test closes the session");
 }
 
 // A block already allowed answers its settled override in a closed session, since the earlier
@@ -411,4 +359,56 @@ async fn a_block_recorded_before_a_restart_is_allowed_after_it_with_the_whole_re
         vec![(fixture.run_id, PROVIDER_RECORD.to_owned())]
     );
     assert_eq!(fixture.overrides(), vec![allowed.as_str().to_owned()]);
+}
+
+/// A driver whose override answers each call with the next of `answers`, counting its calls.
+fn driver_answering(
+    calls: &Arc<AtomicUsize>,
+    answers: impl Fn(usize) -> Result<(), DriverError> + Send + Sync + 'static,
+) -> MockProviderDriver {
+    let calls = Arc::clone(calls);
+    let mut driver = MockProviderDriver::new();
+    driver.expect_override_denial().returning(move |_| {
+        let answer = answers(calls.fetch_add(1, Ordering::SeqCst));
+        async move { answer }.boxed()
+    });
+    driver
+}
+
+/// The code of a refusal; `None` for any other failure.
+fn refusal_code(error: DenialOverrideError) -> Option<RefusalCode> {
+    if let DenialOverrideError::Refused(refusal) = error {
+        Some(refusal.code)
+    } else {
+        None
+    }
+}
+
+/// A driver whose one override pushes the run and the provider's record it was handed to
+/// `handed`.
+fn driver_recording(handed: &Arc<Mutex<Vec<(RunId, String)>>>) -> MockProviderDriver {
+    let handed = Arc::clone(handed);
+    let mut driver = MockProviderDriver::new();
+    driver
+        .expect_override_denial()
+        .times(1)
+        .returning(move |params| {
+            handed
+                .lock()
+                .expect("the test's list locks")
+                .push((params.run_id, params.provider_denial.get().to_owned()));
+            async { Ok(()) }.boxed()
+        });
+    driver
+}
+
+fn close_session(fixture: &Fixture) {
+    fixture
+        .database
+        .reader()
+        .execute(
+            "UPDATE sessions SET state = 'closed' WHERE id = ?1",
+            [fixture.session_id.text().as_str()],
+        )
+        .expect("the test closes the session");
 }

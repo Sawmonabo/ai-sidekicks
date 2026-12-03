@@ -32,23 +32,6 @@ impl From<ShellCommand<'_>> for ReadCommand {
     }
 }
 
-fn command(program: &str, argument_words: &[&str], wrapper_words: &[&str]) -> ReadCommand {
-    ReadCommand {
-        program: program.to_owned(),
-        argument_words: argument_words.iter().map(|&word| word.to_owned()).collect(),
-        wrapper_words: wrapper_words.iter().map(|&word| word.to_owned()).collect(),
-    }
-}
-
-fn commands_of(reading: &ShellLineReading) -> Vec<ReadCommand> {
-    reading.commands().map(ReadCommand::from).collect()
-}
-
-fn assert_unread(reading: &ShellLineReading) {
-    assert!(!reading.is_whole());
-    assert_eq!(reading.commands().len(), 0);
-}
-
 #[rstest]
 #[case::pipeline(
     "git status | grep main",
@@ -506,4 +489,21 @@ proptest! {
             }]
         );
     }
+}
+
+fn command(program: &str, argument_words: &[&str], wrapper_words: &[&str]) -> ReadCommand {
+    ReadCommand {
+        program: program.to_owned(),
+        argument_words: argument_words.iter().map(|&word| word.to_owned()).collect(),
+        wrapper_words: wrapper_words.iter().map(|&word| word.to_owned()).collect(),
+    }
+}
+
+fn commands_of(reading: &ShellLineReading) -> Vec<ReadCommand> {
+    reading.commands().map(ReadCommand::from).collect()
+}
+
+fn assert_unread(reading: &ShellLineReading) {
+    assert!(!reading.is_whole());
+    assert_eq!(reading.commands().len(), 0);
 }

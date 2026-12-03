@@ -6,8 +6,6 @@
 //! follows the attachments start, and the idle sleep, begin once the start's recovery pass has
 //! settled the runs.
 
-pub(crate) mod stored_resumes;
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -102,6 +100,8 @@ use crate::daemon::process::session_services::stored_resumes::StoredSessionResum
 use crate::daemon::process::stop::TaskStopFailure;
 use crate::highlight::colorer::{CodeHighlighter, CodeHighlighterOptions};
 use crate::ipc::handlers::run::safety_holds::RunSafetyHolds;
+
+pub(crate) mod stored_resumes;
 
 /// What the session services are built from.
 pub(crate) struct SessionServiceStart {
@@ -308,6 +308,15 @@ pub(crate) enum SessionServiceStartError {
     /// The code highlighter's thread could not start.
     #[error("the code highlighter could not start")]
     Highlighter(#[source] std::io::Error),
+}
+
+/// The session services' follows of the log, held for the stop.
+pub(crate) struct SessionAttachments {
+    // Ends by drop, after the follows below have stopped.
+    binding_cursors: FollowerAttachment,
+    approvals: ApprovalAttachments,
+    related_rescoring: RelatedRescoring,
+    auto_titling: SessionAutoTitling,
 }
 
 /// Builds the session services from `start`: the run engine inside its own allocation, so the
@@ -670,28 +679,6 @@ pub(crate) fn build_session_services(
     })
 }
 
-// The daemon's own `console` mode of `daemon_program`, which the terminals hand each console call
-// to.
-fn console_helper(daemon_program: PathBuf) -> Result<CommandLine, SessionServiceStartError> {
-    let program = daemon_program
-        .into_os_string()
-        .into_string()
-        .map_err(|path| SessionServiceStartError::ConsoleHelperProgram { path: path.into() })?;
-    Ok(CommandLine {
-        program,
-        arguments: vec![CONSOLE_MODE.to_owned()],
-    })
-}
-
-/// The session services' follows of the log, held for the stop.
-pub(crate) struct SessionAttachments {
-    // Ends by drop, after the follows below have stopped.
-    binding_cursors: FollowerAttachment,
-    approvals: ApprovalAttachments,
-    related_rescoring: RelatedRescoring,
-    auto_titling: SessionAutoTitling,
-}
-
 /// Attaches the binding cursors' follow of `followers`, which marks an ended run's cursors to drop
 /// at its session's next binding. Called before the start's recovery pass, whose resumes end runs
 /// on the bindings they open; the follow runs on the writer's pump.
@@ -772,6 +759,19 @@ impl SessionAttachments {
         drop(binding_cursors);
         failures
     }
+}
+
+// The daemon's own `console` mode of `daemon_program`, which the terminals hand each console call
+// to.
+fn console_helper(daemon_program: PathBuf) -> Result<CommandLine, SessionServiceStartError> {
+    let program = daemon_program
+        .into_os_string()
+        .into_string()
+        .map_err(|path| SessionServiceStartError::ConsoleHelperProgram { path: path.into() })?;
+    Ok(CommandLine {
+        program,
+        arguments: vec![CONSOLE_MODE.to_owned()],
+    })
 }
 
 #[cfg(test)]

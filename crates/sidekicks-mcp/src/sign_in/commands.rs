@@ -28,6 +28,12 @@ pub struct McpSignInCommands {
     owed: Arc<OwedSignOuts>,
 }
 
+/// A command's request, keyed by the press in whichever scope it names its binding.
+trait CommandRequest {
+    /// The press's key; a retry reuses it.
+    fn idempotency_key(&self) -> &ClientUuid;
+}
+
 impl McpSignInCommands {
     /// The commands over the receipts of `mutations`, the launches of `sign_ins`, the target
     /// reads `targets` and the owed sign-outs `owed`, which each press keeps its address in and
@@ -151,12 +157,6 @@ impl McpSignInCommands {
             );
         }
     }
-}
-
-/// A command's request, keyed by the press in whichever scope it names its binding.
-trait CommandRequest {
-    /// The press's key; a retry reuses it.
-    fn idempotency_key(&self) -> &ClientUuid;
 }
 
 // Reads each request's key from every scope arm its binding may be named in.

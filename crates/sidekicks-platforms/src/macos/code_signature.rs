@@ -89,11 +89,6 @@ impl DesktopClientRequirement {
     }
 }
 
-/// The requirement that `identifier` is signed by `team` as [`team_requirement`] says.
-fn signed_by_team(identifier: &str, team: &str) -> String {
-    format!("{} and identifier \"{identifier}\"", team_requirement(team))
-}
-
 /// The requirement text that a program is signed by `team` under Apple's certificate chain with
 /// library validation on, so the signed program loads no library another team signed.
 pub(crate) fn team_requirement(team: &str) -> String {
@@ -118,6 +113,11 @@ pub(crate) fn read_own_quotable_team() -> Result<Option<String>, CodeSignatureEr
         return Err(CodeSignatureError::TeamIdentifier);
     }
     Ok(Some(team))
+}
+
+/// The requirement that `identifier` is signed by `team` as [`team_requirement`] says.
+fn signed_by_team(identifier: &str, team: &str) -> String {
+    format!("{} and identifier \"{identifier}\"", team_requirement(team))
 }
 
 /// `text` compiled. Fails with the Security framework's status when it does not compile.

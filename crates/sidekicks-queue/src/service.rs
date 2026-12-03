@@ -10,14 +10,6 @@
 //! session lets go. An undo holds the session's lead while it cuts the conversation, and its
 //! release sends the edited message ahead of every send held meanwhile.
 
-pub mod answer_continue;
-mod cancel;
-mod interrupt;
-#[cfg(test)]
-mod tests;
-pub mod undo;
-pub mod withdrawal;
-
 use std::sync::{Arc, Weak};
 
 use sidekicks_contracts::agent::tree::ChildHandle;
@@ -79,6 +71,12 @@ use crate::run_lifecycle::{QueueRunLifecycle, QueueRunLifecycleDeps, RunLifecycl
 use crate::run_token_limit::RunTokenLimitReader;
 use crate::send::{QueueSendItem, QueueSendMessage, QueueSends, QueueSendsDeps};
 use crate::session_lock::{QueueSessionLock, UnreleasedInterrupts};
+
+pub mod answer_continue;
+mod cancel;
+mod interrupt;
+pub mod undo;
+pub mod withdrawal;
 
 /// The statements the run queue's reads prepare that no other reading service's set holds: a queue
 /// item by its id, by a send's idempotency key and by the plan a plan message carries out, a
@@ -772,3 +770,6 @@ fn created_response_of(item: QueueItemRecord) -> AgentQueueItemCreateResponse {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

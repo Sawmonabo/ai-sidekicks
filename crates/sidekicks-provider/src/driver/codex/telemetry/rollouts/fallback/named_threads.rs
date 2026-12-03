@@ -54,13 +54,6 @@ impl CodexNamedThreads {
         }
     }
 
-    // Names every file once more are named than a launch follows files.
-    fn name_every_past_kept(&mut self) {
-        if self.exported.len() + self.settled.len() > ROLLOUTS_KEPT {
-            self.name_every();
-        }
-    }
-
     // Whether `followed` is named: by its own thread or, for a file below a session thread, that
     // thread an export named, or by the session it is placed on, which a turn settled on.
     pub(super) fn is_named(&self, followed: &CodexFollowedRollout) -> bool {
@@ -86,5 +79,12 @@ impl CodexNamedThreads {
             CodexRolloutPlacement::Unplaced { .. } | CodexRolloutPlacement::Passed => return None,
         };
         self.settled.contains(&session_id).then_some(session_id)
+    }
+
+    // Names every file once more are named than a launch follows files.
+    fn name_every_past_kept(&mut self) {
+        if self.exported.len() + self.settled.len() > ROLLOUTS_KEPT {
+            self.name_every();
+        }
     }
 }

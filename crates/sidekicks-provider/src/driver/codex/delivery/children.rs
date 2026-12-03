@@ -52,6 +52,21 @@ pub(crate) struct CodexHelperStart {
     pub(crate) effort: Option<ProviderToken>,
 }
 
+/// What a thread is to the session's helpers.
+pub(crate) enum ChildRunLookup {
+    /// No helper of the session runs on it.
+    NotAHelper,
+    /// A helper whose start was absorbed, so no run owns its rows.
+    Unstarted,
+    /// A helper's child run, which owns its rows: started, or refused and ended, absorbing them.
+    Bound {
+        /// The child run its rows go on.
+        run: CodexRowRun,
+        /// The event of its `subagent.started` row, which a flag about its turns points at.
+        start_row_event_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    },
+}
+
 impl CodexHelperStart {
     /// The start as the contract holds it; a value it refuses, one holding NUL or one over the cap,
     /// reads as none, never cut.
@@ -106,21 +121,6 @@ pub(crate) async fn read_codex_helper_thread(
         "codex's helper thread read failed"
     );
     None
-}
-
-/// What a thread is to the session's helpers.
-pub(crate) enum ChildRunLookup {
-    /// No helper of the session runs on it.
-    NotAHelper,
-    /// A helper whose start was absorbed, so no run owns its rows.
-    Unstarted,
-    /// A helper's child run, which owns its rows: started, or refused and ended, absorbing them.
-    Bound {
-        /// The child run its rows go on.
-        run: CodexRowRun,
-        /// The event of its `subagent.started` row, which a flag about its turns points at.
-        start_row_event_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
-    },
 }
 
 impl CodexSessionRecord {

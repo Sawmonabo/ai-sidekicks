@@ -23,21 +23,6 @@ pub(crate) struct SharedPortConnection {
     closed: CancellationToken,
 }
 
-impl SharedPortConnection {
-    /// The stream and its close signal, for the forward's owner to pump one and watch the other.
-    /// The signal is this connection's own: canceling it ends nothing else on the port.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the port tunnel and the web address's forward pump the stream"
-        )
-    )]
-    pub(crate) fn into_parts(self) -> (TcpStream, CancellationToken) {
-        (self.stream, self.closed)
-    }
-}
-
 /// Why a shared port's connection did not open.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SharedPortConnectError {
@@ -99,6 +84,21 @@ pub(super) async fn connect_loopback(
         .await
         .map_err(|_elapsed| SharedPortConnectError::TimedOut)??;
     Ok(SharedPortConnection { stream, closed })
+}
+
+impl SharedPortConnection {
+    /// The stream and its close signal, for the forward's owner to pump one and watch the other.
+    /// The signal is this connection's own: canceling it ends nothing else on the port.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the port tunnel and the web address's forward pump the stream"
+        )
+    )]
+    pub(crate) fn into_parts(self) -> (TcpStream, CancellationToken) {
+        (self.stream, self.closed)
+    }
 }
 
 // A forward relays a person's keystrokes and a dev server's small frames, which Nagle's delay

@@ -3,8 +3,6 @@
 //! takes, whether the form requires it, the answer it starts from and a number field's bounds; the
 //! answers go back keyed by field, each as the type the field declares.
 
-pub(crate) mod option_sets;
-
 use std::iter;
 use std::slice;
 
@@ -21,6 +19,8 @@ use crate::mcp::elicitation_form::option_sets::{
     ElicitationOption, ElicitationOptionSetReading, read_elicitation_field_option_set,
 };
 use crate::record_readers::{read_non_empty_string, read_non_empty_text};
+
+pub(crate) mod option_sets;
 
 // 2^63, the first whole number past `i64`; `i64::MAX as f64` rounds up to it.
 const PAST_I64_MAX: f64 = 9_223_372_036_854_775_808.0;

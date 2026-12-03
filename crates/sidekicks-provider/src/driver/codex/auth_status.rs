@@ -136,6 +136,37 @@ pub(crate) async fn renew_codex_sign_in(
     Ok(())
 }
 
+/// Tells a failed resume that needs a new sign-in from one that needs recovery. Only a refusal the
+/// service itself answered, on a service still up, asks the service again, since asking a wedged
+/// one would wait out a second deadline; anything short of a signed-out reading is recovery, and a
+/// read that failed is reported.
+pub(crate) async fn classify_codex_resume_recovery_condition(
+    service: &CodexService,
+    failure: &CodexError,
+) -> RecoveryCondition {
+    if !matches!(failure, CodexError::ProviderRequest { .. }) {
+        return RecoveryCondition::RecoveryNeeded;
+    }
+    let Ok(connection) = service.connection() else {
+        return RecoveryCondition::RecoveryNeeded;
+    };
+    match request_account(&connection, false, CODEX_RESUME_AUTH_CLASSIFICATION_TIMEOUT).await {
+        Ok(reply) => match classify_codex_auth_status(&reply).status {
+            DriverAuthProbeStatus::Unauthenticated => RecoveryCondition::ReauthRequired,
+            DriverAuthProbeStatus::Authenticated | DriverAuthProbeStatus::Indeterminate => {
+                RecoveryCondition::RecoveryNeeded
+            }
+        },
+        Err(error) => {
+            CodexTransportDiagnostic::ResumeAuthClassificationFailed {
+                error: Box::new(error),
+            }
+            .report();
+            RecoveryCondition::RecoveryNeeded
+        }
+    }
+}
+
 /// Reads an `account/read` reply into the probe's answer: an account names its sign-in kind as the
 /// detail; no account is signed out, worded by whether the service's provider needs an `OpenAI`
 /// sign-in at all; a reply that cannot be read is indeterminate, never a verdict on the sign-in.
@@ -173,37 +204,6 @@ fn classify_codex_auth_status(reply: &RawValue) -> DriverAuthProbeResult {
             DriverAuthProbeStatus::Indeterminate,
             "the Codex app-server \"account/read\" reply carried no account member",
         ),
-    }
-}
-
-/// Tells a failed resume that needs a new sign-in from one that needs recovery. Only a refusal the
-/// service itself answered, on a service still up, asks the service again, since asking a wedged
-/// one would wait out a second deadline; anything short of a signed-out reading is recovery, and a
-/// read that failed is reported.
-pub(crate) async fn classify_codex_resume_recovery_condition(
-    service: &CodexService,
-    failure: &CodexError,
-) -> RecoveryCondition {
-    if !matches!(failure, CodexError::ProviderRequest { .. }) {
-        return RecoveryCondition::RecoveryNeeded;
-    }
-    let Ok(connection) = service.connection() else {
-        return RecoveryCondition::RecoveryNeeded;
-    };
-    match request_account(&connection, false, CODEX_RESUME_AUTH_CLASSIFICATION_TIMEOUT).await {
-        Ok(reply) => match classify_codex_auth_status(&reply).status {
-            DriverAuthProbeStatus::Unauthenticated => RecoveryCondition::ReauthRequired,
-            DriverAuthProbeStatus::Authenticated | DriverAuthProbeStatus::Indeterminate => {
-                RecoveryCondition::RecoveryNeeded
-            }
-        },
-        Err(error) => {
-            CodexTransportDiagnostic::ResumeAuthClassificationFailed {
-                error: Box::new(error),
-            }
-            .report();
-            RecoveryCondition::RecoveryNeeded
-        }
     }
 }
 

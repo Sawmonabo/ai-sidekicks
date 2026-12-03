@@ -15,19 +15,6 @@ use crate::engine::ports::{EngineRecordSink, KeptEngineRecords};
 use crate::kinds::{StepFailure, coded_step_error};
 use crate::secrets::redaction::RunRedaction;
 
-/// The run of `uuid`'s text.
-fn run_id(uuid: &str) -> WorkflowRunId {
-    WorkflowRunId::new(uuid).expect("the test's run id is a UUID")
-}
-
-/// The first execution of node `node_id` in the run of `run_uuid`.
-fn step(run_uuid: &str, node_id: &str) -> WorkflowStepKey {
-    serde_json::from_value(json!({
-        "workflowRunId": run_uuid, "nodeId": node_id, "attempt": 1, "executionIndex": 0,
-    }))
-    .expect("the test's step key reads")
-}
-
 #[tokio::test]
 async fn interleaved_diagnostics_correlate_each_runs_intents_without_leaking_secrets() {
     const RUN: &str = "0190a2b4-7c3d-7e5f-8a1b-2c3d4e5f6a7c";
@@ -113,4 +100,17 @@ async fn interleaved_diagnostics_correlate_each_runs_intents_without_leaking_sec
     }
     let recorded_node = lines[1]["nodeId"].as_str().expect("the node id is text");
     assert!(recorded_node.starts_with("deploy-") && recorded_node != node_id);
+}
+
+/// The run of `uuid`'s text.
+fn run_id(uuid: &str) -> WorkflowRunId {
+    WorkflowRunId::new(uuid).expect("the test's run id is a UUID")
+}
+
+/// The first execution of node `node_id` in the run of `run_uuid`.
+fn step(run_uuid: &str, node_id: &str) -> WorkflowStepKey {
+    serde_json::from_value(json!({
+        "workflowRunId": run_uuid, "nodeId": node_id, "attempt": 1, "executionIndex": 0,
+    }))
+    .expect("the test's step key reads")
 }

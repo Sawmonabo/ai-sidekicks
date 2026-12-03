@@ -148,29 +148,6 @@ impl SetupFixture {
     }
 }
 
-fn setup_of(
-    files_to_copy: &[&str],
-    commands: &[&str],
-    time_limit_seconds: Option<i64>,
-) -> ProjectSetup {
-    ProjectSetup {
-        files_to_copy: files_to_copy
-            .iter()
-            .map(|path| FilesystemPath::new((*path).to_owned()).expect("a test path is a path"))
-            .collect(),
-        commands: commands
-            .iter()
-            .map(|line| FreeFormText::new((*line).to_owned()).expect("a test command is text"))
-            .collect(),
-        time_limit_seconds: time_limit_seconds
-            .map(|seconds| BoundedInt::new(seconds).expect("a test limit is in range")),
-    }
-}
-
-fn states_of(status: &WorktreeSetupStatus) -> Vec<WorktreeSetupStepState> {
-    status.steps.iter().map(|step| step.state).collect()
-}
-
 #[tokio::test]
 async fn a_failed_command_stops_the_run_and_a_retry_runs_on_from_it_keeping_the_tree_s_files() {
     let fixture = SetupFixture::new(setup_of(
@@ -255,6 +232,140 @@ async fn a_retry_pressed_during_a_removal_is_refused() {
     );
 }
 
+// Kills a time limit that leaves a process the command started running, and a time-limit failure
+// that drops its tail.
+#[tokio::test]
+async fn a_command_past_its_time_limit_is_ended_with_every_process_it_started() {
+    let fixture = SetupFixture::new(setup_of(
+        &[],
+        &["exec 3>held; sleep 300 & echo last; echo started >&3; wait"],
+        Some(1),
+    ))
+    .await;
+    let held = make_named_pipe(&fixture, "held");
+    // The limit's clock stands still while the test waits for the command to print and start its
+    // process, then jumps, so no load can end the command before either.
+    tokio::time::pause();
+
+    let ((_, failed), (started, held)) = tokio::join!(fixture.make(), read_first_line(held));
+
+    assert_eq!(started, "started\n");
+    assert_eq!(failed.state, WorktreeSetupState::Failed);
+    assert_eq!(
+        failed.steps[1].error.as_ref().map(FreeFormText::as_str),
+        Some("Gave up after 1 second")
+    );
+    assert!(
+        failed.steps[1]
+            .output
+            .as_ref()
+            .is_some_and(|tail| tail.as_str().contains("last")),
+        "the tail holds the last line written before the end"
+    );
+    assert_eq!(
+        read_until_closed(held).await,
+        "",
+        "a process the command started outlived its end"
+    );
+}
+
+// Kills the wait for the output left unbounded or longer than the linger after the command exits,
+// which a process it left running holds open, and that process left running once the step ends,
+// whether it holds the output or closed it. The clock is paused and held still for the whole
+// setup, so it moves only as the test moves it once the command has started its process: the
+// step's time is then the linger's alone, and the git status after the step never times out.
+#[rstest]
+#[case::holding_the_output("exec 3>held; sleep 300 & echo started >&3")]
+#[case::output_closed("exec 3>held; sleep 300 > /dev/null 2>&1 & echo started >&3")]
+#[tokio::test]
+async fn a_command_that_leaves_a_process_running_succeeds_within_the_linger(#[case] line: &str) {
+    let fixture = SetupFixture::new(setup_of(&[], &[line], None)).await;
+    let held = make_named_pipe(&fixture, "held");
+    tokio::time::pause();
+    // A blocking wait alive stops the paused clock from jumping to the next timer on its own.
+    let (end_hold, hold_ended) = mpsc::channel::<()>();
+    let hold = tokio::task::spawn_blocking(move || hold_ended.recv());
+
+    let ((_, succeeded), (started, rest)) = tokio::join!(
+        async {
+            let made = fixture.make().await;
+            end_hold.send(()).expect("the clock's hold waits");
+            made
+        },
+        async {
+            let (started, held) = read_first_line(held).await;
+            (started, move_clock_until_closed(held).await)
+        }
+    );
+
+    hold.await
+        .expect("the hold finishes")
+        .expect("the hold is ended");
+    assert_eq!(started, "started\n");
+    assert_eq!(succeeded.state, WorktreeSetupState::Succeeded);
+    assert_eq!(rest, "", "the process the command left running was ended");
+}
+
+// Kills the output read on a thread that stays waiting on the pipe after the step ends: a process
+// that left the command's tree and still holds the output writes once the step has ended, and
+// that write must fail on the closed pipe. The command ends only once the process has left its
+// tree, and the process writes only once the test lets it.
+#[tokio::test]
+async fn a_process_that_left_the_tree_cannot_write_to_the_output_after_the_step() {
+    let fixture = SetupFixture::new(setup_of(
+        &[],
+        &["perl -MPOSIX -e 'setsid; exec @ARGV' sh -c \
+           'echo > left; read go < go; (echo late); echo $? > wrote' & read left < left"],
+        None,
+    ))
+    .await;
+    make_named_pipe(&fixture, "left");
+    let go = make_named_pipe(&fixture, "go");
+    let wrote = make_named_pipe(&fixture, "wrote");
+
+    let (_, succeeded) = fixture.make().await;
+    // Armed once the step has ended, by which time the process has left the tree and waits on
+    // `go`; before, it may not exist, and the release would wait on `go` for good.
+    let mut release = EscapedProcessRelease {
+        pipes: Some((go, wrote)),
+    };
+
+    assert_eq!(succeeded.state, WorktreeSetupState::Succeeded);
+    let (go, wrote) = release.pipes.take().expect("the process is not let go yet");
+    let status = tokio::task::spawn_blocking(move || let_escaped_process_write(&go, &wrote))
+        .await
+        .expect("the write finishes")
+        .expect("the process is let write and its status read");
+    assert_ne!(
+        status.trim(),
+        "0",
+        "the process that left the tree wrote to an output still read"
+    );
+}
+
+fn setup_of(
+    files_to_copy: &[&str],
+    commands: &[&str],
+    time_limit_seconds: Option<i64>,
+) -> ProjectSetup {
+    ProjectSetup {
+        files_to_copy: files_to_copy
+            .iter()
+            .map(|path| FilesystemPath::new((*path).to_owned()).expect("a test path is a path"))
+            .collect(),
+        commands: commands
+            .iter()
+            .map(|line| FreeFormText::new((*line).to_owned()).expect("a test command is text"))
+            .collect(),
+        time_limit_seconds: time_limit_seconds
+            .map(|seconds| BoundedInt::new(seconds).expect("a test limit is in range")),
+    }
+}
+
+fn states_of(status: &WorktreeSetupStatus) -> Vec<WorktreeSetupStepState> {
+    status.steps.iter().map(|step| step.state).collect()
+}
+
 // Makes the named pipe `name` in the tree, through which a command's processes tell the test what
 // they did: the test reads what they write, and the pipe's close once every holder has ended.
 fn make_named_pipe(fixture: &SetupFixture, name: &str) -> PathBuf {
@@ -292,43 +403,6 @@ async fn read_until_closed(mut reader: BufReader<File>) -> String {
     })
     .await
     .expect("the read finishes")
-}
-
-// Kills a time limit that leaves a process the command started running, and a time-limit failure
-// that drops its tail.
-#[tokio::test]
-async fn a_command_past_its_time_limit_is_ended_with_every_process_it_started() {
-    let fixture = SetupFixture::new(setup_of(
-        &[],
-        &["exec 3>held; sleep 300 & echo last; echo started >&3; wait"],
-        Some(1),
-    ))
-    .await;
-    let held = make_named_pipe(&fixture, "held");
-    // The limit's clock stands still while the test waits for the command to print and start its
-    // process, then jumps, so no load can end the command before either.
-    tokio::time::pause();
-
-    let ((_, failed), (started, held)) = tokio::join!(fixture.make(), read_first_line(held));
-
-    assert_eq!(started, "started\n");
-    assert_eq!(failed.state, WorktreeSetupState::Failed);
-    assert_eq!(
-        failed.steps[1].error.as_ref().map(FreeFormText::as_str),
-        Some("Gave up after 1 second")
-    );
-    assert!(
-        failed.steps[1]
-            .output
-            .as_ref()
-            .is_some_and(|tail| tail.as_str().contains("last")),
-        "the tail holds the last line written before the end"
-    );
-    assert_eq!(
-        read_until_closed(held).await,
-        "",
-        "a process the command started outlived its end"
-    );
 }
 
 // How far the test moves a paused clock at a time, and how long it waits in real time between two
@@ -371,43 +445,6 @@ async fn move_clock_until_closed(mut reader: BufReader<File>) -> String {
     }
 }
 
-// Kills the wait for the output left unbounded or longer than the linger after the command exits,
-// which a process it left running holds open, and that process left running once the step ends,
-// whether it holds the output or closed it. The clock is paused and held still for the whole
-// setup, so it moves only as the test moves it once the command has started its process: the
-// step's time is then the linger's alone, and the git status after the step never times out.
-#[rstest]
-#[case::holding_the_output("exec 3>held; sleep 300 & echo started >&3")]
-#[case::output_closed("exec 3>held; sleep 300 > /dev/null 2>&1 & echo started >&3")]
-#[tokio::test]
-async fn a_command_that_leaves_a_process_running_succeeds_within_the_linger(#[case] line: &str) {
-    let fixture = SetupFixture::new(setup_of(&[], &[line], None)).await;
-    let held = make_named_pipe(&fixture, "held");
-    tokio::time::pause();
-    // A blocking wait alive stops the paused clock from jumping to the next timer on its own.
-    let (end_hold, hold_ended) = mpsc::channel::<()>();
-    let hold = tokio::task::spawn_blocking(move || hold_ended.recv());
-
-    let ((_, succeeded), (started, rest)) = tokio::join!(
-        async {
-            let made = fixture.make().await;
-            end_hold.send(()).expect("the clock's hold waits");
-            made
-        },
-        async {
-            let (started, held) = read_first_line(held).await;
-            (started, move_clock_until_closed(held).await)
-        }
-    );
-
-    hold.await
-        .expect("the hold finishes")
-        .expect("the hold is ended");
-    assert_eq!(started, "started\n");
-    assert_eq!(succeeded.state, WorktreeSetupState::Succeeded);
-    assert_eq!(rest, "", "the process the command left running was ended");
-}
-
 // Lets the process that left the tree write to the output it still holds, then answers the status
 // that write ended with, which its last line prints into `wrote`.
 fn let_escaped_process_write(go: &Path, wrote: &Path) -> io::Result<String> {
@@ -433,41 +470,4 @@ impl Drop for EscapedProcessRelease {
             let _status = let_escaped_process_write(&go, &wrote);
         }
     }
-}
-
-// Kills the output read on a thread that stays waiting on the pipe after the step ends: a process
-// that left the command's tree and still holds the output writes once the step has ended, and
-// that write must fail on the closed pipe. The command ends only once the process has left its
-// tree, and the process writes only once the test lets it.
-#[tokio::test]
-async fn a_process_that_left_the_tree_cannot_write_to_the_output_after_the_step() {
-    let fixture = SetupFixture::new(setup_of(
-        &[],
-        &["perl -MPOSIX -e 'setsid; exec @ARGV' sh -c \
-           'echo > left; read go < go; (echo late); echo $? > wrote' & read left < left"],
-        None,
-    ))
-    .await;
-    make_named_pipe(&fixture, "left");
-    let go = make_named_pipe(&fixture, "go");
-    let wrote = make_named_pipe(&fixture, "wrote");
-
-    let (_, succeeded) = fixture.make().await;
-    // Armed once the step has ended, by which time the process has left the tree and waits on
-    // `go`; before, it may not exist, and the release would wait on `go` for good.
-    let mut release = EscapedProcessRelease {
-        pipes: Some((go, wrote)),
-    };
-
-    assert_eq!(succeeded.state, WorktreeSetupState::Succeeded);
-    let (go, wrote) = release.pipes.take().expect("the process is not let go yet");
-    let status = tokio::task::spawn_blocking(move || let_escaped_process_write(&go, &wrote))
-        .await
-        .expect("the write finishes")
-        .expect("the process is let write and its status read");
-    assert_ne!(
-        status.trim(),
-        "0",
-        "the process that left the tree wrote to an output still read"
-    );
 }

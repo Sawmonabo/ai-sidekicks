@@ -13,22 +13,6 @@ use vte::ansi::Processor;
 
 use crate::scrollback::ScrollbackWindow;
 
-/// Refuses a screen size the terminal cannot take: rows below one or columns below two, or either
-/// past `i16::MAX`, which Windows' console cannot hold. Fails with `InvalidInput`.
-pub(crate) fn check_screen_size(rows: u16, columns: u16) -> io::Result<()> {
-    let largest = i16::MAX.cast_unsigned();
-    let is_valid_rows = (MIN_SCREEN_LINES..=usize::from(largest)).contains(&usize::from(rows));
-    let is_valid_columns = (MIN_COLUMNS..=usize::from(largest)).contains(&usize::from(columns));
-    if is_valid_rows && is_valid_columns {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("a terminal of {rows} rows by {columns} columns is out of range"),
-        ))
-    }
-}
-
 /// A read of the scrollback window: its bytes, and the output offset its last byte ends at, so a
 /// caller that counts the output it receives can tell which later chunks the window already holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +50,28 @@ pub struct TerminalScreen<L: EventListener> {
     output_offset: u64,
     /// The ends of the questions the listener found in the chunk being drawn, kept for its room.
     question_ends: Vec<usize>,
+}
+
+/// A screen's size in cells, with no lines beyond the visible ones.
+pub(crate) struct TerminalSize {
+    rows: u16,
+    columns: u16,
+}
+
+/// Refuses a screen size the terminal cannot take: rows below one or columns below two, or either
+/// past `i16::MAX`, which Windows' console cannot hold. Fails with `InvalidInput`.
+pub(crate) fn check_screen_size(rows: u16, columns: u16) -> io::Result<()> {
+    let largest = i16::MAX.cast_unsigned();
+    let is_valid_rows = (MIN_SCREEN_LINES..=usize::from(largest)).contains(&usize::from(rows));
+    let is_valid_columns = (MIN_COLUMNS..=usize::from(largest)).contains(&usize::from(columns));
+    if is_valid_rows && is_valid_columns {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("a terminal of {rows} rows by {columns} columns is out of range"),
+        ))
+    }
 }
 
 impl<L: ScreenListener> TerminalScreen<L> {
@@ -148,12 +154,6 @@ impl<L: ScreenListener> TerminalScreen<L> {
     pub(crate) fn resize(&mut self, rows: u16, columns: u16) {
         self.term.resize(TerminalSize { rows, columns });
     }
-}
-
-/// A screen's size in cells, with no lines beyond the visible ones.
-pub(crate) struct TerminalSize {
-    rows: u16,
-    columns: u16,
 }
 
 impl Dimensions for TerminalSize {

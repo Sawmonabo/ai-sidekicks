@@ -85,17 +85,6 @@ pub fn wire_error(error: &ClientError) -> JsonRpcError {
         | ClientError::Token { .. } => JsonRpcError::internal(error_text(error)),
     }
 }
-
-fn params_refusal(method: &str, what: &str, issues: Vec<Issue>) -> JsonRpcError {
-    let issues = serde_json::to_value(issues).expect("an issue is plain text and lists");
-    let fields = BTreeMap::from([("issues".to_owned(), AnyValue(issues))]);
-    JsonRpcError::refusal(
-        RefusalCode::RequestParamsInvalid,
-        format!("The params of {method} {what}"),
-        JsonRecord::new(fields),
-    )
-}
-
 /// `error` and each of its causes, joined with `: `, for an error's message.
 pub fn error_text(error: &(dyn std::error::Error + 'static)) -> String {
     let mut text = error.to_string();
@@ -106,6 +95,16 @@ pub fn error_text(error: &(dyn std::error::Error + 'static)) -> String {
         source = cause.source();
     }
     text
+}
+
+fn params_refusal(method: &str, what: &str, issues: Vec<Issue>) -> JsonRpcError {
+    let issues = serde_json::to_value(issues).expect("an issue is plain text and lists");
+    let fields = BTreeMap::from([("issues".to_owned(), AnyValue(issues))]);
+    JsonRpcError::refusal(
+        RefusalCode::RequestParamsInvalid,
+        format!("The params of {method} {what}"),
+        JsonRecord::new(fields),
+    )
 }
 
 #[cfg(test)]

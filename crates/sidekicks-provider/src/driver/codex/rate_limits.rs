@@ -58,6 +58,15 @@ pub(crate) struct CodexRateLimitRead {
     pub(crate) reset_credits_available: Option<u32>,
 }
 
+/// Who records a read's windows.
+#[derive(Clone, Copy)]
+enum Filing {
+    /// The filing records the windows that moved.
+    Record,
+    /// The caller records the whole set, so the filing only counts them as recorded.
+    RecordedByCaller,
+}
+
 impl CodexRateLimitFiling {
     /// A filing into the usage record `usage` registers, having recorded nothing yet.
     pub(crate) fn new(usage: Arc<PortRegistration<Arc<dyn UsageSink>>>) -> Self {
@@ -91,6 +100,17 @@ impl CodexRateLimitFiling {
         let read = self.request(service).await?;
         self.file_reading(service, Filing::RecordedByCaller).await;
         Ok(read)
+    }
+
+    /// Records `service`'s readings as they stand under the account it ran on as they arrived, the
+    /// switching service's the one it carried: the windows whose reading changed since the
+    /// account's last recording, in one sparse set; a reading older in the service's arrival order
+    /// than one already recorded is not recorded, so the newer set stands. A set the record
+    /// refused is recorded again with the next reading. A service on no account, the terminal
+    /// service on the person's own folder, names none, which the record requires, so its readings
+    /// stay unrecorded, logged once; so do readings that come before the usage record registers.
+    pub(crate) async fn file(&self, service: &CodexService) {
+        self.file_reading(service, Filing::Record).await;
     }
 
     // Sends the read on `service` and reads its reply, keeping its readings at the answer's place.
@@ -129,17 +149,6 @@ impl CodexRateLimitFiling {
                 .and_then(|count| u32::try_from(count).ok()),
         };
         Ok(read)
-    }
-
-    /// Records `service`'s readings as they stand under the account it ran on as they arrived, the
-    /// switching service's the one it carried: the windows whose reading changed since the
-    /// account's last recording, in one sparse set; a reading older in the service's arrival order
-    /// than one already recorded is not recorded, so the newer set stands. A set the record
-    /// refused is recorded again with the next reading. A service on no account, the terminal
-    /// service on the person's own folder, names none, which the record requires, so its readings
-    /// stay unrecorded, logged once; so do readings that come before the usage record registers.
-    pub(crate) async fn file(&self, service: &CodexService) {
-        self.file_reading(service, Filing::Record).await;
     }
 
     // Files `service`'s readings as `filing` says: recorded here, or counted as recorded by the
@@ -219,15 +228,6 @@ impl CodexRateLimitFiling {
             recorded.is_ok(),
         );
     }
-}
-
-/// Who records a read's windows.
-#[derive(Clone, Copy)]
-enum Filing {
-    /// The filing records the windows that moved.
-    Record,
-    /// The caller records the whole set, so the filing only counts them as recorded.
-    RecordedByCaller,
 }
 
 // Whether a reading at `arrival` is no newer than the one recorded at `filed`: arrivals compare

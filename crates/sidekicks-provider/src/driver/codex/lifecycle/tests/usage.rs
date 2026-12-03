@@ -62,6 +62,194 @@ pub(crate) struct GatedUsage {
     pub(crate) sessionless: Mutex<Vec<SessionlessRequest>>,
 }
 
+// The usage record's table of sightings on a store test database of its own, beside the test's
+// account, and its writer.
+struct SightingRecord {
+    writer: DatabaseWriter,
+    database: TestDatabase,
+}
+
+// More reports than the recorder's queue holds, metered while the sink is stalled, are each
+// recorded once the sink moves, in metering order. Killed by a full queue that drops a batch, and
+// by recording the batches out of order.
+#[tokio::test]
+async fn a_stalled_sink_loses_no_metered_spend_and_records_it_in_order() {
+    let mut live = LiveCodexSession::start(&[]).await;
+    tokio::time::pause();
+    let (open, gate) = watch::channel(false);
+    let usage = Arc::new(GatedUsage::new(gate));
+    assert!(
+        live.driver
+            .ports
+            .usage
+            .register(Arc::clone(&usage) as _)
+            .is_ok()
+    );
+    // Report k carries k tokens more than the one before.
+    let reports = u64::try_from(USAGE_RECORDER_QUEUE).expect("the queue's size fits") + 8;
+    let mut total = 0;
+    for report in 1..=reports {
+        total += report;
+        live.scripted.script.send(&token_usage_frame(
+            TEST_THREAD,
+            &json!({"inputTokens": total, "outputTokens": 0, "totalTokens": total}),
+            &json!({"inputTokens": report, "outputTokens": 0, "totalTokens": report}),
+        ));
+    }
+    answer_region_read(&mut live.scripted).await;
+    // The paused clock moves only once every task waits, so the session's task has metered every
+    // report it can, past the queue's room, and waits on the full queue.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let handed_while_stalled = usage.handed.load(Ordering::Relaxed);
+    open.send_replace(true);
+
+    let expected: Vec<Option<u64>> = (1..=reports).map(Some).collect();
+    poll_until(
+        || usage.input_deltas(),
+        |deltas| deltas.len() >= expected.len(),
+    )
+    .await;
+    // The sink held the first delta alone while stalled.
+    assert_eq!(handed_while_stalled, 1);
+    assert_eq!(usage.input_deltas(), expected);
+}
+
+// A turn's two billed searches, a page it opened and the first search stated again on the stream,
+// then its rollout file naming the second search again, a search only the file names and a page
+// it opened: on an API key each billed search is charged once at OpenAI's published $0.01, since
+// the model's row carries no per-search rate, and on a plan each is part of the plan, leaving no
+// event, row or sighting, though a token row after them and a search once the account reads as a
+// key both land. Killed by no charge (no cost), by an opened page or a repeat charged (more than
+// three), by the file's search left uncharged (two), by holding a row with no search rate
+// (nothing priced), by charging a plan's searches and by recording them at no charge (a plan's
+// searches handed to the record).
+#[rstest]
+#[case::api_key(ProviderAuthMode::ApiKey)]
+#[case::plan(ProviderAuthMode::OauthSubscription)]
+#[tokio::test]
+async fn each_billed_search_is_charged_once_on_a_key_and_never_on_a_plan(
+    #[case] sign_in_kind: ProviderAuthMode,
+) {
+    let mut live = LiveCodexSession::start(&[]).await;
+    let usage = Arc::new(GatedUsage::new(watch::channel(true).1));
+    let accounts = Arc::new(TestProviderAccounts::new(
+        CurrentProviderAccount::NoneRegistered,
+    ));
+    accounts.set_sign_in_kind(Some(sign_in_kind));
+    let scratch = TempDir::new().expect("a scratch folder");
+    let stop = CancellationToken::new();
+    let (price_list, _server) = started_list(
+        &scratch.path().join("price-list"),
+        r#"W/"gpt-5""#,
+        br#"{"m1": {"input_cost_per_token": 3e-06},
+            "seed-only": {"input_cost_per_token": 2e-06},
+            "gpt-5": {"input_cost_per_token": 1.25e-06, "output_cost_per_token": 1e-05}}"#,
+        &stop,
+    )
+    .await;
+    let ports = &live.driver.ports;
+    assert!(ports.usage.register(Arc::clone(&usage) as _).is_ok());
+    assert!(ports.request_held.register(Arc::clone(&usage) as _).is_ok());
+    assert!(ports.price_list.register(price_list).is_ok());
+    assert!(
+        ports
+            .provider_accounts
+            .register(Arc::clone(&accounts) as Arc<dyn ProviderAccountReader>)
+            .is_ok()
+    );
+
+    for (search_id, action) in [
+        ("ws_1", "search"),
+        ("ws_2", "openPage"),
+        ("ws_3", "search"),
+        ("ws_1", "search"),
+    ] {
+        live.scripted
+            .script
+            .send(&web_search_frame(search_id, action));
+    }
+    let is_plan = sign_in_kind == ProviderAuthMode::OauthSubscription;
+    // A plan's searches record nothing, so no region is read for them.
+    if !is_plan {
+        answer_region_read(&mut live.scripted).await;
+    }
+    let at = "2026-11-14T10:00:00.000Z";
+    let mut file = CodexRolloutFile::default();
+    let hand_over: Vec<CodexExportedResponse> = [
+        json!({"timestamp": at, "type": "session_meta", "payload": {"id": TEST_THREAD}}),
+        json!({"timestamp": at, "type": "turn_context",
+            "payload": {"turn_id": TEST_TURN, "model": "gpt-5"}}),
+        json!({"timestamp": at, "type": "event_msg", "payload": {
+            "type": "thread_settings_applied", "thread_id": TEST_THREAD, "thread_settings": {}}}),
+        rollout_search_line(at, "ws_3", "search"),
+        rollout_search_line(at, "ws_4", "search"),
+        rollout_search_line(at, "ws_5", "open_page"),
+    ]
+    .iter()
+    .filter_map(|line| file.read_line(line.to_string().as_bytes(), 0))
+    .filter_map(|request| {
+        let provider_account_id = live.scripted.service.account_at(request.at_ms);
+        CodexExportedResponse::from_rollout(TEST_THREAD, request, None, provider_account_id)
+    })
+    .collect();
+    assert!(
+        live.scripted
+            .service
+            .push_session_item(
+                &live.session_id,
+                CodexSessionInbound::ExportedResponses(hand_over)
+            )
+            .is_ok()
+    );
+
+    let (charged, expected) = if is_plan {
+        // The recorder takes the session's spend in order, so a token row after the searches lands
+        // only once each was decided; then a search on the account, now a key's, lands.
+        let counts = json!({"inputTokens": 1_000, "outputTokens": 100, "totalTokens": 1_100});
+        live.scripted
+            .script
+            .send(&token_usage_frame(TEST_THREAD, &counts, &counts));
+        answer_region_read(&mut live.scripted).await;
+        assert_eq!(usage.rows_once_decided(1).await.len(), 1);
+        accounts.set_sign_in_kind(Some(ProviderAuthMode::ApiKey));
+        live.scripted
+            .script
+            .send(&web_search_frame("ws_6", "search"));
+        assert_eq!(usage.rows_once_decided(2).await.len(), 2);
+        (vec![None, Some(1)], vec![2_250, 10_000])
+    } else {
+        // The opened pages are no row; each repeat is decided and passed over.
+        assert_eq!(usage.rows_once_decided(5).await.len(), 3);
+        (vec![Some(1); 3], vec![10_000; 3])
+    };
+    poll_until(
+        || {
+            lock(&usage.costs)
+                .iter()
+                .map(|request| request.rows.len())
+                .sum::<usize>()
+        },
+        |priced| *priced >= expected.len(),
+    )
+    .await;
+    stop.cancel();
+    if is_plan {
+        // No search of the plan's reached the record: no event, row or sighting was written.
+        assert_eq!(usage.handed.load(Ordering::Relaxed), 2);
+    }
+    let rows: Vec<Option<u64>> = lock(&usage.metered)
+        .iter()
+        .map(|metered| metered.delta.request.web_search_requests)
+        .collect();
+    assert_eq!(rows, charged);
+    let shares: Vec<u64> = lock(&usage.costs)
+        .iter()
+        .flat_map(|request| request.rows.iter().map(|row| row.cost_usd_micros.0.get()))
+        .collect();
+    assert_eq!(shares, expected);
+    assert!(lock(&usage.held).is_empty());
+}
+
 impl GatedUsage {
     /// A record whose gate `gate` opens.
     pub(crate) fn new(gate: watch::Receiver<bool>) -> Self {
@@ -150,13 +338,6 @@ impl GatedUsage {
             .map(|metered| metered.delta.axis_deltas.input)
             .collect()
     }
-}
-
-// The usage record's table of sightings on a store test database of its own, beside the test's
-// account, and its writer.
-struct SightingRecord {
-    writer: DatabaseWriter,
-    database: TestDatabase,
 }
 
 impl SightingRecord {
@@ -327,51 +508,6 @@ pub(crate) async fn answer_region_read(scripted: &mut ScriptedCodexService) {
         .answer(&request, &json!({ "config": {}, "origins": {} }));
 }
 
-// More reports than the recorder's queue holds, metered while the sink is stalled, are each
-// recorded once the sink moves, in metering order. Killed by a full queue that drops a batch, and
-// by recording the batches out of order.
-#[tokio::test]
-async fn a_stalled_sink_loses_no_metered_spend_and_records_it_in_order() {
-    let mut live = LiveCodexSession::start(&[]).await;
-    tokio::time::pause();
-    let (open, gate) = watch::channel(false);
-    let usage = Arc::new(GatedUsage::new(gate));
-    assert!(
-        live.driver
-            .ports
-            .usage
-            .register(Arc::clone(&usage) as _)
-            .is_ok()
-    );
-    // Report k carries k tokens more than the one before.
-    let reports = u64::try_from(USAGE_RECORDER_QUEUE).expect("the queue's size fits") + 8;
-    let mut total = 0;
-    for report in 1..=reports {
-        total += report;
-        live.scripted.script.send(&token_usage_frame(
-            TEST_THREAD,
-            &json!({"inputTokens": total, "outputTokens": 0, "totalTokens": total}),
-            &json!({"inputTokens": report, "outputTokens": 0, "totalTokens": report}),
-        ));
-    }
-    answer_region_read(&mut live.scripted).await;
-    // The paused clock moves only once every task waits, so the session's task has metered every
-    // report it can, past the queue's room, and waits on the full queue.
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    let handed_while_stalled = usage.handed.load(Ordering::Relaxed);
-    open.send_replace(true);
-
-    let expected: Vec<Option<u64>> = (1..=reports).map(Some).collect();
-    poll_until(
-        || usage.input_deltas(),
-        |deltas| deltas.len() >= expected.len(),
-    )
-    .await;
-    // The sink held the first delta alone while stalled.
-    assert_eq!(handed_while_stalled, 1);
-    assert_eq!(usage.input_deltas(), expected);
-}
-
 /// An `item/completed` frame on the session's thread and the test's turn completing the
 /// `webSearch` item `search_id` whose action is `action`.
 fn web_search_frame(search_id: &str, action: &str) -> Value {
@@ -401,140 +537,4 @@ fn rollout_search_line(at: &str, search_id: &str, action: &str) -> Value {
             "internal_chat_message_metadata_passthrough": {"turn_id": TEST_TURN},
         },
     })
-}
-
-// A turn's two billed searches, a page it opened and the first search stated again on the stream,
-// then its rollout file naming the second search again, a search only the file names and a page
-// it opened: on an API key each billed search is charged once at OpenAI's published $0.01, since
-// the model's row carries no per-search rate, and on a plan each is part of the plan, leaving no
-// event, row or sighting, though a token row after them and a search once the account reads as a
-// key both land. Killed by no charge (no cost), by an opened page or a repeat charged (more than
-// three), by the file's search left uncharged (two), by holding a row with no search rate
-// (nothing priced), by charging a plan's searches and by recording them at no charge (a plan's
-// searches handed to the record).
-#[rstest]
-#[case::api_key(ProviderAuthMode::ApiKey)]
-#[case::plan(ProviderAuthMode::OauthSubscription)]
-#[tokio::test]
-async fn each_billed_search_is_charged_once_on_a_key_and_never_on_a_plan(
-    #[case] sign_in_kind: ProviderAuthMode,
-) {
-    let mut live = LiveCodexSession::start(&[]).await;
-    let usage = Arc::new(GatedUsage::new(watch::channel(true).1));
-    let accounts = Arc::new(TestProviderAccounts::new(
-        CurrentProviderAccount::NoneRegistered,
-    ));
-    accounts.set_sign_in_kind(Some(sign_in_kind));
-    let scratch = TempDir::new().expect("a scratch folder");
-    let stop = CancellationToken::new();
-    let (price_list, _server) = started_list(
-        &scratch.path().join("price-list"),
-        r#"W/"gpt-5""#,
-        br#"{"m1": {"input_cost_per_token": 3e-06},
-            "seed-only": {"input_cost_per_token": 2e-06},
-            "gpt-5": {"input_cost_per_token": 1.25e-06, "output_cost_per_token": 1e-05}}"#,
-        &stop,
-    )
-    .await;
-    let ports = &live.driver.ports;
-    assert!(ports.usage.register(Arc::clone(&usage) as _).is_ok());
-    assert!(ports.request_held.register(Arc::clone(&usage) as _).is_ok());
-    assert!(ports.price_list.register(price_list).is_ok());
-    assert!(
-        ports
-            .provider_accounts
-            .register(Arc::clone(&accounts) as Arc<dyn ProviderAccountReader>)
-            .is_ok()
-    );
-
-    for (search_id, action) in [
-        ("ws_1", "search"),
-        ("ws_2", "openPage"),
-        ("ws_3", "search"),
-        ("ws_1", "search"),
-    ] {
-        live.scripted
-            .script
-            .send(&web_search_frame(search_id, action));
-    }
-    let is_plan = sign_in_kind == ProviderAuthMode::OauthSubscription;
-    // A plan's searches record nothing, so no region is read for them.
-    if !is_plan {
-        answer_region_read(&mut live.scripted).await;
-    }
-    let at = "2026-11-14T10:00:00.000Z";
-    let mut file = CodexRolloutFile::default();
-    let hand_over: Vec<CodexExportedResponse> = [
-        json!({"timestamp": at, "type": "session_meta", "payload": {"id": TEST_THREAD}}),
-        json!({"timestamp": at, "type": "turn_context",
-            "payload": {"turn_id": TEST_TURN, "model": "gpt-5"}}),
-        json!({"timestamp": at, "type": "event_msg", "payload": {
-            "type": "thread_settings_applied", "thread_id": TEST_THREAD, "thread_settings": {}}}),
-        rollout_search_line(at, "ws_3", "search"),
-        rollout_search_line(at, "ws_4", "search"),
-        rollout_search_line(at, "ws_5", "open_page"),
-    ]
-    .iter()
-    .filter_map(|line| file.read_line(line.to_string().as_bytes(), 0))
-    .filter_map(|request| {
-        let provider_account_id = live.scripted.service.account_at(request.at_ms);
-        CodexExportedResponse::from_rollout(TEST_THREAD, request, None, provider_account_id)
-    })
-    .collect();
-    assert!(
-        live.scripted
-            .service
-            .push_session_item(
-                &live.session_id,
-                CodexSessionInbound::ExportedResponses(hand_over)
-            )
-            .is_ok()
-    );
-
-    let (charged, expected) = if is_plan {
-        // The recorder takes the session's spend in order, so a token row after the searches lands
-        // only once each was decided; then a search on the account, now a key's, lands.
-        let counts = json!({"inputTokens": 1_000, "outputTokens": 100, "totalTokens": 1_100});
-        live.scripted
-            .script
-            .send(&token_usage_frame(TEST_THREAD, &counts, &counts));
-        answer_region_read(&mut live.scripted).await;
-        assert_eq!(usage.rows_once_decided(1).await.len(), 1);
-        accounts.set_sign_in_kind(Some(ProviderAuthMode::ApiKey));
-        live.scripted
-            .script
-            .send(&web_search_frame("ws_6", "search"));
-        assert_eq!(usage.rows_once_decided(2).await.len(), 2);
-        (vec![None, Some(1)], vec![2_250, 10_000])
-    } else {
-        // The opened pages are no row; each repeat is decided and passed over.
-        assert_eq!(usage.rows_once_decided(5).await.len(), 3);
-        (vec![Some(1); 3], vec![10_000; 3])
-    };
-    poll_until(
-        || {
-            lock(&usage.costs)
-                .iter()
-                .map(|request| request.rows.len())
-                .sum::<usize>()
-        },
-        |priced| *priced >= expected.len(),
-    )
-    .await;
-    stop.cancel();
-    if is_plan {
-        // No search of the plan's reached the record: no event, row or sighting was written.
-        assert_eq!(usage.handed.load(Ordering::Relaxed), 2);
-    }
-    let rows: Vec<Option<u64>> = lock(&usage.metered)
-        .iter()
-        .map(|metered| metered.delta.request.web_search_requests)
-        .collect();
-    assert_eq!(rows, charged);
-    let shares: Vec<u64> = lock(&usage.costs)
-        .iter()
-        .flat_map(|request| request.rows.iter().map(|row| row.cost_usd_micros.0.get()))
-        .collect();
-    assert_eq!(shares, expected);
-    assert!(lock(&usage.held).is_empty());
 }

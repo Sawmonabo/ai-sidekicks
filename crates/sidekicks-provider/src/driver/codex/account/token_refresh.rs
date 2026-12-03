@@ -50,22 +50,21 @@ pub(crate) enum CodexRenewal {
 #[error("the sign-in in the Codex account's home could not be renewed")]
 pub(crate) struct CodexRenewalFailed(#[source] Arc<DriverError>);
 
-impl From<DriverError> for CodexRenewalFailed {
-    fn from(error: DriverError) -> Self {
-        Self(Arc::new(error))
-    }
-}
-
-impl From<CodexError> for CodexRenewalFailed {
-    fn from(error: CodexError) -> Self {
-        Self::from(DriverError::from(error))
-    }
-}
-
 /// The switching service's renewer, holding the account legs weakly: the legs hold the switching
 /// account it is attached to, so a strong hold would keep both alive for good.
 pub(crate) struct CodexTokenRenewer {
     legs: Weak<CodexAccountLegs>,
+}
+
+/// The answer to Codex's token refresh, `{accessToken, chatgptAccountId, chatgptPlanType}`,
+/// borrowing the tokens so the access token leaves its wrapper only as the answer is encoded.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodexTokenRefreshAnswer<'tokens> {
+    #[serde(serialize_with = "serialize_secret")]
+    access_token: &'tokens SecretString,
+    chatgpt_account_id: &'tokens str,
+    chatgpt_plan_type: Option<&'tokens str>,
 }
 
 impl CodexTokenRenewer {
@@ -169,17 +168,6 @@ impl CodexAccountLegs {
     }
 }
 
-/// The answer to Codex's token refresh, `{accessToken, chatgptAccountId, chatgptPlanType}`,
-/// borrowing the tokens so the access token leaves its wrapper only as the answer is encoded.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct CodexTokenRefreshAnswer<'tokens> {
-    #[serde(serialize_with = "serialize_secret")]
-    access_token: &'tokens SecretString,
-    chatgpt_account_id: &'tokens str,
-    chatgpt_plan_type: Option<&'tokens str>,
-}
-
 impl<'tokens> From<&'tokens CodexAuthTokens> for CodexTokenRefreshAnswer<'tokens> {
     fn from(tokens: &'tokens CodexAuthTokens) -> Self {
         Self {
@@ -187,6 +175,18 @@ impl<'tokens> From<&'tokens CodexAuthTokens> for CodexTokenRefreshAnswer<'tokens
             chatgpt_account_id: &tokens.chatgpt_account_id,
             chatgpt_plan_type: tokens.chatgpt_plan_type.as_deref(),
         }
+    }
+}
+
+impl From<DriverError> for CodexRenewalFailed {
+    fn from(error: DriverError) -> Self {
+        Self(Arc::new(error))
+    }
+}
+
+impl From<CodexError> for CodexRenewalFailed {
+    fn from(error: CodexError) -> Self {
+        Self::from(DriverError::from(error))
     }
 }
 

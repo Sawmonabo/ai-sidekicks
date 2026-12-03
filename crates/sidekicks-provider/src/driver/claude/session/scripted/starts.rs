@@ -149,16 +149,6 @@ pub(crate) struct ScriptedStarts {
     pub(crate) keychain: StandInKeychain,
 }
 
-impl Default for ScriptedStarts {
-    fn default() -> Self {
-        Self {
-            tables: Mutex::default(),
-            started: Notify::new(),
-            keychain: stand_in_keychain(),
-        }
-    }
-}
-
 impl ScriptedStarts {
     /// Scripts the next session start to bring up `channel`.
     pub(crate) fn script_session(&self, channel: Arc<ScriptedChannel>) {
@@ -273,6 +263,16 @@ impl ScriptedStarts {
 
     fn lock(&self) -> MutexGuard<'_, ScriptedStartTables> {
         sidekicks_std::mutex_lock::lock(&self.tables)
+    }
+}
+
+impl Default for ScriptedStarts {
+    fn default() -> Self {
+        Self {
+            tables: Mutex::default(),
+            started: Notify::new(),
+            keychain: stand_in_keychain(),
+        }
     }
 }
 

@@ -19,33 +19,6 @@ use crate::git::process::version::{GitFeature, GitVersion};
 use crate::git::turn_snapshot::diagnostics::CaptureDiagnostic;
 use crate::git::turn_snapshot::held_checkout::CaptureRoots;
 
-/// The checkout one capture records, every field resolved by the caller.
-#[derive(Clone, Debug)]
-pub struct CheckoutCaptureInput {
-    /// The folder of the capture's owner, whose capture folders hold its captures: a session's
-    /// storage folder, or the folder a workflow run's caller names.
-    pub owner_folder: PathBuf,
-    /// Where the run or the command works: the worktree, or the bound folder of a bound root.
-    pub execution_root: PathBuf,
-    /// The top level of the working tree holding `execution_root`, as its caller records it; a
-    /// value the live tree disagrees with fails the capture.
-    pub checkout_root: PathBuf,
-    /// When the capture is taken: both of its commit's dates, so its id never depends on the
-    /// host's time zone or on when the capture ran.
-    pub captured_at: Timestamp,
-}
-
-impl CheckoutCaptureInput {
-    /// The folders the capture's start checks and holds.
-    pub(crate) fn roots(&self) -> CaptureRoots<'_> {
-        CaptureRoots {
-            owner_folder: &self.owner_folder,
-            execution_root: &self.execution_root,
-            checkout_root: &self.checkout_root,
-        }
-    }
-}
-
 /// Set on every git call that reads or writes an index outside the repository: a split index
 /// would put its shared part in the repository's git folder and could expire one the live index
 /// still uses, and a file-system monitor would answer for the live index, not this one.
@@ -118,6 +91,33 @@ pub(crate) const SPARSE_SEED_INDEX_LOCK_ATTEMPTS: u32 = 4;
 /// The wait between the lock attempts.
 pub(crate) const SPARSE_SEED_INDEX_LOCK_RETRY_DELAY: Duration = Duration::from_millis(25);
 
+/// The checkout one capture records, every field resolved by the caller.
+#[derive(Clone, Debug)]
+pub struct CheckoutCaptureInput {
+    /// The folder of the capture's owner, whose capture folders hold its captures: a session's
+    /// storage folder, or the folder a workflow run's caller names.
+    pub owner_folder: PathBuf,
+    /// Where the run or the command works: the worktree, or the bound folder of a bound root.
+    pub execution_root: PathBuf,
+    /// The top level of the working tree holding `execution_root`, as its caller records it; a
+    /// value the live tree disagrees with fails the capture.
+    pub checkout_root: PathBuf,
+    /// When the capture is taken: both of its commit's dates, so its id never depends on the
+    /// host's time zone or on when the capture ran.
+    pub captured_at: Timestamp,
+}
+
+impl CheckoutCaptureInput {
+    /// The folders the capture's start checks and holds.
+    pub(crate) fn roots(&self) -> CaptureRoots<'_> {
+        CaptureRoots {
+            owner_folder: &self.owner_folder,
+            execution_root: &self.execution_root,
+            checkout_root: &self.checkout_root,
+        }
+    }
+}
+
 /// A listed file over [`LARGE_FILE_BYTES`], left out of a capture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LargeFile {
@@ -151,6 +151,17 @@ pub(crate) struct SizePartition {
     pub(crate) large_entries: Vec<Vec<u8>>,
     /// Every left-out entry's bytes as the listing held them, for the `Left-Out-Paths:` trailer.
     pub(crate) left_out_entries: Vec<Vec<u8>>,
+}
+
+/// The cone partition of one `-z` listing. The out-of-cone entries stay undecoded slices of the
+/// listing, a trailing slash kept, because the boundary subtraction compares them against another
+/// git listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SparseListingPartition<'listing> {
+    /// The in-cone entries as one NUL-terminated listing; the whole listing when nothing is sparse.
+    pub(crate) in_cone_listing: Cow<'listing, [u8]>,
+    /// The entries outside the cone, each as the listing holds it.
+    pub(crate) out_of_cone_entries: Vec<&'listing [u8]>,
 }
 
 /// The daemon run's one record of the old gits already reported: the places and features whose git
@@ -255,17 +266,6 @@ pub(crate) fn join_nul_terminated_listing<Entry: AsRef<[u8]>>(
         listing.push(0);
     }
     listing
-}
-
-/// The cone partition of one `-z` listing. The out-of-cone entries stay undecoded slices of the
-/// listing, a trailing slash kept, because the boundary subtraction compares them against another
-/// git listing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SparseListingPartition<'listing> {
-    /// The in-cone entries as one NUL-terminated listing; the whole listing when nothing is sparse.
-    pub(crate) in_cone_listing: Cow<'listing, [u8]>,
-    /// The entries outside the cone, each as the listing holds it.
-    pub(crate) out_of_cone_entries: Vec<&'listing [u8]>,
 }
 
 #[cfg(test)]

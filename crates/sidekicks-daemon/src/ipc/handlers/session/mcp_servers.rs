@@ -61,6 +61,47 @@ pub(crate) struct McpServerMethods {
     pub(crate) followers: Arc<SessionEventFollowers>,
 }
 
+/// What the session's switches answered and who follows them, by session: one switch at a time
+/// per session, so no switch writes over another's set; whether the driver's last answer left the
+/// switch waiting for the session's next turn or start; and the signal each open feed of the
+/// session recomposes on. A session's state goes once nothing waits and no feed follows it, or
+/// once the session closes.
+struct SessionMcpSwitches {
+    turns: KeyedLock<SessionId>,
+    /// Never held across an await.
+    sessions: Mutex<HashMap<SessionId, SessionMcpSwitchState>>,
+    /// Drops a closed session's state, which ends its open feeds; detached when the switches go.
+    _closes: FollowerAttachment,
+}
+
+/// One session's switch state.
+struct SessionMcpSwitchState {
+    /// Whether the driver's last answer was that the switch waits for a next turn or start.
+    is_waiting: bool,
+    /// Sent once per switch; each open feed holds a receiver.
+    switched: watch::Sender<()>,
+}
+
+/// One open `session.mcpServer.subscribe`: the session's list, sent first and again after each
+/// status notice of one of the session's legs and each switch of the session.
+struct SessionMcpServerFeed {
+    session_id: SessionId,
+    methods: Arc<McpServerMethods>,
+    switches: Arc<SessionMcpSwitches>,
+    notices: McpNoticeFeed,
+    /// `None` only once the feed dropped.
+    switched: Option<watch::Receiver<()>>,
+    /// Whether a list is owed: at the start and after each change.
+    is_list_owed: bool,
+}
+
+/// What woke a session's feed: a notice from the status board, whether it names the session, or
+/// `None` once the board stopped; or a switch, `false` once the switches stopped.
+enum SessionMcpChange {
+    Notice(Option<bool>),
+    Switched(bool),
+}
+
 /// Registers `session.mcpServer.subscribe`, `session.mcpServer.enabled.update` and
 /// `mcp.resource.list` over `methods`, with the switches the first two share. Fails the start when
 /// one is already registered.
@@ -99,209 +140,6 @@ pub(crate) fn register_mcp_servers(
     )
 }
 
-/// What the session's switches answered and who follows them, by session: one switch at a time
-/// per session, so no switch writes over another's set; whether the driver's last answer left the
-/// switch waiting for the session's next turn or start; and the signal each open feed of the
-/// session recomposes on. A session's state goes once nothing waits and no feed follows it, or
-/// once the session closes.
-struct SessionMcpSwitches {
-    turns: KeyedLock<SessionId>,
-    /// Never held across an await.
-    sessions: Mutex<HashMap<SessionId, SessionMcpSwitchState>>,
-    /// Drops a closed session's state, which ends its open feeds; detached when the switches go.
-    _closes: FollowerAttachment,
-}
-
-/// One session's switch state.
-struct SessionMcpSwitchState {
-    /// Whether the driver's last answer was that the switch waits for a next turn or start.
-    is_waiting: bool,
-    /// Sent once per switch; each open feed holds a receiver.
-    switched: watch::Sender<()>,
-}
-
-impl SessionMcpSwitches {
-    /// The switches, following `followers` for each session's close.
-    fn new(followers: &Arc<SessionEventFollowers>) -> Arc<Self> {
-        Arc::new_cyclic(|this: &Weak<Self>| {
-            let this = this.clone();
-            Self {
-                turns: KeyedLock::default(),
-                sessions: Mutex::default(),
-                // Runs on the log writer's pump, so it only drops the entry.
-                _closes: followers.follow_all(move |event| {
-                    if event.envelope.event_type() == SessionEventType::SessionClosed
-                        && let Some(switches) = this.upgrade()
-                    {
-                        lock(&switches.sessions).remove(&event.envelope.session_id());
-                    }
-                    Ok(())
-                }),
-            }
-        })
-    }
-
-    /// A receiver that wakes once per switch of `session_id` made from now on.
-    fn follow(&self, session_id: SessionId) -> watch::Receiver<()> {
-        lock(&self.sessions)
-            .entry(session_id)
-            .or_insert_with(|| SessionMcpSwitchState {
-                is_waiting: false,
-                switched: watch::Sender::new(()),
-            })
-            .switched
-            .subscribe()
-    }
-
-    /// Notes a switch of `session_id` and wakes its feeds: `answer` the driver's, `None` when the
-    /// driver failed, which leaves whether a switch waits as it was.
-    fn note_switched(&self, session_id: SessionId, answer: Option<McpSessionSwitch>) {
-        let mut sessions = lock(&self.sessions);
-        let state = sessions
-            .entry(session_id)
-            .or_insert_with(|| SessionMcpSwitchState {
-                is_waiting: false,
-                switched: watch::Sender::new(()),
-            });
-        match answer {
-            Some(McpSessionSwitch::Applied) => state.is_waiting = false,
-            Some(McpSessionSwitch::AtNextTurn | McpSessionSwitch::AtNextStart) => {
-                state.is_waiting = true;
-            }
-            None => {}
-        }
-        state.switched.send_replace(());
-        Self::forget_idle(&mut sessions, session_id);
-    }
-
-    /// Whether the driver's last answer for `session_id` left its switch waiting.
-    fn is_waiting(&self, session_id: SessionId) -> bool {
-        lock(&self.sessions)
-            .get(&session_id)
-            .is_some_and(|state| state.is_waiting)
-    }
-
-    /// Notes that `session_id`'s legs run every server as its switches say, so no row waits.
-    fn note_agreed(&self, session_id: SessionId) {
-        let mut sessions = lock(&self.sessions);
-        if let Some(state) = sessions.get_mut(&session_id) {
-            state.is_waiting = false;
-        }
-        Self::forget_idle(&mut sessions, session_id);
-    }
-
-    /// Drops a feed's receiver of `session_id`'s switches, then the session's state once nothing
-    /// waits and no feed follows it.
-    fn unfollow(&self, session_id: SessionId, receiver: watch::Receiver<()>) {
-        let mut sessions = lock(&self.sessions);
-        drop(receiver);
-        Self::forget_idle(&mut sessions, session_id);
-    }
-
-    fn forget_idle(
-        sessions: &mut HashMap<SessionId, SessionMcpSwitchState>,
-        session_id: SessionId,
-    ) {
-        if sessions
-            .get(&session_id)
-            .is_some_and(|state| !state.is_waiting && state.switched.receiver_count() == 0)
-        {
-            sessions.remove(&session_id);
-        }
-    }
-}
-
-/// One open `session.mcpServer.subscribe`: the session's list, sent first and again after each
-/// status notice of one of the session's legs and each switch of the session.
-struct SessionMcpServerFeed {
-    session_id: SessionId,
-    methods: Arc<McpServerMethods>,
-    switches: Arc<SessionMcpSwitches>,
-    notices: McpNoticeFeed,
-    /// `None` only once the feed dropped.
-    switched: Option<watch::Receiver<()>>,
-    /// Whether a list is owed: at the start and after each change.
-    is_list_owed: bool,
-}
-
-impl Feed for SessionMcpServerFeed {
-    type Emission = SessionMcpServerList;
-
-    fn next<'a>(
-        &'a mut self,
-        gate: &'a dyn SendGate,
-    ) -> BoxFuture<'a, Result<Option<SessionMcpServerList>, HandlerError>> {
-        async move {
-            let session_id = self.session_id;
-            while !self.is_list_owed {
-                let switched = self
-                    .switched
-                    .as_mut()
-                    .expect("the receiver is held until the feed drops");
-                let change = tokio::select! {
-                    notice = self.notices.recv() => SessionMcpChange::Notice(
-                        notice?.map(|notice| names_session(&notice, session_id)),
-                    ),
-                    is_open = switched.changed() => SessionMcpChange::Switched(is_open.is_ok()),
-                };
-                match change {
-                    SessionMcpChange::Notice(None) | SessionMcpChange::Switched(false) => {
-                        return Ok(None);
-                    }
-                    SessionMcpChange::Notice(Some(is_this_session)) => {
-                        self.is_list_owed = is_this_session;
-                    }
-                    SessionMcpChange::Switched(true) => self.is_list_owed = true,
-                }
-            }
-            if gate.ready().await.is_err() {
-                return Ok(None);
-            }
-            let list =
-                compose_session_servers(&self.methods, &self.switches, self.session_id).await?;
-            self.is_list_owed = false;
-            Ok(Some(list))
-        }
-        .boxed()
-    }
-}
-
-impl Drop for SessionMcpServerFeed {
-    fn drop(&mut self) {
-        if let Some(switched) = self.switched.take() {
-            self.switches.unfollow(self.session_id, switched);
-        }
-    }
-}
-
-/// What woke a session's feed: a notice from the status board, whether it names the session, or
-/// `None` once the board stopped; or a switch, `false` once the switches stopped.
-enum SessionMcpChange {
-    Notice(Option<bool>),
-    Switched(bool),
-}
-
-// Whether `notice` is a status change of one of `session_id`'s legs or a leg of it leaving.
-fn names_session(notice: &McpSubscribeEmission, session_id: SessionId) -> bool {
-    match notice {
-        McpSubscribeEmission::StatusChanged(
-            McpServerStatusChangedNotice::SessionFeed {
-                session_id: noticed,
-                ..
-            }
-            | McpServerStatusChangedNotice::SessionEnded {
-                session_id: noticed,
-                ..
-            },
-        ) => *noticed == session_id,
-        McpSubscribeEmission::StatusChanged(McpServerStatusChangedNotice::MachineProbe {
-            ..
-        })
-        | McpSubscribeEmission::ConfigChanged(_)
-        | McpSubscribeEmission::GovernanceEvent(_) => false,
-    }
-}
-
 /// Opens the session's server feed: refused `session.notFound` for a session the daemon does not
 /// hold, with nothing open; its place on the status board and among the session's switches are
 /// taken before the first list is composed, so no change falls between.
@@ -321,84 +159,6 @@ async fn follow_session_servers(
         switched,
         is_list_owed: true,
     })
-}
-
-/// The tool servers `session_id`'s stored leg holds, each with its switch, with the leg's run;
-/// `None` for a session that never ran. Fails as the read fails.
-async fn read_session_tool_servers(
-    methods: &McpServerMethods,
-    session_id: SessionId,
-) -> Result<Option<(RunId, Vec<SessionToolServer>)>, HandlerError> {
-    let leg = read_session_leg(&methods.sources.pool, session_id)
-        .await
-        .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-    Ok(leg.map(|leg| {
-        (
-            leg.run_id,
-            leg.spawn_config.tool_servers.unwrap_or_default(),
-        )
-    }))
-}
-
-/// The session's list: one row per server of its stored set, its status folded over the legs
-/// that report it by severity, `unknown` where none does; off where the session's switch is off
-/// or every live leg reporting it switched it off; and waiting while the driver's last answer left
-/// the switch for a next turn or start and the legs still disagree with it. Fails as the stored
-/// leg's read fails.
-async fn compose_session_servers(
-    methods: &McpServerMethods,
-    switches: &SessionMcpSwitches,
-    session_id: SessionId,
-) -> Result<SessionMcpServerList, HandlerError> {
-    let tool_servers = read_session_tool_servers(methods, session_id)
-        .await?
-        .map(|(_, tool_servers)| tool_servers)
-        .unwrap_or_default();
-    let readings = methods.statuses.session_server_readings(session_id);
-    let is_waiting = switches.is_waiting(session_id);
-    let servers: Vec<SessionMcpServer> = tool_servers
-        .iter()
-        .map(|tool_server| {
-            let server_name = tool_server.binding.server_name();
-            let legs: Vec<McpServerReading> = readings
-                .iter()
-                .filter(|(name, _)| name == server_name)
-                .map(|(_, reading)| *reading)
-                .collect();
-            // A leg reports a status only while the server runs on it.
-            let statuses = legs.iter().filter_map(|reading| match reading {
-                McpServerReading::Observed(status) => Some(*status),
-                McpServerReading::SwitchedOff => None,
-            });
-            let is_running = statuses.clone().next().is_some();
-            let status = McpServerStatus::most_severe(statuses).unwrap_or(McpServerStatus::Unknown);
-            let enabled = is_shown_enabled(tool_server, &legs);
-            SessionMcpServer {
-                server_name: server_name.clone(),
-                status,
-                reason: None,
-                enabled,
-                pending_until_next_turn: is_waiting && is_running != enabled,
-            }
-        })
-        .collect();
-    if is_waiting && !servers.iter().any(|server| server.pending_until_next_turn) {
-        switches.note_agreed(session_id);
-    }
-    Ok(SessionMcpServerList {
-        session_id,
-        servers,
-    })
-}
-
-// Whether `tool_server`'s row reads on: the session's switch is on and not every leg of `legs`
-// reporting it has its provider switch it off.
-fn is_shown_enabled(tool_server: &SessionToolServer, legs: &[McpServerReading]) -> bool {
-    tool_server.is_enabled
-        && (legs.is_empty()
-            || !legs
-                .iter()
-                .all(|reading| *reading == McpServerReading::SwitchedOff))
 }
 
 // Switches `server_name` on or off for the session alone: refused `session.notFound` for a
@@ -521,6 +281,246 @@ async fn list_resources(
         resources,
         complete,
     })
+}
+
+impl SessionMcpSwitches {
+    /// The switches, following `followers` for each session's close.
+    fn new(followers: &Arc<SessionEventFollowers>) -> Arc<Self> {
+        Arc::new_cyclic(|this: &Weak<Self>| {
+            let this = this.clone();
+            Self {
+                turns: KeyedLock::default(),
+                sessions: Mutex::default(),
+                // Runs on the log writer's pump, so it only drops the entry.
+                _closes: followers.follow_all(move |event| {
+                    if event.envelope.event_type() == SessionEventType::SessionClosed
+                        && let Some(switches) = this.upgrade()
+                    {
+                        lock(&switches.sessions).remove(&event.envelope.session_id());
+                    }
+                    Ok(())
+                }),
+            }
+        })
+    }
+
+    /// A receiver that wakes once per switch of `session_id` made from now on.
+    fn follow(&self, session_id: SessionId) -> watch::Receiver<()> {
+        lock(&self.sessions)
+            .entry(session_id)
+            .or_insert_with(|| SessionMcpSwitchState {
+                is_waiting: false,
+                switched: watch::Sender::new(()),
+            })
+            .switched
+            .subscribe()
+    }
+
+    /// Notes a switch of `session_id` and wakes its feeds: `answer` the driver's, `None` when the
+    /// driver failed, which leaves whether a switch waits as it was.
+    fn note_switched(&self, session_id: SessionId, answer: Option<McpSessionSwitch>) {
+        let mut sessions = lock(&self.sessions);
+        let state = sessions
+            .entry(session_id)
+            .or_insert_with(|| SessionMcpSwitchState {
+                is_waiting: false,
+                switched: watch::Sender::new(()),
+            });
+        match answer {
+            Some(McpSessionSwitch::Applied) => state.is_waiting = false,
+            Some(McpSessionSwitch::AtNextTurn | McpSessionSwitch::AtNextStart) => {
+                state.is_waiting = true;
+            }
+            None => {}
+        }
+        state.switched.send_replace(());
+        Self::forget_idle(&mut sessions, session_id);
+    }
+
+    /// Whether the driver's last answer for `session_id` left its switch waiting.
+    fn is_waiting(&self, session_id: SessionId) -> bool {
+        lock(&self.sessions)
+            .get(&session_id)
+            .is_some_and(|state| state.is_waiting)
+    }
+
+    /// Notes that `session_id`'s legs run every server as its switches say, so no row waits.
+    fn note_agreed(&self, session_id: SessionId) {
+        let mut sessions = lock(&self.sessions);
+        if let Some(state) = sessions.get_mut(&session_id) {
+            state.is_waiting = false;
+        }
+        Self::forget_idle(&mut sessions, session_id);
+    }
+
+    /// Drops a feed's receiver of `session_id`'s switches, then the session's state once nothing
+    /// waits and no feed follows it.
+    fn unfollow(&self, session_id: SessionId, receiver: watch::Receiver<()>) {
+        let mut sessions = lock(&self.sessions);
+        drop(receiver);
+        Self::forget_idle(&mut sessions, session_id);
+    }
+
+    fn forget_idle(
+        sessions: &mut HashMap<SessionId, SessionMcpSwitchState>,
+        session_id: SessionId,
+    ) {
+        if sessions
+            .get(&session_id)
+            .is_some_and(|state| !state.is_waiting && state.switched.receiver_count() == 0)
+        {
+            sessions.remove(&session_id);
+        }
+    }
+}
+
+impl Feed for SessionMcpServerFeed {
+    type Emission = SessionMcpServerList;
+
+    fn next<'a>(
+        &'a mut self,
+        gate: &'a dyn SendGate,
+    ) -> BoxFuture<'a, Result<Option<SessionMcpServerList>, HandlerError>> {
+        async move {
+            let session_id = self.session_id;
+            while !self.is_list_owed {
+                let switched = self
+                    .switched
+                    .as_mut()
+                    .expect("the receiver is held until the feed drops");
+                let change = tokio::select! {
+                    notice = self.notices.recv() => SessionMcpChange::Notice(
+                        notice?.map(|notice| names_session(&notice, session_id)),
+                    ),
+                    is_open = switched.changed() => SessionMcpChange::Switched(is_open.is_ok()),
+                };
+                match change {
+                    SessionMcpChange::Notice(None) | SessionMcpChange::Switched(false) => {
+                        return Ok(None);
+                    }
+                    SessionMcpChange::Notice(Some(is_this_session)) => {
+                        self.is_list_owed = is_this_session;
+                    }
+                    SessionMcpChange::Switched(true) => self.is_list_owed = true,
+                }
+            }
+            if gate.ready().await.is_err() {
+                return Ok(None);
+            }
+            let list =
+                compose_session_servers(&self.methods, &self.switches, self.session_id).await?;
+            self.is_list_owed = false;
+            Ok(Some(list))
+        }
+        .boxed()
+    }
+}
+
+impl Drop for SessionMcpServerFeed {
+    fn drop(&mut self) {
+        if let Some(switched) = self.switched.take() {
+            self.switches.unfollow(self.session_id, switched);
+        }
+    }
+}
+
+/// The session's list: one row per server of its stored set, its status folded over the legs
+/// that report it by severity, `unknown` where none does; off where the session's switch is off
+/// or every live leg reporting it switched it off; and waiting while the driver's last answer left
+/// the switch for a next turn or start and the legs still disagree with it. Fails as the stored
+/// leg's read fails.
+async fn compose_session_servers(
+    methods: &McpServerMethods,
+    switches: &SessionMcpSwitches,
+    session_id: SessionId,
+) -> Result<SessionMcpServerList, HandlerError> {
+    let tool_servers = read_session_tool_servers(methods, session_id)
+        .await?
+        .map(|(_, tool_servers)| tool_servers)
+        .unwrap_or_default();
+    let readings = methods.statuses.session_server_readings(session_id);
+    let is_waiting = switches.is_waiting(session_id);
+    let servers: Vec<SessionMcpServer> = tool_servers
+        .iter()
+        .map(|tool_server| {
+            let server_name = tool_server.binding.server_name();
+            let legs: Vec<McpServerReading> = readings
+                .iter()
+                .filter(|(name, _)| name == server_name)
+                .map(|(_, reading)| *reading)
+                .collect();
+            // A leg reports a status only while the server runs on it.
+            let statuses = legs.iter().filter_map(|reading| match reading {
+                McpServerReading::Observed(status) => Some(*status),
+                McpServerReading::SwitchedOff => None,
+            });
+            let is_running = statuses.clone().next().is_some();
+            let status = McpServerStatus::most_severe(statuses).unwrap_or(McpServerStatus::Unknown);
+            let enabled = is_shown_enabled(tool_server, &legs);
+            SessionMcpServer {
+                server_name: server_name.clone(),
+                status,
+                reason: None,
+                enabled,
+                pending_until_next_turn: is_waiting && is_running != enabled,
+            }
+        })
+        .collect();
+    if is_waiting && !servers.iter().any(|server| server.pending_until_next_turn) {
+        switches.note_agreed(session_id);
+    }
+    Ok(SessionMcpServerList {
+        session_id,
+        servers,
+    })
+}
+
+/// The tool servers `session_id`'s stored leg holds, each with its switch, with the leg's run;
+/// `None` for a session that never ran. Fails as the read fails.
+async fn read_session_tool_servers(
+    methods: &McpServerMethods,
+    session_id: SessionId,
+) -> Result<Option<(RunId, Vec<SessionToolServer>)>, HandlerError> {
+    let leg = read_session_leg(&methods.sources.pool, session_id)
+        .await
+        .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+    Ok(leg.map(|leg| {
+        (
+            leg.run_id,
+            leg.spawn_config.tool_servers.unwrap_or_default(),
+        )
+    }))
+}
+
+// Whether `tool_server`'s row reads on: the session's switch is on and not every leg of `legs`
+// reporting it has its provider switch it off.
+fn is_shown_enabled(tool_server: &SessionToolServer, legs: &[McpServerReading]) -> bool {
+    tool_server.is_enabled
+        && (legs.is_empty()
+            || !legs
+                .iter()
+                .all(|reading| *reading == McpServerReading::SwitchedOff))
+}
+
+// Whether `notice` is a status change of one of `session_id`'s legs or a leg of it leaving.
+fn names_session(notice: &McpSubscribeEmission, session_id: SessionId) -> bool {
+    match notice {
+        McpSubscribeEmission::StatusChanged(
+            McpServerStatusChangedNotice::SessionFeed {
+                session_id: noticed,
+                ..
+            }
+            | McpServerStatusChangedNotice::SessionEnded {
+                session_id: noticed,
+                ..
+            },
+        ) => *noticed == session_id,
+        McpSubscribeEmission::StatusChanged(McpServerStatusChangedNotice::MachineProbe {
+            ..
+        })
+        | McpSubscribeEmission::ConfigChanged(_)
+        | McpSubscribeEmission::GovernanceEvent(_) => false,
+    }
 }
 
 #[cfg(test)]

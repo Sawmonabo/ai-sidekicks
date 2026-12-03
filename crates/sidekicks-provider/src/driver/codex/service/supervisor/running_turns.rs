@@ -29,6 +29,11 @@ pub(super) struct CodexRunningTurns {
     is_running: watch::Sender<bool>,
 }
 
+/// A copy's turn counted among its service's running turns until dropped.
+pub(crate) struct CodexTurnLease {
+    routing: Weak<Mutex<CodexServiceRouting>>,
+}
+
 impl CodexRunningTurns {
     /// Reads a frame of the routed connection: a turn's start or end on any of its conversations.
     pub(super) fn observe(&mut self, method: &str, params: &RawValue) {
@@ -78,21 +83,6 @@ impl CodexRunningTurns {
     }
 }
 
-/// A copy's turn counted among its service's running turns until dropped.
-pub(crate) struct CodexTurnLease {
-    routing: Weak<Mutex<CodexServiceRouting>>,
-}
-
-impl Drop for CodexTurnLease {
-    fn drop(&mut self) {
-        if let Some(routing) = self.routing.upgrade() {
-            let turns = &mut lock(&routing).running_turns;
-            turns.leased -= 1;
-            turns.publish();
-        }
-    }
-}
-
 impl CodexService {
     /// Counts a copy's turn among the service's running turns until the lease is dropped.
     pub(crate) fn lease_turn(&self) -> CodexTurnLease {
@@ -114,5 +104,15 @@ impl CodexService {
         let mut is_running = self.lock_routing().running_turns.is_running.subscribe();
         // The sender lives with the service's routing, which outlives this wait.
         drop(is_running.wait_for(|is_running| !*is_running).await);
+    }
+}
+
+impl Drop for CodexTurnLease {
+    fn drop(&mut self) {
+        if let Some(routing) = self.routing.upgrade() {
+            let turns = &mut lock(&routing).running_turns;
+            turns.leased -= 1;
+            turns.publish();
+        }
     }
 }

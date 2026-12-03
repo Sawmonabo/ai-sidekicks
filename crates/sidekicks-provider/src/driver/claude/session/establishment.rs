@@ -4,14 +4,6 @@
 //! speed and a planning session's Plan onto it, and either installs it as the session's live
 //! process, with its stream, routing and task, or ends it; nothing is left half adopted.
 
-mod checks;
-pub(crate) mod context;
-mod errors;
-pub(crate) mod figures;
-mod fork;
-pub(crate) mod resume;
-pub(crate) mod spawn_sources;
-
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -103,6 +95,14 @@ use crate::port::tool_server_route::ToolServerConversation;
 use crate::run::posture::CredentialPolicyResolveError;
 use crate::tool_call_arguments::ToolCallArgumentStore;
 
+mod checks;
+pub(crate) mod context;
+mod errors;
+pub(crate) mod figures;
+mod fork;
+pub(crate) mod resume;
+pub(crate) mod spawn_sources;
+
 /// What every establishment shares: the build processes start from, the figures held for it, the
 /// session's slots and runs, and the pieces a live process is wired through.
 pub(crate) struct ClaudeSessionEstablishment {
@@ -139,30 +139,6 @@ pub(crate) struct ClaudeSessionEstablishment {
 enum ClaudeCallbackBinding {
     Own(CallbackToolSpawnBinding),
     Shared(Arc<CallbackToolSpawnBinding>),
-}
-
-impl ClaudeCallbackBinding {
-    // The spawn failed: its own registry is undone, a shared one stays its owner's.
-    fn roll_back(self) {
-        match self {
-            Self::Own(binding) => binding.rollback(),
-            Self::Shared(_) => {}
-        }
-    }
-
-    fn dispatcher(&self) -> &CallbackToolDispatcher {
-        match self {
-            Self::Own(binding) => binding.dispatcher(),
-            Self::Shared(binding) => binding.dispatcher(),
-        }
-    }
-
-    fn into_shared(self) -> Arc<CallbackToolSpawnBinding> {
-        match self {
-            Self::Own(binding) => Arc::new(binding),
-            Self::Shared(binding) => binding,
-        }
-    }
 }
 
 // Whether the model the process runs, and the effort the lead asked for, are checked against the
@@ -873,6 +849,30 @@ impl ClaudeSessionEstablishment {
             .remove_exited(live.session_id, started.identity);
         if let Some(socket) = &live.messaging_socket {
             ClaudeSessionInboxes::remove_process_socket(live.session_id, socket).await;
+        }
+    }
+}
+
+impl ClaudeCallbackBinding {
+    // The spawn failed: its own registry is undone, a shared one stays its owner's.
+    fn roll_back(self) {
+        match self {
+            Self::Own(binding) => binding.rollback(),
+            Self::Shared(_) => {}
+        }
+    }
+
+    fn dispatcher(&self) -> &CallbackToolDispatcher {
+        match self {
+            Self::Own(binding) => binding.dispatcher(),
+            Self::Shared(binding) => binding.dispatcher(),
+        }
+    }
+
+    fn into_shared(self) -> Arc<CallbackToolSpawnBinding> {
+        match self {
+            Self::Own(binding) => Arc::new(binding),
+            Self::Shared(binding) => binding,
         }
     }
 }

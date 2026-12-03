@@ -7,27 +7,6 @@ use sidekicks_store::events::session::read::MalformedStoredEventError;
 use super::read_streamed_pieces;
 use crate::transcript::test_log::TranscriptTestLog;
 
-// Writes a reply row at `sequence` holding `body`, its payload stored as `payload`, past the
-// append path, as only damage leaves one.
-fn plant_row(log: &TranscriptTestLog, sequence: i64, payload: &str, body: &[u8]) {
-    log.session_log
-        .writer
-        .execute(
-            "INSERT INTO session_events (id, session_id, sequence, occurred_at, monotonic_ns,
-               category, type, payload, content_payload)
-             VALUES (?1, ?2, ?3, '2026-10-21T09:00:00.000Z', 0, 'agentLifecycle',
-               'agent.message.sent', ?4, ?5)",
-            params![
-                mint_uuid_v7().to_string(),
-                log.session_log.session_id.text().as_str(),
-                sequence,
-                payload,
-                body
-            ],
-        )
-        .expect("the planted row is written");
-}
-
 // A payload no JSON function reads fails the read as the damaged row it is, named by its
 // sequence. Killed by answering SQLite's bare failure, which names no row.
 #[test]
@@ -49,4 +28,25 @@ fn a_payload_that_is_no_json_is_named_as_damage() {
         malformed.session_id,
         log.session_log.session_id.text().as_str()
     );
+}
+
+// Writes a reply row at `sequence` holding `body`, its payload stored as `payload`, past the
+// append path, as only damage leaves one.
+fn plant_row(log: &TranscriptTestLog, sequence: i64, payload: &str, body: &[u8]) {
+    log.session_log
+        .writer
+        .execute(
+            "INSERT INTO session_events (id, session_id, sequence, occurred_at, monotonic_ns,
+               category, type, payload, content_payload)
+             VALUES (?1, ?2, ?3, '2026-10-21T09:00:00.000Z', 0, 'agentLifecycle',
+               'agent.message.sent', ?4, ?5)",
+            params![
+                mint_uuid_v7().to_string(),
+                log.session_log.session_id.text().as_str(),
+                sequence,
+                payload,
+                body
+            ],
+        )
+        .expect("the planted row is written");
 }

@@ -12,10 +12,6 @@
 //! rule would stretch over a force push or a branch delete is never handed over: the daemon answers
 //! each ask it covers.
 
-pub(crate) mod deny_list;
-mod listing;
-mod protected_paths;
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -42,6 +38,10 @@ use crate::driver::claude::session::settings_file::{
 };
 use crate::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use crate::project_rule_folders::write_into_project_folders;
+
+pub(crate) mod deny_list;
+mod listing;
+mod protected_paths;
 
 // The project's own settings file Claude Code keeps on this machine, from a folder, and its exclude
 // line, read from the worktree's root.
@@ -161,6 +161,29 @@ pub(crate) struct ClaudeLocalSettingsFile {
     pub(crate) path: PathBuf,
     /// The repository's common git folder.
     pub(crate) common_git_folder: Option<PathBuf>,
+}
+
+// One change to one permission list: entries added where missing, and entries taken out.
+struct ListChange<'entries> {
+    list: &'static str,
+    add: &'entries [String],
+    remove: &'entries [String],
+}
+
+// What a project rule write changed in one local settings file, which its take-back puts back.
+enum ClaudeProjectRuleWrite {
+    // The file Claude Code itself wrote for the answer, whose entries for the rule are taken out.
+    WrittenByAnswer,
+    // The edit changed nothing, so the file was left as it was.
+    Unchanged,
+    // The file was written over `text_before`, its text until then, or made where that is `None`.
+    Written { text_before: Option<String> },
+}
+
+// The settings' `permissions` object, or the settings object it is made in once an entry is added.
+enum PermissionsObject {
+    Present(CstObject),
+    Missing(CstObject),
 }
 
 /// Where Claude Code keeps `folder`'s local settings in a place that spells paths by `path_rules`
@@ -597,13 +620,6 @@ pub(crate) fn compose_path_content(path: &str, path_rules: PathRules) -> String 
     content
 }
 
-// One change to one permission list: entries added where missing, and entries taken out.
-struct ListChange<'entries> {
-    list: &'static str,
-    add: &'entries [String],
-    remove: &'entries [String],
-}
-
 // Whether the rule was in the file and went.
 async fn remove_rule_from_file(
     hold: &KeyHold<'_, PathBuf>,
@@ -640,16 +656,6 @@ pub(crate) async fn remove_list_entries(
     };
     write_settings_file(hold, file, edited, CLAUDE_LOCAL_SETTINGS_MODE).await?;
     Ok(true)
-}
-
-// What a project rule write changed in one local settings file, which its take-back puts back.
-enum ClaudeProjectRuleWrite {
-    // The file Claude Code itself wrote for the answer, whose entries for the rule are taken out.
-    WrittenByAnswer,
-    // The edit changed nothing, so the file was left as it was.
-    Unchanged,
-    // The file was written over `text_before`, its text until then, or made where that is `None`.
-    Written { text_before: Option<String> },
 }
 
 // Puts `file`, whose edit lock `hold` holds since the write, back as it was before the write that
@@ -755,12 +761,6 @@ fn refused(file: &Path) -> ClaudeSettingsFileError {
     ClaudeSettingsFileError::Refused {
         path: file.to_path_buf(),
     }
-}
-
-// The settings' `permissions` object, or the settings object it is made in once an entry is added.
-enum PermissionsObject {
-    Present(CstObject),
-    Missing(CstObject),
 }
 
 impl PermissionsObject {

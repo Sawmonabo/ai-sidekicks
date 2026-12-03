@@ -25,35 +25,10 @@ pub struct Volume {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VolumeId(String);
 
-impl VolumeId {
-    /// The id a system's volume read wrote as `text`, never empty.
-    pub(crate) fn new(text: String) -> Self {
-        Self(text)
-    }
-}
-
 /// Text that is no [`VolumeId`]: an empty one.
 #[derive(Debug, thiserror::Error)]
 #[error("a volume id is never empty")]
 pub struct NotAVolumeId;
-
-impl fmt::Display for VolumeId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl FromStr for VolumeId {
-    type Err = NotAVolumeId;
-
-    /// Reads an id back from its text; refuses empty text.
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        if text.is_empty() {
-            return Err(NotAVolumeId);
-        }
-        Ok(Self(text.to_owned()))
-    }
-}
 
 /// What tells the disk holding a path from another, as [`read_volume_identity`] reads it: its
 /// volume's id, or, for a network share, which has none, the share's root.
@@ -110,6 +85,31 @@ pub fn create_volume_folder(volume: &Volume, checkout: &Path) -> io::Result<Opti
 /// as the system writes it: the numeric id on macOS and Linux, the SID text on Windows.
 pub(crate) fn user_folder_name(user: impl fmt::Display) -> String {
     format!(".{RUN_FOLDER_NAME}-{user}")
+}
+
+impl VolumeId {
+    /// The id a system's volume read wrote as `text`, never empty.
+    pub(crate) fn new(text: String) -> Self {
+        Self(text)
+    }
+}
+
+impl fmt::Display for VolumeId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for VolumeId {
+    type Err = NotAVolumeId;
+
+    /// Reads an id back from its text; refuses empty text.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text.is_empty() {
+            return Err(NotAVolumeId);
+        }
+        Ok(Self(text.to_owned()))
+    }
 }
 
 // The folder `create_volume_folder` answers for the volume's top `top` and the checkout, given its

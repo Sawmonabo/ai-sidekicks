@@ -2,6 +2,12 @@
 //! command line, the desktop and the control plane exchange, from which the TypeScript types and
 //! checks are generated.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use crate::method::MethodDescriptor;
+use crate::typescript::TypeScriptModule;
+
 pub mod account;
 pub mod agent;
 pub mod app_identity;
@@ -68,12 +74,49 @@ pub mod wire;
 pub mod workflow;
 pub mod worktree;
 
-use std::collections::HashMap;
-use std::sync::OnceLock;
-
-use crate::method::MethodDescriptor;
-use crate::typescript::TypeScriptModule;
-
+/// The TypeScript modules of the root contract modules.
+const ROOT_TYPESCRIPT_MODULES: &[&TypeScriptModule] = &[
+    &account::TYPESCRIPT_MODULE,
+    &app_identity::TYPESCRIPT_MODULE,
+    &app_link::TYPESCRIPT_MODULE,
+    &approval::TYPESCRIPT_MODULE,
+    &attention::TYPESCRIPT_MODULE,
+    &browser::TYPESCRIPT_MODULE,
+    &callback_tool::TYPESCRIPT_MODULE,
+    &channel::TYPESCRIPT_MODULE,
+    &cloud::TYPESCRIPT_MODULE,
+    &color::TYPESCRIPT_MODULE,
+    &command::TYPESCRIPT_MODULE,
+    &context_window::TYPESCRIPT_MODULE,
+    &device::TYPESCRIPT_MODULE,
+    &error::TYPESCRIPT_MODULE,
+    &free_form_string::TYPESCRIPT_MODULE,
+    &highlight::TYPESCRIPT_MODULE,
+    &keychain::TYPESCRIPT_MODULE,
+    &method_descriptor::TYPESCRIPT_MODULE,
+    &orchestration::TYPESCRIPT_MODULE,
+    &place::TYPESCRIPT_MODULE,
+    &plan::TYPESCRIPT_MODULE,
+    &platform::TYPESCRIPT_MODULE,
+    &plugin::TYPESCRIPT_MODULE,
+    &presence::TYPESCRIPT_MODULE,
+    &process_identity::TYPESCRIPT_MODULE,
+    &project::TYPESCRIPT_MODULE,
+    &push::TYPESCRIPT_MODULE,
+    &question::TYPESCRIPT_MODULE,
+    &rate_limiter::TYPESCRIPT_MODULE,
+    &relay::TYPESCRIPT_MODULE,
+    &release_manifest::TYPESCRIPT_MODULE,
+    &review_note::TYPESCRIPT_MODULE,
+    &skill::TYPESCRIPT_MODULE,
+    &tag::TYPESCRIPT_MODULE,
+    &terminal::TYPESCRIPT_MODULE,
+    &tool_call_status::TYPESCRIPT_MODULE,
+    &trust_statement::TYPESCRIPT_MODULE,
+    &turn::TYPESCRIPT_MODULE,
+    &voice::TYPESCRIPT_MODULE,
+    &web_address::TYPESCRIPT_MODULE,
+];
 /// Every contract module's TypeScript face, topic by topic: what the emit writes for the
 /// TypeScript generator.
 pub fn typescript_modules() -> impl Iterator<Item = &'static TypeScriptModule> {
@@ -121,47 +164,3 @@ pub fn method_descriptor(method: &str) -> Option<&'static MethodDescriptor> {
         .get(method)
         .copied()
 }
-
-/// The TypeScript modules of the root contract modules.
-const ROOT_TYPESCRIPT_MODULES: &[&TypeScriptModule] = &[
-    &account::TYPESCRIPT_MODULE,
-    &app_identity::TYPESCRIPT_MODULE,
-    &app_link::TYPESCRIPT_MODULE,
-    &approval::TYPESCRIPT_MODULE,
-    &attention::TYPESCRIPT_MODULE,
-    &browser::TYPESCRIPT_MODULE,
-    &callback_tool::TYPESCRIPT_MODULE,
-    &channel::TYPESCRIPT_MODULE,
-    &cloud::TYPESCRIPT_MODULE,
-    &color::TYPESCRIPT_MODULE,
-    &command::TYPESCRIPT_MODULE,
-    &context_window::TYPESCRIPT_MODULE,
-    &device::TYPESCRIPT_MODULE,
-    &error::TYPESCRIPT_MODULE,
-    &free_form_string::TYPESCRIPT_MODULE,
-    &highlight::TYPESCRIPT_MODULE,
-    &keychain::TYPESCRIPT_MODULE,
-    &method_descriptor::TYPESCRIPT_MODULE,
-    &orchestration::TYPESCRIPT_MODULE,
-    &place::TYPESCRIPT_MODULE,
-    &plan::TYPESCRIPT_MODULE,
-    &platform::TYPESCRIPT_MODULE,
-    &plugin::TYPESCRIPT_MODULE,
-    &presence::TYPESCRIPT_MODULE,
-    &process_identity::TYPESCRIPT_MODULE,
-    &project::TYPESCRIPT_MODULE,
-    &push::TYPESCRIPT_MODULE,
-    &question::TYPESCRIPT_MODULE,
-    &rate_limiter::TYPESCRIPT_MODULE,
-    &relay::TYPESCRIPT_MODULE,
-    &release_manifest::TYPESCRIPT_MODULE,
-    &review_note::TYPESCRIPT_MODULE,
-    &skill::TYPESCRIPT_MODULE,
-    &tag::TYPESCRIPT_MODULE,
-    &terminal::TYPESCRIPT_MODULE,
-    &tool_call_status::TYPESCRIPT_MODULE,
-    &trust_statement::TYPESCRIPT_MODULE,
-    &turn::TYPESCRIPT_MODULE,
-    &voice::TYPESCRIPT_MODULE,
-    &web_address::TYPESCRIPT_MODULE,
-];

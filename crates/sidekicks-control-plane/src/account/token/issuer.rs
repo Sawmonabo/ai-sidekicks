@@ -46,23 +46,6 @@ pub enum TokenKeyError {
     Encryption(#[source] PasetoError),
 }
 
-impl TokenKeys {
-    /// Parses the two PASERK keys; refuses either that is not its kind.
-    pub fn from_paserk(signing: &str, encryption: &str) -> Result<Self, TokenKeyError> {
-        let signing =
-            AsymmetricSecretKey::<V4>::try_from(signing).map_err(TokenKeyError::Signing)?;
-        let verifying =
-            AsymmetricPublicKey::<V4>::try_from(&signing).map_err(TokenKeyError::Signing)?;
-        let encryption =
-            SymmetricKey::<V4>::try_from(encryption).map_err(TokenKeyError::Encryption)?;
-        Ok(Self {
-            signing,
-            verifying,
-            encryption,
-        })
-    }
-}
-
 /// A freshly issued access and refresh token.
 #[derive(Debug)]
 pub(crate) struct TokenPair {
@@ -100,6 +83,26 @@ pub(crate) struct AccessClaims {
     pub(crate) jkt: String,
 }
 
+/// What an opened refresh token says.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the refresh-token trade reads what the token it opens says"
+    )
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RefreshClaims {
+    /// The account.
+    pub(crate) user_id: String,
+    /// The token's id, the family's current one while it is unspent.
+    pub(crate) jti: String,
+    /// The thumbprint of the key the token is bound to.
+    pub(crate) jkt: String,
+    /// The family the token belongs to.
+    pub(crate) family_id: String,
+}
+
 /// Why a presented token was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum TokenRefusal {
@@ -109,6 +112,23 @@ pub(crate) enum TokenRefusal {
     /// It is not one this control plane made, or it breaks a claim.
     #[error("the token is not valid")]
     Invalid,
+}
+
+impl TokenKeys {
+    /// Parses the two PASERK keys; refuses either that is not its kind.
+    pub fn from_paserk(signing: &str, encryption: &str) -> Result<Self, TokenKeyError> {
+        let signing =
+            AsymmetricSecretKey::<V4>::try_from(signing).map_err(TokenKeyError::Signing)?;
+        let verifying =
+            AsymmetricPublicKey::<V4>::try_from(&signing).map_err(TokenKeyError::Signing)?;
+        let encryption =
+            SymmetricKey::<V4>::try_from(encryption).map_err(TokenKeyError::Encryption)?;
+        Ok(Self {
+            signing,
+            verifying,
+            encryption,
+        })
+    }
 }
 
 /// Mints an access and refresh token for `user_id` bound to `jkt` at `now`, and writes the
@@ -170,26 +190,6 @@ pub(crate) fn verify_access_token(
         jti: read_text_claim(claims, "jti")?,
         jkt: read_jkt(claims)?,
     })
-}
-
-/// What an opened refresh token says.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the refresh-token trade reads what the token it opens says"
-    )
-)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RefreshClaims {
-    /// The account.
-    pub(crate) user_id: String,
-    /// The token's id, the family's current one while it is unspent.
-    pub(crate) jti: String,
-    /// The thumbprint of the key the token is bound to.
-    pub(crate) jkt: String,
-    /// The family the token belongs to.
-    pub(crate) family_id: String,
 }
 
 /// Opens `token` as a refresh token this control plane sealed, checking its issuer; it has no

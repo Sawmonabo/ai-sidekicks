@@ -30,103 +30,11 @@ struct PlaceItems {
     refused_write: Option<&'static str>,
 }
 
-impl PlaceItems {
-    fn values(&self) -> BTreeMap<(&'static str, String), String> {
-        self.items.lock().expect("the items are readable").clone()
-    }
-
-    // The place holding `value-<account>` for each of `accounts` under `service`.
-    fn holding(&self, service: &'static str, accounts: &[&str]) -> &Self {
-        let mut items = self.items.lock().expect("the items are readable");
-        for account in accounts {
-            items.insert((service, (*account).to_owned()), format!("value-{account}"));
-        }
-        drop(items);
-        self
-    }
-
-    fn keychain(&self, service: KeychainService) -> Box<dyn SecretKeychain> {
-        Box::new(ServiceItems {
-            place: self.clone(),
-            service: service.as_str(),
-        })
-    }
-}
-
 // One service's items in a place.
 struct ServiceItems {
     place: PlaceItems,
     service: &'static str,
 }
-
-impl ServiceItems {
-    fn items(&self) -> std::sync::MutexGuard<'_, BTreeMap<(&'static str, String), String>> {
-        self.place.items.lock().expect("the items are readable")
-    }
-}
-
-impl SecretKeychain for ServiceItems {
-    fn write<'call>(
-        &'call self,
-        account: &'call str,
-        value: &'call SecretString,
-    ) -> BoxFuture<'call, Result<(), KeychainRefusal>> {
-        if self.place.refused_write == Some(account) {
-            return Box::pin(async {
-                Err(KeychainRefusal::of_test_keychain(
-                    KeychainRefusalCause::Unavailable,
-                ))
-            });
-        }
-        let key = (self.service, account.to_owned());
-        self.items().insert(key, value.expose_secret().to_owned());
-        Box::pin(async { Ok(()) })
-    }
-
-    fn read<'call>(
-        &'call self,
-        account: &'call str,
-    ) -> BoxFuture<'call, Result<Option<SecretString>, KeychainRefusal>> {
-        let value = self
-            .items()
-            .get(&(self.service, account.to_owned()))
-            .cloned();
-        Box::pin(async { Ok(value.map(SecretString::from)) })
-    }
-
-    fn remove<'call>(
-        &'call self,
-        account: &'call str,
-    ) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
-        let refusal = self
-            .place
-            .refused_removal
-            .and_then(|(refused, refusal)| (refused == account).then_some(refusal));
-        let was_held = !matches!(refusal, Some(RemovalRefusal::BeforeDelete))
-            && self
-                .items()
-                .remove(&(self.service, account.to_owned()))
-                .is_some();
-        let answer = match refusal {
-            None => Ok(was_held),
-            Some(_) => Err(KeychainRefusal::of_test_keychain(
-                KeychainRefusalCause::Unavailable,
-            )),
-        };
-        Box::pin(async { answer })
-    }
-
-    fn accounts(&self) -> BoxFuture<'_, Result<Vec<String>, KeychainRefusal>> {
-        let accounts = self
-            .items()
-            .keys()
-            .filter(|(service, _)| *service == self.service)
-            .map(|(_, account)| account.clone())
-            .collect();
-        Box::pin(async { Ok(accounts) })
-    }
-}
-
 // A move from the keychain into the files whose second delete from the keychain is refused, so the
 // record names the move and the first item is gone from its source, is put back: both items are in
 // the keychain alone and the record names the keychain settled, the refused item too when its
@@ -223,4 +131,95 @@ async fn a_copy_whose_item_cannot_be_written_back_stays_with_the_move_recorded()
         "{}",
         stopped.refusal.reason()
     );
+}
+
+impl PlaceItems {
+    fn values(&self) -> BTreeMap<(&'static str, String), String> {
+        self.items.lock().expect("the items are readable").clone()
+    }
+
+    // The place holding `value-<account>` for each of `accounts` under `service`.
+    fn holding(&self, service: &'static str, accounts: &[&str]) -> &Self {
+        let mut items = self.items.lock().expect("the items are readable");
+        for account in accounts {
+            items.insert((service, (*account).to_owned()), format!("value-{account}"));
+        }
+        drop(items);
+        self
+    }
+
+    fn keychain(&self, service: KeychainService) -> Box<dyn SecretKeychain> {
+        Box::new(ServiceItems {
+            place: self.clone(),
+            service: service.as_str(),
+        })
+    }
+}
+
+impl ServiceItems {
+    fn items(&self) -> std::sync::MutexGuard<'_, BTreeMap<(&'static str, String), String>> {
+        self.place.items.lock().expect("the items are readable")
+    }
+}
+
+impl SecretKeychain for ServiceItems {
+    fn write<'call>(
+        &'call self,
+        account: &'call str,
+        value: &'call SecretString,
+    ) -> BoxFuture<'call, Result<(), KeychainRefusal>> {
+        if self.place.refused_write == Some(account) {
+            return Box::pin(async {
+                Err(KeychainRefusal::of_test_keychain(
+                    KeychainRefusalCause::Unavailable,
+                ))
+            });
+        }
+        let key = (self.service, account.to_owned());
+        self.items().insert(key, value.expose_secret().to_owned());
+        Box::pin(async { Ok(()) })
+    }
+
+    fn read<'call>(
+        &'call self,
+        account: &'call str,
+    ) -> BoxFuture<'call, Result<Option<SecretString>, KeychainRefusal>> {
+        let value = self
+            .items()
+            .get(&(self.service, account.to_owned()))
+            .cloned();
+        Box::pin(async { Ok(value.map(SecretString::from)) })
+    }
+
+    fn remove<'call>(
+        &'call self,
+        account: &'call str,
+    ) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
+        let refusal = self
+            .place
+            .refused_removal
+            .and_then(|(refused, refusal)| (refused == account).then_some(refusal));
+        let was_held = !matches!(refusal, Some(RemovalRefusal::BeforeDelete))
+            && self
+                .items()
+                .remove(&(self.service, account.to_owned()))
+                .is_some();
+        let answer = match refusal {
+            None => Ok(was_held),
+            Some(_) => Err(KeychainRefusal::of_test_keychain(
+                KeychainRefusalCause::Unavailable,
+            )),
+        };
+        Box::pin(async { answer })
+    }
+
+    fn accounts(&self) -> BoxFuture<'_, Result<Vec<String>, KeychainRefusal>> {
+        let accounts = self
+            .items()
+            .keys()
+            .filter(|(service, _)| *service == self.service)
+            .map(|(_, account)| account.clone())
+            .collect();
+        Box::pin(async { Ok(accounts) })
+    }
 }

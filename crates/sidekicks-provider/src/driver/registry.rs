@@ -23,48 +23,6 @@ use crate::driver::contract::error::PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE;
 use crate::driver::daemon_stop::RecordedServicesStop;
 use crate::driver::{DriverServices, ProviderDescriptor, ProviderRegistration};
 
-/// The refusal for a call naming a provider no registered driver answers; its detail carries only
-/// the id, so nothing internal leaks.
-pub(crate) fn provider_not_found(provider: &ProviderId) -> DomainError {
-    DomainError::new(
-        "No provider driver answers that provider id",
-        RefusalCode::ProviderNotFound,
-    )
-    .with_detail(json!({ "providerId": provider.as_str() }))
-}
-
-/// The refusal for a call gated on `flag` that the driver does not declare; its detail carries only
-/// the provider's id and the flag.
-pub fn provider_capability_unsupported(
-    provider: &ProviderId,
-    flag: DriverCapabilityFlag,
-) -> DomainError {
-    DomainError::new(
-        PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE,
-        RefusalCode::ProviderCapabilityUnsupported,
-    )
-    .with_detail(json!({ "providerId": provider.as_str(), "flag": flag }))
-}
-
-/// The refusal for a call the provider itself refused for want of `flag`'s capability, beyond what
-/// the static flag shows: [`provider_capability_unsupported`]'s detail with the provider's own
-/// words as `providerFailureDetail`.
-pub(crate) fn provider_capability_refused(
-    provider: &ProviderId,
-    flag: DriverCapabilityFlag,
-    provider_failure_detail: &FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
-) -> DomainError {
-    DomainError::new(
-        PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE,
-        RefusalCode::ProviderCapabilityUnsupported,
-    )
-    .with_detail(json!({
-        "providerId": provider.as_str(),
-        "flag": flag,
-        "providerFailureDetail": provider_failure_detail.as_str(),
-    }))
-}
-
 /// A driver, its provider's fixed facts and the capability snapshot recorded for it.
 struct RegisteredDriver {
     /// The provider the driver answers.
@@ -210,6 +168,48 @@ impl ProviderRegistry {
             .iter()
             .map(|registered| (&registered.provider, &registered.driver))
     }
+}
+
+/// The refusal for a call naming a provider no registered driver answers; its detail carries only
+/// the id, so nothing internal leaks.
+pub(crate) fn provider_not_found(provider: &ProviderId) -> DomainError {
+    DomainError::new(
+        "No provider driver answers that provider id",
+        RefusalCode::ProviderNotFound,
+    )
+    .with_detail(json!({ "providerId": provider.as_str() }))
+}
+
+/// The refusal for a call gated on `flag` that the driver does not declare; its detail carries only
+/// the provider's id and the flag.
+pub fn provider_capability_unsupported(
+    provider: &ProviderId,
+    flag: DriverCapabilityFlag,
+) -> DomainError {
+    DomainError::new(
+        PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE,
+        RefusalCode::ProviderCapabilityUnsupported,
+    )
+    .with_detail(json!({ "providerId": provider.as_str(), "flag": flag }))
+}
+
+/// The refusal for a call the provider itself refused for want of `flag`'s capability, beyond what
+/// the static flag shows: [`provider_capability_unsupported`]'s detail with the provider's own
+/// words as `providerFailureDetail`.
+pub(crate) fn provider_capability_refused(
+    provider: &ProviderId,
+    flag: DriverCapabilityFlag,
+    provider_failure_detail: &FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+) -> DomainError {
+    DomainError::new(
+        PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE,
+        RefusalCode::ProviderCapabilityUnsupported,
+    )
+    .with_detail(json!({
+        "providerId": provider.as_str(),
+        "flag": flag,
+        "providerFailureDetail": provider_failure_detail.as_str(),
+    }))
 }
 
 /// A provider id for a test that needs any provider; no table holds it.

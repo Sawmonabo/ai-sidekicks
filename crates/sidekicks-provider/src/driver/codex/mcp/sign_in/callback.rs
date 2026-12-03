@@ -37,6 +37,17 @@ pub(crate) struct CodexCallbackSettings {
     url: Option<String>,
 }
 
+// The sign-in members of a server entry the redirect reads, in Codex's spelling.
+#[derive(Default, Deserialize)]
+struct CodexCallbackMembers {
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    callback_url: Option<String>,
+    #[serde(default)]
+    callback_port: Option<u16>,
+}
+
 impl CodexCallbackSettings {
     /// The settings `config`, a merged config Codex's config read answers, sets; a value of
     /// another type reads as unset.
@@ -69,17 +80,6 @@ impl CodexCallbackSettings {
             );
         }
     }
-}
-
-// The sign-in members of a server entry the redirect reads, in Codex's spelling.
-#[derive(Default, Deserialize)]
-struct CodexCallbackMembers {
-    #[serde(default)]
-    client_id: Option<String>,
-    #[serde(default)]
-    callback_url: Option<String>,
-    #[serde(default)]
-    callback_port: Option<u16>,
 }
 
 /// The redirect Codex's own client sends at a sign-in to `entry`'s server, with `settings`

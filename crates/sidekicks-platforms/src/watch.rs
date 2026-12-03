@@ -37,6 +37,26 @@ pub struct FolderArrivalWatch {
     wake: ChangeWake,
 }
 
+/// A watch on a folder whose records arrive by rename, as [`FolderArrivalWatch`] is, waited on by
+/// the calling thread for a caller with no runtime.
+pub struct FolderArrivalWait {
+    folder: PathBuf,
+    // The names the last listing held, so each arrival is reported once.
+    known: HashSet<OsString>,
+    wake: BlockingChangeWake,
+}
+
+/// A watch on a file a command writes, handing back each byte appended to it once, from the byte
+/// it starts at; it follows the open file, so the bytes written after its name is removed or
+/// replaced still come.
+pub struct FileAppendWatch {
+    file: File,
+    // The bytes read or passed over so far, which the file's length never falls under while only
+    // appended.
+    offset: u64,
+    wake: ChangeWake,
+}
+
 impl FolderArrivalWatch {
     /// Watches `folder`; the records it already holds are not arrivals. Fails with the system's
     /// error when the folder cannot be opened, watched or listed.
@@ -74,15 +94,6 @@ impl FolderArrivalWatch {
     }
 }
 
-/// A watch on a folder whose records arrive by rename, as [`FolderArrivalWatch`] is, waited on by
-/// the calling thread for a caller with no runtime.
-pub struct FolderArrivalWait {
-    folder: PathBuf,
-    // The names the last listing held, so each arrival is reported once.
-    known: HashSet<OsString>,
-    wake: BlockingChangeWake,
-}
-
 impl FolderArrivalWait {
     /// Watches `folder`; the records it already holds are not arrivals. Fails with the system's
     /// error when the folder cannot be opened, watched or listed.
@@ -113,33 +124,6 @@ impl FolderArrivalWait {
             }
         }
     }
-}
-
-// The paths in `folder` that `names` holds and `known` did not, in name order, `names` becoming
-// what is known.
-fn take_arrivals(
-    folder: &Path,
-    known: &mut HashSet<OsString>,
-    names: HashSet<OsString>,
-) -> Vec<PathBuf> {
-    let mut arrivals: Vec<PathBuf> = names
-        .difference(known)
-        .map(|name| folder.join(name))
-        .collect();
-    arrivals.sort();
-    *known = names;
-    arrivals
-}
-
-/// A watch on a file a command writes, handing back each byte appended to it once, from the byte
-/// it starts at; it follows the open file, so the bytes written after its name is removed or
-/// replaced still come.
-pub struct FileAppendWatch {
-    file: File,
-    // The bytes read or passed over so far, which the file's length never falls under while only
-    // appended.
-    offset: u64,
-    wake: ChangeWake,
 }
 
 impl FileAppendWatch {
@@ -215,6 +199,22 @@ impl FileAppendWatch {
         self.offset += u64::try_from(count).map_err(io::Error::other)?;
         Ok(count)
     }
+}
+
+// The paths in `folder` that `names` holds and `known` did not, in name order, `names` becoming
+// what is known.
+fn take_arrivals(
+    folder: &Path,
+    known: &mut HashSet<OsString>,
+    names: HashSet<OsString>,
+) -> Vec<PathBuf> {
+    let mut arrivals: Vec<PathBuf> = names
+        .difference(known)
+        .map(|name| folder.join(name))
+        .collect();
+    arrivals.sort();
+    *known = names;
+    arrivals
 }
 
 // The names in `folder`, the temporary names records are written under left out; blocks on the

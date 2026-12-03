@@ -23,12 +23,6 @@ use crate::database::connection::setup::open_database_reader;
 /// reads beside long ones on the blocking pool sets it.
 pub(crate) const READ_POOL_SIZE: usize = 4;
 
-/// The read-only connections the pool holds at most, for a test that holds every one of them.
-#[cfg(any(test, feature = "test-support"))]
-pub fn read_pool_size() -> usize {
-    READ_POOL_SIZE
-}
-
 const CLOSE_OPERATION: &str = "closing the database read pool";
 
 /// How long a read holds its connection: a long one (a page of events, a whole log) leaves one
@@ -83,30 +77,6 @@ struct ReadConnectionManager {
     statement_capacity: usize,
 }
 
-impl Manager for ReadConnectionManager {
-    type Type = Connection;
-    type Error = ReadConnectionOpenError;
-
-    async fn create(&self) -> Result<Connection, ReadConnectionOpenError> {
-        let database_path = self.database_path.clone();
-        let statement_capacity = self.statement_capacity;
-        let connection = tokio::task::spawn_blocking(move || {
-            open_database_reader(&database_path, statement_capacity)
-        })
-        .await??;
-        Ok(connection)
-    }
-
-    fn recycle(
-        &self,
-        _connection: &mut Connection,
-        _metrics: &Metrics,
-    ) -> impl Future<Output = RecycleResult<ReadConnectionOpenError>> + Send {
-        // A read leaves no transaction open: its statements reset when they drop.
-        ready(Ok(()))
-    }
-}
-
 /// The daemon's read-only connections to its database, shared by every reading service; see the
 /// module doc.
 pub struct DatabaseReadPool {
@@ -116,6 +86,12 @@ pub struct DatabaseReadPool {
     /// Taken shared by every read and exclusively by the close, which so waits out the reads
     /// running and lets none start after it.
     reads: Arc<RwLock<()>>,
+}
+
+/// The read-only connections the pool holds at most, for a test that holds every one of them.
+#[cfg(any(test, feature = "test-support"))]
+pub fn read_pool_size() -> usize {
+    READ_POOL_SIZE
 }
 
 impl DatabaseReadPool {
@@ -207,6 +183,30 @@ impl DatabaseReadPool {
         })
         .await??;
         Ok(())
+    }
+}
+
+impl Manager for ReadConnectionManager {
+    type Type = Connection;
+    type Error = ReadConnectionOpenError;
+
+    async fn create(&self) -> Result<Connection, ReadConnectionOpenError> {
+        let database_path = self.database_path.clone();
+        let statement_capacity = self.statement_capacity;
+        let connection = tokio::task::spawn_blocking(move || {
+            open_database_reader(&database_path, statement_capacity)
+        })
+        .await??;
+        Ok(connection)
+    }
+
+    fn recycle(
+        &self,
+        _connection: &mut Connection,
+        _metrics: &Metrics,
+    ) -> impl Future<Output = RecycleResult<ReadConnectionOpenError>> + Send {
+        // A read leaves no transaction open: its statements reset when they drop.
+        ready(Ok(()))
     }
 }
 

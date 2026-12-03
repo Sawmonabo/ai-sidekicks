@@ -37,10 +37,6 @@
 //!   the write-ahead log is truncated, tried again until it succeeds, even when nothing was
 //!   deleted.
 
-pub(crate) mod rows;
-#[cfg(test)]
-pub(crate) mod tests;
-
 use std::collections::HashSet;
 use std::error::Error;
 use std::io;
@@ -116,6 +112,8 @@ use crate::data_acts::purge::rows::{
     session_deletion_statements,
 };
 use crate::hand_over::remove_session_storage_folder;
+
+pub(crate) mod rows;
 
 /// Why one session's purge stopped. A session refused before its rows' write keeps its mark and
 /// every row, though files already deleted stay gone, and purging it again finishes it.
@@ -628,3 +626,6 @@ async fn remove_volume_folders(folders: Vec<VolumeFolder>) -> io::Result<Vec<Vol
     .await
     .map_err(io::Error::other)?
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

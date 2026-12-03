@@ -1,10 +1,11 @@
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::integer::SafeInt;
-use std::sync::Arc;
 
 use crate::driver::claude::session::scripted::channel::{ScriptedAnswer, ScriptedWrite};
 use crate::driver::claude::session::scripted::{
@@ -15,6 +16,7 @@ use crate::driver::run_control::{
     ApplyInterventionParams, ApplyInterventionResponse, InterruptPayload, InterruptPendingChoice,
     InterventionResultStatus, SteerPayload,
 };
+
 use crate::driver::test_registry::new_message_id;
 fn steer(
     run_id: RunId,

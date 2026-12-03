@@ -34,34 +34,6 @@ enum PlanningSession {
     Chat,
 }
 
-/// Stores the hand-off of a plan made in `planning` to the fresh session `fresh`, as the verdict's
-/// write does, and answers it.
-async fn record_hand_off(
-    writer: &DatabaseWriter,
-    planning: SessionId,
-    fresh: SessionId,
-) -> SessionHandOff {
-    let hand_off = SessionHandOff {
-        session_id: fresh,
-        client_idempotency_key: hand_off_key(fresh),
-        plan_id: PlanId::try_from(mint_uuid_v7()).expect("a minted UUID is a plan id"),
-        planning_session_id: planning,
-        lead: lead(),
-        permission_level: PermissionLevel::Ask,
-        title: TITLE.to_owned(),
-        device_id: DeviceId::new("device-1".to_owned()).expect("a device id"),
-    };
-    writer
-        .write(vec![record_hand_off_statement(&hand_off)])
-        .await
-        .expect("the hand-off is recorded");
-    hand_off
-}
-
-fn hand_off_key(fresh: SessionId) -> ClientUuid {
-    ClientUuid::new(fresh.to_string()).expect("a session id is a client UUID")
-}
-
 // Dies to a second session minted for the key, to the birth run again on a born key (its record
 // is refused), to `provisionedWorktree`, to `create_chat` called (a managed mount made), to the
 // folder not written or the mount's root not folded to none, to the finish run (`active`, or a
@@ -178,6 +150,68 @@ async fn a_hand_off_births_its_fresh_session_once_where_the_planning_session_wor
     );
 }
 
+// Dies to the folder dropped from the bind (the made folder binds the root), to no fall-back (the
+// gone folder fails `repoMount.outsideTrustEnvelope`), to the starting read used in place of the
+// hand-off's level and mode `build` (`readonly` or `plan`), to the port called after the
+// activation (`active` seen) or skipped, and to the finish run again on an active session.
+#[rstest]
+#[case::folder_made(true)]
+#[case::folder_gone(false)]
+#[tokio::test]
+async fn a_hand_off_s_finish_binds_its_folder_seeds_and_activates_at_the_verdict_s_level(
+    #[case] is_folder_made: bool,
+) {
+    let fixture = Fixture::new().await;
+    let planning = plan_in_subfolder(&fixture, is_folder_made).await;
+    let fresh = SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
+    record_hand_off(&fixture.writer, planning, fresh).await;
+    fixture
+        .creation
+        .create_handed_off(hand_off_key(fresh))
+        .await
+        .expect("the fresh session is born");
+    let seeding = RecordingSeeding::set_on(&fixture);
+
+    for _ in 0..2 {
+        let state = fixture
+            .creation
+            .finish_handed_off(hand_off_key(fresh))
+            .await
+            .expect("the hand-off finishes, or is answered once finished");
+        assert_eq!(state, SessionState::Active);
+    }
+
+    let expected_root = if is_folder_made {
+        fixture.text(&format!(
+            "SELECT fs_root FROM workspaces WHERE session_id = '{planning}'"
+        ))
+    } else {
+        bound_root(&fixture, planning)
+    };
+    assert!(expected_root.is_some());
+    assert_eq!(bound_root(&fixture, fresh), expected_root);
+    let provisioning = Some("provisioning".to_owned());
+    assert_eq!(
+        seeding.calls(),
+        vec![
+            ("write_transcript_file", fresh, provisioning.clone()),
+            ("write_seed_plan", fresh, provisioning),
+        ]
+    );
+    assert_eq!(
+        fixture.text(&format!(
+            "SELECT permission_level FROM sessions WHERE id = '{fresh}'"
+        )),
+        Some("ask".to_owned())
+    );
+    assert_eq!(
+        fixture.text(&format!(
+            "SELECT session_mode FROM session_console_state WHERE session_id = '{fresh}'"
+        )),
+        Some("build".to_owned())
+    );
+}
+
 /// One call the seeding port took: its method, the fresh session, and the session's state as a
 /// connection of the port's own read it then, `None` for a session not yet born.
 type SeedingCall = (&'static str, SessionId, Option<String>);
@@ -288,64 +322,30 @@ fn bound_root(fixture: &Fixture, session_id: SessionId) -> Option<String> {
     ))
 }
 
-// Dies to the folder dropped from the bind (the made folder binds the root), to no fall-back (the
-// gone folder fails `repoMount.outsideTrustEnvelope`), to the starting read used in place of the
-// hand-off's level and mode `build` (`readonly` or `plan`), to the port called after the
-// activation (`active` seen) or skipped, and to the finish run again on an active session.
-#[rstest]
-#[case::folder_made(true)]
-#[case::folder_gone(false)]
-#[tokio::test]
-async fn a_hand_off_s_finish_binds_its_folder_seeds_and_activates_at_the_verdict_s_level(
-    #[case] is_folder_made: bool,
-) {
-    let fixture = Fixture::new().await;
-    let planning = plan_in_subfolder(&fixture, is_folder_made).await;
-    let fresh = SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
-    record_hand_off(&fixture.writer, planning, fresh).await;
-    fixture
-        .creation
-        .create_handed_off(hand_off_key(fresh))
-        .await
-        .expect("the fresh session is born");
-    let seeding = RecordingSeeding::set_on(&fixture);
-
-    for _ in 0..2 {
-        let state = fixture
-            .creation
-            .finish_handed_off(hand_off_key(fresh))
-            .await
-            .expect("the hand-off finishes, or is answered once finished");
-        assert_eq!(state, SessionState::Active);
-    }
-
-    let expected_root = if is_folder_made {
-        fixture.text(&format!(
-            "SELECT fs_root FROM workspaces WHERE session_id = '{planning}'"
-        ))
-    } else {
-        bound_root(&fixture, planning)
+/// Stores the hand-off of a plan made in `planning` to the fresh session `fresh`, as the verdict's
+/// write does, and answers it.
+async fn record_hand_off(
+    writer: &DatabaseWriter,
+    planning: SessionId,
+    fresh: SessionId,
+) -> SessionHandOff {
+    let hand_off = SessionHandOff {
+        session_id: fresh,
+        client_idempotency_key: hand_off_key(fresh),
+        plan_id: PlanId::try_from(mint_uuid_v7()).expect("a minted UUID is a plan id"),
+        planning_session_id: planning,
+        lead: lead(),
+        permission_level: PermissionLevel::Ask,
+        title: TITLE.to_owned(),
+        device_id: DeviceId::new("device-1".to_owned()).expect("a device id"),
     };
-    assert!(expected_root.is_some());
-    assert_eq!(bound_root(&fixture, fresh), expected_root);
-    let provisioning = Some("provisioning".to_owned());
-    assert_eq!(
-        seeding.calls(),
-        vec![
-            ("write_transcript_file", fresh, provisioning.clone()),
-            ("write_seed_plan", fresh, provisioning),
-        ]
-    );
-    assert_eq!(
-        fixture.text(&format!(
-            "SELECT permission_level FROM sessions WHERE id = '{fresh}'"
-        )),
-        Some("ask".to_owned())
-    );
-    assert_eq!(
-        fixture.text(&format!(
-            "SELECT session_mode FROM session_console_state WHERE session_id = '{fresh}'"
-        )),
-        Some("build".to_owned())
-    );
+    writer
+        .write(vec![record_hand_off_statement(&hand_off)])
+        .await
+        .expect("the hand-off is recorded");
+    hand_off
+}
+
+fn hand_off_key(fresh: SessionId) -> ClientUuid {
+    ClientUuid::new(fresh.to_string()).expect("a session id is a client UUID")
 }

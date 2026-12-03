@@ -25,6 +25,25 @@ pub(crate) struct CodexReviewWindow {
     completed_at_ms: Option<u64>,
 }
 
+// A session's own turn, when it began and, once it settled or went, when it ended, in Unix
+// milliseconds.
+struct CodexSessionTurn {
+    session_id: SessionId,
+    turn_id: String,
+    started_at_ms: u64,
+    ended_at_ms: Option<u64>,
+}
+
+/// One launch's review windows and its sessions' turns, which an unlisted thread's requests are
+/// joined to.
+#[derive(Default)]
+pub(crate) struct CodexJoinTargets {
+    // Oldest first, each review once.
+    windows: VecDeque<CodexReviewWindow>,
+    // Each session's live turn, at most one each, and the ended ones, oldest first.
+    turns: VecDeque<CodexSessionTurn>,
+}
+
 impl CodexReviewWindow {
     /// The window a review's started or completed notification on `session_id` names, closed at
     /// the completion's time where it carries one; `None` where it names no review or turn, or a
@@ -51,15 +70,6 @@ impl CodexReviewWindow {
     }
 }
 
-// A session's own turn, when it began and, once it settled or went, when it ended, in Unix
-// milliseconds.
-struct CodexSessionTurn {
-    session_id: SessionId,
-    turn_id: String,
-    started_at_ms: u64,
-    ended_at_ms: Option<u64>,
-}
-
 impl CodexSessionTurn {
     // Whether the turn was live at `at_ms`.
     fn covers(&self, at_ms: u64) -> bool {
@@ -68,16 +78,6 @@ impl CodexSessionTurn {
                 .ended_at_ms
                 .is_none_or(|ended_at_ms| at_ms <= ended_at_ms)
     }
-}
-
-/// One launch's review windows and its sessions' turns, which an unlisted thread's requests are
-/// joined to.
-#[derive(Default)]
-pub(crate) struct CodexJoinTargets {
-    // Oldest first, each review once.
-    windows: VecDeque<CodexReviewWindow>,
-    // Each session's live turn, at most one each, and the ended ones, oldest first.
-    turns: VecDeque<CodexSessionTurn>,
 }
 
 impl CodexJoinTargets {
@@ -130,6 +130,24 @@ impl CodexJoinTargets {
         });
     }
 
+    /// The session and turn a request first observed at `observed_at_ms` joins: the review window
+    /// open then that opened last, else the turn live then that began last.
+    pub(crate) fn target(&self, observed_at_ms: u64) -> Option<(SessionId, String)> {
+        let window = self
+            .windows
+            .iter()
+            .filter(|window| window.covers(observed_at_ms))
+            .max_by_key(|window| window.started_at_ms)
+            .map(|window| (window.session_id, window.turn_id.clone()));
+        window.or_else(|| {
+            self.turns
+                .iter()
+                .filter(|turn| turn.covers(observed_at_ms))
+                .max_by_key(|turn| turn.started_at_ms)
+                .map(|turn| (turn.session_id, turn.turn_id.clone()))
+        })
+    }
+
     // Ends at `ended_at_ms` each live turn `is_ended` picks, then lets the oldest ended turns go
     // past the bound.
     fn end_turns(&mut self, ended_at_ms: u64, is_ended: impl Fn(&CodexSessionTurn) -> bool) {
@@ -159,23 +177,5 @@ impl CodexJoinTargets {
             }
             ended -= 1;
         }
-    }
-
-    /// The session and turn a request first observed at `observed_at_ms` joins: the review window
-    /// open then that opened last, else the turn live then that began last.
-    pub(crate) fn target(&self, observed_at_ms: u64) -> Option<(SessionId, String)> {
-        let window = self
-            .windows
-            .iter()
-            .filter(|window| window.covers(observed_at_ms))
-            .max_by_key(|window| window.started_at_ms)
-            .map(|window| (window.session_id, window.turn_id.clone()));
-        window.or_else(|| {
-            self.turns
-                .iter()
-                .filter(|turn| turn.covers(observed_at_ms))
-                .max_by_key(|turn| turn.started_at_ms)
-                .map(|turn| (turn.session_id, turn.turn_id.clone()))
-        })
     }
 }

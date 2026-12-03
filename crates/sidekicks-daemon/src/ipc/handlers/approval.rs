@@ -57,12 +57,6 @@ enum ApprovalListReadError {
     Pool(#[from] DatabaseReadError),
 }
 
-impl From<ApprovalListReadError> for HandlerError {
-    fn from(error: ApprovalListReadError) -> Self {
-        Self::Internal(Box::new(error))
-    }
-}
-
 /// Registers `approval.resolve`, `approval.list`, `approval.rule.list`, `approval.rule.revoke` and
 /// `approval.denial.override` over `sources`. An answer with no calling device is a fault in the
 /// daemon, answered as an internal error; an orphaned answer is answered once it is recorded, its
@@ -109,6 +103,12 @@ pub(crate) fn register_approval_methods(
         let sources = Arc::clone(&override_sources);
         async move { Ok(sources.reviewer_denials.override_denial(&request).await?) }.boxed()
     })
+}
+
+impl From<ApprovalListReadError> for HandlerError {
+    fn from(error: ApprovalListReadError) -> Self {
+        Self::Internal(Box::new(error))
+    }
 }
 
 // The session's asks, read with the session's existence in one read, so a session the daemon does

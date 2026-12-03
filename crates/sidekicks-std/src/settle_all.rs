@@ -3,6 +3,12 @@
 
 use std::fmt::{self, Display};
 
+/// Failures written one after another, `; ` between them, for a message that names every cause.
+pub struct DescribeEach<'a, Failure>(
+    /// The failures, in the order they are written.
+    pub &'a [Failure],
+);
+
 /// The failures of steps that all settled: the one failure as it came, or every failure with the
 /// operation they belonged to.
 #[derive(Debug, thiserror::Error)]
@@ -30,6 +36,24 @@ pub trait SettledOutcomes {
 
     /// Splits the outcomes into the values, when every step succeeded, or every failure.
     fn into_values(self) -> Result<Self::Values, Vec<Self::Failure>>;
+}
+
+/// Folds the outcomes of steps that have all settled: each value in order, or the one failure, or
+/// every failure in [`SettleFailures::Many`] named by `operation`.
+pub fn settle_all<Outcomes: SettledOutcomes>(
+    outcomes: Outcomes,
+    operation: &'static str,
+) -> Result<Outcomes::Values, SettleFailures<Outcomes::Failure>> {
+    outcomes.into_values().map_err(|mut failures| {
+        if failures.len() == 1 {
+            SettleFailures::One(failures.remove(0))
+        } else {
+            SettleFailures::Many {
+                operation,
+                failures,
+            }
+        }
+    })
 }
 
 impl<Value, Failure> SettledOutcomes for Vec<Result<Value, Failure>> {
@@ -85,30 +109,6 @@ impl<First, Second, Third, Failure> SettledOutcomes
         }
     }
 }
-
-/// Folds the outcomes of steps that have all settled: each value in order, or the one failure, or
-/// every failure in [`SettleFailures::Many`] named by `operation`.
-pub fn settle_all<Outcomes: SettledOutcomes>(
-    outcomes: Outcomes,
-    operation: &'static str,
-) -> Result<Outcomes::Values, SettleFailures<Outcomes::Failure>> {
-    outcomes.into_values().map_err(|mut failures| {
-        if failures.len() == 1 {
-            SettleFailures::One(failures.remove(0))
-        } else {
-            SettleFailures::Many {
-                operation,
-                failures,
-            }
-        }
-    })
-}
-
-/// Failures written one after another, `; ` between them, for a message that names every cause.
-pub struct DescribeEach<'a, Failure>(
-    /// The failures, in the order they are written.
-    pub &'a [Failure],
-);
 
 impl<Failure: Display> Display for DescribeEach<'_, Failure> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

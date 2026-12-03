@@ -55,6 +55,41 @@ where
     settle(request_id.as_ref(), outcome).map(Json)
 }
 
+/// Verifies the signed-in caller's new passkey under its registration challenge and adds it to
+/// the account, answering its id, key, AAGUID and the provider name the authenticator list gives.
+pub(crate) async fn verify_registration<S, V, L>(
+    State(routes): State<AccountRoutes<S, V, L>>,
+    request_id: Option<Extension<RequestId>>,
+    caller: SignedInUser,
+    ReceivedJson(request): ReceivedJson<WebAuthnRegistrationVerifyRequest>,
+) -> Result<Json<WebAuthnRegistrationVerifyResponse>, ControlPlaneRefusal>
+where
+    S: SharedAccountStore,
+    V: PasskeyVerifier,
+    L: AuthenticatorList,
+{
+    let request_id = request_id.map(|Extension(request_id)| request_id);
+    let settings = routes.read_settings(request_id.as_ref())?;
+    let relying_party = RelyingParty {
+        id: settings.relying_party_id.as_str(),
+        origins: &settings.relying_party_origins,
+    };
+    let outcome = register_passkey(&routes, caller, request, relying_party).await;
+    let passkey = settle(request_id.as_ref(), outcome)?;
+    let provider_name = read_provider_name(
+        &routes.authenticator_list,
+        &passkey.aaguid,
+        request_id.as_ref().map(|request_id| request_id.0.as_str()),
+    )
+    .await;
+    Ok(Json(WebAuthnRegistrationVerifyResponse {
+        passkey_id: passkey.credential_id,
+        public_key: passkey.public_key,
+        aaguid: passkey.aaguid,
+        provider_name,
+    }))
+}
+
 // Records the caller's registration challenge and composes the options around it in one step.
 async fn compose_registration_options<S, V, L>(
     routes: &AccountRoutes<S, V, L>,
@@ -128,41 +163,6 @@ where
         }))
     };
     routes.store.run_step(step).await
-}
-
-/// Verifies the signed-in caller's new passkey under its registration challenge and adds it to
-/// the account, answering its id, key, AAGUID and the provider name the authenticator list gives.
-pub(crate) async fn verify_registration<S, V, L>(
-    State(routes): State<AccountRoutes<S, V, L>>,
-    request_id: Option<Extension<RequestId>>,
-    caller: SignedInUser,
-    ReceivedJson(request): ReceivedJson<WebAuthnRegistrationVerifyRequest>,
-) -> Result<Json<WebAuthnRegistrationVerifyResponse>, ControlPlaneRefusal>
-where
-    S: SharedAccountStore,
-    V: PasskeyVerifier,
-    L: AuthenticatorList,
-{
-    let request_id = request_id.map(|Extension(request_id)| request_id);
-    let settings = routes.read_settings(request_id.as_ref())?;
-    let relying_party = RelyingParty {
-        id: settings.relying_party_id.as_str(),
-        origins: &settings.relying_party_origins,
-    };
-    let outcome = register_passkey(&routes, caller, request, relying_party).await;
-    let passkey = settle(request_id.as_ref(), outcome)?;
-    let provider_name = read_provider_name(
-        &routes.authenticator_list,
-        &passkey.aaguid,
-        request_id.as_ref().map(|request_id| request_id.0.as_str()),
-    )
-    .await;
-    Ok(Json(WebAuthnRegistrationVerifyResponse {
-        passkey_id: passkey.credential_id,
-        public_key: passkey.public_key,
-        aaguid: passkey.aaguid,
-        provider_name,
-    }))
 }
 
 async fn register_passkey<S, V, L>(

@@ -89,6 +89,25 @@ struct HandPastBound {
     run_id: RunId,
 }
 
+// A limit's interrupt once its row is accepted, with what its dispatch and its end name.
+struct AcceptedLimitInterrupt {
+    target: InterventionTarget,
+    limit: RunLimit,
+    cut_turn: Option<SafeInt<1>>,
+    accepted_run_version: i64,
+}
+
+// What an accepted limit's interrupt does, read from the run once it is accepted.
+enum LimitDispatch {
+    // Nothing is left to cut: the row moves to `applied` with no dispatch.
+    NothingToCut,
+    // The run ended and continued since: the row fails with no dispatch, and the continued run's
+    // own stop cuts it.
+    LeftToContinuedRun,
+    // The dispatch cuts the run at the accepted version, which its end is written against.
+    Cut,
+}
+
 impl LimitInterrupter for InterventionService {
     fn interrupt_for_limit(
         &self,
@@ -133,25 +152,6 @@ impl LimitInterrupter for InterventionService {
                 }),
             }
         })
-    }
-}
-
-// The failure of a hand that gave the stop no answer: a hand that panics within the bound is
-// re-raised in the stop, while one that panics past it reaches only the panic hook; a hand the
-// daemon's stop cut, or a task canceled by the runtime's shutdown, leaves whatever row it wrote
-// pending, and a hand that ran to its end after the stop's close has recorded its outcome late.
-async fn ended_without_answer(
-    run_id: RunId,
-    hand: JoinHandle<Option<()>>,
-) -> LimitInterruptFailure {
-    match hand.await {
-        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(_) | Ok(None) => LimitInterruptFailure::RowPending {
-            source: Box::new(HandCanceled { run_id }),
-        },
-        Ok(Some(())) => LimitInterruptFailure::RowPending {
-            source: Box::new(HandPastBound { run_id }),
-        },
     }
 }
 
@@ -425,23 +425,23 @@ impl InterventionService {
     }
 }
 
-// A limit's interrupt once its row is accepted, with what its dispatch and its end name.
-struct AcceptedLimitInterrupt {
-    target: InterventionTarget,
-    limit: RunLimit,
-    cut_turn: Option<SafeInt<1>>,
-    accepted_run_version: i64,
-}
-
-// What an accepted limit's interrupt does, read from the run once it is accepted.
-enum LimitDispatch {
-    // Nothing is left to cut: the row moves to `applied` with no dispatch.
-    NothingToCut,
-    // The run ended and continued since: the row fails with no dispatch, and the continued run's
-    // own stop cuts it.
-    LeftToContinuedRun,
-    // The dispatch cuts the run at the accepted version, which its end is written against.
-    Cut,
+// The failure of a hand that gave the stop no answer: a hand that panics within the bound is
+// re-raised in the stop, while one that panics past it reaches only the panic hook; a hand the
+// daemon's stop cut, or a task canceled by the runtime's shutdown, leaves whatever row it wrote
+// pending, and a hand that ran to its end after the stop's close has recorded its outcome late.
+async fn ended_without_answer(
+    run_id: RunId,
+    hand: JoinHandle<Option<()>>,
+) -> LimitInterruptFailure {
+    match hand.await {
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) | Ok(None) => LimitInterruptFailure::RowPending {
+            source: Box::new(HandCanceled { run_id }),
+        },
+        Ok(Some(())) => LimitInterruptFailure::RowPending {
+            source: Box::new(HandPastBound { run_id }),
+        },
+    }
 }
 
 /// A fresh key for a request the daemon makes itself, which no one retries.

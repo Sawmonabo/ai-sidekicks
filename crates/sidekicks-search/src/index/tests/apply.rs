@@ -21,14 +21,6 @@ const REPLAYED_OUTBOX_ID: u64 = 7;
 
 type Snapshot = Vec<((u64, u64, Vec<u64>), (Vec<u64>, HashMap<u64, Vec<u64>>))>;
 
-fn snapshot(index: &SearchIndex, queries: &[SearchQuery]) -> Snapshot {
-    let version = index.current_version();
-    queries
-        .iter()
-        .map(|query| (live_counts(&version, query), rank_all(&version, query)))
-        .collect()
-}
-
 #[test]
 fn applying_a_batch_twice_equals_applying_it_once_and_its_outbox_id_survives_a_reopen() {
     let mut rows: Vec<IndexRow> = Vec::new();
@@ -114,4 +106,12 @@ fn applying_a_batch_twice_equals_applying_it_once_and_its_outbox_id_survives_a_r
         once,
         "applied again after the reopen"
     );
+}
+
+fn snapshot(index: &SearchIndex, queries: &[SearchQuery]) -> Snapshot {
+    let version = index.current_version();
+    queries
+        .iter()
+        .map(|query| (live_counts(&version, query), rank_all(&version, query)))
+        .collect()
 }

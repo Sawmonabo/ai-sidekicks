@@ -1,15 +1,15 @@
 //! The program this process runs: the processor and C library it is built for, and its path on
 //! disk, which a later read finds gone once the program's file is removed, or on Linux replaced.
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) mod replaced_mark;
-
 use std::io;
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::platform::Arch;
 
 use crate::{is_program_path_marked_replaced, real_path};
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) mod replaced_mark;
 
 /// The processor this build runs on, in Node's spelling.
 #[cfg(target_arch = "x86_64")]

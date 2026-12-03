@@ -60,17 +60,6 @@ struct Writing {
     running_merges: usize,
 }
 
-impl Writing {
-    fn payload(&self) -> CommitPayload {
-        CommitPayload {
-            last_applied_outbox_id: self.last_applied_outbox_id,
-            highest_row_keys: self.highest_row_keys,
-            segments_to_expunge: self.segments_to_expunge.clone(),
-            owners_removed_while_merging: self.owners_removed_while_merging.clone(),
-        }
-    }
-}
-
 /// A merge under way, resolving to the segment it writes, none when every row it took was deleted.
 pub(crate) type RunningMerge = FutureResult<Option<SegmentMeta>>;
 
@@ -460,6 +449,17 @@ impl SearchIndex {
             writing.writer.wait_merging_threads()?;
         }
         Ok(())
+    }
+}
+
+impl Writing {
+    fn payload(&self) -> CommitPayload {
+        CommitPayload {
+            last_applied_outbox_id: self.last_applied_outbox_id,
+            highest_row_keys: self.highest_row_keys,
+            segments_to_expunge: self.segments_to_expunge.clone(),
+            owners_removed_while_merging: self.owners_removed_while_merging.clone(),
+        }
     }
 }
 

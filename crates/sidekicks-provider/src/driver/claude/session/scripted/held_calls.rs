@@ -25,6 +25,40 @@ use crate::port::held_tool_calls::{HeldToolCall, HeldToolCallReads};
 use crate::port::run_host::test_host::{RecordedDelivery, RecordingRunEngine};
 use crate::run::delivery::LateAppendableRow;
 
+// A session log's held calls, each answered as the run engine's recorded closes leave it.
+struct LoggedHeldCalls {
+    calls: Vec<HeldToolCall>,
+    engine: Arc<RecordingRunEngine>,
+}
+
+/// How a call closed: completed, or failed with why where it ended with no result.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Ending {
+    /// It completed.
+    Completed,
+    /// It failed, with why where no result came.
+    Failed(Option<ToolCallEndCause>),
+}
+
+/// One close of a tool call the run engine recorded.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Close {
+    /// The call's id.
+    pub(crate) tool_call_id: String,
+    /// The delivery's kind.
+    pub(crate) kind: &'static str,
+    /// The binding it was appended on.
+    pub(crate) binding_id: Option<RuntimeBindingId>,
+    /// The run it names.
+    pub(crate) run_id: RunId,
+    /// How the call closed.
+    pub(crate) ending: Ending,
+    /// Its body.
+    pub(crate) content: Option<String>,
+    /// How long the call ran, in milliseconds.
+    pub(crate) duration_ms: Option<u64>,
+}
+
 /// The `system/init` frame a scripted process starts its turn with, on `opus`.
 pub(crate) fn init() -> Value {
     json!({
@@ -100,12 +134,6 @@ pub(crate) fn held_call(
     }
 }
 
-// A session log's held calls, each answered as the run engine's recorded closes leave it.
-struct LoggedHeldCalls {
-    calls: Vec<HeldToolCall>,
-    engine: Arc<RecordingRunEngine>,
-}
-
 impl HeldToolCallReads for LoggedHeldCalls {
     fn read_held_tool_calls(
         &self,
@@ -176,34 +204,6 @@ pub(crate) fn write_kept_files(config_folder: &Path, conversation: &str, files: 
 /// A call's record, which says it still runs.
 pub(crate) fn record(call_id: &str) -> Value {
     json!({"toolUseId": call_id, "serverName": "files", "toolName": "export"})
-}
-
-/// How a call closed: completed, or failed with why where it ended with no result.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Ending {
-    /// It completed.
-    Completed,
-    /// It failed, with why where no result came.
-    Failed(Option<ToolCallEndCause>),
-}
-
-/// One close of a tool call the run engine recorded.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Close {
-    /// The call's id.
-    pub(crate) tool_call_id: String,
-    /// The delivery's kind.
-    pub(crate) kind: &'static str,
-    /// The binding it was appended on.
-    pub(crate) binding_id: Option<RuntimeBindingId>,
-    /// The run it names.
-    pub(crate) run_id: RunId,
-    /// How the call closed.
-    pub(crate) ending: Ending,
-    /// Its body.
-    pub(crate) content: Option<String>,
-    /// How long the call ran, in milliseconds.
-    pub(crate) duration_ms: Option<u64>,
 }
 
 /// Each close of a tool call in `deliveries`, in the order the run engine recorded them.

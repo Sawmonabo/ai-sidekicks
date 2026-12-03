@@ -16,9 +16,6 @@
 //! An interrupt on a helper's run holds that helper at its next tool call and stops the commands it
 //! runs, its lead going on.
 
-mod held_steers;
-mod steers;
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -54,6 +51,9 @@ use crate::driver::run_control::{
     InterventionResultStatus,
 };
 
+mod held_steers;
+mod steers;
+
 // The capability a build declares when its interrupt can drop the messages it holds and list them.
 const CLAUDE_INTERRUPT_CANCEL_QUEUED_CAPABILITY: &str = "interrupt_cancel_queued_v1";
 
@@ -67,6 +67,29 @@ pub(crate) enum ClaudeInterruptOutcome {
     Answered(ClaudeInterruptReceipt),
     /// The process was stopped, which ends its turn as surely.
     Stopped,
+}
+
+// What a steer's write reaches, shared with the task that writes the rows a `Send now` held.
+#[derive(Clone)]
+struct ClaudeSteerWriter {
+    start: ClaudeRunStart,
+    dialogs: Arc<ClaudeProviderDialogs<ClaudeStreamDialogPorts>>,
+    held: Arc<Mutex<ClaudeHeldSteers>>,
+}
+
+/// Applies interventions to live Claude runs.
+pub(crate) struct ClaudeInterventions {
+    writer: ClaudeSteerWriter,
+    requests: Arc<ClaudeInboundRequests>,
+    helper_steers: Arc<Mutex<ClaudeHelperSteers>>,
+    // Each live session's routing band, whose router knows the calls the session's thread waits
+    // on, its foreground helpers, and whose accountant the usage the thread was last metered at.
+    routing_bands: Mutex<HashMap<SessionId, Arc<Mutex<ClaudeSessionRoutingBand>>>>,
+    // Each session's steers, in the order handed over: a fair lock, which waiters take in the
+    // order they first asked.
+    steer_order: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
+    // Every session's pauses, which hold a helper an interrupt names.
+    pauses: Arc<Mutex<ClaudeRunPauses>>,
 }
 
 /// Sends `interrupt`; a process that does not answer within the request deadline, or whose input
@@ -114,18 +137,6 @@ pub(crate) async fn stop_on_cut_write(
     is_cut
 }
 
-// Whether `error` is a request cut mid-write, which leaves the process's input mid-frame, so no
-// later write would read whole.
-fn is_cut_write(error: &ClaudeSessionError) -> bool {
-    matches!(
-        error,
-        ClaudeSessionError::Unanswered {
-            cause: ClaudeUnansweredCause::WriteCut,
-            ..
-        }
-    )
-}
-
 /// The driver's own interrupt of `run_id`'s turn: the run is marked so the turn end Claude Code
 /// then sends is delivered `interrupted`, and unmarked when the interrupt fails, a refusal
 /// included, since returning would claim an interrupt that did not happen.
@@ -142,29 +153,6 @@ pub(crate) async fn interrupt_claude_turn(
         stream.unmark_interrupted(run_id);
     }
     sent.map(drop)
-}
-
-// What a steer's write reaches, shared with the task that writes the rows a `Send now` held.
-#[derive(Clone)]
-struct ClaudeSteerWriter {
-    start: ClaudeRunStart,
-    dialogs: Arc<ClaudeProviderDialogs<ClaudeStreamDialogPorts>>,
-    held: Arc<Mutex<ClaudeHeldSteers>>,
-}
-
-/// Applies interventions to live Claude runs.
-pub(crate) struct ClaudeInterventions {
-    writer: ClaudeSteerWriter,
-    requests: Arc<ClaudeInboundRequests>,
-    helper_steers: Arc<Mutex<ClaudeHelperSteers>>,
-    // Each live session's routing band, whose router knows the calls the session's thread waits
-    // on, its foreground helpers, and whose accountant the usage the thread was last metered at.
-    routing_bands: Mutex<HashMap<SessionId, Arc<Mutex<ClaudeSessionRoutingBand>>>>,
-    // Each session's steers, in the order handed over: a fair lock, which waiters take in the
-    // order they first asked.
-    steer_order: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
-    // Every session's pauses, which hold a helper an interrupt names.
-    pauses: Arc<Mutex<ClaudeRunPauses>>,
 }
 
 impl ClaudeInterventions {
@@ -533,6 +521,18 @@ pub(crate) async fn request_claude_background_task(
         .unwrap_or_default();
     // A build that does not say moved it.
     Ok(reply.backgrounded.unwrap_or(true))
+}
+
+// Whether `error` is a request cut mid-write, which leaves the process's input mid-frame, so no
+// later write would read whole.
+fn is_cut_write(error: &ClaudeSessionError) -> bool {
+    matches!(
+        error,
+        ClaudeSessionError::Unanswered {
+            cause: ClaudeUnansweredCause::WriteCut,
+            ..
+        }
+    )
 }
 
 fn applied() -> ApplyInterventionResponse {

@@ -94,10 +94,6 @@ const TWO_ROW_SESSION: u64 = 7;
 const BLOCK: usize = 128;
 const TAIL_ROWS: usize = 44;
 
-fn repeated(word: &str, count: usize) -> String {
-    vec![word; count].join(" ")
-}
-
 #[test]
 fn pruned_rankings_equal_full_rankings_after_the_average_length_moves() {
     assert_pruned_rankings_equal_full_rankings(&query(&["w"], false), |count| repeated("w", count));
@@ -243,4 +239,8 @@ fn assert_pruned_rankings_equal_full_rankings(
             "the best {k} sessions of the set"
         );
     }
+}
+
+fn repeated(word: &str, count: usize) -> String {
+    vec![word; count].join(" ")
 }

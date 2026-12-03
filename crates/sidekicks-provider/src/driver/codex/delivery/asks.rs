@@ -14,9 +14,6 @@
 //! Codex keeps one pending question per turn, so a second question on a turn takes the first's
 //! card back.
 
-pub(crate) mod attribution;
-pub(crate) mod questions;
-
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -73,6 +70,9 @@ use crate::project_rule_folders::write_into_project_folders;
 use crate::record_readers::read_non_empty_string;
 use crate::run::delivery::DeliveryOperation;
 use crate::run::delivery::{DeliveryBinding, InboundDelivery, InboundOutcome};
+
+pub(crate) mod attribution;
+pub(crate) mod questions;
 
 /// The two owners an admitted ask goes to, each registered at runtime.
 pub(crate) struct CodexAskOwners {
@@ -144,21 +144,6 @@ struct CodexAskState {
     corrections: HashMap<SessionId, HashMap<String, HashMap<String, ApprovalRequestId>>>,
     /// The questions held for their card, by session then Codex's request id.
     pending_questions: HashMap<SessionId, HashMap<String, PendingQuestion>>,
-}
-
-impl CodexAskState {
-    // Forgets a question Codex let go of, answered or withdrawn, its take told so.
-    fn forget_question(&mut self, session_id: SessionId, request_id: &str) {
-        let Some(pending) = self.pending_questions.get_mut(&session_id) else {
-            return;
-        };
-        if let Some(question) = pending.remove(request_id) {
-            question.let_go.cancel();
-        }
-        if pending.is_empty() {
-            self.pending_questions.remove(&session_id);
-        }
-    }
 }
 
 /// A question held for its card, and Codex's letting go of it, which ends its take.
@@ -726,6 +711,21 @@ impl CodexAskHandOff {
                 );
             }
         });
+    }
+}
+
+impl CodexAskState {
+    // Forgets a question Codex let go of, answered or withdrawn, its take told so.
+    fn forget_question(&mut self, session_id: SessionId, request_id: &str) {
+        let Some(pending) = self.pending_questions.get_mut(&session_id) else {
+            return;
+        };
+        if let Some(question) = pending.remove(request_id) {
+            question.let_go.cancel();
+        }
+        if pending.is_empty() {
+            self.pending_questions.remove(&session_id);
+        }
     }
 }
 

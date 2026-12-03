@@ -1,10 +1,11 @@
+use std::error::Error;
+use std::sync::{Arc, Mutex};
+
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sidekicks_contracts::plan::{PlanHoldEndedReason, PlanId};
 use sidekicks_std::mutex_lock::lock;
-use std::error::Error;
-use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 
 use super::{PLAN_KEPT_REASON, PLAN_UNSHOWN_REASON};
@@ -12,126 +13,6 @@ use crate::driver::claude::session::scripted::{ScriptedSession, settle};
 use crate::driver::contract::plan_verdict::PlanVerdict;
 use crate::driver::diagnostics::RecordedEvents;
 use crate::port::plan::{PlanPort, ProviderPlan, ProviderPlanHoldEnd};
-
-// A plan record that keeps each plan taken, each hold ended and the plans waiting, whose takes
-// wait while held, each on a gate of its own, and fail once told to. A take that passes its gate
-// commits: it sets aside every plan still waiting, as the record's write does.
-#[derive(Default)]
-struct PlanRecord {
-    taken: Mutex<Vec<ProviderPlan>>,
-    hold_ends: Mutex<Vec<ProviderPlanHoldEnd>>,
-    waiting: Arc<Mutex<Vec<PlanId>>>,
-    is_holding: Mutex<bool>,
-    take_gates: Mutex<Vec<Arc<Semaphore>>>,
-    is_failing: Mutex<bool>,
-}
-
-impl PlanRecord {
-    // A record registered on `session`'s requests, whose takes wait until released when `is_held`.
-    fn registered(session: &ScriptedSession, is_held: bool) -> Arc<Self> {
-        let record = Arc::new(Self::default());
-        if is_held {
-            record.hold_takes();
-        }
-        let port: Arc<dyn PlanPort> = record.clone();
-        assert!(session.requests.dependencies.plans.register(port).is_ok());
-        record
-    }
-
-    // Holds every take started from now until released.
-    fn hold_takes(&self) {
-        *lock(&self.is_holding) = true;
-    }
-
-    fn fail_takes(&self) {
-        *lock(&self.is_failing) = true;
-    }
-
-    // Lets every held take through, and every later one.
-    fn release_takes(&self) {
-        *lock(&self.is_holding) = false;
-        for gate in lock(&self.take_gates).iter() {
-            gate.close();
-        }
-    }
-
-    // Lets the take started `index`th through, the first being 0.
-    fn release_take(&self, index: usize) {
-        lock(&self.take_gates)[index].close();
-    }
-
-    fn taken(&self) -> Vec<ProviderPlan> {
-        lock(&self.taken).clone()
-    }
-
-    fn hold_ends(&self) -> Vec<ProviderPlanHoldEnd> {
-        lock(&self.hold_ends).clone()
-    }
-
-    fn waiting(&self) -> Vec<PlanId> {
-        lock(&self.waiting).clone()
-    }
-}
-
-impl PlanPort for PlanRecord {
-    fn take_plan(
-        &self,
-        plan: ProviderPlan,
-    ) -> BoxFuture<'_, Result<Vec<PlanId>, Box<dyn Error + Send + Sync>>> {
-        let plan_id = plan.plan_id;
-        lock(&self.taken).push(plan);
-        let gate = lock(&self.is_holding).then(|| {
-            let gate = Arc::new(Semaphore::new(0));
-            lock(&self.take_gates).push(Arc::clone(&gate));
-            gate
-        });
-        let is_failing = *lock(&self.is_failing);
-        let waiting = Arc::clone(&self.waiting);
-        async move {
-            if let Some(gate) = gate {
-                // The gate only ever closes, which lets the take through.
-                let _closed = gate.acquire().await;
-            }
-            if is_failing {
-                return Err("the plan record could not be written".into());
-            }
-            Ok(std::mem::replace(&mut *lock(&waiting), vec![plan_id]))
-        }
-        .boxed()
-    }
-
-    fn end_plan_hold(
-        &self,
-        hold_end: ProviderPlanHoldEnd,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        lock(&self.hold_ends).push(hold_end);
-        async { Ok(()) }.boxed()
-    }
-}
-
-fn plan_exit() -> Value {
-    json!({
-        "subtype": "can_use_tool",
-        "tool_name": "ExitPlanMode",
-        "tool_use_id": "call-1",
-        "input": {"plan": "1. Read the code.\n2. Change it."},
-    })
-}
-
-fn withdrawn(session: &ScriptedSession, plan_id: PlanId) -> ProviderPlanHoldEnd {
-    ProviderPlanHoldEnd {
-        session_id: session.session_id,
-        plan_id,
-        reason: PlanHoldEndedReason::Withdrawn,
-    }
-}
-
-fn denial(request_id: &str, message: &str) -> (String, Value) {
-    (
-        request_id.to_owned(),
-        json!({"behavior": "deny", "message": message}),
-    )
-}
 
 // A plan request reaches only the plan record, under the id the driver minted, and a verdict that
 // lands while the record is still being written finds it by that id and answers it once; the
@@ -283,4 +164,124 @@ async fn the_plan_recorded_last_stands_whatever_order_they_were_asked() {
             .is_none()
     );
     assert_eq!(session.requests.open_request_count(session.session_id), 1);
+}
+
+// A plan record that keeps each plan taken, each hold ended and the plans waiting, whose takes
+// wait while held, each on a gate of its own, and fail once told to. A take that passes its gate
+// commits: it sets aside every plan still waiting, as the record's write does.
+#[derive(Default)]
+struct PlanRecord {
+    taken: Mutex<Vec<ProviderPlan>>,
+    hold_ends: Mutex<Vec<ProviderPlanHoldEnd>>,
+    waiting: Arc<Mutex<Vec<PlanId>>>,
+    is_holding: Mutex<bool>,
+    take_gates: Mutex<Vec<Arc<Semaphore>>>,
+    is_failing: Mutex<bool>,
+}
+
+impl PlanRecord {
+    // A record registered on `session`'s requests, whose takes wait until released when `is_held`.
+    fn registered(session: &ScriptedSession, is_held: bool) -> Arc<Self> {
+        let record = Arc::new(Self::default());
+        if is_held {
+            record.hold_takes();
+        }
+        let port: Arc<dyn PlanPort> = record.clone();
+        assert!(session.requests.dependencies.plans.register(port).is_ok());
+        record
+    }
+
+    // Holds every take started from now until released.
+    fn hold_takes(&self) {
+        *lock(&self.is_holding) = true;
+    }
+
+    fn fail_takes(&self) {
+        *lock(&self.is_failing) = true;
+    }
+
+    // Lets every held take through, and every later one.
+    fn release_takes(&self) {
+        *lock(&self.is_holding) = false;
+        for gate in lock(&self.take_gates).iter() {
+            gate.close();
+        }
+    }
+
+    // Lets the take started `index`th through, the first being 0.
+    fn release_take(&self, index: usize) {
+        lock(&self.take_gates)[index].close();
+    }
+
+    fn taken(&self) -> Vec<ProviderPlan> {
+        lock(&self.taken).clone()
+    }
+
+    fn hold_ends(&self) -> Vec<ProviderPlanHoldEnd> {
+        lock(&self.hold_ends).clone()
+    }
+
+    fn waiting(&self) -> Vec<PlanId> {
+        lock(&self.waiting).clone()
+    }
+}
+
+impl PlanPort for PlanRecord {
+    fn take_plan(
+        &self,
+        plan: ProviderPlan,
+    ) -> BoxFuture<'_, Result<Vec<PlanId>, Box<dyn Error + Send + Sync>>> {
+        let plan_id = plan.plan_id;
+        lock(&self.taken).push(plan);
+        let gate = lock(&self.is_holding).then(|| {
+            let gate = Arc::new(Semaphore::new(0));
+            lock(&self.take_gates).push(Arc::clone(&gate));
+            gate
+        });
+        let is_failing = *lock(&self.is_failing);
+        let waiting = Arc::clone(&self.waiting);
+        async move {
+            if let Some(gate) = gate {
+                // The gate only ever closes, which lets the take through.
+                let _closed = gate.acquire().await;
+            }
+            if is_failing {
+                return Err("the plan record could not be written".into());
+            }
+            Ok(std::mem::replace(&mut *lock(&waiting), vec![plan_id]))
+        }
+        .boxed()
+    }
+
+    fn end_plan_hold(
+        &self,
+        hold_end: ProviderPlanHoldEnd,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        lock(&self.hold_ends).push(hold_end);
+        async { Ok(()) }.boxed()
+    }
+}
+
+fn plan_exit() -> Value {
+    json!({
+        "subtype": "can_use_tool",
+        "tool_name": "ExitPlanMode",
+        "tool_use_id": "call-1",
+        "input": {"plan": "1. Read the code.\n2. Change it."},
+    })
+}
+
+fn withdrawn(session: &ScriptedSession, plan_id: PlanId) -> ProviderPlanHoldEnd {
+    ProviderPlanHoldEnd {
+        session_id: session.session_id,
+        plan_id,
+        reason: PlanHoldEndedReason::Withdrawn,
+    }
+}
+
+fn denial(request_id: &str, message: &str) -> (String, Value) {
+    (
+        request_id.to_owned(),
+        json!({"behavior": "deny", "message": message}),
+    )
 }

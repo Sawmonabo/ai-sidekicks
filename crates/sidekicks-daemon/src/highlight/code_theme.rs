@@ -22,6 +22,43 @@ const FIRST_SENTINEL: usize = 0x10;
 /// keyword, and punctuation and braces read as the text around them.
 const PLAIN_SCOPES: [&str; 3] = ["keyword.operator", "punctuation", "meta.brace"];
 
+/// The theme a highlighter is built with: the plain foreground first, then the plain scopes, then
+/// each span class's scopes painted its sentinel color, in wire order.
+pub(crate) fn build_code_theme() -> RawTheme {
+    let defaults = RawThemeSetting::default().with_settings(Some(
+        RawThemeStyle::default()
+            .with_foreground(Some(PLAIN_FOREGROUND.to_owned()))
+            .with_background(Some(BACKGROUND.to_owned())),
+    ));
+    let classes = HighlightSpanClass::VARIANTS
+        .iter()
+        .enumerate()
+        .map(|(wire_index, class)| setting(scopes_of(*class), sentinel_of(wire_index)));
+    let settings = [
+        defaults,
+        setting(&PLAIN_SCOPES, PLAIN_FOREGROUND.to_owned()),
+    ]
+    .into_iter()
+    .chain(classes)
+    .collect();
+    RawTheme::default()
+        .with_name(Some("span-classes".to_owned()))
+        .with_settings(settings)
+}
+
+/// The wire index of the span class each foreground id of a registry's color map paints, `None`
+/// for plain text: read once when a highlighter is built, then indexed per token.
+pub(crate) fn span_classes_by_foreground(color_map: &[String]) -> Vec<Option<u32>> {
+    color_map
+        .iter()
+        .map(|color| {
+            (0..HighlightSpanClass::VARIANTS.len())
+                .find(|wire_index| sentinel_of(*wire_index) == *color)
+                .map(|wire_index| u32::try_from(wire_index).expect("eleven classes fit"))
+        })
+        .collect()
+}
+
 /// Which scopes a span class claims. Types and classes read as names. The quotes around a string
 /// and the marks that open a comment paint with what they enclose, as do a diff line's sign and the
 /// marks around a Markdown heading, emphasis and inline code. A diff's file header lines (`---`,
@@ -93,41 +130,4 @@ fn setting(scopes: &[&str], foreground: String) -> RawThemeSetting {
         .with_settings(Some(
             RawThemeStyle::default().with_foreground(Some(foreground)),
         ))
-}
-
-/// The theme a highlighter is built with: the plain foreground first, then the plain scopes, then
-/// each span class's scopes painted its sentinel color, in wire order.
-pub(crate) fn build_code_theme() -> RawTheme {
-    let defaults = RawThemeSetting::default().with_settings(Some(
-        RawThemeStyle::default()
-            .with_foreground(Some(PLAIN_FOREGROUND.to_owned()))
-            .with_background(Some(BACKGROUND.to_owned())),
-    ));
-    let classes = HighlightSpanClass::VARIANTS
-        .iter()
-        .enumerate()
-        .map(|(wire_index, class)| setting(scopes_of(*class), sentinel_of(wire_index)));
-    let settings = [
-        defaults,
-        setting(&PLAIN_SCOPES, PLAIN_FOREGROUND.to_owned()),
-    ]
-    .into_iter()
-    .chain(classes)
-    .collect();
-    RawTheme::default()
-        .with_name(Some("span-classes".to_owned()))
-        .with_settings(settings)
-}
-
-/// The wire index of the span class each foreground id of a registry's color map paints, `None`
-/// for plain text: read once when a highlighter is built, then indexed per token.
-pub(crate) fn span_classes_by_foreground(color_map: &[String]) -> Vec<Option<u32>> {
-    color_map
-        .iter()
-        .map(|color| {
-            (0..HighlightSpanClass::VARIANTS.len())
-                .find(|wire_index| sentinel_of(*wire_index) == *color)
-                .map(|wire_index| u32::try_from(wire_index).expect("eleven classes fit"))
-        })
-        .collect()
 }

@@ -42,8 +42,6 @@ pub(crate) enum ScriptedWrite {
     Terminate,
 }
 
-impl ScriptedWrite {}
-
 /// How the scripted process answers one control request.
 pub(crate) enum ScriptedAnswer {
     /// An answer carrying this response.
@@ -318,3 +316,5 @@ impl ScriptedChannel {
         }
     }
 }
+
+impl ScriptedWrite {}

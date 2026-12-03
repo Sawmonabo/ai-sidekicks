@@ -35,59 +35,6 @@ const SHA1_ZERO: &str = "0000000000000000000000000000000000000000";
 const SHA256_A: &str = "3333333333333333333333333333333333333333333333333333333333333333";
 const SHA256_B: &str = "4444444444444444444444444444444444444444444444444444444444444444";
 
-// A command capture of the checkout `repository`, owned by `owner`.
-pub(super) fn command_in(repository: &Path, owner: &Path) -> CheckoutCaptureInput {
-    CheckoutCaptureInput {
-        owner_folder: owner.to_path_buf(),
-        execution_root: repository.to_path_buf(),
-        checkout_root: repository.to_path_buf(),
-        captured_at: Timestamp::from_second(CAPTURED_SECOND).expect("the instant is in range"),
-    }
-}
-
-// A file of `size` zero bytes at `path`, none of them written.
-fn write_sized(path: &Path, size: u64) {
-    File::create(path)
-        .expect("the file is made")
-        .set_len(size)
-        .expect("the file is sized");
-}
-
-// Writes each `(path, text)` under `folder`, making its parent folders.
-pub(super) fn write_files(folder: &Path, files: &[(&str, &str)]) {
-    for (path, text) in files {
-        let path = folder.join(path);
-        std::fs::create_dir_all(path.parent().expect("a file has a parent"))
-            .expect("the parent folder is made");
-        std::fs::write(path, text).expect("the file is written");
-    }
-}
-
-// The paths `tree` holds, read in `repository` with `capture_folder` attached.
-async fn tree_paths(
-    git: &GitRunner,
-    repository: &Path,
-    capture_folder: &CaptureFolder,
-    tree: &str,
-) -> Vec<String> {
-    let arguments = ["ls-tree", "-r", "--name-only", tree];
-    let listing = answer_with_captures(git, repository, capture_folder, &arguments).await;
-    listing.lines().map(str::to_owned).collect()
-}
-
-// Each change's letter and path.
-fn letters(changes: &[TreeChange]) -> Vec<(char, &str)> {
-    changes
-        .iter()
-        .map(|change| match change {
-            TreeChange::Added { path, .. } => ('A', utf8(path)),
-            TreeChange::Deleted { path, .. } => ('D', utf8(path)),
-            TreeChange::Modified { path, .. } => ('M', utf8(path)),
-            TreeChange::TypeChanged { path, .. } => ('T', utf8(path)),
-        })
-        .collect()
-}
-
 // Fails when an ignored folder is told by the plain trailing-slash test (`mixed/` named), when the
 // ignored listing is dropped (`.env`, `src/k.pem` and `mixed/only.log` missing), when a large file
 // is staged (`big.bin` in the tree), when the live index is written, or when the turn snapshot
@@ -317,21 +264,6 @@ async fn an_after_capture_reads_a_path_past_the_size_bound_as_deleted() {
     );
 }
 
-// The ids a refusal row writes for `{a}`, `{b}`, `{z}`, `{wa}` and `{wb}`.
-fn diff_tree_output(template: &str) -> Vec<u8> {
-    template
-        .replace("{wa}", SHA256_A)
-        .replace("{wb}", SHA256_B)
-        .replace("{a}", SHA1_A)
-        .replace("{b}", SHA1_B)
-        .replace("{z}", SHA1_ZERO)
-        .into_bytes()
-}
-
-fn object(id: &str) -> GitObjectId {
-    GitObjectId::new(id.to_owned()).expect("the test's id is valid")
-}
-
 // Fails when a letter's sides are read the wrong way round or a mode is read as decimal.
 #[test]
 fn diff_tree_raw_records_read_as_changes() {
@@ -418,4 +350,72 @@ fn a_diff_tree_record_that_does_not_read_is_refused(
         std::mem::discriminant(&refusal),
         "got {error:?}"
     );
+}
+
+// A command capture of the checkout `repository`, owned by `owner`.
+pub(super) fn command_in(repository: &Path, owner: &Path) -> CheckoutCaptureInput {
+    CheckoutCaptureInput {
+        owner_folder: owner.to_path_buf(),
+        execution_root: repository.to_path_buf(),
+        checkout_root: repository.to_path_buf(),
+        captured_at: Timestamp::from_second(CAPTURED_SECOND).expect("the instant is in range"),
+    }
+}
+
+// A file of `size` zero bytes at `path`, none of them written.
+fn write_sized(path: &Path, size: u64) {
+    File::create(path)
+        .expect("the file is made")
+        .set_len(size)
+        .expect("the file is sized");
+}
+
+// Writes each `(path, text)` under `folder`, making its parent folders.
+pub(super) fn write_files(folder: &Path, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        let path = folder.join(path);
+        std::fs::create_dir_all(path.parent().expect("a file has a parent"))
+            .expect("the parent folder is made");
+        std::fs::write(path, text).expect("the file is written");
+    }
+}
+
+// The paths `tree` holds, read in `repository` with `capture_folder` attached.
+async fn tree_paths(
+    git: &GitRunner,
+    repository: &Path,
+    capture_folder: &CaptureFolder,
+    tree: &str,
+) -> Vec<String> {
+    let arguments = ["ls-tree", "-r", "--name-only", tree];
+    let listing = answer_with_captures(git, repository, capture_folder, &arguments).await;
+    listing.lines().map(str::to_owned).collect()
+}
+
+// Each change's letter and path.
+fn letters(changes: &[TreeChange]) -> Vec<(char, &str)> {
+    changes
+        .iter()
+        .map(|change| match change {
+            TreeChange::Added { path, .. } => ('A', utf8(path)),
+            TreeChange::Deleted { path, .. } => ('D', utf8(path)),
+            TreeChange::Modified { path, .. } => ('M', utf8(path)),
+            TreeChange::TypeChanged { path, .. } => ('T', utf8(path)),
+        })
+        .collect()
+}
+
+// The ids a refusal row writes for `{a}`, `{b}`, `{z}`, `{wa}` and `{wb}`.
+fn diff_tree_output(template: &str) -> Vec<u8> {
+    template
+        .replace("{wa}", SHA256_A)
+        .replace("{wb}", SHA256_B)
+        .replace("{a}", SHA1_A)
+        .replace("{b}", SHA1_B)
+        .replace("{z}", SHA1_ZERO)
+        .into_bytes()
+}
+
+fn object(id: &str) -> GitObjectId {
+    GitObjectId::new(id.to_owned()).expect("the test's id is valid")
 }

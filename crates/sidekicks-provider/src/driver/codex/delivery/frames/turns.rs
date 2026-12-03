@@ -130,71 +130,6 @@ impl CodexFrameDelivery {
         self.open_turn(record, turn_id, &turn_run).await;
     }
 
-    // Opens the turn's execution and its numbered turn on the run, once, with the message that
-    // opened it where a `turn/start` carried one; the start's later messages, which Codex took as
-    // the turn started and never echoes, land right after it in send order.
-    async fn open_turn(
-        &self,
-        record: &mut CodexSessionRecord,
-        turn_id: &str,
-        turn_run: &CodexTurnRun,
-    ) {
-        if record
-            .delivery
-            .started_turn_by_turn_id
-            .contains_key(turn_id)
-        {
-            return;
-        }
-        let boundary = InboundDelivery::TurnBoundary {
-            binding_id: turn_run.binding.binding_id.clone(),
-        };
-        self.send(record, boundary, "turn/started").await;
-        let opening = record
-            .delivery
-            .turn_opening_by_turn_id
-            .get(turn_id)
-            .cloned();
-        match self
-            .dependencies
-            .engine
-            .start_turn(
-                turn_run.run_id,
-                ProviderTurnId::new(turn_id.to_owned()).ok(),
-                turn_run.binding.step_bound,
-                opening.as_ref().map(|opening| opening.opening),
-            )
-            .await
-        {
-            Ok(Some(started)) => {
-                let turn_number = started.turn_number;
-                record
-                    .delivery
-                    .started_turn_by_turn_id
-                    .insert(turn_id.to_owned(), started);
-                for message_id in opening.map(|opening| opening.later).unwrap_or_default() {
-                    // `thread/revert` cuts before a whole turn and nowhere inside one.
-                    let steered = InboundDelivery::TurnSteered {
-                        binding_id: turn_run.binding.binding_id.clone(),
-                        turn_number,
-                        message_id,
-                        cut_group_start: Some(CutGroupStart::TurnOpening),
-                    };
-                    self.send(record, steered, "turn/started").await;
-                }
-            }
-            // The run ended before its turn opened, so the turn has no run to number it.
-            Ok(None) => report_unattributed("turn/started", Some(turn_id)),
-            Err(error) => CodexTransportDiagnostic::PortDeliveryFailed {
-                provider_account_id: Some(record.provider_account_id.clone()),
-                port: CodexDeliveryPort::TurnStart,
-                session_id: Some(record.session_id),
-                error,
-            }
-            .report(),
-        }
-    }
-
     // The turn's end: rows still held for their start go out, a switch still waiting for its
     // sentence goes without one, the reviewer's warning on a turn it stopped is flagged, and a
     // live turn's run ends through the terminal gate, as does a pause's turn that failed by itself.
@@ -349,43 +284,6 @@ impl CodexFrameDelivery {
         record.turn_input_by_turn_id.remove(&turn_id);
     }
 
-    // Ends the held continuation `turn_id` as the daemon's restart cut it, the end the cut turns
-    // before it got, never as Codex's, which would end its run while the person's answer is owed;
-    // the run's deliveries' binding goes, as an interrupted turn's does. A failed write is logged.
-    async fn end_held_continuation(
-        &self,
-        record: &mut CodexSessionRecord,
-        turn_id: &str,
-        turn_run: &CodexTurnRun,
-    ) {
-        self.open_turn(record, turn_id, turn_run).await;
-        let turn_number = record
-            .delivery
-            .started_turn_by_turn_id
-            .get(turn_id)
-            .map(|started| started.turn_number);
-        if let Some(turn_number) = turn_number {
-            let ended = self
-                .dependencies
-                .engine
-                .record_daemon_turn_end(
-                    turn_run.run_id,
-                    turn_number,
-                    TurnOutcome::Interrupted(Some(TurnEndCause::DaemonRestart)),
-                )
-                .await;
-            if let Err(error) = ended {
-                tracing::warn!(
-                    session_id = %record.session_id,
-                    run_id = %turn_run.run_id,
-                    error = &*error as &(dyn std::error::Error + 'static),
-                    "a held codex continuation's end could not be written"
-                );
-            }
-        }
-        self.dependencies.run_routes.forget_run(turn_run.run_id);
-    }
-
     /// Ends a held helper's turn, the `turn/completed` whose params are `turn_params` on its
     /// conversation
     /// `helper_thread_id`, as a held continuation ends: the daemon's end written on the helper's
@@ -431,6 +329,245 @@ impl CodexFrameDelivery {
             .retire_helper_run(turn_run.run_id);
         record.delivery.forget_turn(&turn_id);
         true
+    }
+
+    // Codex's safety hold on the session's current live turn, shown once and only until the turn's
+    // answer starts: Codex flags it again while the answer streams and never lifts it itself, so
+    // the hold ends here, on its answer, its end, the next turn's start or a lifting flag.
+    pub(super) async fn deliver_safety_buffering(
+        &self,
+        record: &mut CodexSessionRecord,
+        members: &Map<String, Value>,
+    ) {
+        let Some(run) = self.row_run_for(record, members, "model/safetyBuffering/updated") else {
+            return;
+        };
+        if members.get("showBufferingUi").and_then(Value::as_bool) != Some(true) {
+            self.end_safety_hold(record, &run.turn_id).await;
+            return;
+        }
+        let is_live = self
+            .turn_run_for(record, &run.turn_id)
+            .is_some_and(|turn_run| turn_run.ending == CodexTurnEnding::Live);
+        let is_current = record
+            .active_turns
+            .last()
+            .is_some_and(|(current, _run_id)| *current == run.turn_id);
+        let delivery = &record.delivery;
+        if !is_live
+            || !is_current
+            || delivery
+                .safety_hold_run_by_turn_id
+                .contains_key(&run.turn_id)
+            || delivery.spent_safety_hold_turn_ids.contains(&run.turn_id)
+        {
+            return;
+        }
+        record
+            .delivery
+            .safety_hold_run_by_turn_id
+            .insert(run.turn_id.clone(), run.row.clone());
+        let faster_model = read_non_empty_string(members, "fasterModel");
+        self.send_safety_hold(record, &run.row, &run.turn_id, true, faster_model)
+            .await;
+    }
+
+    /// Ends the turn `turn_id`'s safety hold, lifting it on the run's stream where one shows; a
+    /// live turn of the session's own shows none again.
+    pub(in crate::driver::codex::delivery) async fn end_safety_hold(
+        &self,
+        record: &mut CodexSessionRecord,
+        turn_id: &str,
+    ) {
+        // Only a live turn is remembered, since only its end forgets it; a turn already
+        // remembered takes no new copy of its id.
+        if record.active_turn_run(turn_id).is_some()
+            && !record.delivery.spent_safety_hold_turn_ids.contains(turn_id)
+        {
+            record
+                .delivery
+                .spent_safety_hold_turn_ids
+                .insert(turn_id.to_owned());
+        }
+        if let Some(run) = record.delivery.safety_hold_run_by_turn_id.remove(turn_id) {
+            self.send_safety_hold(record, &run, turn_id, false, None)
+                .await;
+        }
+    }
+
+    /// A turn that ended answers no ask it held: their cards are withdrawn, its corrections
+    /// dropped.
+    pub(in crate::driver::codex::delivery) fn withdraw_ended_turn_asks(
+        &self,
+        record: &CodexSessionRecord,
+        thread_id: &str,
+        turn_id: &str,
+    ) {
+        // With no connection the asks it held were already let go of and withdrawn.
+        if let Ok(connection) = record.service.connection() {
+            for forgotten in connection.forget_held_requests_of_turn(thread_id, turn_id) {
+                self.dependencies.effects.withdraw_ask(
+                    record.session_id,
+                    &record.provider_account_id,
+                    &forgotten.request_id,
+                    forgotten.ask_kind,
+                );
+            }
+        }
+        self.dependencies
+            .effects
+            .forget_turn_asks(record.session_id, turn_id);
+    }
+
+    // Codex resolved an ask. One still held, which Codex settled itself (such as at a turn's
+    // interrupt), is let go of with no answer sent and its card withdrawn. One the daemon answered
+    // is let go of by its answer's guard once the answer is sent, normally before this
+    // notification arrives, so nothing changes for it here.
+    pub(super) fn forget_resolved_request(
+        &self,
+        record: &CodexSessionRecord,
+        members: &Map<String, Value>,
+    ) {
+        let Some(request_id) = members.get("requestId") else {
+            return;
+        };
+        let request_id = match request_id {
+            Value::String(request_id) => request_id.clone(),
+            Value::Number(request_id) => request_id.to_string(),
+            Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => return,
+        };
+        let ask_kind = record
+            .service
+            .connection()
+            .ok()
+            .and_then(|connection| connection.forget_held_request(&request_id));
+        if let Some(ask_kind) = ask_kind {
+            self.dependencies.effects.withdraw_ask(
+                record.session_id,
+                &record.provider_account_id,
+                &request_id,
+                ask_kind,
+            );
+        }
+    }
+
+    /// An `error` frame: one Codex retries files the retried request's row on the turn's run; one
+    /// it will not retry is kept as the turn's final error.
+    pub(super) async fn deliver_turn_error(
+        &self,
+        record: &mut CodexSessionRecord,
+        members: &Map<String, Value>,
+    ) {
+        if !note_turn_error(record, members) {
+            return;
+        }
+        let Some(run) = self.row_run_for(record, members, "error") else {
+            return;
+        };
+        self.send_row(record, codex_request_retry(members, &run.row))
+            .await;
+    }
+
+    // Opens the turn's execution and its numbered turn on the run, once, with the message that
+    // opened it where a `turn/start` carried one; the start's later messages, which Codex took as
+    // the turn started and never echoes, land right after it in send order.
+    async fn open_turn(
+        &self,
+        record: &mut CodexSessionRecord,
+        turn_id: &str,
+        turn_run: &CodexTurnRun,
+    ) {
+        if record
+            .delivery
+            .started_turn_by_turn_id
+            .contains_key(turn_id)
+        {
+            return;
+        }
+        let boundary = InboundDelivery::TurnBoundary {
+            binding_id: turn_run.binding.binding_id.clone(),
+        };
+        self.send(record, boundary, "turn/started").await;
+        let opening = record
+            .delivery
+            .turn_opening_by_turn_id
+            .get(turn_id)
+            .cloned();
+        match self
+            .dependencies
+            .engine
+            .start_turn(
+                turn_run.run_id,
+                ProviderTurnId::new(turn_id.to_owned()).ok(),
+                turn_run.binding.step_bound,
+                opening.as_ref().map(|opening| opening.opening),
+            )
+            .await
+        {
+            Ok(Some(started)) => {
+                let turn_number = started.turn_number;
+                record
+                    .delivery
+                    .started_turn_by_turn_id
+                    .insert(turn_id.to_owned(), started);
+                for message_id in opening.map(|opening| opening.later).unwrap_or_default() {
+                    // `thread/revert` cuts before a whole turn and nowhere inside one.
+                    let steered = InboundDelivery::TurnSteered {
+                        binding_id: turn_run.binding.binding_id.clone(),
+                        turn_number,
+                        message_id,
+                        cut_group_start: Some(CutGroupStart::TurnOpening),
+                    };
+                    self.send(record, steered, "turn/started").await;
+                }
+            }
+            // The run ended before its turn opened, so the turn has no run to number it.
+            Ok(None) => report_unattributed("turn/started", Some(turn_id)),
+            Err(error) => CodexTransportDiagnostic::PortDeliveryFailed {
+                provider_account_id: Some(record.provider_account_id.clone()),
+                port: CodexDeliveryPort::TurnStart,
+                session_id: Some(record.session_id),
+                error,
+            }
+            .report(),
+        }
+    }
+
+    // Ends the held continuation `turn_id` as the daemon's restart cut it, the end the cut turns
+    // before it got, never as Codex's, which would end its run while the person's answer is owed;
+    // the run's deliveries' binding goes, as an interrupted turn's does. A failed write is logged.
+    async fn end_held_continuation(
+        &self,
+        record: &mut CodexSessionRecord,
+        turn_id: &str,
+        turn_run: &CodexTurnRun,
+    ) {
+        self.open_turn(record, turn_id, turn_run).await;
+        let turn_number = record
+            .delivery
+            .started_turn_by_turn_id
+            .get(turn_id)
+            .map(|started| started.turn_number);
+        if let Some(turn_number) = turn_number {
+            let ended = self
+                .dependencies
+                .engine
+                .record_daemon_turn_end(
+                    turn_run.run_id,
+                    turn_number,
+                    TurnOutcome::Interrupted(Some(TurnEndCause::DaemonRestart)),
+                )
+                .await;
+            if let Err(error) = ended {
+                tracing::warn!(
+                    session_id = %record.session_id,
+                    run_id = %turn_run.run_id,
+                    error = &*error as &(dyn std::error::Error + 'static),
+                    "a held codex continuation's end could not be written"
+                );
+            }
+        }
+        self.dependencies.run_routes.forget_run(turn_run.run_id);
     }
 
     async fn deliver_terminal(
@@ -512,70 +649,6 @@ impl CodexFrameDelivery {
         }
     }
 
-    // Codex's safety hold on the session's current live turn, shown once and only until the turn's
-    // answer starts: Codex flags it again while the answer streams and never lifts it itself, so
-    // the hold ends here, on its answer, its end, the next turn's start or a lifting flag.
-    pub(super) async fn deliver_safety_buffering(
-        &self,
-        record: &mut CodexSessionRecord,
-        members: &Map<String, Value>,
-    ) {
-        let Some(run) = self.row_run_for(record, members, "model/safetyBuffering/updated") else {
-            return;
-        };
-        if members.get("showBufferingUi").and_then(Value::as_bool) != Some(true) {
-            self.end_safety_hold(record, &run.turn_id).await;
-            return;
-        }
-        let is_live = self
-            .turn_run_for(record, &run.turn_id)
-            .is_some_and(|turn_run| turn_run.ending == CodexTurnEnding::Live);
-        let is_current = record
-            .active_turns
-            .last()
-            .is_some_and(|(current, _run_id)| *current == run.turn_id);
-        let delivery = &record.delivery;
-        if !is_live
-            || !is_current
-            || delivery
-                .safety_hold_run_by_turn_id
-                .contains_key(&run.turn_id)
-            || delivery.spent_safety_hold_turn_ids.contains(&run.turn_id)
-        {
-            return;
-        }
-        record
-            .delivery
-            .safety_hold_run_by_turn_id
-            .insert(run.turn_id.clone(), run.row.clone());
-        let faster_model = read_non_empty_string(members, "fasterModel");
-        self.send_safety_hold(record, &run.row, &run.turn_id, true, faster_model)
-            .await;
-    }
-
-    /// Ends the turn `turn_id`'s safety hold, lifting it on the run's stream where one shows; a
-    /// live turn of the session's own shows none again.
-    pub(in crate::driver::codex::delivery) async fn end_safety_hold(
-        &self,
-        record: &mut CodexSessionRecord,
-        turn_id: &str,
-    ) {
-        // Only a live turn is remembered, since only its end forgets it; a turn already
-        // remembered takes no new copy of its id.
-        if record.active_turn_run(turn_id).is_some()
-            && !record.delivery.spent_safety_hold_turn_ids.contains(turn_id)
-        {
-            record
-                .delivery
-                .spent_safety_hold_turn_ids
-                .insert(turn_id.to_owned());
-        }
-        if let Some(run) = record.delivery.safety_hold_run_by_turn_id.remove(turn_id) {
-            self.send_safety_hold(record, &run, turn_id, false, None)
-                .await;
-        }
-    }
-
     async fn send_safety_hold(
         &self,
         record: &CodexSessionRecord,
@@ -606,79 +679,6 @@ impl CodexFrameDelivery {
         self.send(record, delivery, "model/safetyBuffering/updated")
             .await;
     }
-
-    /// A turn that ended answers no ask it held: their cards are withdrawn, its corrections
-    /// dropped.
-    pub(in crate::driver::codex::delivery) fn withdraw_ended_turn_asks(
-        &self,
-        record: &CodexSessionRecord,
-        thread_id: &str,
-        turn_id: &str,
-    ) {
-        // With no connection the asks it held were already let go of and withdrawn.
-        if let Ok(connection) = record.service.connection() {
-            for forgotten in connection.forget_held_requests_of_turn(thread_id, turn_id) {
-                self.dependencies.effects.withdraw_ask(
-                    record.session_id,
-                    &record.provider_account_id,
-                    &forgotten.request_id,
-                    forgotten.ask_kind,
-                );
-            }
-        }
-        self.dependencies
-            .effects
-            .forget_turn_asks(record.session_id, turn_id);
-    }
-
-    // Codex resolved an ask. One still held, which Codex settled itself (such as at a turn's
-    // interrupt), is let go of with no answer sent and its card withdrawn. One the daemon answered
-    // is let go of by its answer's guard once the answer is sent, normally before this
-    // notification arrives, so nothing changes for it here.
-    pub(super) fn forget_resolved_request(
-        &self,
-        record: &CodexSessionRecord,
-        members: &Map<String, Value>,
-    ) {
-        let Some(request_id) = members.get("requestId") else {
-            return;
-        };
-        let request_id = match request_id {
-            Value::String(request_id) => request_id.clone(),
-            Value::Number(request_id) => request_id.to_string(),
-            Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => return,
-        };
-        let ask_kind = record
-            .service
-            .connection()
-            .ok()
-            .and_then(|connection| connection.forget_held_request(&request_id));
-        if let Some(ask_kind) = ask_kind {
-            self.dependencies.effects.withdraw_ask(
-                record.session_id,
-                &record.provider_account_id,
-                &request_id,
-                ask_kind,
-            );
-        }
-    }
-
-    /// An `error` frame: one Codex retries files the retried request's row on the turn's run; one
-    /// it will not retry is kept as the turn's final error.
-    pub(super) async fn deliver_turn_error(
-        &self,
-        record: &mut CodexSessionRecord,
-        members: &Map<String, Value>,
-    ) {
-        if !note_turn_error(record, members) {
-            return;
-        }
-        let Some(run) = self.row_run_for(record, members, "error") else {
-            return;
-        };
-        self.send_row(record, codex_request_retry(members, &run.row))
-            .await;
-    }
 }
 
 /// The compaction-wait key: session and thread together, since a fork or superseding resume moves
@@ -686,6 +686,50 @@ impl CodexFrameDelivery {
 /// NUL-joined, since every bounded string on this leg refuses NUL.
 pub(crate) fn codex_compaction_wait_key(record: &CodexSessionRecord, thread_id: &str) -> String {
     format!("{}\u{0}{thread_id}", record.session_id)
+}
+
+/// A `hook/completed` of a `userPromptSubmit` hook handler, of any status, with a blocking or
+/// stopping handler's words; a frame with no `run.id` is dropped.
+pub(super) fn read_prompt_hook_run(
+    members: &Map<String, Value>,
+    dispatch: &mut CodexFrameDispatch,
+) {
+    let Some(run) = members.get("run").and_then(Value::as_object) else {
+        return;
+    };
+    if run.get("eventName").and_then(Value::as_str) != Some(CODEX_USER_PROMPT_SUBMIT_HOOK) {
+        return;
+    }
+    let Some(run_id) = read_non_empty_string(run, "id") else {
+        return;
+    };
+    let status = run.get("status").and_then(Value::as_str);
+    let is_blocked = status == Some("blocked");
+    let is_stopped = status == Some("stopped");
+    let mut words: Vec<String> = Vec::new();
+    if is_blocked || is_stopped {
+        words.extend(
+            run.get("entries")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry.get("text").and_then(Value::as_str))
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned),
+        );
+        if words.is_empty()
+            && let Some(message) = read_non_empty_string(run, "statusMessage")
+        {
+            words.push(message.to_owned());
+        }
+    }
+    dispatch.prompt_hook_runs.push(CodexPromptHookRun {
+        turn_id: read_non_empty_string(members, "turnId").map(str::to_owned),
+        run_id: run_id.to_owned(),
+        is_blocked,
+        is_stopped,
+        words,
+    });
 }
 
 // An error Codex retries marks the turn retried; one it will not retry is the turn's final error,
@@ -744,50 +788,6 @@ fn codex_request_retry(members: &Map<String, Value>, run: &CodexRowRun) -> Codex
         body: None,
         method: "error",
     }
-}
-
-/// A `hook/completed` of a `userPromptSubmit` hook handler, of any status, with a blocking or
-/// stopping handler's words; a frame with no `run.id` is dropped.
-pub(super) fn read_prompt_hook_run(
-    members: &Map<String, Value>,
-    dispatch: &mut CodexFrameDispatch,
-) {
-    let Some(run) = members.get("run").and_then(Value::as_object) else {
-        return;
-    };
-    if run.get("eventName").and_then(Value::as_str) != Some(CODEX_USER_PROMPT_SUBMIT_HOOK) {
-        return;
-    }
-    let Some(run_id) = read_non_empty_string(run, "id") else {
-        return;
-    };
-    let status = run.get("status").and_then(Value::as_str);
-    let is_blocked = status == Some("blocked");
-    let is_stopped = status == Some("stopped");
-    let mut words: Vec<String> = Vec::new();
-    if is_blocked || is_stopped {
-        words.extend(
-            run.get("entries")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|entry| entry.get("text").and_then(Value::as_str))
-                .filter(|text| !text.is_empty())
-                .map(str::to_owned),
-        );
-        if words.is_empty()
-            && let Some(message) = read_non_empty_string(run, "statusMessage")
-        {
-            words.push(message.to_owned());
-        }
-    }
-    dispatch.prompt_hook_runs.push(CodexPromptHookRun {
-        turn_id: read_non_empty_string(members, "turnId").map(str::to_owned),
-        run_id: run_id.to_owned(),
-        is_blocked,
-        is_stopped,
-        words,
-    });
 }
 
 /// The `turn.id` a turn frame names.

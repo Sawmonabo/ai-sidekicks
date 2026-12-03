@@ -61,13 +61,6 @@ pub(crate) fn request(program: TestProgram) -> SpawnRequest {
     }
 }
 
-#[test]
-#[ignore = "run only as the shell mode's stand-in, in a test shell's terminal"]
-fn the_shell_mode_stand_in_starts_the_launched_shell() {
-    let error = sidekicks_platforms::run_shell_start_stand_in();
-    panic!("the stand-in did not start the launched shell: {error:?}");
-}
-
 /// Reads the output through the exit, answering the text and the exit; fails the test when the
 /// output ends with no exit or takes past [`OUTPUT_BOUND`].
 pub(crate) async fn read_to_exit(output: &mut TerminalOutput) -> (String, TerminalExit) {
@@ -109,4 +102,11 @@ pub(crate) async fn read_past_line(output: &mut TerminalOutput, marker: &str) ->
     .await
     .expect("the marker arrives in time")
     .expect("the output holds the marker")
+}
+
+#[test]
+#[ignore = "run only as the shell mode's stand-in, in a test shell's terminal"]
+fn the_shell_mode_stand_in_starts_the_launched_shell() {
+    let error = sidekicks_platforms::run_shell_start_stand_in();
+    panic!("the stand-in did not start the launched shell: {error:?}");
 }

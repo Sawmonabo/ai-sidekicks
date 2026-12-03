@@ -70,33 +70,6 @@ pub(crate) fn find_in_session(
     })
 }
 
-fn counts_need_positions(phrases: &[Phrase]) -> bool {
-    phrases.iter().any(|phrase| phrase.parts.len() > 1)
-        || phrases.iter().enumerate().any(|(index, phrase)| {
-            phrases[index + 1..]
-                .iter()
-                .any(|other| phrase.can_share_a_token_with(other))
-        })
-}
-
-fn row_match_count(
-    cursors: &mut [PhraseCursor],
-    purpose: CursorPurpose,
-    marked: &mut Vec<u32>,
-) -> u32 {
-    if purpose == CursorPurpose::Score {
-        return cursors.iter_mut().map(PhraseCursor::frequency).sum();
-    }
-    let mut every_marked: Vec<u32> = Vec::new();
-    for cursor in cursors {
-        cursor.marked_positions(marked);
-        every_marked.extend_from_slice(marked);
-    }
-    every_marked.sort_unstable();
-    every_marked.dedup();
-    u32::try_from(every_marked.len()).expect("a row holds far fewer than 2^32 tokens")
-}
-
 /// Where the query's phrases match in `text`, in order: each token a phrase occurrence covers, in
 /// UTF-16 code units, once however many phrases cover it.
 pub fn mark_matches(text: &str, query: &SearchQuery) -> Vec<MatchRange> {
@@ -129,4 +102,31 @@ pub fn mark_matches(text: &str, query: &SearchQuery) -> Vec<MatchRange> {
             end: token.end,
         })
         .collect()
+}
+
+fn counts_need_positions(phrases: &[Phrase]) -> bool {
+    phrases.iter().any(|phrase| phrase.parts.len() > 1)
+        || phrases.iter().enumerate().any(|(index, phrase)| {
+            phrases[index + 1..]
+                .iter()
+                .any(|other| phrase.can_share_a_token_with(other))
+        })
+}
+
+fn row_match_count(
+    cursors: &mut [PhraseCursor],
+    purpose: CursorPurpose,
+    marked: &mut Vec<u32>,
+) -> u32 {
+    if purpose == CursorPurpose::Score {
+        return cursors.iter_mut().map(PhraseCursor::frequency).sum();
+    }
+    let mut every_marked: Vec<u32> = Vec::new();
+    for cursor in cursors {
+        cursor.marked_positions(marked);
+        every_marked.extend_from_slice(marked);
+    }
+    every_marked.sort_unstable();
+    every_marked.dedup();
+    u32::try_from(every_marked.len()).expect("a row holds far fewer than 2^32 tokens")
 }

@@ -65,16 +65,6 @@ pub(crate) struct CopyTurn {
     pub(crate) error: Option<Value>,
 }
 
-impl CopyTurn {
-    /// Whether `turn` completed.
-    pub(crate) fn is_completed(turn: Option<&Self>) -> bool {
-        turn.is_some_and(|turn| {
-            turn.status.as_deref().and_then(CodexTurnStatus::read)
-                == Some(CodexTurnStatus::Completed)
-        })
-    }
-}
-
 /// What one frame of a copy's turn says.
 pub(crate) enum CopyFrameReading {
     /// The copy's reply.
@@ -96,6 +86,37 @@ pub(crate) struct CopyTurnMeter {
     pub(crate) thread_id: String,
     request: UsageRequestFacts,
     accountant: UsageDeltaAccountant,
+}
+
+/// Where the session's own metered usage goes: the usage record, once registered, on the session's
+/// binding under its account, each row priced through the driver's live pricing.
+#[derive(Clone)]
+pub(crate) struct SessionUsageFiling {
+    /// The usage record.
+    pub(crate) usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
+    /// The session.
+    pub(crate) session_id: SessionId,
+    /// The binding the rows are recorded on.
+    pub(crate) binding_id: RuntimeBindingId,
+    /// The account the spend is charged to, which a refused record is reported under.
+    pub(crate) provider_account_id: ProviderAccountId,
+    /// What prices the rows, one region read per service.
+    pub(crate) pricing: CodexRecorderPricing,
+}
+
+/// Codex's own words for a copy's turn that ended with no answer.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct CopyTurnFailure(String);
+
+impl CopyTurn {
+    /// Whether `turn` completed.
+    pub(crate) fn is_completed(turn: Option<&Self>) -> bool {
+        turn.is_some_and(|turn| {
+            turn.status.as_deref().and_then(CodexTurnStatus::read)
+                == Some(CodexTurnStatus::Completed)
+        })
+    }
 }
 
 impl CopyTurnMeter {
@@ -180,46 +201,6 @@ impl CopyTurnMeter {
     }
 }
 
-// The base a copy's first reading meters against: its total less the request it declares, the
-// figures a fork restored; zero where it declares none, as a reading with no `last` restores none.
-fn first_reading_base(reading: &CumulativeUsageReading) -> ThreadBaseEstablishment {
-    let Some(declared) = &reading.declared_per_turn else {
-        return ThreadBaseEstablishment::Fresh;
-    };
-    let total = &reading.cumulative;
-    let restored = |total: Option<u64>, request: Option<u64>| {
-        total
-            .zip(request)
-            .map(|(total, request)| total.saturating_sub(request))
-    };
-    ThreadBaseEstablishment::Resume {
-        prior_emitted_cumulative: UsageAxisCounts {
-            input: restored(total.input, declared.input),
-            cached_input: restored(total.cached_input, declared.cached_input),
-            cache_write_input: restored(total.cache_write_input, declared.cache_write_input),
-            output: restored(total.output, declared.output),
-            reasoning_output: restored(total.reasoning_output, declared.reasoning_output),
-            total: restored(total.total, declared.total),
-        },
-    }
-}
-
-/// Where the session's own metered usage goes: the usage record, once registered, on the session's
-/// binding under its account, each row priced through the driver's live pricing.
-#[derive(Clone)]
-pub(crate) struct SessionUsageFiling {
-    /// The usage record.
-    pub(crate) usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
-    /// The session.
-    pub(crate) session_id: SessionId,
-    /// The binding the rows are recorded on.
-    pub(crate) binding_id: RuntimeBindingId,
-    /// The account the spend is charged to, which a refused record is reported under.
-    pub(crate) provider_account_id: ProviderAccountId,
-    /// What prices the rows, one region read per service.
-    pub(crate) pricing: CodexRecorderPricing,
-}
-
 impl SessionUsageFiling {
     /// Records `delta` as the session's own, counted toward no run, and prices it, its region read
     /// on `service` for `folder`; a refused record or region read is reported under the account.
@@ -268,11 +249,6 @@ impl SessionUsageFiling {
     }
 }
 
-/// Codex's own words for a copy's turn that ended with no answer.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub(crate) struct CopyTurnFailure(String);
-
 impl CopyTurnFailure {
     /// The words of Codex's `error` for the turn with any credential they quote masked, else the
     /// copy's own.
@@ -282,5 +258,29 @@ impl CopyTurnFailure {
             .and_then(Value::as_str)
             .filter(|words| !words.trim().is_empty());
         Self(words.map_or_else(|| NO_ANSWER_DETAIL.to_owned(), scrub_credentials))
+    }
+}
+
+// The base a copy's first reading meters against: its total less the request it declares, the
+// figures a fork restored; zero where it declares none, as a reading with no `last` restores none.
+fn first_reading_base(reading: &CumulativeUsageReading) -> ThreadBaseEstablishment {
+    let Some(declared) = &reading.declared_per_turn else {
+        return ThreadBaseEstablishment::Fresh;
+    };
+    let total = &reading.cumulative;
+    let restored = |total: Option<u64>, request: Option<u64>| {
+        total
+            .zip(request)
+            .map(|(total, request)| total.saturating_sub(request))
+    };
+    ThreadBaseEstablishment::Resume {
+        prior_emitted_cumulative: UsageAxisCounts {
+            input: restored(total.input, declared.input),
+            cached_input: restored(total.cached_input, declared.cached_input),
+            cache_write_input: restored(total.cache_write_input, declared.cache_write_input),
+            output: restored(total.output, declared.output),
+            reasoning_output: restored(total.reasoning_output, declared.reasoning_output),
+            total: restored(total.total, declared.total),
+        },
     }
 }

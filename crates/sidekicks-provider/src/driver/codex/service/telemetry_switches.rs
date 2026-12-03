@@ -79,17 +79,6 @@ pub(crate) struct CodexLaunchTelemetry {
     pub(crate) export_port: u16,
 }
 
-impl CodexLaunchTelemetry {
-    /// The token, tag and port the service's record keeps for a later daemon to admit again.
-    pub(crate) fn kept(&self) -> KeptLaunchTelemetry {
-        KeptLaunchTelemetry {
-            token: self.bearer.token_text(),
-            resource_tag: self.tag.resource_tag(),
-            export_port: self.export_port,
-        }
-    }
-}
-
 /// The switches a launch of `service` carries for its kind of home: the daemon's export, under a
 /// tag the driver's export register takes the launch under and the launch's own token minted for
 /// it, where the daemon's sessions run and `target` is registered; every exporter off on a read
@@ -129,34 +118,6 @@ pub(crate) fn compose_command_telemetry_switches(home_kind: &CodexHomeKind) -> V
         | CodexHomeKind::TokenStatusRead => exporters_off_overrides(),
         CodexHomeKind::PersonalFolder => Vec::new(),
     }
-}
-
-// The log export to `target` at Codex's log batch interval and the token minted for the tag the
-// launch of `service` takes from the export register. Fails when the token cannot be minted, which
-// leaves the launch out of the register.
-fn compose_daemon_export(
-    target: &TelemetryTarget,
-    service: &Arc<CodexService>,
-) -> Result<TelemetrySwitches, getrandom::Error> {
-    let tag = service.dependencies().exports.launched(service);
-    let bearer = target
-        .bearers()
-        .mint(DESCRIPTOR.provider_id(), tag.holder())?;
-    bearer.keep_during_reads(tag.read_guard());
-    let mut environment = compose_daemon_export_environment(&bearer, &tag);
-    environment.push((
-        BATCH_INTERVAL_VARIABLE.to_owned(),
-        CODEX_EXPORT_INTERVAL.as_millis().to_string(),
-    ));
-    Ok(TelemetrySwitches {
-        config_overrides: compose_daemon_export_overrides(target),
-        environment,
-        launch: Some(CodexLaunchTelemetry {
-            tag,
-            bearer,
-            export_port: target.port(),
-        }),
-    })
 }
 
 /// The `key=value` switches that export a Codex process's logs to `target`, with traces, metrics
@@ -228,16 +189,55 @@ pub(crate) fn restore_daemon_export(
     })
 }
 
+/// Every exporter off, as the `key=value` switches a process on a scratch home of the daemon's own
+/// carries.
+pub(crate) fn exporters_off_overrides() -> Vec<String> {
+    EXPORTERS_OFF.into_iter().map(str::to_owned).collect()
+}
+
+impl CodexLaunchTelemetry {
+    /// The token, tag and port the service's record keeps for a later daemon to admit again.
+    pub(crate) fn kept(&self) -> KeptLaunchTelemetry {
+        KeptLaunchTelemetry {
+            token: self.bearer.token_text(),
+            resource_tag: self.tag.resource_tag(),
+            export_port: self.export_port,
+        }
+    }
+}
+
+// The log export to `target` at Codex's log batch interval and the token minted for the tag the
+// launch of `service` takes from the export register. Fails when the token cannot be minted, which
+// leaves the launch out of the register.
+fn compose_daemon_export(
+    target: &TelemetryTarget,
+    service: &Arc<CodexService>,
+) -> Result<TelemetrySwitches, getrandom::Error> {
+    let tag = service.dependencies().exports.launched(service);
+    let bearer = target
+        .bearers()
+        .mint(DESCRIPTOR.provider_id(), tag.holder())?;
+    bearer.keep_during_reads(tag.read_guard());
+    let mut environment = compose_daemon_export_environment(&bearer, &tag);
+    environment.push((
+        BATCH_INTERVAL_VARIABLE.to_owned(),
+        CODEX_EXPORT_INTERVAL.as_millis().to_string(),
+    ));
+    Ok(TelemetrySwitches {
+        config_overrides: compose_daemon_export_overrides(target),
+        environment,
+        launch: Some(CodexLaunchTelemetry {
+            tag,
+            bearer,
+            export_port: target.port(),
+        }),
+    })
+}
+
 fn exporters_off() -> TelemetrySwitches {
     TelemetrySwitches {
         config_overrides: exporters_off_overrides(),
         environment: Vec::new(),
         launch: None,
     }
-}
-
-/// Every exporter off, as the `key=value` switches a process on a scratch home of the daemon's own
-/// carries.
-pub(crate) fn exporters_off_overrides() -> Vec<String> {
-    EXPORTERS_OFF.into_iter().map(str::to_owned).collect()
 }

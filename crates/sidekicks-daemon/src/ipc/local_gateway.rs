@@ -25,8 +25,6 @@ use self::writer::Outbox;
 use crate::bootstrap::SecureDefaults;
 
 mod connection;
-#[cfg(test)]
-mod tests;
 mod writer;
 
 /// How long a closing connection may send what lane 0 already holds, a stop's own reply among
@@ -125,39 +123,6 @@ impl LocalGateway {
     }
 }
 
-/// Reads the caller at the other end of `stream`. A caller nobody can name is refused at its
-/// handshake, and only a failed read is logged and reported; `None` when the read could not run,
-/// which loses the connection and reports its one disconnect.
-async fn read_caller(
-    reader: Arc<dyn CallerProcessReader>,
-    stream: Stream,
-    transport: TransportId,
-    services: &GatewayServices,
-) -> Option<(Stream, Option<PinnedProcess>)> {
-    let report = |error: &io::Error| {
-        tracing::warn!(
-            transport = transport.0,
-            error = error as &(dyn Error + 'static),
-            "The caller of a local connection could not be read"
-        );
-        services.hooks.on_error(transport, error);
-    };
-    match reader.read_peer_process(stream).await {
-        Ok((stream, Ok(caller_process))) => Some((stream, caller_process)),
-        Ok((stream, Err(error))) => {
-            report(&error);
-            Some((stream, None))
-        }
-        Err(error) => {
-            report(&error);
-            services
-                .hooks
-                .on_disconnect(transport, SupervisionDisconnectReason::TransportError);
-            None
-        }
-    }
-}
-
 /// Accepts connections until the stop, then closes the listener before it closes them.
 async fn accept_connections(
     listener: Listener,
@@ -224,6 +189,39 @@ async fn accept_connections(
     }
 }
 
+/// Reads the caller at the other end of `stream`. A caller nobody can name is refused at its
+/// handshake, and only a failed read is logged and reported; `None` when the read could not run,
+/// which loses the connection and reports its one disconnect.
+async fn read_caller(
+    reader: Arc<dyn CallerProcessReader>,
+    stream: Stream,
+    transport: TransportId,
+    services: &GatewayServices,
+) -> Option<(Stream, Option<PinnedProcess>)> {
+    let report = |error: &io::Error| {
+        tracing::warn!(
+            transport = transport.0,
+            error = error as &(dyn Error + 'static),
+            "The caller of a local connection could not be read"
+        );
+        services.hooks.on_error(transport, error);
+    };
+    match reader.read_peer_process(stream).await {
+        Ok((stream, Ok(caller_process))) => Some((stream, caller_process)),
+        Ok((stream, Err(error))) => {
+            report(&error);
+            Some((stream, None))
+        }
+        Err(error) => {
+            report(&error);
+            services
+                .hooks
+                .on_disconnect(transport, SupervisionDisconnectReason::TransportError);
+            None
+        }
+    }
+}
+
 /// A new connection's id.
 fn next_transport_id() -> TransportId {
     TransportId(NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed))
@@ -245,3 +243,6 @@ fn report_task_end(error: &JoinError) {
         "A task of the local socket ended without finishing"
     );
 }
+
+#[cfg(test)]
+mod tests;

@@ -22,6 +22,11 @@ const DAMAGE_RECORD_SUFFIX: &str = ".damaged";
 /// The damage record's mode: only the user reads it.
 const DAMAGE_RECORD_MODE: u32 = 0o600;
 
+/// Learns of damage to the database file once, from whichever part of the daemon meets it.
+pub struct DatabaseDamageWatch {
+    found: SetOnce<String>,
+}
+
 /// Whether SQLite failed because the file is damaged: any `SQLITE_CORRUPT` code, an index's
 /// included, which a write can raise too, or a file that is not a database, carried by `error` or
 /// the first of its sources to carry a SQLite code.
@@ -30,17 +35,6 @@ pub fn is_database_damage_error(error: &(dyn Error + 'static)) -> bool {
         sqlite_error_code(error),
         Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
     )
-}
-
-/// Learns of damage to the database file once, from whichever part of the daemon meets it.
-pub struct DatabaseDamageWatch {
-    found: SetOnce<String>,
-}
-
-impl Default for DatabaseDamageWatch {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl DatabaseDamageWatch {
@@ -82,6 +76,12 @@ impl DatabaseDamageWatch {
         if !self.is_found() && is_database_damage_error(error) {
             self.find(describe_error(error));
         }
+    }
+}
+
+impl Default for DatabaseDamageWatch {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

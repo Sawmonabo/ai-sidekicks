@@ -44,94 +44,7 @@ struct Steps {
     holders_at_gone: Mutex<Vec<Option<CodexSessionSlotState>>>,
 }
 
-impl Steps {
-    fn new(session: &TestCodexSession) -> Self {
-        Self {
-            engine: Arc::clone(&session.engine),
-            slots: Arc::clone(&session.slots),
-            heard: Mutex::default(),
-            holders_at_gone: Mutex::default(),
-        }
-    }
-
-    fn push(&self, step: String) {
-        lock(&self.heard).push((step, self.engine.turn_ends()));
-    }
-
-    fn read(&self) -> Vec<(String, Vec<EngineCall>)> {
-        lock(&self.heard).clone()
-    }
-}
-
 struct HeardGone(Arc<Steps>);
-
-impl ProcessGoneListener for HeardGone {
-    fn process_gone(&self, session_id: SessionId) {
-        lock(&self.0.holders_at_gone).push(self.0.slots.describe_holder(session_id));
-        self.0.push(format!("gone {session_id}"));
-    }
-}
-
-// Recovery on the test session's service and database, its ports the stand-ins above, the session
-// directory's refusing what `refused` names.
-fn test_recovery(
-    session: &TestCodexSession,
-    folder: &Path,
-    steps: &Arc<Steps>,
-    refused: RefusedRelaunchStep,
-) -> Arc<CodexServiceRecovery> {
-    let reviewer_denials = Arc::new(PortRegistration::new("reviewer denial"));
-    reviewer_denials
-        .register(Arc::new(RecordingReviewerDenials::new({
-            let steps = Arc::clone(steps);
-            move |binding_id| steps.push(format!("release {binding_id:?}"))
-        })) as Arc<dyn ReviewerDenialPort>)
-        .expect("the port registers once");
-    let process_gone = Arc::new(PortRegistration::new("process gone"));
-    process_gone
-        .register(Arc::new(HeardGone(Arc::clone(steps))) as Arc<dyn ProcessGoneListener>)
-        .expect("the port registers once");
-    let session_relaunched = Arc::new(PortRegistration::new("session relaunched"));
-    let heard = Arc::clone(steps);
-    let relaunches: Arc<dyn SessionRelaunchListener> = Arc::new(TakenRelaunches {
-        heard: Box::new(move |step| heard.push(step)),
-        refused,
-        legs: ResumeFunctionLegs::default(),
-    });
-    session_relaunched
-        .register(relaunches)
-        .expect("the port registers once");
-    session.recovery(folder, reviewer_denials, process_gone, session_relaunched)
-}
-
-// Serves, as the service, every conversation it is asked to resume, with no turns on it, each
-// resume a step of `steps`.
-async fn serve_resumes(
-    mut script: ScriptedService,
-    settings: CodexThreadSettings,
-    steps: Arc<Steps>,
-) {
-    loop {
-        let sent = script.next_sent().await;
-        let answer = match sent["method"].as_str() {
-            Some("config/read") => json!({"config": {}, "origins": {}}),
-            Some("thread/resume") => {
-                steps.push("resume".to_owned());
-                fork_reply(TEST_THREAD, &settings)
-            }
-            Some("thread/turns/list") => no_turns(),
-            Some("thread/settings/update") => json!({}),
-            Some("account/rateLimits/read") => json!({"rateLimits": null}),
-            method => panic!("the service was not asked {method:?}"),
-        };
-        script.answer(&sent, &answer);
-    }
-}
-
-fn exit_code(code: u8) -> ProcessExit {
-    serde_json::from_value(json!({"exitCode": code, "outputTail": "the service ended"}))
-        .expect("the test writes an exit")
-}
 
 // Killed by telling the queue the process is gone before the paused run's turns end, which has
 // the queue settle the continue it kept against a run still live, and before the held presses of
@@ -261,4 +174,91 @@ async fn a_restart_diagnostic_names_no_home() {
         assert!(!text.contains("codexHome"), "a home key reached {text}");
         assert!(!text.contains(&home), "the home reached {text}");
     }
+}
+
+impl Steps {
+    fn new(session: &TestCodexSession) -> Self {
+        Self {
+            engine: Arc::clone(&session.engine),
+            slots: Arc::clone(&session.slots),
+            heard: Mutex::default(),
+            holders_at_gone: Mutex::default(),
+        }
+    }
+
+    fn push(&self, step: String) {
+        lock(&self.heard).push((step, self.engine.turn_ends()));
+    }
+
+    fn read(&self) -> Vec<(String, Vec<EngineCall>)> {
+        lock(&self.heard).clone()
+    }
+}
+
+impl ProcessGoneListener for HeardGone {
+    fn process_gone(&self, session_id: SessionId) {
+        lock(&self.0.holders_at_gone).push(self.0.slots.describe_holder(session_id));
+        self.0.push(format!("gone {session_id}"));
+    }
+}
+
+// Recovery on the test session's service and database, its ports the stand-ins above, the session
+// directory's refusing what `refused` names.
+fn test_recovery(
+    session: &TestCodexSession,
+    folder: &Path,
+    steps: &Arc<Steps>,
+    refused: RefusedRelaunchStep,
+) -> Arc<CodexServiceRecovery> {
+    let reviewer_denials = Arc::new(PortRegistration::new("reviewer denial"));
+    reviewer_denials
+        .register(Arc::new(RecordingReviewerDenials::new({
+            let steps = Arc::clone(steps);
+            move |binding_id| steps.push(format!("release {binding_id:?}"))
+        })) as Arc<dyn ReviewerDenialPort>)
+        .expect("the port registers once");
+    let process_gone = Arc::new(PortRegistration::new("process gone"));
+    process_gone
+        .register(Arc::new(HeardGone(Arc::clone(steps))) as Arc<dyn ProcessGoneListener>)
+        .expect("the port registers once");
+    let session_relaunched = Arc::new(PortRegistration::new("session relaunched"));
+    let heard = Arc::clone(steps);
+    let relaunches: Arc<dyn SessionRelaunchListener> = Arc::new(TakenRelaunches {
+        heard: Box::new(move |step| heard.push(step)),
+        refused,
+        legs: ResumeFunctionLegs::default(),
+    });
+    session_relaunched
+        .register(relaunches)
+        .expect("the port registers once");
+    session.recovery(folder, reviewer_denials, process_gone, session_relaunched)
+}
+
+// Serves, as the service, every conversation it is asked to resume, with no turns on it, each
+// resume a step of `steps`.
+async fn serve_resumes(
+    mut script: ScriptedService,
+    settings: CodexThreadSettings,
+    steps: Arc<Steps>,
+) {
+    loop {
+        let sent = script.next_sent().await;
+        let answer = match sent["method"].as_str() {
+            Some("config/read") => json!({"config": {}, "origins": {}}),
+            Some("thread/resume") => {
+                steps.push("resume".to_owned());
+                fork_reply(TEST_THREAD, &settings)
+            }
+            Some("thread/turns/list") => no_turns(),
+            Some("thread/settings/update") => json!({}),
+            Some("account/rateLimits/read") => json!({"rateLimits": null}),
+            method => panic!("the service was not asked {method:?}"),
+        };
+        script.answer(&sent, &answer);
+    }
+}
+
+fn exit_code(code: u8) -> ProcessExit {
+    serde_json::from_value(json!({"exitCode": code, "outputTail": "the service ended"}))
+        .expect("the test writes an exit")
 }

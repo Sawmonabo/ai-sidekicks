@@ -20,33 +20,9 @@ use crate::helpers::{DAEMON_PROGRAM, spawner};
 /// The bound on each wait for the shell's prompt, so a shell that never shows it fails the test.
 const PROMPT_BOUND: Duration = Duration::from_secs(30);
 
-/// Reads `program`'s output until it holds `prompt`; fails when the output ends first or the
-/// prompt takes past [`PROMPT_BOUND`].
-async fn read_to_prompt(
-    output: &mut TerminalOutput,
-    prompt: &str,
-    program: &str,
-) -> Result<(), String> {
-    tokio::time::timeout(PROMPT_BOUND, async {
-        let mut text = String::new();
-        while !text.contains(prompt) {
-            let event = output.next().await;
-            let Some(TerminalEvent::Output(chunk)) = &event else {
-                return Err(format!(
-                    "{program}'s output ended before {prompt:?}: {event:?}; it read {text:?}"
-                ));
-            };
-            text.push_str(&String::from_utf8_lossy(chunk));
-        }
-        Ok(())
-    })
-    .await
-    .unwrap_or_else(|_elapsed| {
-        Err(format!(
-            "{program}'s prompt {prompt:?} did not arrive in time"
-        ))
-    })
-}
+// The test's own name in the binary, which runs again as its own responsible process on macOS.
+const WORKTREE_REMOVAL_TEST: &str =
+    "spawn_cwd_translator::a_worktree_is_removable_while_its_shell_is_open";
 
 // On every host fails when a shell does not show its prompt in its folder: the `shell` mode or the
 // shell does not start, or starts elsewhere. On Windows it also fails when the mode or the shell
@@ -54,9 +30,6 @@ async fn read_to_prompt(
 // rather than to the shell, or PowerShell started in it instead of being told it; macOS and Linux
 // remove a folder a process sits in, so there the removal cannot fail. Every probe runs, and their
 // failures are asserted together, so one shell's failure hides no other's.
-// The test's own name in the binary, which runs again as its own responsible process on macOS.
-const WORKTREE_REMOVAL_TEST: &str =
-    "spawn_cwd_translator::a_worktree_is_removable_while_its_shell_is_open";
 
 #[test]
 fn a_worktree_is_removable_while_its_shell_is_open() {
@@ -183,4 +156,32 @@ async fn open_and_remove_worktree(probe: &ShellFolderProbe) -> Result<(), String
 // The prompt a shell shows in `folder`.
 fn prompt(prefix: &str, folder: &Path) -> String {
     format!("{prefix}{}>", folder.display())
+}
+
+/// Reads `program`'s output until it holds `prompt`; fails when the output ends first or the
+/// prompt takes past [`PROMPT_BOUND`].
+async fn read_to_prompt(
+    output: &mut TerminalOutput,
+    prompt: &str,
+    program: &str,
+) -> Result<(), String> {
+    tokio::time::timeout(PROMPT_BOUND, async {
+        let mut text = String::new();
+        while !text.contains(prompt) {
+            let event = output.next().await;
+            let Some(TerminalEvent::Output(chunk)) = &event else {
+                return Err(format!(
+                    "{program}'s output ended before {prompt:?}: {event:?}; it read {text:?}"
+                ));
+            };
+            text.push_str(&String::from_utf8_lossy(chunk));
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|_elapsed| {
+        Err(format!(
+            "{program}'s prompt {prompt:?} did not arrive in time"
+        ))
+    })
 }

@@ -17,6 +17,15 @@ const MCP_SERVER_STATUS_LIST_METHOD: &str = "mcpServerStatus/list";
 // never ends cannot keep the read going.
 const MAX_LIST_PAGES: usize = 64;
 
+// One page of the list's reply: its rows and the cursor of the next page, where there is one.
+#[derive(Deserialize)]
+struct StatusListPage {
+    #[serde(default)]
+    data: Value,
+    #[serde(default, rename = "nextCursor")]
+    next_cursor: Option<String>,
+}
+
 /// Each server Codex lists for the conversation `thread_id` on `connection`, or `server_name`
 /// alone where given, with its status and tools, every page read; a row the reader refuses is
 /// logged and skipped. Fails as [`list_codex_mcp_server_status_pages`] does.
@@ -87,13 +96,4 @@ pub(crate) async fn list_codex_mcp_server_status_pages(
         "codex's mcp server status list did not end; the servers read so far are kept"
     );
     Ok(false)
-}
-
-// One page of the list's reply: its rows and the cursor of the next page, where there is one.
-#[derive(Deserialize)]
-struct StatusListPage {
-    #[serde(default)]
-    data: Value,
-    #[serde(default, rename = "nextCursor")]
-    next_cursor: Option<String>,
 }

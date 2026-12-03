@@ -102,18 +102,6 @@ pub(crate) struct CodexSoughtMessage<'a> {
     pub(crate) turn_id: Option<&'a str>,
 }
 
-impl CodexSoughtMessage<'_> {
-    // Whether a listed item is the person's message sought, or the opener of the turn it rode in.
-    fn is_held_by(&self, item: &RawValue) -> bool {
-        read_codex_object::<ListedUserMessage>(item.get()).is_some_and(|message| {
-            message.item_type.as_deref() == Some("userMessage")
-                && message.client_id.as_deref().is_some_and(|client_id| {
-                    client_id == self.message_id || self.opener_id == Some(client_id)
-                })
-        })
-    }
-}
-
 /// What a search of a conversation's turns found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CodexTurnListing {
@@ -279,6 +267,140 @@ pub(crate) async fn find_codex_turn(
     Ok(CodexTurnListing::Unlisted)
 }
 
+/// The newest turn of `thread_id`, its items not loaded, `None` for a conversation no message has
+/// reached yet. Fails as [`read_codex_turns`] does.
+pub(crate) async fn read_codex_newest_turn(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+) -> Result<Option<CodexListedTurn>, CodexError> {
+    let Some(page) =
+        read_turns_page(connection, thread_id, None, 1, TurnItemsView::NotLoaded).await?
+    else {
+        return Ok(None);
+    };
+    Ok(page.data.into_iter().find_map(read_listed_turn))
+}
+
+/// The turn `turn_id` of `thread_id`, its items not loaded, found by paging the turns newest
+/// first; `None` where the conversation holds no such turn. Fails as [`read_codex_turns`] does.
+pub(crate) async fn read_codex_turn(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+    turn_id: &str,
+) -> Result<Option<CodexListedTurn>, CodexError> {
+    let mut cursor = None;
+    loop {
+        let Some(page) = read_turns_page(
+            connection,
+            thread_id,
+            cursor.clone(),
+            CODEX_TURNS_PAGE_LIMIT,
+            TurnItemsView::NotLoaded,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let mut turns = page.data.into_iter().filter_map(read_listed_turn);
+        if let Some(turn) = turns.find(|turn| turn.id == turn_id) {
+            return Ok(Some(turn));
+        }
+        cursor = read_next_cursor(
+            THREAD_TURNS_LIST_METHOD,
+            cursor.as_deref(),
+            page.next_cursor,
+        )?;
+        if cursor.is_none() {
+            return Ok(None);
+        }
+    }
+}
+
+/// The last reply the turn `turn_id` of `thread_id` wrote, read from its items newest first;
+/// `None` where it wrote none. Fails as the connection's request does, and with
+/// `CodexError::Transport` for a reply that is not a page or names the cursor it was sent as the
+/// next.
+pub(crate) async fn read_codex_turn_reply(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+    turn_id: &str,
+) -> Result<Option<String>, CodexError> {
+    #[derive(Deserialize)]
+    struct ListedAgentMessage {
+        #[serde(rename = "type")]
+        item_type: Option<String>,
+        text: Option<String>,
+    }
+    let mut cursor = None;
+    loop {
+        let params = ThreadItemsListParams {
+            cursor: cursor.clone().map(CodexItemsCursor),
+            limit: None,
+            sort_direction: Some(SortDirection::Desc),
+            thread_id: thread_id.to_owned(),
+            turn_id: Some(turn_id.to_owned()),
+        };
+        let reply = connection
+            .request(THREAD_ITEMS_LIST_METHOD, &params)
+            .await?;
+        let page = read_page(THREAD_ITEMS_LIST_METHOD, &reply, "items")?;
+        let newest_reply = page.data.iter().find_map(|entry| {
+            let item = read_codex_object::<ListedItemEntry>(entry.get())?.item?;
+            read_codex_object::<ListedAgentMessage>(item.get())
+                .filter(|item| item.item_type.as_deref() == Some(CODEX_AGENT_MESSAGE_ITEM_TYPE))?
+                .text
+        });
+        if newest_reply.is_some() {
+            return Ok(newest_reply);
+        }
+        cursor = read_next_cursor(
+            THREAD_ITEMS_LIST_METHOD,
+            cursor.as_deref(),
+            page.next_cursor,
+        )?;
+        if cursor.is_none() {
+            return Ok(None);
+        }
+    }
+}
+
+/// The page a `thread/resume` asks for: the conversation's newest turn, the live one where a turn
+/// runs, its items not loaded.
+pub(crate) fn compose_codex_newest_turn_page() -> ThreadResumeInitialTurnsPageParams {
+    ThreadResumeInitialTurnsPageParams {
+        items_view: Some(TurnItemsView::NotLoaded),
+        limit: Some(1),
+        sort_direction: Some(SortDirection::Desc),
+    }
+}
+
+/// The newest turn a `thread/resume` reply's page holds; `None` where the reply carries no page,
+/// as an older Codex answers, or the page holds no turn with an id.
+pub(crate) fn read_codex_resumed_newest_turn(reply: &RawValue) -> Option<CodexListedTurn> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ResumeReply {
+        initial_turns_page: Option<CodexPage>,
+    }
+    read_codex_object::<ResumeReply>(reply.get())?
+        .initial_turns_page?
+        .data
+        .into_iter()
+        .find_map(read_listed_turn)
+}
+
+impl CodexSoughtMessage<'_> {
+    // Whether a listed item is the person's message sought, or the opener of the turn it rode in.
+    fn is_held_by(&self, item: &RawValue) -> bool {
+        read_codex_object::<ListedUserMessage>(item.get()).is_some_and(|message| {
+            message.item_type.as_deref() == Some("userMessage")
+                && message.client_id.as_deref().is_some_and(|client_id| {
+                    client_id == self.message_id || self.opener_id == Some(client_id)
+                })
+        })
+    }
+}
+
 // The second a message whose id is a UUIDv7 was sent in, from the id's time; `None` for an id of
 // another form, whose search then reads every page.
 fn sent_second_of(message_id: &str) -> Option<i64> {
@@ -409,103 +531,6 @@ fn read_next_cursor(
     Ok(next)
 }
 
-/// The newest turn of `thread_id`, its items not loaded, `None` for a conversation no message has
-/// reached yet. Fails as [`read_codex_turns`] does.
-pub(crate) async fn read_codex_newest_turn(
-    connection: &CodexAppServerConnection,
-    thread_id: &str,
-) -> Result<Option<CodexListedTurn>, CodexError> {
-    let Some(page) =
-        read_turns_page(connection, thread_id, None, 1, TurnItemsView::NotLoaded).await?
-    else {
-        return Ok(None);
-    };
-    Ok(page.data.into_iter().find_map(read_listed_turn))
-}
-
-/// The turn `turn_id` of `thread_id`, its items not loaded, found by paging the turns newest
-/// first; `None` where the conversation holds no such turn. Fails as [`read_codex_turns`] does.
-pub(crate) async fn read_codex_turn(
-    connection: &CodexAppServerConnection,
-    thread_id: &str,
-    turn_id: &str,
-) -> Result<Option<CodexListedTurn>, CodexError> {
-    let mut cursor = None;
-    loop {
-        let Some(page) = read_turns_page(
-            connection,
-            thread_id,
-            cursor.clone(),
-            CODEX_TURNS_PAGE_LIMIT,
-            TurnItemsView::NotLoaded,
-        )
-        .await?
-        else {
-            return Ok(None);
-        };
-        let mut turns = page.data.into_iter().filter_map(read_listed_turn);
-        if let Some(turn) = turns.find(|turn| turn.id == turn_id) {
-            return Ok(Some(turn));
-        }
-        cursor = read_next_cursor(
-            THREAD_TURNS_LIST_METHOD,
-            cursor.as_deref(),
-            page.next_cursor,
-        )?;
-        if cursor.is_none() {
-            return Ok(None);
-        }
-    }
-}
-
-/// The last reply the turn `turn_id` of `thread_id` wrote, read from its items newest first;
-/// `None` where it wrote none. Fails as the connection's request does, and with
-/// `CodexError::Transport` for a reply that is not a page or names the cursor it was sent as the
-/// next.
-pub(crate) async fn read_codex_turn_reply(
-    connection: &CodexAppServerConnection,
-    thread_id: &str,
-    turn_id: &str,
-) -> Result<Option<String>, CodexError> {
-    #[derive(Deserialize)]
-    struct ListedAgentMessage {
-        #[serde(rename = "type")]
-        item_type: Option<String>,
-        text: Option<String>,
-    }
-    let mut cursor = None;
-    loop {
-        let params = ThreadItemsListParams {
-            cursor: cursor.clone().map(CodexItemsCursor),
-            limit: None,
-            sort_direction: Some(SortDirection::Desc),
-            thread_id: thread_id.to_owned(),
-            turn_id: Some(turn_id.to_owned()),
-        };
-        let reply = connection
-            .request(THREAD_ITEMS_LIST_METHOD, &params)
-            .await?;
-        let page = read_page(THREAD_ITEMS_LIST_METHOD, &reply, "items")?;
-        let newest_reply = page.data.iter().find_map(|entry| {
-            let item = read_codex_object::<ListedItemEntry>(entry.get())?.item?;
-            read_codex_object::<ListedAgentMessage>(item.get())
-                .filter(|item| item.item_type.as_deref() == Some(CODEX_AGENT_MESSAGE_ITEM_TYPE))?
-                .text
-        });
-        if newest_reply.is_some() {
-            return Ok(newest_reply);
-        }
-        cursor = read_next_cursor(
-            THREAD_ITEMS_LIST_METHOD,
-            cursor.as_deref(),
-            page.next_cursor,
-        )?;
-        if cursor.is_none() {
-            return Ok(None);
-        }
-    }
-}
-
 // One page of `thread_id`'s turns, newest first, from `cursor`, each turn's items as `items_view`
 // asks; `None` for a conversation no message has reached yet, or whose first message Codex has not
 // written yet.
@@ -556,31 +581,6 @@ fn read_listed_turn(turn: Box<RawValue>) -> Option<CodexListedTurn> {
         .and_then(|listed| listed.id)
         .filter(|id| !id.is_empty())?;
     Some(CodexListedTurn { id, turn })
-}
-
-/// The page a `thread/resume` asks for: the conversation's newest turn, the live one where a turn
-/// runs, its items not loaded.
-pub(crate) fn compose_codex_newest_turn_page() -> ThreadResumeInitialTurnsPageParams {
-    ThreadResumeInitialTurnsPageParams {
-        items_view: Some(TurnItemsView::NotLoaded),
-        limit: Some(1),
-        sort_direction: Some(SortDirection::Desc),
-    }
-}
-
-/// The newest turn a `thread/resume` reply's page holds; `None` where the reply carries no page,
-/// as an older Codex answers, or the page holds no turn with an id.
-pub(crate) fn read_codex_resumed_newest_turn(reply: &RawValue) -> Option<CodexListedTurn> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct ResumeReply {
-        initial_turns_page: Option<CodexPage>,
-    }
-    read_codex_object::<ResumeReply>(reply.get())?
-        .initial_turns_page?
-        .data
-        .into_iter()
-        .find_map(read_listed_turn)
 }
 
 // A reply read as a page, or the transport failure that names what it lacked.

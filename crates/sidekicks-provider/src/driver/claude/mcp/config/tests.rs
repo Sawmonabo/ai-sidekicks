@@ -38,7 +38,8 @@ async fn a_declaration_reads_names_only_and_no_value_reaches_debug() {
                     "clientId": "owner-client",
                     "callbackPort": 8080,
                     "scopes": "read write",
-                    "authServerMetadataUrl": "https://auth.example.test/meta?tenant=metadata-secret",
+                    "authServerMetadataUrl":
+                        "https://auth.example.test/meta?tenant=metadata-secret",
                 },
             },
             "program": {

@@ -75,42 +75,6 @@ impl RetiredWorktreeKeeper for RecordingKeeper {
     }
 }
 
-fn new_id() -> String {
-    mint_uuid_v7().to_string()
-}
-
-// A retired tree's row at `folder` on `mount`, made by a session of its own.
-fn store_retired_tree(connection: &Connection, mount: &str, folder: &Path) -> WorktreeId {
-    let worktree_id = new_id();
-    connection
-        .execute(
-            "INSERT INTO worktrees (id, repo_mount_id, created_by_session_id, branch_name, \
-             base_ref, fs_root, state, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, 'main', ?5, ?6, ?7, ?7)",
-            params![
-                worktree_id,
-                mount,
-                new_id(),
-                folder.file_name().map(|name| name.to_string_lossy()),
-                folder.to_string_lossy(),
-                <&'static str>::from(WorktreeState::Retired),
-                PARENT_ROWS_AT,
-            ],
-        )
-        .expect("the worktree is stored");
-    WorktreeId::new(&worktree_id).expect("a minted id is a worktree id")
-}
-
-fn cleaned_at(connection: &Connection, worktree_id: &WorktreeId) -> Option<String> {
-    connection
-        .query_row(
-            "SELECT cleaned_at FROM worktrees WHERE id = ?1",
-            [worktree_id.to_string()],
-            |row| row.get(0),
-        )
-        .expect("the worktree's row is read")
-}
-
 // A repository `app` with one commit its remote-tracking branch also holds, so no tree has
 // unpushed work, its mount, and the service over them, cleaning trees under `worktrees`.
 struct CleanupFixture {
@@ -199,32 +163,6 @@ impl CleanupFixture {
         .await;
         folder
     }
-}
-
-// A session whose workspace on `mount` is bound to a folder below `tree`, its checkout `tree`;
-// answers the workspace's id.
-fn stand_below(connection: &Connection, mount: &str, tree: &Path) -> String {
-    let session_id = new_id();
-    insert_session_row(connection, &session_id, None, None);
-    let workspace_id = new_id();
-    connection
-        .execute(
-            "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, fs_root, \
-             state, metadata, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, json_object('checkoutRoot', ?7), ?8, ?8)",
-            params![
-                workspace_id,
-                session_id,
-                mount,
-                <&'static str>::from(ExecutionMode::ProvisionedWorktree),
-                tree.join("nested").to_string_lossy(),
-                <&'static str>::from(WorkspaceState::Ready),
-                tree.to_string_lossy(),
-                PARENT_ROWS_AT,
-            ],
-        )
-        .expect("the workspace is stored");
-    workspace_id
 }
 
 // Kills: a removal while a run works in the tree or a session's checkout is the tree, each found
@@ -679,4 +617,66 @@ async fn the_cleanup_stops_a_running_file_watch_daemon_whatever_the_repository_s
                 && event.contains(r#""fsmonitor.allowRemote=true","fsmonitor--daemon","stop"]"#)),
         "the stop lets a remote volume through"
     );
+}
+
+fn new_id() -> String {
+    mint_uuid_v7().to_string()
+}
+
+// A retired tree's row at `folder` on `mount`, made by a session of its own.
+fn store_retired_tree(connection: &Connection, mount: &str, folder: &Path) -> WorktreeId {
+    let worktree_id = new_id();
+    connection
+        .execute(
+            "INSERT INTO worktrees (id, repo_mount_id, created_by_session_id, branch_name, \
+             base_ref, fs_root, state, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, 'main', ?5, ?6, ?7, ?7)",
+            params![
+                worktree_id,
+                mount,
+                new_id(),
+                folder.file_name().map(|name| name.to_string_lossy()),
+                folder.to_string_lossy(),
+                <&'static str>::from(WorktreeState::Retired),
+                PARENT_ROWS_AT,
+            ],
+        )
+        .expect("the worktree is stored");
+    WorktreeId::new(&worktree_id).expect("a minted id is a worktree id")
+}
+
+fn cleaned_at(connection: &Connection, worktree_id: &WorktreeId) -> Option<String> {
+    connection
+        .query_row(
+            "SELECT cleaned_at FROM worktrees WHERE id = ?1",
+            [worktree_id.to_string()],
+            |row| row.get(0),
+        )
+        .expect("the worktree's row is read")
+}
+
+// A session whose workspace on `mount` is bound to a folder below `tree`, its checkout `tree`;
+// answers the workspace's id.
+fn stand_below(connection: &Connection, mount: &str, tree: &Path) -> String {
+    let session_id = new_id();
+    insert_session_row(connection, &session_id, None, None);
+    let workspace_id = new_id();
+    connection
+        .execute(
+            "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, fs_root, \
+             state, metadata, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, json_object('checkoutRoot', ?7), ?8, ?8)",
+            params![
+                workspace_id,
+                session_id,
+                mount,
+                <&'static str>::from(ExecutionMode::ProvisionedWorktree),
+                tree.join("nested").to_string_lossy(),
+                <&'static str>::from(WorkspaceState::Ready),
+                tree.to_string_lossy(),
+                PARENT_ROWS_AT,
+            ],
+        )
+        .expect("the workspace is stored");
+    workspace_id
 }

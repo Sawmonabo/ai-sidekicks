@@ -18,6 +18,31 @@ const INTERVAL: Duration = Duration::from_secs(1);
 const REGISTERED_AT_MS: u64 = 1_000;
 const RETURNED_NEWEST_MS: u64 = 9_000;
 
+// An export that arrives after the fallback saw the stop and before it began reading still ends
+// the stop it reads, at the newest stamp any record of the export carries, though the export holds
+// no completed response, and the pass that begins the stop covers that export. Killed by an end
+// recorded only while the fallback already reads (no end: the files followed until the next stop
+// ends), by an end taken from the completed responses only (the export's arrival less one), and by
+// a second pass for an export the first already covers.
+#[tokio::test(start_paused = true)]
+async fn an_export_between_the_stop_s_read_and_its_reading_ends_the_stop() {
+    let (tracker, rollouts, mut fallback) = launch();
+    stop(&tracker).await;
+    assert!(matches!(
+        fallback.wait_until_due().await,
+        CodexFallbackDue::Pass
+    ));
+
+    export_without_responses(&tracker, &rollouts);
+
+    assert!(fallback.next_pass());
+    assert_eq!(
+        read_stop(&fallback),
+        Some((REGISTERED_AT_MS, Some(RETURNED_NEWEST_MS)))
+    );
+    assert!(!fallback.next_pass());
+}
+
 // A launch's export status and the fallback over it, on a paused clock.
 fn launch() -> (
     Arc<ExportStatusTracker>,
@@ -64,29 +89,4 @@ fn read_stop(fallback: &CodexRolloutFallback) -> Option<(u64, Option<u64>)> {
         .ended(reading.stop)
         .map(|ended| ended.newest_record_ms);
     Some((reading.since_ms, ended_ms))
-}
-
-// An export that arrives after the fallback saw the stop and before it began reading still ends
-// the stop it reads, at the newest stamp any record of the export carries, though the export holds
-// no completed response, and the pass that begins the stop covers that export. Killed by an end
-// recorded only while the fallback already reads (no end: the files followed until the next stop
-// ends), by an end taken from the completed responses only (the export's arrival less one), and by
-// a second pass for an export the first already covers.
-#[tokio::test(start_paused = true)]
-async fn an_export_between_the_stop_s_read_and_its_reading_ends_the_stop() {
-    let (tracker, rollouts, mut fallback) = launch();
-    stop(&tracker).await;
-    assert!(matches!(
-        fallback.wait_until_due().await,
-        CodexFallbackDue::Pass
-    ));
-
-    export_without_responses(&tracker, &rollouts);
-
-    assert!(fallback.next_pass());
-    assert_eq!(
-        read_stop(&fallback),
-        Some((REGISTERED_AT_MS, Some(RETURNED_NEWEST_MS)))
-    );
-    assert!(!fallback.next_pass());
 }

@@ -35,6 +35,20 @@ use crate::driver::session_control::auth_probe::DriverAuthProbeStatus;
 /// Dead renewals in a row that read as a lost sign-in.
 const DEAD_RENEWALS_FOR_SIGN_IN_GONE: u8 = 2;
 
+// What the read on the home's service answered: its reply with the home's account read, or Codex's
+// refusal as judged by that read, and whether the usage server answered it by refusing the
+// sign-in.
+enum LimitsRead {
+    Read {
+        read: CodexRateLimitRead,
+        account: CodexAccountReading,
+    },
+    Refused {
+        observation: ProviderObservation,
+        is_sign_in_refused: bool,
+    },
+}
+
 /// Reads `provider_account_id`'s limits in `folders`' Codex home. An API-key account has no
 /// limits to read, so it answers out of scope with no process started and no request sent. The
 /// sign-in reads as gone when the home's account read finds none signed in, or on the second read
@@ -184,20 +198,6 @@ async fn judge_renewal(
     } else {
         observation
     })
-}
-
-// What the read on the home's service answered: its reply with the home's account read, or Codex's
-// refusal as judged by that read, and whether the usage server answered it by refusing the
-// sign-in.
-enum LimitsRead {
-    Read {
-        read: CodexRateLimitRead,
-        account: CodexAccountReading,
-    },
-    Refused {
-        observation: ProviderObservation,
-        is_sign_in_refused: bool,
-    },
 }
 
 // What Codex's refusal of a limits read carries where the usage server answered it by refusing

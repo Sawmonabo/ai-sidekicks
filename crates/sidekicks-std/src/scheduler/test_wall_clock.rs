@@ -23,18 +23,6 @@ pub struct TestWallClock {
     wait_count: AtomicUsize,
 }
 
-impl Default for TestWallClock {
-    fn default() -> Self {
-        Self {
-            now: Mutex::new(SystemTime::UNIX_EPOCH + TEST_CLOCK_START),
-            armed_instant: Mutex::new(None),
-            is_arm_refused: AtomicBool::new(false),
-            fired: Notify::new(),
-            wait_count: AtomicUsize::new(0),
-        }
-    }
-}
-
 impl TestWallClock {
     /// Sets the clock to `now`, firing the timer when it reaches the armed instant.
     pub fn set_now(&self, now: SystemTime) {
@@ -58,6 +46,18 @@ impl TestWallClock {
         if armed_instant.is_some_and(|instant| instant <= now) {
             *armed_instant = None;
             self.fired.notify_one();
+        }
+    }
+}
+
+impl Default for TestWallClock {
+    fn default() -> Self {
+        Self {
+            now: Mutex::new(SystemTime::UNIX_EPOCH + TEST_CLOCK_START),
+            armed_instant: Mutex::new(None),
+            is_arm_refused: AtomicBool::new(false),
+            fired: Notify::new(),
+            wait_count: AtomicUsize::new(0),
         }
     }
 }

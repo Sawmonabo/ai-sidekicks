@@ -12,15 +12,6 @@ use crate::git::process::{GitLimits, GitRunner, test_git_runner};
 use crate::repo::errors::RepoRefusal;
 use crate::repo::root_resolver::RepoRootResolver;
 
-// A new repository with one commit, in a temporary folder resolved through its links, as git
-// records the folders it lists: the temporary folder, its resolved path and the repository's.
-async fn repository_with_a_commit(git: &GitRunner) -> (tempfile::TempDir, PathBuf, PathBuf) {
-    let temporary = tempfile::tempdir().expect("the temporary folder is made");
-    let root = real_path(temporary.path()).expect("the temporary folder resolves");
-    let repository = make_test_repository(git, &root, "repository").await;
-    (temporary, root, repository)
-}
-
 #[rstest]
 // Fails when an octal escape is read as a character rather than one byte of a UTF-8 name.
 #[case::utf8_and_a_newline(
@@ -145,4 +136,13 @@ async fn a_worktree_list_without_nul_records_is_read_by_lines_and_a_split_path_r
         ),
         "{trees:?}"
     );
+}
+
+// A new repository with one commit, in a temporary folder resolved through its links, as git
+// records the folders it lists: the temporary folder, its resolved path and the repository's.
+async fn repository_with_a_commit(git: &GitRunner) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let temporary = tempfile::tempdir().expect("the temporary folder is made");
+    let root = real_path(temporary.path()).expect("the temporary folder resolves");
+    let repository = make_test_repository(git, &root, "repository").await;
+    (temporary, root, repository)
 }

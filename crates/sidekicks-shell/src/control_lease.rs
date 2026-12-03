@@ -24,8 +24,6 @@
 //! stands unannounced; a release to nobody whose broadcast fails still stands, because the holder
 //! it ended is gone. Either failure reaches the caller, and every caller that joined it.
 
-mod write_admission;
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -48,6 +46,9 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::TransportId;
 
 use crate::control_lease::write_admission::WaitingWrite;
+
+mod write_admission;
+
 pub(crate) use crate::control_lease::write_admission::WriteAdmission;
 
 /// One device connection: the device and the connection it called on.
@@ -115,34 +116,6 @@ struct DeviceHold {
     bindings: HashMap<SubscriptionId, TransportId>,
 }
 
-impl DeviceHold {
-    fn of(caller: &ShellLeaseCaller) -> Self {
-        Self {
-            device_id: caller.connection.device_id.clone(),
-            bindings: HashMap::from([(
-                caller.output_subscription_id,
-                caller.connection.transport_id,
-            )]),
-        }
-    }
-
-    /// Whether the connection is one the hold is bound to; a connection belongs to one device.
-    fn is_bound_to(&self, connection: &ShellConnection) -> bool {
-        self.device_id == connection.device_id
-            && self
-                .bindings
-                .values()
-                .any(|transport_id| *transport_id == connection.transport_id)
-    }
-
-    /// Binds the caller's pane to the hold; nothing changes when it already is.
-    fn bind(&mut self, caller: &ShellLeaseCaller) {
-        self.bindings
-            .entry(caller.output_subscription_id)
-            .or_insert(caller.connection.transport_id);
-    }
-}
-
 /// A run's hold carries the device hold it took the shell from, handed back when the run's hold
 /// ends, or `None` when it took the shell from nobody.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,15 +143,6 @@ struct LeaseState {
     /// The writes that came while a change of holder was in flight, in the order they came;
     /// empty whenever none is.
     waiting_writes: VecDeque<WaitingWrite>,
-}
-
-impl LeaseState {
-    /// A change of holder, raising the lease version. An undone change raises it again, so a
-    /// reading taken after the undo is newer than the change no broadcast confirmed.
-    fn replace_holder(&mut self, next: Option<LeaseHolder>) {
-        self.holder = next;
-        self.lease_version += 1;
-    }
 }
 
 /// What a decision under the lock leads to.
@@ -551,6 +515,43 @@ impl ShellControlLease {
             };
             drop(pending.await);
         }
+    }
+}
+
+impl LeaseState {
+    /// A change of holder, raising the lease version. An undone change raises it again, so a
+    /// reading taken after the undo is newer than the change no broadcast confirmed.
+    fn replace_holder(&mut self, next: Option<LeaseHolder>) {
+        self.holder = next;
+        self.lease_version += 1;
+    }
+}
+
+impl DeviceHold {
+    fn of(caller: &ShellLeaseCaller) -> Self {
+        Self {
+            device_id: caller.connection.device_id.clone(),
+            bindings: HashMap::from([(
+                caller.output_subscription_id,
+                caller.connection.transport_id,
+            )]),
+        }
+    }
+
+    /// Whether the connection is one the hold is bound to; a connection belongs to one device.
+    fn is_bound_to(&self, connection: &ShellConnection) -> bool {
+        self.device_id == connection.device_id
+            && self
+                .bindings
+                .values()
+                .any(|transport_id| *transport_id == connection.transport_id)
+    }
+
+    /// Binds the caller's pane to the hold; nothing changes when it already is.
+    fn bind(&mut self, caller: &ShellLeaseCaller) {
+        self.bindings
+            .entry(caller.output_subscription_id)
+            .or_insert(caller.connection.transport_id);
     }
 }
 

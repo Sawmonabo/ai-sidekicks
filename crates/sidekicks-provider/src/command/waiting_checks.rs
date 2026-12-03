@@ -47,28 +47,6 @@ static PROMPT_LINE: LazyLock<RegexSet> = LazyLock::new(|| {
     .expect("the prompt patterns are valid")
 });
 
-/// The line `output` leaves the cursor on, as a terminal shows it: its trailing line ends taken
-/// off, the text after its last line break, then after its last carriage return, every escape
-/// sequence removed.
-fn last_line(output: &str) -> String {
-    let ended = output.trim_end_matches(['\r', '\n']);
-    let line = ended.rsplit('\n').next().unwrap_or(ended);
-    let shown = line.rsplit('\r').next().unwrap_or(line);
-    console::strip_ansi_codes(shown).into_owned()
-}
-
-/// Whether `line`, a last line as [`last_line`] reads it, reads as a prompt.
-fn reads_as_prompt(line: &str) -> bool {
-    PROMPT_LINE.is_match(line)
-}
-
-/// Whether a command whose wait reads `reading`, its output ending in `output_tail`, waits for
-/// input: blocked reading its terminal, or waiting in `select` or `poll` with a prompt for its
-/// last line.
-fn is_marked_waiting(reading: InputWaitReading, output_tail: &str) -> bool {
-    reading.is_waiting || (reading.is_waiting_in_select && reads_as_prompt(&last_line(output_tail)))
-}
-
 /// Which read a check makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CheckKind {
@@ -88,6 +66,82 @@ struct CheckSchedule {
     next_full_read: Option<(Instant, Duration)>,
     /// The full reads of the last minute, oldest first.
     full_reads: VecDeque<Instant>,
+}
+
+/// Reads whether a command waits on its terminal: the cheap read that may rule a wait out, and the
+/// full read.
+pub trait InputWaitReader: Send + Sync {
+    /// Whether the command may wait on `terminal`; `false` rules a wait out. Fails when the system
+    /// refuses a read.
+    fn may_wait<'a>(&'a self, terminal: &'a InputTerminal) -> BoxFuture<'a, io::Result<bool>>;
+
+    /// Where the command waits on `terminal`. Fails when the system refuses a read.
+    fn read<'a>(
+        &'a self,
+        terminal: &'a InputTerminal,
+    ) -> BoxFuture<'a, io::Result<InputWaitReading>>;
+}
+
+/// The reads the platforms crate makes, its helper programs started on the daemon's one spawner.
+pub struct SystemInputWaitReader {
+    /// The thread every helper program starts from.
+    pub spawner: Spawner,
+}
+
+/// What a check found: whether the command waits for input, and whether its echo is off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WaitingState {
+    /// Whether the command waits for input.
+    pub(crate) is_waiting: bool,
+    /// Whether the terminal's echo is off.
+    pub(crate) is_echo_off: bool,
+}
+
+/// What the checks read from: how many outputs came, and the terminal and output tail the
+/// command's wrapper last reported.
+#[derive(Clone, Default)]
+struct CheckInputs {
+    outputs: u64,
+    terminal: Option<InputTerminal>,
+    output_tail: String,
+}
+
+/// One command's checks, run as a task until it drops.
+pub(crate) struct WaitingChecks {
+    inputs: watch::Sender<CheckInputs>,
+    checking: JoinHandle<()>,
+}
+
+impl WaitingChecks {
+    /// Starts the checks, reading through `reader` and handing each finding to `on_state`; they
+    /// read nothing until the command's terminal is reported.
+    pub(crate) fn start(
+        reader: Arc<dyn InputWaitReader>,
+        on_state: impl Fn(WaitingState) + Send + 'static,
+    ) -> Self {
+        let (inputs, followed) = watch::channel(CheckInputs::default());
+        let checking = tokio::spawn(run_checks(reader, followed, on_state));
+        Self { inputs, checking }
+    }
+
+    /// Starts the schedule over: the command printed output.
+    pub(crate) fn output_printed(&self) {
+        self.inputs.send_modify(|inputs| inputs.outputs += 1);
+    }
+
+    /// Takes the command's terminal as its wrapper last read it and the tail of its output.
+    pub(crate) fn terminal_read(&self, terminal: InputTerminal, output_tail: String) {
+        self.inputs.send_modify(|inputs| {
+            inputs.terminal = Some(terminal);
+            inputs.output_tail = output_tail;
+        });
+    }
+}
+
+impl Drop for WaitingChecks {
+    fn drop(&mut self) {
+        self.checking.abort();
+    }
 }
 
 impl CheckSchedule {
@@ -155,26 +209,6 @@ impl CheckSchedule {
     }
 }
 
-/// Reads whether a command waits on its terminal: the cheap read that may rule a wait out, and the
-/// full read.
-pub trait InputWaitReader: Send + Sync {
-    /// Whether the command may wait on `terminal`; `false` rules a wait out. Fails when the system
-    /// refuses a read.
-    fn may_wait<'a>(&'a self, terminal: &'a InputTerminal) -> BoxFuture<'a, io::Result<bool>>;
-
-    /// Where the command waits on `terminal`. Fails when the system refuses a read.
-    fn read<'a>(
-        &'a self,
-        terminal: &'a InputTerminal,
-    ) -> BoxFuture<'a, io::Result<InputWaitReading>>;
-}
-
-/// The reads the platforms crate makes, its helper programs started on the daemon's one spawner.
-pub struct SystemInputWaitReader {
-    /// The thread every helper program starts from.
-    pub spawner: Spawner,
-}
-
 impl InputWaitReader for SystemInputWaitReader {
     fn may_wait<'a>(&'a self, terminal: &'a InputTerminal) -> BoxFuture<'a, io::Result<bool>> {
         may_wait_for_input(&self.spawner, terminal).boxed()
@@ -185,62 +219,6 @@ impl InputWaitReader for SystemInputWaitReader {
         terminal: &'a InputTerminal,
     ) -> BoxFuture<'a, io::Result<InputWaitReading>> {
         read_input_wait(&self.spawner, terminal).boxed()
-    }
-}
-
-/// What a check found: whether the command waits for input, and whether its echo is off.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct WaitingState {
-    /// Whether the command waits for input.
-    pub(crate) is_waiting: bool,
-    /// Whether the terminal's echo is off.
-    pub(crate) is_echo_off: bool,
-}
-
-/// What the checks read from: how many outputs came, and the terminal and output tail the
-/// command's wrapper last reported.
-#[derive(Clone, Default)]
-struct CheckInputs {
-    outputs: u64,
-    terminal: Option<InputTerminal>,
-    output_tail: String,
-}
-
-/// One command's checks, run as a task until it drops.
-pub(crate) struct WaitingChecks {
-    inputs: watch::Sender<CheckInputs>,
-    checking: JoinHandle<()>,
-}
-
-impl WaitingChecks {
-    /// Starts the checks, reading through `reader` and handing each finding to `on_state`; they
-    /// read nothing until the command's terminal is reported.
-    pub(crate) fn start(
-        reader: Arc<dyn InputWaitReader>,
-        on_state: impl Fn(WaitingState) + Send + 'static,
-    ) -> Self {
-        let (inputs, followed) = watch::channel(CheckInputs::default());
-        let checking = tokio::spawn(run_checks(reader, followed, on_state));
-        Self { inputs, checking }
-    }
-
-    /// Starts the schedule over: the command printed output.
-    pub(crate) fn output_printed(&self) {
-        self.inputs.send_modify(|inputs| inputs.outputs += 1);
-    }
-
-    /// Takes the command's terminal as its wrapper last read it and the tail of its output.
-    pub(crate) fn terminal_read(&self, terminal: InputTerminal, output_tail: String) {
-        self.inputs.send_modify(|inputs| {
-            inputs.terminal = Some(terminal);
-            inputs.output_tail = output_tail;
-        });
-    }
-}
-
-impl Drop for WaitingChecks {
-    fn drop(&mut self) {
-        self.checking.abort();
     }
 }
 
@@ -313,6 +291,28 @@ async fn run_checks(
             }
         }
     }
+}
+
+/// The line `output` leaves the cursor on, as a terminal shows it: its trailing line ends taken
+/// off, the text after its last line break, then after its last carriage return, every escape
+/// sequence removed.
+fn last_line(output: &str) -> String {
+    let ended = output.trim_end_matches(['\r', '\n']);
+    let line = ended.rsplit('\n').next().unwrap_or(ended);
+    let shown = line.rsplit('\r').next().unwrap_or(line);
+    console::strip_ansi_codes(shown).into_owned()
+}
+
+/// Whether `line`, a last line as [`last_line`] reads it, reads as a prompt.
+fn reads_as_prompt(line: &str) -> bool {
+    PROMPT_LINE.is_match(line)
+}
+
+/// Whether a command whose wait reads `reading`, its output ending in `output_tail`, waits for
+/// input: blocked reading its terminal, or waiting in `select` or `poll` with a prompt for its
+/// last line.
+fn is_marked_waiting(reading: InputWaitReading, output_tail: &str) -> bool {
+    reading.is_waiting || (reading.is_waiting_in_select && reads_as_prompt(&last_line(output_tail)))
 }
 
 #[cfg(test)]

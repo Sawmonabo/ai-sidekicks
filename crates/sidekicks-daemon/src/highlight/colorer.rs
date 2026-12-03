@@ -94,6 +94,120 @@ impl CodeHighlighterOptions {
     }
 }
 
+/// One waiting read: a future of its spans whose drop leaves the read.
+pub(crate) struct SpanRead {
+    /// Where the read stands.
+    state: SpanReadState,
+}
+
+/// Where one read stands.
+enum SpanReadState {
+    /// Answered from the cache; the spans go out at the first poll.
+    Cached(Arc<[u32]>),
+    /// Waiting for its tokenization.
+    Waiting {
+        /// The colorer's cache and waiting reads.
+        shared: Arc<ColorerShared>,
+        /// This read among the waiting reads.
+        read_id: ReadId,
+        /// The tokenization's answer.
+        spans: SharedSpans,
+    },
+    /// Answered; nothing more to give.
+    Answered,
+}
+
+/// Why a read gave no spans.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ReadSpansError {
+    /// The same block on the same connection asked again before this read was answered.
+    #[error("a newer read for the same code block replaced this one")]
+    Replaced,
+    /// The thread gave no spans for the code.
+    #[error("the code could not be colored")]
+    Tokenize(#[source] Arc<TokenizeFailure>),
+}
+
+/// The colorer's part every waiting read shares: the cache and the waiting reads.
+struct ColorerShared {
+    /// Colored code, by language and source digest.
+    cache: SpanCache,
+    /// The tokenizations in flight and the reads waiting for them; never held across an await.
+    reads: Mutex<WaitingReads>,
+}
+
+/// The tokenizations in flight and the reads waiting for them.
+#[derive(Default)]
+struct WaitingReads {
+    /// The one tokenization in flight per code.
+    fetches: HashMap<SpanCacheKey, Fetch>,
+    /// Every waiting read.
+    waiting: HashMap<ReadId, WaitingRead>,
+    /// The waiting read of each block that named one.
+    reads_by_block: HashMap<BlockKey, ReadId>,
+    /// The last id minted for a fetch or a read.
+    last_id: u64,
+    /// Set once the colorer stops, which took every read then waiting out.
+    is_stopped: bool,
+}
+
+/// One tokenization in flight, shared by every read of the same code.
+struct Fetch {
+    /// Tells this fetch from a later one of the same code.
+    id: FetchId,
+    /// The source the job reads, which only the waiting reads hold.
+    source: Weak<String>,
+    /// The job's answer.
+    spans: SharedSpans,
+    /// How many reads wait for it.
+    reader_count: usize,
+}
+
+/// One read waiting for a fetch.
+struct WaitingRead {
+    /// The code it reads.
+    key: SpanCacheKey,
+    /// The fetch it waits for.
+    fetch_id: FetchId,
+    /// The fetch's source, never read: holding it keeps the tokenization wanted while the read
+    /// waits.
+    _source: Arc<String>,
+    /// The block it was asked for, if any.
+    block: Option<BlockKey>,
+    /// Wakes the read's future when it is replaced or the colorer stops.
+    waker: Option<Waker>,
+}
+
+/// A fetch among the colorer's fetches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FetchId(u64);
+
+/// A read among the colorer's waiting reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ReadId(u64);
+
+/// A source's place in the cache: its language and the SHA-256 of its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SpanCacheKey {
+    /// The language it is colored as.
+    language: HighlightLanguage,
+    /// The SHA-256 of the whole source.
+    digest: [u8; 32],
+}
+
+/// Weighs a cache entry by what it holds: its spans, its key and the entry around them.
+#[derive(Clone)]
+struct SpanWeighter;
+
+/// A source's two digests from one pass: the whole source, the cache's key, and the source up to
+/// and including its last `\n`, which a block's next version resumes after.
+struct SourceDigests {
+    /// The SHA-256 of the whole source.
+    whole: [u8; 32],
+    /// The SHA-256 of the source through its last `\n`; of `""` when it has none.
+    settled: [u8; 32],
+}
+
 /// Colors code and keeps what it colored. One per daemon.
 pub(crate) struct CodeHighlighter {
     /// The cache and the waiting reads, which each waiting read also holds.
@@ -226,36 +340,6 @@ impl CodeHighlighter {
     }
 }
 
-/// Wakes a read a newer one replaced, so it answers `Replaced`; its source goes with it.
-fn wake_replaced(replaced: Option<WaitingRead>) {
-    if let Some(waker) = replaced.and_then(|replaced| replaced.waker) {
-        waker.wake();
-    }
-}
-
-/// One waiting read: a future of its spans whose drop leaves the read.
-pub(crate) struct SpanRead {
-    /// Where the read stands.
-    state: SpanReadState,
-}
-
-/// Where one read stands.
-enum SpanReadState {
-    /// Answered from the cache; the spans go out at the first poll.
-    Cached(Arc<[u32]>),
-    /// Waiting for its tokenization.
-    Waiting {
-        /// The colorer's cache and waiting reads.
-        shared: Arc<ColorerShared>,
-        /// This read among the waiting reads.
-        read_id: ReadId,
-        /// The tokenization's answer.
-        spans: SharedSpans,
-    },
-    /// Answered; nothing more to give.
-    Answered,
-}
-
 impl SpanRead {
     /// A read the cache answered.
     fn cached(spans: Arc<[u32]>) -> Self {
@@ -310,17 +394,6 @@ impl Drop for SpanRead {
     }
 }
 
-/// Why a read gave no spans.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ReadSpansError {
-    /// The same block on the same connection asked again before this read was answered.
-    #[error("a newer read for the same code block replaced this one")]
-    Replaced,
-    /// The thread gave no spans for the code.
-    #[error("the code could not be colored")]
-    Tokenize(#[source] Arc<TokenizeFailure>),
-}
-
 impl From<ReadSpansError> for HandlerError {
     fn from(error: ReadSpansError) -> Self {
         match error {
@@ -331,14 +404,6 @@ impl From<ReadSpansError> for HandlerError {
             ReadSpansError::Tokenize(_) => Self::Internal(Box::new(error)),
         }
     }
-}
-
-/// The colorer's part every waiting read shares: the cache and the waiting reads.
-struct ColorerShared {
-    /// Colored code, by language and source digest.
-    cache: SpanCache,
-    /// The tokenizations in flight and the reads waiting for them; never held across an await.
-    reads: Mutex<WaitingReads>,
 }
 
 impl ColorerShared {
@@ -398,21 +463,6 @@ impl ColorerShared {
             }
         }
     }
-}
-
-/// The tokenizations in flight and the reads waiting for them.
-#[derive(Default)]
-struct WaitingReads {
-    /// The one tokenization in flight per code.
-    fetches: HashMap<SpanCacheKey, Fetch>,
-    /// Every waiting read.
-    waiting: HashMap<ReadId, WaitingRead>,
-    /// The waiting read of each block that named one.
-    reads_by_block: HashMap<BlockKey, ReadId>,
-    /// The last id minted for a fetch or a read.
-    last_id: u64,
-    /// Set once the colorer stops, which took every read then waiting out.
-    is_stopped: bool,
 }
 
 impl WaitingReads {
@@ -493,68 +543,11 @@ impl WaitingReads {
     }
 }
 
-/// One tokenization in flight, shared by every read of the same code.
-struct Fetch {
-    /// Tells this fetch from a later one of the same code.
-    id: FetchId,
-    /// The source the job reads, which only the waiting reads hold.
-    source: Weak<String>,
-    /// The job's answer.
-    spans: SharedSpans,
-    /// How many reads wait for it.
-    reader_count: usize,
-}
-
-/// One read waiting for a fetch.
-struct WaitingRead {
-    /// The code it reads.
-    key: SpanCacheKey,
-    /// The fetch it waits for.
-    fetch_id: FetchId,
-    /// The fetch's source, never read: holding it keeps the tokenization wanted while the read
-    /// waits.
-    _source: Arc<String>,
-    /// The block it was asked for, if any.
-    block: Option<BlockKey>,
-    /// Wakes the read's future when it is replaced or the colorer stops.
-    waker: Option<Waker>,
-}
-
-/// A fetch among the colorer's fetches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FetchId(u64);
-
-/// A read among the colorer's waiting reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct ReadId(u64);
-
-/// A source's place in the cache: its language and the SHA-256 of its text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct SpanCacheKey {
-    /// The language it is colored as.
-    language: HighlightLanguage,
-    /// The SHA-256 of the whole source.
-    digest: [u8; 32],
-}
-
-/// Weighs a cache entry by what it holds: its spans, its key and the entry around them.
-#[derive(Clone)]
-struct SpanWeighter;
-
 impl Weighter<SpanCacheKey, Arc<[u32]>> for SpanWeighter {
     fn weight(&self, _key: &SpanCacheKey, spans: &Arc<[u32]>) -> u64 {
         (size_of_val::<[u32]>(spans) + size_of::<SpanCacheKey>()) as u64
             + SPAN_CACHE_ENTRY_OVERHEAD_BYTES
     }
-}
-
-/// A source's two digests from one pass: the whole source, the cache's key, and the source up to
-/// and including its last `\n`, which a block's next version resumes after.
-struct SourceDigests {
-    /// The SHA-256 of the whole source.
-    whole: [u8; 32],
-    /// The SHA-256 of the source through its last `\n`; of `""` when it has none.
-    settled: [u8; 32],
 }
 
 impl SourceDigests {
@@ -579,6 +572,13 @@ fn settle_answer(answer: Result<ThreadAnswer, oneshot::error::RecvError>) -> Fet
         Ok(Ok(spans)) => Ok(spans),
         Ok(Err(failure)) => Err(Arc::new(failure)),
         Err(_) => Err(Arc::new(TokenizeFailure::Stopped)),
+    }
+}
+
+/// Wakes a read a newer one replaced, so it answers `Replaced`; its source goes with it.
+fn wake_replaced(replaced: Option<WaitingRead>) {
+    if let Some(waker) = replaced.and_then(|replaced| replaced.waker) {
+        waker.wake();
     }
 }
 

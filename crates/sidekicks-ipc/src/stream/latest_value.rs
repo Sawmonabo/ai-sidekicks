@@ -18,210 +18,6 @@ use tokio::sync::Notify;
 use crate::registry::HandlerError;
 use crate::stream::feed::{Feed, SendGate};
 
-/// The values a source sent that its feed has not read yet.
-trait PendingValues {
-    /// One value the feed reads.
-    type Emission;
-
-    /// The next value to read, removed from what waits; `None` when nothing waits.
-    fn take_next(&mut self) -> Option<Self::Emission>;
-}
-
-/// The single form waits as one newest value.
-impl<Emission> PendingValues for Option<Emission> {
-    type Emission = Emission;
-
-    fn take_next(&mut self) -> Option<Emission> {
-        self.take()
-    }
-}
-
-/// The keyed form's waiting values: each key's newest value not yet read, and the keys in the
-/// order they first waited. A key is in the order once however often it is sent before it is
-/// read, so what waits is bounded by the number of keys.
-struct KeyedValues<Key, Emission> {
-    newest: HashMap<Key, Emission>,
-    order: VecDeque<Key>,
-}
-
-impl<Key, Emission> Default for KeyedValues<Key, Emission> {
-    fn default() -> Self {
-        Self {
-            newest: HashMap::new(),
-            order: VecDeque::new(),
-        }
-    }
-}
-
-impl<Key: Eq + Hash + Clone, Emission> KeyedValues<Key, Emission> {
-    fn insert(&mut self, key: Key, value: Emission) {
-        match self.newest.entry(key) {
-            // A key already waiting keeps its place and takes the newer value.
-            Entry::Occupied(mut waiting) => {
-                waiting.insert(value);
-            }
-            Entry::Vacant(vacant) => {
-                self.order.push_back(vacant.key().clone());
-                vacant.insert(value);
-            }
-        }
-    }
-}
-
-impl<Key: Eq + Hash + Clone, Emission> PendingValues for KeyedValues<Key, Emission> {
-    type Emission = Emission;
-
-    fn take_next(&mut self) -> Option<Emission> {
-        let key = self.order.pop_front()?;
-        Some(
-            self.newest
-                .remove(&key)
-                .expect("every key in the order waits with its value"),
-        )
-    }
-}
-
-/// What waits between a source and its feed.
-struct WaitingValues<Pending> {
-    /// The values not yet read; a later send replaces the one it supersedes.
-    pending: Pending,
-    /// Why the source stopped following, answered by the feed's next read.
-    failure: Option<HandlerError>,
-    /// The source dropped its outlet or failed, so nothing more is sent.
-    has_source_stopped: bool,
-    /// The feed dropped, so nothing sent is read.
-    is_feed_gone: bool,
-}
-
-/// The values a source sent, and the signal that wakes the feed on each send.
-struct SourceValues<Pending> {
-    waiting: Mutex<WaitingValues<Pending>>,
-    sent: Notify,
-}
-
-impl<Pending> SourceValues<Pending> {
-    fn lock(&self) -> MutexGuard<'_, WaitingValues<Pending>> {
-        lock(&self.waiting)
-    }
-}
-
-/// The source's end of a feed: every change does nothing once the feed dropped or the source
-/// stopped, and dropping it stops the source, so the stream ends once what waits is read.
-struct SourceEnd<Pending> {
-    values: Arc<SourceValues<Pending>>,
-}
-
-impl<Pending> SourceEnd<Pending> {
-    fn update(&self, change: impl FnOnce(&mut WaitingValues<Pending>)) {
-        {
-            let mut waiting = self.values.lock();
-            if waiting.is_feed_gone || waiting.has_source_stopped {
-                return;
-            }
-            change(&mut waiting);
-        }
-        self.values.sent.notify_one();
-    }
-}
-
-impl<Pending: Default> SourceEnd<Pending> {
-    /// Stops the stream with `failure`, which the feed's next read answers; what waits is dropped.
-    fn fail(&self, failure: HandlerError) {
-        self.update(|waiting| {
-            waiting.pending = Pending::default();
-            waiting.failure = Some(failure);
-            waiting.has_source_stopped = true;
-        });
-    }
-}
-
-impl<Pending> Drop for SourceEnd<Pending> {
-    fn drop(&mut self) {
-        self.update(|waiting| waiting.has_source_stopped = true);
-    }
-}
-
-/// The feed's end: it reads what the source sent, and dropping it marks the feed gone, drops what
-/// waits and runs the source's detach.
-struct ReaderEnd<Pending: Default, Detach: FnOnce() + Send> {
-    values: Arc<SourceValues<Pending>>,
-    /// What stops the source following; `None` only while `open` waits for it.
-    detach: Option<Detach>,
-}
-
-impl<Pending: Default, Detach: FnOnce() + Send> ReaderEnd<Pending, Detach> {
-    /// Opens the reader: `follow` starts the source with its end and answers the detach; a follow
-    /// that fails opens nothing and answers its failure.
-    async fn open<Follow, Following>(follow: Follow) -> Result<Self, HandlerError>
-    where
-        Follow: FnOnce(SourceEnd<Pending>) -> Following,
-        Following: Future<Output = Result<Detach, HandlerError>>,
-    {
-        let values = Arc::new(SourceValues {
-            waiting: Mutex::new(WaitingValues {
-                pending: Pending::default(),
-                failure: None,
-                has_source_stopped: false,
-                is_feed_gone: false,
-            }),
-            sent: Notify::new(),
-        });
-        // Held before the follow, so a failed follow drops it and the source's changes do nothing.
-        let mut reader = Self {
-            values: Arc::clone(&values),
-            detach: None,
-        };
-        reader.detach = Some(follow(SourceEnd { values }).await?);
-        Ok(reader)
-    }
-}
-
-impl<Pending: PendingValues + Default, Detach: FnOnce() + Send> ReaderEnd<Pending, Detach> {
-    /// The next value, read once `gate` lets a frame through when there is one: the source's
-    /// failure as the error, `None` once the source stopped and nothing waits, else the next
-    /// waiting value, awaiting a send while nothing waits.
-    async fn read(
-        &mut self,
-        gate: Option<&dyn SendGate>,
-    ) -> Result<Option<Pending::Emission>, HandlerError> {
-        loop {
-            if let Some(gate) = gate
-                && gate.ready().await.is_err()
-            {
-                return Ok(None);
-            }
-            {
-                let mut waiting = self.values.lock();
-                if let Some(failure) = waiting.failure.take() {
-                    return Err(failure);
-                }
-                if let Some(value) = waiting.pending.take_next() {
-                    return Ok(Some(value));
-                }
-                if waiting.has_source_stopped {
-                    return Ok(None);
-                }
-            }
-            // A send between the check and this wait leaves a permit, so none is missed.
-            self.values.sent.notified().await;
-        }
-    }
-}
-
-impl<Pending: Default, Detach: FnOnce() + Send> Drop for ReaderEnd<Pending, Detach> {
-    fn drop(&mut self) {
-        // Marked first, so a send the detach sets off is ignored.
-        {
-            let mut waiting = self.values.lock();
-            waiting.is_feed_gone = true;
-            waiting.pending = Pending::default();
-        }
-        if let Some(detach) = self.detach.take() {
-            detach();
-        }
-    }
-}
-
 /// What a source hands its feed values through. Every call does nothing once the feed dropped or
 /// the source failed; dropping it ends the stream once the waiting value is read.
 pub struct LatestValueOutlet<Emission> {
@@ -472,6 +268,210 @@ impl<Key: Eq + Hash + Clone + Send, Emission: Send, Detach: FnOnce() + Send> Fee
         gate: &'a dyn SendGate,
     ) -> BoxFuture<'a, Result<Option<Emission>, HandlerError>> {
         self.reader.read(Some(gate)).boxed()
+    }
+}
+
+/// The values a source sent that its feed has not read yet.
+trait PendingValues {
+    /// One value the feed reads.
+    type Emission;
+
+    /// The next value to read, removed from what waits; `None` when nothing waits.
+    fn take_next(&mut self) -> Option<Self::Emission>;
+}
+
+/// The single form waits as one newest value.
+impl<Emission> PendingValues for Option<Emission> {
+    type Emission = Emission;
+
+    fn take_next(&mut self) -> Option<Emission> {
+        self.take()
+    }
+}
+
+/// The keyed form's waiting values: each key's newest value not yet read, and the keys in the
+/// order they first waited. A key is in the order once however often it is sent before it is
+/// read, so what waits is bounded by the number of keys.
+struct KeyedValues<Key, Emission> {
+    newest: HashMap<Key, Emission>,
+    order: VecDeque<Key>,
+}
+
+impl<Key, Emission> Default for KeyedValues<Key, Emission> {
+    fn default() -> Self {
+        Self {
+            newest: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<Key: Eq + Hash + Clone, Emission> KeyedValues<Key, Emission> {
+    fn insert(&mut self, key: Key, value: Emission) {
+        match self.newest.entry(key) {
+            // A key already waiting keeps its place and takes the newer value.
+            Entry::Occupied(mut waiting) => {
+                waiting.insert(value);
+            }
+            Entry::Vacant(vacant) => {
+                self.order.push_back(vacant.key().clone());
+                vacant.insert(value);
+            }
+        }
+    }
+}
+
+impl<Key: Eq + Hash + Clone, Emission> PendingValues for KeyedValues<Key, Emission> {
+    type Emission = Emission;
+
+    fn take_next(&mut self) -> Option<Emission> {
+        let key = self.order.pop_front()?;
+        Some(
+            self.newest
+                .remove(&key)
+                .expect("every key in the order waits with its value"),
+        )
+    }
+}
+
+/// What waits between a source and its feed.
+struct WaitingValues<Pending> {
+    /// The values not yet read; a later send replaces the one it supersedes.
+    pending: Pending,
+    /// Why the source stopped following, answered by the feed's next read.
+    failure: Option<HandlerError>,
+    /// The source dropped its outlet or failed, so nothing more is sent.
+    has_source_stopped: bool,
+    /// The feed dropped, so nothing sent is read.
+    is_feed_gone: bool,
+}
+
+/// The values a source sent, and the signal that wakes the feed on each send.
+struct SourceValues<Pending> {
+    waiting: Mutex<WaitingValues<Pending>>,
+    sent: Notify,
+}
+
+impl<Pending> SourceValues<Pending> {
+    fn lock(&self) -> MutexGuard<'_, WaitingValues<Pending>> {
+        lock(&self.waiting)
+    }
+}
+
+/// The source's end of a feed: every change does nothing once the feed dropped or the source
+/// stopped, and dropping it stops the source, so the stream ends once what waits is read.
+struct SourceEnd<Pending> {
+    values: Arc<SourceValues<Pending>>,
+}
+
+impl<Pending> SourceEnd<Pending> {
+    fn update(&self, change: impl FnOnce(&mut WaitingValues<Pending>)) {
+        {
+            let mut waiting = self.values.lock();
+            if waiting.is_feed_gone || waiting.has_source_stopped {
+                return;
+            }
+            change(&mut waiting);
+        }
+        self.values.sent.notify_one();
+    }
+}
+
+impl<Pending: Default> SourceEnd<Pending> {
+    /// Stops the stream with `failure`, which the feed's next read answers; what waits is dropped.
+    fn fail(&self, failure: HandlerError) {
+        self.update(|waiting| {
+            waiting.pending = Pending::default();
+            waiting.failure = Some(failure);
+            waiting.has_source_stopped = true;
+        });
+    }
+}
+
+impl<Pending> Drop for SourceEnd<Pending> {
+    fn drop(&mut self) {
+        self.update(|waiting| waiting.has_source_stopped = true);
+    }
+}
+
+/// The feed's end: it reads what the source sent, and dropping it marks the feed gone, drops what
+/// waits and runs the source's detach.
+struct ReaderEnd<Pending: Default, Detach: FnOnce() + Send> {
+    values: Arc<SourceValues<Pending>>,
+    /// What stops the source following; `None` only while `open` waits for it.
+    detach: Option<Detach>,
+}
+
+impl<Pending: Default, Detach: FnOnce() + Send> ReaderEnd<Pending, Detach> {
+    /// Opens the reader: `follow` starts the source with its end and answers the detach; a follow
+    /// that fails opens nothing and answers its failure.
+    async fn open<Follow, Following>(follow: Follow) -> Result<Self, HandlerError>
+    where
+        Follow: FnOnce(SourceEnd<Pending>) -> Following,
+        Following: Future<Output = Result<Detach, HandlerError>>,
+    {
+        let values = Arc::new(SourceValues {
+            waiting: Mutex::new(WaitingValues {
+                pending: Pending::default(),
+                failure: None,
+                has_source_stopped: false,
+                is_feed_gone: false,
+            }),
+            sent: Notify::new(),
+        });
+        // Held before the follow, so a failed follow drops it and the source's changes do nothing.
+        let mut reader = Self {
+            values: Arc::clone(&values),
+            detach: None,
+        };
+        reader.detach = Some(follow(SourceEnd { values }).await?);
+        Ok(reader)
+    }
+}
+
+impl<Pending: PendingValues + Default, Detach: FnOnce() + Send> ReaderEnd<Pending, Detach> {
+    /// The next value, read once `gate` lets a frame through when there is one: the source's
+    /// failure as the error, `None` once the source stopped and nothing waits, else the next
+    /// waiting value, awaiting a send while nothing waits.
+    async fn read(
+        &mut self,
+        gate: Option<&dyn SendGate>,
+    ) -> Result<Option<Pending::Emission>, HandlerError> {
+        loop {
+            if let Some(gate) = gate
+                && gate.ready().await.is_err()
+            {
+                return Ok(None);
+            }
+            {
+                let mut waiting = self.values.lock();
+                if let Some(failure) = waiting.failure.take() {
+                    return Err(failure);
+                }
+                if let Some(value) = waiting.pending.take_next() {
+                    return Ok(Some(value));
+                }
+                if waiting.has_source_stopped {
+                    return Ok(None);
+                }
+            }
+            // A send between the check and this wait leaves a permit, so none is missed.
+            self.values.sent.notified().await;
+        }
+    }
+}
+
+impl<Pending: Default, Detach: FnOnce() + Send> Drop for ReaderEnd<Pending, Detach> {
+    fn drop(&mut self) {
+        // Marked first, so a send the detach sets off is ignored.
+        {
+            let mut waiting = self.values.lock();
+            waiting.is_feed_gone = true;
+            waiting.pending = Pending::default();
+        }
+        if let Some(detach) = self.detach.take() {
+            detach();
+        }
     }
 }
 

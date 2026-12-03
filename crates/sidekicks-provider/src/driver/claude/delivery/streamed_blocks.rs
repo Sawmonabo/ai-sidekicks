@@ -51,13 +51,6 @@ pub(crate) struct ClaudeStreamedBlockKey {
     pub(crate) block_index: u64,
 }
 
-impl ClaudeStreamedBlockKey {
-    /// The block a piece of this block names.
-    pub(crate) fn provider_block(&self) -> Option<ProviderBlock> {
-        ProviderBlock::new(self.block_index, self.attempt)
-    }
-}
-
 /// One stored piece of a streamed block, as the row it is written as, under the block's key.
 pub(crate) struct ClaudeStreamedPiece {
     /// The block's key.
@@ -80,49 +73,6 @@ pub(crate) enum ProseKind {
 struct ProseRow {
     kind: ProseKind,
     payload: RunAgentOutputPayload,
-}
-
-impl ProseRow {
-    fn with_body(&self, body: String) -> ClaudeMessageRow {
-        ClaudeMessageRow {
-            tool_call_id: None,
-            pairing_role: ReorderPairingRole::Unpaired,
-            row: match self.kind {
-                ProseKind::Thinking => ClaudeMessageRowKind::Thinking {
-                    payload: self.payload.clone(),
-                    content: body,
-                },
-                ProseKind::Text => ClaudeMessageRowKind::Session {
-                    row: LateAppendableRow::AgentMessageSent(self.payload.clone()),
-                    body: ClaudeMessageBody::Text(body),
-                },
-            },
-        }
-    }
-
-    // The prose row an assistant frame's row is, or `None` for a tool call or a result.
-    fn of(row: &ClaudeMessageRow) -> Option<(Self, &str)> {
-        match &row.row {
-            ClaudeMessageRowKind::Thinking { payload, content } => Some((
-                Self {
-                    kind: ProseKind::Thinking,
-                    payload: payload.clone(),
-                },
-                content.as_str(),
-            )),
-            ClaudeMessageRowKind::Session {
-                row: LateAppendableRow::AgentMessageSent(payload),
-                body: ClaudeMessageBody::Text(text),
-            } => Some((
-                Self {
-                    kind: ProseKind::Text,
-                    payload: payload.clone(),
-                },
-                text.as_str(),
-            )),
-            ClaudeMessageRowKind::Session { .. } => None,
-        }
-    }
 }
 
 /// What one `stream_event` frame says, naming the response by its API message id, the
@@ -229,6 +179,18 @@ pub(crate) struct ClaudeStreamedResponses {
     carried_blocks_by_message: HashMap<String, (u64, u64)>,
 }
 
+/// The blocks one session's process is streaming, from their first piece to their turn's end.
+pub(crate) struct ClaudeStreamedBlocks {
+    text: StreamedText<ClaudeStreamedBlockKey>,
+    responses: ClaudeStreamedResponses,
+    // The row each streamed block's pieces are written as, by its key.
+    prose_rows: HashMap<ClaudeStreamedBlockKey, ProseRow>,
+    // The streamed blocks of each response no assistant frame has finished yet.
+    unfinished_blocks_by_message: HashMap<String, BTreeSet<u64>>,
+    // The key of the block each assistant frame of the open turn finished, by the frame's uuid.
+    block_key_by_message_uuid: HashMap<String, ClaudeStreamedBlockKey>,
+}
+
 impl ClaudeStreamedResponses {
     /// Takes a response's opening or end or a block's start; a piece changes nothing.
     pub(crate) fn observe(&mut self, event: &ClaudeStreamEvent) {
@@ -307,18 +269,6 @@ impl ClaudeStreamedResponses {
         self.closed_messages.clear();
         self.carried_blocks_by_message.clear();
     }
-}
-
-/// The blocks one session's process is streaming, from their first piece to their turn's end.
-pub(crate) struct ClaudeStreamedBlocks {
-    text: StreamedText<ClaudeStreamedBlockKey>,
-    responses: ClaudeStreamedResponses,
-    // The row each streamed block's pieces are written as, by its key.
-    prose_rows: HashMap<ClaudeStreamedBlockKey, ProseRow>,
-    // The streamed blocks of each response no assistant frame has finished yet.
-    unfinished_blocks_by_message: HashMap<String, BTreeSet<u64>>,
-    // The key of the block each assistant frame of the open turn finished, by the frame's uuid.
-    block_key_by_message_uuid: HashMap<String, ClaudeStreamedBlockKey>,
 }
 
 impl ClaudeStreamedBlocks {
@@ -576,6 +526,56 @@ impl ClaudeStreamedBlocks {
                 ),
             ]),
         );
+    }
+}
+
+impl ProseRow {
+    fn with_body(&self, body: String) -> ClaudeMessageRow {
+        ClaudeMessageRow {
+            tool_call_id: None,
+            pairing_role: ReorderPairingRole::Unpaired,
+            row: match self.kind {
+                ProseKind::Thinking => ClaudeMessageRowKind::Thinking {
+                    payload: self.payload.clone(),
+                    content: body,
+                },
+                ProseKind::Text => ClaudeMessageRowKind::Session {
+                    row: LateAppendableRow::AgentMessageSent(self.payload.clone()),
+                    body: ClaudeMessageBody::Text(body),
+                },
+            },
+        }
+    }
+
+    // The prose row an assistant frame's row is, or `None` for a tool call or a result.
+    fn of(row: &ClaudeMessageRow) -> Option<(Self, &str)> {
+        match &row.row {
+            ClaudeMessageRowKind::Thinking { payload, content } => Some((
+                Self {
+                    kind: ProseKind::Thinking,
+                    payload: payload.clone(),
+                },
+                content.as_str(),
+            )),
+            ClaudeMessageRowKind::Session {
+                row: LateAppendableRow::AgentMessageSent(payload),
+                body: ClaudeMessageBody::Text(text),
+            } => Some((
+                Self {
+                    kind: ProseKind::Text,
+                    payload: payload.clone(),
+                },
+                text.as_str(),
+            )),
+            ClaudeMessageRowKind::Session { .. } => None,
+        }
+    }
+}
+
+impl ClaudeStreamedBlockKey {
+    /// The block a piece of this block names.
+    pub(crate) fn provider_block(&self) -> Option<ProviderBlock> {
+        ProviderBlock::new(self.block_index, self.attempt)
     }
 }
 

@@ -18,6 +18,16 @@ use crate::commands::daemon::status::ended_lines;
 /// What a failed stop's line starts with, before its reason.
 const COULD_NOT_STOP_PREFIX: &str = "Couldn't stop · ";
 
+/// Who reads a stop's record: `status`, for which a step within the stop's drain bound is a stop
+/// still under way, or `stop`, which waited for its stop to end, so any step still running failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopRecordReader {
+    /// `sidekicks daemon status`.
+    Status,
+    /// `sidekicks daemon stop`, once its stop ended.
+    Stop,
+}
+
 /// The status file in this machine's run folder; `None` where there is none or its bytes do not
 /// parse, which a power loss can leave and which writes a warning to `stderr`. Fails as the run
 /// folder's lookup, the file's read other than a missing file, or that warning's write does.
@@ -84,16 +94,6 @@ pub(crate) fn describe_cannot_start(cannot_start: &DaemonCannotStart) -> String 
         ],
     };
     ended_lines(&lines)
-}
-
-/// Who reads a stop's record: `status`, for which a step within the stop's drain bound is a stop
-/// still under way, or `stop`, which waited for its stop to end, so any step still running failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StopRecordReader {
-    /// `sidekicks daemon status`.
-    Status,
-    /// `sidekicks daemon stop`, once its stop ended.
-    Stop,
 }
 
 /// `Couldn't stop · ` and its reason, one line ended by a newline, where `file` holds a stop that

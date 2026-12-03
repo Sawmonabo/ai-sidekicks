@@ -80,14 +80,6 @@ pub fn write_stand_in_program(
     write_stand_in_script(folder, name, program)
 }
 
-// Whether `text` is not empty and holds only letters, digits and the characters `also` names.
-fn is_plain(text: &str, also: &str) -> bool {
-    !text.is_empty()
-        && text
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || also.contains(character))
-}
-
 /// The lines a stand-in program appended to `record`, in the order its calls wrote them: each
 /// call's arguments, then the values of the variables it records.
 pub fn read_recorded_arguments(record: &Path) -> io::Result<Vec<String>> {
@@ -110,4 +102,12 @@ pub(crate) fn script_path_text(path: &Path) -> io::Result<&str> {
             "a path a stand-in names is not UTF-8",
         )
     })
+}
+
+// Whether `text` is not empty and holds only letters, digits and the characters `also` names.
+fn is_plain(text: &str, also: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || also.contains(character))
 }

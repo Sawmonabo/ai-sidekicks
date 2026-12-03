@@ -50,6 +50,13 @@ pub(crate) struct ClaudeGoalFile {
     copied_records: HashSet<String>,
 }
 
+/// The goal a resumed Claude Code process restores by itself from its conversation file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RestoredGoal {
+    /// The active goal's condition, or `None` when the newest record ended or cleared it.
+    pub(crate) condition: Option<String>,
+}
+
 impl ClaudeGoalFile {
     /// The file of conversation `provider_session_id` in the Claude Code home `spawn_environment`
     /// names, followed from its length as the process comes up, so what an earlier process wrote
@@ -133,11 +140,41 @@ impl ClaudeGoalFile {
     }
 }
 
-/// The goal a resumed Claude Code process restores by itself from its conversation file.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct RestoredGoal {
-    /// The active goal's condition, or `None` when the newest record ended or cleared it.
-    pub(crate) condition: Option<String>,
+/// The records `file` gained since its last read, its offset moved past them, without those a
+/// fork copied from its predecessor; the lock is never held across the read. Fails as the home
+/// cannot be listed or the file read.
+pub(crate) async fn read_new_records(
+    file: &Mutex<ClaudeGoalFile>,
+) -> io::Result<Vec<GoalStatusRecord>> {
+    let (path, from, spawn_environment, provider_session_id) = {
+        let file = lock(file);
+        (
+            file.path.clone(),
+            file.end,
+            file.spawn_environment.clone(),
+            file.provider_session_id.clone(),
+        )
+    };
+    let path = match path {
+        Some(path) => path,
+        None => match conversation_file_of(&spawn_environment, &provider_session_id).await? {
+            Some(path) => path,
+            None => return Ok(Vec::new()),
+        },
+    };
+    let tail = read_goal_status_tail(&path, from).await?;
+    let mut records = tail.records;
+    let mut file = lock(file);
+    file.path = Some(path);
+    file.end = tail.end;
+    // Each copy is passed over once, so the set empties as the fork's file catches up.
+    records.retain(|record| {
+        record
+            .uuid
+            .as_ref()
+            .is_none_or(|uuid| !file.copied_records.remove(uuid))
+    });
+    Ok(records)
 }
 
 // The uuids of the records `fork` copies, read from its predecessor's file through the fork
@@ -183,49 +220,13 @@ fn report_unlocated(provider_session_id: &str, error: &io::Error) {
     );
 }
 
-/// The records `file` gained since its last read, its offset moved past them, without those a
-/// fork copied from its predecessor; the lock is never held across the read. Fails as the home
-/// cannot be listed or the file read.
-pub(crate) async fn read_new_records(
-    file: &Mutex<ClaudeGoalFile>,
-) -> io::Result<Vec<GoalStatusRecord>> {
-    let (path, from, spawn_environment, provider_session_id) = {
-        let file = lock(file);
-        (
-            file.path.clone(),
-            file.end,
-            file.spawn_environment.clone(),
-            file.provider_session_id.clone(),
-        )
-    };
-    let path = match path {
-        Some(path) => path,
-        None => match conversation_file_of(&spawn_environment, &provider_session_id).await? {
-            Some(path) => path,
-            None => return Ok(Vec::new()),
-        },
-    };
-    let tail = read_goal_status_tail(&path, from).await?;
-    let mut records = tail.records;
-    let mut file = lock(file);
-    file.path = Some(path);
-    file.end = tail.end;
-    // Each copy is passed over once, so the set empties as the fork's file catches up.
-    records.retain(|record| {
-        record
-            .uuid
-            .as_ref()
-            .is_none_or(|uuid| !file.copied_records.remove(uuid))
-    });
-    Ok(records)
-}
-
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-    use sidekicks_platforms::PathRules;
     use std::path::Path;
     use std::sync::Mutex;
+
+    use serde_json::json;
+    use sidekicks_platforms::PathRules;
 
     use super::{ClaudeGoalFile, ClaudeGoalFork, read_new_records};
     use crate::driver::claude::goals::records::GoalStatusRecord;
@@ -233,6 +234,7 @@ mod tests {
     use crate::driver::claude::session::establishment::spawn_sources::claude_account_settings_file;
     use crate::driver::claude::session::rules::ClaudeProjectFolder;
     use crate::driver::claude::session::settings_file::ClaudeSettingsSources;
+
     // Settings read from the account home's own file alone.
     fn person_settings_only<'a>(
         home: &'a Path,

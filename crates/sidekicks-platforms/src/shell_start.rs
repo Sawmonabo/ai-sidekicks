@@ -53,6 +53,33 @@ pub struct ShellLaunch {
     pub fallback: ShellStart,
 }
 
+/// Why the `shell` mode could not prepare its own process to start a shell.
+#[derive(Debug, thiserror::Error)]
+pub enum ShellStartError {
+    /// The daemon that opened the shell is no longer the mode's parent, so the shell would outlive
+    /// it.
+    #[error("the daemon that opened this shell is no longer its parent")]
+    DaemonGone,
+    /// The system refused to arm the parent-death signal or clear the huge-page switch.
+    #[error("the system refused to arm the shell's process")]
+    ArmingRefused(#[source] io::Error),
+    /// The system refused to make the terminal the mode started on its controlling one.
+    #[error("the system refused to make the shell's terminal its controlling one")]
+    TerminalRefused(#[source] io::Error),
+    /// The system refused to enter the shell's folder: it is gone, not a folder, or not open to
+    /// the user.
+    #[error("the system refused to enter the shell's folder")]
+    FolderRefused(#[source] io::Error),
+    /// The system refused to set `SIGPIPE` back to its default.
+    #[error("the system refused to set SIGPIPE back to its default")]
+    SignalResetRefused(#[source] io::Error),
+    /// No confirmation and launch came from the daemon that opened the shell: the mode's
+    /// environment names no end, another process wrote it, or it ended early; the mode starts
+    /// nothing.
+    #[error("the daemon that opened this shell did not confirm its start")]
+    Unconfirmed(#[source] io::Error),
+}
+
 impl ShellLaunch {
     /// The frame the daemon writes after the start's confirmation: its body's length as four
     /// little-endian bytes, then each launch's texts, each text's length before it. Fails with
@@ -117,33 +144,6 @@ impl ShellLaunch {
         }
         Ok(Self { shell, fallback })
     }
-}
-
-/// Why the `shell` mode could not prepare its own process to start a shell.
-#[derive(Debug, thiserror::Error)]
-pub enum ShellStartError {
-    /// The daemon that opened the shell is no longer the mode's parent, so the shell would outlive
-    /// it.
-    #[error("the daemon that opened this shell is no longer its parent")]
-    DaemonGone,
-    /// The system refused to arm the parent-death signal or clear the huge-page switch.
-    #[error("the system refused to arm the shell's process")]
-    ArmingRefused(#[source] io::Error),
-    /// The system refused to make the terminal the mode started on its controlling one.
-    #[error("the system refused to make the shell's terminal its controlling one")]
-    TerminalRefused(#[source] io::Error),
-    /// The system refused to enter the shell's folder: it is gone, not a folder, or not open to
-    /// the user.
-    #[error("the system refused to enter the shell's folder")]
-    FolderRefused(#[source] io::Error),
-    /// The system refused to set `SIGPIPE` back to its default.
-    #[error("the system refused to set SIGPIPE back to its default")]
-    SignalResetRefused(#[source] io::Error),
-    /// No confirmation and launch came from the daemon that opened the shell: the mode's
-    /// environment names no end, another process wrote it, or it ended early; the mode starts
-    /// nothing.
-    #[error("the daemon that opened this shell did not confirm its start")]
-    Unconfirmed(#[source] io::Error),
 }
 
 /// The words a failed shell start is shown in: `no such file`, `not allowed to run`, `not a

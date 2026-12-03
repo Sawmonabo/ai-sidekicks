@@ -3,10 +3,6 @@
 //! and reads its exit once both its exit and its error output have ended. The exit closes the
 //! control table and the input, then reaches the session's listener last, after every frame.
 
-pub(crate) mod account;
-mod stdin;
-mod stdout;
-
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io;
@@ -36,7 +32,6 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use self::account::ClaudeProcessAccount;
 use self::stdin::ClaudeInputWriter;
-pub(crate) use self::stdout::{CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeOutputReader};
 use crate::child_ending::{ChildEnding, ChildEnds};
 use crate::driver::child_records::{
     ChildRecord, ChildSecret, DaemonChildRecords, RecordedChild, spawn_recorded_child,
@@ -70,6 +65,12 @@ use crate::pricing::receiver::bearers::TelemetryHolderId;
 use crate::process_exit::compose_process_exit;
 use crate::process_identity::ProviderProcessIdentity;
 use crate::process_registry::ProviderProcessRegistry;
+
+pub(crate) mod account;
+mod stdin;
+mod stdout;
+
+pub(crate) use self::stdout::{CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeOutputReader};
 
 /// How long a process asked to stop has before it is killed.
 const CLAUDE_STOP_KILL_GRACE: Duration = Duration::from_secs(5);
@@ -160,6 +161,44 @@ pub(crate) struct ClaudeCodeProcess {
     document_environment: BTreeMap<&'static str, String>,
     // The process's place in the export register while it exports for a session.
     _export: Option<ClaudeExportRegistration>,
+}
+
+#[derive(Serialize)]
+struct ControlRequestLine<'line> {
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    request_id: &'line str,
+    request: &'line ClaudeControlRequest,
+}
+
+#[derive(Serialize)]
+struct ControlResponseLine<'line> {
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    response: ControlSuccess<'line>,
+}
+
+#[derive(Serialize)]
+struct ControlSuccess<'line> {
+    subtype: &'static str,
+    request_id: &'line str,
+    response: &'line RawValue,
+}
+
+#[derive(Serialize)]
+struct WithdrawalLine<'line> {
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    request_id: &'line str,
+}
+
+// What the owner settles once the process exited.
+struct ProcessExitSettlement {
+    reading: tokio::task::JoinHandle<()>,
+    requests: ClaudeControlRequests,
+    input: ClaudeInputWriter,
+    end: watch::Sender<Option<ClaudeProcessEnd>>,
+    listener: Arc<dyn ClaudeProcessListener>,
 }
 
 impl ClaudeCodeProcess {
@@ -260,15 +299,18 @@ impl ClaudeCodeProcess {
             })?,
             spawn_sequence,
         };
-        let pinned = RUNS_COMMAND_WRAPPER.then(|| pin_child_process(identity.process_id)).and_then(|pinned| {
-            match pinned {
+        let pinned = RUNS_COMMAND_WRAPPER
+            .then(|| pin_child_process(identity.process_id))
+            .and_then(|pinned| match pinned {
                 Ok(process) => Some(process),
                 Err(error) => {
-                    tracing::warn!(%error, "the Claude Code process could not be pinned for its command channel");
+                    tracing::warn!(
+                        %error,
+                        "the Claude Code process could not be pinned for its command channel"
+                    );
                     None
                 }
-            }
-        });
+            });
         // Registered once it runs, so an export of a process that never started is never held.
         let export = turn_holds.as_ref().filter(|_| is_exporting).map(|holds| {
             holds.exports.register(
@@ -486,35 +528,6 @@ impl ClaudeProcessChannel for ClaudeCodeProcess {
     }
 }
 
-#[derive(Serialize)]
-struct ControlRequestLine<'line> {
-    #[serde(rename = "type")]
-    frame_type: &'static str,
-    request_id: &'line str,
-    request: &'line ClaudeControlRequest,
-}
-
-#[derive(Serialize)]
-struct ControlResponseLine<'line> {
-    #[serde(rename = "type")]
-    frame_type: &'static str,
-    response: ControlSuccess<'line>,
-}
-
-#[derive(Serialize)]
-struct ControlSuccess<'line> {
-    subtype: &'static str,
-    request_id: &'line str,
-    response: &'line RawValue,
-}
-
-#[derive(Serialize)]
-struct WithdrawalLine<'line> {
-    #[serde(rename = "type")]
-    frame_type: &'static str,
-    request_id: &'line str,
-}
-
 fn compose_withdrawal_line(request_id: &str) -> Vec<u8> {
     compose_line(&WithdrawalLine {
         frame_type: "control_cancel_request",
@@ -560,15 +573,6 @@ async fn wait_out_startup_deadline(mut running_hooks: watch::Receiver<usize>) {
             return;
         }
     }
-}
-
-// What the owner settles once the process exited.
-struct ProcessExitSettlement {
-    reading: tokio::task::JoinHandle<()>,
-    requests: ClaudeControlRequests,
-    input: ClaudeInputWriter,
-    end: watch::Sender<Option<ClaudeProcessEnd>>,
-    listener: Arc<dyn ClaudeProcessListener>,
 }
 
 // Owns the child: ends it as asked, a stop followed by a kill once the grace passes and a dropped

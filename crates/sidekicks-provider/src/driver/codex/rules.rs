@@ -11,11 +11,6 @@
 //! force are read by evaluating every rule file Codex loads, the system's and the person's own
 //! among them, as Codex's own loader evaluates them.
 
-mod evaluator;
-mod listing;
-mod protected_paths;
-mod removal;
-
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -49,6 +44,11 @@ use crate::port::repository_reader::RepositoryReader;
 use crate::project_rule_folders::RuleFileHolds;
 use crate::record_readers::is_digits;
 
+mod evaluator;
+mod listing;
+mod protected_paths;
+mod removal;
+
 /// The folder a project keeps its Codex settings in.
 pub(crate) const CODEX_PROJECT_SETTINGS_FOLDER: &str = ".codex";
 // In that folder and in every other folder Codex reads settings from, the folder of rule files and
@@ -79,6 +79,13 @@ const RULE_EVALUATION_WAIT_MARGIN: Duration = Duration::from_secs(1);
 // Held on a rule file the daemon edits across its read and write, so two edits never drop each
 // other's.
 static RULE_FILE_LOCK: LazyLock<KeyedLock<PathBuf>> = LazyLock::new(KeyedLock::new);
+
+/// The folder Codex keeps its system settings in on the running system.
+static SYSTEM_FOLDER: LazyLock<PathBuf> = LazyLock::new(|| {
+    DESCRIPTOR
+        .managed_settings_folder()
+        .expect("Codex names its system settings folder on every system")
+});
 
 /// Why a Codex rule could not be written, removed, listed or read.
 #[derive(Debug, thiserror::Error)]
@@ -245,6 +252,18 @@ pub(crate) struct CodexProjectRuleFiles {
     pub(crate) repositories: Arc<PortRegistration<Arc<dyn RepositoryReader>>>,
 }
 
+/// What [`write_codex_project_rule`] changed in the project's own rule file, which
+/// [`take_back_codex_project_rule`] puts back.
+pub(crate) enum CodexProjectRuleWrite {
+    /// The rule takes no line, so the file was left as it was.
+    Unchanged,
+    /// The file was written over `text_before`, its text until then, or made where that is `None`.
+    Written {
+        /// The file's text before the write, `None` where the write made the file.
+        text_before: Option<String>,
+    },
+}
+
 impl CodexProjectRuleFiles {
     /// Takes a revoked `rule` out of each rule file of `codex_home`, the session's, and of
     /// `project_folder` that makes it; a rule no file makes is already out of force. Fails as
@@ -281,51 +300,6 @@ impl CodexProjectRuleFiles {
     }
 }
 
-/// The folder Codex keeps its system settings in on the running system.
-static SYSTEM_FOLDER: LazyLock<PathBuf> = LazyLock::new(|| {
-    DESCRIPTOR
-        .managed_settings_folder()
-        .expect("Codex names its system settings folder on every system")
-});
-
-impl CodexProjectRules for CodexProjectRuleFiles {
-    fn write<'call>(
-        &'call self,
-        codex_home: &'call Path,
-        project_folder: &'call Path,
-        rule: &'call ProviderAskRule,
-        hold: &'call KeyHold<'static, PathBuf>,
-    ) -> BoxFuture<'call, Result<CodexProjectRuleWrite, CodexRulesError>> {
-        async move {
-            let repository = match self.repositories.port() {
-                Some(repositories) => repositories
-                    .read_repository(project_folder)
-                    .await
-                    .map_err(CodexRulesError::RepositoryUnreadable)?,
-                None => None,
-            };
-            let common_git_folder = repository.map(|reading| reading.common_git_folder);
-            write_codex_project_rule(
-                &self.sources(codex_home, project_folder),
-                common_git_folder.as_deref(),
-                rule,
-                hold,
-            )
-            .await
-        }
-        .boxed()
-    }
-
-    fn take_back<'call>(
-        &'call self,
-        project_folder: &'call Path,
-        change: &'call CodexProjectRuleWrite,
-        hold: &'call KeyHold<'static, PathBuf>,
-    ) -> BoxFuture<'call, Result<(), CodexRulesError>> {
-        take_back_codex_project_rule(project_folder, change, hold).boxed()
-    }
-}
-
 /// Holds the edit lock of the project's own rule file in each of `project_folders`, every file in
 /// one order, for a write into all of them and any take-back. Fails with `Read` where a file's
 /// location cannot be resolved.
@@ -338,18 +312,6 @@ pub(crate) async fn hold_codex_project_rule_files(
         files.push((project_folder.clone(), lock_key));
     }
     Ok(RuleFileHolds::acquire(&RULE_FILE_LOCK, files).await)
-}
-
-/// What [`write_codex_project_rule`] changed in the project's own rule file, which
-/// [`take_back_codex_project_rule`] puts back.
-pub(crate) enum CodexProjectRuleWrite {
-    /// The rule takes no line, so the file was left as it was.
-    Unchanged,
-    /// The file was written over `text_before`, its text until then, or made where that is `None`.
-    Written {
-        /// The file's text before the write, `None` where the write made the file.
-        text_before: Option<String>,
-    },
 }
 
 /// Writes `rule` into the project's own rule file, replacing a rule of the other sense over the
@@ -522,6 +484,44 @@ pub(crate) async fn read_codex_project_rules(
         }
     }
     Ok(rules)
+}
+
+impl CodexProjectRules for CodexProjectRuleFiles {
+    fn write<'call>(
+        &'call self,
+        codex_home: &'call Path,
+        project_folder: &'call Path,
+        rule: &'call ProviderAskRule,
+        hold: &'call KeyHold<'static, PathBuf>,
+    ) -> BoxFuture<'call, Result<CodexProjectRuleWrite, CodexRulesError>> {
+        async move {
+            let repository = match self.repositories.port() {
+                Some(repositories) => repositories
+                    .read_repository(project_folder)
+                    .await
+                    .map_err(CodexRulesError::RepositoryUnreadable)?,
+                None => None,
+            };
+            let common_git_folder = repository.map(|reading| reading.common_git_folder);
+            write_codex_project_rule(
+                &self.sources(codex_home, project_folder),
+                common_git_folder.as_deref(),
+                rule,
+                hold,
+            )
+            .await
+        }
+        .boxed()
+    }
+
+    fn take_back<'call>(
+        &'call self,
+        project_folder: &'call Path,
+        change: &'call CodexProjectRuleWrite,
+        hold: &'call KeyHold<'static, PathBuf>,
+    ) -> BoxFuture<'call, Result<(), CodexRulesError>> {
+        take_back_codex_project_rule(project_folder, change, hold).boxed()
+    }
 }
 
 // Every rule file Codex reads for the project's sessions that makes `wanted`, with the places of

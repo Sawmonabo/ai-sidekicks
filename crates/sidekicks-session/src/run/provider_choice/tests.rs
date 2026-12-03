@@ -60,221 +60,6 @@ use crate::run::inbound::RunInboundDispatch;
 use crate::run::inbound::tests::UnreadRunStates;
 use crate::run::state_change::{RunStateChange, RunWriteCompanions};
 
-/// A run waiting on its switch-or-credits choice, the engine that moves it and the resolver.
-struct Fixture {
-    database: TestDatabase,
-    engine: Arc<RunEngine>,
-    resolver: Arc<ProviderChoiceResolver>,
-    session_id: SessionId,
-    run_id: RunId,
-    log: TestLog,
-    _home: TempDir,
-}
-
-impl Fixture {
-    /// Answers the run's choice with `choice` from a device.
-    async fn answer(&self, choice: RunUsageCreditsChoice) -> Result<RunState, ProviderChoiceError> {
-        self.answer_run(self.run_id, choice).await
-    }
-
-    /// Answers the choice of `run_id` with `choice` from a device.
-    async fn answer_run(
-        &self,
-        run_id: RunId,
-        choice: RunUsageCreditsChoice,
-    ) -> Result<RunState, ProviderChoiceError> {
-        self.resolver
-            .resolve_usage_credits_choice(
-                &AgentRunUsageCreditsChoiceResolveRequest { run_id, choice },
-                ProviderChoiceAnswerOrigin {
-                    device_id: DeviceId::new("device".to_owned()).expect("a device id"),
-                },
-            )
-            .await
-            .map(|answered| answered.new_state)
-    }
-
-    /// Answers the run's `dialog` choice from a device: `retryFallback` or `consent`.
-    async fn answer_dialog(
-        &self,
-        dialog: ChoiceDialog,
-    ) -> Result<RunState, Box<ProviderChoiceError>> {
-        let answered = match dialog {
-            ChoiceDialog::Refusal => self
-                .resolver
-                .resolve_refusal_choice(
-                    &AgentRunRefusalChoiceResolveRequest {
-                        run_id: self.run_id,
-                        choice: RunRefusalChoice::RetryFallback,
-                    },
-                    ProviderChoiceAnswerOrigin {
-                        device_id: DeviceId::new("device".to_owned()).expect("a device id"),
-                    },
-                )
-                .await
-                .map(|answered| answered.new_state),
-            ChoiceDialog::UsageCredits => self.answer(RunUsageCreditsChoice::Consent).await,
-        };
-        answered.map_err(Box::new)
-    }
-
-    /// Ends the run on its provider process's exit.
-    async fn end_on_process_exit(&self) {
-        self.engine
-            .end_turn_on_process_exit(
-                self.run_id,
-                ProviderProcessExit {
-                    provider: test_provider(),
-                    exit: Some(
-                        serde_json::from_value(
-                            json!({ "exitCode": 1, "outputTail": "the provider stopped" }),
-                        )
-                        .expect("the test's exit reads as one"),
-                    ),
-                },
-            )
-            .await
-            .expect("the run ends on its process's exit");
-    }
-
-    /// How many answers are held.
-    fn held_count(&self) -> usize {
-        self.engine.held_choice_answers().held_count()
-    }
-
-    /// Appends the provider's ask of the retry-or-edit choice on the run.
-    async fn ask_refusal_choice(&self) {
-        let requested: SessionEvent = serde_json::from_value(json!({
-            "type": "agent.run.refusalChoice.requested",
-            "payload": {
-                "sessionId": self.session_id,
-                "runId": self.run_id,
-                "refusedModel": "a model",
-                "fallbackModel": "another model",
-            },
-        }))
-        .expect("the test writes a refusal choice's request");
-        append(&self.engine, self.session_id, &requested).await;
-    }
-
-    /// The `choice` of each `resolved_type` settlement in the log, oldest first.
-    fn settlement_choices(&self, resolved_type: SessionEventType) -> Vec<String> {
-        self.database
-            .reader()
-            .prepare(
-                "SELECT json_extract(payload, '$.choice') FROM session_events
-                  WHERE session_id = ?1 AND type = ?2 ORDER BY sequence",
-            )
-            .expect("the test reads the log")
-            .query_map(
-                params![self.session_id.text().as_str(), resolved_type.as_str()],
-                |row| row.get(0),
-            )
-            .expect("the log reads")
-            .collect::<Result<_, _>>()
-            .expect("each settlement reads")
-    }
-
-    /// The run's state as stored.
-    fn state(&self) -> String {
-        stored_run_state(&self.database, &self.run_id).0
-    }
-
-    /// How many settlements of the choice the log holds.
-    fn settlements(&self) -> i64 {
-        self.database
-            .reader()
-            .query_row(
-                "SELECT count(*) FROM session_events WHERE session_id = ?1 AND type = ?2",
-                params![
-                    self.session_id.text().as_str(),
-                    SessionEventType::AgentRunUsageCreditsChoiceResolved.as_str()
-                ],
-                |row| row.get(0),
-            )
-            .expect("the test counts the settlements")
-    }
-}
-
-/// How the fixture's run stands before an answer.
-#[derive(Clone, Copy, Debug)]
-struct ChoiceRun {
-    /// Whether the run is bound to the table's first provider.
-    is_bound: bool,
-    /// Whether the run waits on input, rather than running.
-    is_waiting: bool,
-    /// Whether the provider asked the choice in the log.
-    is_asked: bool,
-}
-
-/// A bound run waiting on the choice the provider asked.
-const WAITING_ON_THE_CHOICE: ChoiceRun = ChoiceRun {
-    is_bound: true,
-    is_waiting: true,
-    is_asked: true,
-};
-
-async fn fixture(driver: MockProviderDriver, setup: ChoiceRun) -> Fixture {
-    let database = TestDatabase::new(schema_parts());
-    let log = open_log(&database, None).await;
-    let home = tempfile::tempdir().expect("the test makes a home folder");
-    let session_id: SessionId = test_session_id();
-    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    insert_run(&database, session_id, run_id, "running");
-    if setup.is_bound {
-        bind_run_to_first_provider(&database, run_id);
-    }
-    if setup.is_waiting {
-        database
-            .reader()
-            .execute(
-                "UPDATE runs SET state = 'waitingForInput' WHERE run_id = ?1",
-                [run_id.text().as_str()],
-            )
-            .expect("the test holds the run on its choice");
-    }
-    let requested = SessionEvent::AgentRunUsageCreditsChoiceRequested(
-        AgentRunUsageCreditsChoiceRequestedPayload {
-            session_id,
-            run_id,
-            model_name: FreeFormText::new("a model".to_owned()).expect("a model name"),
-            overages_enabled: false,
-            balance_cents: None,
-            currency: None,
-            fallback_model: None,
-        },
-    );
-    if setup.is_asked {
-        SessionEventAppender::new(Arc::clone(&log.service), SESSION_EVENT_VERSION.clone())
-            .append(
-                SessionEventDraft::of_session(session_id, &requested)
-                    .expect("the choice's request drafts"),
-                SessionEventLinkage::default(),
-            )
-            .await
-            .expect("the provider asks the choice");
-    }
-    let engine = test_engine(&database, Arc::clone(&log.service), home.path());
-    let resolver = Arc::new(ProviderChoiceResolver::new(
-        Arc::new(DatabaseReadPool::new(
-            database.path(),
-            PROVIDER_CHOICE_STATEMENT_CAPACITY,
-        )),
-        Arc::clone(&engine),
-        Arc::new(registry_of_first_provider(Arc::new(driver))),
-        Arc::clone(engine.held_choice_answers()),
-    ));
-    Fixture {
-        database,
-        engine,
-        resolver,
-        session_id,
-        run_id,
-        log,
-        _home: home,
-    }
-}
-
 /// What shows the provider took the answer that got no reply back.
 #[derive(Clone, Copy, Debug)]
 enum ProviderWord {
@@ -627,4 +412,219 @@ async fn a_persons_interrupt_on_the_refusal_choice_ends_the_run_refused(
         fixture.settlement_choices(SessionEventType::AgentRunUsageCreditsChoiceResolved),
         usage_credits_settlements
     );
+}
+
+/// A run waiting on its switch-or-credits choice, the engine that moves it and the resolver.
+struct Fixture {
+    database: TestDatabase,
+    engine: Arc<RunEngine>,
+    resolver: Arc<ProviderChoiceResolver>,
+    session_id: SessionId,
+    run_id: RunId,
+    log: TestLog,
+    _home: TempDir,
+}
+
+impl Fixture {
+    /// Answers the run's choice with `choice` from a device.
+    async fn answer(&self, choice: RunUsageCreditsChoice) -> Result<RunState, ProviderChoiceError> {
+        self.answer_run(self.run_id, choice).await
+    }
+
+    /// Answers the choice of `run_id` with `choice` from a device.
+    async fn answer_run(
+        &self,
+        run_id: RunId,
+        choice: RunUsageCreditsChoice,
+    ) -> Result<RunState, ProviderChoiceError> {
+        self.resolver
+            .resolve_usage_credits_choice(
+                &AgentRunUsageCreditsChoiceResolveRequest { run_id, choice },
+                ProviderChoiceAnswerOrigin {
+                    device_id: DeviceId::new("device".to_owned()).expect("a device id"),
+                },
+            )
+            .await
+            .map(|answered| answered.new_state)
+    }
+
+    /// Answers the run's `dialog` choice from a device: `retryFallback` or `consent`.
+    async fn answer_dialog(
+        &self,
+        dialog: ChoiceDialog,
+    ) -> Result<RunState, Box<ProviderChoiceError>> {
+        let answered = match dialog {
+            ChoiceDialog::Refusal => self
+                .resolver
+                .resolve_refusal_choice(
+                    &AgentRunRefusalChoiceResolveRequest {
+                        run_id: self.run_id,
+                        choice: RunRefusalChoice::RetryFallback,
+                    },
+                    ProviderChoiceAnswerOrigin {
+                        device_id: DeviceId::new("device".to_owned()).expect("a device id"),
+                    },
+                )
+                .await
+                .map(|answered| answered.new_state),
+            ChoiceDialog::UsageCredits => self.answer(RunUsageCreditsChoice::Consent).await,
+        };
+        answered.map_err(Box::new)
+    }
+
+    /// Ends the run on its provider process's exit.
+    async fn end_on_process_exit(&self) {
+        self.engine
+            .end_turn_on_process_exit(
+                self.run_id,
+                ProviderProcessExit {
+                    provider: test_provider(),
+                    exit: Some(
+                        serde_json::from_value(
+                            json!({ "exitCode": 1, "outputTail": "the provider stopped" }),
+                        )
+                        .expect("the test's exit reads as one"),
+                    ),
+                },
+            )
+            .await
+            .expect("the run ends on its process's exit");
+    }
+
+    /// How many answers are held.
+    fn held_count(&self) -> usize {
+        self.engine.held_choice_answers().held_count()
+    }
+
+    /// Appends the provider's ask of the retry-or-edit choice on the run.
+    async fn ask_refusal_choice(&self) {
+        let requested: SessionEvent = serde_json::from_value(json!({
+            "type": "agent.run.refusalChoice.requested",
+            "payload": {
+                "sessionId": self.session_id,
+                "runId": self.run_id,
+                "refusedModel": "a model",
+                "fallbackModel": "another model",
+            },
+        }))
+        .expect("the test writes a refusal choice's request");
+        append(&self.engine, self.session_id, &requested).await;
+    }
+
+    /// The `choice` of each `resolved_type` settlement in the log, oldest first.
+    fn settlement_choices(&self, resolved_type: SessionEventType) -> Vec<String> {
+        self.database
+            .reader()
+            .prepare(
+                "SELECT json_extract(payload, '$.choice') FROM session_events
+                  WHERE session_id = ?1 AND type = ?2 ORDER BY sequence",
+            )
+            .expect("the test reads the log")
+            .query_map(
+                params![self.session_id.text().as_str(), resolved_type.as_str()],
+                |row| row.get(0),
+            )
+            .expect("the log reads")
+            .collect::<Result<_, _>>()
+            .expect("each settlement reads")
+    }
+
+    /// The run's state as stored.
+    fn state(&self) -> String {
+        stored_run_state(&self.database, &self.run_id).0
+    }
+
+    /// How many settlements of the choice the log holds.
+    fn settlements(&self) -> i64 {
+        self.database
+            .reader()
+            .query_row(
+                "SELECT count(*) FROM session_events WHERE session_id = ?1 AND type = ?2",
+                params![
+                    self.session_id.text().as_str(),
+                    SessionEventType::AgentRunUsageCreditsChoiceResolved.as_str()
+                ],
+                |row| row.get(0),
+            )
+            .expect("the test counts the settlements")
+    }
+}
+
+/// How the fixture's run stands before an answer.
+#[derive(Clone, Copy, Debug)]
+struct ChoiceRun {
+    /// Whether the run is bound to the table's first provider.
+    is_bound: bool,
+    /// Whether the run waits on input, rather than running.
+    is_waiting: bool,
+    /// Whether the provider asked the choice in the log.
+    is_asked: bool,
+}
+
+/// A bound run waiting on the choice the provider asked.
+const WAITING_ON_THE_CHOICE: ChoiceRun = ChoiceRun {
+    is_bound: true,
+    is_waiting: true,
+    is_asked: true,
+};
+
+async fn fixture(driver: MockProviderDriver, setup: ChoiceRun) -> Fixture {
+    let database = TestDatabase::new(schema_parts());
+    let log = open_log(&database, None).await;
+    let home = tempfile::tempdir().expect("the test makes a home folder");
+    let session_id: SessionId = test_session_id();
+    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+    insert_run(&database, session_id, run_id, "running");
+    if setup.is_bound {
+        bind_run_to_first_provider(&database, run_id);
+    }
+    if setup.is_waiting {
+        database
+            .reader()
+            .execute(
+                "UPDATE runs SET state = 'waitingForInput' WHERE run_id = ?1",
+                [run_id.text().as_str()],
+            )
+            .expect("the test holds the run on its choice");
+    }
+    let requested = SessionEvent::AgentRunUsageCreditsChoiceRequested(
+        AgentRunUsageCreditsChoiceRequestedPayload {
+            session_id,
+            run_id,
+            model_name: FreeFormText::new("a model".to_owned()).expect("a model name"),
+            overages_enabled: false,
+            balance_cents: None,
+            currency: None,
+            fallback_model: None,
+        },
+    );
+    if setup.is_asked {
+        SessionEventAppender::new(Arc::clone(&log.service), SESSION_EVENT_VERSION.clone())
+            .append(
+                SessionEventDraft::of_session(session_id, &requested)
+                    .expect("the choice's request drafts"),
+                SessionEventLinkage::default(),
+            )
+            .await
+            .expect("the provider asks the choice");
+    }
+    let engine = test_engine(&database, Arc::clone(&log.service), home.path());
+    let resolver = Arc::new(ProviderChoiceResolver::new(
+        Arc::new(DatabaseReadPool::new(
+            database.path(),
+            PROVIDER_CHOICE_STATEMENT_CAPACITY,
+        )),
+        Arc::clone(&engine),
+        Arc::new(registry_of_first_provider(Arc::new(driver))),
+        Arc::clone(engine.held_choice_answers()),
+    ));
+    Fixture {
+        database,
+        engine,
+        resolver,
+        session_id,
+        run_id,
+        log,
+        _home: home,
+    }
 }

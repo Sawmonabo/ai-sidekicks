@@ -10,22 +10,6 @@ use sidekicks_contracts::session::id::SessionId;
 /// `jiff` `strftime` format.
 pub const PERSON_CLOCK_TIME_FORMAT: &str = "%-I:%M %p";
 
-/// The words for a name no session has, which the session tools and a driver's send hook both
-/// answer with.
-pub fn no_session_named(name: &str) -> String {
-    format!("No session named \"{name}\". Call session_list to see the sessions.")
-}
-
-/// The words a message to another session is refused with when the daemon could not read whether
-/// that session can take messages, `cause` saying why, which the session tools and a driver's
-/// send hook both answer with.
-pub fn target_unread_reason(cause: &str) -> String {
-    format!(
-        "Not sent: the daemon could not read whether this agent can take messages, because \
-         {cause}. Continue with what you can, or tell the person."
-    )
-}
-
 /// A text the daemon delivers into a session: another session's message, the wake-up of a wait,
 /// or a reminder coming due.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,6 +141,22 @@ pub struct AwaitedSession {
     pub cause: WaitCause,
     /// When the wait began.
     pub since: jiff::Timestamp,
+}
+
+/// The words for a name no session has, which the session tools and a driver's send hook both
+/// answer with.
+pub fn no_session_named(name: &str) -> String {
+    format!("No session named \"{name}\". Call session_list to see the sessions.")
+}
+
+/// The words a message to another session is refused with when the daemon could not read whether
+/// that session can take messages, `cause` saying why, which the session tools and a driver's
+/// send hook both answer with.
+pub fn target_unread_reason(cause: &str) -> String {
+    format!(
+        "Not sent: the daemon could not read whether this agent can take messages, because \
+         {cause}. Continue with what you can, or tell the person."
+    )
 }
 
 /// The line a wait called with no sessions answers at `now`, the one composer of it every

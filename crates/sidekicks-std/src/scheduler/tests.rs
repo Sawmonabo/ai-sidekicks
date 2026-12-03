@@ -29,25 +29,6 @@ const RUN_BOUND: Duration = Duration::from_secs(5);
 // A stop's deadline no test's task comes near.
 const STOP_BOUND: Duration = Duration::from_secs(60);
 
-// A job that reports its first run on `ran` and counts every run in `run_count`.
-fn reporting_job(
-    ran: oneshot::Sender<()>,
-    run_count: &Arc<AtomicUsize>,
-) -> impl FnMut(CancellationToken) -> BoxFuture<'static, ScheduledJobOutcome> + Send + 'static {
-    let run_count = Arc::clone(run_count);
-    let mut ran = Some(ran);
-    move |_| {
-        run_count.fetch_add(1, Ordering::Relaxed);
-        let ran = ran.take();
-        Box::pin(async move {
-            if let Some(ran) = ran {
-                ran.send(()).expect("the test waits for the run");
-            }
-            Ok(())
-        })
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn the_scheduler_waits_while_idle_and_runs_once_after_a_wall_clock_jump() {
     let wall_clock = Arc::new(TestWallClock::default());
@@ -382,36 +363,6 @@ async fn a_running_job_holds_no_timer() {
         .expect("the task ends");
 }
 
-async fn hold_job(scheduler: &Scheduler) -> (oneshot::Sender<()>, oneshot::Receiver<()>) {
-    let (started, held_started) = oneshot::channel();
-    let (release, released) = oneshot::channel();
-    let (finished, job_finished) = oneshot::channel();
-    let mut held = Some((started, released, finished));
-    let _held = scheduler
-        .schedule_job(
-            "held test job",
-            JobCondition::Always,
-            JobCadence::Delay(Duration::ZERO),
-            move |_token| {
-                let (started, released, finished) = held.take().expect("the job runs once");
-                Box::pin(async move {
-                    started.send(()).expect("the test waits for the start");
-                    released.await.expect("the test releases the job");
-                    finished
-                        .send(())
-                        .expect("the test waits for the job to finish");
-                    Ok(())
-                })
-            },
-        )
-        .expect("the job is scheduled");
-    tokio::time::timeout(RUN_BOUND, held_started)
-        .await
-        .expect("the held job starts")
-        .expect("the held job reports its start");
-    (release, job_finished)
-}
-
 #[tokio::test(start_paused = true)]
 async fn queued_and_released_jobs_wait_and_use_the_busy_count_when_taken() {
     let (busy, busy_count) = watch::channel(0);
@@ -687,4 +638,53 @@ async fn a_stop_aborts_a_timer_and_a_job_still_running_at_its_deadline() {
             .expect("the aborted run's work is dropped")
             .expect_err("the guard is dropped, never sent");
     }
+}
+
+// A job that reports its first run on `ran` and counts every run in `run_count`.
+fn reporting_job(
+    ran: oneshot::Sender<()>,
+    run_count: &Arc<AtomicUsize>,
+) -> impl FnMut(CancellationToken) -> BoxFuture<'static, ScheduledJobOutcome> + Send + 'static {
+    let run_count = Arc::clone(run_count);
+    let mut ran = Some(ran);
+    move |_| {
+        run_count.fetch_add(1, Ordering::Relaxed);
+        let ran = ran.take();
+        Box::pin(async move {
+            if let Some(ran) = ran {
+                ran.send(()).expect("the test waits for the run");
+            }
+            Ok(())
+        })
+    }
+}
+
+async fn hold_job(scheduler: &Scheduler) -> (oneshot::Sender<()>, oneshot::Receiver<()>) {
+    let (started, held_started) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let (finished, job_finished) = oneshot::channel();
+    let mut held = Some((started, released, finished));
+    let _held = scheduler
+        .schedule_job(
+            "held test job",
+            JobCondition::Always,
+            JobCadence::Delay(Duration::ZERO),
+            move |_token| {
+                let (started, released, finished) = held.take().expect("the job runs once");
+                Box::pin(async move {
+                    started.send(()).expect("the test waits for the start");
+                    released.await.expect("the test releases the job");
+                    finished
+                        .send(())
+                        .expect("the test waits for the job to finish");
+                    Ok(())
+                })
+            },
+        )
+        .expect("the job is scheduled");
+    tokio::time::timeout(RUN_BOUND, held_started)
+        .await
+        .expect("the held job starts")
+        .expect("the held job reports its start");
+    (release, job_finished)
 }

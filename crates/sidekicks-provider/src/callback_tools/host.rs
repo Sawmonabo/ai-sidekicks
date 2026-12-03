@@ -161,14 +161,6 @@ struct RegistryInstallation {
     provider: ProviderId,
 }
 
-impl PartialEq for CallbackToolRegistryToken {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for CallbackToolRegistryToken {}
-
 /// What one spawn asks of the host.
 #[derive(Clone, Debug)]
 pub struct CallbackToolSpawnRequest {
@@ -221,32 +213,6 @@ enum Refusal {
     UnknownTool,
     InvalidArguments,
     SupersededBinding,
-}
-
-impl Refusal {
-    const fn disposition(self) -> CallbackToolActivityDisposition {
-        match self {
-            Self::NoSeam => CallbackToolActivityDisposition::DeniedNoSeam,
-            Self::UnknownTool => CallbackToolActivityDisposition::FailedUnknownTool,
-            Self::InvalidArguments => CallbackToolActivityDisposition::FailedInvalidArguments,
-            Self::SupersededBinding => CallbackToolActivityDisposition::FailedSupersededBinding,
-        }
-    }
-
-    /// `denied` when nothing could adjudicate, since `failed` would blame the provider.
-    fn answer(self, detail: String) -> (DriverDiagnosticKind, CallbackToolResult) {
-        let error = Some(detail);
-        match self {
-            Self::NoSeam => (
-                DriverDiagnosticKind::CallbackToolSeamAbsent,
-                CallbackToolResult::Denied { error },
-            ),
-            Self::UnknownTool | Self::InvalidArguments | Self::SupersededBinding => (
-                DriverDiagnosticKind::CallbackToolInvocationRefused,
-                CallbackToolResult::Failed { error },
-            ),
-        }
-    }
 }
 
 /// The daemon's one callback-tool dispatcher for every provider, holding each session's registry.
@@ -618,6 +584,40 @@ impl CallbackToolHost {
             disposition_reason,
             details: call_details(record),
         });
+    }
+}
+
+impl PartialEq for CallbackToolRegistryToken {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for CallbackToolRegistryToken {}
+
+impl Refusal {
+    const fn disposition(self) -> CallbackToolActivityDisposition {
+        match self {
+            Self::NoSeam => CallbackToolActivityDisposition::DeniedNoSeam,
+            Self::UnknownTool => CallbackToolActivityDisposition::FailedUnknownTool,
+            Self::InvalidArguments => CallbackToolActivityDisposition::FailedInvalidArguments,
+            Self::SupersededBinding => CallbackToolActivityDisposition::FailedSupersededBinding,
+        }
+    }
+
+    /// `denied` when nothing could adjudicate, since `failed` would blame the provider.
+    fn answer(self, detail: String) -> (DriverDiagnosticKind, CallbackToolResult) {
+        let error = Some(detail);
+        match self {
+            Self::NoSeam => (
+                DriverDiagnosticKind::CallbackToolSeamAbsent,
+                CallbackToolResult::Denied { error },
+            ),
+            Self::UnknownTool | Self::InvalidArguments | Self::SupersededBinding => (
+                DriverDiagnosticKind::CallbackToolInvocationRefused,
+                CallbackToolResult::Failed { error },
+            ),
+        }
     }
 }
 

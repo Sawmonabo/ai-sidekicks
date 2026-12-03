@@ -2,10 +2,6 @@
 //! `resume`, the settle of the calls each session held in the background in `held_calls`, and the
 //! settle of the sessions the person's Stop left in the stop intent in `stop_intent`.
 
-mod held_calls;
-mod resume;
-mod stop_intent;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,16 +29,9 @@ use crate::session_write_refusal::{refuse_call_naming_session, refuse_session_ev
 use crate::status::RecoveryStatusTracker;
 use crate::test_pass::{PassFixture, insert_runs};
 
-// The folders the store's files were copied aside into.
-fn aside_copies(data_folder: &Path) -> Vec<PathBuf> {
-    fs::read_dir(data_folder.join("damaged"))
-        .map(|entries| {
-            entries
-                .map(|entry| entry.expect("a copy's entry reads").path())
-                .collect()
-        })
-        .unwrap_or_default()
-}
+mod held_calls;
+mod resume;
+mod stop_intent;
 
 // One session holds two runs the restart left: one running with a pending ask and a faster-model
 // retry sent and one not, and one ended with an open turn a token limit's accepted row cuts, a
@@ -495,36 +484,6 @@ async fn a_start_cancels_the_wait_cards_of_a_gone_workflow_run() {
     );
 }
 
-// `session_id`'s `session.created`, naming `parent` when it is a fork.
-fn session_created(session_id: SessionId, parent: Option<SessionId>) -> Value {
-    let mut created = json!({
-        "type": "session.created",
-        "payload": {
-            "sessionId": session_id,
-            "shape": "chat",
-            "mainAgent": {
-                "agentId": mint_uuid_v7().to_string(),
-                "name": "lead",
-                "binding": {
-                    "providerName": "test-provider",
-                    "modelId": "test-model",
-                    "providerAccountId": null,
-                    "effort": null,
-                },
-                "ancestry": [],
-                "createdAt": "2026-11-08T09:00:00.000Z",
-            },
-        },
-    });
-    if let Some(parent) = parent {
-        created["payload"]["parent"] = json!({
-            "sessionId": parent,
-            "anchorCursor": encode_event_cursor(0).expect("the first position is a cursor"),
-        });
-    }
-    created
-}
-
 // A parent and its fork whose directory rows a fresh file lost, both left stale, the fork logged
 // first: the start rebuilds the parent's row before the fork's, which names a parent only while
 // the parent's row exists, so the fork still names its parent. Killed by the listing's order
@@ -568,4 +527,45 @@ async fn a_rebuilt_fork_still_names_its_rebuilt_parent() {
         )
         .expect("the fork's row is rebuilt");
     assert_eq!(named.as_deref(), Some(parent.text().as_str()));
+}
+
+// The folders the store's files were copied aside into.
+fn aside_copies(data_folder: &Path) -> Vec<PathBuf> {
+    fs::read_dir(data_folder.join("damaged"))
+        .map(|entries| {
+            entries
+                .map(|entry| entry.expect("a copy's entry reads").path())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// `session_id`'s `session.created`, naming `parent` when it is a fork.
+fn session_created(session_id: SessionId, parent: Option<SessionId>) -> Value {
+    let mut created = json!({
+        "type": "session.created",
+        "payload": {
+            "sessionId": session_id,
+            "shape": "chat",
+            "mainAgent": {
+                "agentId": mint_uuid_v7().to_string(),
+                "name": "lead",
+                "binding": {
+                    "providerName": "test-provider",
+                    "modelId": "test-model",
+                    "providerAccountId": null,
+                    "effort": null,
+                },
+                "ancestry": [],
+                "createdAt": "2026-11-08T09:00:00.000Z",
+            },
+        },
+    });
+    if let Some(parent) = parent {
+        created["payload"]["parent"] = json!({
+            "sessionId": parent,
+            "anchorCursor": encode_event_cursor(0).expect("the first position is a cursor"),
+        });
+    }
+    created
 }

@@ -2,12 +2,6 @@
 //! remembers of them, the seat that keeps a command of one running, and, as an agent's message
 //! reaches one, whether its terminal can still be reached and the exchange itself.
 
-pub(crate) mod conversations;
-pub(super) mod exchanges;
-pub(super) mod seat;
-#[cfg(test)]
-mod tests;
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,6 +28,10 @@ use crate::driver::session_messages::{
 use crate::port::session_message_reading_publisher::{
     SessionMessageReading, SessionMessageReadingPublisher,
 };
+
+pub(crate) mod conversations;
+pub(super) mod exchanges;
+pub(super) mod seat;
 
 /// How long a terminal joined to the service tries to reconnect once the service is away, Codex's
 /// own window; past it the terminal never rejoins, even when the service comes back.
@@ -66,6 +64,42 @@ pub(crate) enum CodexTerminalExchangeError {
 
 /// Where the readings of one message to a terminal session go.
 type TerminalReadings = Arc<PortRegistration<Arc<dyn SessionMessageReadingPublisher>>>;
+
+// What became of a turn whose end is read again.
+enum TurnEndReread {
+    // The turn ended, or Codex refused the read in its own words.
+    Ended(CodexTerminalTurnEnd),
+    // The home's service was shut down with the daemon, which may keep it running.
+    ShutDown,
+    // The home's service is down and nothing brings it back: its restarts are spent, it was
+    // switched off, or its ordinary start failed.
+    DownForGood,
+}
+
+// How a round of reads on the home's service ended without the turn's end.
+#[derive(Clone, Copy)]
+enum RoundEnd {
+    // The service, one the daemon only joined, was reported answering nothing: the report count.
+    Reported(u64),
+    // A read's deadline passed on a service the daemon only joined.
+    TimedOut,
+    // Every read of the round failed.
+    Failed,
+    // The service's own connection is gone, which its next state follows.
+    ConnectionGone,
+}
+
+// What a wait tries again on its folder's shared retry, where no event may follow a turn already
+// stored.
+#[derive(Clone, Copy)]
+enum TurnEndRetry {
+    // The daemon's own service could not read the stored turn: its read is tried again, after one
+    // more read on the home's service where that service last answered overloaded.
+    OwnRead { is_home_overloaded: bool },
+    // A joined service that stays up reported answering nothing, and the stored turn still runs:
+    // the report is made again, which every wait on the folder reads on one service.
+    Report,
+}
 
 impl CodexServiceRegistry {
     /// Delivers `delivery`, another session's message, into `thread_id`, a conversation a person
@@ -250,42 +284,6 @@ async fn publish_turn_end(
         }
     };
     publish_terminal_reading(&readings, reading);
-}
-
-// What became of a turn whose end is read again.
-enum TurnEndReread {
-    // The turn ended, or Codex refused the read in its own words.
-    Ended(CodexTerminalTurnEnd),
-    // The home's service was shut down with the daemon, which may keep it running.
-    ShutDown,
-    // The home's service is down and nothing brings it back: its restarts are spent, it was
-    // switched off, or its ordinary start failed.
-    DownForGood,
-}
-
-// How a round of reads on the home's service ended without the turn's end.
-#[derive(Clone, Copy)]
-enum RoundEnd {
-    // The service, one the daemon only joined, was reported answering nothing: the report count.
-    Reported(u64),
-    // A read's deadline passed on a service the daemon only joined.
-    TimedOut,
-    // Every read of the round failed.
-    Failed,
-    // The service's own connection is gone, which its next state follows.
-    ConnectionGone,
-}
-
-// What a wait tries again on its folder's shared retry, where no event may follow a turn already
-// stored.
-#[derive(Clone, Copy)]
-enum TurnEndRetry {
-    // The daemon's own service could not read the stored turn: its read is tried again, after one
-    // more read on the home's service where that service last answered overloaded.
-    OwnRead { is_home_overloaded: bool },
-    // A joined service that stays up reported answering nothing, and the stored turn still runs:
-    // the report is made again, which every wait on the folder reads on one service.
-    Report,
 }
 
 // The end of the turn `turn_id` of `thread_id`, read again after the seat's connection ended
@@ -579,3 +577,6 @@ async fn require_terminal_session(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

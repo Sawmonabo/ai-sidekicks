@@ -367,33 +367,6 @@ pub enum HelperStopReason {
     StopAll,
 }
 
-impl HelperStopReason {
-    /// The sentence the helper reads.
-    #[must_use]
-    pub fn sentence(&self) -> String {
-        match self {
-            Self::TokenLimit => {
-                "You have reached your token limit. Report what you completed and what remains."
-                    .to_owned()
-            }
-            Self::SetupRefused { refusal } if refusal.is_posture_rejection => format!(
-                "Stopped: this session's permission level cannot run right now, because {}. \
-                 Report what you did and stop.",
-                refusal.cause
-            ),
-            Self::SetupRefused { refusal } => format!(
-                "Stopped: the run could not be set up, because {}. Report what you did and stop.",
-                refusal.cause
-            ),
-            Self::StopAll => {
-                "Stopped: the person stopped this agent from the console. It will not \
-                 be resumed; stop now."
-                    .to_owned()
-            }
-        }
-    }
-}
-
 /// Params of a helper's stop: the helper whose own run stops alone while its lead goes on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HelperStopParams {
@@ -554,4 +527,31 @@ pub trait DaemonTurnBindingResolver: Send + Sync {
         &self,
         session_id: SessionId,
     ) -> BoxFuture<'_, Result<DaemonTurnAdmission, DaemonTurnBindingError>>;
+}
+
+impl HelperStopReason {
+    /// The sentence the helper reads.
+    #[must_use]
+    pub fn sentence(&self) -> String {
+        match self {
+            Self::TokenLimit => {
+                "You have reached your token limit. Report what you completed and what remains."
+                    .to_owned()
+            }
+            Self::SetupRefused { refusal } if refusal.is_posture_rejection => format!(
+                "Stopped: this session's permission level cannot run right now, because {}. \
+                 Report what you did and stop.",
+                refusal.cause
+            ),
+            Self::SetupRefused { refusal } => format!(
+                "Stopped: the run could not be set up, because {}. Report what you did and stop.",
+                refusal.cause
+            ),
+            Self::StopAll => {
+                "Stopped: the person stopped this agent from the console. It will not \
+                 be resumed; stop now."
+                    .to_owned()
+            }
+        }
+    }
 }

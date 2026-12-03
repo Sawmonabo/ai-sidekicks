@@ -19,22 +19,6 @@ use crate::command::channel::{DaemonRequest, PartyRecord};
 /// The name of the link git and ssh run as their askpass, which reaches this mode.
 pub const COMMAND_ASKPASS_PROGRAM_NAME: &str = "sidekicks-command-askpass";
 
-/// The command askpass's link in `program_link_folder`, the folder of the daemon's mode links.
-pub fn command_askpass_program_path(program_link_folder: &Path) -> PathBuf {
-    program_link_folder.join(format!("{COMMAND_ASKPASS_PROGRAM_NAME}{EXE_SUFFIX}"))
-}
-
-/// The variables that send a command's git and ssh prompts to the askpass at
-/// `askpass_program`, which raises them on the command's row.
-pub(crate) fn command_prompt_environment(askpass_program: &Path) -> [(&'static str, String); 3] {
-    let program = askpass_program.to_string_lossy().into_owned();
-    [
-        ("GIT_ASKPASS", program.clone()),
-        ("SSH_ASKPASS", program),
-        ("SSH_ASKPASS_REQUIRE", "force".to_owned()),
-    ]
-}
-
 /// Runs the askpass with this process's own arguments: 0 having printed the answer, 1 with nothing
 /// printed when no channel is named, the channel fails or the answer is the end of input.
 pub fn run_command_askpass() -> ExitCode {
@@ -61,6 +45,22 @@ pub fn run_command_askpass() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The command askpass's link in `program_link_folder`, the folder of the daemon's mode links.
+pub fn command_askpass_program_path(program_link_folder: &Path) -> PathBuf {
+    program_link_folder.join(format!("{COMMAND_ASKPASS_PROGRAM_NAME}{EXE_SUFFIX}"))
+}
+
+/// The variables that send a command's git and ssh prompts to the askpass at
+/// `askpass_program`, which raises them on the command's row.
+pub(crate) fn command_prompt_environment(askpass_program: &Path) -> [(&'static str, String); 3] {
+    let program = askpass_program.to_string_lossy().into_owned();
+    [
+        ("GIT_ASKPASS", program.clone()),
+        ("SSH_ASKPASS", program),
+        ("SSH_ASKPASS_REQUIRE", "force".to_owned()),
+    ]
 }
 
 /// Joins the channel, tells the daemon the prompt is open, and waits for its answer; `None` for

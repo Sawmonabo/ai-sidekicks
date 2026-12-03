@@ -16,6 +16,11 @@ use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt as _};
 #[derive(Debug)]
 pub struct UnixDomainStream(Compat<Async<AfUnixSocket>>);
 
+/// The connected socket `async-io` drives: `uds_windows`' stream, which reads and writes the
+/// socket and nothing else.
+#[derive(Debug)]
+struct AfUnixSocket(uds_windows::UnixStream);
+
 impl UnixDomainStream {
     /// The socket's raw handle, for a system call that reads the socket itself.
     pub(crate) fn as_raw_socket(&self) -> RawSocket {
@@ -61,11 +66,6 @@ impl AsyncWrite for UnixDomainStream {
         Pin::new(&mut self.0).poll_shutdown(context)
     }
 }
-
-/// The connected socket `async-io` drives: `uds_windows`' stream, which reads and writes the
-/// socket and nothing else.
-#[derive(Debug)]
-struct AfUnixSocket(uds_windows::UnixStream);
 
 impl AsSocket for AfUnixSocket {
     fn as_socket(&self) -> BorrowedSocket<'_> {

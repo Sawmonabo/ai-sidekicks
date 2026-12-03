@@ -59,6 +59,13 @@ pub struct ReminderDelay {
     minutes: u32,
 }
 
+/// The reminder set, at the time it comes due on the person's clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionRemindResult {
+    /// When the reminder comes due.
+    pub at: jiff::Zoned,
+}
+
 impl ReminderDelay {
     /// The delay in whole minutes, at least 1.
     pub fn minutes(self) -> u32 {
@@ -142,13 +149,6 @@ impl JsonSchema for ReminderDelay {
             "pattern": DELAY_PATTERN,
         })
     }
-}
-
-/// The reminder set, at the time it comes due on the person's clock.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionRemindResult {
-    /// When the reminder comes due.
-    pub at: jiff::Zoned,
 }
 
 impl fmt::Display for SessionRemindResult {

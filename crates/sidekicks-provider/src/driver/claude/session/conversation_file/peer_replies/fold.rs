@@ -16,60 +16,12 @@ use crate::driver::claude::session::conversation_file::{ContentBlock, Conversati
 use crate::lenient_json::{Lenient, LenientList, lenient_object, read_lenient};
 use crate::port::session_message_reading_publisher::SessionMessageReading;
 
-/// The transcript lines `chunk`, the transcript's next bytes handed to `lines`, completes; the
-/// bytes before `lowest_start` are skipped unread.
-pub(super) fn take_transcript_lines(
-    lines: &mut ConversationLines,
-    chunk: &[u8],
-    lowest_start: u64,
-) -> Vec<TranscriptLine> {
-    let mut read = Vec::new();
-    let _whole = lines.take::<PeerEntry>(chunk, lowest_start, |line| {
-        read.push(transcript_line(line));
-        ControlFlow::Continue(())
-    });
-    read
-}
-
 /// One transcript line as a reply wait reads it.
 pub(super) struct TranscriptLine {
     entry: PeerEntry,
     // The line's text, kept for a `user` record no peer started, to ask whether a person wrote it.
     prompt_text: Option<String>,
     starts_turn: OnceCell<bool>,
-}
-
-impl TranscriptLine {
-    // Whether the line starts a turn of its own: a `user` record a peer started, or a person's
-    // prompt.
-    fn starts_turn(&self) -> bool {
-        *self.starts_turn.get_or_init(|| {
-            self.entry.entry_type.as_deref() == Some("user")
-                && (self.entry.turn_origin.is_some()
-                    || self.prompt_text.as_deref().is_some_and(is_person_prompt))
-        })
-    }
-}
-
-// Whether `text` is a person's prompt, as the conversation's outline reads one.
-fn is_person_prompt(text: &str) -> bool {
-    let mut deserializer = serde_json::Deserializer::from_str(text);
-    ConversationEntry::read(&mut deserializer)
-        .ok()
-        .flatten()
-        .is_some_and(|entry| entry.is_person_prompt())
-}
-
-// The line as a reply wait reads it, its text kept for a `user` record no peer started.
-fn transcript_line(line: ConversationLine<'_, PeerEntry>) -> TranscriptLine {
-    let entry = line.entry;
-    let prompt_text = (entry.entry_type.as_deref() == Some("user") && entry.turn_origin.is_none())
-        .then(|| line.text.to_owned());
-    TranscriptLine {
-        entry,
-        prompt_text,
-        starts_turn: OnceCell::new(),
-    }
 }
 
 // The members of a transcript entry a reply wait reads, each read leniently.
@@ -139,6 +91,54 @@ enum TurnReading {
 struct Reply {
     message_id: Option<String>,
     text: String,
+}
+
+/// The transcript lines `chunk`, the transcript's next bytes handed to `lines`, completes; the
+/// bytes before `lowest_start` are skipped unread.
+pub(super) fn take_transcript_lines(
+    lines: &mut ConversationLines,
+    chunk: &[u8],
+    lowest_start: u64,
+) -> Vec<TranscriptLine> {
+    let mut read = Vec::new();
+    let _whole = lines.take::<PeerEntry>(chunk, lowest_start, |line| {
+        read.push(transcript_line(line));
+        ControlFlow::Continue(())
+    });
+    read
+}
+
+impl TranscriptLine {
+    // Whether the line starts a turn of its own: a `user` record a peer started, or a person's
+    // prompt.
+    fn starts_turn(&self) -> bool {
+        *self.starts_turn.get_or_init(|| {
+            self.entry.entry_type.as_deref() == Some("user")
+                && (self.entry.turn_origin.is_some()
+                    || self.prompt_text.as_deref().is_some_and(is_person_prompt))
+        })
+    }
+}
+
+// Whether `text` is a person's prompt, as the conversation's outline reads one.
+fn is_person_prompt(text: &str) -> bool {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    ConversationEntry::read(&mut deserializer)
+        .ok()
+        .flatten()
+        .is_some_and(|entry| entry.is_person_prompt())
+}
+
+// The line as a reply wait reads it, its text kept for a `user` record no peer started.
+fn transcript_line(line: ConversationLine<'_, PeerEntry>) -> TranscriptLine {
+    let entry = line.entry;
+    let prompt_text = (entry.entry_type.as_deref() == Some("user") && entry.turn_origin.is_none())
+        .then(|| line.text.to_owned());
+    TranscriptLine {
+        entry,
+        prompt_text,
+        starts_turn: OnceCell::new(),
+    }
 }
 
 impl AwaitedMessage {

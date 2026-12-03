@@ -385,49 +385,6 @@ args = ["--port", "4000"]  # spaced on purpose
 network_access = false
 "#;
 
-    fn server_name(name: &str) -> McpServerName {
-        McpServerName::new(name.to_owned()).expect("a server name")
-    }
-
-    fn github_members() -> CodexProjectServerEdit {
-        CodexProjectServerEdit::Set(vec![
-            ("command".to_owned(), Some(json!("npx"))),
-            (
-                "args".to_owned(),
-                Some(json!(["-y", "@modelcontextprotocol/server-github"])),
-            ),
-            ("env".to_owned(), Some(json!({ "LOG_LEVEL": "debug" }))),
-        ])
-    }
-
-    async fn edit(root: &Path, name: &str, edit: CodexProjectServerEdit) -> CodexProjectFileEdit {
-        CodexProjectFile::read(root)
-            .await
-            .expect("the config reads")
-            .edit_server(&server_name(name), edit)
-            .await
-            .expect("the edit applies")
-    }
-
-    fn config_path(root: &Path) -> PathBuf {
-        root.join(".codex").join("config.toml")
-    }
-
-    // `text` with the table headed `header`, its blank line before it included, cut out: the
-    // table's lines run to the blank line that opens what follows it.
-    fn without_table(text: &str, header: &str) -> String {
-        let start = text
-            .find(&format!("\n{header}\n"))
-            .expect("the table is in the text");
-        let end = start
-            + 1
-            + text[start + 1..]
-                .find("\n\n")
-                .expect("a blank line follows the table")
-            + 1;
-        format!("{}{}", &text[..start], &text[end..])
-    }
-
     // An add and a remove keep every comment and byte outside the server's table, the file keeps
     // its permissions, and a name holding a dot stays one key. Killed by a whole-file rewrite
     // through a serde round trip, which drops the comments; by a write that takes a fixed mode or
@@ -519,5 +476,48 @@ network_access = false
             .map(|entry| entry.expect("an entry reads").file_name())
             .collect::<Vec<_>>();
         assert_eq!(entries, ["config.toml"]);
+    }
+
+    fn server_name(name: &str) -> McpServerName {
+        McpServerName::new(name.to_owned()).expect("a server name")
+    }
+
+    fn github_members() -> CodexProjectServerEdit {
+        CodexProjectServerEdit::Set(vec![
+            ("command".to_owned(), Some(json!("npx"))),
+            (
+                "args".to_owned(),
+                Some(json!(["-y", "@modelcontextprotocol/server-github"])),
+            ),
+            ("env".to_owned(), Some(json!({ "LOG_LEVEL": "debug" }))),
+        ])
+    }
+
+    async fn edit(root: &Path, name: &str, edit: CodexProjectServerEdit) -> CodexProjectFileEdit {
+        CodexProjectFile::read(root)
+            .await
+            .expect("the config reads")
+            .edit_server(&server_name(name), edit)
+            .await
+            .expect("the edit applies")
+    }
+
+    fn config_path(root: &Path) -> PathBuf {
+        root.join(".codex").join("config.toml")
+    }
+
+    // `text` with the table headed `header`, its blank line before it included, cut out: the
+    // table's lines run to the blank line that opens what follows it.
+    fn without_table(text: &str, header: &str) -> String {
+        let start = text
+            .find(&format!("\n{header}\n"))
+            .expect("the table is in the text");
+        let end = start
+            + 1
+            + text[start + 1..]
+                .find("\n\n")
+                .expect("a blank line follows the table")
+            + 1;
+        format!("{}{}", &text[..start], &text[end..])
     }
 }

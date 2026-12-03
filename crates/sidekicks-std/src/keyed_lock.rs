@@ -13,9 +13,6 @@
 //! - Work that must land whole, or not at all, runs held in a task of its own (`run_held`), which
 //!   keeps the key until the work ends even after its caller stops waiting.
 
-mod handles;
-pub mod read_write;
-
 use std::hash::Hash;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -26,6 +23,9 @@ use tokio::task::JoinError;
 
 use crate::keyed_lock::handles::{KeyHandle, KeyHandles};
 
+mod handles;
+pub mod read_write;
+
 /// A per-key, first-come-first-served lock held across awaits; see the module doc.
 pub struct KeyedLock<Key> {
     canonical_key: fn(Key) -> Key,
@@ -33,10 +33,31 @@ pub struct KeyedLock<Key> {
     queues: KeyHandles<Key, tokio::sync::Mutex<()>>,
 }
 
-impl<Key: Eq + Hash + Clone> Default for KeyedLock<Key> {
-    fn default() -> Self {
-        Self::new()
-    }
+/// One caller's hold on one key of a [`KeyedLock`], from its wait to its release: dropping it ends
+/// the hold, wakes the next waiter and removes the key's queue once no one else holds or waits on
+/// it. Code that runs on the holder's key takes it by reference.
+pub struct KeyHold<'lock, Key: Eq + Hash + Clone> {
+    // Declared before `handle`, so the guard drops first.
+    guard: Option<OwnedMutexGuard<()>>,
+    handle: KeyHandle<'lock, Key, tokio::sync::Mutex<()>>,
+}
+
+/// A caller's place in a key's line, taken by [`KeyedLock::try_acquire`] behind every caller that
+/// asked first: awaiting it answers the hold once those ahead release the key, and dropping it
+/// gives up the place.
+pub struct KeyWait<'lock, Key: Eq + Hash + Clone>(
+    Pin<Box<dyn Future<Output = KeyHold<'lock, Key>> + Send + 'lock>>,
+);
+
+/// How work run under [`KeyedLock::run_held`] ended without answering.
+#[derive(Debug, thiserror::Error)]
+pub enum HeldWorkEnd {
+    /// The work was skipped, since its caller stopped waiting before the key was held.
+    #[error("the held work was skipped once its caller stopped waiting")]
+    Unanswered,
+    /// The task that ran the work ended before the work finished.
+    #[error("the held work ended before it finished")]
+    Interrupted(#[source] JoinError),
 }
 
 impl<Key: Eq + Hash + Clone> KeyedLock<Key> {
@@ -164,26 +185,6 @@ impl<Key: Eq + Hash + Clone> KeyedLock<Key> {
     }
 }
 
-/// How work run under [`KeyedLock::run_held`] ended without answering.
-#[derive(Debug, thiserror::Error)]
-pub enum HeldWorkEnd {
-    /// The work was skipped, since its caller stopped waiting before the key was held.
-    #[error("the held work was skipped once its caller stopped waiting")]
-    Unanswered,
-    /// The task that ran the work ended before the work finished.
-    #[error("the held work ended before it finished")]
-    Interrupted(#[source] JoinError),
-}
-
-/// One caller's hold on one key of a [`KeyedLock`], from its wait to its release: dropping it ends
-/// the hold, wakes the next waiter and removes the key's queue once no one else holds or waits on
-/// it. Code that runs on the holder's key takes it by reference.
-pub struct KeyHold<'lock, Key: Eq + Hash + Clone> {
-    // Declared before `handle`, so the guard drops first.
-    guard: Option<OwnedMutexGuard<()>>,
-    handle: KeyHandle<'lock, Key, tokio::sync::Mutex<()>>,
-}
-
 impl<Key: Eq + Hash + Clone> KeyHold<'_, Key> {
     /// The key held, in its canonical spelling.
     pub fn key(&self) -> &Key {
@@ -191,12 +192,11 @@ impl<Key: Eq + Hash + Clone> KeyHold<'_, Key> {
     }
 }
 
-/// A caller's place in a key's line, taken by [`KeyedLock::try_acquire`] behind every caller that
-/// asked first: awaiting it answers the hold once those ahead release the key, and dropping it
-/// gives up the place.
-pub struct KeyWait<'lock, Key: Eq + Hash + Clone>(
-    Pin<Box<dyn Future<Output = KeyHold<'lock, Key>> + Send + 'lock>>,
-);
+impl<Key: Eq + Hash + Clone> Default for KeyedLock<Key> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl<'lock, Key: Eq + Hash + Clone> Future for KeyWait<'lock, Key> {
     type Output = KeyHold<'lock, Key>;

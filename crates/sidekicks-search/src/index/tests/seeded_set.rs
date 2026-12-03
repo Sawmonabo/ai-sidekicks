@@ -8,6 +8,16 @@ use crate::index::{IndexRow, IndexRowKind, IndexRowTag};
 
 use super::support::row;
 
+const SYLLABLES: [&str; 14] = [
+    "ka", "lo", "mi", "ne", "ru", "ta", "vo", "zi", "pe", "sa", "do", "fu", "gri", "ble",
+];
+const TAG_ROOTS: [&str; 10] = [
+    "billing", "auth", "infra", "docs", "perf", "ui", "api", "release", "bugs", "research",
+];
+const VOCABULARY: usize = 20_000;
+// Every session's last activity: 2026-10-06T12:00:00.000Z.
+const SEEDED_AT_MS: u64 = 1_791_288_000_000;
+
 /// How many of each thing the set holds.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SeededSetSize {
@@ -21,6 +31,15 @@ pub(super) struct SeededSetSize {
     pub(super) tags: usize,
 }
 
+/// What the set says besides its rows.
+pub(super) struct SeededDirectory {
+    /// Each group's key and its member sessions' keys in session id order.
+    pub(super) group_members: Vec<(u64, Vec<u64>)>,
+}
+
+// mulberry32: integer arithmetic only, so a seed always draws the same sequence.
+struct Mulberry(u32);
+
 #[cfg(feature = "measurements")]
 impl SeededSetSize {
     /// The endurance tier's sizes at `scale`: scale 1 is 10,000 sessions and 1M messages, and
@@ -33,69 +52,6 @@ impl SeededSetSize {
             tags: 30_000 * scale,
         }
     }
-}
-
-/// What the set says besides its rows.
-pub(super) struct SeededDirectory {
-    /// Each group's key and its member sessions' keys in session id order.
-    pub(super) group_members: Vec<(u64, Vec<u64>)>,
-}
-
-// mulberry32: integer arithmetic only, so a seed always draws the same sequence.
-struct Mulberry(u32);
-
-impl Mulberry {
-    fn next(&mut self) -> f64 {
-        self.0 = self.0.wrapping_add(0x6d2b_79f5);
-        let seed = self.0;
-        let mut mixed = (seed ^ (seed >> 15)).wrapping_mul(1 | seed);
-        mixed = (mixed.wrapping_add((mixed ^ (mixed >> 7)).wrapping_mul(0x3d | mixed))) ^ mixed;
-        f64::from(mixed ^ (mixed >> 14)) / 4_294_967_296.0
-    }
-
-    #[expect(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a count far below 2^52 scaled by a draw in [0, 1) is a whole index below it"
-    )]
-    fn pick(&mut self, count: usize) -> usize {
-        (self.next() * count as f64).floor() as usize
-    }
-
-    // A word index on a Zipf curve over the vocabulary, the common words drawn most.
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "the draw is floored and capped within the vocabulary"
-    )]
-    fn zipf(&mut self) -> usize {
-        let vocabulary = u32::try_from(VOCABULARY).expect("the vocabulary is 20,000 words");
-        ((self.next() * f64::from(vocabulary).ln()).exp() - 1.0)
-            .floor()
-            .min(19_999.0) as usize
-    }
-}
-
-const SYLLABLES: [&str; 14] = [
-    "ka", "lo", "mi", "ne", "ru", "ta", "vo", "zi", "pe", "sa", "do", "fu", "gri", "ble",
-];
-const TAG_ROOTS: [&str; 10] = [
-    "billing", "auth", "infra", "docs", "perf", "ui", "api", "release", "bugs", "research",
-];
-const VOCABULARY: usize = 20_000;
-// Every session's last activity: 2026-10-06T12:00:00.000Z.
-const SEEDED_AT_MS: u64 = 1_791_288_000_000;
-
-/// The set's word at `index` of its 20,000; low indexes are the common words.
-pub(super) fn word_at(index: usize) -> String {
-    let mut remaining = index + 1;
-    let mut word = String::new();
-    while remaining > 0 {
-        word.push_str(SYLLABLES[remaining % 14]);
-        remaining /= 14;
-    }
-    word
 }
 
 /// Hands every row of the set to `emit` in order (groups, titles, tags, then messages) and returns
@@ -172,5 +128,49 @@ pub(super) fn generate(size: SeededSetSize, mut emit: impl FnMut(IndexRow)) -> S
     }
     SeededDirectory {
         group_members: members.into_iter().collect(),
+    }
+}
+
+/// The set's word at `index` of its 20,000; low indexes are the common words.
+pub(super) fn word_at(index: usize) -> String {
+    let mut remaining = index + 1;
+    let mut word = String::new();
+    while remaining > 0 {
+        word.push_str(SYLLABLES[remaining % 14]);
+        remaining /= 14;
+    }
+    word
+}
+
+impl Mulberry {
+    fn next(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x6d2b_79f5);
+        let seed = self.0;
+        let mut mixed = (seed ^ (seed >> 15)).wrapping_mul(1 | seed);
+        mixed = (mixed.wrapping_add((mixed ^ (mixed >> 7)).wrapping_mul(0x3d | mixed))) ^ mixed;
+        f64::from(mixed ^ (mixed >> 14)) / 4_294_967_296.0
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a count far below 2^52 scaled by a draw in [0, 1) is a whole index below it"
+    )]
+    fn pick(&mut self, count: usize) -> usize {
+        (self.next() * count as f64).floor() as usize
+    }
+
+    // A word index on a Zipf curve over the vocabulary, the common words drawn most.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the draw is floored and capped within the vocabulary"
+    )]
+    fn zipf(&mut self) -> usize {
+        let vocabulary = u32::try_from(VOCABULARY).expect("the vocabulary is 20,000 words");
+        ((self.next() * f64::from(vocabulary).ln()).exp() - 1.0)
+            .floor()
+            .min(19_999.0) as usize
     }
 }

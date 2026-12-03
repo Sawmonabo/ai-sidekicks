@@ -30,9 +30,6 @@ use crate::driver::schema::printed_version_bound;
 /// The longest latest-version marker `ETag` a reading keeps, in code points.
 pub const MARKER_ETAG_MAX_LEN: usize = 1024;
 
-/// A latest-version marker's `ETag`, as sent: not blank, no NUL, within [`MARKER_ETAG_MAX_LEN`].
-pub type MarkerEtag = FreeFormText<MARKER_ETAG_MAX_LEN>;
-
 // A check's result replaces the last one's and keeps the marker's answer.
 const UPSERT_CHECK_SQL: &str = "
   INSERT INTO provider_place_readings (
@@ -77,67 +74,8 @@ const SELECT_READING_SQL: &str = "
     FROM provider_place_readings
    WHERE provider_name = ?1 AND place = coalesce(?2, '')";
 
-/// The readings table, `provider_place_readings`, which the provider crate's schema registers
-/// beside the provider drivers' own part.
-pub fn schema_part() -> SchemaPart {
-    SchemaPart::new("provider_place_readings", readings_schema_sql())
-}
-
-fn readings_schema_sql() -> String {
-    let states = sql_list_of_every::<ProviderInstallationState>();
-    let installed: &str = ProviderInstallationState::Installed.into();
-    let raw_version_bound = printed_version_bound("raw_version");
-    let parsed_version_bound = printed_version_bound("parsed_version");
-    let latest_version_bound = printed_version_bound("latest_version");
-    let marker_build_bound = printed_version_bound("marker_build");
-    format!(
-        "
--- ---------------------------------------------------------------------------
--- Provider place readings: one row per provider per place.
--- ---------------------------------------------------------------------------
--- The versions are provider-printed text, bounded as the wire bounds a printed version; the
--- marker's `ETag` is bounded as the marker check keeps it.
-CREATE TABLE provider_place_readings (
-  provider_name        TEXT NOT NULL,            -- the provider's open id
-  -- The place as its wire JSON (`\"windows\"` or `{{\"distro\":…}}`); '' on a computer with one
-  -- place, so the key never holds NULL.
-  place                TEXT NOT NULL DEFAULT '',
-  -- The tag of what the last check found.
-  installation_state   TEXT NOT NULL CHECK(installation_state IN ({states})),
-  -- The three versions, NULL unless installed.
-  raw_version          TEXT CHECK(raw_version IS NULL OR ({raw_version_bound})),
-  parsed_version       TEXT CHECK(parsed_version IS NULL OR ({parsed_version_bound})),
-  latest_version       TEXT CHECK(latest_version IS NULL OR ({latest_version_bound})),
-  -- The command's real path and the file it resolves to, NULL unless installed. The identity is
-  -- its `<volume>:<file>` text, since the file id is 128 bits, past an INTEGER.
-  resolved_path        TEXT,
-  identity             TEXT,
-  size                 INTEGER CHECK(size IS NULL OR size >= 0),
-  -- The file's modification time as whole seconds since the Unix epoch and the nanoseconds past
-  -- them, so a fresh read compares exactly.
-  modified_second      INTEGER,
-  modified_nanosecond  INTEGER CHECK(modified_nanosecond IS NULL
-                         OR modified_nanosecond BETWEEN -999999999 AND 999999999),
-  checked_at           TEXT NOT NULL,
-  -- The latest-version marker's last `ETag` and the build it named, NULL until it answered once.
-  marker_etag          TEXT CHECK(marker_etag IS NULL OR (length(marker_etag) > 0
-                         AND length(marker_etag) <= {MARKER_ETAG_MAX_LEN}
-                         AND instr(marker_etag, char(0)) = 0)),
-  marker_build         TEXT CHECK(marker_build IS NULL OR ({marker_build_bound})),
-  PRIMARY KEY (provider_name, place),
-  CHECK ((installation_state = '{installed}') = (raw_version IS NOT NULL)),
-  CHECK (installation_state = '{installed}'
-     OR (parsed_version IS NULL AND latest_version IS NULL)),
-  CHECK ((installation_state = '{installed}') = (resolved_path IS NOT NULL)),
-  CHECK ((resolved_path IS NULL) = (identity IS NULL)
-     AND (resolved_path IS NULL) = (size IS NULL)
-     AND (resolved_path IS NULL) = (modified_second IS NULL)
-     AND (resolved_path IS NULL) = (modified_nanosecond IS NULL)),
-  CHECK ((marker_etag IS NULL) = (marker_build IS NULL))
-) STRICT;
-"
-    )
-}
+/// A latest-version marker's `ETag`, as sent: not blank, no NUL, within [`MARKER_ETAG_MAX_LEN`].
+pub type MarkerEtag = FreeFormText<MARKER_ETAG_MAX_LEN>;
 
 /// The file a provider's command resolves to, as the check read it: its real path, which entry it
 /// is, its size in bytes and its modification time.
@@ -186,6 +124,12 @@ struct InstallationColumns {
     raw_version: Option<String>,
     parsed_version: Option<String>,
     latest_version: Option<String>,
+}
+
+/// The readings table, `provider_place_readings`, which the provider crate's schema registers
+/// beside the provider drivers' own part.
+pub fn schema_part() -> SchemaPart {
+    SchemaPart::new("provider_place_readings", readings_schema_sql())
 }
 
 impl InstallationColumns {
@@ -332,6 +276,62 @@ pub fn read_place_reading(
             reading_of_row(provider, row)
         })
         .optional()
+}
+
+fn readings_schema_sql() -> String {
+    let states = sql_list_of_every::<ProviderInstallationState>();
+    let installed: &str = ProviderInstallationState::Installed.into();
+    let raw_version_bound = printed_version_bound("raw_version");
+    let parsed_version_bound = printed_version_bound("parsed_version");
+    let latest_version_bound = printed_version_bound("latest_version");
+    let marker_build_bound = printed_version_bound("marker_build");
+    format!(
+        "
+-- ---------------------------------------------------------------------------
+-- Provider place readings: one row per provider per place.
+-- ---------------------------------------------------------------------------
+-- The versions are provider-printed text, bounded as the wire bounds a printed version; the
+-- marker's `ETag` is bounded as the marker check keeps it.
+CREATE TABLE provider_place_readings (
+  provider_name        TEXT NOT NULL,            -- the provider's open id
+  -- The place as its wire JSON (`\"windows\"` or `{{\"distro\":…}}`); '' on a computer with one
+  -- place, so the key never holds NULL.
+  place                TEXT NOT NULL DEFAULT '',
+  -- The tag of what the last check found.
+  installation_state   TEXT NOT NULL CHECK(installation_state IN ({states})),
+  -- The three versions, NULL unless installed.
+  raw_version          TEXT CHECK(raw_version IS NULL OR ({raw_version_bound})),
+  parsed_version       TEXT CHECK(parsed_version IS NULL OR ({parsed_version_bound})),
+  latest_version       TEXT CHECK(latest_version IS NULL OR ({latest_version_bound})),
+  -- The command's real path and the file it resolves to, NULL unless installed. The identity is
+  -- its `<volume>:<file>` text, since the file id is 128 bits, past an INTEGER.
+  resolved_path        TEXT,
+  identity             TEXT,
+  size                 INTEGER CHECK(size IS NULL OR size >= 0),
+  -- The file's modification time as whole seconds since the Unix epoch and the nanoseconds past
+  -- them, so a fresh read compares exactly.
+  modified_second      INTEGER,
+  modified_nanosecond  INTEGER CHECK(modified_nanosecond IS NULL
+                         OR modified_nanosecond BETWEEN -999999999 AND 999999999),
+  checked_at           TEXT NOT NULL,
+  -- The latest-version marker's last `ETag` and the build it named, NULL until it answered once.
+  marker_etag          TEXT CHECK(marker_etag IS NULL OR (length(marker_etag) > 0
+                         AND length(marker_etag) <= {MARKER_ETAG_MAX_LEN}
+                         AND instr(marker_etag, char(0)) = 0)),
+  marker_build         TEXT CHECK(marker_build IS NULL OR ({marker_build_bound})),
+  PRIMARY KEY (provider_name, place),
+  CHECK ((installation_state = '{installed}') = (raw_version IS NOT NULL)),
+  CHECK (installation_state = '{installed}'
+     OR (parsed_version IS NULL AND latest_version IS NULL)),
+  CHECK ((installation_state = '{installed}') = (resolved_path IS NOT NULL)),
+  CHECK ((resolved_path IS NULL) = (identity IS NULL)
+     AND (resolved_path IS NULL) = (size IS NULL)
+     AND (resolved_path IS NULL) = (modified_second IS NULL)
+     AND (resolved_path IS NULL) = (modified_nanosecond IS NULL)),
+  CHECK ((marker_etag IS NULL) = (marker_build IS NULL))
+) STRICT;
+"
+    )
 }
 
 // One row of `SELECT_READINGS_SQL`'s columns as the reading it stores.

@@ -33,6 +33,56 @@ struct CommandStatus {
     exit: Option<ExitStatus>,
 }
 
+/// Runs the provider's relayed command under the platform terminal and reports its actual end.
+pub(super) fn run_in_terminal(
+    process_arguments: &[OsString],
+    inner_program: fn() -> io::Result<PathBuf>,
+    arg0: Option<&OsStr>,
+    words: &[OsString],
+    records: &SharedRecords,
+    requests: Option<PartyRequests>,
+) -> ExitCode {
+    let channel = Arc::new(TerminalChannel {
+        records: Arc::clone(records),
+        requests: Mutex::new(requests),
+        command: Mutex::new(CommandStatus::default()),
+    });
+    let command = word_command(None, words);
+    let request = RelayedTerminalCommand {
+        command: &command,
+        argument_zero: arg0,
+        restart: Box::new(|| {
+            let program = inner_program()?;
+            let argument_zero = process_arguments.first().cloned().unwrap_or_default();
+            let mut arguments = vec![INNER_FLAG.to_owned()];
+            if let Some(arg0) = arg0 {
+                arguments.extend([ARG0_FLAG.to_owned(), arg0.to_string_lossy().into_owned()]);
+            }
+            arguments.push(WORDS_SEPARATOR.to_owned());
+            arguments.extend(words.iter().map(|word| word.to_string_lossy().into_owned()));
+            Ok(TerminalWrapperRestart {
+                program,
+                argument_zero,
+                arguments,
+            })
+        }),
+    };
+    match run_relayed_terminal(request, Arc::clone(&channel) as _) {
+        Ok(Some(status)) => end_as_command_ended(status),
+        Ok(None) => ExitCode::FAILURE,
+        Err(error) => {
+            let command = lock(&channel.command);
+            if !command.has_started {
+                return exec_failed(&error);
+            }
+            write_error_line(&format!(
+                "sidekicks-command-wrapper lost its command: {error}"
+            ));
+            command.exit.map_or(ExitCode::FAILURE, end_as_command_ended)
+        }
+    }
+}
+
 impl RelayedTerminalObserver for TerminalChannel {
     fn can_start(&self) -> bool {
         let mut requests = lock(&self.requests);
@@ -98,55 +148,5 @@ impl RelayedTerminalObserver for TerminalChannel {
 
     fn warn(&self, message: &str) {
         note(&self.records, message);
-    }
-}
-
-/// Runs the provider's relayed command under the platform terminal and reports its actual end.
-pub(super) fn run_in_terminal(
-    process_arguments: &[OsString],
-    inner_program: fn() -> io::Result<PathBuf>,
-    arg0: Option<&OsStr>,
-    words: &[OsString],
-    records: &SharedRecords,
-    requests: Option<PartyRequests>,
-) -> ExitCode {
-    let channel = Arc::new(TerminalChannel {
-        records: Arc::clone(records),
-        requests: Mutex::new(requests),
-        command: Mutex::new(CommandStatus::default()),
-    });
-    let command = word_command(None, words);
-    let request = RelayedTerminalCommand {
-        command: &command,
-        argument_zero: arg0,
-        restart: Box::new(|| {
-            let program = inner_program()?;
-            let argument_zero = process_arguments.first().cloned().unwrap_or_default();
-            let mut arguments = vec![INNER_FLAG.to_owned()];
-            if let Some(arg0) = arg0 {
-                arguments.extend([ARG0_FLAG.to_owned(), arg0.to_string_lossy().into_owned()]);
-            }
-            arguments.push(WORDS_SEPARATOR.to_owned());
-            arguments.extend(words.iter().map(|word| word.to_string_lossy().into_owned()));
-            Ok(TerminalWrapperRestart {
-                program,
-                argument_zero,
-                arguments,
-            })
-        }),
-    };
-    match run_relayed_terminal(request, Arc::clone(&channel) as _) {
-        Ok(Some(status)) => end_as_command_ended(status),
-        Ok(None) => ExitCode::FAILURE,
-        Err(error) => {
-            let command = lock(&channel.command);
-            if !command.has_started {
-                return exec_failed(&error);
-            }
-            write_error_line(&format!(
-                "sidekicks-command-wrapper lost its command: {error}"
-            ));
-            command.exit.map_or(ExitCode::FAILURE, end_as_command_ended)
-        }
     }
 }

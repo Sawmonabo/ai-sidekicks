@@ -31,6 +31,11 @@ use crate::port::file_tool_write::{
 };
 use crate::record_readers::filter_non_empty;
 
+/// The bytes of claimed file text one session's settle queue holds at most, sized for an agent
+/// writing files faster than the chat versions' intake records them: the longest output line
+/// Claude Code's reader takes, so a claim one frame carries is never refused for its size alone.
+pub(crate) const SETTLE_QUEUE_CLAIM_BYTES_BUDGET: usize = CLAUDE_OUTPUT_LINE_MAX_BYTES;
+
 /// A Claude Code tool that writes one file and says in its result what the file then holds, and
 /// whose result is read for that file's patch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,104 +46,6 @@ pub(crate) enum ClaudeFileTool {
     Edit,
     /// Changes one cell of a notebook.
     NotebookEdit,
-}
-
-impl ClaudeFileTool {
-    /// The file tool Claude Code names `tool_name`; `None` for any other tool.
-    pub(crate) fn of(tool_name: &str) -> Option<Self> {
-        match tool_name {
-            "Write" => Some(Self::Write),
-            "Edit" => Some(Self::Edit),
-            "NotebookEdit" => Some(Self::NotebookEdit),
-            _ => None,
-        }
-    }
-
-    /// The file a call of this tool names, from its input's `file_path` and `notebook_path`: a
-    /// notebook's own `notebook_path`, any other tool's `file_path`, only when it has at least one
-    /// character.
-    pub(crate) fn select_path<'path>(
-        self,
-        file_path: Option<&'path str>,
-        notebook_path: Option<&'path str>,
-    ) -> Option<&'path str> {
-        filter_non_empty(match self {
-            Self::Write | Self::Edit => file_path,
-            Self::NotebookEdit => notebook_path,
-        })
-    }
-
-    // The file the call's raw input names. The input is untrusted provider output; every other
-    // member, a written file's text among them, is skipped unread.
-    fn read_path(self, input: &RawValue) -> Option<PathBuf> {
-        let input = serde_json::from_str::<ClaudeFileToolInput>(input.get()).ok()?;
-        self.select_path(input.file_path.as_deref(), input.notebook_path.as_deref())
-            .map(PathBuf::from)
-    }
-
-    // What the call's lone, unfailed result says it left, `None` for a shape none of these reads.
-    fn read_outcome(self, result: &Map<String, Value>) -> Option<FileToolWriteOutcome> {
-        let text = |member: &str| result.get(member).and_then(Value::as_str);
-        // A write held for the machine owner's review left the file unchanged.
-        if result.get("staged").and_then(Value::as_bool) == Some(true) {
-            return Some(FileToolWriteOutcome::NotWritten);
-        }
-        let claimed = |text: String| FileToolWriteOutcome::Claimed(FileToolWriteClaim::Text(text));
-        match self {
-            Self::Write => {
-                let content = text("content")?;
-                // A result passed on from another process, or cut for its size, empties an
-                // update's content beside no original, so it does not say what was written.
-                let is_cut = content.is_empty()
-                    && text("type") == Some("update")
-                    && result.get("originalFile").is_some_and(Value::is_null);
-                Some(if is_cut {
-                    FileToolWriteOutcome::Unread
-                } else {
-                    claimed(content.to_owned())
-                })
-            }
-            Self::Edit => {
-                // No original when the file was too large to include.
-                if result.get("originalFile").is_some_and(Value::is_null) {
-                    return Some(FileToolWriteOutcome::Unread);
-                }
-                let original = text("originalFile")?;
-                let (old, new) = (text("oldString")?, text("newString")?);
-                // An empty old string creates the file with the new text.
-                if old.is_empty() {
-                    return Some(claimed(new.to_owned()));
-                }
-                let is_replace_all =
-                    result.get("replaceAll").and_then(Value::as_bool) == Some(true);
-                Some(claimed(if is_replace_all {
-                    original.replace(old, new)
-                } else {
-                    original.replacen(old, new, 1)
-                }))
-            }
-            Self::NotebookEdit => {
-                // A failed edit leaves both files empty.
-                if is_failed_notebook_edit(result) {
-                    return Some(FileToolWriteOutcome::NotWritten);
-                }
-                // A result passed on from another process empties the updated file.
-                Some(match text("updated_file")? {
-                    "" => FileToolWriteOutcome::Unread,
-                    updated => claimed(updated.to_owned()),
-                })
-            }
-        }
-    }
-}
-
-/// Whether a `NotebookEdit` result says the edit failed: a successful edit carries an empty
-/// `error`, a failed one names it.
-pub(crate) fn is_failed_notebook_edit(result: &Map<String, Value>) -> bool {
-    result
-        .get("error")
-        .and_then(Value::as_str)
-        .is_some_and(|error| !error.is_empty())
 }
 
 // The members of a file tool's input a call opens on.
@@ -157,11 +64,6 @@ enum ClaudeOpenFileToolWrite {
     // Settled and handed to the intake, which has not yet recorded it.
     Recording,
 }
-
-/// The bytes of claimed file text one session's settle queue holds at most, sized for an agent
-/// writing files faster than the chat versions' intake records them: the longest output line
-/// Claude Code's reader takes, so a claim one frame carries is never refused for its size alone.
-pub(crate) const SETTLE_QUEUE_CLAIM_BYTES_BUDGET: usize = CLAUDE_OUTPUT_LINE_MAX_BYTES;
 
 /// The file-tool calls of one session's process by `tool_use_id`, each open until the chat
 /// versions' intake has recorded its settle on a task of the session's own, in the order handed.
@@ -410,14 +312,92 @@ impl ClaudeFileToolWrites {
     }
 }
 
-// The bytes of file text `outcome` holds.
-fn claim_text_bytes(outcome: &FileToolWriteOutcome) -> usize {
-    match outcome {
-        FileToolWriteOutcome::Claimed(FileToolWriteClaim::Text(text)) => text.len(),
-        FileToolWriteOutcome::Claimed(FileToolWriteClaim::Patch { unified_diff, .. }) => {
-            unified_diff.len()
+impl ClaudeFileTool {
+    /// The file tool Claude Code names `tool_name`; `None` for any other tool.
+    pub(crate) fn of(tool_name: &str) -> Option<Self> {
+        match tool_name {
+            "Write" => Some(Self::Write),
+            "Edit" => Some(Self::Edit),
+            "NotebookEdit" => Some(Self::NotebookEdit),
+            _ => None,
         }
-        FileToolWriteOutcome::NotWritten | FileToolWriteOutcome::Unread => 0,
+    }
+
+    /// The file a call of this tool names, from its input's `file_path` and `notebook_path`: a
+    /// notebook's own `notebook_path`, any other tool's `file_path`, only when it has at least one
+    /// character.
+    pub(crate) fn select_path<'path>(
+        self,
+        file_path: Option<&'path str>,
+        notebook_path: Option<&'path str>,
+    ) -> Option<&'path str> {
+        filter_non_empty(match self {
+            Self::Write | Self::Edit => file_path,
+            Self::NotebookEdit => notebook_path,
+        })
+    }
+
+    // The file the call's raw input names. The input is untrusted provider output; every other
+    // member, a written file's text among them, is skipped unread.
+    fn read_path(self, input: &RawValue) -> Option<PathBuf> {
+        let input = serde_json::from_str::<ClaudeFileToolInput>(input.get()).ok()?;
+        self.select_path(input.file_path.as_deref(), input.notebook_path.as_deref())
+            .map(PathBuf::from)
+    }
+
+    // What the call's lone, unfailed result says it left, `None` for a shape none of these reads.
+    fn read_outcome(self, result: &Map<String, Value>) -> Option<FileToolWriteOutcome> {
+        let text = |member: &str| result.get(member).and_then(Value::as_str);
+        // A write held for the machine owner's review left the file unchanged.
+        if result.get("staged").and_then(Value::as_bool) == Some(true) {
+            return Some(FileToolWriteOutcome::NotWritten);
+        }
+        let claimed = |text: String| FileToolWriteOutcome::Claimed(FileToolWriteClaim::Text(text));
+        match self {
+            Self::Write => {
+                let content = text("content")?;
+                // A result passed on from another process, or cut for its size, empties an
+                // update's content beside no original, so it does not say what was written.
+                let is_cut = content.is_empty()
+                    && text("type") == Some("update")
+                    && result.get("originalFile").is_some_and(Value::is_null);
+                Some(if is_cut {
+                    FileToolWriteOutcome::Unread
+                } else {
+                    claimed(content.to_owned())
+                })
+            }
+            Self::Edit => {
+                // No original when the file was too large to include.
+                if result.get("originalFile").is_some_and(Value::is_null) {
+                    return Some(FileToolWriteOutcome::Unread);
+                }
+                let original = text("originalFile")?;
+                let (old, new) = (text("oldString")?, text("newString")?);
+                // An empty old string creates the file with the new text.
+                if old.is_empty() {
+                    return Some(claimed(new.to_owned()));
+                }
+                let is_replace_all =
+                    result.get("replaceAll").and_then(Value::as_bool) == Some(true);
+                Some(claimed(if is_replace_all {
+                    original.replace(old, new)
+                } else {
+                    original.replacen(old, new, 1)
+                }))
+            }
+            Self::NotebookEdit => {
+                // A failed edit leaves both files empty.
+                if is_failed_notebook_edit(result) {
+                    return Some(FileToolWriteOutcome::NotWritten);
+                }
+                // A result passed on from another process empties the updated file.
+                Some(match text("updated_file")? {
+                    "" => FileToolWriteOutcome::Unread,
+                    updated => claimed(updated.to_owned()),
+                })
+            }
+        }
     }
 }
 
@@ -435,6 +415,26 @@ pub(crate) async fn open_file_tool_writes(
         if let Err(error) = port.open_file_tool_write(opened).await {
             report_intake_failure(session_id, &call_id, "open", &*error);
         }
+    }
+}
+
+/// Whether a `NotebookEdit` result says the edit failed: a successful edit carries an empty
+/// `error`, a failed one names it.
+pub(crate) fn is_failed_notebook_edit(result: &Map<String, Value>) -> bool {
+    result
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(|error| !error.is_empty())
+}
+
+// The bytes of file text `outcome` holds.
+fn claim_text_bytes(outcome: &FileToolWriteOutcome) -> usize {
+    match outcome {
+        FileToolWriteOutcome::Claimed(FileToolWriteClaim::Text(text)) => text.len(),
+        FileToolWriteOutcome::Claimed(FileToolWriteClaim::Patch { unified_diff, .. }) => {
+            unified_diff.len()
+        }
+        FileToolWriteOutcome::NotWritten | FileToolWriteOutcome::Unread => 0,
     }
 }
 

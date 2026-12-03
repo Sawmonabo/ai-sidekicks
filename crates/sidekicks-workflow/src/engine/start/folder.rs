@@ -25,18 +25,6 @@ pub(super) enum RunFolder {
     Own(PathBuf),
 }
 
-impl RunFolder {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
-    pub(super) fn path(&self) -> &Path {
-        match self {
-            Self::Session(path) | Self::Own(path) => path,
-        }
-    }
-}
-
 /// What a start prepared once its checks passed: the run's id, its start, its folder and, for a
 /// project session's run, its binding in that session's workspace, or for a named project's run,
 /// in its own.
@@ -53,6 +41,18 @@ pub(super) struct PreparedStart {
     pub(super) folder: RunFolder,
     /// Its binding in a workspace, where it works in a project's repository.
     pub(super) binding: Option<RunContextBinding>,
+}
+
+impl RunFolder {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the engine's run start handlers")
+    )]
+    pub(super) fn path(&self) -> &Path {
+        match self {
+            Self::Session(path) | Self::Own(path) => path,
+        }
+    }
 }
 
 impl WorkflowRunStarter {

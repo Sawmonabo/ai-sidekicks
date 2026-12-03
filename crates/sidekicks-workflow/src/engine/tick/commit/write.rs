@@ -21,6 +21,34 @@ use crate::engine::event_record::{EngineDecision, RunEngineRecord};
 use crate::engine::payload_reservations::forget_payloads_statement;
 use crate::engine::tick::run_status::{RunPersonWait, RunStepCounts};
 
+/// A turn drafted for its write: its session, its events and statements, the artifacts its
+/// payload refs name, the ids whose reservations its statements delete, where its statements'
+/// results name the kept-value artifacts no row names once it commits, and what it answers once the
+/// write commits.
+struct DraftedTurn {
+    session_id: SessionId,
+    drafts: Vec<SessionEventDraft>,
+    statements: Vec<WriteStatement>,
+    artifact_ids: Vec<ArtifactId>,
+    reserved_ids: Vec<ArtifactId>,
+    kept_reads: KeptArtifactReads,
+    answer: TurnAnswer,
+}
+
+/// What a drafted turn records and answers once its write commits.
+struct TurnAnswer {
+    /// Each step whose `pending` row the turn writes, beside the index of the event it rides.
+    pending: Vec<(WorkflowStepKey, usize)>,
+    moves: Vec<(WorkflowStepKey, StepMove)>,
+    gates: Vec<(ApprovalDecision, Option<WorkflowNodeId>)>,
+    /// The status the turn stored on the run, where it moved it.
+    run_status: Option<WorkflowRunStatus>,
+    /// The index of the run's ending event, where the turn ended the run.
+    ending_event: Option<usize>,
+    counts: RunStepCounts,
+    person_wait: RunPersonWait,
+}
+
 #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 impl RunTurnCommit {
     /// Commits the turn through `appender` in one write: its events, then the run event its
@@ -275,34 +303,6 @@ impl RunTurnCommit {
             }),
         }
     }
-}
-
-/// A turn drafted for its write: its session, its events and statements, the artifacts its
-/// payload refs name, the ids whose reservations its statements delete, where its statements'
-/// results name the kept-value artifacts no row names once it commits, and what it answers once the
-/// write commits.
-struct DraftedTurn {
-    session_id: SessionId,
-    drafts: Vec<SessionEventDraft>,
-    statements: Vec<WriteStatement>,
-    artifact_ids: Vec<ArtifactId>,
-    reserved_ids: Vec<ArtifactId>,
-    kept_reads: KeptArtifactReads,
-    answer: TurnAnswer,
-}
-
-/// What a drafted turn records and answers once its write commits.
-struct TurnAnswer {
-    /// Each step whose `pending` row the turn writes, beside the index of the event it rides.
-    pending: Vec<(WorkflowStepKey, usize)>,
-    moves: Vec<(WorkflowStepKey, StepMove)>,
-    gates: Vec<(ApprovalDecision, Option<WorkflowNodeId>)>,
-    /// The status the turn stored on the run, where it moved it.
-    run_status: Option<WorkflowRunStatus>,
-    /// The index of the run's ending event, where the turn ended the run.
-    ending_event: Option<usize>,
-    counts: RunStepCounts,
-    person_wait: RunPersonWait,
 }
 
 impl TurnAnswer {

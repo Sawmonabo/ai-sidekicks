@@ -35,18 +35,6 @@ pub(super) const PROCESS_CLOSED_METHOD: &str = "process/closed";
 /// the process answers.
 pub(super) const NETWORK_POLICY_REQUEST_METHOD: &str = "network/policyRequest";
 
-/// Whether `method` is one of the executor's notifications about one process, which reach only the
-/// connection that started it.
-pub(super) fn is_process_notification(method: &str) -> bool {
-    matches!(
-        method,
-        PROCESS_OUTPUT_METHOD
-            | PROCESS_EXITED_METHOD
-            | PROCESS_CLOSED_METHOD
-            | "network/policyDecision"
-    )
-}
-
 /// The kind of id a client's method names, each kept in a table of its own: a process, an open
 /// file's handle or an http request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +87,18 @@ pub(super) struct NamedId {
     pub(super) kind: RelayIdKind,
     /// Whether the method mints a relay id, where any other takes the one already minted.
     pub(super) mints: bool,
+}
+
+/// Whether `method` is one of the executor's notifications about one process, which reach only the
+/// connection that started it.
+pub(super) fn is_process_notification(method: &str) -> bool {
+    matches!(
+        method,
+        PROCESS_OUTPUT_METHOD
+            | PROCESS_EXITED_METHOD
+            | PROCESS_CLOSED_METHOD
+            | "network/policyDecision"
+    )
 }
 
 impl ClientMethod {

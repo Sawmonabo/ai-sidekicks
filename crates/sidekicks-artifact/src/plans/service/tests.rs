@@ -30,6 +30,22 @@ use crate::plans::projection::PlansProjection;
 use crate::plans::store::{StoredPlanHolds, hold_end_write, settle_verdict_statement};
 use crate::test_store::ArtifactTestStore;
 
+/// What ends a plan's held request with no verdict.
+#[derive(Clone, Copy, Debug)]
+enum HoldEnd {
+    /// The daemon's start, which no held request survives.
+    Restart,
+    /// Its run is interrupted.
+    RunInterrupted,
+}
+
+// The newer plan of the session beside the handed-off plan whose fresh session goes.
+#[derive(Clone, Copy)]
+enum NewerPlan {
+    Waiting,
+    HandedOffAndGoneAfter,
+}
+
 // A proposal and its artifact land together. Duplicate withdrawals release the hold once.
 #[tokio::test]
 async fn a_plan_is_its_artifact_then_its_record_and_lists_with_its_word() {
@@ -119,23 +135,6 @@ async fn a_plan_is_its_artifact_then_its_record_and_lists_with_its_word() {
     assert_eq!(ended[0]["reason"], "withdrawn");
 }
 
-/// The entries of `session_id`'s artifact list.
-async fn listed(store: &ArtifactTestStore, session_id: SessionId) -> Vec<ArtifactListEntry> {
-    list_artifacts(&store.reads, session_id)
-        .await
-        .expect("the list reads")
-        .artifacts
-}
-
-/// What ends a plan's held request with no verdict.
-#[derive(Clone, Copy, Debug)]
-enum HoldEnd {
-    /// The daemon's start, which no held request survives.
-    Restart,
-    /// Its run is interrupted.
-    RunInterrupted,
-}
-
 // Recovery and interruption reopen a plan waiting on a provider request, leaving a plan that
 // waits without an open request alone.
 #[rstest]
@@ -165,40 +164,6 @@ async fn a_lost_hold_reopens_a_holding_plan_once_and_leaves_a_codex_plan(
         Vec::<serde_json::Value>::new()
     );
     assert_eq!(codex_fixture.state(codex), "waiting");
-}
-
-async fn end_hold(fixture: &Fixture, end: HoldEnd) {
-    match end {
-        HoldEnd::Restart => {
-            for _ in 0..2 {
-                fixture
-                    .plans
-                    .end_holds_lost_at_restart(fixture.store.session_id)
-                    .await
-                    .expect("the sweep runs");
-            }
-        }
-        HoldEnd::RunInterrupted => {
-            let entry = RunStateEntry::Interrupted {
-                intended_close: None,
-                trigger: None,
-            };
-            let home = TempDir::new().expect("the test makes a home folder");
-            test_engine_with(
-                &fixture.store.database,
-                Arc::clone(&fixture.store.event_log),
-                home.path(),
-                Arc::new(StoredPlanHolds),
-                Vec::new(),
-            )
-            .transition(
-                RunStateChange::new(fixture.store.run_id, entry),
-                RunWriteCompanions::default(),
-            )
-            .await
-            .expect("the run ends");
-        }
-    }
 }
 
 // A newer plan of a session reopens the older one still waiting, a Codex plan holding no request,
@@ -263,13 +228,6 @@ async fn a_newer_plan_supersedes_the_older_waiting_one_in_its_own_write() {
             .read_rows(plan_states_sql, fixture.store.session_id.text().as_str()),
         live
     );
-}
-
-// The newer plan of the session beside the handed-off plan whose fresh session goes.
-#[derive(Clone, Copy)]
-enum NewerPlan {
-    Waiting,
-    HandedOffAndGoneAfter,
 }
 
 // A handed-off plan whose fresh session went before its first turn waits again, holding no
@@ -394,4 +352,46 @@ async fn rebuild_plans(fixture: &Fixture) {
         .write(statements)
         .await
         .expect("the rebuilt rows are written");
+}
+
+/// The entries of `session_id`'s artifact list.
+async fn listed(store: &ArtifactTestStore, session_id: SessionId) -> Vec<ArtifactListEntry> {
+    list_artifacts(&store.reads, session_id)
+        .await
+        .expect("the list reads")
+        .artifacts
+}
+
+async fn end_hold(fixture: &Fixture, end: HoldEnd) {
+    match end {
+        HoldEnd::Restart => {
+            for _ in 0..2 {
+                fixture
+                    .plans
+                    .end_holds_lost_at_restart(fixture.store.session_id)
+                    .await
+                    .expect("the sweep runs");
+            }
+        }
+        HoldEnd::RunInterrupted => {
+            let entry = RunStateEntry::Interrupted {
+                intended_close: None,
+                trigger: None,
+            };
+            let home = TempDir::new().expect("the test makes a home folder");
+            test_engine_with(
+                &fixture.store.database,
+                Arc::clone(&fixture.store.event_log),
+                home.path(),
+                Arc::new(StoredPlanHolds),
+                Vec::new(),
+            )
+            .transition(
+                RunStateChange::new(fixture.store.run_id, entry),
+                RunWriteCompanions::default(),
+            )
+            .await
+            .expect("the run ends");
+        }
+    }
 }

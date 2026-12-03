@@ -50,6 +50,61 @@ pub struct Pty {
     is_reaped: AtomicBool,
 }
 
+/// A PTY opened and not yet given a program: its master and its program's side.
+pub(crate) struct OpenedTerminal {
+    /// The master, set to read input as UTF-8 and not to block.
+    pub(crate) controller: OwnedFd,
+    /// The program's side, which belongs to no session yet.
+    pub(crate) follower: OwnedFd,
+}
+
+/// What [`spawn_in_terminal`] starts.
+pub(crate) struct TerminalProgram<'a> {
+    /// The program, an absolute path.
+    pub(crate) program: &'a Path,
+    /// The first word of its command line, the name it reads as its own.
+    pub(crate) argument_zero: &'a OsStr,
+    /// The words after the first.
+    pub(crate) arguments: &'a [String],
+    /// Its whole environment, each entry `NAME=VALUE`.
+    pub(crate) environment: Vec<OsString>,
+    /// The folder it starts in; `None` keeps this process's.
+    pub(crate) folder: Option<&'a Path>,
+    /// One more descriptor it keeps open beside the terminal.
+    pub(crate) inherited: Option<BorrowedFd<'a>>,
+}
+
+/// Opens a shell's terminal at `start`'s size and starts the daemon's `shell` mode in it, in
+/// `start`'s folder, with the daemon's own environment, the confirmation's entry set over it, and
+/// the confirmation's end inherited. Blocking; runs on the daemon's spawner thread, which starts no
+/// other child before the confirmation is written. Fails with the system's error when the terminal
+/// cannot be opened, and as the spawn fails, the error naming the program, a folder that cannot be
+/// entered among them.
+pub fn start_terminal(start: &TerminalStart<'_>) -> io::Result<Pty> {
+    let terminal = open_terminal(Winsize {
+        ws_row: start.rows,
+        ws_col: start.columns,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    })?;
+    let added: Vec<(String, String)> = start.confirmation.environment_entry().into_iter().collect();
+    spawn_in_terminal(
+        terminal,
+        &TerminalProgram {
+            program: start.program,
+            argument_zero: start.program.as_os_str(),
+            arguments: start.arguments,
+            environment: inherited_environment(&added),
+            folder: Some(start.folder),
+            inherited: start
+                .confirmation
+                .shell_end
+                .as_ref()
+                .map(|shell_end| shell_end.as_fd()),
+        },
+    )
+}
+
 impl Pty {
     /// The PTY's master, which reads the program's output and takes its input without blocking.
     pub(crate) fn file(&self) -> &File {
@@ -96,37 +151,6 @@ impl Pty {
     }
 }
 
-impl Drop for Pty {
-    fn drop(&mut self) {
-        if self.is_reaped() {
-            return;
-        }
-        // Unreaped, the program keeps its id, so the hangup reaches no other process.
-        if let Err(error) = send_signal(self.process_id, TerminalSignal::Hangup) {
-            tracing::warn!(
-                process_id = self.process_id,
-                error = &error as &(dyn Error + 'static),
-                "a dropped terminal's program got no hangup"
-            );
-        }
-        if let Err(error) = self.reap() {
-            tracing::warn!(
-                process_id = self.process_id,
-                error = &error as &(dyn Error + 'static),
-                "a dropped terminal's program could not be reaped"
-            );
-        }
-    }
-}
-
-/// A PTY opened and not yet given a program: its master and its program's side.
-pub(crate) struct OpenedTerminal {
-    /// The master, set to read input as UTF-8 and not to block.
-    pub(crate) controller: OwnedFd,
-    /// The program's side, which belongs to no session yet.
-    pub(crate) follower: OwnedFd,
-}
-
 /// Opens a PTY at `size`, both ends closed on exec and its follower in no session, its line
 /// discipline reading input as UTF-8 so an erase takes a whole character, its master not blocking.
 /// Fails with the system's error.
@@ -144,22 +168,6 @@ pub(crate) fn open_terminal(size: Winsize) -> io::Result<OpenedTerminal> {
         controller,
         follower: user,
     })
-}
-
-/// What [`spawn_in_terminal`] starts.
-pub(crate) struct TerminalProgram<'a> {
-    /// The program, an absolute path.
-    pub(crate) program: &'a Path,
-    /// The first word of its command line, the name it reads as its own.
-    pub(crate) argument_zero: &'a OsStr,
-    /// The words after the first.
-    pub(crate) arguments: &'a [String],
-    /// Its whole environment, each entry `NAME=VALUE`.
-    pub(crate) environment: Vec<OsString>,
-    /// The folder it starts in; `None` keeps this process's.
-    pub(crate) folder: Option<&'a Path>,
-    /// One more descriptor it keeps open beside the terminal.
-    pub(crate) inherited: Option<BorrowedFd<'a>>,
 }
 
 /// Starts `program` in `terminal` as the leader of a session of its own, the terminal's follower
@@ -202,35 +210,27 @@ pub(crate) fn spawn_in_terminal(
     })
 }
 
-/// Opens a shell's terminal at `start`'s size and starts the daemon's `shell` mode in it, in
-/// `start`'s folder, with the daemon's own environment, the confirmation's entry set over it, and
-/// the confirmation's end inherited. Blocking; runs on the daemon's spawner thread, which starts no
-/// other child before the confirmation is written. Fails with the system's error when the terminal
-/// cannot be opened, and as the spawn fails, the error naming the program, a folder that cannot be
-/// entered among them.
-pub fn start_terminal(start: &TerminalStart<'_>) -> io::Result<Pty> {
-    let terminal = open_terminal(Winsize {
-        ws_row: start.rows,
-        ws_col: start.columns,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    })?;
-    let added: Vec<(String, String)> = start.confirmation.environment_entry().into_iter().collect();
-    spawn_in_terminal(
-        terminal,
-        &TerminalProgram {
-            program: start.program,
-            argument_zero: start.program.as_os_str(),
-            arguments: start.arguments,
-            environment: inherited_environment(&added),
-            folder: Some(start.folder),
-            inherited: start
-                .confirmation
-                .shell_end
-                .as_ref()
-                .map(|shell_end| shell_end.as_fd()),
-        },
-    )
+impl Drop for Pty {
+    fn drop(&mut self) {
+        if self.is_reaped() {
+            return;
+        }
+        // Unreaped, the program keeps its id, so the hangup reaches no other process.
+        if let Err(error) = send_signal(self.process_id, TerminalSignal::Hangup) {
+            tracing::warn!(
+                process_id = self.process_id,
+                error = &error as &(dyn Error + 'static),
+                "a dropped terminal's program got no hangup"
+            );
+        }
+        if let Err(error) = self.reap() {
+            tracing::warn!(
+                process_id = self.process_id,
+                error = &error as &(dyn Error + 'static),
+                "a dropped terminal's program could not be reaped"
+            );
+        }
+    }
 }
 
 /// The inner terminal's stand-in tests start commands through: takes the terminal on its standard

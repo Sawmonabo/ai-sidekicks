@@ -26,6 +26,17 @@ pub(crate) type FlushWrites = Arc<
     dyn Fn(Option<RecordedCallId>) -> BoxFuture<'static, Result<(), HandlerError>> + Send + Sync,
 >;
 
+/// What the lifecycle verbs act on: the running daemon.
+#[derive(Clone)]
+pub(crate) struct LifecycleMethodsDeps {
+    /// The flush of the pending writes.
+    pub(crate) flush: FlushWrites,
+    /// Starts the daemon's stop for the reason given; it runs once the call's reply is queued, so
+    /// the reply is written before the stop closes the connection. The stop waits for the writes
+    /// already under way within its drain bound.
+    pub(crate) accept_stop: Arc<dyn Fn(DaemonStopReason) + Send + Sync>,
+}
+
 /// The serving socket's flush: waits for every mutating call `in_flight` recorded before the
 /// flush's own, then for every write those calls sent `writer` to commit. `in_flight` is set once
 /// the socket's gate chain is built over the frozen registry, before the socket takes a call.
@@ -47,17 +58,6 @@ pub(crate) fn flush_writes(
         }
         .boxed()
     })
-}
-
-/// What the lifecycle verbs act on: the running daemon.
-#[derive(Clone)]
-pub(crate) struct LifecycleMethodsDeps {
-    /// The flush of the pending writes.
-    pub(crate) flush: FlushWrites,
-    /// Starts the daemon's stop for the reason given; it runs once the call's reply is queued, so
-    /// the reply is written before the stop closes the connection. The stop waits for the writes
-    /// already under way within its drain bound.
-    pub(crate) accept_stop: Arc<dyn Fn(DaemonStopReason) + Send + Sync>,
 }
 
 /// Registers `daemon.flush`, `daemon.stop`, `daemon.restart` and `daemon.ping`. A stop goes ahead

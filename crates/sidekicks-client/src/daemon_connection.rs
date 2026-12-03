@@ -12,8 +12,6 @@
 //! its database file refuses the handshake as `daemon.repairing`; the repairing form of the connect
 //! keeps that link, which serves the lifecycle verbs, so the repair can be stopped or restarted.
 
-pub mod handshake_wait;
-
 use std::future::Future;
 use std::io;
 use std::path::Path;
@@ -46,6 +44,8 @@ use crate::transport::json_rpc::{HandshakeAnswer, JsonRpcClient};
 use crate::transport::link::Link;
 use crate::transport::local_socket::{LocalSocketStream, connect_local_socket};
 
+pub mod handshake_wait;
+
 /// The client's own schedule for a lost link: the wait before each attempt to open it again, in
 /// milliseconds, the last one repeated between attempts until [`LINK_REOPEN_WINDOW`] has passed.
 pub const LINK_REOPEN_BACKOFF_MS: [u64; 5] = [100, 300, 1_000, 3_000, 10_000];
@@ -71,6 +71,68 @@ pub struct DaemonEndpoint {
     run_folder: DaemonRunFolder,
     /// Whether the handshake presents the token file's token.
     presents_token: bool,
+}
+
+/// How a client reaches the daemon: a stream to it, checked as the daemon's own before any byte is
+/// written, and the session token the daemon wrote at its current start.
+pub trait DaemonConnector: Send + Sync + 'static {
+    /// The stream a connection runs over.
+    type Stream: AsyncRead + AsyncWrite + Send + 'static;
+
+    /// Opens a stream to the daemon. Fails with `ClientError::Unavailable` when nothing answers,
+    /// and `RunFolder` when the stream reaches no daemon of this account's alone.
+    fn open_stream(&self) -> impl Future<Output = Result<Self::Stream, ClientError>> + Send;
+
+    /// Reads the session token the daemon wrote at its current start, or answers `None` for a
+    /// caller that presents none. Fails with `ClientError::Token` when it cannot be read.
+    fn read_token(
+        &self,
+    ) -> impl Future<Output = Result<Option<NegotiationText>, ClientError>> + Send;
+}
+
+/// How the connection to the daemon stands, as the supervisor reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionState {
+    /// The link is open and frames arrive.
+    Open,
+    /// The link is open but no frame came for a while; a `daemon.ping` is out.
+    Quiet,
+    /// The link was lost and is being opened again on the schedule, for the whole reopen window;
+    /// calls are held for it. `was_silent` holds where the link was dropped because the daemon
+    /// sent nothing for as long as the link watch allows, a daemon that is running but hung.
+    Reconnecting {
+        /// Whether the link ended for the daemon's silence rather than a closed socket.
+        was_silent: bool,
+    },
+    /// The reopen window passed with every attempt failed; calls settle `connection.unavailable`
+    /// at once until `retry`.
+    Down,
+}
+
+/// An open daemon connection: the client past its handshake, the daemon's answer to the
+/// handshake, and the supervisor that watches the link and opens it again.
+pub struct DaemonConnection {
+    client: JsonRpcClient,
+    initialize_response: ConnectionInitializeResponse,
+    state: Arc<watch::Sender<ConnectionState>>,
+    retry: Arc<Notify>,
+    supervisor: JoinHandle<()>,
+}
+
+/// What the repairing form of the connect opened.
+pub enum OpenedConnection {
+    /// The daemon answered the handshake: an open connection, as `connect` answers it.
+    Open(DaemonConnection),
+    /// The daemon is repairing its database file.
+    Repairing(RepairingConnection),
+}
+
+/// A link to a daemon repairing its database file, which serves only the lifecycle verbs on it;
+/// dropped, it closes the link. It is never opened again.
+pub struct RepairingConnection {
+    details: DaemonRepairingDetails,
+    client: JsonRpcClient,
+    link: Link,
 }
 
 impl DaemonEndpoint {
@@ -103,87 +165,6 @@ impl DaemonEndpoint {
     pub(crate) fn status_path(&self) -> &Path {
         &self.run_folder.status_path
     }
-}
-
-/// How a client reaches the daemon: a stream to it, checked as the daemon's own before any byte is
-/// written, and the session token the daemon wrote at its current start.
-pub trait DaemonConnector: Send + Sync + 'static {
-    /// The stream a connection runs over.
-    type Stream: AsyncRead + AsyncWrite + Send + 'static;
-
-    /// Opens a stream to the daemon. Fails with `ClientError::Unavailable` when nothing answers,
-    /// and `RunFolder` when the stream reaches no daemon of this account's alone.
-    fn open_stream(&self) -> impl Future<Output = Result<Self::Stream, ClientError>> + Send;
-
-    /// Reads the session token the daemon wrote at its current start, or answers `None` for a
-    /// caller that presents none. Fails with `ClientError::Token` when it cannot be read.
-    fn read_token(
-        &self,
-    ) -> impl Future<Output = Result<Option<NegotiationText>, ClientError>> + Send;
-}
-
-/// The daemon on this machine through its run folder: its socket, and its token file. Connecting
-/// first makes a daemon that is not running read as `Unavailable` rather than a missing folder or
-/// token file.
-impl DaemonConnector for DaemonEndpoint {
-    type Stream = LocalSocketStream;
-
-    async fn open_stream(&self) -> Result<LocalSocketStream, ClientError> {
-        let stream = connect_local_socket(&self.run_folder.socket_path).await?;
-        // A folder another account made or can write could hold a token of its own, and on macOS
-        // and Linux a socket of its own, which would then prove nothing.
-        check_private_run_folder(&self.run_folder.folder_path)?;
-        Ok(stream)
-    }
-
-    /// Reads the token file unless the endpoint presents no token; a file whose text is no token
-    /// is refused as invalid data.
-    async fn read_token(&self) -> Result<Option<NegotiationText>, ClientError> {
-        if !self.presents_token {
-            return Ok(None);
-        }
-        let path = &self.run_folder.token_path;
-        let token_error = |source: io::Error| ClientError::Token {
-            path: path.clone(),
-            source,
-        };
-        let text = tokio::fs::read_to_string(path).await.map_err(token_error)?;
-        NegotiationText::new(text).map(Some).ok_or_else(|| {
-            token_error(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "the token file holds no session token",
-            ))
-        })
-    }
-}
-
-/// How the connection to the daemon stands, as the supervisor reports it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConnectionState {
-    /// The link is open and frames arrive.
-    Open,
-    /// The link is open but no frame came for a while; a `daemon.ping` is out.
-    Quiet,
-    /// The link was lost and is being opened again on the schedule, for the whole reopen window;
-    /// calls are held for it. `was_silent` holds where the link was dropped because the daemon
-    /// sent nothing for as long as the link watch allows, a daemon that is running but hung.
-    Reconnecting {
-        /// Whether the link ended for the daemon's silence rather than a closed socket.
-        was_silent: bool,
-    },
-    /// The reopen window passed with every attempt failed; calls settle `connection.unavailable`
-    /// at once until `retry`.
-    Down,
-}
-
-/// An open daemon connection: the client past its handshake, the daemon's answer to the
-/// handshake, and the supervisor that watches the link and opens it again.
-pub struct DaemonConnection {
-    client: JsonRpcClient,
-    initialize_response: ConnectionInitializeResponse,
-    state: Arc<watch::Sender<ConnectionState>>,
-    retry: Arc<Notify>,
-    supervisor: JoinHandle<()>,
 }
 
 impl DaemonConnection {
@@ -314,22 +295,6 @@ impl Drop for DaemonConnection {
     }
 }
 
-/// What the repairing form of the connect opened.
-pub enum OpenedConnection {
-    /// The daemon answered the handshake: an open connection, as `connect` answers it.
-    Open(DaemonConnection),
-    /// The daemon is repairing its database file.
-    Repairing(RepairingConnection),
-}
-
-/// A link to a daemon repairing its database file, which serves only the lifecycle verbs on it;
-/// dropped, it closes the link. It is never opened again.
-pub struct RepairingConnection {
-    details: DaemonRepairingDetails,
-    client: JsonRpcClient,
-    link: Link,
-}
-
 impl RepairingConnection {
     /// The repair's progress, as the refusal carried it.
     pub fn details(&self) -> DaemonRepairingDetails {
@@ -361,6 +326,41 @@ impl RepairingConnection {
         }
         self.client.close().await;
         answer.map(|DaemonLifecycleAccepted { accepted: _ }| ())
+    }
+}
+
+/// The daemon on this machine through its run folder: its socket, and its token file. Connecting
+/// first makes a daemon that is not running read as `Unavailable` rather than a missing folder or
+/// token file.
+impl DaemonConnector for DaemonEndpoint {
+    type Stream = LocalSocketStream;
+
+    async fn open_stream(&self) -> Result<LocalSocketStream, ClientError> {
+        let stream = connect_local_socket(&self.run_folder.socket_path).await?;
+        // A folder another account made or can write could hold a token of its own, and on macOS
+        // and Linux a socket of its own, which would then prove nothing.
+        check_private_run_folder(&self.run_folder.folder_path)?;
+        Ok(stream)
+    }
+
+    /// Reads the token file unless the endpoint presents no token; a file whose text is no token
+    /// is refused as invalid data.
+    async fn read_token(&self) -> Result<Option<NegotiationText>, ClientError> {
+        if !self.presents_token {
+            return Ok(None);
+        }
+        let path = &self.run_folder.token_path;
+        let token_error = |source: io::Error| ClientError::Token {
+            path: path.clone(),
+            source,
+        };
+        let text = tokio::fs::read_to_string(path).await.map_err(token_error)?;
+        NegotiationText::new(text).map(Some).ok_or_else(|| {
+            token_error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the token file holds no session token",
+            ))
+        })
     }
 }
 

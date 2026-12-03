@@ -7,12 +7,6 @@
 //! over in arrival order and every delivery is dispatched and awaited before the next, so rows land
 //! in frame order; what a frame tells the rest of the driver comes back as its dispatch.
 
-mod goals;
-mod items;
-mod notices;
-mod reviews;
-pub(crate) mod turns;
-
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -57,6 +51,12 @@ use crate::run::delivery::{InboundDelivery, InboundOutcome};
 use crate::run::turn_end::ProviderTurnEnd;
 use crate::terminal_emission_gate::TerminalEmissionGate;
 use crate::thread_frame_router::ThreadFrameRoute;
+
+mod goals;
+mod items;
+mod notices;
+mod reviews;
+pub(crate) mod turns;
 
 /// What the rest of the Codex driver does for a frame, which the frame delivery cannot do itself.
 pub(crate) trait CodexFrameEffects: Send + Sync {
@@ -208,17 +208,6 @@ struct CodexTurnRun {
     ending: CodexTurnEnding,
 }
 
-impl CodexTurnRun {
-    fn row_run(&self) -> CodexRowRun {
-        CodexRowRun {
-            session_id: self.binding.session_id,
-            run_id: self.run_id,
-            agent_id: self.binding.agent_id,
-            binding_id: self.binding.binding_id.clone(),
-        }
-    }
-}
-
 /// The run an item frame's rows go on, with the turn it belongs to.
 struct CodexItemRun {
     turn_id: String,
@@ -328,11 +317,6 @@ impl CodexFrameDelivery {
         self.send_rows(record, expired).await;
     }
 
-    // The next run version of the session's terminal gate.
-    fn mint_turn_epoch(&self) -> u64 {
-        self.next_turn_epoch.fetch_add(1, Ordering::Relaxed)
-    }
-
     pub(super) fn lock_diagnostics(&self) -> MutexGuard<'_, OnceReportedDiagnostics> {
         lock(&self.diagnostics)
     }
@@ -356,6 +340,11 @@ impl CodexFrameDelivery {
             delivery,
         ))
         .await
+    }
+
+    // The next run version of the session's terminal gate.
+    fn mint_turn_epoch(&self) -> u64 {
+        self.next_turn_epoch.fetch_add(1, Ordering::Relaxed)
     }
 
     // Sends one row, keeping the event and run of a tool call's start, which a reviewer flag and
@@ -431,6 +420,17 @@ impl CodexFrameDelivery {
             turn_id: turn_id.to_owned(),
             row: turn_run.row_run(),
         })
+    }
+}
+
+impl CodexTurnRun {
+    fn row_run(&self) -> CodexRowRun {
+        CodexRowRun {
+            session_id: self.binding.session_id,
+            run_id: self.run_id,
+            agent_id: self.binding.agent_id,
+            binding_id: self.binding.binding_id.clone(),
+        }
     }
 }
 

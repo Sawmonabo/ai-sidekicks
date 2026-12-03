@@ -170,6 +170,47 @@ pub(crate) async fn apply_codex_routed_frames(
     (metered_usage, unbound)
 }
 
+/// The usage record's entry for a metered delta spent on `owner_thread` under
+/// `provider_account_id`, the account its turn ran on: a helper's conversation's on its child
+/// run's binding as that helper's own, any other on the binding of `filing_run` where one is known,
+/// else of the run its turn belongs to, else the session's. One with no binding to file on is
+/// logged and handed back, for its caller to charge outside any session.
+pub(super) fn attribute_codex_usage(
+    intake: &CodexRoutedFramesIntake<'_>,
+    record: &CodexSessionRecord,
+    owner_thread: &str,
+    delta: MeteredUsageDelta,
+    filing_run: Option<RunId>,
+    provider_account_id: Option<ProviderAccountId>,
+) -> Result<MeteredUsage, Box<MeteredUsageDelta>> {
+    if let Some(child) = record.delivery.child_run_by_thread_id.get(owner_thread) {
+        return Ok(MeteredUsage {
+            session_id: record.session_id,
+            binding_id: child.binding_id.clone(),
+            owner: MeteredUsageOwner::Helper(child.subagent_id.clone()),
+            delta,
+            provider_account_id,
+        });
+    }
+    let (_run_id, binding_id) = match filing_run {
+        Some(run_id) => (Some(run_id), find_run_binding(intake, record, run_id)),
+        None => find_filing_binding(intake, record, delta.attributed_turn_id.as_deref()),
+    };
+    let Some(binding_id) = binding_id else {
+        tracing::warn!(
+            "a codex usage reading has no binding to file on; it is charged outside any session"
+        );
+        return Err(Box::new(delta));
+    };
+    Ok(MeteredUsage {
+        session_id: record.session_id,
+        binding_id,
+        owner: MeteredUsageOwner::Run,
+        delta,
+        provider_account_id,
+    })
+}
+
 // Settles an echoed message the daemon handed `session_id` as delivered, answering whether it was
 // one; a message the daemon never handed is left to the queue.
 fn settle_echoed(
@@ -239,47 +280,6 @@ fn publish_turn_usage(
             tokens_received,
         },
     );
-}
-
-/// The usage record's entry for a metered delta spent on `owner_thread` under
-/// `provider_account_id`, the account its turn ran on: a helper's conversation's on its child
-/// run's binding as that helper's own, any other on the binding of `filing_run` where one is known,
-/// else of the run its turn belongs to, else the session's. One with no binding to file on is
-/// logged and handed back, for its caller to charge outside any session.
-pub(super) fn attribute_codex_usage(
-    intake: &CodexRoutedFramesIntake<'_>,
-    record: &CodexSessionRecord,
-    owner_thread: &str,
-    delta: MeteredUsageDelta,
-    filing_run: Option<RunId>,
-    provider_account_id: Option<ProviderAccountId>,
-) -> Result<MeteredUsage, Box<MeteredUsageDelta>> {
-    if let Some(child) = record.delivery.child_run_by_thread_id.get(owner_thread) {
-        return Ok(MeteredUsage {
-            session_id: record.session_id,
-            binding_id: child.binding_id.clone(),
-            owner: MeteredUsageOwner::Helper(child.subagent_id.clone()),
-            delta,
-            provider_account_id,
-        });
-    }
-    let (_run_id, binding_id) = match filing_run {
-        Some(run_id) => (Some(run_id), find_run_binding(intake, record, run_id)),
-        None => find_filing_binding(intake, record, delta.attributed_turn_id.as_deref()),
-    };
-    let Some(binding_id) = binding_id else {
-        tracing::warn!(
-            "a codex usage reading has no binding to file on; it is charged outside any session"
-        );
-        return Err(Box::new(delta));
-    };
-    Ok(MeteredUsage {
-        session_id: record.session_id,
-        binding_id,
-        owner: MeteredUsageOwner::Run,
-        delta,
-        provider_account_id,
-    })
 }
 
 // The charge of each of `unbound`, a stream reading no binding takes, with the account it ran on,

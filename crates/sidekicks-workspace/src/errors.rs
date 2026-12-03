@@ -40,44 +40,6 @@ pub(crate) enum WorkspaceRefusal {
     },
 }
 
-impl From<WorkspaceRefusal> for DomainError {
-    fn from(refusal: WorkspaceRefusal) -> Self {
-        let message = refusal.to_string();
-        let (code, detail) = match refusal {
-            WorkspaceRefusal::NotFound { workspace_id } => (
-                RefusalCode::WorkspaceNotFound,
-                json!({ "workspaceId": workspace_id }),
-            ),
-            WorkspaceRefusal::ModeUnsupported { execution_mode } => (
-                RefusalCode::WorkspaceModeUnsupported,
-                json!({ "executionMode": <&'static str>::from(execution_mode) }),
-            ),
-            WorkspaceRefusal::RootUnavailable { workspace_id } => (
-                RefusalCode::WorkspaceRootUnavailable,
-                // A refused bind names no workspace, so its detail is empty.
-                workspace_id.map_or_else(
-                    || json!({}),
-                    |workspace_id| json!({ "workspaceId": workspace_id }),
-                ),
-            ),
-        };
-        DomainError::new(message, code).with_detail(detail)
-    }
-}
-
-fn root_unavailable_message(workspace_id: Option<&WorkspaceId>) -> String {
-    match workspace_id {
-        Some(workspace_id) => {
-            format!(
-                "workspace {workspace_id} lost its working root: new runs are blocked until it is \
-                 repaired"
-            )
-        }
-        None => "workspace binding refused: the repo mount's execution root is no longer reachable"
-            .to_owned(),
-    }
-}
-
 /// What a [`WorkspaceServiceInvariantError`] reports broke; the kinds differ only in what a person
 /// should inspect, and nothing branches on them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,4 +79,42 @@ pub struct WorkspaceServiceInvariantError {
     /// The failure underneath, when one caused it.
     #[source]
     pub(crate) source: Option<Box<dyn Error + Send + Sync>>,
+}
+
+impl From<WorkspaceRefusal> for DomainError {
+    fn from(refusal: WorkspaceRefusal) -> Self {
+        let message = refusal.to_string();
+        let (code, detail) = match refusal {
+            WorkspaceRefusal::NotFound { workspace_id } => (
+                RefusalCode::WorkspaceNotFound,
+                json!({ "workspaceId": workspace_id }),
+            ),
+            WorkspaceRefusal::ModeUnsupported { execution_mode } => (
+                RefusalCode::WorkspaceModeUnsupported,
+                json!({ "executionMode": <&'static str>::from(execution_mode) }),
+            ),
+            WorkspaceRefusal::RootUnavailable { workspace_id } => (
+                RefusalCode::WorkspaceRootUnavailable,
+                // A refused bind names no workspace, so its detail is empty.
+                workspace_id.map_or_else(
+                    || json!({}),
+                    |workspace_id| json!({ "workspaceId": workspace_id }),
+                ),
+            ),
+        };
+        DomainError::new(message, code).with_detail(detail)
+    }
+}
+
+fn root_unavailable_message(workspace_id: Option<&WorkspaceId>) -> String {
+    match workspace_id {
+        Some(workspace_id) => {
+            format!(
+                "workspace {workspace_id} lost its working root: new runs are blocked until it is \
+                 repaired"
+            )
+        }
+        None => "workspace binding refused: the repo mount's execution root is no longer reachable"
+            .to_owned(),
+    }
 }

@@ -7,11 +7,6 @@
 //! helper is not running. The program includes this file by path, beside the socket's message
 //! file, so it names nothing else in this crate and links only the power-event calls.
 
-// The program includes this file by path, which resolves a child module beside the file rather
-// than in its folder, so the path is spelled out for both builds.
-#[path = "program/socket.rs"]
-mod socket;
-
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};
 
@@ -23,11 +18,16 @@ use objc2_io_kit::{
 };
 use sidekicks_contracts::app_identity::APP_BUNDLE_IDENTIFIER;
 
-pub use socket::answer_wake_connection;
-
 // The library re-exports the socket's message types at its root, and the program's root names
 // them too, so `crate::` reaches them in both builds.
 use crate::{WakeRefusal, WakeReply, WakeRequest};
+
+// The program includes this file by path, which resolves a child module beside the file rather
+// than in its folder, so the path is spelled out for both builds.
+#[path = "program/socket.rs"]
+mod socket;
+
+pub use socket::answer_wake_connection;
 
 /// The name the helper's property list gives the one socket launchd holds for it, which the helper
 /// asks launchd for at each start.
@@ -59,6 +59,13 @@ pub trait PowerEvents {
 pub struct WakeBookings<E> {
     events: E,
     booked: BTreeSet<i64>,
+}
+
+/// The system's own power-event queue: each wake is `kIOPMAutoWake`, tagged with the app's bundle
+/// identifier. Both calls need root.
+pub struct SystemPowerEvents {
+    tag: CFRetained<CFString>,
+    wake_type: CFRetained<CFString>,
 }
 
 impl<E: PowerEvents> WakeBookings<E> {
@@ -129,13 +136,6 @@ impl<E: PowerEvents> WakeBookings<E> {
 pub(crate) fn seconds_since_1970(time: SystemTime) -> i64 {
     time.duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs().cast_signed())
-}
-
-/// The system's own power-event queue: each wake is `kIOPMAutoWake`, tagged with the app's bundle
-/// identifier. Both calls need root.
-pub struct SystemPowerEvents {
-    tag: CFRetained<CFString>,
-    wake_type: CFRetained<CFString>,
 }
 
 impl SystemPowerEvents {

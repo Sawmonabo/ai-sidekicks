@@ -32,16 +32,6 @@ use sidekicks_workflow::engine::waits::answers::{EngineAnswers, WaitAnswerError}
 use sidekicks_workflow::engine::waits::form_check::{FormAnswerCheckError, check_form_answer};
 use sidekicks_workflow::engine::waits::{PersonWaitAnswer, PersonWaitRefusal};
 
-/// The pages of a record, from one page up.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the workflow engine's composition, which builds the bridge and registers it"
-    )
-)]
-type QuestionPages = BoundedVec<QuestionPrompt, 1, { usize::MAX }>;
-
 /// The `format` a form's string field carries when its answer is a folder's path.
 #[cfg_attr(
     not(test),
@@ -51,6 +41,15 @@ type QuestionPages = BoundedVec<QuestionPrompt, 1, { usize::MAX }>;
     )
 )]
 const PATH_FIELD_FORMAT: &str = "path";
+/// The pages of a record, from one page up.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the workflow engine's composition, which builds the bridge and registers it"
+    )
+)]
+type QuestionPages = BoundedVec<QuestionPrompt, 1, { usize::MAX }>;
 
 /// The bridge between the workflow engine's form and reply waits and the session's questions: it
 /// asks each wait's question and hands the card's answers to the engine.

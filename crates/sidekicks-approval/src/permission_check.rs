@@ -73,6 +73,10 @@ use crate::rules::{ApprovalRuleError, ApprovalRules};
 use crate::service::{ApprovalService, ApprovalServiceError, RaisedCard};
 use crate::store::StoredApprovalRequest;
 
+pub(crate) mod step_action;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_fixture;
+
 // A tool's name stands within a card's scope, so a tool call's card always reads it.
 const _: () = assert!(PROVIDER_TOOL_NAME_MAX_LEN <= FILE_PATH_MAX_LEN);
 
@@ -714,8 +718,5 @@ fn refuse_withdrawn(withdrawal: &CancellationToken) -> Result<(), PermissionChec
     }
 }
 
-pub(crate) mod step_action;
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_fixture;
 #[cfg(test)]
 pub(crate) mod tests;

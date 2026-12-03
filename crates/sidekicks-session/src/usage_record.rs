@@ -15,11 +15,6 @@
 //! its own refusal. A run past its token limit is stopped on a task of its own, so a report never
 //! waits on a driver.
 
-mod quota_windows;
-pub(crate) mod reads;
-#[cfg(test)]
-mod tests;
-
 use std::error::Error;
 use std::sync::Arc;
 
@@ -71,6 +66,8 @@ use crate::usage_record::reads::{
     read_run_at, read_tally_seed, read_thread_speed_at, read_turn_opening,
 };
 
+mod quota_windows;
+pub(crate) mod reads;
 /// The statements the usage record prepares on the shared read pool: a binding, an account's
 /// credential generation and its stored quota windows, a helper's run, a run's state, its admitted
 /// token limit and its token count, the turn a provider's turn id opened with the run's rollbacks
@@ -788,3 +785,6 @@ fn row_token_count(payload: &UsageTokenCountRecordedPayload) -> u64 {
     let figure = |figure: Option<SafeInt<0>>| figure.map_or(0, SafeInt::get);
     figure(payload.input_tokens).saturating_add(figure(payload.output_tokens))
 }
+
+#[cfg(test)]
+mod tests;

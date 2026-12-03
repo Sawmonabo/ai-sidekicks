@@ -27,17 +27,6 @@ pub(super) enum HeldRequest {
     },
 }
 
-impl HeldRequest {
-    /// The kind a failed hand-off is recorded under.
-    pub(super) fn kind(&self) -> &'static str {
-        match self {
-            Self::Ask(_) => "permissionAsk",
-            Self::Question(_) => "question",
-            Self::Plan { .. } => "plan",
-        }
-    }
-}
-
 /// A request recorded before it is attributed; `admission` tells this recording from a later one
 /// under the same id, and `is_handed_on` says its service has it, so a withdrawal is handed on too.
 pub(super) struct PendingRequest {
@@ -75,6 +64,17 @@ struct SessionRequests {
 pub(super) struct RequestTables {
     by_session: HashMap<SessionId, SessionRequests>,
     next_admission: u64,
+}
+
+impl HeldRequest {
+    /// The kind a failed hand-off is recorded under.
+    pub(super) fn kind(&self) -> &'static str {
+        match self {
+            Self::Ask(_) => "permissionAsk",
+            Self::Question(_) => "question",
+            Self::Plan { .. } => "plan",
+        }
+    }
 }
 
 impl RequestTables {

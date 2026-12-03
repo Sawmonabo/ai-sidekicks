@@ -10,9 +10,6 @@
 //! holds, and a read on the person's own folder with no fitting service there runs one on a
 //! socket of its own beside it.
 
-pub(crate) mod personal_folder;
-pub(crate) mod terminal_sessions;
-
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io;
@@ -53,6 +50,9 @@ use crate::driver::codex::session::errors::CodexError;
 use crate::driver::contract::error::DriverError;
 use crate::driver::daemon_stop::DaemonStopIntent;
 use crate::service_log::provider_service_log_file_of_key;
+
+pub(crate) mod personal_folder;
+pub(crate) mod terminal_sessions;
 
 /// The folder under a Codex home that holds its control sockets.
 const CODEX_CONTROL_SOCKET_FOLDER: &str = "app-server-control";
@@ -110,6 +110,10 @@ struct RegisteredServices {
     // transient service is made.
     is_shutting_down: bool,
 }
+
+/// A home resolver answering the one home a test names for every account and for terminal reach.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) struct OneHome(pub(crate) CodexServiceHome);
 
 impl CodexServiceRegistry {
     /// A registry resolving homes through `homes`, whose services share `dependencies`.
@@ -699,10 +703,6 @@ impl CodexServiceRegistry {
             .insert(service.home().codex_home.clone(), Arc::clone(service));
     }
 }
-
-/// A home resolver answering the one home a test names for every account and for terminal reach.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) struct OneHome(pub(crate) CodexServiceHome);
 
 #[cfg(any(test, feature = "test-support"))]
 impl CodexHomeResolver for OneHome {

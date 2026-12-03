@@ -17,6 +17,32 @@ use super::attributes::AttributeList;
 use crate::path::rules::windows::command_line::{COMMAND_LINE_UNITS, compose_wide_command_line};
 use crate::windows::wide_text::{refuse_nul, wide_text};
 
+/// The executable, command line and optional replacement values for a new process.
+pub(crate) struct ProcessLaunch<'a> {
+    /// The NUL-terminated executable path.
+    pub(crate) program: &'a [u16],
+    /// The writable, NUL-terminated command line.
+    pub(crate) command_line: &'a mut [u16],
+    /// The double-NUL-terminated environment, or none to inherit it.
+    pub(crate) environment: Option<&'a [u16]>,
+    /// The NUL-terminated current directory, or none to inherit it.
+    pub(crate) working_folder: Option<&'a [u16]>,
+    /// The descriptor for the process handle returned by the kernel, or the default.
+    pub(crate) process_security: Option<&'a SECURITY_ATTRIBUTES>,
+    /// The descriptor for the primary thread handle returned by the kernel, or the default.
+    pub(crate) thread_security: Option<&'a SECURITY_ATTRIBUTES>,
+}
+
+/// The native process and primary thread handles as returned from process creation.
+pub(crate) struct LaunchedProcess {
+    /// The live process handle.
+    pub(crate) process: OwnedHandle,
+    /// The native primary thread handle, which can resume a suspended start.
+    pub(crate) thread: OwnedHandle,
+    /// The Windows process id.
+    pub(crate) id: u32,
+}
+
 /// Builds the native command line without losing non-Unicode arguments.
 pub(crate) fn compose_checked_command_line<'a>(
     argument_zero: &OsStr,
@@ -43,32 +69,6 @@ pub(crate) fn compose_checked_command_line<'a>(
         ));
     }
     Ok(command_line)
-}
-
-/// The executable, command line and optional replacement values for a new process.
-pub(crate) struct ProcessLaunch<'a> {
-    /// The NUL-terminated executable path.
-    pub(crate) program: &'a [u16],
-    /// The writable, NUL-terminated command line.
-    pub(crate) command_line: &'a mut [u16],
-    /// The double-NUL-terminated environment, or none to inherit it.
-    pub(crate) environment: Option<&'a [u16]>,
-    /// The NUL-terminated current directory, or none to inherit it.
-    pub(crate) working_folder: Option<&'a [u16]>,
-    /// The descriptor for the process handle returned by the kernel, or the default.
-    pub(crate) process_security: Option<&'a SECURITY_ATTRIBUTES>,
-    /// The descriptor for the primary thread handle returned by the kernel, or the default.
-    pub(crate) thread_security: Option<&'a SECURITY_ATTRIBUTES>,
-}
-
-/// The native process and primary thread handles as returned from process creation.
-pub(crate) struct LaunchedProcess {
-    /// The live process handle.
-    pub(crate) process: OwnedHandle,
-    /// The native primary thread handle, which can resume a suspended start.
-    pub(crate) thread: OwnedHandle,
-    /// The Windows process id.
-    pub(crate) id: u32,
 }
 
 /// Starts a process with the specified attributes and optional standard handles. Only handles

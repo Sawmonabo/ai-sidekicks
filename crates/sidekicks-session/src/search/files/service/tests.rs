@@ -40,6 +40,109 @@ const WATCHED: FolderWatchChangeKind = FolderWatchChangeKind::Changed {
     mode: WorkingTreeChangeMode::Watch,
 };
 
+// Killed by keeping a row whose real location leaves the folder (`starts_with` dropped) or
+// is the folder itself (the strict `!=` dropped).
+#[rstest]
+#[case::to_a_file_outside("escape", "../outside.txt")]
+#[case::to_the_folder_itself("itself", ".")]
+#[tokio::test]
+async fn file_search_drops_a_link_that_does_not_stay_inside_the_folder(
+    #[case] link: &str,
+    #[case] target: &str,
+) {
+    let git = test_git_runner();
+    let root = tempfile::tempdir().expect("the temporary folder is made");
+    let folder = root.path().join("folder");
+    std::fs::create_dir(&folder).expect("the working folder is made");
+    std::fs::write(folder.join("inside.txt"), "inside\n").expect("a file is written");
+    std::fs::write(root.path().join("outside.txt"), "outside\n").expect("a file is written");
+    write_link(&git, &root.path().join("links"), &folder, link, target).await;
+    let harness = harness(git, &folder).await;
+
+    let response = harness
+        .service
+        .search(everything(harness.session_id))
+        .await
+        .expect("the folder is searched");
+
+    assert_eq!(
+        response.entries,
+        [SessionFileSearchEntry {
+            path: FilesystemPath::new("inside.txt".to_owned()).expect("a path"),
+            kind: SessionFileSearchEntryKind::File,
+        }]
+    );
+}
+
+// Killed by a walk that runs only while a search waits on it (the dropped search's walk is
+// never kept), by a follower that never drops a listing on a change, and by listings keyed by
+// the folder as stored, here a link, instead of by its resolved path.
+#[tokio::test]
+async fn file_search_keeps_a_walk_no_search_waits_on_until_the_folder_changes() {
+    let git = test_git_runner();
+    let root = tempfile::tempdir().expect("the temporary folder is made");
+    let folder = folder_with_a_file(root.path());
+    write_link(
+        &git,
+        &root.path().join("links"),
+        root.path(),
+        "linked",
+        "folder",
+    )
+    .await;
+    let linked = root.path().join("linked");
+    let harness = harness(git, &linked).await;
+    let key = watch_key(&folder).await;
+    harness.tell(&key, WATCHED).await;
+
+    // A search dropped once its walk began.
+    drop(harness.service.listing_of(None, linked, key.clone()));
+    tokio::time::timeout(WAIT, harness.service.stop())
+        .await
+        .expect("the walk ends with no search waiting on it");
+    std::fs::write(folder.join("b.txt"), "b\n").expect("a file is written");
+    let kept = harness.search_paths().await;
+    harness.tell(&key, WATCHED).await;
+    let fresh = harness.search_paths().await;
+
+    assert_eq!(kept, ["a.txt"]);
+    assert_eq!(fresh, ["a.txt", "b.txt"]);
+}
+
+// Killed by a watch's end that leaves the folder's entry, so the map never shrinks.
+#[tokio::test]
+async fn file_search_forgets_a_folder_once_its_watch_ends() {
+    let root = tempfile::tempdir().expect("the temporary folder is made");
+    let folder = folder_with_a_file(root.path());
+    let harness = harness(test_git_runner(), &folder).await;
+    let key = watch_key(&folder).await;
+    harness.tell(&key, WATCHED).await;
+    harness.search_paths().await;
+    let was_kept = lock_listings(&harness.service.listings)
+        .by_folder
+        .get(&key)
+        .is_some_and(|listings| listings.kept.is_some());
+
+    harness.tell(&key, FolderWatchChangeKind::Unwatched).await;
+
+    assert!(was_kept, "the watched folder's listing is kept");
+    assert!(
+        !lock_listings(&harness.service.listings)
+            .by_folder
+            .contains_key(&key),
+        "the folder is forgotten once its watch ends"
+    );
+}
+
+// The answer's paths, in its order.
+fn paths_of(response: &SessionFileSearchResponse) -> Vec<&str> {
+    response
+        .entries
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect()
+}
+
 /// A session whose working folder is `folder`, the search over it, the folder changes it hears and
 /// how the watch follows each folder, which a feed opened after a lag answers; the writer is kept
 /// so the database stays open.
@@ -171,107 +274,4 @@ async fn watch_key(folder: &Path) -> PathBuf {
     canonical_folder_path(folder)
         .await
         .expect("the folder resolves")
-}
-
-// Killed by keeping a row whose real location leaves the folder (`starts_with` dropped) or
-// is the folder itself (the strict `!=` dropped).
-#[rstest]
-#[case::to_a_file_outside("escape", "../outside.txt")]
-#[case::to_the_folder_itself("itself", ".")]
-#[tokio::test]
-async fn file_search_drops_a_link_that_does_not_stay_inside_the_folder(
-    #[case] link: &str,
-    #[case] target: &str,
-) {
-    let git = test_git_runner();
-    let root = tempfile::tempdir().expect("the temporary folder is made");
-    let folder = root.path().join("folder");
-    std::fs::create_dir(&folder).expect("the working folder is made");
-    std::fs::write(folder.join("inside.txt"), "inside\n").expect("a file is written");
-    std::fs::write(root.path().join("outside.txt"), "outside\n").expect("a file is written");
-    write_link(&git, &root.path().join("links"), &folder, link, target).await;
-    let harness = harness(git, &folder).await;
-
-    let response = harness
-        .service
-        .search(everything(harness.session_id))
-        .await
-        .expect("the folder is searched");
-
-    assert_eq!(
-        response.entries,
-        [SessionFileSearchEntry {
-            path: FilesystemPath::new("inside.txt".to_owned()).expect("a path"),
-            kind: SessionFileSearchEntryKind::File,
-        }]
-    );
-}
-
-// The answer's paths, in its order.
-fn paths_of(response: &SessionFileSearchResponse) -> Vec<&str> {
-    response
-        .entries
-        .iter()
-        .map(|entry| entry.path.as_str())
-        .collect()
-}
-
-// Killed by a walk that runs only while a search waits on it (the dropped search's walk is
-// never kept), by a follower that never drops a listing on a change, and by listings keyed by
-// the folder as stored, here a link, instead of by its resolved path.
-#[tokio::test]
-async fn file_search_keeps_a_walk_no_search_waits_on_until_the_folder_changes() {
-    let git = test_git_runner();
-    let root = tempfile::tempdir().expect("the temporary folder is made");
-    let folder = folder_with_a_file(root.path());
-    write_link(
-        &git,
-        &root.path().join("links"),
-        root.path(),
-        "linked",
-        "folder",
-    )
-    .await;
-    let linked = root.path().join("linked");
-    let harness = harness(git, &linked).await;
-    let key = watch_key(&folder).await;
-    harness.tell(&key, WATCHED).await;
-
-    // A search dropped once its walk began.
-    drop(harness.service.listing_of(None, linked, key.clone()));
-    tokio::time::timeout(WAIT, harness.service.stop())
-        .await
-        .expect("the walk ends with no search waiting on it");
-    std::fs::write(folder.join("b.txt"), "b\n").expect("a file is written");
-    let kept = harness.search_paths().await;
-    harness.tell(&key, WATCHED).await;
-    let fresh = harness.search_paths().await;
-
-    assert_eq!(kept, ["a.txt"]);
-    assert_eq!(fresh, ["a.txt", "b.txt"]);
-}
-
-// Killed by a watch's end that leaves the folder's entry, so the map never shrinks.
-#[tokio::test]
-async fn file_search_forgets_a_folder_once_its_watch_ends() {
-    let root = tempfile::tempdir().expect("the temporary folder is made");
-    let folder = folder_with_a_file(root.path());
-    let harness = harness(test_git_runner(), &folder).await;
-    let key = watch_key(&folder).await;
-    harness.tell(&key, WATCHED).await;
-    harness.search_paths().await;
-    let was_kept = lock_listings(&harness.service.listings)
-        .by_folder
-        .get(&key)
-        .is_some_and(|listings| listings.kept.is_some());
-
-    harness.tell(&key, FolderWatchChangeKind::Unwatched).await;
-
-    assert!(was_kept, "the watched folder's listing is kept");
-    assert!(
-        !lock_listings(&harness.service.listings)
-            .by_folder
-            .contains_key(&key),
-        "the folder is forgotten once its watch ends"
-    );
 }

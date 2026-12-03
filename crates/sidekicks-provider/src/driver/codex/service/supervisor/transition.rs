@@ -5,10 +5,6 @@
 //! wait and watch takes a ticket of its own; an outcome whose ticket the state no longer names is
 //! stale, and one that carries a connection or a process is torn down, never dropped.
 
-pub(crate) mod action;
-pub(crate) mod event;
-pub(crate) mod state;
-
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -23,6 +19,10 @@ use crate::driver::codex::service::supervisor::transition::event::SupervisorEven
 use crate::driver::codex::service::supervisor::transition::state::{StoppingThen, SupervisorState};
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::daemon_stop::DaemonStopIntent;
+
+pub(crate) mod action;
+pub(crate) mod event;
+pub(crate) mod state;
 
 /// How long a service the daemon started may answer nothing, since its connection dropped or a
 /// request on its open connection went unanswered, before the daemon ends it as a crash.
@@ -59,13 +59,6 @@ pub(crate) enum CodexServiceAvailability {
     ShutDown,
 }
 
-impl CodexServiceAvailability {
-    /// Whether the service is on its way back up: starting, reconnecting or restarting.
-    pub(crate) const fn is_coming_back(&self) -> bool {
-        matches!(self, Self::Starting | Self::Reconnecting | Self::Restarting)
-    }
-}
-
 /// One supervisor's state, its kind and its crash window.
 #[derive(Debug)]
 pub(crate) struct Supervision {
@@ -77,6 +70,13 @@ pub(crate) struct Supervision {
     next_ticket: u64,
     // Whether another service took this one's place on its home.
     is_replaced: bool,
+}
+
+impl CodexServiceAvailability {
+    /// Whether the service is on its way back up: starting, reconnecting or restarting.
+    pub(crate) const fn is_coming_back(&self) -> bool {
+        matches!(self, Self::Starting | Self::Reconnecting | Self::Restarting)
+    }
 }
 
 impl Supervision {

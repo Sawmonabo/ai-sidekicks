@@ -18,6 +18,64 @@ pub const PROVIDER_LINE_SHELLS: [&str; 3] = ["zsh", "bash", "sh"];
 // The folders a provider's shell is named from, beside its bare name.
 const PROVIDER_SHELL_FOLDERS: [&str; 2] = ["/bin/", "/usr/bin/"];
 
+/// Which of a command's argument words make a line it hands a shell.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommandStringWords {
+    /// The words from the one at `from` up to the one at `end`, joined by spaces, as `eval` and
+    /// `watch` join them.
+    Joined { from: usize, end: usize },
+    /// The word at `index` past its first `skipped_bytes` bytes: a shell's `-c` string whole, or
+    /// the value of `su`'s command option, which may follow the option's name in its own word.
+    One { index: usize, skipped_bytes: usize },
+}
+
+/// A listed program that hands a shell a line, and how its words make it.
+#[derive(Clone, Copy)]
+pub(super) enum ShellLineProgram {
+    Eval,
+    Su,
+    Alias,
+    /// A trap's line, its first operand.
+    Trap,
+    /// `watch`'s words after its options, which it joins into a line for `sh -c`.
+    Watch(LineOptions),
+    /// zsh's `emulate <shell> -c <line>`.
+    Emulate,
+    /// A program one of whose options names the line, as `compgen -C <line>` does.
+    OptionLine(LineOptions),
+    /// The shell's own runner of a file, `source` or `.`, whose file is not read.
+    Source,
+}
+
+/// A listed shell's grammar: how its words name the line it runs, and the shell a workflow's
+/// command step runs under, whose grammar decides how a value filled into the step's line is
+/// referenced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellGrammar {
+    /// `-c` among its short options runs the first word after them; each `o` or `O` of a short
+    /// cluster takes the next word, and so does each of these options.
+    Posix(&'static [&'static str]),
+    /// fish's `-c`/`--command` and `-C`/`--init-command` values.
+    Fish,
+    /// csh's and tcsh's `-c`, alone or in a cluster, runs the word after it; `-b` ends options.
+    Csh,
+    /// cmd's words after `/c`, `/k` or `/r`, joined.
+    Cmd,
+    /// PowerShell's words after `-Command` or `-c`, joined, or the value of `-Command:<line>`.
+    PowerShell,
+}
+
+/// How a program's options name the line it hands a shell: the options whose value is the line,
+/// those whose value is anything else, the letters whose optional value is only the rest of their
+/// cluster, and whether options may follow its operands, as GNU's getopt reads them.
+#[derive(Clone, Copy)]
+pub(super) struct LineOptions {
+    pub(super) options_naming_the_line: &'static [&'static str],
+    pub(super) options_with_value: &'static [&'static str],
+    pub(super) letters_with_attached_value: &'static str,
+    pub(super) reads_past_operands: bool,
+}
+
 /// The command line `line` runs when it is a provider's argv joined by `shlex`: one of
 /// `PROVIDER_LINE_SHELLS`, named alone or from `/bin` or `/usr/bin`, or one of `provider_shells`,
 /// the exact paths the provider may start a line's shell at, handed its whole line with `-c`,
@@ -64,26 +122,6 @@ pub fn unwrap_shell_command_line<'l>(
         }
         Some(_) | None => Cow::Borrowed(line),
     }
-}
-
-// Whether a shell's words before its string are a provider's own: `-c`, `-lc`, `-cl` or `-l -c`.
-fn is_provider_line_form(options: &[String]) -> bool {
-    match options {
-        [form] => matches!(form.as_str(), "-c" | "-lc" | "-cl"),
-        [login, line] => login == "-l" && line == "-c",
-        _ => false,
-    }
-}
-
-/// Which of a command's argument words make a line it hands a shell.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum CommandStringWords {
-    /// The words from the one at `from` up to the one at `end`, joined by spaces, as `eval` and
-    /// `watch` join them.
-    Joined { from: usize, end: usize },
-    /// The word at `index` past its first `skipped_bytes` bytes: a shell's `-c` string whole, or
-    /// the value of `su`'s command option, which may follow the option's name in its own word.
-    One { index: usize, skipped_bytes: usize },
 }
 
 /// The words of `program`'s arguments that make each line it hands a shell, none when it hands
@@ -180,6 +218,15 @@ pub(super) fn runs_its_words_as_a_line(program: impl WordText) -> bool {
     )
 }
 
+// Whether a shell's words before its string are a provider's own: `-c`, `-lc`, `-cl` or `-l -c`.
+fn is_provider_line_form(options: &[String]) -> bool {
+    match options {
+        [form] => matches!(form.as_str(), "-c" | "-lc" | "-cl"),
+        [login, line] => login == "-l" && line == "-c",
+        _ => false,
+    }
+}
+
 // Whether a shell reading `operand` reads its line from its input: no operand, `-s`, or a script
 // operand that names the input.
 fn operand_reads_input<W: WordText>(
@@ -224,53 +271,6 @@ fn names_the_input(word: impl WordText) -> bool {
         }
     }
     (is_absolute || climbs_past_start) && INPUT_PATHS.contains(&segments.as_slice())
-}
-
-/// A listed program that hands a shell a line, and how its words make it.
-#[derive(Clone, Copy)]
-pub(super) enum ShellLineProgram {
-    Eval,
-    Su,
-    Alias,
-    /// A trap's line, its first operand.
-    Trap,
-    /// `watch`'s words after its options, which it joins into a line for `sh -c`.
-    Watch(LineOptions),
-    /// zsh's `emulate <shell> -c <line>`.
-    Emulate,
-    /// A program one of whose options names the line, as `compgen -C <line>` does.
-    OptionLine(LineOptions),
-    /// The shell's own runner of a file, `source` or `.`, whose file is not read.
-    Source,
-}
-
-/// A listed shell's grammar: how its words name the line it runs, and the shell a workflow's
-/// command step runs under, whose grammar decides how a value filled into the step's line is
-/// referenced.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShellGrammar {
-    /// `-c` among its short options runs the first word after them; each `o` or `O` of a short
-    /// cluster takes the next word, and so does each of these options.
-    Posix(&'static [&'static str]),
-    /// fish's `-c`/`--command` and `-C`/`--init-command` values.
-    Fish,
-    /// csh's and tcsh's `-c`, alone or in a cluster, runs the word after it; `-b` ends options.
-    Csh,
-    /// cmd's words after `/c`, `/k` or `/r`, joined.
-    Cmd,
-    /// PowerShell's words after `-Command` or `-c`, joined, or the value of `-Command:<line>`.
-    PowerShell,
-}
-
-/// How a program's options name the line it hands a shell: the options whose value is the line,
-/// those whose value is anything else, the letters whose optional value is only the rest of their
-/// cluster, and whether options may follow its operands, as GNU's getopt reads them.
-#[derive(Clone, Copy)]
-pub(super) struct LineOptions {
-    pub(super) options_naming_the_line: &'static [&'static str],
-    pub(super) options_with_value: &'static [&'static str],
-    pub(super) letters_with_attached_value: &'static str,
-    pub(super) reads_past_operands: bool,
 }
 
 const NO_OPTIONS: LineOptions = LineOptions {

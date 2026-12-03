@@ -59,9 +59,11 @@ use crate::driver::codex::session::inbound::codex_session_inbound;
 use crate::driver::codex::session::owed_turn_ends::is_codex_turn_in_progress;
 use crate::driver::codex::session::slots::let_go_codex_thread;
 use crate::driver::codex::session::state::{CodexEstablishedConversation, CodexSessionRecord};
-use crate::driver::codex::thread::settings::hook_rows::sends_codex_daemon_hook_rows;
-use crate::driver::codex::thread::settings::memories::compose_codex_bare_thread_resume_with_memory_switch;
-use crate::driver::codex::thread::settings::tool_servers::CodexDaemonToolServers;
+use crate::driver::codex::thread::settings::{
+    hook_rows::sends_codex_daemon_hook_rows,
+    memories::compose_codex_bare_thread_resume_with_memory_switch,
+    tool_servers::CodexDaemonToolServers,
+};
 use crate::driver::codex::thread::view::CodexThreadStatus;
 use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::driver::session_control::{
@@ -82,6 +84,19 @@ pub(crate) struct CodexRestoredHelper {
     pub(crate) prior_emitted: UsageAxisCounts,
     /// The model its reopen named, `None` for one only listed or a reply naming none.
     pub(crate) model: Option<String>,
+}
+
+/// A live helper run, with the run it was started beneath, whether the service holds its
+/// conversation loaded, whether it is held on the person, and its newest turn and model once read.
+struct AdoptedHelper {
+    // Its id, which is its conversation's.
+    subagent_id: SubagentId,
+    run_id: RunId,
+    parent_run_id: RunId,
+    is_loaded: bool,
+    is_held: bool,
+    newest_turn: Option<CodexListedTurn>,
+    model: Option<String>,
 }
 
 impl CodexSessionEstablishment {
@@ -467,6 +482,22 @@ pub(super) fn answer_codex_resumed_turns<'turns>(
         .collect()
 }
 
+impl AdoptedHelper {
+    // What Codex holds of the helper's turn, read from its newest turn: one over ended, one running
+    // on a loaded conversation still runs, and one running on an unloaded conversation is gone,
+    // since Codex unloads only an idle helper, so its turn died with a service; with no turn read,
+    // the helper is gone.
+    fn answer(&self) -> ProviderTurnAnswer {
+        match &self.newest_turn {
+            Some(newest) if !is_codex_turn_in_progress(&newest.turn) => {
+                ProviderTurnAnswer::EndedByProvider
+            }
+            Some(_) if self.is_loaded => ProviderTurnAnswer::StillRunning,
+            Some(_) | None => ProviderTurnAnswer::Gone,
+        }
+    }
+}
+
 // What Codex holds of one run's turns `turn_ids`, as `answer_codex_resumed_turns` reads it.
 fn answer_turns(
     status: Option<CodexThreadStatus>,
@@ -525,35 +556,6 @@ fn bind_open_turns(
         is_bound = true;
     }
     is_bound
-}
-
-/// A live helper run, with the run it was started beneath, whether the service holds its
-/// conversation loaded, whether it is held on the person, and its newest turn and model once read.
-struct AdoptedHelper {
-    // Its id, which is its conversation's.
-    subagent_id: SubagentId,
-    run_id: RunId,
-    parent_run_id: RunId,
-    is_loaded: bool,
-    is_held: bool,
-    newest_turn: Option<CodexListedTurn>,
-    model: Option<String>,
-}
-
-impl AdoptedHelper {
-    // What Codex holds of the helper's turn, read from its newest turn: one over ended, one running
-    // on a loaded conversation still runs, and one running on an unloaded conversation is gone,
-    // since Codex unloads only an idle helper, so its turn died with a service; with no turn read,
-    // the helper is gone.
-    fn answer(&self) -> ProviderTurnAnswer {
-        match &self.newest_turn {
-            Some(newest) if !is_codex_turn_in_progress(&newest.turn) => {
-                ProviderTurnAnswer::EndedByProvider
-            }
-            Some(_) if self.is_loaded => ProviderTurnAnswer::StillRunning,
-            Some(_) | None => ProviderTurnAnswer::Gone,
-        }
-    }
 }
 
 // The live helper runs of `live_runs` whose parent run the log names, so a child run can be bound

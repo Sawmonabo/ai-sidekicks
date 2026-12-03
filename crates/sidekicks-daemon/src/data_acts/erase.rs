@@ -46,6 +46,9 @@ use crate::daemon::process::DAEMON_STOP_DRAIN_BOUND;
 
 pub(crate) mod mode;
 
+// The two statements the read of the sessions' folders on other volumes prepares.
+const VOLUME_FOLDERS_STATEMENTS: usize = 2;
+
 /// One step of the erase that the running daemon carries out.
 pub(crate) type EraseStep = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
@@ -53,9 +56,6 @@ pub(crate) type EraseStep = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync
 /// with why and whether a row could not be named; fails when the homes cannot be read.
 pub(crate) type AccountsSignOut =
     Arc<dyn Fn() -> BoxFuture<'static, Result<HomesSignOut, AccountHomesReadError>> + Send + Sync>;
-
-// The two statements the read of the sessions' folders on other volumes prepares.
-const VOLUME_FOLDERS_STATEMENTS: usize = 2;
 
 /// What the erase acts on.
 pub(crate) struct DataEraseDeps {
@@ -329,15 +329,6 @@ impl DataErase {
     }
 }
 
-// The wire's word for why `failure` left an account signed in.
-fn sign_out_failure(failure: &HomeSignOutError) -> DataEraseSignOutFailure {
-    match failure {
-        HomeSignOutError::NoProvider => DataEraseSignOutFailure::NoProvider,
-        HomeSignOutError::SignOut(_) => DataEraseSignOutFailure::Refused,
-        HomeSignOutError::Overran => DataEraseSignOutFailure::TimedOut,
-    }
-}
-
 /// Ends, with `data_folder` the data folder, the lasting services each provider's records name,
 /// one provider after another, and answers every failure met; an empty list when all ended.
 pub(crate) async fn stop_every_recorded_service(
@@ -423,6 +414,15 @@ pub(crate) async fn erase_data(
     match deleted {
         Ok(()) => DataEraseOutcome::Erased,
         Err(left) => DataEraseOutcome::FolderNotDeletedWhole(left),
+    }
+}
+
+// The wire's word for why `failure` left an account signed in.
+fn sign_out_failure(failure: &HomeSignOutError) -> DataEraseSignOutFailure {
+    match failure {
+        HomeSignOutError::NoProvider => DataEraseSignOutFailure::NoProvider,
+        HomeSignOutError::SignOut(_) => DataEraseSignOutFailure::Refused,
+        HomeSignOutError::Overran => DataEraseSignOutFailure::TimedOut,
     }
 }
 

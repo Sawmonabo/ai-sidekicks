@@ -29,79 +29,10 @@ const CLOSE_ENDINGS: [TerminalSignal; 3] = [
     TerminalSignal::Kill,
 ];
 
-/// What a stop does to one shell's program; the terminal implements it, a test fakes it.
-pub(crate) trait ChildEnding: Send + Sync + 'static {
-    /// The program's process id, when the system gave one.
-    fn process_id(&self) -> Option<u32>;
-    /// Sends `signal` to the program's process; succeeds, sending nothing, once it has exited.
-    fn send_signal(&self, signal: TerminalSignal) -> io::Result<()>;
-    /// Writes byte `0x03` to the terminal's input; fails when the write is refused or left
-    /// unwritten.
-    fn write_interrupt(&self) -> impl Future<Output = Result<(), TerminalWriteError>> + Send;
-    /// Sends a break event to the console of the process `process_id`; fails when it cannot be
-    /// sent.
-    fn send_console_break(&self, process_id: u32) -> impl Future<Output = io::Result<()>> + Send;
-    /// Ends the process `process_id` and every process it started outright; fails when the system
-    /// could not end them.
-    fn end_tree(&self, process_id: u32) -> impl Future<Output = io::Result<ProcessTreeEnd>> + Send;
-    /// Whether the program has exited.
-    fn has_child_exited(&self) -> bool;
-    /// Resolves once the program has exited.
-    fn child_exited(&self) -> impl Future<Output = ()> + Send;
-    /// Reports the exit of an outright end the system never confirmed, unless an exit came first.
-    fn report_forced_end(&self);
-}
-
 /// A terminal's one pending escalation: every signal cancels it first, so a stale one cannot end
 /// the program later, possibly under a reused process id.
 pub(crate) struct Escalation {
     pending: Mutex<Option<AbortHandle>>,
-}
-
-impl Escalation {
-    /// No escalation pending.
-    pub(crate) fn new() -> Self {
-        Self {
-            pending: Mutex::new(None),
-        }
-    }
-
-    /// Makes `handle`'s task the pending escalation, aborting the one it replaces.
-    fn arm(&self, handle: AbortHandle) {
-        // The slot holds no invariant a panic could break, so a poisoned lock is still sound.
-        let replaced = lock(&self.pending).replace(handle);
-        if let Some(replaced) = replaced {
-            replaced.abort();
-        }
-    }
-
-    /// Aborts `handle`'s task when it is still the pending escalation, leaving a later one armed.
-    fn disarm(&self, handle: &AbortHandle) {
-        let mut pending = lock(&self.pending);
-        if pending
-            .as_ref()
-            .is_some_and(|armed| armed.id() == handle.id())
-        {
-            pending.take();
-            handle.abort();
-        }
-    }
-
-    /// Aborts the pending escalation, if one is armed.
-    fn cancel(&self) {
-        let pending = lock(&self.pending).take();
-        if let Some(pending) = pending {
-            pending.abort();
-        }
-    }
-}
-
-impl Drop for Escalation {
-    fn drop(&mut self) {
-        if let Some(pending) = get_mut(&mut self.pending).take() {
-            pending.abort();
-        }
-    }
 }
 
 /// Why a signal or a stop did not reach a shell's program.
@@ -127,12 +58,27 @@ pub enum KillError {
     },
 }
 
-/// Names a process for an error message.
-fn describe_process(process_id: Option<u32>) -> String {
-    match process_id {
-        Some(process_id) => format!("process {process_id}"),
-        None => "with no process id".to_owned(),
-    }
+/// What a stop does to one shell's program; the terminal implements it, a test fakes it.
+pub(crate) trait ChildEnding: Send + Sync + 'static {
+    /// The program's process id, when the system gave one.
+    fn process_id(&self) -> Option<u32>;
+    /// Sends `signal` to the program's process; succeeds, sending nothing, once it has exited.
+    fn send_signal(&self, signal: TerminalSignal) -> io::Result<()>;
+    /// Writes byte `0x03` to the terminal's input; fails when the write is refused or left
+    /// unwritten.
+    fn write_interrupt(&self) -> impl Future<Output = Result<(), TerminalWriteError>> + Send;
+    /// Sends a break event to the console of the process `process_id`; fails when it cannot be
+    /// sent.
+    fn send_console_break(&self, process_id: u32) -> impl Future<Output = io::Result<()>> + Send;
+    /// Ends the process `process_id` and every process it started outright; fails when the system
+    /// could not end them.
+    fn end_tree(&self, process_id: u32) -> impl Future<Output = io::Result<ProcessTreeEnd>> + Send;
+    /// Whether the program has exited.
+    fn has_child_exited(&self) -> bool;
+    /// Resolves once the program has exited.
+    fn child_exited(&self) -> impl Future<Output = ()> + Send;
+    /// Reports the exit of an outright end the system never confirmed, unless an exit came first.
+    fn report_forced_end(&self);
 }
 
 /// Delivers a signal by `route` after cancelling the pending escalation, answering once the
@@ -184,43 +130,6 @@ pub(crate) async fn deliver_signal<E: ChildEnding>(
     }
 }
 
-/// Ends the program's tree outright, then reports its forced exit unless the program's own exit
-/// came first: the report waits for the end to succeed, fail or pass its bound.
-async fn hard_stop<E: ChildEnding>(ending: &E, process_id: u32) {
-    end_tree_within_bound(ending, process_id).await;
-    if !ending.has_child_exited() {
-        ending.report_forced_end();
-    }
-}
-
-/// Ends the program's tree outright and waits for that up to its bound, logging how it went.
-async fn end_tree_within_bound<E: ChildEnding>(ending: &E, process_id: u32) {
-    match tokio::time::timeout(HELPER_PROGRAM_TIME_LIMIT, ending.end_tree(process_id)).await {
-        Ok(Ok(tree_end)) => {
-            tracing::debug!(
-                process_id,
-                ?tree_end,
-                "a terminal's program tree was ended outright"
-            );
-        }
-        Ok(Err(error)) => {
-            tracing::warn!(
-                process_id,
-                error = &error as &(dyn Error + 'static),
-                "a terminal's program tree could not be ended outright; its exit is reported anyway"
-            );
-        }
-        Err(elapsed) => {
-            tracing::warn!(
-                process_id,
-                %elapsed,
-                "the outright end of a terminal's program tree did not finish in time; its exit is \
-                 reported anyway"
-            );
-        }
-    }
-}
-
 /// Ends the program for a close after cancelling the pending escalation: a hangup, a stop and a
 /// kill in turn, each reaching it by `route_of` and each lasting at most its step, its delivery
 /// included, stopping once the program has exited. Nothing is reported, since a closing terminal
@@ -266,6 +175,89 @@ pub(crate) async fn end_through_endings<E: ChildEnding>(
     })
 }
 
+impl Escalation {
+    /// No escalation pending.
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: Mutex::new(None),
+        }
+    }
+
+    /// Makes `handle`'s task the pending escalation, aborting the one it replaces.
+    fn arm(&self, handle: AbortHandle) {
+        // The slot holds no invariant a panic could break, so a poisoned lock is still sound.
+        let replaced = lock(&self.pending).replace(handle);
+        if let Some(replaced) = replaced {
+            replaced.abort();
+        }
+    }
+
+    /// Aborts `handle`'s task when it is still the pending escalation, leaving a later one armed.
+    fn disarm(&self, handle: &AbortHandle) {
+        let mut pending = lock(&self.pending);
+        if pending
+            .as_ref()
+            .is_some_and(|armed| armed.id() == handle.id())
+        {
+            pending.take();
+            handle.abort();
+        }
+    }
+
+    /// Aborts the pending escalation, if one is armed.
+    fn cancel(&self) {
+        let pending = lock(&self.pending).take();
+        if let Some(pending) = pending {
+            pending.abort();
+        }
+    }
+}
+
+impl Drop for Escalation {
+    fn drop(&mut self) {
+        if let Some(pending) = get_mut(&mut self.pending).take() {
+            pending.abort();
+        }
+    }
+}
+
+/// Ends the program's tree outright, then reports its forced exit unless the program's own exit
+/// came first: the report waits for the end to succeed, fail or pass its bound.
+async fn hard_stop<E: ChildEnding>(ending: &E, process_id: u32) {
+    end_tree_within_bound(ending, process_id).await;
+    if !ending.has_child_exited() {
+        ending.report_forced_end();
+    }
+}
+
+/// Ends the program's tree outright and waits for that up to its bound, logging how it went.
+async fn end_tree_within_bound<E: ChildEnding>(ending: &E, process_id: u32) {
+    match tokio::time::timeout(HELPER_PROGRAM_TIME_LIMIT, ending.end_tree(process_id)).await {
+        Ok(Ok(tree_end)) => {
+            tracing::debug!(
+                process_id,
+                ?tree_end,
+                "a terminal's program tree was ended outright"
+            );
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(
+                process_id,
+                error = &error as &(dyn Error + 'static),
+                "a terminal's program tree could not be ended outright; its exit is reported anyway"
+            );
+        }
+        Err(elapsed) => {
+            tracing::warn!(
+                process_id,
+                %elapsed,
+                "the outright end of a terminal's program tree did not finish in time; its exit is \
+                 reported anyway"
+            );
+        }
+    }
+}
+
 /// Delivers a signal by `route` once, arming nothing and reporting nothing; an outright end is
 /// waited for up to its bound.
 async fn deliver_ending<E: ChildEnding>(
@@ -291,6 +283,14 @@ async fn deliver_ending<E: ChildEnding>(
             end_tree_within_bound(ending, process_id).await;
             Ok(())
         }
+    }
+}
+
+/// Names a process for an error message.
+fn describe_process(process_id: Option<u32>) -> String {
+    match process_id {
+        Some(process_id) => format!("process {process_id}"),
+        None => "with no process id".to_owned(),
     }
 }
 

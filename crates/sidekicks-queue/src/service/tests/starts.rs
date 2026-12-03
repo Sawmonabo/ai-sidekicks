@@ -27,35 +27,6 @@ use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::test_opening::read_provider_missing_notices;
 
-impl Fixture {
-    /// The resume handle of the binding `run_id` was given.
-    fn run_resume_handle(&self, run_id: RunId) -> String {
-        self.database
-            .reader()
-            .query_row(
-                "SELECT resume_handle FROM runtime_bindings WHERE run_id = ?1
-                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                params![run_id.text().as_str()],
-                |row| row.get(0),
-            )
-            .expect("the test reads the run's binding")
-    }
-
-    /// The id of the binding `run_id` was given.
-    fn run_binding_id(&self, run_id: RunId) -> RuntimeBindingId {
-        let id: String = self
-            .database
-            .reader()
-            .query_row(
-                "SELECT id FROM runtime_bindings WHERE run_id = ?1",
-                params![run_id.text().as_str()],
-                |row| row.get(0),
-            )
-            .expect("the test reads the run's binding");
-        RuntimeBindingId::new(id).expect("a stored binding id reads")
-    }
-}
-
 // A process that never settles fails the start once the delivery timeout passed: the driver is
 // never handed the run, the run fails `provider.unavailable` in the daemon's own words, its message
 // reads not delivered and its place at the gate is given back. Killed by a settle waited on with
@@ -243,4 +214,33 @@ async fn a_daemon_turn_is_admitted_on_the_sessions_bound_account() {
         .expect("the posture reads");
     assert_eq!(admission.admitted_provider_account_id, bound);
     assert_eq!(admission.execution_posture, posture);
+}
+
+impl Fixture {
+    /// The resume handle of the binding `run_id` was given.
+    fn run_resume_handle(&self, run_id: RunId) -> String {
+        self.database
+            .reader()
+            .query_row(
+                "SELECT resume_handle FROM runtime_bindings WHERE run_id = ?1
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![run_id.text().as_str()],
+                |row| row.get(0),
+            )
+            .expect("the test reads the run's binding")
+    }
+
+    /// The id of the binding `run_id` was given.
+    fn run_binding_id(&self, run_id: RunId) -> RuntimeBindingId {
+        let id: String = self
+            .database
+            .reader()
+            .query_row(
+                "SELECT id FROM runtime_bindings WHERE run_id = ?1",
+                params![run_id.text().as_str()],
+                |row| row.get(0),
+            )
+            .expect("the test reads the run's binding");
+        RuntimeBindingId::new(id).expect("a stored binding id reads")
+    }
 }

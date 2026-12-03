@@ -63,23 +63,6 @@ type HeldReads<K, T> = Arc<Mutex<HashMap<K, SharedRead<T>>>>;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ClaudeEndpoint(Vec<Option<String>>);
 
-impl ClaudeEndpoint {
-    fn of(spawn_environment: &[(String, String)], rules: PathRules) -> Self {
-        Self(
-            CLAUDE_PROVIDER_SWITCH_VARIABLES
-                .iter()
-                .chain([&CLAUDE_GATEWAY_SWITCH_VARIABLE])
-                .chain(&CLAUDE_BASE_ADDRESS_VARIABLES)
-                .map(|name| {
-                    rules
-                        .environment_value(spawn_environment, name)
-                        .map(str::to_owned)
-                })
-                .collect(),
-        )
-    }
-}
-
 /// A model at an endpoint, which a window and a reply reserve are read for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ClaudeModelKey {
@@ -211,6 +194,23 @@ impl ClaudeModelFigures {
                     .insert(model.to_owned(), window);
             }
         }
+    }
+}
+
+impl ClaudeEndpoint {
+    fn of(spawn_environment: &[(String, String)], rules: PathRules) -> Self {
+        Self(
+            CLAUDE_PROVIDER_SWITCH_VARIABLES
+                .iter()
+                .chain([&CLAUDE_GATEWAY_SWITCH_VARIABLE])
+                .chain(&CLAUDE_BASE_ADDRESS_VARIABLES)
+                .map(|name| {
+                    rules
+                        .environment_value(spawn_environment, name)
+                        .map(str::to_owned)
+                })
+                .collect(),
+        )
     }
 }
 

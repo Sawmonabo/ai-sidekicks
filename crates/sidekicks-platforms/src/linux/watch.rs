@@ -19,12 +19,28 @@ use tokio::sync::mpsc;
 // and `IN_MOVE_SELF` as a rename, each at the watched path itself.
 const ENDING_KINDS: EventKindMask = EventKindMask::REMOVE.union(EventKindMask::MODIFY_NAME);
 
+// The kinds a folder's rename watch asks for: `CREATE` asks the kernel for `IN_MOVED_TO`, which
+// `notify` hands on as a rename's `Modify(Name(To))`, so `MODIFY_NAME` must pass its own filter
+// too.
+const FOLDER_RENAME_KINDS: EventKindMask = EventKindMask::CREATE
+    .union(EventKindMask::MODIFY_NAME)
+    .union(ENDING_KINDS);
+
 /// Raises a wake each time the watched folder or file changes as its watch asked.
 pub(crate) struct ChangeWake {
     // Held so the watch stays on; dropping it ends the watch and its thread.
     _watcher: INotifyWatcher,
     // One pending wake stands for every change since the last read, or the watch's failure.
     wakes: mpsc::Receiver<io::Result<()>>,
+}
+
+/// Raises a wake each time an entry is renamed into the watched folder, waited for on the calling
+/// thread.
+pub(crate) struct BlockingChangeWake {
+    // Held so the watch stays on; dropping it ends the watch and its thread.
+    _watcher: INotifyWatcher,
+    // One pending wake stands for every change since the last read, or the watch's failure.
+    wakes: thread_channel::Receiver<io::Result<()>>,
 }
 
 impl ChangeWake {
@@ -73,15 +89,6 @@ impl ChangeWake {
     }
 }
 
-/// Raises a wake each time an entry is renamed into the watched folder, waited for on the calling
-/// thread.
-pub(crate) struct BlockingChangeWake {
-    // Held so the watch stays on; dropping it ends the watch and its thread.
-    _watcher: INotifyWatcher,
-    // One pending wake stands for every change since the last read, or the watch's failure.
-    wakes: thread_channel::Receiver<io::Result<()>>,
-}
-
 impl BlockingChangeWake {
     /// Wakes when an entry is renamed into `folder`. Fails with the system's error when the folder
     /// cannot be watched.
@@ -112,13 +119,6 @@ impl BlockingChangeWake {
         wake.map(|()| true)
     }
 }
-
-// The kinds a folder's rename watch asks for: `CREATE` asks the kernel for `IN_MOVED_TO`, which
-// `notify` hands on as a rename's `Modify(Name(To))`, so `MODIFY_NAME` must pass its own filter
-// too.
-const FOLDER_RENAME_KINDS: EventKindMask = EventKindMask::CREATE
-    .union(EventKindMask::MODIFY_NAME)
-    .union(ENDING_KINDS);
 
 // Whether `kind` is an entry renamed into the watched folder.
 fn is_rename_into(kind: EventKind) -> bool {

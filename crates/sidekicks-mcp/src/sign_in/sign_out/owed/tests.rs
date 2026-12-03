@@ -44,113 +44,6 @@ struct Removal {
     _receipt_keychain: (TempDir, PlatformCredentialStore),
 }
 
-/// The owed sign-outs over `drivers`, signing out through `harness`'s service, and the mutation
-/// service whose removals owe through them.
-async fn removal_over(drivers: Vec<Arc<dyn ProviderDriver>>, harness: &Harness) -> Removal {
-    let sources = test_sources(drivers).await;
-    let owed = OwedSignOuts::new(
-        Arc::clone(&harness.service),
-        sources.target_reads(),
-        Arc::clone(&sources.reads),
-        Arc::clone(&sources.writer),
-    );
-    let (data_folder, platform_store, keychain) = test_keychain(KeychainService::McpReceiptKey);
-    let mutations = McpMutationService::new(McpMutationSources {
-        providers: Arc::clone(&sources.providers),
-        inventory: Arc::clone(&sources.inventory),
-        keychain,
-        writer: Arc::clone(&sources.writer),
-        reads: Arc::clone(&sources.reads),
-        removal_rows: None,
-        board: Arc::clone(&sources.board),
-    })
-    .with_removal_sign_out(Arc::clone(&owed) as _);
-    Removal {
-        owed,
-        mutations,
-        _sources: sources,
-        _receipt_keychain: (data_folder, platform_store),
-    }
-}
-
-/// The first provider's driver declaring the remote `user` binding `docs` at `server`, its address
-/// reading `address` while declared, removed by its one write, which first awaits `before_write`.
-fn docs_driver(
-    server: &FakeAuthorizationServer,
-    address: Option<McpServerAddress>,
-    before_write: WriteHook,
-) -> Arc<dyn ProviderDriver> {
-    Arc::new(scripted_driver(
-        &first_provider(),
-        &["docs"],
-        McpServerWriteOutcome::Applied {
-            reload_failure: None,
-        },
-        1,
-        false,
-        ScriptedServer::Remote {
-            url: server.base.clone(),
-            address,
-            before_write,
-        },
-    ))
-}
-
-/// A write hook that awaits nothing.
-fn no_wait() -> WriteHook {
-    Arc::new(|| ready(()).boxed())
-}
-
-/// The second provider's `user` binding of the server `notes`.
-fn notes_binding() -> McpServerBindingRef {
-    McpServerBindingRef::User {
-        provider: ProviderId::new(PROVIDER_REGISTRATIONS[1].descriptor.id.to_owned())
-            .expect("a provider id"),
-        server_name: McpServerName::new("notes".to_owned()).expect("a server name"),
-    }
-}
-
-/// `server`'s address spelled with an upper-case scheme, which folds to the same server.
-fn shouted(server: &FakeAuthorizationServer) -> McpServerAddress {
-    McpServerAddress::new(&server.base.replacen("http://", "HTTP://", 1)).expect("an address")
-}
-
-/// The second provider's driver declaring `notes` at `server` shouted, its one address read
-/// answering `reading`.
-fn notes_driver(
-    server: &FakeAuthorizationServer,
-    reading: McpServerAddressReading,
-) -> Arc<dyn ProviderDriver> {
-    let mut driver = driver_declaring(vec![remote_declaration(
-        &notes_binding(),
-        shouted(server).as_str(),
-    )]);
-    answer_address_read(&mut driver, Ok(reading));
-    Arc::new(driver)
-}
-
-/// Whether the keychain still holds `server`'s sign-in.
-async fn is_held(harness: &Harness, server: &FakeAuthorizationServer) -> bool {
-    harness
-        .keychain
-        .read(
-            harness
-                .service
-                .custody
-                .test_digest(&address(server))
-                .await
-                .as_str(),
-        )
-        .await
-        .expect("the keychain answers")
-        .is_some()
-}
-
-/// The owed sign-outs recorded.
-async fn records(owed: &OwedSignOuts) -> Vec<ServerAddressDigest> {
-    owed.records.list().await.expect("the records read")
-}
-
 // The removal of the last binding naming a signed-in server signs it out, revoking its refresh
 // token; another provider's binding naming it, spelled another way, keeps it. Each case's write
 // asserts the record is kept before it. Killed by the scan skipped, by only the removed binding's
@@ -575,4 +468,111 @@ async fn a_removal_released_during_an_earlier_settles_scan_still_signs_out() {
         records(&removal.owed).await,
         Vec::<ServerAddressDigest>::new()
     );
+}
+
+/// The owed sign-outs over `drivers`, signing out through `harness`'s service, and the mutation
+/// service whose removals owe through them.
+async fn removal_over(drivers: Vec<Arc<dyn ProviderDriver>>, harness: &Harness) -> Removal {
+    let sources = test_sources(drivers).await;
+    let owed = OwedSignOuts::new(
+        Arc::clone(&harness.service),
+        sources.target_reads(),
+        Arc::clone(&sources.reads),
+        Arc::clone(&sources.writer),
+    );
+    let (data_folder, platform_store, keychain) = test_keychain(KeychainService::McpReceiptKey);
+    let mutations = McpMutationService::new(McpMutationSources {
+        providers: Arc::clone(&sources.providers),
+        inventory: Arc::clone(&sources.inventory),
+        keychain,
+        writer: Arc::clone(&sources.writer),
+        reads: Arc::clone(&sources.reads),
+        removal_rows: None,
+        board: Arc::clone(&sources.board),
+    })
+    .with_removal_sign_out(Arc::clone(&owed) as _);
+    Removal {
+        owed,
+        mutations,
+        _sources: sources,
+        _receipt_keychain: (data_folder, platform_store),
+    }
+}
+
+/// The first provider's driver declaring the remote `user` binding `docs` at `server`, its address
+/// reading `address` while declared, removed by its one write, which first awaits `before_write`.
+fn docs_driver(
+    server: &FakeAuthorizationServer,
+    address: Option<McpServerAddress>,
+    before_write: WriteHook,
+) -> Arc<dyn ProviderDriver> {
+    Arc::new(scripted_driver(
+        &first_provider(),
+        &["docs"],
+        McpServerWriteOutcome::Applied {
+            reload_failure: None,
+        },
+        1,
+        false,
+        ScriptedServer::Remote {
+            url: server.base.clone(),
+            address,
+            before_write,
+        },
+    ))
+}
+
+/// A write hook that awaits nothing.
+fn no_wait() -> WriteHook {
+    Arc::new(|| ready(()).boxed())
+}
+
+/// The second provider's `user` binding of the server `notes`.
+fn notes_binding() -> McpServerBindingRef {
+    McpServerBindingRef::User {
+        provider: ProviderId::new(PROVIDER_REGISTRATIONS[1].descriptor.id.to_owned())
+            .expect("a provider id"),
+        server_name: McpServerName::new("notes".to_owned()).expect("a server name"),
+    }
+}
+
+/// `server`'s address spelled with an upper-case scheme, which folds to the same server.
+fn shouted(server: &FakeAuthorizationServer) -> McpServerAddress {
+    McpServerAddress::new(&server.base.replacen("http://", "HTTP://", 1)).expect("an address")
+}
+
+/// The second provider's driver declaring `notes` at `server` shouted, its one address read
+/// answering `reading`.
+fn notes_driver(
+    server: &FakeAuthorizationServer,
+    reading: McpServerAddressReading,
+) -> Arc<dyn ProviderDriver> {
+    let mut driver = driver_declaring(vec![remote_declaration(
+        &notes_binding(),
+        shouted(server).as_str(),
+    )]);
+    answer_address_read(&mut driver, Ok(reading));
+    Arc::new(driver)
+}
+
+/// Whether the keychain still holds `server`'s sign-in.
+async fn is_held(harness: &Harness, server: &FakeAuthorizationServer) -> bool {
+    harness
+        .keychain
+        .read(
+            harness
+                .service
+                .custody
+                .test_digest(&address(server))
+                .await
+                .as_str(),
+        )
+        .await
+        .expect("the keychain answers")
+        .is_some()
+}
+
+/// The owed sign-outs recorded.
+async fn records(owed: &OwedSignOuts) -> Vec<ServerAddressDigest> {
+    owed.records.list().await.expect("the records read")
 }

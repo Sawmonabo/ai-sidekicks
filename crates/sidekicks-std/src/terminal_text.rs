@@ -5,20 +5,6 @@
 /// string however long the stretch runs.
 const OPEN_STRING_MAX_BYTES: usize = 8 * 1024;
 
-/// The text of `output` as a terminal shows it: its printed characters, line breaks and tabs, with
-/// every other control character, control sequence and operating-system command (a link wrapper or
-/// a color among them) left out, and each line redrawn in place reading as its last drawing. A
-/// carriage return starts its line over once a printed character follows it on the same line, so
-/// `\r\n` is one line break and a line ending in `\r` keeps what it shows. Unlike a terminal, a
-/// string opened and never closed ends at the next line break, and one that runs 8 KiB with no line
-/// break drops the rest of its line, so no later line is swallowed. A sequence `output` ends inside
-/// shows nothing.
-pub fn strip_terminal_controls(output: &[u8]) -> String {
-    let mut shown = String::with_capacity(output.len());
-    TerminalTextReader::new().push(output, &mut shown);
-    shown
-}
-
 /// What a terminal shows of text, as the reader hands it over.
 pub(crate) trait ShownText {
     /// A printed character, a tab among them.
@@ -27,21 +13,6 @@ pub(crate) trait ShownText {
     fn break_line(&mut self);
     /// Starts the current line over.
     fn clear_line(&mut self);
-}
-
-impl ShownText for String {
-    fn push_char(&mut self, character: char) {
-        self.push(character);
-    }
-
-    fn break_line(&mut self) {
-        self.push('\n');
-    }
-
-    fn clear_line(&mut self) {
-        let line_start = self.rfind('\n').map_or(0, |at| at + 1);
-        self.truncate(line_start);
-    }
 }
 
 /// Reads a program's output as a terminal shows it, piece by piece as it arrives, as
@@ -54,6 +25,30 @@ pub(crate) struct TerminalTextReader {
     quiet_bytes: usize,
     // Whether the rest of the current line is dropped, an open string having run too long.
     is_dropping_line: bool,
+}
+
+// The parser's actions on one piece, handed to the text they show.
+struct ShownPerformer<'piece, Shown: ShownText> {
+    shown: &'piece mut Shown,
+    is_return_pending: &'piece mut bool,
+    // Whether the parser printed, executed or ended a sequence in the piece.
+    has_acted: bool,
+    // Whether the parser took a line break as one.
+    has_broken_line: bool,
+}
+
+/// The text of `output` as a terminal shows it: its printed characters, line breaks and tabs, with
+/// every other control character, control sequence and operating-system command (a link wrapper or
+/// a color among them) left out, and each line redrawn in place reading as its last drawing. A
+/// carriage return starts its line over once a printed character follows it on the same line, so
+/// `\r\n` is one line break and a line ending in `\r` keeps what it shows. Unlike a terminal, a
+/// string opened and never closed ends at the next line break, and one that runs 8 KiB with no line
+/// break drops the rest of its line, so no later line is swallowed. A sequence `output` ends inside
+/// shows nothing.
+pub fn strip_terminal_controls(output: &[u8]) -> String {
+    let mut shown = String::with_capacity(output.len());
+    TerminalTextReader::new().push(output, &mut shown);
+    shown
 }
 
 impl TerminalTextReader {
@@ -119,16 +114,6 @@ impl TerminalTextReader {
     }
 }
 
-// The parser's actions on one piece, handed to the text they show.
-struct ShownPerformer<'piece, Shown: ShownText> {
-    shown: &'piece mut Shown,
-    is_return_pending: &'piece mut bool,
-    // Whether the parser printed, executed or ended a sequence in the piece.
-    has_acted: bool,
-    // Whether the parser took a line break as one.
-    has_broken_line: bool,
-}
-
 impl<Shown: ShownText> ShownPerformer<'_, Shown> {
     // Shows `character` on the line, which a pending carriage return starts over first.
     fn show(&mut self, character: char) {
@@ -136,6 +121,21 @@ impl<Shown: ShownText> ShownPerformer<'_, Shown> {
             self.shown.clear_line();
         }
         self.shown.push_char(character);
+    }
+}
+
+impl ShownText for String {
+    fn push_char(&mut self, character: char) {
+        self.push(character);
+    }
+
+    fn break_line(&mut self) {
+        self.push('\n');
+    }
+
+    fn clear_line(&mut self) {
+        let line_start = self.rfind('\n').map_or(0, |at| at + 1);
+        self.truncate(line_start);
     }
 }
 

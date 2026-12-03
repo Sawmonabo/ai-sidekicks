@@ -20,6 +20,12 @@ pub enum JobCondition {
     WhileIdleUntil(SystemTime),
 }
 
+/// The due runs whose condition failed when they fell due, in the order they were parked.
+#[derive(Default)]
+pub(super) struct ParkedRuns {
+    runs: Vec<(Option<SystemTime>, PendingRun)>,
+}
+
 impl JobCondition {
     /// Whether a job under this condition may run while the busy count is `busy`.
     pub(super) fn allows(self, busy: u32) -> bool {
@@ -36,12 +42,6 @@ impl JobCondition {
             Self::WhileIdleUntil(latest) => Some(latest),
         }
     }
-}
-
-/// The due runs whose condition failed when they fell due, in the order they were parked.
-#[derive(Default)]
-pub(super) struct ParkedRuns {
-    runs: Vec<(Option<SystemTime>, PendingRun)>,
 }
 
 impl ParkedRuns {

@@ -239,13 +239,6 @@ impl RemovalFixture {
     }
 }
 
-fn retire_request(tree: &WorktreeRow, discard: bool) -> WorktreeRetireRequest {
-    WorktreeRetireRequest {
-        worktree_id: tree.id,
-        discard,
-    }
-}
-
 // Kills reading the tree for something to lose after ending its processes, skipping ignored
 // files, and ending processes before the checks.
 #[tokio::test]
@@ -650,5 +643,12 @@ async fn a_discard_of_a_tree_a_program_holds_open_is_refused_where_the_system_re
         let response = retired.expect("the discard succeeds where the system lets it move");
         assert!(response.kept.is_some(), "the discard keeps a copy");
         assert!(!folder.exists(), "the tree has moved");
+    }
+}
+
+fn retire_request(tree: &WorktreeRow, discard: bool) -> WorktreeRetireRequest {
+    WorktreeRetireRequest {
+        worktree_id: tree.id,
+        discard,
     }
 }

@@ -58,6 +58,45 @@ static RUN_STATE_STREAM_EVENT_TYPES: LazyLock<Vec<&'static str>> = LazyLock::new
         .collect()
 });
 
+/// Why a page of a run state stream could not be read.
+#[derive(Debug, thiserror::Error)]
+enum RunStateStreamError {
+    /// The log could not be read.
+    #[error(transparent)]
+    Log(#[from] EventLogReadError),
+    /// A stored state change does not read as its type's payload.
+    #[error(transparent)]
+    StateChange(#[from] SessionEventReadError),
+    /// A stored event's `occurredAt` does not read as an instant.
+    #[error("a stored run state change's occurredAt does not read as an instant")]
+    Timestamp(#[from] NotAnInstant),
+    /// A stored rollback does not match its contract.
+    #[error(transparent)]
+    Rollback(#[from] StoredRollbackMismatchError),
+}
+
+/// What one read of the log gives: the stored changes, and, when the read reached the session's
+/// head, the cursor a waiting hold goes out at.
+struct RunStatePage {
+    changes: Vec<RunStateStreamChange>,
+    holds_cursor: Option<EventCursor>,
+    // After the last event read, or the head once the read reached it.
+    read_through: Option<EventCursor>,
+    has_reached_head: bool,
+}
+
+/// One session's log as a run state stream reads it, with the safety holds waiting for the stream;
+/// the stream's change count is raised by both.
+struct RunStateRecord {
+    log: Arc<EventLogService>,
+    session_id: SessionId,
+    holds: SafetyHoldsFollow,
+    change_count: watch::Receiver<u64>,
+    /// Raises the stream's count by each event the session's log commits and each hold that comes,
+    /// and ends the count once the log's signal is gone.
+    forwarding: JoinHandle<()>,
+}
+
 /// Registers `agent.run.subscribe` over `log`, carrying the safety holds `holds` takes in. Refuses
 /// a session the daemon does not hold `session.notFound` and a cursor it cannot read
 /// `session.event.cursorUnresolvable`, and fails the call when its first page cannot be read, each
@@ -88,59 +127,6 @@ pub(crate) fn register_run_state_subscribe(
     )
 }
 
-// The frame of what the stream read: its changes, or the head it was moved to.
-fn frame_of(read: FrameRead<RunStateStreamChange, EventCursor>) -> RunStateStreamFrame {
-    match read {
-        FrameRead::Changes(changes) => RunStateStreamFrame::Changes { changes },
-        FrameRead::Behind(head_cursor) => RunStateStreamFrame::Behind { head_cursor },
-    }
-}
-
-/// Why a page of a run state stream could not be read.
-#[derive(Debug, thiserror::Error)]
-enum RunStateStreamError {
-    /// The log could not be read.
-    #[error(transparent)]
-    Log(#[from] EventLogReadError),
-    /// A stored state change does not read as its type's payload.
-    #[error(transparent)]
-    StateChange(#[from] SessionEventReadError),
-    /// A stored event's `occurredAt` does not read as an instant.
-    #[error("a stored run state change's occurredAt does not read as an instant")]
-    Timestamp(#[from] NotAnInstant),
-    /// A stored rollback does not match its contract.
-    #[error(transparent)]
-    Rollback(#[from] StoredRollbackMismatchError),
-}
-
-impl From<DatabaseReadError> for RunStateStreamError {
-    fn from(error: DatabaseReadError) -> Self {
-        Self::Log(error.into())
-    }
-}
-
-/// What one read of the log gives: the stored changes, and, when the read reached the session's
-/// head, the cursor a waiting hold goes out at.
-struct RunStatePage {
-    changes: Vec<RunStateStreamChange>,
-    holds_cursor: Option<EventCursor>,
-    // After the last event read, or the head once the read reached it.
-    read_through: Option<EventCursor>,
-    has_reached_head: bool,
-}
-
-/// One session's log as a run state stream reads it, with the safety holds waiting for the stream;
-/// the stream's change count is raised by both.
-struct RunStateRecord {
-    log: Arc<EventLogService>,
-    session_id: SessionId,
-    holds: SafetyHoldsFollow,
-    change_count: watch::Receiver<u64>,
-    /// Raises the stream's count by each event the session's log commits and each hold that comes,
-    /// and ends the count once the log's signal is gone.
-    forwarding: JoinHandle<()>,
-}
-
 impl RunStateRecord {
     /// The record of `session_id`'s stream, following its holds in `holds` from now on.
     fn open(log: Arc<EventLogService>, session_id: SessionId, holds: &Arc<RunSafetyHolds>) -> Self {
@@ -167,35 +153,9 @@ impl Drop for RunStateRecord {
     }
 }
 
-/// Raises `stream_count` by each change `log_count` and `hold_count` signal from now on, and ends,
-/// dropping the stream's one sender, once either signal is gone.
-async fn forward_changes(
-    mut log_count: watch::Receiver<u64>,
-    mut hold_count: watch::Receiver<u64>,
-    stream_count: watch::Sender<u64>,
-) {
-    // Read before the first wait, so a change from now on is counted.
-    let mut seen_log = *log_count.borrow_and_update();
-    let mut seen_holds = *hold_count.borrow_and_update();
-    loop {
-        tokio::select! {
-            changed = log_count.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-                let count = *log_count.borrow_and_update();
-                stream_count.send_modify(|stream| *stream += count.saturating_sub(seen_log));
-                seen_log = count;
-            }
-            changed = hold_count.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-                let count = *hold_count.borrow_and_update();
-                stream_count.send_modify(|stream| *stream += count.saturating_sub(seen_holds));
-                seen_holds = count;
-            }
-        }
+impl From<DatabaseReadError> for RunStateStreamError {
+    fn from(error: DatabaseReadError) -> Self {
+        Self::Log(error.into())
     }
 }
 
@@ -321,6 +281,46 @@ impl ChangeRecord for RunStateRecord {
             RunStateStreamError::StateChange(_)
             | RunStateStreamError::Timestamp(_)
             | RunStateStreamError::Rollback(_) => false,
+        }
+    }
+}
+
+// The frame of what the stream read: its changes, or the head it was moved to.
+fn frame_of(read: FrameRead<RunStateStreamChange, EventCursor>) -> RunStateStreamFrame {
+    match read {
+        FrameRead::Changes(changes) => RunStateStreamFrame::Changes { changes },
+        FrameRead::Behind(head_cursor) => RunStateStreamFrame::Behind { head_cursor },
+    }
+}
+
+/// Raises `stream_count` by each change `log_count` and `hold_count` signal from now on, and ends,
+/// dropping the stream's one sender, once either signal is gone.
+async fn forward_changes(
+    mut log_count: watch::Receiver<u64>,
+    mut hold_count: watch::Receiver<u64>,
+    stream_count: watch::Sender<u64>,
+) {
+    // Read before the first wait, so a change from now on is counted.
+    let mut seen_log = *log_count.borrow_and_update();
+    let mut seen_holds = *hold_count.borrow_and_update();
+    loop {
+        tokio::select! {
+            changed = log_count.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let count = *log_count.borrow_and_update();
+                stream_count.send_modify(|stream| *stream += count.saturating_sub(seen_log));
+                seen_log = count;
+            }
+            changed = hold_count.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let count = *hold_count.borrow_and_update();
+                stream_count.send_modify(|stream| *stream += count.saturating_sub(seen_holds));
+                seen_holds = count;
+            }
         }
     }
 }
@@ -474,89 +474,6 @@ mod tests {
     /// Long enough for a frame that is coming to come, many windows over.
     const QUIET: Duration = Duration::from_millis(250);
 
-    async fn append(log: &EventLogService, session_id: SessionId, event: &Value) {
-        let event = serde_json::from_value(event.clone()).expect("the test writes a valid event");
-        log.append(
-            test_envelope(session_id, &event),
-            EventLogAppendOptions::default(),
-        )
-        .await
-        .expect("the append commits");
-    }
-
-    async fn pin(log: &EventLogService, session_id: SessionId) {
-        append(
-            log,
-            session_id,
-            &json!({
-                "type": "session.pinned",
-                "payload": { "sessionId": session_id, "at": "2026-10-14T09:00:00.000Z" },
-            }),
-        )
-        .await;
-    }
-
-    fn served(log: &Arc<EventLogService>, holds: &Arc<RunSafetyHolds>) -> MethodRegistry {
-        let mut builder = MethodRegistryBuilder::new();
-        register_run_state_subscribe(&mut builder, Arc::clone(log), Arc::clone(holds))
-            .expect("the method registers");
-        builder.freeze()
-    }
-
-    fn hold(
-        session_id: SessionId,
-        run_id: &str,
-        turn_id: &str,
-        active: bool,
-    ) -> RunSafetyBufferingUpdatedPayload {
-        serde_json::from_value(json!({
-            "sessionId": session_id,
-            "runId": run_id,
-            "turnId": turn_id,
-            "active": active,
-        }))
-        .expect("the test writes a valid hold")
-    }
-
-    async fn subscribe(
-        registry: &MethodRegistry,
-        session_id: SessionId,
-        after_cursor: Option<EventCursor>,
-    ) -> Box<dyn EncodedFeed> {
-        let params = match after_cursor {
-            Some(cursor) => json!({ "sessionId": session_id, "afterCursor": cursor }),
-            None => json!({ "sessionId": session_id }),
-        };
-        let reply = registry
-            .dispatch(
-                request(AgentRunSubscribe::DESCRIPTOR.method, Some(&params)),
-                context(1),
-            )
-            .await;
-        let Ok(Reply::Subscription { feed, .. }) = reply else {
-            panic!("a held session's subscribe answers a subscription");
-        };
-        feed
-    }
-
-    async fn next_frame(feed: &mut Box<dyn EncodedFeed>, gate: &CreditGate) -> Vec<Value> {
-        let value = feed
-            .next(gate)
-            .await
-            .expect("the log reads")
-            .expect("the stream goes on");
-        let frame: RunStateStreamFrame =
-            serde_json::from_slice(&value.json).expect("the frame reads as its type");
-        let RunStateStreamFrame::Changes { changes } = frame else {
-            panic!("the stream was moved to the head: {frame:?}");
-        };
-        changes
-            .into_vec()
-            .into_iter()
-            .map(|change| serde_json::to_value(change).expect("a change writes"))
-            .collect()
-    }
-
     #[tokio::test]
     async fn a_hold_during_the_catch_up_goes_out_after_it_at_the_newest_position_read() {
         let database = TestDatabase::new(schema_parts());
@@ -695,5 +612,88 @@ mod tests {
             0,
             "no stream follows holds"
         );
+    }
+
+    async fn append(log: &EventLogService, session_id: SessionId, event: &Value) {
+        let event = serde_json::from_value(event.clone()).expect("the test writes a valid event");
+        log.append(
+            test_envelope(session_id, &event),
+            EventLogAppendOptions::default(),
+        )
+        .await
+        .expect("the append commits");
+    }
+
+    async fn pin(log: &EventLogService, session_id: SessionId) {
+        append(
+            log,
+            session_id,
+            &json!({
+                "type": "session.pinned",
+                "payload": { "sessionId": session_id, "at": "2026-10-14T09:00:00.000Z" },
+            }),
+        )
+        .await;
+    }
+
+    fn served(log: &Arc<EventLogService>, holds: &Arc<RunSafetyHolds>) -> MethodRegistry {
+        let mut builder = MethodRegistryBuilder::new();
+        register_run_state_subscribe(&mut builder, Arc::clone(log), Arc::clone(holds))
+            .expect("the method registers");
+        builder.freeze()
+    }
+
+    fn hold(
+        session_id: SessionId,
+        run_id: &str,
+        turn_id: &str,
+        active: bool,
+    ) -> RunSafetyBufferingUpdatedPayload {
+        serde_json::from_value(json!({
+            "sessionId": session_id,
+            "runId": run_id,
+            "turnId": turn_id,
+            "active": active,
+        }))
+        .expect("the test writes a valid hold")
+    }
+
+    async fn subscribe(
+        registry: &MethodRegistry,
+        session_id: SessionId,
+        after_cursor: Option<EventCursor>,
+    ) -> Box<dyn EncodedFeed> {
+        let params = match after_cursor {
+            Some(cursor) => json!({ "sessionId": session_id, "afterCursor": cursor }),
+            None => json!({ "sessionId": session_id }),
+        };
+        let reply = registry
+            .dispatch(
+                request(AgentRunSubscribe::DESCRIPTOR.method, Some(&params)),
+                context(1),
+            )
+            .await;
+        let Ok(Reply::Subscription { feed, .. }) = reply else {
+            panic!("a held session's subscribe answers a subscription");
+        };
+        feed
+    }
+
+    async fn next_frame(feed: &mut Box<dyn EncodedFeed>, gate: &CreditGate) -> Vec<Value> {
+        let value = feed
+            .next(gate)
+            .await
+            .expect("the log reads")
+            .expect("the stream goes on");
+        let frame: RunStateStreamFrame =
+            serde_json::from_slice(&value.json).expect("the frame reads as its type");
+        let RunStateStreamFrame::Changes { changes } = frame else {
+            panic!("the stream was moved to the head: {frame:?}");
+        };
+        changes
+            .into_vec()
+            .into_iter()
+            .map(|change| serde_json::to_value(change).expect("a change writes"))
+            .collect()
     }
 }

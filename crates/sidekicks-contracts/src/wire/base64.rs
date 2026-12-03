@@ -36,19 +36,26 @@ const STANDARD_PATTERN: &str = "^(?:[0-9a-zA-Z+/]{4})*(?:[0-9a-zA-Z+/]{2}==|[0-9
 /// URL-safe base64 with no padding.
 const URL_SAFE_PATTERN: &str = "^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{2,3})?$";
 
-/// The pattern of exactly `bytes` bytes in standard base64.
-fn exact_pattern(bytes: usize) -> String {
-    let full = bytes / 3 * 4;
-    match bytes % 3 {
-        0 => format!("^[A-Za-z0-9+/]{{{full}}}$"),
-        1 => format!("^[A-Za-z0-9+/]{{{}}}==$", full + 2),
-        _ => format!("^[A-Za-z0-9+/]{{{}}}=$", full + 3),
-    }
-}
-
 /// Exactly `N` bytes, written as standard base64: a public key.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Base64Array<const N: usize>(Box<[u8; N]>);
+
+/// Standard base64 text of `MIN..=MAX` characters: a signature.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct Base64Text<const MIN: usize, const MAX: usize>(String);
+
+/// URL-safe base64 text with no padding, of `MIN..=MAX` characters: a `WebAuthn` part.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct Base64UrlText<const MIN: usize, const MAX: usize>(String);
+
+/// Standard base64 text of 1 to `MAX` bytes once decoded: a sealed notice. Its schema states the
+/// decoded bound exactly: past the last whole group, a final group's padding says how many bytes
+/// it holds.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct Base64Bytes<const MAX: usize>(String);
 
 impl<const N: usize> Base64Array<N> {
     /// The value holding `bytes`.
@@ -96,11 +103,6 @@ impl<const N: usize> JsonSchema for Base64Array<N> {
     }
 }
 
-/// Standard base64 text of `MIN..=MAX` characters: a signature.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
-#[serde(transparent)]
-pub struct Base64Text<const MIN: usize, const MAX: usize>(String);
-
 impl<'de, const MIN: usize, const MAX: usize> Deserialize<'de> for Base64Text<MIN, MAX> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
@@ -139,11 +141,6 @@ impl<const MIN: usize, const MAX: usize> JsonSchema for Base64Text<MIN, MAX> {
         })
     }
 }
-
-/// URL-safe base64 text with no padding, of `MIN..=MAX` characters: a `WebAuthn` part.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
-#[serde(transparent)]
-pub struct Base64UrlText<const MIN: usize, const MAX: usize>(String);
 
 impl<'de, const MIN: usize, const MAX: usize> Deserialize<'de> for Base64UrlText<MIN, MAX> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -196,13 +193,6 @@ impl<const MIN: usize, const MAX: usize> JsonSchema for Base64UrlText<MIN, MAX> 
         })
     }
 }
-
-/// Standard base64 text of 1 to `MAX` bytes once decoded: a sealed notice. Its schema states the
-/// decoded bound exactly: past the last whole group, a final group's padding says how many bytes
-/// it holds.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
-#[serde(transparent)]
-pub struct Base64Bytes<const MAX: usize>(String);
 
 impl<const MAX: usize> Base64Bytes<MAX> {
     /// The base64 text.
@@ -260,5 +250,14 @@ impl<const MAX: usize> JsonSchema for Base64Bytes<MAX> {
             );
         }
         schema
+    }
+}
+/// The pattern of exactly `bytes` bytes in standard base64.
+fn exact_pattern(bytes: usize) -> String {
+    let full = bytes / 3 * 4;
+    match bytes % 3 {
+        0 => format!("^[A-Za-z0-9+/]{{{full}}}$"),
+        1 => format!("^[A-Za-z0-9+/]{{{}}}==$", full + 2),
+        _ => format!("^[A-Za-z0-9+/]{{{}}}=$", full + 3),
     }
 }

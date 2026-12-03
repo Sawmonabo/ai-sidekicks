@@ -4,12 +4,6 @@
 //! it, sending every later report to the tick. An agent step's driver creates the step's agent
 //! run, which waits at the gate itself, and follows the run to its end.
 
-mod agent_step;
-mod launch;
-mod run;
-#[cfg(test)]
-mod tests;
-
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -45,6 +39,10 @@ use crate::kinds::{
 };
 use crate::secrets::redaction::RunRedaction;
 use crate::secrets::store::WorkflowSecretStore;
+
+mod agent_step;
+mod launch;
+mod run;
 
 /// Launches and drives the steps the tick readies, through the engine's ports and the service's
 /// expression thread, database reads, secret store and HTTP client, reporting to the tick.
@@ -709,3 +707,6 @@ fn test_run_snapshot(
         permission_level: sidekicks_contracts::session::controls::methods::PermissionLevel::Ask,
     }
 }
+
+#[cfg(test)]
+mod tests;

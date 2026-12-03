@@ -16,6 +16,17 @@ use icu_locale_core::preferences::extensions::unicode::keywords::HourCycle;
 
 use crate::system_locale::{HourField, LocaleCategory, hour_field_in_pattern};
 
+/// What the environment names for one category of the person's settings.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EnvironmentLocale {
+    /// A locale ICU reads.
+    Named(Locale),
+    /// `C`, `POSIX` or a value ICU cannot read: the POSIX locale.
+    Posix,
+    /// None of `LC_ALL`, the category's variable and `LANG` is set and not empty.
+    Unset,
+}
+
 /// The person's locale for `category`; `None` for the POSIX locale, whose numbers are plain
 /// digits.
 pub fn system_locale(category: LocaleCategory) -> Option<Locale> {
@@ -41,17 +52,6 @@ pub fn system_hour_field() -> io::Result<HourField> {
         #[cfg(target_os = "linux")]
         EnvironmentLocale::Unset => hour_field_of(None),
     }
-}
-
-/// What the environment names for one category of the person's settings.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum EnvironmentLocale {
-    /// A locale ICU reads.
-    Named(Locale),
-    /// `C`, `POSIX` or a value ICU cannot read: the POSIX locale.
-    Posix,
-    /// None of `LC_ALL`, the category's variable and `LANG` is set and not empty.
-    Unset,
 }
 
 /// What the environment, read through `read_variable`, names for `category`.
@@ -85,11 +85,6 @@ pub(crate) fn locale_from_name(name: &str) -> Option<Locale> {
     Locale::try_from_str(&tag.replace('_', "-")).ok()
 }
 
-// Whether `name`, its codeset and modifier aside, selects the POSIX locale.
-fn is_posix_locale_name(name: &str) -> bool {
-    matches!(name.split(['.', '@']).next(), Some("C" | "POSIX"))
-}
-
 /// The hour field the CLDR time pattern of `locale` names, the padded 24-hour clock for the POSIX
 /// locale (`None`).
 pub(crate) fn hour_field_of(locale: Option<&Locale>) -> io::Result<HourField> {
@@ -109,4 +104,9 @@ pub(crate) fn hour_field_of(locale: Option<&Locale>) -> io::Result<HourField> {
             format!("the time pattern {pattern:?} of {locale} names no hour"),
         )
     })
+}
+
+// Whether `name`, its codeset and modifier aside, selects the POSIX locale.
+fn is_posix_locale_name(name: &str) -> bool {
+    matches!(name.split(['.', '@']).next(), Some("C" | "POSIX"))
 }

@@ -101,42 +101,6 @@ pub enum ChildRunControlError {
     Pool(#[from] DatabaseReadError),
 }
 
-impl From<ChildRunControlError> for HandlerError {
-    /// A refusal answers by its code, the intervention's as it answers them (an unknown queue item
-    /// among them); a failed read, a missing driver, a failed pause or continue past its
-    /// refusals, a failed sweep and a lost row are faults in the daemon.
-    fn from(error: ChildRunControlError) -> Self {
-        match error {
-            ChildRunControlError::Run(refusal) => Self::Refused(refusal.into()),
-            ChildRunControlError::ChildNotFound { child_handle } => Self::Refused(
-                DomainError::new(
-                    "The run holds no child with this handle",
-                    RefusalCode::AgentChildRunNotFound,
-                )
-                .with_detail(json!({ "childHandle": child_handle })),
-            ),
-            ChildRunControlError::Refused { reason } => Self::Refused(
-                DomainError::new(
-                    "The child's provider did not carry the control out",
-                    RefusalCode::AgentChildRunControlRefused,
-                )
-                .with_detail(AgentChildRunControlRefusedDetails { reason }),
-            ),
-            ChildRunControlError::Intervention(error) => error.into(),
-            ChildRunControlError::SessionNotFound { session_id } => {
-                Self::Refused(session_not_found(&session_id))
-            }
-            fault @ (ChildRunControlError::Pause(_)
-            | ChildRunControlError::LeadProvider(_)
-            | ChildRunControlError::Sweep(_)
-            | ChildRunControlError::Row(_)
-            | ChildRunControlError::Tree(_)
-            | ChildRunControlError::Read(_)
-            | ChildRunControlError::Pool(_)) => Self::Internal(Box::new(fault)),
-        }
-    }
-}
-
 /// A person's controls on a session's helpers. Cloning the interventions service shares its
 /// locks, so the child's own run takes its interrupts in turn with every other one.
 pub struct ChildRunControls {
@@ -452,6 +416,41 @@ impl ChildRunControls {
                 Ok::<_, ChildRunControlError>(own_run.state)
             })
             .await
+    }
+}
+impl From<ChildRunControlError> for HandlerError {
+    /// A refusal answers by its code, the intervention's as it answers them (an unknown queue item
+    /// among them); a failed read, a missing driver, a failed pause or continue past its
+    /// refusals, a failed sweep and a lost row are faults in the daemon.
+    fn from(error: ChildRunControlError) -> Self {
+        match error {
+            ChildRunControlError::Run(refusal) => Self::Refused(refusal.into()),
+            ChildRunControlError::ChildNotFound { child_handle } => Self::Refused(
+                DomainError::new(
+                    "The run holds no child with this handle",
+                    RefusalCode::AgentChildRunNotFound,
+                )
+                .with_detail(json!({ "childHandle": child_handle })),
+            ),
+            ChildRunControlError::Refused { reason } => Self::Refused(
+                DomainError::new(
+                    "The child's provider did not carry the control out",
+                    RefusalCode::AgentChildRunControlRefused,
+                )
+                .with_detail(AgentChildRunControlRefusedDetails { reason }),
+            ),
+            ChildRunControlError::Intervention(error) => error.into(),
+            ChildRunControlError::SessionNotFound { session_id } => {
+                Self::Refused(session_not_found(&session_id))
+            }
+            fault @ (ChildRunControlError::Pause(_)
+            | ChildRunControlError::LeadProvider(_)
+            | ChildRunControlError::Sweep(_)
+            | ChildRunControlError::Row(_)
+            | ChildRunControlError::Tree(_)
+            | ChildRunControlError::Read(_)
+            | ChildRunControlError::Pool(_)) => Self::Internal(Box::new(fault)),
+        }
     }
 }
 

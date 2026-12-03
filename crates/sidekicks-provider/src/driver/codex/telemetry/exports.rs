@@ -41,9 +41,6 @@ use crate::pricing::export_status::{ExportStatus, ExportStatusTracker};
 use crate::pricing::live::LivePricing;
 use crate::pricing::receiver::bearers::TelemetryHolderId;
 
-#[cfg(test)]
-pub(crate) mod tests;
-
 /// Codex's log batch interval, `OTEL_BLRP_SCHEDULE_DELAY`, which each service launch sets to the
 /// SDK's default in place of the person's own value.
 pub(crate) const CODEX_EXPORT_INTERVAL: Duration = Duration::from_secs(1);
@@ -70,16 +67,6 @@ pub(super) enum CodexTagKind {
     Exec,
 }
 
-impl CodexTagKind {
-    /// The resource attribute a tag of this kind is carried under.
-    pub(super) const fn key(self) -> &'static str {
-        match self {
-            Self::Service => SERVICE_TAG_KEY,
-            Self::Exec => EXEC_TAG_KEY,
-        }
-    }
-}
-
 /// One exporting launch's or exec's place in the register: the holder number its token is minted
 /// for, never repeated within a daemon, what it is, and the tag its resource carries, which a
 /// joined service kept from the daemon that launched it. It stays registered while this lives
@@ -90,31 +77,6 @@ pub(crate) struct CodexExportTag {
     kind: CodexTagKind,
     resource_tag: u64,
     registered: Arc<()>,
-}
-
-impl CodexExportTag {
-    /// The tag as the process's resource attributes carry it, `sidekicks.codex.service=<n>` or
-    /// `sidekicks.codex.exec=<n>`: the SDK splits the variable on `,` and each pair at its first
-    /// `=`, and a number holds neither.
-    pub(crate) fn resource_attributes(&self) -> String {
-        format!("{}={}", self.kind.key(), self.resource_tag)
-    }
-
-    /// The holder the launch's telemetry token is minted for, named by the launch's number.
-    pub(crate) fn holder(&self) -> TelemetryHolderId {
-        TelemetryHolderId::new(self.number)
-    }
-
-    /// The tag the launch's resource carries, which its service's record keeps.
-    pub(crate) fn resource_tag(&self) -> u64 {
-        self.resource_tag
-    }
-
-    /// The tag's guard, which keeps the launch or exec registered while held, for the reads of
-    /// exports already admitted under its token to hold.
-    pub(crate) fn read_guard(&self) -> Arc<()> {
-        Arc::clone(&self.registered)
-    }
 }
 
 /// The driver's register of its exporting Codex launches: the tag each carries and its export
@@ -175,13 +137,6 @@ struct CodexLaunchExport {
     rollouts: CodexLaunchRollouts,
 }
 
-impl CodexLaunchExport {
-    // Whether the launch's tag and its service both still live.
-    fn is_live(&self) -> bool {
-        self.registered.strong_count() > 0 && self.service.strong_count() > 0
-    }
-}
-
 /// What the reader reads an export of a registered launch with: its service, placement state and
 /// charge, the export's number among the launch's, and its rollout fallback's handles, which take
 /// the export's record stamps.
@@ -212,42 +167,38 @@ pub(super) enum CodexLaunchLookup {
     Gone,
 }
 
-impl CodexLaunchExports {
-    // Takes out every launch whose tag or service is gone, for the caller to drop past the lock,
-    // keeping the charge of each whose tag still lives, and forgets every ended launch and exec
-    // whose tag is gone.
-    fn take_gone(&mut self) -> Vec<CodexLaunchExport> {
-        self.execs
-            .retain(|_, exec| exec.registered.strong_count() > 0);
-        self.ended
-            .retain(|_, ended| ended.registered.strong_count() > 0);
-        let gone: Vec<(u64, CodexLaunchExport)> = self
-            .by_number
-            .extract_if(|_, launch| !launch.is_live())
-            .collect();
-        for (number, launch) in &gone {
-            if launch.registered.strong_count() > 0 {
-                self.ended.insert(
-                    *number,
-                    CodexEndedLaunch {
-                        registered: Weak::clone(&launch.registered),
-                        resource_tag: launch.resource_tag,
-                        service: Weak::clone(&launch.service),
-                        charge: launch.charge.clone(),
-                    },
-                );
-            }
+impl CodexTagKind {
+    /// The resource attribute a tag of this kind is carried under.
+    pub(super) const fn key(self) -> &'static str {
+        match self {
+            Self::Service => SERVICE_TAG_KEY,
+            Self::Exec => EXEC_TAG_KEY,
         }
-        gone.into_iter().map(|(_, launch)| launch).collect()
+    }
+}
+
+impl CodexExportTag {
+    /// The tag as the process's resource attributes carry it, `sidekicks.codex.service=<n>` or
+    /// `sidekicks.codex.exec=<n>`: the SDK splits the variable on `,` and each pair at its first
+    /// `=`, and a number holds neither.
+    pub(crate) fn resource_attributes(&self) -> String {
+        format!("{}={}", self.kind.key(), self.resource_tag)
     }
 
-    // The live launch of `service_id` registered last.
-    fn newest_of(&self, service_id: CodexServiceId) -> Option<&CodexLaunchExport> {
-        self.by_number
-            .iter()
-            .filter(|(_, launch)| launch.service_id == service_id && launch.is_live())
-            .max_by_key(|(number, _)| **number)
-            .map(|(_, launch)| launch)
+    /// The holder the launch's telemetry token is minted for, named by the launch's number.
+    pub(crate) fn holder(&self) -> TelemetryHolderId {
+        TelemetryHolderId::new(self.number)
+    }
+
+    /// The tag the launch's resource carries, which its service's record keeps.
+    pub(crate) fn resource_tag(&self) -> u64 {
+        self.resource_tag
+    }
+
+    /// The tag's guard, which keeps the launch or exec registered while held, for the reads of
+    /// exports already admitted under its token to hold.
+    pub(crate) fn read_guard(&self) -> Arc<()> {
+        Arc::clone(&self.registered)
     }
 }
 
@@ -276,20 +227,6 @@ impl CodexExports {
             drain_items: Mutex::new(Some(items)),
             stop,
         }
-    }
-
-    // Runs `read` on the live launches under the register's lock, first taking out every launch
-    // whose tag or service is gone, which is closed and dropped past the lock, since the close
-    // charges what its placement kept and held and the drop cancels its check on the scheduler.
-    fn with_live<R>(&self, read: impl FnOnce(&mut CodexLaunchExports) -> R) -> R {
-        let mut launches = lock(&self.launches);
-        let gone = launches.take_gone();
-        let answer = read(&mut launches);
-        drop(launches);
-        for launch in gone {
-            lock(&launch.placement).close();
-        }
-        answer
     }
 
     /// The hand-off's drain, which the first call takes and every later one answers `None`.
@@ -334,55 +271,6 @@ impl CodexExports {
     /// a new number, its resource carrying `resource_tag`, the tag its record kept.
     pub(crate) fn joined(&self, service: &Arc<CodexService>, resource_tag: u64) -> CodexExportTag {
         self.register(service, Some(resource_tag))
-    }
-
-    // Registers a launch of `service` whose resource carries `resource_tag`, else its number; a
-    // launch still draining stays, so its last exports are placed, and the service's calls go to
-    // its newest launch.
-    fn register(&self, service: &Arc<CodexService>, resource_tag: Option<u64>) -> CodexExportTag {
-        let tracker = Arc::new(ExportStatusTracker::new(
-            Arc::clone(&self.scheduler),
-            CODEX_EXPORT_INTERVAL,
-        ));
-        let registered = Arc::new(());
-        let rollouts = CodexLaunchRollouts::new(&tracker, read_unix_time_ms());
-        let charge = CodexLaunchCharge::new(&self.sessionless, service.account_timeline());
-        let placement = Arc::new(Mutex::new(CodexLaunchPlacement::new(charge.clone())));
-        // The launch's task follows its export status from its start, so its fallback reads as
-        // the status turns stopped.
-        let read_rollouts = CodexExportItem::ReadRollouts {
-            service: Arc::downgrade(service),
-            launch: Arc::downgrade(&placement),
-            charge: charge.clone(),
-            rollouts: rollouts.clone(),
-        };
-        let (number, resource_tag) = self.with_live(|launches| {
-            let number = launches.next_number;
-            launches.next_number += 1;
-            let resource_tag = resource_tag.unwrap_or(number);
-            launches.by_number.insert(
-                number,
-                CodexLaunchExport {
-                    service_id: service.id(),
-                    service: Arc::downgrade(service),
-                    registered: Arc::downgrade(&registered),
-                    resource_tag,
-                    tracker,
-                    exports_read: 0,
-                    placement,
-                    charge,
-                    rollouts,
-                },
-            );
-            (number, resource_tag)
-        });
-        self.offer(read_rollouts);
-        CodexExportTag {
-            number,
-            kind: CodexTagKind::Service,
-            resource_tag,
-            registered,
-        }
     }
 
     /// Registers a one-shot exec on `provider_account_id` under a new number, which its resource
@@ -532,18 +420,6 @@ impl CodexExports {
         })
     }
 
-    // The placement state of `service_id`'s newest launch, taken out of the register's lock.
-    fn launch_placement(
-        &self,
-        service_id: CodexServiceId,
-    ) -> Option<Arc<Mutex<CodexLaunchPlacement>>> {
-        self.with_live(|launches| {
-            launches
-                .newest_of(service_id)
-                .map(|launch| Arc::clone(&launch.placement))
-        })
-    }
-
     /// Looks up `holder`'s launch or exec for an export whose resource carries `resource_tag`: a
     /// launch whose tag matches is marked as exporting and its export counted; an exec whose tag
     /// matches answers where its responses collect; one whose tag does not, whose service is gone
@@ -629,4 +505,128 @@ impl CodexExports {
             }
         }
     }
+
+    // The placement state of `service_id`'s newest launch, taken out of the register's lock.
+    fn launch_placement(
+        &self,
+        service_id: CodexServiceId,
+    ) -> Option<Arc<Mutex<CodexLaunchPlacement>>> {
+        self.with_live(|launches| {
+            launches
+                .newest_of(service_id)
+                .map(|launch| Arc::clone(&launch.placement))
+        })
+    }
+
+    // Registers a launch of `service` whose resource carries `resource_tag`, else its number; a
+    // launch still draining stays, so its last exports are placed, and the service's calls go to
+    // its newest launch.
+    fn register(&self, service: &Arc<CodexService>, resource_tag: Option<u64>) -> CodexExportTag {
+        let tracker = Arc::new(ExportStatusTracker::new(
+            Arc::clone(&self.scheduler),
+            CODEX_EXPORT_INTERVAL,
+        ));
+        let registered = Arc::new(());
+        let rollouts = CodexLaunchRollouts::new(&tracker, read_unix_time_ms());
+        let charge = CodexLaunchCharge::new(&self.sessionless, service.account_timeline());
+        let placement = Arc::new(Mutex::new(CodexLaunchPlacement::new(charge.clone())));
+        // The launch's task follows its export status from its start, so its fallback reads as
+        // the status turns stopped.
+        let read_rollouts = CodexExportItem::ReadRollouts {
+            service: Arc::downgrade(service),
+            launch: Arc::downgrade(&placement),
+            charge: charge.clone(),
+            rollouts: rollouts.clone(),
+        };
+        let (number, resource_tag) = self.with_live(|launches| {
+            let number = launches.next_number;
+            launches.next_number += 1;
+            let resource_tag = resource_tag.unwrap_or(number);
+            launches.by_number.insert(
+                number,
+                CodexLaunchExport {
+                    service_id: service.id(),
+                    service: Arc::downgrade(service),
+                    registered: Arc::downgrade(&registered),
+                    resource_tag,
+                    tracker,
+                    exports_read: 0,
+                    placement,
+                    charge,
+                    rollouts,
+                },
+            );
+            (number, resource_tag)
+        });
+        self.offer(read_rollouts);
+        CodexExportTag {
+            number,
+            kind: CodexTagKind::Service,
+            resource_tag,
+            registered,
+        }
+    }
+
+    // Runs `read` on the live launches under the register's lock, first taking out every launch
+    // whose tag or service is gone, which is closed and dropped past the lock, since the close
+    // charges what its placement kept and held and the drop cancels its check on the scheduler.
+    fn with_live<R>(&self, read: impl FnOnce(&mut CodexLaunchExports) -> R) -> R {
+        let mut launches = lock(&self.launches);
+        let gone = launches.take_gone();
+        let answer = read(&mut launches);
+        drop(launches);
+        for launch in gone {
+            lock(&launch.placement).close();
+        }
+        answer
+    }
 }
+
+impl CodexLaunchExport {
+    // Whether the launch's tag and its service both still live.
+    fn is_live(&self) -> bool {
+        self.registered.strong_count() > 0 && self.service.strong_count() > 0
+    }
+}
+
+impl CodexLaunchExports {
+    // Takes out every launch whose tag or service is gone, for the caller to drop past the lock,
+    // keeping the charge of each whose tag still lives, and forgets every ended launch and exec
+    // whose tag is gone.
+    fn take_gone(&mut self) -> Vec<CodexLaunchExport> {
+        self.execs
+            .retain(|_, exec| exec.registered.strong_count() > 0);
+        self.ended
+            .retain(|_, ended| ended.registered.strong_count() > 0);
+        let gone: Vec<(u64, CodexLaunchExport)> = self
+            .by_number
+            .extract_if(|_, launch| !launch.is_live())
+            .collect();
+        for (number, launch) in &gone {
+            if launch.registered.strong_count() > 0 {
+                self.ended.insert(
+                    *number,
+                    CodexEndedLaunch {
+                        registered: Weak::clone(&launch.registered),
+                        resource_tag: launch.resource_tag,
+                        service: Weak::clone(&launch.service),
+                        charge: launch.charge.clone(),
+                    },
+                );
+            }
+        }
+        gone.into_iter().map(|(_, launch)| launch).collect()
+    }
+
+    // The live launch of `service_id` registered last.
+    fn newest_of(&self, service_id: CodexServiceId) -> Option<&CodexLaunchExport> {
+        self.by_number
+            .iter()
+            .filter(|(_, launch)| launch.service_id == service_id && launch.is_live())
+            .max_by_key(|(number, _)| **number)
+            .map(|(_, launch)| launch)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

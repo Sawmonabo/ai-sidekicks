@@ -10,8 +10,6 @@
 //! subscription to that shell is refused `terminal.output.subscriptionNotFound`, so a hold is never
 //! bound to another connection's pane.
 
-pub mod control;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::VariantArray;
@@ -41,6 +39,8 @@ use control::{
     TerminalControlTakeRequest, TerminalControlTakeResponse, TerminalFlowControlUpdateRequest,
     TerminalFlowControlUpdateResponse,
 };
+
+pub mod control;
 
 ts_constants! {
     /// How many colors a terminal's ANSI palette holds: eight and their eight bright forms.

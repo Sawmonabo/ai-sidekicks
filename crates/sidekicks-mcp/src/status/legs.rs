@@ -134,6 +134,13 @@ pub(super) struct McpLegs {
     bindings: HashMap<McpBindingKey, BindingStatus>,
 }
 
+/// A binding's aggregate before and after one change, with the deciding source's error text.
+struct AggregateFold {
+    previous_status: McpServerStatus,
+    status: McpServerStatus,
+    failure_text: Option<String>,
+}
+
 impl McpLegs {
     /// No leg, no binding.
     pub(super) fn new() -> Self {
@@ -472,13 +479,6 @@ impl McpLegs {
         }
         Some(aggregate)
     }
-}
-
-/// A binding's aggregate before and after one change, with the deciding source's error text.
-struct AggregateFold {
-    previous_status: McpServerStatus,
-    status: McpServerStatus,
-    failure_text: Option<String>,
 }
 
 impl AggregateFold {

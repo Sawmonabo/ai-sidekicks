@@ -37,202 +37,6 @@ use sidekicks_store::database::statement::run_statement;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_envelope, test_session_id};
 use sidekicks_store::events::session::followers::CommittedEvent;
 
-struct Harness {
-    database: TestDatabase,
-    session_id: SessionId,
-    epochs: Arc<Mutex<ExecutionEpochs>>,
-    cursors: RunBindingCursors,
-}
-
-impl Harness {
-    async fn new() -> Self {
-        let database =
-            TestDatabase::new(schema_parts().with_parts(crate::agent_tree::schema::schema_parts()));
-        let store = open_store(&database).await;
-        let epochs = Arc::new(Mutex::new(ExecutionEpochs::new(
-            NonZeroUsize::new(8).expect("the cap is not zero"),
-        )));
-        let cursors = RunBindingCursors::new(
-            Arc::new(DatabaseReadPool::new(
-                database.path(),
-                RUN_BINDING_CURSORS_STATEMENT_CAPACITY,
-            )),
-            Arc::new(|_: &SessionId| None),
-            Arc::new(store),
-            Arc::clone(&epochs),
-        );
-        Self {
-            database,
-            session_id: test_session_id(),
-            epochs,
-            cursors,
-        }
-    }
-
-    // A running run of the session.
-    fn run(&self) -> RunId {
-        self.run_in("running")
-    }
-
-    // A run of the session in `state`.
-    fn run_in(&self, state: &str) -> RunId {
-        let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-        insert_run(&self.database, self.session_id, run_id, state);
-        run_id
-    }
-
-    // A run in `state` under `parent`, reached as `reached_by` names.
-    fn child_run(&self, parent: RunId, reached_by: ChildRunProvenance, state: &str) -> RunId {
-        let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-        self.database
-            .reader()
-            .execute(
-                "INSERT INTO runs
-                   (run_id, session_id, parent_run_id, reached_by, state, run_version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 1)",
-                params![
-                    run_id.text().as_str(),
-                    self.session_id.text().as_str(),
-                    parent.text().as_str(),
-                    <&'static str>::from(reached_by),
-                    state,
-                ],
-            )
-            .expect("the test writes the child's run");
-        run_id
-    }
-
-    // A running bridged run under `parent`, queued for an agent of its own as its log says.
-    fn running_bridged_run(&self, parent: RunId) -> RunId {
-        let run_id = self.child_run(parent, ChildRunProvenance::BridgeRun, "running");
-        let reader = self.database.reader();
-        let sequence = reader
-            .query_row(
-                "SELECT coalesce(max(sequence), 0) + 1 FROM session_events WHERE session_id = ?1",
-                [self.session_id.text().as_str()],
-                |row| row.get(0),
-            )
-            .expect("the log's next sequence reads");
-        write_log_row(
-            &reader,
-            self.session_id,
-            sequence,
-            (
-                SessionEventType::AgentRunQueued,
-                &json!({ "agentId": mint_uuid_v7().to_string() }),
-            ),
-            Some(run_id),
-            WireInstant::now().as_str(),
-        );
-        run_id
-    }
-
-    // The provider's helper `subagent_id` under `parent`, its own run in `state`, with its node in
-    // the tree; answers that own run.
-    fn helper(&self, parent: RunId, subagent_id: &str, state: &str) -> RunId {
-        let run_id = self.child_run(parent, ChildRunProvenance::ProviderSubagent, state);
-        let reader = self.database.reader();
-        let node = NewAgentTreeNode {
-            child_handle: ChildHandle::new(format!("handle-{subagent_id}"))
-                .expect("a child handle"),
-            session_id: self.session_id,
-            provider_name: first_provider(),
-            subagent_id: subagent_id.to_owned(),
-            parent_subagent_id: None,
-            parent_child_handle: None,
-            name: None,
-            role: None,
-            provider_path: None,
-            ask: None,
-            model_id: None,
-            effort: None,
-            start_call_id: None,
-            own_run_id: run_id,
-            started_at: WireInstant::now(),
-        };
-        run_statement(&reader, &insert_node(&node)).expect("the test writes the helper's node");
-        run_id
-    }
-
-    // The account binding `binding_id`'s row names.
-    fn stored_account(&self, binding_id: &RuntimeBindingId) -> ProviderAccountId {
-        read_binding(&self.database.reader(), binding_id)
-            .expect("the binding reads")
-            .expect("the binding has a row")
-            .spawn_config
-            .provider_account_id
-    }
-
-    // The account a delivery on `binding_id` is charged to now, by its open cursor.
-    fn charged_account(&self, binding_id: &RuntimeBindingId) -> ProviderAccountId {
-        lock(&self.epochs)
-            .binding(binding_id)
-            .expect("the binding's cursor is open")
-            .provider_account_id
-            .clone()
-    }
-
-    // Records a binding of `run_id` through the cursors.
-    async fn bind(&self, run_id: RunId) -> RuntimeBindingId {
-        self.bind_on(run_id, test_provider_account_id()).await
-    }
-
-    // Records a binding of `run_id` on `provider_account_id` through the cursors.
-    async fn bind_on(
-        &self,
-        run_id: RunId,
-        provider_account_id: ProviderAccountId,
-    ) -> RuntimeBindingId {
-        let input = CreateRuntimeBindingInput {
-            spawn_config: spawn_config_on(provider_account_id),
-            ..binding_of(run_id)
-        };
-        self.cursors
-            .create(self.session_id, input)
-            .await
-            .expect("the binding is recorded")
-            .id
-    }
-
-    // Has the cursors hear `event`, a session event as the wire writes it.
-    fn hear(&self, event: serde_json::Value) {
-        let event: SessionEvent =
-            serde_json::from_value(event).expect("the test writes a session event");
-        self.cursors
-            .observe(&CommittedEvent {
-                envelope: Arc::new(test_envelope(self.session_id, &event)),
-                sequence: SafeInt::new(1).expect("a sequence"),
-            })
-            .expect("the event reads as its type");
-    }
-
-    fn is_open(&self, binding_id: &RuntimeBindingId) -> bool {
-        self.cursors.is_binding_open(binding_id)
-    }
-
-    // Has the cursors hear the session close.
-    fn hear_close(&self) {
-        self.hear(json!({
-            "type": SessionEventType::SessionClosed.as_str(),
-            "payload": {
-                "sessionId": self.session_id,
-                "previousState": "active",
-                "newState": "closed",
-            },
-        }));
-    }
-}
-
-fn binding_of(run_id: RunId) -> CreateRuntimeBindingInput {
-    CreateRuntimeBindingInput {
-        run_id,
-        ..binding_input(
-            spawn_config_on(test_provider_account_id()),
-            spawned_build("2.0.0", "/opt/provider/bin"),
-        )
-    }
-}
-
 // Killed by an open that does not check for the session's close: a close heard while an open
 // awaits its read would leave a cursor and an entry for the closed session that nothing drops.
 #[tokio::test]
@@ -482,4 +286,200 @@ async fn a_run_pinned_to_another_account_stays_on_it_when_its_lead_moves() {
         harness.charged_account(&pinned_here_binding),
         test_provider_account_id()
     );
+}
+
+struct Harness {
+    database: TestDatabase,
+    session_id: SessionId,
+    epochs: Arc<Mutex<ExecutionEpochs>>,
+    cursors: RunBindingCursors,
+}
+
+impl Harness {
+    async fn new() -> Self {
+        let database =
+            TestDatabase::new(schema_parts().with_parts(crate::agent_tree::schema::schema_parts()));
+        let store = open_store(&database).await;
+        let epochs = Arc::new(Mutex::new(ExecutionEpochs::new(
+            NonZeroUsize::new(8).expect("the cap is not zero"),
+        )));
+        let cursors = RunBindingCursors::new(
+            Arc::new(DatabaseReadPool::new(
+                database.path(),
+                RUN_BINDING_CURSORS_STATEMENT_CAPACITY,
+            )),
+            Arc::new(|_: &SessionId| None),
+            Arc::new(store),
+            Arc::clone(&epochs),
+        );
+        Self {
+            database,
+            session_id: test_session_id(),
+            epochs,
+            cursors,
+        }
+    }
+
+    // A running run of the session.
+    fn run(&self) -> RunId {
+        self.run_in("running")
+    }
+
+    // A run of the session in `state`.
+    fn run_in(&self, state: &str) -> RunId {
+        let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+        insert_run(&self.database, self.session_id, run_id, state);
+        run_id
+    }
+
+    // A run in `state` under `parent`, reached as `reached_by` names.
+    fn child_run(&self, parent: RunId, reached_by: ChildRunProvenance, state: &str) -> RunId {
+        let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+        self.database
+            .reader()
+            .execute(
+                "INSERT INTO runs
+                   (run_id, session_id, parent_run_id, reached_by, state, run_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+                params![
+                    run_id.text().as_str(),
+                    self.session_id.text().as_str(),
+                    parent.text().as_str(),
+                    <&'static str>::from(reached_by),
+                    state,
+                ],
+            )
+            .expect("the test writes the child's run");
+        run_id
+    }
+
+    // A running bridged run under `parent`, queued for an agent of its own as its log says.
+    fn running_bridged_run(&self, parent: RunId) -> RunId {
+        let run_id = self.child_run(parent, ChildRunProvenance::BridgeRun, "running");
+        let reader = self.database.reader();
+        let sequence = reader
+            .query_row(
+                "SELECT coalesce(max(sequence), 0) + 1 FROM session_events WHERE session_id = ?1",
+                [self.session_id.text().as_str()],
+                |row| row.get(0),
+            )
+            .expect("the log's next sequence reads");
+        write_log_row(
+            &reader,
+            self.session_id,
+            sequence,
+            (
+                SessionEventType::AgentRunQueued,
+                &json!({ "agentId": mint_uuid_v7().to_string() }),
+            ),
+            Some(run_id),
+            WireInstant::now().as_str(),
+        );
+        run_id
+    }
+
+    // The provider's helper `subagent_id` under `parent`, its own run in `state`, with its node in
+    // the tree; answers that own run.
+    fn helper(&self, parent: RunId, subagent_id: &str, state: &str) -> RunId {
+        let run_id = self.child_run(parent, ChildRunProvenance::ProviderSubagent, state);
+        let reader = self.database.reader();
+        let node = NewAgentTreeNode {
+            child_handle: ChildHandle::new(format!("handle-{subagent_id}"))
+                .expect("a child handle"),
+            session_id: self.session_id,
+            provider_name: first_provider(),
+            subagent_id: subagent_id.to_owned(),
+            parent_subagent_id: None,
+            parent_child_handle: None,
+            name: None,
+            role: None,
+            provider_path: None,
+            ask: None,
+            model_id: None,
+            effort: None,
+            start_call_id: None,
+            own_run_id: run_id,
+            started_at: WireInstant::now(),
+        };
+        run_statement(&reader, &insert_node(&node)).expect("the test writes the helper's node");
+        run_id
+    }
+
+    // The account binding `binding_id`'s row names.
+    fn stored_account(&self, binding_id: &RuntimeBindingId) -> ProviderAccountId {
+        read_binding(&self.database.reader(), binding_id)
+            .expect("the binding reads")
+            .expect("the binding has a row")
+            .spawn_config
+            .provider_account_id
+    }
+
+    // The account a delivery on `binding_id` is charged to now, by its open cursor.
+    fn charged_account(&self, binding_id: &RuntimeBindingId) -> ProviderAccountId {
+        lock(&self.epochs)
+            .binding(binding_id)
+            .expect("the binding's cursor is open")
+            .provider_account_id
+            .clone()
+    }
+
+    // Records a binding of `run_id` through the cursors.
+    async fn bind(&self, run_id: RunId) -> RuntimeBindingId {
+        self.bind_on(run_id, test_provider_account_id()).await
+    }
+
+    // Records a binding of `run_id` on `provider_account_id` through the cursors.
+    async fn bind_on(
+        &self,
+        run_id: RunId,
+        provider_account_id: ProviderAccountId,
+    ) -> RuntimeBindingId {
+        let input = CreateRuntimeBindingInput {
+            spawn_config: spawn_config_on(provider_account_id),
+            ..binding_of(run_id)
+        };
+        self.cursors
+            .create(self.session_id, input)
+            .await
+            .expect("the binding is recorded")
+            .id
+    }
+
+    // Has the cursors hear `event`, a session event as the wire writes it.
+    fn hear(&self, event: serde_json::Value) {
+        let event: SessionEvent =
+            serde_json::from_value(event).expect("the test writes a session event");
+        self.cursors
+            .observe(&CommittedEvent {
+                envelope: Arc::new(test_envelope(self.session_id, &event)),
+                sequence: SafeInt::new(1).expect("a sequence"),
+            })
+            .expect("the event reads as its type");
+    }
+
+    fn is_open(&self, binding_id: &RuntimeBindingId) -> bool {
+        self.cursors.is_binding_open(binding_id)
+    }
+
+    // Has the cursors hear the session close.
+    fn hear_close(&self) {
+        self.hear(json!({
+            "type": SessionEventType::SessionClosed.as_str(),
+            "payload": {
+                "sessionId": self.session_id,
+                "previousState": "active",
+                "newState": "closed",
+            },
+        }));
+    }
+}
+
+fn binding_of(run_id: RunId) -> CreateRuntimeBindingInput {
+    CreateRuntimeBindingInput {
+        run_id,
+        ..binding_input(
+            spawn_config_on(test_provider_account_id()),
+            spawned_build("2.0.0", "/opt/provider/bin"),
+        )
+    }
 }

@@ -24,78 +24,20 @@ use tokio::sync::oneshot;
 
 use super::{PlanResolution, PlanResolveError};
 
-/// The fixture with its session's lead on the table's first provider, written before any plan so
-/// the plan's events follow the lead's `session.created`.
-async fn fixture_with_lead() -> Fixture {
-    let fixture = Fixture::new().await;
-    insert_lead(
-        &fixture.store.database,
-        fixture.store.session_id,
-        PROVIDERS[0].id,
-    );
-    fixture
+/// How the entry's refusal comes about.
+enum RefusedPlan {
+    /// The plan id names no row.
+    Unknown,
+    /// The planning session's row reads this state.
+    SessionIn(SessionState),
 }
 
-/// The resolution over `fixture`'s store, its lead's provider answered by `driver`.
-fn resolution(fixture: &Fixture, driver: MockProviderDriver) -> PlanResolution {
-    PlanResolution::new(
-        Arc::new(PlanVerdicts::new(
-            Arc::new(fixture.store.publisher()),
-            Arc::clone(&fixture.store.appender),
-            Arc::clone(&fixture.store.reads),
-        )),
-        Arc::clone(&fixture.store.reads),
-        Arc::new(registry_of_first_provider(Arc::new(driver))),
-        Arc::new(|_: &SessionId| None),
-    )
-}
-
-fn device(name: &str) -> DeviceId {
-    DeviceId::new(name.to_owned()).expect("a test device id")
-}
-
-/// The state `plan_id`'s row holds.
-fn plan_state(fixture: &Fixture, plan_id: PlanId) -> String {
-    fixture
-        .store
-        .database
-        .reader()
-        .query_row(
-            "SELECT state FROM plans WHERE id = ?1",
-            [plan_id.text().as_str()],
-            |row| row.get(0),
-        )
-        .expect("the test reads the plan's state")
-}
-
-/// The device each `plan.kept` in the log names, oldest first.
-fn kept_devices(fixture: &Fixture) -> Vec<String> {
-    let reader = fixture.store.database.reader();
-    let mut statement = reader
-        .prepare(
-            "SELECT json_extract(payload, '$.deviceId') FROM session_events
-              WHERE type = 'plan.kept' ORDER BY sequence",
-        )
-        .expect("the test's read prepares");
-    statement
-        .query_map([], |row| row.get(0))
-        .expect("the test reads the kept events")
-        .collect::<rusqlite::Result<_>>()
-        .expect("each device reads as text")
-}
-
-/// How many `plan.*` events the log holds.
-fn plan_event_count(fixture: &Fixture) -> i64 {
-    fixture
-        .store
-        .database
-        .reader()
-        .query_row(
-            "SELECT count(*) FROM session_events WHERE type LIKE 'plan.%'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("the test counts the plan events")
+/// What the driver meets when it answers the keep.
+enum DriverAnswer {
+    /// The run's end reopened the plan before the driver answered.
+    PlanReopenedMeanwhile,
+    /// The provider's request was already answered or withdrawn; the plan still waits.
+    NotHeld,
 }
 
 // Keep A holds the plan's lock inside its driver call while keep B queues behind it; once A
@@ -149,14 +91,6 @@ async fn two_keeps_at_once_settle_the_plan_once_for_the_first_caller() {
         PlanResolveResponse::Open { plan_id }
     );
     assert_eq!(kept_devices(&fixture), vec!["device-a".to_owned()]);
-}
-
-/// How the entry's refusal comes about.
-enum RefusedPlan {
-    /// The plan id names no row.
-    Unknown,
-    /// The planning session's row reads this state.
-    SessionIn(SessionState),
 }
 
 // A refusal of the entry reaches no driver (the mock has no expectation, so any call panics) and
@@ -251,14 +185,6 @@ async fn a_handed_off_plan_answers_without_waiting_for_its_lock() {
     drop(hold);
 }
 
-/// What the driver meets when it answers the keep.
-enum DriverAnswer {
-    /// The run's end reopened the plan before the driver answered.
-    PlanReopenedMeanwhile,
-    /// The provider's request was already answered or withdrawn; the plan still waits.
-    NotHeld,
-}
-
 // A plan the run's end reopened while the driver answered makes the guard refuse the settle, and
 // keep answers the `open` the row holds with no `plan.kept`; a request no longer held still settles
 // a plan that waits. Killed by a refused settle answered as an error, and by `NotHeld` answered as
@@ -309,4 +235,78 @@ async fn keep_answers_the_plan_its_driver_left(
     assert_eq!(answer, PlanResolveResponse::Open { plan_id });
     assert_eq!(plan_state(&fixture, plan_id), "open");
     assert_eq!(kept_devices(&fixture).len(), kept_events);
+}
+
+/// The fixture with its session's lead on the table's first provider, written before any plan so
+/// the plan's events follow the lead's `session.created`.
+async fn fixture_with_lead() -> Fixture {
+    let fixture = Fixture::new().await;
+    insert_lead(
+        &fixture.store.database,
+        fixture.store.session_id,
+        PROVIDERS[0].id,
+    );
+    fixture
+}
+
+/// The resolution over `fixture`'s store, its lead's provider answered by `driver`.
+fn resolution(fixture: &Fixture, driver: MockProviderDriver) -> PlanResolution {
+    PlanResolution::new(
+        Arc::new(PlanVerdicts::new(
+            Arc::new(fixture.store.publisher()),
+            Arc::clone(&fixture.store.appender),
+            Arc::clone(&fixture.store.reads),
+        )),
+        Arc::clone(&fixture.store.reads),
+        Arc::new(registry_of_first_provider(Arc::new(driver))),
+        Arc::new(|_: &SessionId| None),
+    )
+}
+
+fn device(name: &str) -> DeviceId {
+    DeviceId::new(name.to_owned()).expect("a test device id")
+}
+
+/// The state `plan_id`'s row holds.
+fn plan_state(fixture: &Fixture, plan_id: PlanId) -> String {
+    fixture
+        .store
+        .database
+        .reader()
+        .query_row(
+            "SELECT state FROM plans WHERE id = ?1",
+            [plan_id.text().as_str()],
+            |row| row.get(0),
+        )
+        .expect("the test reads the plan's state")
+}
+
+/// The device each `plan.kept` in the log names, oldest first.
+fn kept_devices(fixture: &Fixture) -> Vec<String> {
+    let reader = fixture.store.database.reader();
+    let mut statement = reader
+        .prepare(
+            "SELECT json_extract(payload, '$.deviceId') FROM session_events
+              WHERE type = 'plan.kept' ORDER BY sequence",
+        )
+        .expect("the test's read prepares");
+    statement
+        .query_map([], |row| row.get(0))
+        .expect("the test reads the kept events")
+        .collect::<rusqlite::Result<_>>()
+        .expect("each device reads as text")
+}
+
+/// How many `plan.*` events the log holds.
+fn plan_event_count(fixture: &Fixture) -> i64 {
+    fixture
+        .store
+        .database
+        .reader()
+        .query_row(
+            "SELECT count(*) FROM session_events WHERE type LIKE 'plan.%'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the test counts the plan events")
 }

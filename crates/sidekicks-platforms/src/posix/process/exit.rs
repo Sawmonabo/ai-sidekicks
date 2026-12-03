@@ -16,6 +16,10 @@ use polling::{Events, Poller};
 /// The key the process's exit event is registered under, the only source its poller watches.
 const EXIT_KEY: usize = 0;
 
+/// How long a test waits for a stop it sent to land before it fails naming the stop.
+#[cfg(test)]
+pub(crate) const STOP_BOUND: Duration = Duration::from_secs(5);
+
 /// A child's exit event registered on a poller, posted once: on Linux its process descriptor,
 /// held open while registered, and on macOS a `kqueue` exit filter on its id.
 pub(crate) struct ExitEvent {
@@ -130,6 +134,26 @@ pub fn wait_for_exit(pid: u32, bound: Option<Duration>) -> io::Result<bool> {
     watch_exit_event(pid, bound.map(|bound| Instant::now() + bound))
 }
 
+/// Blocks until the child `pid` has stopped, leaving its state for the next wait. Fails with the
+/// system's error from the wait, or `TimedOut` naming the stop if it has not landed within
+/// [`STOP_BOUND`].
+#[cfg(test)]
+pub(crate) fn wait_for_stop(pid: u32) -> io::Result<()> {
+    let (stopped, was_stopped) = std::sync::mpsc::channel();
+    // The wait blocks on the stop itself; a stop that never lands leaves the thread blocked until
+    // the child ends.
+    std::thread::spawn(move || {
+        // The receiver is gone only once the wait has timed out.
+        let _gone = stopped.send(wait_without_reaping(pid, libc::WSTOPPED).map(drop));
+    });
+    was_stopped.recv_timeout(STOP_BOUND).unwrap_or_else(|_| {
+        Err(io::Error::new(
+            ErrorKind::TimedOut,
+            format!("the stop of {pid} never landed within {STOP_BOUND:?}"),
+        ))
+    })
+}
+
 /// Waits on `pid`'s exit event through a poller of its own until the child has exited or
 /// `give_up_at` passes where one is given; the child's state is read only once the watch is set
 /// up, since the exit filter reports only an exit after it is attached, so an exit before it is
@@ -214,30 +238,6 @@ fn wait_without_reaping(pid: u32, options: libc::c_int) -> io::Result<libc::c_in
         // nothing leaves with a zero code.
         return Ok(unsafe { information.assume_init_ref() }.si_code);
     }
-}
-
-/// How long a test waits for a stop it sent to land before it fails naming the stop.
-#[cfg(test)]
-pub(crate) const STOP_BOUND: Duration = Duration::from_secs(5);
-
-/// Blocks until the child `pid` has stopped, leaving its state for the next wait. Fails with the
-/// system's error from the wait, or `TimedOut` naming the stop if it has not landed within
-/// [`STOP_BOUND`].
-#[cfg(test)]
-pub(crate) fn wait_for_stop(pid: u32) -> io::Result<()> {
-    let (stopped, was_stopped) = std::sync::mpsc::channel();
-    // The wait blocks on the stop itself; a stop that never lands leaves the thread blocked until
-    // the child ends.
-    std::thread::spawn(move || {
-        // The receiver is gone only once the wait has timed out.
-        let _gone = stopped.send(wait_without_reaping(pid, libc::WSTOPPED).map(drop));
-    });
-    was_stopped.recv_timeout(STOP_BOUND).unwrap_or_else(|_| {
-        Err(io::Error::new(
-            ErrorKind::TimedOut,
-            format!("the stop of {pid} never landed within {STOP_BOUND:?}"),
-        ))
-    })
 }
 
 #[cfg(test)]

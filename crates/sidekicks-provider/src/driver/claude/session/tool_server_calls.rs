@@ -44,6 +44,11 @@ pub(crate) struct ClaudeToolServerCallContext {
     pub(crate) servers: Option<Arc<dyn SpawnInProcessToolServers>>,
 }
 
+// A server's own messages, sent to Claude Code as outbound `mcp_message` requests.
+struct ClaudeToolServerOutbound {
+    channel: Arc<dyn ClaudeProcessChannel>,
+}
+
 impl ClaudeToolServerCalls {
     /// Hands `message`, the `mcp_message` request `request_id`, to its server on a task of its
     /// own, and answers it in band with the server's reply once it comes.
@@ -125,11 +130,6 @@ async fn call_server(
         None => Err(InProcessToolServerError::ServerNotFound { server_name }),
     };
     compose_in_band_reply(Some(&sent), handled)
-}
-
-// A server's own messages, sent to Claude Code as outbound `mcp_message` requests.
-struct ClaudeToolServerOutbound {
-    channel: Arc<dyn ClaudeProcessChannel>,
 }
 
 impl InProcessToolServerOutbound for ClaudeToolServerOutbound {

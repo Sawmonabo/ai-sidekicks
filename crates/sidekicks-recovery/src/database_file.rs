@@ -5,6 +5,9 @@
 //! stops a recovery whose shells have stalled, and the offline restore from a backup. Every child
 //! it starts is the daemon's own program in a mode, ended at once by a stop.
 
+use std::path::Path;
+use std::time::Duration;
+
 pub mod aside_copy;
 pub mod check;
 pub mod copy;
@@ -15,9 +18,6 @@ pub mod repair;
 pub mod restore;
 pub mod sqlite_shell;
 pub(crate) mod stall_watch;
-
-use std::path::Path;
-use std::time::Duration;
 
 /// The suffix of the write-ahead log SQLite keeps beside a database.
 pub const WRITE_AHEAD_LOG_SUFFIX: &str = "-wal";

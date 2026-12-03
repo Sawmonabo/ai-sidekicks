@@ -2,20 +2,6 @@
 //! driver's own, one run on a live turn, and the run engine's and the run queue's intake recorded;
 //! and a driver on a Codex folder of a test's own, with a service of the test's listening there.
 
-mod caller_check;
-mod commands;
-mod controls;
-mod export_usage;
-mod intake;
-mod kept_turns;
-mod off_stream_usage;
-mod peer_messages;
-mod questions;
-mod resume;
-mod rule_revoke;
-mod sessions;
-pub(super) mod usage;
-
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
@@ -67,6 +53,20 @@ use crate::runtime_binding::test_store::{
 };
 use crate::runtime_binding::writer::RuntimeBindingWriter;
 
+mod caller_check;
+mod commands;
+mod controls;
+mod export_usage;
+mod intake;
+mod kept_turns;
+mod off_stream_usage;
+mod peer_messages;
+mod questions;
+mod resume;
+mod rule_revoke;
+mod sessions;
+pub(super) mod usage;
+
 /// The live turn the session's run is on.
 pub(super) const TEST_TURN: &str = "turn-1";
 
@@ -90,39 +90,6 @@ pub(super) struct LiveCodexSession {
 struct DatabaseHeldBindings {
     store: Arc<RuntimeBindingStore>,
     _database: Arc<TestDatabase>,
-}
-
-impl RuntimeBindingWriter for DatabaseHeldBindings {
-    fn rebind(
-        &self,
-        rebind: RuntimeBindingRebind,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        self.store.rebind(rebind)
-    }
-
-    fn keep_recovery_data(
-        &self,
-        binding_id: RuntimeBindingId,
-        runtime_metadata: Map<String, Value>,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        self.store.keep_recovery_data(binding_id, runtime_metadata)
-    }
-
-    fn move_account(
-        &self,
-        binding_id: RuntimeBindingId,
-        provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        RuntimeBindingWriter::move_account(&*self.store, binding_id, provider_account_id)
-    }
-
-    fn replace_tool_servers(
-        &self,
-        run_id: RunId,
-        tool_servers: Vec<SessionToolServer>,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        RuntimeBindingWriter::replace_tool_servers(&*self.store, run_id, tool_servers)
-    }
 }
 
 impl LiveCodexSession {
@@ -301,6 +268,39 @@ impl LiveCodexSession {
             questions,
             engine,
         }
+    }
+}
+
+impl RuntimeBindingWriter for DatabaseHeldBindings {
+    fn rebind(
+        &self,
+        rebind: RuntimeBindingRebind,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        self.store.rebind(rebind)
+    }
+
+    fn keep_recovery_data(
+        &self,
+        binding_id: RuntimeBindingId,
+        runtime_metadata: Map<String, Value>,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        self.store.keep_recovery_data(binding_id, runtime_metadata)
+    }
+
+    fn move_account(
+        &self,
+        binding_id: RuntimeBindingId,
+        provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        RuntimeBindingWriter::move_account(&*self.store, binding_id, provider_account_id)
+    }
+
+    fn replace_tool_servers(
+        &self,
+        run_id: RunId,
+        tool_servers: Vec<SessionToolServer>,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        RuntimeBindingWriter::replace_tool_servers(&*self.store, run_id, tool_servers)
     }
 }
 

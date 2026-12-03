@@ -17,15 +17,6 @@ pub enum RateLimitEndpointGroup {
     AuthEndpoint,
 }
 
-impl RateLimitEndpointGroup {
-    /// The group's key as the account store keeps it.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::AuthEndpoint => "auth.endpoint",
-        }
-    }
-}
-
 /// One request to count: who sent it and which group of routes it reached.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -68,13 +59,6 @@ pub enum RateLimiterError {
 /// Reads the time; [`read_wall_clock`] on a host, a set instant in a test. Fails only when the
 /// clock reads outside what a timestamp holds.
 pub type Clock = fn() -> Result<Timestamp, jiff::Error>;
-
-/// Reads the wall clock through `time`, which reads `Date.now()` on the Worker, where std's
-/// clock panics; fails only when the clock reads outside what a timestamp holds.
-pub fn read_wall_clock() -> Result<Timestamp, jiff::Error> {
-    let now = time::OffsetDateTime::now_utc();
-    Timestamp::new(now.unix_timestamp(), now.nanosecond().cast_signed())
-}
 
 /// Counts `request` against its group's window at `now`: a request over the limit is refused and
 /// not recorded, so a caller that keeps knocking never pushes its own window later.
@@ -163,6 +147,22 @@ pub(crate) fn find_next_cleanup_at<S: AccountStore>(
         .pop()
         .and_then(|row| row.next);
     Ok(next.map(Timestamp::from_millisecond).transpose()?)
+}
+
+/// Reads the wall clock through `time`, which reads `Date.now()` on the Worker, where std's
+/// clock panics; fails only when the clock reads outside what a timestamp holds.
+pub fn read_wall_clock() -> Result<Timestamp, jiff::Error> {
+    let now = time::OffsetDateTime::now_utc();
+    Timestamp::new(now.unix_timestamp(), now.nanosecond().cast_signed())
+}
+
+impl RateLimitEndpointGroup {
+    /// The group's key as the account store keeps it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthEndpoint => "auth.endpoint",
+        }
+    }
 }
 
 fn drop_expired<S: AccountStore>(store: &S, now: Timestamp) -> Result<(), RateLimiterError> {

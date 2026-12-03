@@ -46,6 +46,13 @@ pub(crate) struct CodexConversationView {
     pub(crate) model: String,
 }
 
+/// Every live session's view, for every session of one driver.
+#[derive(Default)]
+pub(crate) struct CodexSessionViews {
+    /// Never held across an await.
+    views: Mutex<HashMap<SessionId, CodexSessionView>>,
+}
+
 impl CodexSessionView {
     fn of(record: &CodexSessionRecord) -> Self {
         Self {
@@ -77,13 +84,6 @@ impl CodexSessionView {
                 .iter()
                 .eq(record.active_turns.iter().map(|(turn_id, _)| turn_id))
     }
-}
-
-/// Every live session's view, for every session of one driver.
-#[derive(Default)]
-pub(crate) struct CodexSessionViews {
-    /// Never held across an await.
-    views: Mutex<HashMap<SessionId, CodexSessionView>>,
 }
 
 impl CodexSessionViews {

@@ -39,81 +39,6 @@ struct ControlsTest {
     _database: TestDatabase,
 }
 
-impl ControlsTest {
-    async fn new(cancel: RunCancelRefusal, resume: RunResumeRefusal) -> Self {
-        let database = TestDatabase::new(schema_parts());
-        let TestLog { service, .. } = open_log(&database, None).await;
-        let pool = Arc::new(DatabaseReadPool::new(
-            database.path(),
-            EVENT_LOG_STATEMENT_CAPACITY,
-        ));
-        let rows = database.reader();
-        insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Nightly");
-        let run_controls = WorkflowRunControls::new(
-            refusing_tick(cancel, resume),
-            pool,
-            service,
-            Arc::new(NoticedSessions::default()),
-            Arc::new(WithdrawnCards),
-            Arc::new(EngineRecorder::new(Arc::new(KeptEngineRecords::default()))),
-        );
-        Self {
-            run_controls,
-            rows,
-            _database: database,
-        }
-    }
-}
-
-/// A tick's inbox that answers every cancel `cancel` and its one Resume `resume`.
-fn refusing_tick(
-    cancel: RunCancelRefusal,
-    resume: RunResumeRefusal,
-) -> mpsc::Sender<EngineTickInput> {
-    let (inbox, mut inputs) = mpsc::channel(8);
-    let mut resume = Some(resume);
-    tokio::spawn(async move {
-        while let Some(input) = inputs.recv().await {
-            match input {
-                EngineTickInput::Cancel(intake) => {
-                    let _unheard = intake.reply.send(Err(cancel));
-                }
-                EngineTickInput::Resume(intake) => {
-                    let refusal = resume.take().expect("the test resumes once");
-                    let _unheard = intake.reply.send(Err(refusal));
-                }
-                EngineTickInput::Started(_)
-                | EngineTickInput::Answer(_)
-                | EngineTickInput::KeepGoing(_)
-                | EngineTickInput::TakeBack(_)
-                | EngineTickInput::RunLimitChanged => panic!("the controls send only controls"),
-            }
-        }
-    });
-    inbox
-}
-
-fn run_id(id: &str) -> WorkflowRunId {
-    WorkflowRunId::new(id).expect("the test's run id")
-}
-
-/// Each event of the log, as its id, type and payload, in sequence order.
-fn events(rows: &Connection) -> Vec<(String, String, Value)> {
-    rows.prepare("SELECT id, type, payload FROM session_events ORDER BY sequence")
-        .expect("the test reads the log")
-        .query_map([], |row| {
-            let payload: String = row.get(2)?;
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                serde_json::from_str(&payload).expect("a payload is JSON"),
-            ))
-        })
-        .expect("the test reads the log")
-        .collect::<rusqlite::Result<_>>()
-        .expect("the log reads")
-}
-
 /// `Stop them all` cancels every run of the chain still going, the first run included, each with
 /// no reason, and passes over a run of the chain that ended and a run of another chain.
 /// Mutations: read the runs by session rather than by chain; include the chain's ended run, whose
@@ -207,4 +132,79 @@ async fn stop_them_all_cancels_every_going_run_of_the_chain() {
             .all(|(_, _, payload)| payload.get("reason").is_none()),
         "Stop them all gives no reason"
     );
+}
+
+impl ControlsTest {
+    async fn new(cancel: RunCancelRefusal, resume: RunResumeRefusal) -> Self {
+        let database = TestDatabase::new(schema_parts());
+        let TestLog { service, .. } = open_log(&database, None).await;
+        let pool = Arc::new(DatabaseReadPool::new(
+            database.path(),
+            EVENT_LOG_STATEMENT_CAPACITY,
+        ));
+        let rows = database.reader();
+        insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Nightly");
+        let run_controls = WorkflowRunControls::new(
+            refusing_tick(cancel, resume),
+            pool,
+            service,
+            Arc::new(NoticedSessions::default()),
+            Arc::new(WithdrawnCards),
+            Arc::new(EngineRecorder::new(Arc::new(KeptEngineRecords::default()))),
+        );
+        Self {
+            run_controls,
+            rows,
+            _database: database,
+        }
+    }
+}
+
+/// A tick's inbox that answers every cancel `cancel` and its one Resume `resume`.
+fn refusing_tick(
+    cancel: RunCancelRefusal,
+    resume: RunResumeRefusal,
+) -> mpsc::Sender<EngineTickInput> {
+    let (inbox, mut inputs) = mpsc::channel(8);
+    let mut resume = Some(resume);
+    tokio::spawn(async move {
+        while let Some(input) = inputs.recv().await {
+            match input {
+                EngineTickInput::Cancel(intake) => {
+                    let _unheard = intake.reply.send(Err(cancel));
+                }
+                EngineTickInput::Resume(intake) => {
+                    let refusal = resume.take().expect("the test resumes once");
+                    let _unheard = intake.reply.send(Err(refusal));
+                }
+                EngineTickInput::Started(_)
+                | EngineTickInput::Answer(_)
+                | EngineTickInput::KeepGoing(_)
+                | EngineTickInput::TakeBack(_)
+                | EngineTickInput::RunLimitChanged => panic!("the controls send only controls"),
+            }
+        }
+    });
+    inbox
+}
+
+fn run_id(id: &str) -> WorkflowRunId {
+    WorkflowRunId::new(id).expect("the test's run id")
+}
+
+/// Each event of the log, as its id, type and payload, in sequence order.
+fn events(rows: &Connection) -> Vec<(String, String, Value)> {
+    rows.prepare("SELECT id, type, payload FROM session_events ORDER BY sequence")
+        .expect("the test reads the log")
+        .query_map([], |row| {
+            let payload: String = row.get(2)?;
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                serde_json::from_str(&payload).expect("a payload is JSON"),
+            ))
+        })
+        .expect("the test reads the log")
+        .collect::<rusqlite::Result<_>>()
+        .expect("the log reads")
 }

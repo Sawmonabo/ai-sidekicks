@@ -14,10 +14,17 @@ use super::{
     probe_time_precision,
 };
 
-fn modified(path: &Path) -> std::time::SystemTime {
-    fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .expect("the test reads a modification time")
+thread_local! {
+    // What a git folder's copy runs, on the copying thread, each time it has listed `pack` and
+    // `info`; none outside a test that sets it.
+    static ON_OBJECT_LISTING: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+// Git folders whose hold runs `on_hold` the first time a copy takes it, held or not as `is_held`
+// says; their indexes always check whole.
+struct OnFirstHold {
+    on_hold: Box<dyn Fn() + Send + Sync>,
+    is_held: bool,
+    is_run: AtomicBool,
 }
 
 // A changed file is copied with its modification time, a same-size rewrite a second later
@@ -216,47 +223,6 @@ fn a_root_copied_from_another_folder_is_restored_to_its_own_place() {
     );
 }
 
-// Runs git from the path with `arguments` in `folder`, under the test's identity and the files ref
-// format, since the store holds no git runner. Every inherited `GIT_` variable is dropped, as the
-// runner drops those that point git at another repository, so a call never reaches the caller's.
-// Answers what git printed.
-fn git_in(folder: &Path, arguments: &[&str]) -> String {
-    let mut command = std::process::Command::new("git");
-    for (name, _) in std::env::vars_os() {
-        if name
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
-            command.env_remove(name);
-        }
-    }
-    let output = command
-        .args([
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "commit.gpgSign=false",
-            "-c",
-            "init.defaultBranch=main",
-            "-c",
-            "init.defaultRefFormat=files",
-        ])
-        .arg("-C")
-        .arg(folder)
-        .args(arguments)
-        .output()
-        .expect("git runs");
-    assert!(
-        output.status.success(),
-        "git {arguments:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).expect("git prints text")
-}
-
 // A backup's copy cut short beside a ref is a name git never reads, so the mirror's repository
 // lists only its ref; a restore copies no such leftover into a place and removes the one a restore
 // cut short left there. Killed by the in-progress name without its leading `.` (git lists the
@@ -292,46 +258,6 @@ fn a_restores_leftovers_are_never_read_as_refs_and_its_next_pass_removes_them() 
     assert!(!in_progress_path(&placed_main).exists());
     assert!(!restore_leftover.exists());
     assert_eq!(git_in(&place, &refs), "refs/heads/main\n");
-}
-
-// Git folders whose hold runs `on_hold` the first time a copy takes it, held or not as `is_held`
-// says; their indexes always check whole.
-struct OnFirstHold {
-    on_hold: Box<dyn Fn() + Send + Sync>,
-    is_held: bool,
-    is_run: AtomicBool,
-}
-
-impl LiveGitFolders for OnFirstHold {
-    fn hold(
-        &self,
-        _git_folder: &Path,
-        _stop: &CancellationToken,
-    ) -> Result<Option<Box<dyn Send + '_>>, MirrorError> {
-        if !self.is_run.swap(true, Ordering::SeqCst) {
-            (self.on_hold)();
-        }
-        Ok(self.is_held.then(|| Box::new(()) as Box<dyn Send>))
-    }
-
-    fn check_copied_indexes(
-        &self,
-        _git_folder: &Path,
-        _copy_objects: &Path,
-        _indexes: &[CopiedIndex],
-        _stop: &CancellationToken,
-    ) -> Result<CopiedIndexCheck, MirrorError> {
-        Ok(CopiedIndexCheck::Whole)
-    }
-}
-
-// A repository at `folder` with one commit on `main`.
-fn make_repository(folder: &Path) {
-    fs::create_dir_all(folder).expect("the repository's folder is made");
-    git_in(folder, &["init", "--quiet"]);
-    fs::write(folder.join("notes.md"), b"notes").expect("written");
-    git_in(folder, &["add", "notes.md"]);
-    git_in(folder, &["commit", "--quiet", "-m", "first"]);
 }
 
 // A drive taken away while a git folder on it is copied, once the leveling's first check passed,
@@ -408,21 +334,6 @@ fn a_held_folders_refs_moved_before_its_hold_are_read_again() {
     git_in(&copied, &["fsck", "--connectivity-only", "--no-dangling"]);
 }
 
-thread_local! {
-    // What a git folder's copy runs, on the copying thread, each time it has listed `pack` and
-    // `info`; none outside a test that sets it.
-    static ON_OBJECT_LISTING: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
-}
-
-// Runs the test's step set for the point after a git folder's copy listed `pack` and `info`.
-pub(super) fn pass_object_listing() {
-    ON_OBJECT_LISTING.with_borrow_mut(|step| {
-        if let Some(step) = step {
-            step();
-        }
-    });
-}
-
 // A live repository whose packs git expires between their listing and their copy, as
 // `multi-pack-index expire` removes the packs a newer one covers with no pack written, is copied
 // whole: the round runs again over the packs that are left. Killed by a pack that vanished with
@@ -474,4 +385,92 @@ fn a_repository_whose_packs_expire_during_its_copy_is_copied_whole() {
     let copied = mirror.join("repository");
     assert_eq!(git_in(&copied, &["log", "--format=%s"]), "second\nfirst\n");
     git_in(&copied, &["fsck", "--connectivity-only", "--no-dangling"]);
+}
+
+fn modified(path: &Path) -> std::time::SystemTime {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .expect("the test reads a modification time")
+}
+
+// Runs git from the path with `arguments` in `folder`, under the test's identity and the files ref
+// format, since the store holds no git runner. Every inherited `GIT_` variable is dropped, as the
+// runner drops those that point git at another repository, so a call never reaches the caller's.
+// Answers what git printed.
+fn git_in(folder: &Path, arguments: &[&str]) -> String {
+    let mut command = std::process::Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            command.env_remove(name);
+        }
+    }
+    let output = command
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "init.defaultRefFormat=files",
+        ])
+        .arg("-C")
+        .arg(folder)
+        .args(arguments)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {arguments:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("git prints text")
+}
+
+impl LiveGitFolders for OnFirstHold {
+    fn hold(
+        &self,
+        _git_folder: &Path,
+        _stop: &CancellationToken,
+    ) -> Result<Option<Box<dyn Send + '_>>, MirrorError> {
+        if !self.is_run.swap(true, Ordering::SeqCst) {
+            (self.on_hold)();
+        }
+        Ok(self.is_held.then(|| Box::new(()) as Box<dyn Send>))
+    }
+
+    fn check_copied_indexes(
+        &self,
+        _git_folder: &Path,
+        _copy_objects: &Path,
+        _indexes: &[CopiedIndex],
+        _stop: &CancellationToken,
+    ) -> Result<CopiedIndexCheck, MirrorError> {
+        Ok(CopiedIndexCheck::Whole)
+    }
+}
+
+// A repository at `folder` with one commit on `main`.
+fn make_repository(folder: &Path) {
+    fs::create_dir_all(folder).expect("the repository's folder is made");
+    git_in(folder, &["init", "--quiet"]);
+    fs::write(folder.join("notes.md"), b"notes").expect("written");
+    git_in(folder, &["add", "notes.md"]);
+    git_in(folder, &["commit", "--quiet", "-m", "first"]);
+}
+
+// Runs the test's step set for the point after a git folder's copy listed `pack` and `info`.
+pub(super) fn pass_object_listing() {
+    ON_OBJECT_LISTING.with_borrow_mut(|step| {
+        if let Some(step) = step {
+            step();
+        }
+    });
 }

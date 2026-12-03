@@ -1,5 +1,3 @@
-mod kept_stop;
-
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +20,8 @@ use crate::driver::codex::service::supervisor::test_service::{
 };
 use crate::driver::codex::service::supervisor::{CodexService, CodexServiceSocket};
 use crate::runtime_binding::test_store::test_provider_account_id;
+
+mod kept_stop;
 
 /// The survivor's stand-in: this test program, which holds a connection to the test's socket open
 /// while it runs, so its end closes it.

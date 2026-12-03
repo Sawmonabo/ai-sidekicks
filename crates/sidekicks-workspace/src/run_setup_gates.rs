@@ -1,8 +1,6 @@
 //! The checks a run passes between admission and its provider's start, and the hooks that release
 //! what they hold once the run ends.
 
-pub mod execution_root;
-
 use std::error::Error;
 use std::sync::Arc;
 
@@ -16,6 +14,8 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_store::events::session::append_lock::SessionAppendHold;
+
+pub mod execution_root;
 
 /// The run a setup gate checks. Its workspace is the session's own live one: the one the send
 /// that started it named, else its parent's for a helper the provider started, else the session's

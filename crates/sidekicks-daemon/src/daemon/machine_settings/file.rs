@@ -86,6 +86,13 @@ pub(crate) struct ProviderSettingsMembers<'settings> {
     pub(crate) knobs: &'settings mut ProviderKnobValues,
 }
 
+// What writing the defaults over a missing or broken file did.
+enum DefaultsWrite {
+    Written,
+    // The write failed; `is_first` when no failed one came before it since a write succeeded.
+    Failed { is_first: bool },
+}
+
 /// The settings file under the person's `home_folder`, in the daemon's data folder.
 pub(crate) fn machine_settings_file_path(home_folder: &Path) -> PathBuf {
     MACHINE_SETTINGS_FILE_PATH_SEGMENTS
@@ -303,11 +310,19 @@ impl MachineSettingsFile {
     }
 }
 
-// What writing the defaults over a missing or broken file did.
-enum DefaultsWrite {
-    Written,
-    // The write failed; `is_first` when no failed one came before it since a write succeeded.
-    Failed { is_first: bool },
+/// The workspace's reads of the settings: the file as it stands, its repair left to the page.
+impl MachineSettingsReader for MachineSettingsFile {
+    fn read_machine_settings(
+        &self,
+    ) -> BoxFuture<'_, Result<MachineSettings, Box<dyn Error + Send + Sync>>> {
+        async move {
+            self.read()
+                .await
+                .map(|reading| reading.settings)
+                .map_err(Into::into)
+        }
+        .boxed()
+    }
 }
 
 fn reading_of(
@@ -361,21 +376,6 @@ fn apply_change(
         MachineSettingsChange::Voice(value) => settings.voice = value,
     }
     Ok(settings)
-}
-
-/// The workspace's reads of the settings: the file as it stands, its repair left to the page.
-impl MachineSettingsReader for MachineSettingsFile {
-    fn read_machine_settings(
-        &self,
-    ) -> BoxFuture<'_, Result<MachineSettings, Box<dyn Error + Send + Sync>>> {
-        async move {
-            self.read()
-                .await
-                .map(|reading| reading.settings)
-                .map_err(Into::into)
-        }
-        .boxed()
-    }
 }
 
 #[cfg(test)]

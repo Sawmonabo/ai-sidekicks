@@ -170,22 +170,6 @@ impl ArtifactTestStore {
     }
 }
 
-// The session and its run the checks look for.
-fn seed_owner(connection: &Connection, session_id: &str, run_id: &str) {
-    insert_session_row(connection, session_id, None, None);
-    connection
-        .execute(
-            "INSERT INTO runs (run_id, session_id, state, run_version) \
-             VALUES (@runId, @sessionId, @state, 0)",
-            named_params! {
-                "@runId": run_id,
-                "@sessionId": session_id,
-                "@state": <&'static str>::from(RunState::Running),
-            },
-        )
-        .expect("the test stores a run");
-}
-
 /// The refusal code `failure` carries, or `None` for a fault that is no refusal.
 #[cfg(test)]
 pub(crate) fn refusal_code_of(failure: &ArtifactError) -> Option<RefusalCode> {
@@ -231,4 +215,20 @@ pub async fn write_payload_reference(
         ])
         .await
         .expect("the test's manifest is written");
+}
+
+// The session and its run the checks look for.
+fn seed_owner(connection: &Connection, session_id: &str, run_id: &str) {
+    insert_session_row(connection, session_id, None, None);
+    connection
+        .execute(
+            "INSERT INTO runs (run_id, session_id, state, run_version) \
+             VALUES (@runId, @sessionId, @state, 0)",
+            named_params! {
+                "@runId": run_id,
+                "@sessionId": session_id,
+                "@state": <&'static str>::from(RunState::Running),
+            },
+        )
+        .expect("the test stores a run");
 }

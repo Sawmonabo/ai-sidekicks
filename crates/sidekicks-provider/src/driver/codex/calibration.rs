@@ -6,11 +6,6 @@
 //! the newer one. A limit a session asks for that no read settled is settled on its first ask. A
 //! reading made meanwhile falls back to Codex's default point.
 
-mod log_reading;
-mod measurement;
-mod stand_in;
-pub(in crate::driver) mod store;
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -29,6 +24,11 @@ use crate::driver::codex::calibration::store::{
 };
 use crate::driver::codex::model_windows::CodexCatalogReading;
 use crate::driver::codex::service::supervisor::CodexService;
+
+mod log_reading;
+mod measurement;
+mod stand_in;
+pub(in crate::driver) mod store;
 
 /// One limit's key in memory: the Codex build, the model and the larger window the session
 /// chose, `None` for the model's default.

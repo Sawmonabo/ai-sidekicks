@@ -42,87 +42,6 @@ const PLANTED_QUERY_TOKEN: &str = "plantedquery0123456789";
 // The longest the crashing child tries to reach its monitor before it gives up.
 const CHILD_CONNECT_WAIT: Duration = Duration::from_secs(30);
 
-// Runs as the crashing child: connects to the monitor, attaches the crash handler and crashes
-// as asked, a panic through the service's own hook or a bad read.
-#[expect(
-    unsafe_code,
-    reason = "the child reads a bad address to crash on purpose"
-)]
-fn crash_as_the_child(crash: &str) -> ! {
-    let socket = PathBuf::from(std::env::var_os(CHILD_SOCKET).expect("the socket is passed"));
-    let data_folder =
-        PathBuf::from(std::env::var_os(CHILD_DATA_FOLDER).expect("the folder is passed"));
-    // On the crashing thread's stack, which the dump holds.
-    let mut held = [0_u8; PLANTED_TOKEN.len()];
-    held.copy_from_slice(PLANTED_TOKEN.as_bytes());
-    std::hint::black_box(&mut held);
-    let connect_stop = CancellationToken::new();
-    let give_up = connect_stop.clone();
-    thread::spawn(move || {
-        thread::sleep(CHILD_CONNECT_WAIT);
-        give_up.cancel();
-    });
-    let client =
-        Arc::new(connect_crash_monitor(&socket, &connect_stop).expect("the monitor answers"));
-    let _handler = attach_crash_handler(Arc::clone(&client)).expect("the handler attaches");
-    if crash == "panic" {
-        install_panic_hook(&data_folder, None);
-        send_panics_to_monitor(client);
-        panic!(
-            "session {SESSION_ID} failed reading {PRIVATE_FOLDER}/main.rs:12:5 with key \
-             {PLANTED_API_KEY} and Authorization: Bearer {PLANTED_BEARER_TOKEN} from \
-             https://host.example/mcp?access={PLANTED_QUERY_TOKEN} ({})",
-            std::hint::black_box(&held).len()
-        );
-    }
-    // SAFETY: none holds; the read of a bad address crashes the child, which is the point.
-    let crashed = unsafe { std::ptr::without_provenance::<u64>(8).read_volatile() };
-    unreachable!(
-        "the bad read crashed the child before it read {crashed} past {}",
-        std::hint::black_box(&held).len()
-    );
-}
-
-// This test's binary run again as one of its children, the test picked by name.
-fn child_command() -> Command {
-    let mut command = Command::new(std::env::current_exe().expect("the test knows its binary"));
-    command.args([
-        "--exact",
-        &harness_test_name(
-            module_path!(),
-            "crashes_become_stripped_reports_and_none_while_off",
-        ),
-        "--nocapture",
-    ]);
-    command
-}
-
-// Runs a monitor as a child of its own, as the daemon runs its monitor, then this test's binary as
-// a child that crashes as `crash`, and waits for the monitor to write its dump. The monitor is
-// never a thread of this process: on Linux it would ptrace a child this process waits on, and the
-// kernel hands a tracee's stop to a real parent in the tracer's thread group, so the wait for the
-// child's end would take the stop the monitor waits for and both would wait forever.
-fn crash_a_child(crash: &str, data_folder: &Path) {
-    // A folder per child, so each monitor has its own socket.
-    let run_folder = data_folder.join(crash);
-    fs::create_dir_all(&run_folder).expect("the run folder is made");
-    let socket = crash_monitor_socket_path(&run_folder, std::process::id());
-    let mut monitor = child_command()
-        .env(CHILD_SOCKET, &socket)
-        .env(CHILD_DATA_FOLDER, data_folder)
-        .spawn()
-        .expect("the monitor runs");
-    let status = child_command()
-        .env(CHILD_CRASH, crash)
-        .env(CHILD_SOCKET, &socket)
-        .env(CHILD_DATA_FOLDER, data_folder)
-        .status()
-        .expect("the child runs");
-    assert!(!status.success(), "the child crashed");
-    let monitor_status = monitor.wait().expect("the monitor ends");
-    assert!(monitor_status.success(), "the monitor served its child");
-}
-
 // A panic and a bad read in a child each leave one report of module file names and offsets; the
 // panic's report names its file and not its folder, holds the session id only as its keyed hash and
 // holds neither credential its message named, nor does either of the panic's raw records, the
@@ -405,4 +324,85 @@ fn panic_records(data_folder: &Path) -> Vec<PathBuf> {
         .map(|entry| entry.expect("an entry").path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "txt"))
         .collect()
+}
+
+// This test's binary run again as one of its children, the test picked by name.
+fn child_command() -> Command {
+    let mut command = Command::new(std::env::current_exe().expect("the test knows its binary"));
+    command.args([
+        "--exact",
+        &harness_test_name(
+            module_path!(),
+            "crashes_become_stripped_reports_and_none_while_off",
+        ),
+        "--nocapture",
+    ]);
+    command
+}
+
+// Runs a monitor as a child of its own, as the daemon runs its monitor, then this test's binary as
+// a child that crashes as `crash`, and waits for the monitor to write its dump. The monitor is
+// never a thread of this process: on Linux it would ptrace a child this process waits on, and the
+// kernel hands a tracee's stop to a real parent in the tracer's thread group, so the wait for the
+// child's end would take the stop the monitor waits for and both would wait forever.
+fn crash_a_child(crash: &str, data_folder: &Path) {
+    // A folder per child, so each monitor has its own socket.
+    let run_folder = data_folder.join(crash);
+    fs::create_dir_all(&run_folder).expect("the run folder is made");
+    let socket = crash_monitor_socket_path(&run_folder, std::process::id());
+    let mut monitor = child_command()
+        .env(CHILD_SOCKET, &socket)
+        .env(CHILD_DATA_FOLDER, data_folder)
+        .spawn()
+        .expect("the monitor runs");
+    let status = child_command()
+        .env(CHILD_CRASH, crash)
+        .env(CHILD_SOCKET, &socket)
+        .env(CHILD_DATA_FOLDER, data_folder)
+        .status()
+        .expect("the child runs");
+    assert!(!status.success(), "the child crashed");
+    let monitor_status = monitor.wait().expect("the monitor ends");
+    assert!(monitor_status.success(), "the monitor served its child");
+}
+
+// Runs as the crashing child: connects to the monitor, attaches the crash handler and crashes
+// as asked, a panic through the service's own hook or a bad read.
+#[expect(
+    unsafe_code,
+    reason = "the child reads a bad address to crash on purpose"
+)]
+fn crash_as_the_child(crash: &str) -> ! {
+    let socket = PathBuf::from(std::env::var_os(CHILD_SOCKET).expect("the socket is passed"));
+    let data_folder =
+        PathBuf::from(std::env::var_os(CHILD_DATA_FOLDER).expect("the folder is passed"));
+    // On the crashing thread's stack, which the dump holds.
+    let mut held = [0_u8; PLANTED_TOKEN.len()];
+    held.copy_from_slice(PLANTED_TOKEN.as_bytes());
+    std::hint::black_box(&mut held);
+    let connect_stop = CancellationToken::new();
+    let give_up = connect_stop.clone();
+    thread::spawn(move || {
+        thread::sleep(CHILD_CONNECT_WAIT);
+        give_up.cancel();
+    });
+    let client =
+        Arc::new(connect_crash_monitor(&socket, &connect_stop).expect("the monitor answers"));
+    let _handler = attach_crash_handler(Arc::clone(&client)).expect("the handler attaches");
+    if crash == "panic" {
+        install_panic_hook(&data_folder, None);
+        send_panics_to_monitor(client);
+        panic!(
+            "session {SESSION_ID} failed reading {PRIVATE_FOLDER}/main.rs:12:5 with key \
+             {PLANTED_API_KEY} and Authorization: Bearer {PLANTED_BEARER_TOKEN} from \
+             https://host.example/mcp?access={PLANTED_QUERY_TOKEN} ({})",
+            std::hint::black_box(&held).len()
+        );
+    }
+    // SAFETY: none holds; the read of a bad address crashes the child, which is the point.
+    let crashed = unsafe { std::ptr::without_provenance::<u64>(8).read_volatile() };
+    unreachable!(
+        "the bad read crashed the child before it read {crashed} past {}",
+        std::hint::black_box(&held).len()
+    );
 }

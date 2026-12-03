@@ -110,7 +110,8 @@ mod tests {
                 "codex",
                 "a b",
                 Err(Characters {
-                    allowed: "letters, digits, hyphens, underscores, colons, at signs, slashes and dots",
+                    allowed: "letters, digits, hyphens, underscores, colons, at signs, \
+                              slashes and dots",
                 }),
             ),
         ] {

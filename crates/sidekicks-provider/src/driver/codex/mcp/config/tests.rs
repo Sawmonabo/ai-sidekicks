@@ -23,82 +23,6 @@ const USER_FILE: &str = "/home/person/.codex/config.toml";
 /// The attached project root.
 const ROOT: &str = "/work/app";
 
-// The read over a scripted connection that answers each `config/read` in turn with `replies`,
-// checking it asks for the layers at each root's folder, or at the home folder with no root.
-async fn read_scripted(
-    roots: &[CodexMcpRoot],
-    plugin_home: &Path,
-    replies: &[Value],
-) -> CodexMcpConfigReading {
-    let (connection, mut script, _frames) = scripted_connection();
-    let folders: Vec<PathBuf> = if roots.is_empty() {
-        vec![PathBuf::from(HOME)]
-    } else {
-        roots.iter().map(|root| root.folder.clone()).collect()
-    };
-    assert_eq!(folders.len(), replies.len(), "one reply per read");
-    let answering = async {
-        for (folder, reply) in folders.iter().zip(replies) {
-            let request = script.next_sent().await;
-            assert_eq!(request["method"], "config/read");
-            assert_eq!(
-                request["params"],
-                json!({"cwd": folder.to_string_lossy(), "includeLayers": true})
-            );
-            script.answer(&request, reply);
-        }
-    };
-    let (reading, ()) = tokio::join!(
-        read_codex_mcp_config(&connection, Path::new(HOME), plugin_home, roots),
-        answering
-    );
-    reading.expect("the scripted reads answer")
-}
-
-fn attached_root() -> CodexMcpRoot {
-    CodexMcpRoot {
-        root: placed(ROOT),
-        folder: PathBuf::from(ROOT),
-    }
-}
-
-fn placed(path: &str) -> PlacedPath {
-    PlacedPath {
-        path: FilesystemPath::new(path.to_owned()).expect("a test path is a path"),
-        place: None,
-    }
-}
-
-fn server_name(name: &str) -> McpServerName {
-    McpServerName::new(name.to_owned()).expect("a test server name is a name")
-}
-
-fn user(name: &str) -> McpServerBindingRef {
-    McpServerBindingRef::User {
-        provider: DESCRIPTOR.provider_id(),
-        server_name: server_name(name),
-    }
-}
-
-fn declaration<'reading>(
-    reading: &'reading CodexMcpConfigReading,
-    binding: &McpServerBindingRef,
-) -> &'reading McpServerDeclaration {
-    reading
-        .declarations
-        .iter()
-        .find(|declaration| declaration.binding == *binding)
-        .expect("the binding is declared")
-}
-
-fn user_layer(servers: &Value) -> Value {
-    json!({
-        "name": {"type": "user", "file": USER_FILE, "profile": null},
-        "version": "1",
-        "config": {"mcp_servers": servers},
-    })
-}
-
 // Killed by keeping any environment, header, query, user-name, password, bearer token or client
 // secret value, by a derived `Debug` printing the address, by leaving a bearer token's or a
 // header's variable name out of its own slot, and by reading a plugin's malformed file as the whole
@@ -275,4 +199,80 @@ fn plugin_binding(plugin: &str, name: &str) -> McpServerBindingRef {
         scope_ref: PluginToken::new(plugin.to_owned()).expect("a plugin name"),
         server_name: server_name(name),
     }
+}
+
+// The read over a scripted connection that answers each `config/read` in turn with `replies`,
+// checking it asks for the layers at each root's folder, or at the home folder with no root.
+async fn read_scripted(
+    roots: &[CodexMcpRoot],
+    plugin_home: &Path,
+    replies: &[Value],
+) -> CodexMcpConfigReading {
+    let (connection, mut script, _frames) = scripted_connection();
+    let folders: Vec<PathBuf> = if roots.is_empty() {
+        vec![PathBuf::from(HOME)]
+    } else {
+        roots.iter().map(|root| root.folder.clone()).collect()
+    };
+    assert_eq!(folders.len(), replies.len(), "one reply per read");
+    let answering = async {
+        for (folder, reply) in folders.iter().zip(replies) {
+            let request = script.next_sent().await;
+            assert_eq!(request["method"], "config/read");
+            assert_eq!(
+                request["params"],
+                json!({"cwd": folder.to_string_lossy(), "includeLayers": true})
+            );
+            script.answer(&request, reply);
+        }
+    };
+    let (reading, ()) = tokio::join!(
+        read_codex_mcp_config(&connection, Path::new(HOME), plugin_home, roots),
+        answering
+    );
+    reading.expect("the scripted reads answer")
+}
+
+fn attached_root() -> CodexMcpRoot {
+    CodexMcpRoot {
+        root: placed(ROOT),
+        folder: PathBuf::from(ROOT),
+    }
+}
+
+fn placed(path: &str) -> PlacedPath {
+    PlacedPath {
+        path: FilesystemPath::new(path.to_owned()).expect("a test path is a path"),
+        place: None,
+    }
+}
+
+fn server_name(name: &str) -> McpServerName {
+    McpServerName::new(name.to_owned()).expect("a test server name is a name")
+}
+
+fn user(name: &str) -> McpServerBindingRef {
+    McpServerBindingRef::User {
+        provider: DESCRIPTOR.provider_id(),
+        server_name: server_name(name),
+    }
+}
+
+fn declaration<'reading>(
+    reading: &'reading CodexMcpConfigReading,
+    binding: &McpServerBindingRef,
+) -> &'reading McpServerDeclaration {
+    reading
+        .declarations
+        .iter()
+        .find(|declaration| declaration.binding == *binding)
+        .expect("the binding is declared")
+}
+
+fn user_layer(servers: &Value) -> Value {
+    json!({
+        "name": {"type": "user", "file": USER_FILE, "profile": null},
+        "version": "1",
+        "config": {"mcp_servers": servers},
+    })
 }

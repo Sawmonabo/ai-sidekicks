@@ -132,37 +132,12 @@ enum IngestStream {
     Completed(CompletedStream),
 }
 
-impl IngestStream {
-    fn opened_at(&self) -> SystemTime {
-        match self {
-            Self::Open(stream) => stream.opened_at,
-            Self::Completed(stream) => stream.opened_at,
-        }
-    }
-
-    fn start_key(&self) -> &StartKey {
-        match self {
-            Self::Open(stream) => &stream.start_key,
-            Self::Completed(stream) => &stream.start_key,
-        }
-    }
-}
-
 /// The streams of every session, their start keys, and the completed ones oldest first.
 #[derive(Default)]
 struct Registry {
     streams: HashMap<String, IngestStream>,
     start_keys: HashMap<StartKey, StartRecord>,
     completed_ids: VecDeque<String>,
-}
-
-impl Registry {
-    // Forgets the stream, and its start key with it.
-    fn remove(&mut self, ingest_id: &str) -> Option<IngestStream> {
-        let stream = self.streams.remove(ingest_id)?;
-        self.start_keys.remove(stream.start_key());
-        Some(stream)
-    }
 }
 
 /// Why a call finds no stream to go on with.
@@ -620,6 +595,31 @@ impl ArtifactIngestService {
     fn lock_registry(&self) -> MutexGuard<'_, Registry> {
         // Each change to the registry is one insert or removal, which no panic leaves half done.
         lock(&self.registry)
+    }
+}
+
+impl IngestStream {
+    fn opened_at(&self) -> SystemTime {
+        match self {
+            Self::Open(stream) => stream.opened_at,
+            Self::Completed(stream) => stream.opened_at,
+        }
+    }
+
+    fn start_key(&self) -> &StartKey {
+        match self {
+            Self::Open(stream) => &stream.start_key,
+            Self::Completed(stream) => &stream.start_key,
+        }
+    }
+}
+
+impl Registry {
+    // Forgets the stream, and its start key with it.
+    fn remove(&mut self, ingest_id: &str) -> Option<IngestStream> {
+        let stream = self.streams.remove(ingest_id)?;
+        self.start_keys.remove(stream.start_key());
+        Some(stream)
     }
 }
 

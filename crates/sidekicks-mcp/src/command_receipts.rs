@@ -20,43 +20,6 @@ use uuid::Uuid;
 
 use crate::client::tasks::{McpServerEndpoint, McpTaskGeneration};
 
-/// One receipt's id, minted when its command is recorded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CommandReceiptId(Uuid);
-
-/// The receipt's status from the write that records and claims its command until the command
-/// ends. Stored by its camelCase name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
-#[strum(serialize_all = "camelCase")]
-pub(crate) enum CommandAcceptance {
-    /// The command was recorded and claimed, and has not ended.
-    Accepted,
-}
-
-/// The receipt's status once its command has ended. Stored by its camelCase name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
-#[strum(serialize_all = "camelCase")]
-pub(crate) enum CommandOutcome {
-    /// The command ran to its end.
-    Completed,
-    /// The command ran and failed.
-    Failed,
-    /// The end is unknown, because the result was lost or the server no longer knows the task;
-    /// the command is never run again.
-    Unknown,
-}
-
-/// Why a receipt was not recorded.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum CommandReceiptError {
-    /// The caller canceled before the receipt was written; nothing was written.
-    #[error("the command was canceled before its receipt was written")]
-    Canceled,
-    /// The receipt's write failed, a command id that already has a receipt among the causes.
-    #[error(transparent)]
-    Write(#[from] WriteError),
-}
-
 static ACCEPT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO command_receipts (id, command_id, run_id, status, created_at)
@@ -120,12 +83,77 @@ const IN_FLIGHT_SQL: &str = "SELECT id, command_id, run_id, mcp_task_id, mcp_tas
   WHERE started_at IS NOT NULL AND completed_at IS NULL
   ORDER BY run_id";
 
+/// One receipt's id, minted when its command is recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommandReceiptId(Uuid);
+
+/// The receipt's status from the write that records and claims its command until the command
+/// ends. Stored by its camelCase name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
+#[strum(serialize_all = "camelCase")]
+pub(crate) enum CommandAcceptance {
+    /// The command was recorded and claimed, and has not ended.
+    Accepted,
+}
+
+/// The receipt's status once its command has ended. Stored by its camelCase name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
+#[strum(serialize_all = "camelCase")]
+pub(crate) enum CommandOutcome {
+    /// The command ran to its end.
+    Completed,
+    /// The command ran and failed.
+    Failed,
+    /// The end is unknown, because the result was lost or the server no longer knows the task;
+    /// the command is never run again.
+    Unknown,
+}
+
+/// Why a receipt was not recorded.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CommandReceiptError {
+    /// The caller canceled before the receipt was written; nothing was written.
+    #[error("the command was canceled before its receipt was written")]
+    Canceled,
+    /// The receipt's write failed, a command id that already has a receipt among the causes.
+    #[error(transparent)]
+    Write(#[from] WriteError),
+}
+
 /// Writes the command receipts: each receipt recorded and claimed in one write, and its end in
 /// another. Clones write through the same writer.
 #[derive(Clone)]
 pub(crate) struct CommandReceiptStore {
     /// The writer every receipt's writes go through.
     writer: Arc<DatabaseWriter>,
+}
+
+/// A claimed receipt with no end, as the restart's sweep reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InFlightReceipt {
+    /// The receipt's id.
+    pub(crate) id: CommandReceiptId,
+    /// The client's idempotency key, which names the command.
+    pub(crate) command_id: String,
+    /// The run the command belongs to.
+    pub(crate) run_id: RunId,
+    /// The task the call was accepted as, `None` while no handle is stored.
+    pub(crate) task: Option<InFlightTask>,
+    /// Whether the call moved to the background, so its result is owed a delivery.
+    pub(crate) is_backgrounded: bool,
+}
+
+/// The task an in-flight receipt's call was accepted as, and where to resume it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InFlightTask {
+    /// The task id the receiver generated.
+    pub(crate) mcp_task_id: String,
+    /// The protocol of the server that accepted the task.
+    pub(crate) mcp_task_generation: McpTaskGeneration,
+    /// The name of the server that accepted the task.
+    pub(crate) server_name: McpServerName,
+    /// Which server accepted the task, so it is resumed only there.
+    pub(crate) endpoint: McpServerEndpoint,
 }
 
 impl CommandReceiptStore {
@@ -211,23 +239,6 @@ impl CommandReceiptStore {
     }
 }
 
-// One statement that writes `outcome` as the receipt's end through `sql`, which binds `@status` and
-// `@id` and must change the one row.
-fn end_statement(
-    sql: &'static str,
-    receipt_id: CommandReceiptId,
-    outcome: CommandOutcome,
-) -> WriteStatement {
-    WriteStatement {
-        sql: Cow::Borrowed(sql),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@id", &receipt_id.0.to_string()),
-            text_binding("@status", outcome.into()),
-        ]),
-        expected_row_count: Some(1),
-    }
-}
-
 /// The statement that moves the call of `command_id` to the background, so its result is owed a
 /// delivery. Refused (`WriteError::Refused`) on an ended or already backgrounded call.
 #[cfg_attr(
@@ -286,34 +297,6 @@ pub(crate) fn clear_unkept_endpoints_statement(kept_digests: &str) -> WriteState
     }
 }
 
-/// A claimed receipt with no end, as the restart's sweep reads it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct InFlightReceipt {
-    /// The receipt's id.
-    pub(crate) id: CommandReceiptId,
-    /// The client's idempotency key, which names the command.
-    pub(crate) command_id: String,
-    /// The run the command belongs to.
-    pub(crate) run_id: RunId,
-    /// The task the call was accepted as, `None` while no handle is stored.
-    pub(crate) task: Option<InFlightTask>,
-    /// Whether the call moved to the background, so its result is owed a delivery.
-    pub(crate) is_backgrounded: bool,
-}
-
-/// The task an in-flight receipt's call was accepted as, and where to resume it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct InFlightTask {
-    /// The task id the receiver generated.
-    pub(crate) mcp_task_id: String,
-    /// The protocol of the server that accepted the task.
-    pub(crate) mcp_task_generation: McpTaskGeneration,
-    /// The name of the server that accepted the task.
-    pub(crate) server_name: McpServerName,
-    /// Which server accepted the task, so it is resumed only there.
-    pub(crate) endpoint: McpServerEndpoint,
-}
-
 /// Every claimed receipt with no end, ordered by run. Fails as the statement fails; a row that
 /// does not read as its types is its own `Err`, so one damaged row never strands the others.
 pub(crate) fn read_in_flight_receipts(
@@ -343,6 +326,23 @@ fn in_flight_receipt_from_row(row: &Row<'_>) -> rusqlite::Result<InFlightReceipt
         task,
         is_backgrounded: row.get(7)?,
     })
+}
+
+// One statement that writes `outcome` as the receipt's end through `sql`, which binds `@status` and
+// `@id` and must change the one row.
+fn end_statement(
+    sql: &'static str,
+    receipt_id: CommandReceiptId,
+    outcome: CommandOutcome,
+) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(sql),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@id", &receipt_id.0.to_string()),
+            text_binding("@status", outcome.into()),
+        ]),
+        expected_row_count: Some(1),
+    }
 }
 
 #[cfg(test)]

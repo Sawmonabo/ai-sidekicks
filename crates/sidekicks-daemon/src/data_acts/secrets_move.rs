@@ -37,6 +37,13 @@ use crate::data_acts::mode_outcome::{
 };
 use crate::data_acts::provider_accounts::{helper_mode_services, read_account_homes};
 
+// One registered account's provider sign-in kept in the login keychain, with its provider, which
+// a refusal names.
+struct ProviderSignIn {
+    provider: &'static ProviderDescriptor,
+    sign_in: KeychainSignIn,
+}
+
 /// Runs `secrets move <destination>`. Exits 0 once every provider sign-in and every item is in
 /// the place `destination` names; exits 1 with `daemon.dataFolder.held` while the data folder is
 /// held, `daemon.data.storeUnavailable` when a place refuses, a provider's sign-ins cannot be
@@ -131,13 +138,6 @@ async fn move_secrets(
         }
     };
     move_sign_ins_then(&sign_ins, destination, move_one, move_secret_items).await
-}
-
-// One registered account's provider sign-in kept in the login keychain, with its provider, which
-// a refusal names.
-struct ProviderSignIn {
-    provider: &'static ProviderDescriptor,
-    sign_in: KeychainSignIn,
 }
 
 // The spawner the moves start the keychain tool on and every registered account's provider

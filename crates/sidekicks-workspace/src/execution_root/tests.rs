@@ -11,15 +11,6 @@ use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
 const DAEMON_TREE_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e83";
 const DETACHED_MOUNT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e84";
 
-fn refusal_code(error: ExecutionRootError) -> RefusalCode {
-    match HandlerError::from(error) {
-        HandlerError::Refused(refusal) => refusal.code,
-        other @ (HandlerError::Internal(_) | HandlerError::Canceled) => {
-            panic!("the call is refused, not {other:?}")
-        }
-    }
-}
-
 #[tokio::test]
 async fn a_move_binds_a_person_made_tree_as_a_checkout_and_keeps_one_context_per_daemon_tree() {
     // Catches the worktree context written with a plain insert: the second move into the daemon's
@@ -139,4 +130,13 @@ async fn a_move_into_a_tree_another_mount_of_the_repository_retired_is_refused()
         refusal_code(refused),
         RefusalCode::RepoMountOutsideTrustEnvelope
     );
+}
+
+fn refusal_code(error: ExecutionRootError) -> RefusalCode {
+    match HandlerError::from(error) {
+        HandlerError::Refused(refusal) => refusal.code,
+        other @ (HandlerError::Internal(_) | HandlerError::Canceled) => {
+            panic!("the call is refused, not {other:?}")
+        }
+    }
 }

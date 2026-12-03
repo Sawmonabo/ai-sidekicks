@@ -12,8 +12,6 @@
 //! writer's close skips the checkpoint that would fold the log into it; the daemon then stops,
 //! recording the damage beside the file, and its next start repairs it before anything opens it.
 
-mod statement_capacity;
-
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -83,6 +81,8 @@ use crate::daemon::repairing_socket::{
     repair_database_file_while_answering,
 };
 use crate::daemon::schema::schema_parts;
+
+mod statement_capacity;
 
 /// How the writer's open fails, as [`DatabaseWriter::open`] reports the schema's opener.
 type WriterOpenFailure =
@@ -225,6 +225,32 @@ pub(crate) struct DatabaseFile {
     // Whether the last run's record or a sound check vouches for the file, so a clean stop may
     // be recorded.
     is_vouched: Arc<AtomicBool>,
+}
+
+/// Why the writer ended: the database file is damaged, so it takes no write.
+#[derive(Debug, thiserror::Error)]
+#[error("the database file is damaged, so no write is taken: {0}")]
+struct DatabaseFileDamaged(String);
+
+/// Lets the writer's held writes go, or refuses them.
+type WritesRelease = oneshot::Sender<Result<(), WritesHeldError>>;
+
+/// The task that acts on the check's answer, and the stop that ends the check.
+struct CheckFollower {
+    stop: CancellationToken,
+    /// Answers the hold's release when the answer let no writes go.
+    task: Option<JoinHandle<Option<WritesRelease>>>,
+}
+
+/// What the check's answer acts on.
+struct CheckAnswerDeps {
+    database_path: PathBuf,
+    /// Lets the held writes go; `None` when the file was vouched for and nothing is held.
+    writes_release: Option<WritesRelease>,
+    damage: Arc<DatabaseDamageWatch>,
+    process_state: Arc<ProcessStateTracker>,
+    is_vouched: Arc<AtomicBool>,
+    truncation: Arc<WriteAheadLogTruncation>,
 }
 
 /// Repairs the file when a run recorded damage to it, opens it and starts its check. Fails with
@@ -548,11 +574,6 @@ fn session_projection_statements(
     Ok(statements)
 }
 
-/// Why the writer ended: the database file is damaged, so it takes no write.
-#[derive(Debug, thiserror::Error)]
-#[error("the database file is damaged, so no write is taken: {0}")]
-struct DatabaseFileDamaged(String);
-
 // Waits for damage to be found, then stops the writes to the file and logs that the daemon stops
 // for the repair.
 async fn follow_damage(
@@ -624,27 +645,6 @@ async fn close_writer(
             0
         }
     }
-}
-
-/// Lets the writer's held writes go, or refuses them.
-type WritesRelease = oneshot::Sender<Result<(), WritesHeldError>>;
-
-/// The task that acts on the check's answer, and the stop that ends the check.
-struct CheckFollower {
-    stop: CancellationToken,
-    /// Answers the hold's release when the answer let no writes go.
-    task: Option<JoinHandle<Option<WritesRelease>>>,
-}
-
-/// What the check's answer acts on.
-struct CheckAnswerDeps {
-    database_path: PathBuf,
-    /// Lets the held writes go; `None` when the file was vouched for and nothing is held.
-    writes_release: Option<WritesRelease>,
-    damage: Arc<DatabaseDamageWatch>,
-    process_state: Arc<ProcessStateTracker>,
-    is_vouched: Arc<AtomicBool>,
-    truncation: Arc<WriteAheadLogTruncation>,
 }
 
 impl CheckFollower {

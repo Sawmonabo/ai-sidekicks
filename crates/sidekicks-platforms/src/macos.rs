@@ -13,6 +13,23 @@
 //! live test opens on a folder, the wake helper, the move of named sign-ins between the keychain
 //! and files, and a command run behind the administrator prompt.
 
+use std::io;
+use std::path::PathBuf;
+use std::process::Stdio;
+
+use sidekicks_contracts::workflow::run::failures::WorkflowStepValueMeasure;
+use tokio::process::Command;
+
+use crate::environment_value_limits::EnvironmentValueLimits;
+use crate::machine_name::{MachineNameError, require_machine_name};
+use crate::posix::argument_space::read_argument_space;
+use crate::posix::child_command::prepare_child_command;
+#[cfg(any(test, feature = "test-support"))]
+use crate::posix::shell_folder_start::BASH_SHELL_FOLDER_PROBE;
+#[cfg(any(test, feature = "test-support"))]
+use crate::shell_folder_start::ShellFolderProbe;
+use crate::spawner::Spawner;
+
 pub(crate) mod access_control_list;
 pub(crate) mod address_opening;
 pub(crate) mod administrator_prompt;
@@ -48,29 +65,32 @@ pub(crate) mod wall_clock_timer;
 pub(crate) mod watch;
 pub(crate) mod windowless_app;
 
-use std::io;
-use std::path::PathBuf;
-use std::process::Stdio;
-
-use sidekicks_contracts::workflow::run::failures::WorkflowStepValueMeasure;
-use tokio::process::Command;
-
-use crate::environment_value_limits::EnvironmentValueLimits;
-use crate::machine_name::{MachineNameError, require_machine_name};
-use crate::posix::argument_space::read_argument_space;
-use crate::posix::child_command::prepare_child_command;
-#[cfg(any(test, feature = "test-support"))]
-use crate::posix::shell_folder_start::BASH_SHELL_FOLDER_PROBE;
-#[cfg(any(test, feature = "test-support"))]
-use crate::shell_folder_start::ShellFolderProbe;
-use crate::spawner::Spawner;
-
 // The program that reads the computer name, by its full path so no `PATH` entry stands in for it.
 const SCUTIL_PROGRAM: &str = "/usr/sbin/scutil";
 
 // The computer name the person set in System Settings, never the host name, which reads
 // `Name-Mac-mini.local`.
 const COMPUTER_NAME_SOURCE: &str = "scutil --get ComputerName";
+
+/// Whether a reader that keeps a file open reads it through a memory map rather than by reads at
+/// an offset: yes, since macOS's footprint (the memory it charges a process) leaves out a mapped
+/// file's clean pages, so a mapped file measures smaller.
+pub const SHOULD_MEMORY_MAP_READS: bool = true;
+
+/// The shells the live test opens here, each with no startup files and a prompt of its folder:
+/// macOS removes a folder a process sits in, so none leaves it first.
+#[cfg(any(test, feature = "test-support"))]
+pub const SHELL_FOLDER_PROBES: &[ShellFolderProbe] = &[
+    ShellFolderProbe {
+        program: "zsh",
+        arguments: &["-f"],
+        environment: &[("PS1", "%/>")],
+        prompt_prefix: "",
+        leaves_the_folder_first: false,
+        folder_name: "worktree",
+    },
+    BASH_SHELL_FOLDER_PROBE,
+];
 
 /// The computer name the person gave this Mac, read by `scutil` started on `spawner`'s thread and
 /// trimmed. Fails with [`MachineNameError::Read`] when `scutil` cannot start or exits with a
@@ -110,11 +130,6 @@ pub fn windows_drive_mounts() -> io::Result<Vec<PathBuf>> {
     Ok(Vec::new())
 }
 
-/// Whether a reader that keeps a file open reads it through a memory map rather than by reads at
-/// an offset: yes, since macOS's footprint (the memory it charges a process) leaves out a mapped
-/// file's clean pages, so a mapped file measures smaller.
-pub const SHOULD_MEMORY_MAP_READS: bool = true;
-
 /// A bound in bytes that no single argument a program can start with reaches:
 /// `sysconf(_SC_ARG_MAX)`, which counts the arguments and the environment together. Fails with the
 /// system's error when the read fails, and with `Other` when the system sets no limit or one past
@@ -135,18 +150,3 @@ pub fn read_environment_value_limits() -> io::Result<EnvironmentValueLimits> {
         measure: WorkflowStepValueMeasure::Bytes,
     })
 }
-
-/// The shells the live test opens here, each with no startup files and a prompt of its folder:
-/// macOS removes a folder a process sits in, so none leaves it first.
-#[cfg(any(test, feature = "test-support"))]
-pub const SHELL_FOLDER_PROBES: &[ShellFolderProbe] = &[
-    ShellFolderProbe {
-        program: "zsh",
-        arguments: &["-f"],
-        environment: &[("PS1", "%/>")],
-        prompt_prefix: "",
-        leaves_the_folder_first: false,
-        folder_name: "worktree",
-    },
-    BASH_SHELL_FOLDER_PROBE,
-];

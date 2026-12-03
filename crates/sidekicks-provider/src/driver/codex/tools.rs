@@ -30,14 +30,6 @@ pub(super) const CODEX_BUILT_IN_TOOLS: [(&str, &str); 3] = [
     ("web_search", "WebSearch"),
 ];
 
-/// One tool the driver declares a class for. The description is required: the person reconciling
-/// a halted receipt reads it.
-struct CodexToolDeclaration {
-    name: &'static str,
-    idempotency_class: IdempotencyClass,
-    description: &'static str,
-}
-
 /// The declared tools, in the order the catalog lists them.
 const CODEX_TOOL_DECLARATIONS: [CodexToolDeclaration; 7] = [
     // The floor: an arbitrary shell command with an undeclared effect, and no dedupe handle for
@@ -85,6 +77,14 @@ const CODEX_TOOL_DECLARATIONS: [CodexToolDeclaration; 7] = [
     },
 ];
 
+/// One tool the driver declares a class for. The description is required: the person reconciling
+/// a halted receipt reads it.
+struct CodexToolDeclaration {
+    name: &'static str,
+    idempotency_class: IdempotencyClass,
+    description: &'static str,
+}
+
 /// The fully classified tool list, a fresh copy per call since the capabilities answer owns it.
 pub(crate) fn codex_tool_metadata() -> Vec<ProviderToolMetadata> {
     CODEX_TOOL_DECLARATIONS
@@ -99,44 +99,6 @@ pub(crate) fn codex_tool_metadata() -> Vec<ProviderToolMetadata> {
             ),
         })
         .collect()
-}
-
-/// `McpServerConnectionStatus` as a reading; an unlisted word is `Unknown`. `cancelled` is
-/// `Failed` (startup ended without a connection); `disabled` is the server switched off for this
-/// conversation, not a status.
-fn read_codex_connection_status(status: &str) -> McpServerReading {
-    match status {
-        "notStarted" | "starting" => McpServerReading::Observed(McpServerStatus::Starting),
-        "connected" => McpServerReading::Observed(McpServerStatus::Connected),
-        "authenticationRequired" => McpServerReading::Observed(McpServerStatus::NeedsAuth),
-        "failed" | "cancelled" => McpServerReading::Observed(McpServerStatus::Failed),
-        "disabled" => McpServerReading::SwitchedOff,
-        _ => McpServerReading::Observed(McpServerStatus::Unknown),
-    }
-}
-
-/// `McpServerStartupState` (the startup notification's `status`) as the unified status; the
-/// startup states hold no switched-off one.
-fn read_codex_startup_state(state: &str) -> McpServerStatus {
-    match state {
-        "starting" => McpServerStatus::Starting,
-        "ready" => McpServerStatus::Connected,
-        "failed" | "cancelled" => McpServerStatus::Failed,
-        _ => McpServerStatus::Unknown,
-    }
-}
-
-fn ingest_mcp_server_status(
-    result: &mut McpServerStatusIngestResult,
-    server_name: &Value,
-    reading: McpServerReading,
-    raw_failure_text: &Value,
-    tool_names: Option<Vec<McpToolName>>,
-) {
-    match bound_mcp_server_status_emission(server_name, reading, raw_failure_text, tool_names) {
-        Ok(emission) => result.emissions.push(emission),
-        Err(rejection) => result.rejections.push(rejection),
-    }
 }
 
 /// Reads `mcpServerStatus/list` rows into bounded readings; a value that is not an array yields
@@ -220,4 +182,42 @@ pub(crate) fn normalize_codex_mcp_server_status_notification(
         None,
     );
     result
+}
+
+/// `McpServerConnectionStatus` as a reading; an unlisted word is `Unknown`. `cancelled` is
+/// `Failed` (startup ended without a connection); `disabled` is the server switched off for this
+/// conversation, not a status.
+fn read_codex_connection_status(status: &str) -> McpServerReading {
+    match status {
+        "notStarted" | "starting" => McpServerReading::Observed(McpServerStatus::Starting),
+        "connected" => McpServerReading::Observed(McpServerStatus::Connected),
+        "authenticationRequired" => McpServerReading::Observed(McpServerStatus::NeedsAuth),
+        "failed" | "cancelled" => McpServerReading::Observed(McpServerStatus::Failed),
+        "disabled" => McpServerReading::SwitchedOff,
+        _ => McpServerReading::Observed(McpServerStatus::Unknown),
+    }
+}
+
+/// `McpServerStartupState` (the startup notification's `status`) as the unified status; the
+/// startup states hold no switched-off one.
+fn read_codex_startup_state(state: &str) -> McpServerStatus {
+    match state {
+        "starting" => McpServerStatus::Starting,
+        "ready" => McpServerStatus::Connected,
+        "failed" | "cancelled" => McpServerStatus::Failed,
+        _ => McpServerStatus::Unknown,
+    }
+}
+
+fn ingest_mcp_server_status(
+    result: &mut McpServerStatusIngestResult,
+    server_name: &Value,
+    reading: McpServerReading,
+    raw_failure_text: &Value,
+    tool_names: Option<Vec<McpToolName>>,
+) {
+    match bound_mcp_server_status_emission(server_name, reading, raw_failure_text, tool_names) {
+        Ok(emission) => result.emissions.push(emission),
+        Err(rejection) => result.rejections.push(rejection),
+    }
 }

@@ -18,6 +18,20 @@ use crate::driver::codex::service::supervisor::start::kept_records::{
 };
 use crate::driver::codex::session::errors::CodexError;
 
+/// The record file a launch or a join publishes on its service for as long as its process lives:
+/// unless it is handed back with that process, the name published before it comes back once it is
+/// dropped, so a retire and the next start act on the service's own record.
+pub(super) struct PublishedRecordFile<'service> {
+    service: &'service CodexService,
+    // The name before the publish, put back unless the attempt is kept.
+    previous: Option<LastingServiceRecordFile>,
+    is_kept: bool,
+}
+
+/// The name a launch or join published its own over, held while the process it brought up lives,
+/// so a daemon stop until then leaves that process to the service's own stop alone.
+pub(super) struct EarlierRecordFile(Option<LastingServiceRecordFile>);
+
 impl CodexService {
     /// The record file of the lasting process the last start brought up, or the one a launch under
     /// way writes; `None` before any start and for a service with no lasting process.
@@ -31,16 +45,6 @@ impl CodexService {
     pub(crate) fn set_process_record_file(&self, record_file: Option<LastingServiceRecordFile>) {
         *lock(&self.process_record_file) = record_file;
     }
-}
-
-/// The record file a launch or a join publishes on its service for as long as its process lives:
-/// unless it is handed back with that process, the name published before it comes back once it is
-/// dropped, so a retire and the next start act on the service's own record.
-pub(super) struct PublishedRecordFile<'service> {
-    service: &'service CodexService,
-    // The name before the publish, put back unless the attempt is kept.
-    previous: Option<LastingServiceRecordFile>,
-    is_kept: bool,
 }
 
 impl<'service> PublishedRecordFile<'service> {
@@ -64,10 +68,6 @@ impl<'service> PublishedRecordFile<'service> {
         EarlierRecordFile(self.previous.take())
     }
 }
-
-/// The name a launch or join published its own over, held while the process it brought up lives,
-/// so a daemon stop until then leaves that process to the service's own stop alone.
-pub(super) struct EarlierRecordFile(Option<LastingServiceRecordFile>);
 
 impl EarlierRecordFile {
     /// Puts the name back on `service`, once the process was stopped.
@@ -149,17 +149,6 @@ pub(crate) async fn mark_own_record_replaced(service: &CodexService) -> Result<(
     })
 }
 
-// The record file of the process `service`'s last start brought up, else of its own socket.
-fn own_record_file(service: &CodexService) -> Result<LastingServiceRecordFile, CodexError> {
-    match service.process_record_file() {
-        Some(record_file) => Ok(record_file),
-        None => socket_record_file(service).map_err(|error| CodexError::Transport {
-            detail: "The Codex service's record could not be named.".to_owned(),
-            cause: Some(Box::new(error)),
-        }),
-    }
-}
-
 /// Retires the record `service`'s last process was kept in, under the start's hold `locked` of
 /// the home socket's record, where that is another record; the home socket's own is left to the
 /// caller. Fails as the record's retire does.
@@ -174,4 +163,15 @@ pub(super) async fn retire_last_process_record(
         retire_kept_record(&Arc::new(locked.sibling(last)), socket).await?;
     }
     Ok(())
+}
+
+// The record file of the process `service`'s last start brought up, else of its own socket.
+fn own_record_file(service: &CodexService) -> Result<LastingServiceRecordFile, CodexError> {
+    match service.process_record_file() {
+        Some(record_file) => Ok(record_file),
+        None => socket_record_file(service).map_err(|error| CodexError::Transport {
+            detail: "The Codex service's record could not be named.".to_owned(),
+            cause: Some(Box::new(error)),
+        }),
+    }
 }

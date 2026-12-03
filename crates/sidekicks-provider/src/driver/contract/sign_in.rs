@@ -50,19 +50,6 @@ pub struct ProviderSignInTakeoverRequest {
     pub browser_return: ProviderSignInReturn,
 }
 
-impl fmt::Debug for ProviderSignInTakeoverRequest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ProviderSignInTakeoverRequest")
-            .field("provider_account_id", &self.provider_account_id)
-            .field("binding", &self.binding)
-            .field("root_folder", &self.root_folder)
-            .field("lifetime", &self.lifetime)
-            .field("browser_return", &self.browser_return)
-            .finish_non_exhaustive()
-    }
-}
-
 /// Where the browser comes back to from a provider's own sign-in, chosen by the driver's
 /// descriptor.
 #[derive(Debug)]
@@ -100,20 +87,6 @@ pub struct ProviderSignInTakeover {
     pub client_secret: Option<SecretString>,
     /// The authorization server that issued the tokens, where the provider kept it.
     pub issuer: Option<String>,
-}
-
-impl fmt::Debug for ProviderSignInTakeover {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ProviderSignInTakeover")
-            .field("has_refresh_token", &self.refresh_token.is_some())
-            .field("has_client_secret", &self.client_secret.is_some())
-            .field("expires_at", &self.expires_at)
-            .field("scopes", &self.scopes)
-            .field("token_type", &self.token_type)
-            .field("issuer", &self.issuer)
-            .finish_non_exhaustive()
-    }
 }
 
 /// Why a provider's own flow ended without a sign-in, each a kind in the daemon's own words, so
@@ -176,15 +149,6 @@ pub enum McpServerAddressReading {
     Unreadable,
 }
 
-impl fmt::Debug for McpServerAddressReading {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Declared(_address) => "Declared",
-            Self::Unreadable => "Unreadable",
-        })
-    }
-}
-
 /// What a sign-in to one server reads from its entry in one read of the provider's config. Its
 /// `Debug` names no address and no secret.
 pub struct McpSignInEntryReading {
@@ -194,20 +158,6 @@ pub struct McpSignInEntryReading {
     pub callback: Option<McpSignInCallback>,
     /// The secret of the client the server's owner issued, where it was asked for and is kept.
     pub owner_client_secret: Option<SecretString>,
-}
-
-impl fmt::Debug for McpSignInEntryReading {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("McpSignInEntryReading")
-            .field("address", &self.address)
-            .field("callback", &self.callback)
-            .field(
-                "has_owner_client_secret",
-                &self.owner_client_secret.is_some(),
-            )
-            .finish()
-    }
 }
 
 /// The redirect a provider's own client sends at a sign-in to one server, in the two forms its
@@ -229,6 +179,56 @@ pub struct McpSignInCallback {
 pub struct RedirectAddress {
     text: String,
     url: Url,
+}
+
+impl fmt::Debug for ProviderSignInTakeoverRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProviderSignInTakeoverRequest")
+            .field("provider_account_id", &self.provider_account_id)
+            .field("binding", &self.binding)
+            .field("root_folder", &self.root_folder)
+            .field("lifetime", &self.lifetime)
+            .field("browser_return", &self.browser_return)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for ProviderSignInTakeover {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProviderSignInTakeover")
+            .field("has_refresh_token", &self.refresh_token.is_some())
+            .field("has_client_secret", &self.client_secret.is_some())
+            .field("expires_at", &self.expires_at)
+            .field("scopes", &self.scopes)
+            .field("token_type", &self.token_type)
+            .field("issuer", &self.issuer)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for McpServerAddressReading {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Declared(_address) => "Declared",
+            Self::Unreadable => "Unreadable",
+        })
+    }
+}
+
+impl fmt::Debug for McpSignInEntryReading {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("McpSignInEntryReading")
+            .field("address", &self.address)
+            .field("callback", &self.callback)
+            .field(
+                "has_owner_client_secret",
+                &self.owner_client_secret.is_some(),
+            )
+            .finish()
+    }
 }
 
 impl RedirectAddress {

@@ -1,4 +1,5 @@
-//! A relayed command's pseudoterminal, including byte copies, process control and input observations.
+//! A relayed command's pseudoterminal, including byte copies, process control and input
+//! observations.
 
 use std::io::{self, Read as _, Write as _};
 use std::process::ExitStatus;

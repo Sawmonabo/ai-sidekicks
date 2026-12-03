@@ -3,30 +3,6 @@
 //! `stop` module runs. A start that fails releases what it took, in the stop's order, and names
 //! the step that failed.
 
-mod approvals;
-mod crash_monitor;
-pub(crate) mod damage_gate;
-pub(crate) mod database;
-pub(crate) mod jobs;
-mod mcp_attribution;
-pub(crate) mod method_inputs;
-pub(crate) mod method_tables;
-mod projections;
-mod provider_accounts;
-mod provider_port;
-pub(crate) mod providers;
-mod repo_services;
-mod session_services;
-mod shell_table;
-pub(crate) mod start;
-pub(crate) mod stop;
-mod stored_data;
-pub(crate) mod supervision;
-#[cfg(test)]
-mod tests;
-pub(crate) mod workspace_services;
-mod worktree_sources;
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -76,6 +52,28 @@ use crate::daemon::process::supervision::ProcessStateTracker;
 use crate::daemon::process::workspace_services::WorkspaceWork;
 use crate::daemon::service_status::{StopRecord, record_start_failure};
 use crate::ipc::local_gateway::LocalGateway;
+
+mod approvals;
+mod crash_monitor;
+pub(crate) mod damage_gate;
+pub(crate) mod database;
+pub(crate) mod jobs;
+mod mcp_attribution;
+pub(crate) mod method_inputs;
+pub(crate) mod method_tables;
+mod projections;
+mod provider_accounts;
+mod provider_port;
+pub(crate) mod providers;
+mod repo_services;
+mod session_services;
+mod shell_table;
+pub(crate) mod start;
+pub(crate) mod stop;
+mod stored_data;
+pub(crate) mod supervision;
+pub(crate) mod workspace_services;
+mod worktree_sources;
 
 /// The longest the stop's drain runs, the work ending and the data folder closing together.
 pub(crate) const DAEMON_STOP_DRAIN_BOUND: Duration =
@@ -287,3 +285,6 @@ impl DaemonProcess {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -104,14 +104,93 @@ pub(crate) enum CodexServerTransport {
     Url(String),
 }
 
-impl std::fmt::Debug for CodexServerTransport {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let kind = match self {
-            Self::Command { .. } => "Command",
-            Self::Url(_) => "Url",
-        };
-        formatter.debug_struct(kind).finish_non_exhaustive()
-    }
+// The members of a Codex server entry the read keeps. Environment and header values are skipped as
+// they are read, a bearer token and the sign-in client's secret are never read, and the address is
+// held only until it is stripped; a header read from a variable keeps the variable's name, never
+// its value. It derives no `Debug`, so nothing prints the address.
+#[derive(Deserialize)]
+#[expect(
+    clippy::zero_sized_map_values,
+    reason = "only the keys are read; each value is skipped unread so none outlives the parse"
+)]
+struct CodexServerEntry {
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    env: Option<BTreeMap<String, IgnoredAny>>,
+    #[serde(default)]
+    env_vars: Option<Vec<CodexEnvVar>>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    http_headers: Option<BTreeMap<String, IgnoredAny>>,
+    #[serde(default)]
+    env_http_headers: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    bearer_token_env_var: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    required: Option<bool>,
+    #[serde(default)]
+    startup_timeout_sec: Option<f64>,
+    #[serde(default)]
+    startup_timeout_ms: Option<f64>,
+    #[serde(default)]
+    tool_timeout_sec: Option<f64>,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+    #[serde(default)]
+    oauth: Option<CodexSignInClient>,
+    #[serde(default)]
+    oauth_resource: Option<String>,
+    #[serde(default)]
+    default_tools_approval_mode: Option<McpApprovalMode>,
+    #[serde(default)]
+    enabled_tools: Option<Vec<String>>,
+    #[serde(default)]
+    disabled_tools: Option<Vec<String>>,
+    #[serde(default)]
+    tools: Option<BTreeMap<String, CodexToolEntry>>,
+}
+
+// The members of a stdio server's entry that name the variables it reads.
+#[derive(Deserialize)]
+#[expect(
+    clippy::zero_sized_map_values,
+    reason = "only the keys are read; each value is skipped unread so none outlives the parse"
+)]
+struct CodexStdioVariables {
+    #[serde(default)]
+    env: Option<BTreeMap<String, IgnoredAny>>,
+    #[serde(default)]
+    env_vars: Option<Vec<CodexEnvVar>>,
+}
+
+// One tool's entry under a server's `tools`: its approval mode, where it sets one.
+#[derive(Deserialize)]
+struct CodexToolEntry {
+    #[serde(default)]
+    approval_mode: Option<McpApprovalMode>,
+}
+
+// One variable a stdio server inherits: its name, or its name with where it is read.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CodexEnvVar {
+    Name(String),
+    Sourced { name: String },
+}
+
+// The sign-in client's id and callback address; a plugin's file spells them in camel case.
+#[derive(Deserialize)]
+struct CodexSignInClient {
+    #[serde(default, alias = "clientId")]
+    client_id: Option<String>,
+    #[serde(default, alias = "callbackUrl")]
+    callback_url: Option<String>,
 }
 
 /// The transport `entry` declares as Codex compares it with its requirements; `None` for an entry
@@ -287,77 +366,22 @@ pub(crate) fn read_stdio_variable_names(entry: &Map<String, Value>) -> Option<Ve
         .map(CodexStdioVariables::into_names)
 }
 
+impl std::fmt::Debug for CodexServerTransport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self {
+            Self::Command { .. } => "Command",
+            Self::Url(_) => "Url",
+        };
+        formatter.debug_struct(kind).finish_non_exhaustive()
+    }
+}
+
 // A tool list's names that pass the wire bound; Codex matches a longer one against no tool.
 fn read_tool_names(names: Vec<String>) -> Vec<McpToolName> {
     names
         .into_iter()
         .filter_map(|name| McpToolName::new(name).ok())
         .collect()
-}
-
-// The members of a Codex server entry the read keeps. Environment and header values are skipped as
-// they are read, a bearer token and the sign-in client's secret are never read, and the address is
-// held only until it is stripped; a header read from a variable keeps the variable's name, never
-// its value. It derives no `Debug`, so nothing prints the address.
-#[derive(Deserialize)]
-#[expect(
-    clippy::zero_sized_map_values,
-    reason = "only the keys are read; each value is skipped unread so none outlives the parse"
-)]
-struct CodexServerEntry {
-    #[serde(default)]
-    command: Option<String>,
-    #[serde(default)]
-    args: Option<Vec<String>>,
-    #[serde(default)]
-    env: Option<BTreeMap<String, IgnoredAny>>,
-    #[serde(default)]
-    env_vars: Option<Vec<CodexEnvVar>>,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    http_headers: Option<BTreeMap<String, IgnoredAny>>,
-    #[serde(default)]
-    env_http_headers: Option<BTreeMap<String, String>>,
-    #[serde(default)]
-    bearer_token_env_var: Option<String>,
-    #[serde(default)]
-    enabled: Option<bool>,
-    #[serde(default)]
-    required: Option<bool>,
-    #[serde(default)]
-    startup_timeout_sec: Option<f64>,
-    #[serde(default)]
-    startup_timeout_ms: Option<f64>,
-    #[serde(default)]
-    tool_timeout_sec: Option<f64>,
-    #[serde(default)]
-    scopes: Option<Vec<String>>,
-    #[serde(default)]
-    oauth: Option<CodexSignInClient>,
-    #[serde(default)]
-    oauth_resource: Option<String>,
-    #[serde(default)]
-    default_tools_approval_mode: Option<McpApprovalMode>,
-    #[serde(default)]
-    enabled_tools: Option<Vec<String>>,
-    #[serde(default)]
-    disabled_tools: Option<Vec<String>>,
-    #[serde(default)]
-    tools: Option<BTreeMap<String, CodexToolEntry>>,
-}
-
-// The members of a stdio server's entry that name the variables it reads.
-#[derive(Deserialize)]
-#[expect(
-    clippy::zero_sized_map_values,
-    reason = "only the keys are read; each value is skipped unread so none outlives the parse"
-)]
-struct CodexStdioVariables {
-    #[serde(default)]
-    env: Option<BTreeMap<String, IgnoredAny>>,
-    #[serde(default)]
-    env_vars: Option<Vec<CodexEnvVar>>,
 }
 
 impl CodexStdioVariables {
@@ -383,34 +407,10 @@ impl CodexStdioVariables {
     }
 }
 
-// One tool's entry under a server's `tools`: its approval mode, where it sets one.
-#[derive(Deserialize)]
-struct CodexToolEntry {
-    #[serde(default)]
-    approval_mode: Option<McpApprovalMode>,
-}
-
-// One variable a stdio server inherits: its name, or its name with where it is read.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum CodexEnvVar {
-    Name(String),
-    Sourced { name: String },
-}
-
 impl CodexEnvVar {
     fn into_name(self) -> String {
         match self {
             Self::Name(name) | Self::Sourced { name } => name,
         }
     }
-}
-
-// The sign-in client's id and callback address; a plugin's file spells them in camel case.
-#[derive(Deserialize)]
-struct CodexSignInClient {
-    #[serde(default, alias = "clientId")]
-    client_id: Option<String>,
-    #[serde(default, alias = "callbackUrl")]
-    callback_url: Option<String>,
 }

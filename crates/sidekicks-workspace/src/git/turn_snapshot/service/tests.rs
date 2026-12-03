@@ -38,32 +38,6 @@ use crate::git::worktree::test_rows::{RunContextRow, insert_worktree_rows};
 
 const ENDED_AT: &str = "2026-10-19T10:00:00.000Z";
 
-// A commit of the empty tree written into the git folder `folder` alone.
-async fn commit_in_git_folder(git: &GitRunner, folder: &Path) -> String {
-    let tree = answer_in_git_folder(git, folder, &["mktree"], &[]).await;
-    let arguments = [git_folder_argument(folder)]
-        .into_iter()
-        .chain(["commit-tree", tree.as_str(), "-F", "-"].map(OsString::from));
-    answer(
-        git,
-        as_the_test(GitCall::write(arguments)).with_input(b"planted\n".to_vec()),
-    )
-    .await
-}
-
-// A service over a fresh test database, packing through its own packing.
-fn service_over(
-    git: &GitRunner,
-    database: &TestDatabase,
-    checkout_lock: Arc<KeyedLock<std::path::PathBuf>>,
-) -> super::TurnSnapshotService {
-    let packing = Arc::new(CapturePacking::new(
-        git.clone(),
-        Arc::new(GitFloorReports::default()),
-    ));
-    service_reading(git.clone(), database, checkout_lock, packing)
-}
-
 // Fails when one project state at one turn end gives two snapshot ids, when the untracked file is
 // left out, when a second capture of a turn moves its ref instead of reporting the first
 // snapshot, or when a capture writes anything into the repository's own `.git`: an object or a
@@ -132,16 +106,6 @@ async fn a_turn_is_captured_once_into_its_owners_folder_and_the_repository_stays
             if *id == snapshot_commit),
         "a turn captured again keeps its first snapshot, got {again:?}"
     );
-}
-
-// Execution `number` of a workflow run.
-fn epoch(number: u64) -> WorkflowRunEpoch {
-    WorkflowRunEpoch(SafeInt::new(number).expect("the epoch is a safe integer"))
-}
-
-// Approval pause `number` of an execution, counted from 1.
-fn pause(number: u64) -> WorkflowRunPauseNumber {
-    WorkflowRunPauseNumber(SafeInt::new(number).expect("the pause number is counted from 1"))
 }
 
 // Fails when two point kinds spell one ref (`start` and `end` alike), when `build_snapshot_ref`
@@ -562,4 +526,40 @@ async fn a_capture_folder_keeps_a_capture_with_no_ref_through_a_maintenance_run(
             answer_in_git_folder(&git, folder, &["cat-file", "-e", object.as_str()], &[]).await;
         }
     }
+}
+
+// A commit of the empty tree written into the git folder `folder` alone.
+async fn commit_in_git_folder(git: &GitRunner, folder: &Path) -> String {
+    let tree = answer_in_git_folder(git, folder, &["mktree"], &[]).await;
+    let arguments = [git_folder_argument(folder)]
+        .into_iter()
+        .chain(["commit-tree", tree.as_str(), "-F", "-"].map(OsString::from));
+    answer(
+        git,
+        as_the_test(GitCall::write(arguments)).with_input(b"planted\n".to_vec()),
+    )
+    .await
+}
+
+// A service over a fresh test database, packing through its own packing.
+fn service_over(
+    git: &GitRunner,
+    database: &TestDatabase,
+    checkout_lock: Arc<KeyedLock<std::path::PathBuf>>,
+) -> super::TurnSnapshotService {
+    let packing = Arc::new(CapturePacking::new(
+        git.clone(),
+        Arc::new(GitFloorReports::default()),
+    ));
+    service_reading(git.clone(), database, checkout_lock, packing)
+}
+
+// Execution `number` of a workflow run.
+fn epoch(number: u64) -> WorkflowRunEpoch {
+    WorkflowRunEpoch(SafeInt::new(number).expect("the epoch is a safe integer"))
+}
+
+// Approval pause `number` of an execution, counted from 1.
+fn pause(number: u64) -> WorkflowRunPauseNumber {
+    WorkflowRunPauseNumber(SafeInt::new(number).expect("the pause number is counted from 1"))
 }

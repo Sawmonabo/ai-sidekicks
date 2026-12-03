@@ -12,17 +12,6 @@ use sidekicks_store::events::session::insert::{SessionEventRow, monotonic_ns_now
 
 use super::{rebuild_database, rebuild_whole};
 
-fn event_row(session_id: SessionId, event: Value) -> SessionEventRow {
-    let event: SessionEvent = serde_json::from_value(event).expect("the test event reads");
-    let envelope = test_envelope(session_id, &event);
-    SessionEventRow {
-        payload: serde_json::to_string(envelope.payload()).expect("the event payload writes"),
-        envelope: Arc::new(envelope),
-        monotonic_ns: monotonic_ns_now(),
-        content_payload: None,
-    }
-}
-
 #[tokio::test]
 async fn a_rebuild_that_skips_an_approval_answer_keeps_the_workflow_gates_decision() {
     let database = rebuild_database();
@@ -144,4 +133,15 @@ async fn a_rebuild_that_skips_an_approval_answer_keeps_the_workflow_gates_decisi
     assert_eq!(decision, "rejected");
     assert_eq!(kept_resolution_id, resolution_id);
     assert_eq!(reason, "Keep the notes private");
+}
+
+fn event_row(session_id: SessionId, event: Value) -> SessionEventRow {
+    let event: SessionEvent = serde_json::from_value(event).expect("the test event reads");
+    let envelope = test_envelope(session_id, &event);
+    SessionEventRow {
+        payload: serde_json::to_string(envelope.payload()).expect("the event payload writes"),
+        envelope: Arc::new(envelope),
+        monotonic_ns: monotonic_ns_now(),
+        content_payload: None,
+    }
 }

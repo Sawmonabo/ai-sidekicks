@@ -5,8 +5,6 @@
 //! body a caller reads whole is read here within the caller's cap. Also the download checked
 //! against its digest before anything reads it.
 
-pub mod download;
-
 use std::sync::Mutex;
 
 use reqwest::redirect::Policy;
@@ -14,18 +12,7 @@ use sidekicks_contracts::app_identity::APP_DISPLAY_NAME;
 
 use crate::mutex_lock::lock;
 
-/// A client builder with the shared settings, keeping at most `idle_connections_per_host` idle
-/// connections to one host, each closed by reqwest's 90 s idle timeout.
-pub fn outbound_client_builder(idle_connections_per_host: usize) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .pool_max_idle_per_host(idle_connections_per_host)
-        .user_agent(user_agent())
-}
-
-/// The app's name as one product token: a space would read as two.
-fn user_agent() -> String {
-    APP_DISPLAY_NAME.replace(' ', "-")
-}
+pub mod download;
 
 /// A client with the shared settings that follows no redirect, built on first use and kept, with
 /// its idle connections, until released.
@@ -39,6 +26,28 @@ pub struct KeptOutboundClient {
 }
 
 type KeptClientClone = Box<dyn Fn() -> reqwest::Client + Send + Sync>;
+
+/// Why a response body was not read within its cap.
+#[derive(Debug, thiserror::Error)]
+pub enum CappedBodyError {
+    /// The body could not be read.
+    #[error("the response body could not be read")]
+    Read(#[source] reqwest::Error),
+    /// The body, declared or read, is past the cap.
+    #[error("the response body is past {max_bytes} bytes")]
+    TooLarge {
+        /// The cap, in bytes.
+        max_bytes: usize,
+    },
+}
+
+/// A client builder with the shared settings, keeping at most `idle_connections_per_host` idle
+/// connections to one host, each closed by reqwest's 90 s idle timeout.
+pub fn outbound_client_builder(idle_connections_per_host: usize) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(idle_connections_per_host)
+        .user_agent(user_agent())
+}
 
 impl KeptOutboundClient {
     /// No client yet; the first [`Self::client`] builds one keeping at most
@@ -78,20 +87,6 @@ impl KeptOutboundClient {
     }
 }
 
-/// Why a response body was not read within its cap.
-#[derive(Debug, thiserror::Error)]
-pub enum CappedBodyError {
-    /// The body could not be read.
-    #[error("the response body could not be read")]
-    Read(#[source] reqwest::Error),
-    /// The body, declared or read, is past the cap.
-    #[error("the response body is past {max_bytes} bytes")]
-    TooLarge {
-        /// The cap, in bytes.
-        max_bytes: usize,
-    },
-}
-
 /// The whole of `response`'s body, read chunk by chunk within `max_bytes`. A declared length past
 /// the cap is refused before any read, and a body that would pass it as soon as it would.
 pub async fn read_capped_body(
@@ -113,4 +108,9 @@ pub async fn read_capped_body(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// The app's name as one product token: a space would read as two.
+fn user_agent() -> String {
+    APP_DISPLAY_NAME.replace(' ', "-")
 }

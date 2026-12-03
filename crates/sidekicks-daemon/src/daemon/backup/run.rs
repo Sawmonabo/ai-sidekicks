@@ -13,8 +13,6 @@
 //! own threads is measured against its budget, under one second per 256 MiB of store, and written
 //! to the service log.
 
-mod daily;
-
 use std::error::Error;
 use std::fs::{self, File, TryLockError};
 use std::io;
@@ -75,6 +73,8 @@ use tokio_util::sync::CancellationToken;
 use crate::daemon::backup::generations::{BackupGeneration, backups_to_prune};
 use crate::daemon::machine_settings::file::{MachineSettingsFile, MachineSettingsFileError};
 
+mod daily;
+
 /// The lock file in the backups folder a run holds while it writes there.
 pub(crate) const BACKUP_LOCK_FILE_NAME: &str = "backup.lock";
 
@@ -107,31 +107,6 @@ static LAST_RUN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     )
 });
 
-/// The backups folder `Back up to` names in `settings`, or the default one in the data folder under
-/// `home_folder`; the start reads it before the database file opens, for the repair. Fails when
-/// the settings file does not read.
-pub(crate) async fn backup_folder(
-    settings: &MachineSettingsFile,
-    home_folder: &Path,
-) -> Result<PathBuf, MachineSettingsFileError> {
-    let settings = settings.read().await?.settings.backup;
-    Ok(backup_folder_of(&settings, home_folder))
-}
-
-// The backups folder `Back up to` names in `backup`, or the default one under `home_folder`.
-fn backup_folder_of(backup: &BackupSettings, home_folder: &Path) -> PathBuf {
-    backup.folder.as_ref().map_or_else(
-        || default_backup_folder(home_folder),
-        |folder| PathBuf::from(folder.as_str()),
-    )
-}
-
-/// The backups folder used when `Back up to` names none: the default one in the data folder under
-/// `home_folder`.
-pub(crate) fn default_backup_folder(home_folder: &Path) -> PathBuf {
-    data_folder(home_folder).join(BACKUP_DEFAULT_FOLDER_NAME)
-}
-
 /// What asked for a run, weakest first: a request joining a queued run keeps the stronger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum BackupTrigger {
@@ -150,15 +125,6 @@ pub(crate) struct BackupManifestFacts {
     pub(crate) app_version: ReleaseVersion,
     /// The service's version.
     pub(crate) service_version: ReleaseVersion,
-}
-
-/// The versions each manifest records: the service's release `version`, which one release ships
-/// as both the app's and the service's.
-pub(crate) fn backup_manifest_facts(version: ReleaseVersion) -> BackupManifestFacts {
-    BackupManifestFacts {
-        app_version: version.clone(),
-        service_version: version,
-    }
 }
 
 /// Reads the files and folders the mirror keeps, as they stand at the run.
@@ -271,40 +237,6 @@ struct WrittenBackup {
 struct JoinedRequests<'backups> {
     pending: &'backups Mutex<Option<BackupTrigger>>,
     is_released: bool,
-}
-
-impl JoinedRequests<'_> {
-    // Takes the strongest of `trigger` and the requests that joined, and lets them go when
-    // `is_skipped` skips the run for it, under one lock, so a request is either seen or queues its
-    // own run. Answers whether the run is skipped.
-    fn release_if(
-        &mut self,
-        trigger: BackupTrigger,
-        is_skipped: impl FnOnce(BackupTrigger) -> bool,
-    ) -> bool {
-        let mut pending = lock(self.pending);
-        let strongest = pending.map_or(trigger, |joined| joined.max(trigger));
-        let is_run_skipped = is_skipped(strongest);
-        if is_run_skipped {
-            *pending = None;
-            self.is_released = true;
-        }
-        is_run_skipped
-    }
-
-    // Lets the requests go, so the next one queues a run of its own.
-    fn release(&mut self) {
-        if !self.is_released {
-            *lock(self.pending) = None;
-            self.is_released = true;
-        }
-    }
-}
-
-impl Drop for JoinedRequests<'_> {
-    fn drop(&mut self) {
-        self.release();
-    }
 }
 
 /// The service's backups: the runs, the request that joins a queued one, and the daily schedule.
@@ -634,6 +566,40 @@ impl Backups {
     }
 }
 
+/// The versions each manifest records: the service's release `version`, which one release ships
+/// as both the app's and the service's.
+pub(crate) fn backup_manifest_facts(version: ReleaseVersion) -> BackupManifestFacts {
+    BackupManifestFacts {
+        app_version: version.clone(),
+        service_version: version,
+    }
+}
+
+/// The backups folder `Back up to` names in `settings`, or the default one in the data folder under
+/// `home_folder`; the start reads it before the database file opens, for the repair. Fails when
+/// the settings file does not read.
+pub(crate) async fn backup_folder(
+    settings: &MachineSettingsFile,
+    home_folder: &Path,
+) -> Result<PathBuf, MachineSettingsFileError> {
+    let settings = settings.read().await?.settings.backup;
+    Ok(backup_folder_of(&settings, home_folder))
+}
+
+// The backups folder `Back up to` names in `backup`, or the default one under `home_folder`.
+fn backup_folder_of(backup: &BackupSettings, home_folder: &Path) -> PathBuf {
+    backup.folder.as_ref().map_or_else(
+        || default_backup_folder(home_folder),
+        |folder| PathBuf::from(folder.as_str()),
+    )
+}
+
+/// The backups folder used when `Back up to` names none: the default one in the data folder under
+/// `home_folder`.
+pub(crate) fn default_backup_folder(home_folder: &Path) -> PathBuf {
+    data_folder(home_folder).join(BACKUP_DEFAULT_FOLDER_NAME)
+}
+
 /// The backups in `folder` whose manifest reads, with when each was taken, read on the calling
 /// thread; a folder without one is no backup and is passed over. Fails when the folder or a
 /// manifest's file does not read.
@@ -663,6 +629,40 @@ pub(crate) fn read_backups(folder: &Path) -> io::Result<Vec<(PathBuf, BackupMani
         }
     }
     Ok(backups)
+}
+
+impl JoinedRequests<'_> {
+    // Takes the strongest of `trigger` and the requests that joined, and lets them go when
+    // `is_skipped` skips the run for it, under one lock, so a request is either seen or queues its
+    // own run. Answers whether the run is skipped.
+    fn release_if(
+        &mut self,
+        trigger: BackupTrigger,
+        is_skipped: impl FnOnce(BackupTrigger) -> bool,
+    ) -> bool {
+        let mut pending = lock(self.pending);
+        let strongest = pending.map_or(trigger, |joined| joined.max(trigger));
+        let is_run_skipped = is_skipped(strongest);
+        if is_run_skipped {
+            *pending = None;
+            self.is_released = true;
+        }
+        is_run_skipped
+    }
+
+    // Lets the requests go, so the next one queues a run of its own.
+    fn release(&mut self) {
+        if !self.is_released {
+            *lock(self.pending) = None;
+            self.is_released = true;
+        }
+    }
+}
+
+impl Drop for JoinedRequests<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 // Removes the backups in `folder` that no day or week keeps, and each folder a run a crash cut

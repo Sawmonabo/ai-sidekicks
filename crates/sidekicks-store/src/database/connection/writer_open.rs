@@ -27,6 +27,12 @@ pub(crate) const OPTIMIZE_SQL: &str = "PRAGMA optimize = 0x10012";
 const HAS_SCHEMA_SQL: &str =
     "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)";
 
+/// The service's store's file name in its data folder.
+pub const DAEMON_DATABASE_FILE_NAME: &str = "daemon.db";
+
+/// The search index's folder name in the data folder, beside the store whose rows it indexes.
+pub const SEARCH_INDEX_FOLDER_NAME: &str = "search-index";
+
 /// Why the writer's database did not open.
 #[derive(Debug, thiserror::Error)]
 pub enum DatabaseOpenError {
@@ -46,12 +52,6 @@ pub enum DatabaseOpenError {
         path: PathBuf,
     },
 }
-
-/// The service's store's file name in its data folder.
-pub const DAEMON_DATABASE_FILE_NAME: &str = "daemon.db";
-
-/// The search index's folder name in the data folder, beside the store whose rows it indexes.
-pub const SEARCH_INDEX_FOLDER_NAME: &str = "search-index";
 
 /// Opens the database at `database_path` for its one writer, creating the file and `schema` when
 /// they are missing. Fails as SQLite does, with [`DatabaseOpenError::PragmaNotTaken`] for a

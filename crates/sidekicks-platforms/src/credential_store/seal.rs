@@ -53,12 +53,113 @@ const KEY_ID_BYTES: usize = 16;
 const VECTOR_SIZE_OFFSET: usize = 24;
 const PCR_MASK_BYTES: usize = 8;
 
+// The bytes of a test blob's header: the fixed header, a 12-byte vector, the padding to the chip's
+// header, its PCR mask and the rest of it.
+#[cfg(any(test, feature = "test-support"))]
+const TEST_HEADER_BYTES: usize = 96;
+
 /// systemd's credential service at its socket; see the module doc. Clones share the limit on calls
 /// at once.
 #[derive(Clone, Debug)]
 pub struct CredentialSeal {
     socket_path: PathBuf,
     calls: Arc<Semaphore>,
+}
+
+/// Why a call to the credential service failed. It never carries the value or the reply's text.
+#[derive(Debug, thiserror::Error)]
+pub enum SealFailure {
+    /// Nothing listens at the socket: no systemd, or one older than 256, which does not serve it.
+    #[error("systemd's credential service is not running on this computer")]
+    NoService(#[source] io::Error),
+    /// The service answered with a varlink error: `error` is its name, and `errno` the system
+    /// error a `io.systemd.System` error carries.
+    #[error("systemd's credential service refused the call with {error}")]
+    Refused {
+        /// The error's name, such as `io.systemd.Credentials.BadFormat`.
+        error: String,
+        /// The system error number a `io.systemd.System` error carries.
+        errno: Option<i64>,
+    },
+    /// The connection failed: it could not be opened, or closed before the reply ended.
+    #[error("the connection to systemd's credential service failed")]
+    Failed(#[source] io::Error),
+    /// The request could not be built or the reply could not be read.
+    #[error("systemd's credential service could not be used: {0}")]
+    Broken(&'static str),
+}
+
+/// The key a blob was sealed with, by the key id at the start of its header. The declared order is
+/// the strength, weakest first, as systemd's automatic choice ranks them: the system key alone, the
+/// chip, the chip with a signed PCR policy, then each chip form pinned to the chip's storage key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SealKey {
+    /// This computer's system key alone, scoped to the user (`HOST_SCOPED`).
+    SystemKey,
+    /// The security chip with the system key, scoped to the user
+    /// (`HOST_AND_TPM2_HMAC_SCOPED`).
+    Chip,
+    /// The chip with the system key and a signed PCR policy, scoped to the user
+    /// (`HOST_AND_TPM2_HMAC_WITH_PK_SCOPED`).
+    ChipWithPublicKey,
+    /// The chip with the system key, pinned to the chip's storage key, scoped to the user
+    /// (`HOST_AND_TPM2_HMAC_SCOPED_PINNED_SRK`, systemd 262 and later).
+    ChipPinned,
+    /// The chip with the system key and a signed PCR policy, pinned to the chip's storage key,
+    /// scoped to the user (`HOST_AND_TPM2_HMAC_WITH_PK_SCOPED_PINNED_SRK`, systemd 262 and later).
+    ChipWithPublicKeyPinned,
+}
+
+/// What a sealed blob's header says, read without a call: the key it was sealed with and, for a
+/// chip key, the boot measurements (PCRs) it is bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealHeader {
+    key: SealKey,
+    pcr_mask: u64,
+}
+
+// One varlink call: the method and its parameters.
+#[derive(Serialize)]
+struct Call<'call, Parameters> {
+    method: &'call str,
+    parameters: Parameters,
+}
+
+// What `Encrypt` is sent.
+#[derive(Serialize)]
+struct EncryptParameters<'call> {
+    name: &'call str,
+    data: &'call str,
+    scope: &'static str,
+}
+
+// What `Decrypt` is sent.
+#[derive(Serialize)]
+struct DecryptParameters<'call> {
+    name: &'call str,
+    blob: &'call str,
+    scope: &'static str,
+}
+
+// A reply, its strings borrowed from the reply's buffer.
+#[derive(Deserialize)]
+struct Reply<'reply> {
+    #[serde(borrow, default)]
+    error: Option<&'reply str>,
+    #[serde(borrow, default)]
+    parameters: Option<ReplyParameters<'reply>>,
+}
+
+// The parameters of a reply: the blob `Encrypt` answers, the value `Decrypt` answers, or the
+// system error an `io.systemd.System` error carries.
+#[derive(Deserialize)]
+struct ReplyParameters<'reply> {
+    #[serde(borrow, default)]
+    blob: Option<&'reply str>,
+    #[serde(borrow, default)]
+    data: Option<&'reply str>,
+    #[serde(default)]
+    errno: Option<i64>,
 }
 
 impl CredentialSeal {
@@ -178,50 +279,6 @@ impl CredentialSeal {
     }
 }
 
-/// Why a call to the credential service failed. It never carries the value or the reply's text.
-#[derive(Debug, thiserror::Error)]
-pub enum SealFailure {
-    /// Nothing listens at the socket: no systemd, or one older than 256, which does not serve it.
-    #[error("systemd's credential service is not running on this computer")]
-    NoService(#[source] io::Error),
-    /// The service answered with a varlink error: `error` is its name, and `errno` the system
-    /// error a `io.systemd.System` error carries.
-    #[error("systemd's credential service refused the call with {error}")]
-    Refused {
-        /// The error's name, such as `io.systemd.Credentials.BadFormat`.
-        error: String,
-        /// The system error number a `io.systemd.System` error carries.
-        errno: Option<i64>,
-    },
-    /// The connection failed: it could not be opened, or closed before the reply ended.
-    #[error("the connection to systemd's credential service failed")]
-    Failed(#[source] io::Error),
-    /// The request could not be built or the reply could not be read.
-    #[error("systemd's credential service could not be used: {0}")]
-    Broken(&'static str),
-}
-
-/// The key a blob was sealed with, by the key id at the start of its header. The declared order is
-/// the strength, weakest first, as systemd's automatic choice ranks them: the system key alone, the
-/// chip, the chip with a signed PCR policy, then each chip form pinned to the chip's storage key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SealKey {
-    /// This computer's system key alone, scoped to the user (`HOST_SCOPED`).
-    SystemKey,
-    /// The security chip with the system key, scoped to the user
-    /// (`HOST_AND_TPM2_HMAC_SCOPED`).
-    Chip,
-    /// The chip with the system key and a signed PCR policy, scoped to the user
-    /// (`HOST_AND_TPM2_HMAC_WITH_PK_SCOPED`).
-    ChipWithPublicKey,
-    /// The chip with the system key, pinned to the chip's storage key, scoped to the user
-    /// (`HOST_AND_TPM2_HMAC_SCOPED_PINNED_SRK`, systemd 262 and later).
-    ChipPinned,
-    /// The chip with the system key and a signed PCR policy, pinned to the chip's storage key,
-    /// scoped to the user (`HOST_AND_TPM2_HMAC_WITH_PK_SCOPED_PINNED_SRK`, systemd 262 and later).
-    ChipWithPublicKeyPinned,
-}
-
 impl SealKey {
     // Each key id systemd writes for a user-scoped credential, as `creds-util.h` defines it.
     const IDS: [([u8; KEY_ID_BYTES], Self); 5] = [
@@ -266,14 +323,6 @@ impl SealKey {
     pub fn uses_chip(self) -> bool {
         !matches!(self, Self::SystemKey)
     }
-}
-
-/// What a sealed blob's header says, read without a call: the key it was sealed with and, for a
-/// chip key, the boot measurements (PCRs) it is bound to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SealHeader {
-    key: SealKey,
-    pcr_mask: u64,
 }
 
 impl SealHeader {
@@ -345,11 +394,6 @@ impl SealHeader {
     }
 }
 
-// The bytes of a test blob's header: the fixed header, a 12-byte vector, the padding to the chip's
-// header, its PCR mask and the rest of it.
-#[cfg(any(test, feature = "test-support"))]
-const TEST_HEADER_BYTES: usize = 96;
-
 // A test blob's header with `id` as its key id and `pcr_mask` where a chip's header starts.
 #[cfg(any(test, feature = "test-support"))]
 fn test_header(id: [u8; KEY_ID_BYTES], pcr_mask: u64) -> Vec<u8> {
@@ -362,50 +406,6 @@ fn test_header(id: [u8; KEY_ID_BYTES], pcr_mask: u64) -> Vec<u8> {
     bytes.extend_from_slice(&pcr_mask.to_le_bytes());
     bytes.extend_from_slice(&[0; 40]);
     bytes
-}
-
-// One varlink call: the method and its parameters.
-#[derive(Serialize)]
-struct Call<'call, Parameters> {
-    method: &'call str,
-    parameters: Parameters,
-}
-
-// What `Encrypt` is sent.
-#[derive(Serialize)]
-struct EncryptParameters<'call> {
-    name: &'call str,
-    data: &'call str,
-    scope: &'static str,
-}
-
-// What `Decrypt` is sent.
-#[derive(Serialize)]
-struct DecryptParameters<'call> {
-    name: &'call str,
-    blob: &'call str,
-    scope: &'static str,
-}
-
-// A reply, its strings borrowed from the reply's buffer.
-#[derive(Deserialize)]
-struct Reply<'reply> {
-    #[serde(borrow, default)]
-    error: Option<&'reply str>,
-    #[serde(borrow, default)]
-    parameters: Option<ReplyParameters<'reply>>,
-}
-
-// The parameters of a reply: the blob `Encrypt` answers, the value `Decrypt` answers, or the
-// system error an `io.systemd.System` error carries.
-#[derive(Deserialize)]
-struct ReplyParameters<'reply> {
-    #[serde(borrow, default)]
-    blob: Option<&'reply str>,
-    #[serde(borrow, default)]
-    data: Option<&'reply str>,
-    #[serde(default)]
-    errno: Option<i64>,
 }
 
 // `call` as JSON with the NUL that ends it, in a buffer sized before it is filled, so its growth

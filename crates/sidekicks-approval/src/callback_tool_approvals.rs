@@ -170,6 +170,26 @@ impl CallbackToolApprovals {
     }
 }
 
+/// What a call reads of the person's `decision` on the daemon's own card: approved runs, and
+/// declined carries the words they typed, `decline_reason`, where they typed any.
+pub(crate) fn decided_outcome(
+    decision: ApprovalDecision,
+    decline_reason: Option<NonEmptyText>,
+) -> CallbackToolApprovalOutcome {
+    match decision {
+        ApprovalDecision::Approved => CallbackToolApprovalOutcome::Allow {
+            basis: CallbackToolApprovalBasis::UserGrant,
+        },
+        ApprovalDecision::Rejected => CallbackToolApprovalOutcome::Deny {
+            basis: CallbackToolApprovalBasis::UserRefusal,
+            reason: decline_reason.map_or_else(
+                || DECLINED_REFUSAL.to_owned(),
+                |words| words.as_str().to_owned(),
+            ),
+        },
+    }
+}
+
 impl StepActionApproval for CallbackToolApprovals {
     /// Decides a workflow step's action, waiting on the person's answer where the run's level
     /// asks: allowed, declined on its card with the person's words and the decline's instant, or
@@ -225,26 +245,6 @@ async fn settle_card(
         }
         StepActionVerdict::Refused { .. } => deny_by_policy(CANCELED_REFUSAL),
     })
-}
-
-/// What a call reads of the person's `decision` on the daemon's own card: approved runs, and
-/// declined carries the words they typed, `decline_reason`, where they typed any.
-pub(crate) fn decided_outcome(
-    decision: ApprovalDecision,
-    decline_reason: Option<NonEmptyText>,
-) -> CallbackToolApprovalOutcome {
-    match decision {
-        ApprovalDecision::Approved => CallbackToolApprovalOutcome::Allow {
-            basis: CallbackToolApprovalBasis::UserGrant,
-        },
-        ApprovalDecision::Rejected => CallbackToolApprovalOutcome::Deny {
-            basis: CallbackToolApprovalBasis::UserRefusal,
-            reason: decline_reason.map_or_else(
-                || DECLINED_REFUSAL.to_owned(),
-                |words| words.as_str().to_owned(),
-            ),
-        },
-    }
 }
 
 fn deny_by_policy(reason: &str) -> CallbackToolApprovalOutcome {

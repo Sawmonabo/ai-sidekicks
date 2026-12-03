@@ -304,7 +304,11 @@ mod tests {
             identity["processStartTime"] = json!(format!("{start}0"));
         }
         json!({
-            "stopping": { "step": "searchIndex", "stopStarted": "2026-11-03T23:00:00.000Z", "process": identity }
+            "stopping": {
+                "step": "searchIndex",
+                "stopStarted": "2026-11-03T23:00:00.000Z",
+                "process": identity,
+            }
         })
         .to_string()
     }

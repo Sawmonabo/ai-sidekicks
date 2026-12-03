@@ -29,6 +29,12 @@ pub(crate) struct PrivateFolders {
     root: TempDir,
 }
 
+/// Ends the daemon these folders run, the one `daemon status --json` names, when it drops, so the
+/// test leaves no daemon behind on any path.
+pub(crate) struct DaemonEnding<'a> {
+    folders: &'a PrivateFolders,
+}
+
 impl PrivateFolders {
     /// Makes the three folders in a new temporary folder, its name short enough that the daemon's
     /// socket under the home fits the system's bound on a socket's path.
@@ -86,12 +92,6 @@ impl PrivateFolders {
             &format!("exec '{}' {ISOLATED_SERVICE_MODE}", path_text(&daemon)),
         )
     }
-}
-
-/// Ends the daemon these folders run, the one `daemon status --json` names, when it drops, so the
-/// test leaves no daemon behind on any path.
-pub(crate) struct DaemonEnding<'a> {
-    folders: &'a PrivateFolders,
 }
 
 impl<'a> DaemonEnding<'a> {

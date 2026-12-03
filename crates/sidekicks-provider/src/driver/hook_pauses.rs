@@ -45,33 +45,6 @@ pub(crate) struct HookPause<Detail, Held> {
     has_lost_hold: bool,
 }
 
-impl<Detail, Held> HookPause<Detail, Held> {
-    /// The session the paused conversation belongs to.
-    pub(crate) fn session_id(&self) -> &SessionId {
-        &self.session_id
-    }
-
-    /// Whose conversation is paused.
-    pub(crate) fn role(&self) -> PausedRole {
-        self.role
-    }
-
-    /// What the driver keeps of the pause.
-    pub(crate) fn detail(&self) -> &Detail {
-        &self.detail
-    }
-
-    // Ends the pause, handing back what it kept, held and marked.
-    fn end(self) -> EndedHookPause<Detail, Held> {
-        EndedHookPause {
-            detail: self.detail,
-            held: self.held,
-            had_taken_effect: self.has_taken_effect,
-            had_lost_hold: self.has_lost_hold,
-        }
-    }
-}
-
 /// A pause that ended by a continue or a let-go: what the driver kept of it, the calls it held,
 /// which the driver answers, whether it had taken effect, and whether it had lost a held call.
 #[derive(Debug)]
@@ -232,6 +205,33 @@ impl<Conversation: Eq + Hash, Detail, Held> HookPauses<Conversation, Detail, Hel
                 },
             )
             .collect()
+    }
+}
+
+impl<Detail, Held> HookPause<Detail, Held> {
+    /// The session the paused conversation belongs to.
+    pub(crate) fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    /// Whose conversation is paused.
+    pub(crate) fn role(&self) -> PausedRole {
+        self.role
+    }
+
+    /// What the driver keeps of the pause.
+    pub(crate) fn detail(&self) -> &Detail {
+        &self.detail
+    }
+
+    // Ends the pause, handing back what it kept, held and marked.
+    fn end(self) -> EndedHookPause<Detail, Held> {
+        EndedHookPause {
+            detail: self.detail,
+            held: self.held,
+            had_taken_effect: self.has_taken_effect,
+            had_lost_hold: self.has_lost_hold,
+        }
     }
 }
 

@@ -42,6 +42,25 @@ pub const WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN: bool = true;
 /// The terminal's explicit end-of-input control character.
 pub const COMMAND_TERMINAL_END_OF_INPUT: &str = "\u{4}";
 
+/// The key the master is registered under, the only source the watch's poller holds.
+const MASTER_KEY: usize = 0;
+
+/// A watch on a terminal's master for output its program wrote that no read has taken yet, which
+/// another thread can wake; one poller, so a wait costs no thread and no spin.
+pub(crate) struct TerminalOutputWatch {
+    // Declared before the master, so it drops first, while the master it watches is still open.
+    poller: Poller,
+    // Held only to keep the registered handle open.
+    _master: File,
+}
+
+/// This process's standard input set raw, every byte passed through as typed, until
+/// [`RawStandardInput::leave`] puts back the settings it had.
+#[must_use = "the standard input stays raw until it is left"]
+pub(crate) struct RawStandardInput {
+    settings: Termios,
+}
+
 /// Whether the command wrapper supports a start with the given terminal setting.
 pub const fn wraps_relayed_command(_has_terminal: bool) -> bool {
     true
@@ -96,7 +115,7 @@ pub fn restart_with_secret(
 
 /// Reads to its end and closes the descriptor a start through [`restart_with_secret`] or
 /// [`SecretPipe::spawn_with_secret`](crate::SecretPipe::spawn_with_secret) left open and
-/// `variable` names. Fails with `InvalidInput` for a missing descriptor, else with the read's error.
+/// `variable` names. Fails with `InvalidInput` for a missing descriptor or with the read's error.
 pub fn take_inherited_secret(variable: &str) -> io::Result<SecretBox<[u8]>> {
     let descriptor = std::env::var_os(variable)
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no party secret named"))?;
@@ -174,21 +193,6 @@ pub fn run_foreground_job(command: &mut Command) -> io::Result<ExitStatus> {
     pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&saved), None).map_err(io::Error::from)?;
     // Std's wait reports no stop, so a stopped job keeps the wait and the terminal.
     spawned?.wait()
-}
-
-/// Blocks `SIGTTOU` on the calling thread, which a group outside the terminal's foreground draws by
-/// setting it, and answers the mask it had. Fails with the system's error.
-fn block_terminal_output_stop() -> io::Result<SigSet> {
-    let mut blocked = SigSet::empty();
-    blocked.add(Signal::SIGTTOU);
-    let mut saved = SigSet::empty();
-    pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&blocked), Some(&mut saved))?;
-    Ok(saved)
-}
-
-fn standard_input() -> BorrowedFd<'static> {
-    // SAFETY: descriptor 0 is the process's standard input, which nothing here closes.
-    unsafe { BorrowedFd::borrow_raw(libc::STDIN_FILENO) }
 }
 
 /// Sends `signal` to every process of the group `group` leads, a kill on macOS again until no
@@ -276,13 +280,6 @@ pub(crate) fn read_standard_input_window_size() -> io::Result<Option<WindowSize>
     }))
 }
 
-/// This process's standard input set raw, every byte passed through as typed, until
-/// [`RawStandardInput::leave`] puts back the settings it had.
-#[must_use = "the standard input stays raw until it is left"]
-pub(crate) struct RawStandardInput {
-    settings: Termios,
-}
-
 impl RawStandardInput {
     /// Sets this process's standard input raw; `None` when it is no terminal. Fails with the
     /// system's error when its settings cannot be read or set.
@@ -344,18 +341,6 @@ pub fn blocking_terminal_master(pty: &Pty) -> io::Result<File> {
     Ok(master)
 }
 
-/// A watch on a terminal's master for output its program wrote that no read has taken yet, which
-/// another thread can wake; one poller, so a wait costs no thread and no spin.
-pub(crate) struct TerminalOutputWatch {
-    // Declared before the master, so it drops first, while the master it watches is still open.
-    poller: Poller,
-    // Held only to keep the registered handle open.
-    _master: File,
-}
-
-/// The key the master is registered under, the only source the watch's poller holds.
-const MASTER_KEY: usize = 0;
-
 impl TerminalOutputWatch {
     /// Watches `master`, a terminal's master, through a handle of its own. Fails with the system's
     /// error.
@@ -404,4 +389,19 @@ impl TerminalOutputWatch {
 /// its status; the PTY's drop then sends it nothing. Blocks; fails with the system's error.
 pub(crate) fn wait_for_terminal_command(pty: &Pty) -> io::Result<ExitStatus> {
     pty.reap()
+}
+
+/// Blocks `SIGTTOU` on the calling thread, which a group outside the terminal's foreground draws by
+/// setting it, and answers the mask it had. Fails with the system's error.
+fn block_terminal_output_stop() -> io::Result<SigSet> {
+    let mut blocked = SigSet::empty();
+    blocked.add(Signal::SIGTTOU);
+    let mut saved = SigSet::empty();
+    pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&blocked), Some(&mut saved))?;
+    Ok(saved)
+}
+
+fn standard_input() -> BorrowedFd<'static> {
+    // SAFETY: descriptor 0 is the process's standard input, which nothing here closes.
+    unsafe { BorrowedFd::borrow_raw(libc::STDIN_FILENO) }
 }

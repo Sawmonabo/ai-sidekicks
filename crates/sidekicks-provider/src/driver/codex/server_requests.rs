@@ -91,6 +91,122 @@ pub(crate) enum CodexUnadjudicatedAsk<'detail> {
     },
 }
 
+/// The daemon's answer to one routed ask.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CodexServerRequestAnswer {
+    /// Allowed, kept for the rest of the conversation where `is_for_session`.
+    Allow {
+        /// Whether the allow holds for the rest of the conversation.
+        is_for_session: bool,
+        /// Data the daemon supplies, read by the methods whose answer carries it: a tool call's
+        /// `contentItems`, a granted permission profile under `permissions`, or an elicitation's
+        /// content.
+        payload: Option<Map<String, Value>>,
+    },
+    /// Refused, with the reason the methods that carry one send.
+    Refuse {
+        /// Why, in words.
+        reason: String,
+    },
+    /// A question answered with the questions card's answers, one per question in order.
+    Answered {
+        /// The answers.
+        answers: Vec<QuestionAnswer>,
+    },
+}
+
+/// What a responder did with one ask: answered it now, or held it for the person, who answers it
+/// later by its request id; a held ask stays pending at the service until then.
+pub(crate) enum CodexServerRequestDecision {
+    /// Answered now.
+    Answer(CodexServerRequestAnswer),
+    /// Held for the person.
+    Held {
+        /// Runs once the connection holds the ask, so an answer the daemon reaches at once finds
+        /// it held; a connection that closed first runs none.
+        on_held: Option<Box<dyn FnOnce() + Send>>,
+    },
+}
+
+/// One routed ask as the daemon's responder sees it.
+#[derive(Debug)]
+pub(crate) struct CodexInboundServerRequest {
+    /// The service's own request id, as its JSON, unique on one connection; a held ask is
+    /// answered under it.
+    pub(crate) request_id: String,
+    /// The routed method.
+    pub(crate) method: CodexRoutedMethod,
+    /// Who answers it.
+    pub(crate) ask_kind: CodexAskKind,
+    /// The ask's params as the service sent them, untrusted, `null` when it sent none.
+    pub(crate) params: Box<RawValue>,
+}
+
+/// The port the daemon binds to answer routed asks. With none bound every routed ask answers its
+/// own refusal.
+pub(crate) trait CodexServerRequestResponder: Send + Sync {
+    /// Answers or holds one ask; a failure leaves the ask undecided, so it is refused. Called on
+    /// the connection's reader in arrival order, so whatever it does before it returns happens
+    /// between the frames around the ask; the future it returns is awaited off the reader.
+    fn answer(
+        &self,
+        request: CodexInboundServerRequest,
+    ) -> BoxFuture<'static, Result<CodexServerRequestDecision, DriverError>>;
+}
+
+/// The turn a routed ask names. An over-long id is never resolved, since a cut prefix could match
+/// a shorter live turn, but is recorded cut, since no id would read as an ask that named none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CodexRoutedAskTurnId {
+    /// The ask named no turn.
+    Absent,
+    /// The id as sent, usable for a route lookup.
+    Resolvable(String),
+    /// An id past the bound, cut to it for a record.
+    Unresolvable {
+        /// The id cut to the bound.
+        recorded: String,
+    },
+}
+
+// The one member of a routed ask's params the turn reading reads.
+#[derive(Deserialize)]
+struct RoutedAskParams {
+    #[serde(rename = "turnId")]
+    turn_id: Option<String>,
+}
+
+/// The run an ask belongs to and the binding its permission ask is delivered on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CodexAskOwner {
+    /// The run.
+    pub(crate) run_id: RunId,
+    /// The binding the run's deliveries go on.
+    pub(crate) binding_id: RuntimeBindingId,
+}
+
+/// How one routed ask was attributed to a run: by its helper's child run or its named turn, by
+/// the session's sole active run when it named no usable turn, or refused when its named turn
+/// cannot be resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CodexRoutedAskAttribution {
+    /// The ask's own child run or turn named its run.
+    Attributed {
+        /// The run and binding.
+        owner: CodexAskOwner,
+    },
+    /// No usable turn was named; the session's sole active run, if one, takes it.
+    Unattributed {
+        /// The sole active run and its binding, or `None`.
+        owner: Option<CodexAskOwner>,
+    },
+    /// The named turn cannot be resolved, so the ask is refused.
+    Refused {
+        /// The refusal reason.
+        reason: String,
+    },
+}
+
 impl CodexRoutedMethod {
     /// The routed method `method` names, or `None` for a method the daemon answers `-32601`.
     pub(crate) fn from_method(method: &str) -> Option<Self> {
@@ -270,12 +386,6 @@ impl CodexRoutedMethod {
     }
 }
 
-// The ask's params as JSON for the composers that walk them; a held raw value is already JSON, so
-// `None` is only a value nested past the reader's depth, which the caller refuses.
-fn read_params_value(params: &RawValue) -> Option<Value> {
-    serde_json::from_str(&decode_inbound_json(params.get().as_bytes())).ok()
-}
-
 /// The JSON-RPC error object answering a server request outside the routed table: `-32601`, which
 /// no service reads as consent and which, unlike silence, never hangs the turn.
 pub(crate) fn compose_unrouted_request_error() -> Value {
@@ -298,91 +408,6 @@ pub(crate) fn compose_token_refresh_refusal() -> Value {
 /// so a report of an unhandled one tells a known method from one a newer build added.
 pub(crate) fn is_codex_server_request_method(method: &str) -> bool {
     SERVER_REQUEST_METHODS.contains(&method)
-}
-
-/// The daemon's answer to one routed ask.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum CodexServerRequestAnswer {
-    /// Allowed, kept for the rest of the conversation where `is_for_session`.
-    Allow {
-        /// Whether the allow holds for the rest of the conversation.
-        is_for_session: bool,
-        /// Data the daemon supplies, read by the methods whose answer carries it: a tool call's
-        /// `contentItems`, a granted permission profile under `permissions`, or an elicitation's
-        /// content.
-        payload: Option<Map<String, Value>>,
-    },
-    /// Refused, with the reason the methods that carry one send.
-    Refuse {
-        /// Why, in words.
-        reason: String,
-    },
-    /// A question answered with the questions card's answers, one per question in order.
-    Answered {
-        /// The answers.
-        answers: Vec<QuestionAnswer>,
-    },
-}
-
-/// What a responder did with one ask: answered it now, or held it for the person, who answers it
-/// later by its request id; a held ask stays pending at the service until then.
-pub(crate) enum CodexServerRequestDecision {
-    /// Answered now.
-    Answer(CodexServerRequestAnswer),
-    /// Held for the person.
-    Held {
-        /// Runs once the connection holds the ask, so an answer the daemon reaches at once finds
-        /// it held; a connection that closed first runs none.
-        on_held: Option<Box<dyn FnOnce() + Send>>,
-    },
-}
-
-/// One routed ask as the daemon's responder sees it.
-#[derive(Debug)]
-pub(crate) struct CodexInboundServerRequest {
-    /// The service's own request id, as its JSON, unique on one connection; a held ask is
-    /// answered under it.
-    pub(crate) request_id: String,
-    /// The routed method.
-    pub(crate) method: CodexRoutedMethod,
-    /// Who answers it.
-    pub(crate) ask_kind: CodexAskKind,
-    /// The ask's params as the service sent them, untrusted, `null` when it sent none.
-    pub(crate) params: Box<RawValue>,
-}
-
-/// The port the daemon binds to answer routed asks. With none bound every routed ask answers its
-/// own refusal.
-pub(crate) trait CodexServerRequestResponder: Send + Sync {
-    /// Answers or holds one ask; a failure leaves the ask undecided, so it is refused. Called on
-    /// the connection's reader in arrival order, so whatever it does before it returns happens
-    /// between the frames around the ask; the future it returns is awaited off the reader.
-    fn answer(
-        &self,
-        request: CodexInboundServerRequest,
-    ) -> BoxFuture<'static, Result<CodexServerRequestDecision, DriverError>>;
-}
-
-/// The turn a routed ask names. An over-long id is never resolved, since a cut prefix could match
-/// a shorter live turn, but is recorded cut, since no id would read as an ask that named none.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum CodexRoutedAskTurnId {
-    /// The ask named no turn.
-    Absent,
-    /// The id as sent, usable for a route lookup.
-    Resolvable(String),
-    /// An id past the bound, cut to it for a record.
-    Unresolvable {
-        /// The id cut to the bound.
-        recorded: String,
-    },
-}
-
-// The one member of a routed ask's params the turn reading reads.
-#[derive(Deserialize)]
-struct RoutedAskParams {
-    #[serde(rename = "turnId")]
-    turn_id: Option<String>,
 }
 
 /// Reads the turn a routed ask's untrusted `params` name, bounded here since the text reaches a
@@ -432,35 +457,10 @@ pub(crate) fn compose_routed_ask_refusal_reason(
     }
 }
 
-/// The run an ask belongs to and the binding its permission ask is delivered on.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CodexAskOwner {
-    /// The run.
-    pub(crate) run_id: RunId,
-    /// The binding the run's deliveries go on.
-    pub(crate) binding_id: RuntimeBindingId,
-}
-
-/// How one routed ask was attributed to a run: by its helper's child run or its named turn, by
-/// the session's sole active run when it named no usable turn, or refused when its named turn
-/// cannot be resolved.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum CodexRoutedAskAttribution {
-    /// The ask's own child run or turn named its run.
-    Attributed {
-        /// The run and binding.
-        owner: CodexAskOwner,
-    },
-    /// No usable turn was named; the session's sole active run, if one, takes it.
-    Unattributed {
-        /// The sole active run and its binding, or `None`.
-        owner: Option<CodexAskOwner>,
-    },
-    /// The named turn cannot be resolved, so the ask is refused.
-    Refused {
-        /// The refusal reason.
-        reason: String,
-    },
+// The ask's params as JSON for the composers that walk them; a held raw value is already JSON, so
+// `None` is only a value nested past the reader's depth, which the caller refuses.
+fn read_params_value(params: &RawValue) -> Option<Value> {
+    serde_json::from_str(&decode_inbound_json(params.get().as_bytes())).ok()
 }
 
 #[cfg(test)]

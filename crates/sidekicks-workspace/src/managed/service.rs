@@ -44,14 +44,6 @@ const MANAGED_WORKSPACES_FOLDER_NAME: &str = "workspaces";
 // `git init` writes a handful of files; a slow disk still finishes well inside this.
 const GIT_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The folder holding every chat's managed workspace under `home_folder`, one subfolder per
-/// session id.
-pub fn managed_workspaces_folder(home_folder: &Path) -> PathBuf {
-    home_folder
-        .join(DAEMON_DATA_FOLDER_NAME)
-        .join(MANAGED_WORKSPACES_FOLDER_NAME)
-}
-
 /// The sessions list, told of a chat whose document count moved, which no event carries.
 pub trait SessionListRefresh: Send + Sync {
     /// Names a session whose listed facts changed, once the write that changed them committed.
@@ -116,41 +108,12 @@ struct WriteWatch {
     reports: mpsc::Sender<ManagedWorkspaceReport>,
 }
 
-impl WriteWatch {
-    // Starts the watch, which walks for every write changed at or after `missed_since` once
-    // ready, keeping `whole_since` from that instant on.
-    fn start(
-        workspaces_folder: PathBuf,
-        reports: mpsc::Sender<ManagedWorkspaceReport>,
-        changed_folders: Arc<PendingSessions>,
-        missed_since: SystemTime,
-        whole_since: &Arc<Mutex<SystemTime>>,
-    ) -> Self {
-        *lock(whole_since) = missed_since;
-        let (watcher, failure) = ManagedWorkspaceWriteWatcher::start(
-            workspaces_folder,
-            reports.clone(),
-            changed_folders,
-            missed_since,
-            Arc::clone(whole_since),
-        );
-        Self {
-            watcher,
-            failure,
-            reports,
-        }
-    }
-
-    // The instant since which writes may be unreported once the watch has ended, its failure
-    // logged where it ended; `None` while it runs. A watch that ended without telling, its reader
-    // of writes gone or its task stopped, may have missed anything.
-    fn writes_missed_since(&mut self) -> Option<SystemTime> {
-        match self.failure.try_recv() {
-            Ok(missed_since) => Some(missed_since),
-            Err(TryRecvError::Closed) => Some(UNIX_EPOCH),
-            Err(TryRecvError::Empty) => self.watcher.has_finished().then_some(UNIX_EPOCH),
-        }
-    }
+/// The folder holding every chat's managed workspace under `home_folder`, one subfolder per
+/// session id.
+pub fn managed_workspaces_folder(home_folder: &Path) -> PathBuf {
+    home_folder
+        .join(DAEMON_DATA_FOLDER_NAME)
+        .join(MANAGED_WORKSPACES_FOLDER_NAME)
 }
 
 impl ManagedWorkspaceService {
@@ -360,6 +323,43 @@ impl ManagedWorkspaceService {
             self.repo_mounts.delete_managed(repo_mount_id).await?;
         }
         Ok(())
+    }
+}
+
+impl WriteWatch {
+    // Starts the watch, which walks for every write changed at or after `missed_since` once
+    // ready, keeping `whole_since` from that instant on.
+    fn start(
+        workspaces_folder: PathBuf,
+        reports: mpsc::Sender<ManagedWorkspaceReport>,
+        changed_folders: Arc<PendingSessions>,
+        missed_since: SystemTime,
+        whole_since: &Arc<Mutex<SystemTime>>,
+    ) -> Self {
+        *lock(whole_since) = missed_since;
+        let (watcher, failure) = ManagedWorkspaceWriteWatcher::start(
+            workspaces_folder,
+            reports.clone(),
+            changed_folders,
+            missed_since,
+            Arc::clone(whole_since),
+        );
+        Self {
+            watcher,
+            failure,
+            reports,
+        }
+    }
+
+    // The instant since which writes may be unreported once the watch has ended, its failure
+    // logged where it ended; `None` while it runs. A watch that ended without telling, its reader
+    // of writes gone or its task stopped, may have missed anything.
+    fn writes_missed_since(&mut self) -> Option<SystemTime> {
+        match self.failure.try_recv() {
+            Ok(missed_since) => Some(missed_since),
+            Err(TryRecvError::Closed) => Some(UNIX_EPOCH),
+            Err(TryRecvError::Empty) => self.watcher.has_finished().then_some(UNIX_EPOCH),
+        }
     }
 }
 

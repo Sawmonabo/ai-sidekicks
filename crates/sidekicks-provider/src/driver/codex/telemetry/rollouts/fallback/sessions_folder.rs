@@ -53,32 +53,6 @@ pub(super) fn find_rollouts(sessions: &Path, since_ms: u64) -> Vec<(PathBuf, u64
     found
 }
 
-// Each folder in `folder` named by a number, with its number.
-fn numbered_folders(folder: &Path) -> Vec<(i64, PathBuf)> {
-    read_entries(folder)
-        .into_iter()
-        .filter_map(|(name, path)| name.parse::<i64>().ok().map(|number| (number, path)))
-        .collect()
-}
-
-// Each `rollout-*.jsonl` file in `folder` modified at or after `since`, with its size.
-fn modified_rollouts(folder: &Path, since: SystemTime) -> Vec<(PathBuf, u64)> {
-    read_entries(folder)
-        .into_iter()
-        .filter(|(name, path)| {
-            name.starts_with("rollout-")
-                && path
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
-        })
-        .filter_map(|(_name, path)| {
-            let metadata = std::fs::metadata(&path).ok()?;
-            let modified = metadata.modified().ok()?;
-            (modified >= since).then_some((path, metadata.len()))
-        })
-        .collect()
-}
-
 // Whether `path` is the rollout file of `thread_id`, which Codex names
 // `rollout-<time>-<thread id>.jsonl`.
 pub(super) fn is_rollout_of(path: &Path, thread_id: &str) -> bool {
@@ -114,6 +88,32 @@ pub(super) fn find_thread_rollout(
                 Some((path, size))
             })
     })
+}
+
+// Each folder in `folder` named by a number, with its number.
+fn numbered_folders(folder: &Path) -> Vec<(i64, PathBuf)> {
+    read_entries(folder)
+        .into_iter()
+        .filter_map(|(name, path)| name.parse::<i64>().ok().map(|number| (number, path)))
+        .collect()
+}
+
+// Each `rollout-*.jsonl` file in `folder` modified at or after `since`, with its size.
+fn modified_rollouts(folder: &Path, since: SystemTime) -> Vec<(PathBuf, u64)> {
+    read_entries(folder)
+        .into_iter()
+        .filter(|(name, path)| {
+            name.starts_with("rollout-")
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
+        })
+        .filter_map(|(_name, path)| {
+            let metadata = std::fs::metadata(&path).ok()?;
+            let modified = metadata.modified().ok()?;
+            (modified >= since).then_some((path, metadata.len()))
+        })
+        .collect()
 }
 
 // Each entry of `folder` by its name; a folder that is absent reads empty, and one that cannot be

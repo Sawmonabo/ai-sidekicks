@@ -26,6 +26,9 @@ use crate::driver::codex::telemetry::exports::{CodexExportTag, CodexExports};
 use crate::pricing::receiver::TelemetryExportReader as _;
 use crate::usage_delta_accountant::UsageAxisCounts;
 
+/// The session's second turn, after [`TEST_TURN`] settles.
+pub(super) const SECOND_TURN: &str = "turn-2";
+
 /// A live session on a paused clock, its run open on its turns, its spend recorded through an
 /// open gate, [`TEST_TURN`] started and its service's launch registered with the drain running.
 pub(super) struct ExportingSession {
@@ -35,6 +38,116 @@ pub(super) struct ExportingSession {
     tag: CodexExportTag,
     // Whether the launch's one region read was answered.
     is_launch_region_answered: bool,
+}
+
+// A response whose export comes late, after the pass priced its line, counts once: the late export
+// is passed over by its sighting, and the export's other response counts. Killed by an export's
+// key composed apart from the line's (the late response counted twice, five rows).
+#[tokio::test]
+async fn a_late_export_s_response_read_first_from_the_file_counts_once() {
+    let mut session = ExportingSession::start(&[TEST_TURN]).await;
+    let at_ms = read_unix_time_ms();
+    let mut lines = first_turn_rollout(at_ms);
+    lines.push(rollout_record(at_ms, TEST_TURN, "response-late", 7, 1));
+    session.write_rollout(TEST_THREAD, at_ms, &lines);
+    session.state(&counts(1_000, 500));
+    answer_region_read(&mut session.live.scripted).await;
+    session.complete_turn();
+    session.answer_helper_listing().await;
+    assert_eq!(
+        session.usage.rows_once_decided(4).await,
+        [
+            (Some(1_000), Some(500)),
+            (Some(2), Some(0)),
+            (Some(7), Some(1))
+        ]
+    );
+
+    // Logged before its line was written; the later record is of a response no line states yet.
+    session
+        .export_records(vec![
+            stamped_record(TEST_THREAD, &counts(7, 1), at_ms - 5),
+            stamped_record(TEST_THREAD, &counts(4, 4), at_ms + 10),
+        ])
+        .await;
+
+    let mut rows = session.usage.rows_once_decided(6).await;
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        [
+            (Some(2), Some(0)),
+            (Some(4), Some(4)),
+            (Some(7), Some(1)),
+            (Some(1_000), Some(500)),
+        ]
+    );
+}
+
+// After the export returns, the session's file is read on at each export until the turn live at
+// the returning export's newest record ends: a response whose export was lost, its line written
+// after the last pass, counts once from the file at the next export, and each exported response
+// counts once. Killed by letting the file go as the export returns (the lost response counted
+// nowhere, four rows) and by the returned export's response priced from the file too (six rows).
+#[tokio::test]
+async fn a_lost_response_written_after_the_export_returns_counts_once_from_the_file() {
+    let mut session = ExportingSession::start(&[TEST_TURN]).await;
+    let at_ms = read_unix_time_ms();
+    let rollout = session.write_rollout(TEST_THREAD, at_ms, &first_turn_rollout(at_ms));
+    session.state(&counts(1_000, 500));
+    answer_region_read(&mut session.live.scripted).await;
+    session.complete_turn();
+    session.answer_helper_listing().await;
+    assert_eq!(
+        session.usage.rows_once_decided(3).await,
+        [(Some(1_000), Some(500)), (Some(2), Some(0))]
+    );
+
+    let returned_at_ms = at_ms + 1_000;
+    ExportingSession::append_rollout(
+        &rollout,
+        &[
+            turn_context(returned_at_ms, SECOND_TURN),
+            turn_event(returned_at_ms, "task_started", SECOND_TURN),
+            rollout_record(returned_at_ms + 5, SECOND_TURN, "response-returned", 7, 1),
+        ],
+    );
+    session
+        .export_records(vec![stamped_record(
+            TEST_THREAD,
+            &counts(7, 1),
+            returned_at_ms,
+        )])
+        .await;
+    assert_eq!(session.usage.rows_once_decided(5).await.len(), 3);
+
+    ExportingSession::append_rollout(
+        &rollout,
+        &[
+            rollout_record(returned_at_ms + 60, SECOND_TURN, "response-lost", 9, 3),
+            turn_event(returned_at_ms + 70, "task_complete", SECOND_TURN),
+        ],
+    );
+    session
+        .export_records(vec![stamped_record(
+            TEST_THREAD,
+            &counts(4, 4),
+            returned_at_ms + 100,
+        )])
+        .await;
+
+    let mut rows = session.usage.rows_once_decided(7).await;
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        [
+            (Some(2), Some(0)),
+            (Some(4), Some(4)),
+            (Some(7), Some(1)),
+            (Some(9), Some(3)),
+            (Some(1_000), Some(500)),
+        ]
+    );
 }
 
 impl ExportingSession {
@@ -237,53 +350,6 @@ fn first_turn_rollout(at_ms: u64) -> Vec<String> {
     ]
 }
 
-/// The session's second turn, after [`TEST_TURN`] settles.
-pub(super) const SECOND_TURN: &str = "turn-2";
-
-// A response whose export comes late, after the pass priced its line, counts once: the late export
-// is passed over by its sighting, and the export's other response counts. Killed by an export's
-// key composed apart from the line's (the late response counted twice, five rows).
-#[tokio::test]
-async fn a_late_export_s_response_read_first_from_the_file_counts_once() {
-    let mut session = ExportingSession::start(&[TEST_TURN]).await;
-    let at_ms = read_unix_time_ms();
-    let mut lines = first_turn_rollout(at_ms);
-    lines.push(rollout_record(at_ms, TEST_TURN, "response-late", 7, 1));
-    session.write_rollout(TEST_THREAD, at_ms, &lines);
-    session.state(&counts(1_000, 500));
-    answer_region_read(&mut session.live.scripted).await;
-    session.complete_turn();
-    session.answer_helper_listing().await;
-    assert_eq!(
-        session.usage.rows_once_decided(4).await,
-        [
-            (Some(1_000), Some(500)),
-            (Some(2), Some(0)),
-            (Some(7), Some(1))
-        ]
-    );
-
-    // Logged before its line was written; the later record is of a response no line states yet.
-    session
-        .export_records(vec![
-            stamped_record(TEST_THREAD, &counts(7, 1), at_ms - 5),
-            stamped_record(TEST_THREAD, &counts(4, 4), at_ms + 10),
-        ])
-        .await;
-
-    let mut rows = session.usage.rows_once_decided(6).await;
-    rows.sort_unstable();
-    assert_eq!(
-        rows,
-        [
-            (Some(2), Some(0)),
-            (Some(4), Some(4)),
-            (Some(7), Some(1)),
-            (Some(1_000), Some(500)),
-        ]
-    );
-}
-
 // A turn event of `kind` on `turn_id` in a rollout file, stamped at `at_ms`.
 fn turn_event(at_ms: u64, kind: &str, turn_id: &str) -> String {
     rollout_line(
@@ -291,70 +357,4 @@ fn turn_event(at_ms: u64, kind: &str, turn_id: &str) -> String {
         "event_msg",
         &json!({"type": kind, "turn_id": turn_id}),
     )
-}
-
-// After the export returns, the session's file is read on at each export until the turn live at
-// the returning export's newest record ends: a response whose export was lost, its line written
-// after the last pass, counts once from the file at the next export, and each exported response
-// counts once. Killed by letting the file go as the export returns (the lost response counted
-// nowhere, four rows) and by the returned export's response priced from the file too (six rows).
-#[tokio::test]
-async fn a_lost_response_written_after_the_export_returns_counts_once_from_the_file() {
-    let mut session = ExportingSession::start(&[TEST_TURN]).await;
-    let at_ms = read_unix_time_ms();
-    let rollout = session.write_rollout(TEST_THREAD, at_ms, &first_turn_rollout(at_ms));
-    session.state(&counts(1_000, 500));
-    answer_region_read(&mut session.live.scripted).await;
-    session.complete_turn();
-    session.answer_helper_listing().await;
-    assert_eq!(
-        session.usage.rows_once_decided(3).await,
-        [(Some(1_000), Some(500)), (Some(2), Some(0))]
-    );
-
-    let returned_at_ms = at_ms + 1_000;
-    ExportingSession::append_rollout(
-        &rollout,
-        &[
-            turn_context(returned_at_ms, SECOND_TURN),
-            turn_event(returned_at_ms, "task_started", SECOND_TURN),
-            rollout_record(returned_at_ms + 5, SECOND_TURN, "response-returned", 7, 1),
-        ],
-    );
-    session
-        .export_records(vec![stamped_record(
-            TEST_THREAD,
-            &counts(7, 1),
-            returned_at_ms,
-        )])
-        .await;
-    assert_eq!(session.usage.rows_once_decided(5).await.len(), 3);
-
-    ExportingSession::append_rollout(
-        &rollout,
-        &[
-            rollout_record(returned_at_ms + 60, SECOND_TURN, "response-lost", 9, 3),
-            turn_event(returned_at_ms + 70, "task_complete", SECOND_TURN),
-        ],
-    );
-    session
-        .export_records(vec![stamped_record(
-            TEST_THREAD,
-            &counts(4, 4),
-            returned_at_ms + 100,
-        )])
-        .await;
-
-    let mut rows = session.usage.rows_once_decided(7).await;
-    rows.sort_unstable();
-    assert_eq!(
-        rows,
-        [
-            (Some(2), Some(0)),
-            (Some(4), Some(4)),
-            (Some(7), Some(1)),
-            (Some(9), Some(3)),
-            (Some(1_000), Some(500)),
-        ]
-    );
 }

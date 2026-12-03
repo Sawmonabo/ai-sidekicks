@@ -13,46 +13,6 @@ use crate::client::test_server::{
     Reply, method_not_found, text_result, tracker_digest, v1_status_reply,
 };
 
-/// The sweep over `fixture`'s client, dispatch and database.
-fn sweep(fixture: &Fixture) -> McpRestartSweep {
-    McpRestartSweep::new(
-        Arc::clone(&fixture.client),
-        Arc::clone(&fixture.dispatch),
-        Arc::new(DatabaseReadPool::new(
-            fixture.database.path(),
-            MCP_RESTART_SWEEP_STATEMENT_CAPACITY,
-        )),
-    )
-}
-
-/// The one receipt, once its end is written by the sweep's resume, which runs on the client's
-/// tracker after `start` returns.
-async fn ended_receipt(fixture: &Fixture) -> StoredReceipt {
-    let ended = async {
-        loop {
-            let [receipt] = <[_; 1]>::try_from(fixture.receipts()).expect("one receipt");
-            if receipt.is_completed {
-                return receipt;
-            }
-            // Short steps of the paused clock, so no resume's own timer comes due while the
-            // writer's thread writes.
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    timeout(Duration::from_mins(10), ended)
-        .await
-        .expect("the receipt's end is written")
-}
-
-/// The task server's endpoint: the tracker at its address, or a stdio server.
-fn endpoint(is_at_address: bool) -> McpServerEndpoint {
-    if is_at_address {
-        McpServerEndpoint::at_address(&tracker_digest())
-    } else {
-        McpServerEndpoint::stdio()
-    }
-}
-
 // Mutations: resume a `Damaged` receipt (the server is polled); pass a live token under `Stopped`
 // (it waits for a connection); stand a `Missing` receipt on an open standing connection (it
 // waits).
@@ -188,4 +148,44 @@ async fn a_swept_task_resolves_once_over_two_sweeps() {
     );
     let [stored] = <[_; 1]>::try_from(fixture.receipts()).expect("one receipt");
     assert_eq!(stored, first);
+}
+
+/// The sweep over `fixture`'s client, dispatch and database.
+fn sweep(fixture: &Fixture) -> McpRestartSweep {
+    McpRestartSweep::new(
+        Arc::clone(&fixture.client),
+        Arc::clone(&fixture.dispatch),
+        Arc::new(DatabaseReadPool::new(
+            fixture.database.path(),
+            MCP_RESTART_SWEEP_STATEMENT_CAPACITY,
+        )),
+    )
+}
+
+/// The one receipt, once its end is written by the sweep's resume, which runs on the client's
+/// tracker after `start` returns.
+async fn ended_receipt(fixture: &Fixture) -> StoredReceipt {
+    let ended = async {
+        loop {
+            let [receipt] = <[_; 1]>::try_from(fixture.receipts()).expect("one receipt");
+            if receipt.is_completed {
+                return receipt;
+            }
+            // Short steps of the paused clock, so no resume's own timer comes due while the
+            // writer's thread writes.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_mins(10), ended)
+        .await
+        .expect("the receipt's end is written")
+}
+
+/// The task server's endpoint: the tracker at its address, or a stdio server.
+fn endpoint(is_at_address: bool) -> McpServerEndpoint {
+    if is_at_address {
+        McpServerEndpoint::at_address(&tracker_digest())
+    } else {
+        McpServerEndpoint::stdio()
+    }
 }

@@ -75,6 +75,8 @@ use crate::validation::{
 
 use self::tool_claims::{ClaimedVersion, claimed_version};
 
+mod tool_claims;
+
 /// The media type a folder's manifest records.
 const FOLDER_MEDIA_TYPE: &str = "inode/directory";
 
@@ -164,6 +166,33 @@ pub struct ChatFileVersions {
     /// Held per path while its next version is written, so its numbers follow its writes.
     path_lock: KeyedLock<WorkspacePath>,
     watermark: Arc<dyn ManagedWritesWatermark>,
+}
+
+/// A claim ready to check against the disk, its patch's base found in the store.
+enum ResolvedClaim {
+    /// The file's whole text after the call.
+    Text(String),
+    /// A unified diff over the stored bytes at `base_file`.
+    Patch {
+        base_file: PathBuf,
+        unified_diff: String,
+    },
+}
+
+/// A spooled copy of one write, with its length.
+struct SpooledFile {
+    payload: SpooledPayload,
+    spool_path: PathBuf,
+    content_hash: ContentHash,
+    size_bytes: SafeInt<0>,
+}
+
+/// What a copy into the spool counted as it went.
+struct SpoolCopy {
+    content_hash: ContentHash,
+    leading_bytes: Vec<u8>,
+    is_utf8: bool,
+    size_bytes: SafeInt<0>,
 }
 
 impl ChatFileVersions {
@@ -694,17 +723,6 @@ impl FileToolWritePort for ChatFileVersions {
     }
 }
 
-/// A claim ready to check against the disk, its patch's base found in the store.
-enum ResolvedClaim {
-    /// The file's whole text after the call.
-    Text(String),
-    /// A unified diff over the stored bytes at `base_file`.
-    Patch {
-        base_file: PathBuf,
-        unified_diff: String,
-    },
-}
-
 impl ResolvedClaim {
     /// The version this claim keeps of the file at `file_path`, as [`claimed_version`] finds it
     /// with `is_explained`; nothing from a patch that does not apply to its base, or a base that is
@@ -731,22 +749,6 @@ impl ResolvedClaim {
         };
         claimed_version(&text, file_path, is_explained)
     }
-}
-
-/// A spooled copy of one write, with its length.
-struct SpooledFile {
-    payload: SpooledPayload,
-    spool_path: PathBuf,
-    content_hash: ContentHash,
-    size_bytes: SafeInt<0>,
-}
-
-/// What a copy into the spool counted as it went.
-struct SpoolCopy {
-    content_hash: ContentHash,
-    leading_bytes: Vec<u8>,
-    is_utf8: bool,
-    size_bytes: SafeInt<0>,
 }
 
 // Copies `source` into a new private file at `spool_path`, hashing it, keeping its leading bytes
@@ -786,8 +788,6 @@ async fn remove_unneeded_spool(spool_path: PathBuf) -> Result<(), ArtifactError>
 fn workspace_path_text(relative_path: &Path) -> Option<ComposedText> {
     ComposedText::new(relative_path.to_string_lossy().into_owned())
 }
-
-mod tool_claims;
 
 #[cfg(test)]
 mod tests;

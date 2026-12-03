@@ -59,53 +59,6 @@ pub(crate) enum MessageEncodeError {
     Framing(#[from] FramingError),
 }
 
-/// `message` and its attachments as one frame-codec message; fails past a cap.
-pub(crate) fn encode_message(
-    message: &JsonRpcMessage,
-    attachments: Vec<Bytes>,
-) -> Result<Bytes, MessageEncodeError> {
-    let json = Bytes::from(message.to_vec()?);
-    Ok(MessageBody { json, attachments }.encode()?)
-}
-
-/// The response carrying `value` under `id`; fails past a cap.
-pub(crate) fn encode_response(
-    id: JsonRpcId,
-    value: EncodedValue,
-) -> Result<Bytes, MessageEncodeError> {
-    let result = RawValue::from_string(String::from_utf8(value.json)?)?;
-    encode_message(&JsonRpcMessage::Response { id, result }, value.attachments)
-}
-
-/// One `$/subscription/notify` carrying `value` under `subscription_id`; its attachments follow
-/// unchanged, since the wrapper adds no placeholder.
-fn encode_notify(
-    subscription_id: SubscriptionId,
-    value: EncodedValue,
-) -> Result<Bytes, MessageEncodeError> {
-    let value_json = RawValue::from_string(String::from_utf8(value.json)?)?;
-    let params = to_raw_value(&SubscriptionNotifyParams {
-        subscription_id,
-        value: &*value_json,
-    })?;
-    // The handler's copy goes before the message's is written.
-    drop(value_json);
-    let notify = JsonRpcMessage::Notification {
-        method: SUBSCRIPTION_NOTIFY_METHOD.to_owned(),
-        params: Some(params),
-    };
-    encode_message(&notify, value.attachments)
-}
-
-/// The `$/subscription/end` that closes a subscription's lane.
-fn encode_end(end: &SubscriptionEndParams) -> Result<Bytes, MessageEncodeError> {
-    let notification = JsonRpcMessage::Notification {
-        method: SUBSCRIPTION_END_METHOD.to_owned(),
-        params: Some(to_raw_value(end)?),
-    };
-    encode_message(&notification, Vec::new())
-}
-
 /// What happens once a message's last piece is written.
 enum AfterWritten {
     /// Nothing.
@@ -114,20 +67,6 @@ enum AfterWritten {
     Acknowledged(oneshot::Sender<()>),
     /// The subscription's lane closed: dropping it answers a cancel waiting on the close.
     LaneClosed(Subscription),
-}
-
-impl AfterWritten {
-    fn release(self) {
-        match self {
-            Self::Nothing => {}
-            Self::Acknowledged(sender) => {
-                if sender.send(()).is_err() {
-                    tracing::debug!("A subscription closed before its acknowledgment was written");
-                }
-            }
-            Self::LaneClosed(subscription) => drop(subscription),
-        }
-    }
 }
 
 /// One message waiting on its lane, cut into pieces from its front.
@@ -205,211 +144,6 @@ struct OutboxState {
     is_closed: bool,
 }
 
-impl OutboxState {
-    /// The credit `lane` may still spend; a lane not yet numbered has its first credit.
-    fn credit_of(&self, lane: &SubscriptionLane) -> u32 {
-        lane.number
-            .map_or(INITIAL_LANE_CREDIT, |number| self.lanes.available(number))
-    }
-
-    /// Puts `key` in the turn order when its lane holds a message and has credit.
-    fn queue_if_sendable(&mut self, key: LaneKey) {
-        let Some(lane) = self.subscription_lanes.get(&key) else {
-            return;
-        };
-        let is_sendable = !lane.is_queued && !lane.messages.is_empty() && self.credit_of(lane) > 0;
-        if is_sendable {
-            if let Some(lane) = self.subscription_lanes.get_mut(&key) {
-                lane.is_queued = true;
-            }
-            self.sendable.push_back(key);
-        }
-    }
-
-    fn next_piece(&mut self) -> Result<NextPiece, LanesExhausted> {
-        let piece = if let Some(piece) = self.next_control_frame() {
-            Some(piece)
-        } else {
-            let is_control_lane_ready =
-                !self.control_lane.is_empty() && self.lanes.available(LaneId::CONTROL) > 0;
-            let waiting = usize::from(is_control_lane_ready) + self.sendable.len();
-            let piece_limit = if waiting > 1 {
-                CONTENDED_PIECE_BYTES
-            } else {
-                MAX_CHUNK_BYTES
-            };
-            // Lane 0 takes the first piece of each round, then each waiting lane one piece.
-            if is_control_lane_ready && self.round_left == 0 {
-                self.round_left = self.sendable.len();
-                Some(self.cut_control_lane(piece_limit))
-            } else if let Some(key) = self.sendable.pop_front() {
-                self.round_left = self.round_left.saturating_sub(1);
-                Some(self.cut_subscription_lane(key, piece_limit)?)
-            } else if is_control_lane_ready {
-                Some(self.cut_control_lane(piece_limit))
-            } else {
-                None
-            }
-        };
-        Ok(match piece {
-            Some(piece) => {
-                self.is_writing = true;
-                self.pieces_cut += 1;
-                NextPiece::Piece(piece)
-            }
-            None if self.is_closed && self.control_lane.is_empty() => NextPiece::Done,
-            None => NextPiece::Idle,
-        })
-    }
-
-    /// A CREDIT frame owed to the client, else an ABORT.
-    fn next_control_frame(&mut self) -> Option<Piece> {
-        if let Some((&lane, &granted)) = self.credits.iter().next() {
-            self.credits.remove(&lane);
-            return Some(Piece {
-                frame: Frame::Credit { lane, granted },
-                permit: None,
-                after_written: AfterWritten::Nothing,
-            });
-        }
-        self.aborts.pop_front().map(|(lane, subscription)| Piece {
-            frame: Frame::Abort {
-                lane,
-                closes_lane: true,
-            },
-            permit: None,
-            after_written: AfterWritten::LaneClosed(subscription),
-        })
-    }
-
-    fn cut_control_lane(&mut self, piece_limit: u32) -> Piece {
-        let message = self
-            .control_lane
-            .front_mut()
-            .expect("lane 0 holds a message when it is ready");
-        let frame = cut_piece(message, LaneId::CONTROL, piece_limit, &mut self.lanes);
-        if !is_last_piece(&frame) {
-            return Piece {
-                frame,
-                permit: None,
-                after_written: AfterWritten::Nothing,
-            };
-        }
-        let message = self
-            .control_lane
-            .pop_front()
-            .expect("lane 0 holds the message just cut");
-        Piece {
-            frame,
-            permit: message.permit,
-            after_written: message.after_written,
-        }
-    }
-
-    fn cut_subscription_lane(
-        &mut self,
-        key: LaneKey,
-        piece_limit: u32,
-    ) -> Result<Piece, LanesExhausted> {
-        let lane = self
-            .subscription_lanes
-            .get_mut(&key)
-            .expect("a lane in the turn order is open");
-        lane.is_queued = false;
-        // A lane takes its number as its first frame is cut, so first frames leave in number order.
-        let number = if let Some(number) = lane.number {
-            number
-        } else {
-            let number = self.lanes.open()?;
-            self.numbered.insert(number, key);
-            lane.number = Some(number);
-            number
-        };
-        let message = lane
-            .messages
-            .front_mut()
-            .expect("a lane in the turn order holds a message");
-        let frame = cut_piece(message, number, piece_limit, &mut self.lanes);
-        let piece = if is_last_piece(&frame) {
-            let message = lane
-                .messages
-                .pop_front()
-                .expect("the lane holds the message just cut");
-            if lane.messages.is_empty() {
-                lane.wake.notify_waiters();
-            }
-            if message.closes_lane {
-                self.subscription_lanes.remove(&key);
-                self.numbered.remove(&number);
-                self.lanes.close(number);
-            }
-            Piece {
-                frame,
-                permit: message.permit,
-                after_written: message.after_written,
-            }
-        } else {
-            Piece {
-                frame,
-                permit: None,
-                after_written: AfterWritten::Nothing,
-            }
-        };
-        self.queue_if_sendable(key);
-        Ok(piece)
-    }
-
-    fn readiness(&self, key: LaneKey, written_before: Option<u64>) -> Readiness {
-        if self.is_closed {
-            return Readiness::Closed;
-        }
-        let Some(lane) = self.subscription_lanes.get(&key) else {
-            return Readiness::Closed;
-        };
-        if self.credit_of(lane) == 0 || !lane.messages.is_empty() {
-            return Readiness::AwaitLane;
-        }
-        let has_room =
-            !self.is_writing || written_before.is_some_and(|written| self.pieces_written > written);
-        if has_room {
-            Readiness::Ready
-        } else {
-            Readiness::AwaitPiece(self.pieces_written)
-        }
-    }
-}
-
-/// Cuts the next piece of `message` on `lane`: at most `piece_limit` bytes and the lane's credit,
-/// which it spends.
-fn cut_piece(
-    message: &mut OutgoingMessage,
-    lane: LaneId,
-    piece_limit: u32,
-    lanes: &mut OutgoingLanes,
-) -> Frame {
-    let limit = usize::try_from(piece_limit.min(lanes.available(lane)))
-        .expect("a piece's size fits a usize");
-    let body = message
-        .remaining
-        .split_to(limit.min(message.remaining.len()));
-    let is_spent = lanes.spend(
-        lane,
-        u32::try_from(body.len()).expect("a piece's size fits a u32"),
-    );
-    debug_assert!(is_spent, "a piece is cut within its lane's credit");
-    let is_end = message.remaining.is_empty();
-    Frame::Data {
-        lane,
-        is_end,
-        closes_lane: is_end && message.closes_lane,
-        body,
-    }
-}
-
-fn is_last_piece(frame: &Frame) -> bool {
-    matches!(frame, Frame::Data { is_end: true, .. })
-}
-
 /// A connection's outgoing side, shared by its reader, its calls, its subscriptions and the writer
 /// task.
 pub(crate) struct Outbox {
@@ -418,6 +152,144 @@ pub(crate) struct Outbox {
     writer_wake: Notify,
     /// Wakes the gates waiting for the piece being written.
     piece_written: Notify,
+}
+
+/// What an outbox holds at one moment.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct HeldMessages {
+    /// Pieces cut and not yet written.
+    pub(crate) pieces_in_hand: u64,
+    /// Lane 0's messages not yet wholly cut.
+    pub(crate) control_lane: usize,
+    /// The most messages one subscription lane holds.
+    pub(crate) largest_subscription_lane: usize,
+}
+
+/// One subscription's send gate: open while its lane has credit, holds no message and the writer
+/// has room; it fails once the connection closed.
+pub(crate) struct LaneGate {
+    outbox: Arc<Outbox>,
+    key: LaneKey,
+    wake: Arc<Notify>,
+}
+
+/// Writes the outbox's pieces until it closes and lane 0 is written, then shuts the stream's write
+/// side. A failed write closes the connection as a transport error.
+pub(crate) async fn write_pieces<W>(
+    outbox: Arc<Outbox>,
+    mut frames: FramedWrite<W, FrameCodec>,
+    close: Arc<ConnectionClose>,
+) where
+    W: AsyncWrite + Unpin,
+{
+    loop {
+        let wake = outbox.writer_wake.notified();
+        match outbox.next_piece() {
+            Ok(NextPiece::Piece(piece)) => {
+                let Piece {
+                    frame,
+                    permit,
+                    after_written,
+                } = piece;
+                // The slot frees as the reply's last piece is cut.
+                drop(permit);
+                if let Err(error) = frames.send(frame).await {
+                    close.fail(SupervisionDisconnectReason::TransportError, &error);
+                    return;
+                }
+                outbox.finish_piece();
+                after_written.release();
+            }
+            Ok(NextPiece::Idle) => wake.await,
+            Ok(NextPiece::Done) => {
+                if let Err(error) = SinkExt::<Frame>::close(&mut frames).await {
+                    close.fail(SupervisionDisconnectReason::TransportError, &error);
+                }
+                return;
+            }
+            Err(exhausted) => {
+                close.fail(SupervisionDisconnectReason::ServerClose, &exhausted);
+                return;
+            }
+        }
+    }
+}
+
+/// Drives one subscription once its acknowledgment is written: each frame its gate lets through
+/// goes onto its lane, the end with CLOSE; a canceled subscription's lane is aborted. A message
+/// past its cap closes the connection.
+pub(crate) async fn drive_subscription(
+    outbox: Arc<Outbox>,
+    close: Arc<ConnectionClose>,
+    key: LaneKey,
+    mut subscription: Subscription,
+    acknowledged: oneshot::Receiver<()>,
+) {
+    if acknowledged.await.is_err() {
+        return;
+    }
+    let Some(gate) = outbox.gate(key) else {
+        return;
+    };
+    loop {
+        match subscription.next_frame(&gate).await {
+            Some(SubscriptionFrame::Notify(value)) => {
+                match encode_notify(*subscription.subscription_id(), value) {
+                    Ok(message) => outbox.push_subscription_lane(
+                        key,
+                        OutgoingMessage {
+                            remaining: message,
+                            closes_lane: false,
+                            permit: None,
+                            after_written: AfterWritten::Nothing,
+                        },
+                    ),
+                    Err(error) => {
+                        close.fail(SupervisionDisconnectReason::ServerClose, &error);
+                        return;
+                    }
+                }
+            }
+            Some(SubscriptionFrame::End(end)) => {
+                match encode_end(&end) {
+                    Ok(message) => outbox.push_subscription_lane(
+                        key,
+                        OutgoingMessage {
+                            remaining: message,
+                            closes_lane: true,
+                            permit: None,
+                            after_written: AfterWritten::LaneClosed(subscription),
+                        },
+                    ),
+                    Err(error) => close.fail(SupervisionDisconnectReason::ServerClose, &error),
+                }
+                return;
+            }
+            None => {
+                outbox.abort_lane(key, subscription);
+                return;
+            }
+        }
+    }
+}
+
+/// `message` and its attachments as one frame-codec message; fails past a cap.
+pub(crate) fn encode_message(
+    message: &JsonRpcMessage,
+    attachments: Vec<Bytes>,
+) -> Result<Bytes, MessageEncodeError> {
+    let json = Bytes::from(message.to_vec()?);
+    Ok(MessageBody { json, attachments }.encode()?)
+}
+
+/// The response carrying `value` under `id`; fails past a cap.
+pub(crate) fn encode_response(
+    id: JsonRpcId,
+    value: EncodedValue,
+) -> Result<Bytes, MessageEncodeError> {
+    let result = RawValue::from_string(String::from_utf8(value.json)?)?;
+    encode_message(&JsonRpcMessage::Response { id, result }, value.attachments)
 }
 
 impl Outbox {
@@ -636,26 +508,6 @@ impl Outbox {
     }
 }
 
-/// What an outbox holds at one moment.
-#[cfg(test)]
-#[derive(Debug)]
-pub(crate) struct HeldMessages {
-    /// Pieces cut and not yet written.
-    pub(crate) pieces_in_hand: u64,
-    /// Lane 0's messages not yet wholly cut.
-    pub(crate) control_lane: usize,
-    /// The most messages one subscription lane holds.
-    pub(crate) largest_subscription_lane: usize,
-}
-
-/// One subscription's send gate: open while its lane has credit, holds no message and the writer
-/// has room; it fails once the connection closed.
-pub(crate) struct LaneGate {
-    outbox: Arc<Outbox>,
-    key: LaneKey,
-    wake: Arc<Notify>,
-}
-
 impl LaneGate {
     async fn wait_ready(&self) -> Result<(), SubscriptionClosed> {
         // The pieces written when the lane was last seen ready with a piece being written: a later
@@ -693,102 +545,250 @@ impl SendGate for LaneGate {
     }
 }
 
-/// Drives one subscription once its acknowledgment is written: each frame its gate lets through
-/// goes onto its lane, the end with CLOSE; a canceled subscription's lane is aborted. A message
-/// past its cap closes the connection.
-pub(crate) async fn drive_subscription(
-    outbox: Arc<Outbox>,
-    close: Arc<ConnectionClose>,
-    key: LaneKey,
-    mut subscription: Subscription,
-    acknowledged: oneshot::Receiver<()>,
-) {
-    if acknowledged.await.is_err() {
-        return;
-    }
-    let Some(gate) = outbox.gate(key) else {
-        return;
-    };
-    loop {
-        match subscription.next_frame(&gate).await {
-            Some(SubscriptionFrame::Notify(value)) => {
-                match encode_notify(*subscription.subscription_id(), value) {
-                    Ok(message) => outbox.push_subscription_lane(
-                        key,
-                        OutgoingMessage {
-                            remaining: message,
-                            closes_lane: false,
-                            permit: None,
-                            after_written: AfterWritten::Nothing,
-                        },
-                    ),
-                    Err(error) => {
-                        close.fail(SupervisionDisconnectReason::ServerClose, &error);
-                        return;
-                    }
+impl AfterWritten {
+    fn release(self) {
+        match self {
+            Self::Nothing => {}
+            Self::Acknowledged(sender) => {
+                if sender.send(()).is_err() {
+                    tracing::debug!("A subscription closed before its acknowledgment was written");
                 }
             }
-            Some(SubscriptionFrame::End(end)) => {
-                match encode_end(&end) {
-                    Ok(message) => outbox.push_subscription_lane(
-                        key,
-                        OutgoingMessage {
-                            remaining: message,
-                            closes_lane: true,
-                            permit: None,
-                            after_written: AfterWritten::LaneClosed(subscription),
-                        },
-                    ),
-                    Err(error) => close.fail(SupervisionDisconnectReason::ServerClose, &error),
-                }
-                return;
-            }
-            None => {
-                outbox.abort_lane(key, subscription);
-                return;
-            }
+            Self::LaneClosed(subscription) => drop(subscription),
         }
     }
 }
 
-/// Writes the outbox's pieces until it closes and lane 0 is written, then shuts the stream's write
-/// side. A failed write closes the connection as a transport error.
-pub(crate) async fn write_pieces<W>(
-    outbox: Arc<Outbox>,
-    mut frames: FramedWrite<W, FrameCodec>,
-    close: Arc<ConnectionClose>,
-) where
-    W: AsyncWrite + Unpin,
-{
-    loop {
-        let wake = outbox.writer_wake.notified();
-        match outbox.next_piece() {
-            Ok(NextPiece::Piece(piece)) => {
-                let Piece {
-                    frame,
-                    permit,
-                    after_written,
-                } = piece;
-                // The slot frees as the reply's last piece is cut.
-                drop(permit);
-                if let Err(error) = frames.send(frame).await {
-                    close.fail(SupervisionDisconnectReason::TransportError, &error);
-                    return;
-                }
-                outbox.finish_piece();
-                after_written.release();
+impl OutboxState {
+    /// The credit `lane` may still spend; a lane not yet numbered has its first credit.
+    fn credit_of(&self, lane: &SubscriptionLane) -> u32 {
+        lane.number
+            .map_or(INITIAL_LANE_CREDIT, |number| self.lanes.available(number))
+    }
+
+    /// Puts `key` in the turn order when its lane holds a message and has credit.
+    fn queue_if_sendable(&mut self, key: LaneKey) {
+        let Some(lane) = self.subscription_lanes.get(&key) else {
+            return;
+        };
+        let is_sendable = !lane.is_queued && !lane.messages.is_empty() && self.credit_of(lane) > 0;
+        if is_sendable {
+            if let Some(lane) = self.subscription_lanes.get_mut(&key) {
+                lane.is_queued = true;
             }
-            Ok(NextPiece::Idle) => wake.await,
-            Ok(NextPiece::Done) => {
-                if let Err(error) = SinkExt::<Frame>::close(&mut frames).await {
-                    close.fail(SupervisionDisconnectReason::TransportError, &error);
-                }
-                return;
-            }
-            Err(exhausted) => {
-                close.fail(SupervisionDisconnectReason::ServerClose, &exhausted);
-                return;
-            }
+            self.sendable.push_back(key);
         }
     }
+
+    fn next_piece(&mut self) -> Result<NextPiece, LanesExhausted> {
+        let piece = if let Some(piece) = self.next_control_frame() {
+            Some(piece)
+        } else {
+            let is_control_lane_ready =
+                !self.control_lane.is_empty() && self.lanes.available(LaneId::CONTROL) > 0;
+            let waiting = usize::from(is_control_lane_ready) + self.sendable.len();
+            let piece_limit = if waiting > 1 {
+                CONTENDED_PIECE_BYTES
+            } else {
+                MAX_CHUNK_BYTES
+            };
+            // Lane 0 takes the first piece of each round, then each waiting lane one piece.
+            if is_control_lane_ready && self.round_left == 0 {
+                self.round_left = self.sendable.len();
+                Some(self.cut_control_lane(piece_limit))
+            } else if let Some(key) = self.sendable.pop_front() {
+                self.round_left = self.round_left.saturating_sub(1);
+                Some(self.cut_subscription_lane(key, piece_limit)?)
+            } else if is_control_lane_ready {
+                Some(self.cut_control_lane(piece_limit))
+            } else {
+                None
+            }
+        };
+        Ok(match piece {
+            Some(piece) => {
+                self.is_writing = true;
+                self.pieces_cut += 1;
+                NextPiece::Piece(piece)
+            }
+            None if self.is_closed && self.control_lane.is_empty() => NextPiece::Done,
+            None => NextPiece::Idle,
+        })
+    }
+
+    /// A CREDIT frame owed to the client, else an ABORT.
+    fn next_control_frame(&mut self) -> Option<Piece> {
+        if let Some((&lane, &granted)) = self.credits.iter().next() {
+            self.credits.remove(&lane);
+            return Some(Piece {
+                frame: Frame::Credit { lane, granted },
+                permit: None,
+                after_written: AfterWritten::Nothing,
+            });
+        }
+        self.aborts.pop_front().map(|(lane, subscription)| Piece {
+            frame: Frame::Abort {
+                lane,
+                closes_lane: true,
+            },
+            permit: None,
+            after_written: AfterWritten::LaneClosed(subscription),
+        })
+    }
+
+    fn cut_control_lane(&mut self, piece_limit: u32) -> Piece {
+        let message = self
+            .control_lane
+            .front_mut()
+            .expect("lane 0 holds a message when it is ready");
+        let frame = cut_piece(message, LaneId::CONTROL, piece_limit, &mut self.lanes);
+        if !is_last_piece(&frame) {
+            return Piece {
+                frame,
+                permit: None,
+                after_written: AfterWritten::Nothing,
+            };
+        }
+        let message = self
+            .control_lane
+            .pop_front()
+            .expect("lane 0 holds the message just cut");
+        Piece {
+            frame,
+            permit: message.permit,
+            after_written: message.after_written,
+        }
+    }
+
+    fn cut_subscription_lane(
+        &mut self,
+        key: LaneKey,
+        piece_limit: u32,
+    ) -> Result<Piece, LanesExhausted> {
+        let lane = self
+            .subscription_lanes
+            .get_mut(&key)
+            .expect("a lane in the turn order is open");
+        lane.is_queued = false;
+        // A lane takes its number as its first frame is cut, so first frames leave in number order.
+        let number = if let Some(number) = lane.number {
+            number
+        } else {
+            let number = self.lanes.open()?;
+            self.numbered.insert(number, key);
+            lane.number = Some(number);
+            number
+        };
+        let message = lane
+            .messages
+            .front_mut()
+            .expect("a lane in the turn order holds a message");
+        let frame = cut_piece(message, number, piece_limit, &mut self.lanes);
+        let piece = if is_last_piece(&frame) {
+            let message = lane
+                .messages
+                .pop_front()
+                .expect("the lane holds the message just cut");
+            if lane.messages.is_empty() {
+                lane.wake.notify_waiters();
+            }
+            if message.closes_lane {
+                self.subscription_lanes.remove(&key);
+                self.numbered.remove(&number);
+                self.lanes.close(number);
+            }
+            Piece {
+                frame,
+                permit: message.permit,
+                after_written: message.after_written,
+            }
+        } else {
+            Piece {
+                frame,
+                permit: None,
+                after_written: AfterWritten::Nothing,
+            }
+        };
+        self.queue_if_sendable(key);
+        Ok(piece)
+    }
+
+    fn readiness(&self, key: LaneKey, written_before: Option<u64>) -> Readiness {
+        if self.is_closed {
+            return Readiness::Closed;
+        }
+        let Some(lane) = self.subscription_lanes.get(&key) else {
+            return Readiness::Closed;
+        };
+        if self.credit_of(lane) == 0 || !lane.messages.is_empty() {
+            return Readiness::AwaitLane;
+        }
+        let has_room =
+            !self.is_writing || written_before.is_some_and(|written| self.pieces_written > written);
+        if has_room {
+            Readiness::Ready
+        } else {
+            Readiness::AwaitPiece(self.pieces_written)
+        }
+    }
+}
+
+/// One `$/subscription/notify` carrying `value` under `subscription_id`; its attachments follow
+/// unchanged, since the wrapper adds no placeholder.
+fn encode_notify(
+    subscription_id: SubscriptionId,
+    value: EncodedValue,
+) -> Result<Bytes, MessageEncodeError> {
+    let value_json = RawValue::from_string(String::from_utf8(value.json)?)?;
+    let params = to_raw_value(&SubscriptionNotifyParams {
+        subscription_id,
+        value: &*value_json,
+    })?;
+    // The handler's copy goes before the message's is written.
+    drop(value_json);
+    let notify = JsonRpcMessage::Notification {
+        method: SUBSCRIPTION_NOTIFY_METHOD.to_owned(),
+        params: Some(params),
+    };
+    encode_message(&notify, value.attachments)
+}
+
+/// The `$/subscription/end` that closes a subscription's lane.
+fn encode_end(end: &SubscriptionEndParams) -> Result<Bytes, MessageEncodeError> {
+    let notification = JsonRpcMessage::Notification {
+        method: SUBSCRIPTION_END_METHOD.to_owned(),
+        params: Some(to_raw_value(end)?),
+    };
+    encode_message(&notification, Vec::new())
+}
+
+/// Cuts the next piece of `message` on `lane`: at most `piece_limit` bytes and the lane's credit,
+/// which it spends.
+fn cut_piece(
+    message: &mut OutgoingMessage,
+    lane: LaneId,
+    piece_limit: u32,
+    lanes: &mut OutgoingLanes,
+) -> Frame {
+    let limit = usize::try_from(piece_limit.min(lanes.available(lane)))
+        .expect("a piece's size fits a usize");
+    let body = message
+        .remaining
+        .split_to(limit.min(message.remaining.len()));
+    let is_spent = lanes.spend(
+        lane,
+        u32::try_from(body.len()).expect("a piece's size fits a u32"),
+    );
+    debug_assert!(is_spent, "a piece is cut within its lane's credit");
+    let is_end = message.remaining.is_empty();
+    Frame::Data {
+        lane,
+        is_end,
+        closes_lane: is_end && message.closes_lane,
+        body,
+    }
+}
+
+fn is_last_piece(frame: &Frame) -> bool {
+    matches!(frame, Frame::Data { is_end: true, .. })
 }

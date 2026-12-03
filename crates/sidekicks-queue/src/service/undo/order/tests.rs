@@ -50,6 +50,29 @@ const POINT_POSITION: u64 = 3;
 /// The point the stand-in's undo goes back to.
 const POINT: i64 = 7;
 
+/// The steps a whole undo of a running lead takes, in the one order.
+const WHOLE_UNDO: [Step; 19] = [
+    Step::Hold,
+    Step::ReadRecordedCut,
+    Step::ReadPoint,
+    Step::ReadLead,
+    Step::WaitOutPause,
+    Step::ReadLead,
+    Step::CloseFork,
+    Step::MakeLive,
+    Step::ReadProviderCut,
+    Step::Stop,
+    Step::Settle,
+    Step::Interrupt,
+    Step::CaptureAfter,
+    Step::Stage,
+    Step::Cut,
+    Step::PutBack,
+    Step::RecordFiles,
+    Step::Release,
+    Step::Unstage,
+];
+
 /// One step an undo took, as the stand-in recorded it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
@@ -88,6 +111,195 @@ struct RecordingSteps {
     recorded: Option<RecordedCut>,
     is_live: Mutex<bool>,
     released_resends: Mutex<Vec<Option<SessionRestoreResend>>>,
+}
+/// A files leg that records its steps on `steps`, its capture failing when `steps` fails it.
+struct RecordingFiles<'steps> {
+    steps: &'steps RecordingSteps,
+}
+
+// An undo of a running lead in a session with no live process takes every step once, in the one
+// order: the hold, the recorded cut looked for, the point, the lead's pause or resume waited out
+// and the lead read again, a fork an earlier cut left unrecorded closed, the process opened, the
+// provider asked whether it already cut, the stops, the held calls' settle, the lead's interrupt,
+// the after-captures, the resend kept, the cut, the put-back and its record, the release and the
+// kept resend dropped. Killed by any two steps swapped and by any step skipped.
+#[tokio::test]
+async fn an_undo_takes_its_steps_in_the_one_order() {
+    let steps = RecordingSteps::new(&[RunState::Running]);
+    let files = RecordingFiles { steps: &steps };
+
+    run_undo(&steps, &KeyedLock::new(), request(&files))
+        .await
+        .expect("every step succeeds");
+
+    assert_eq!(steps.taken(), WHOLE_UNDO);
+}
+
+// Two undos of one session run one after the other: the second takes its hold, its point and its
+// key only once the first has let its hold go, though the first waits out a pause on the way; the
+// second finds the process the first opened. Killed by the session's undos left to run at once,
+// where the second's steps fall among the first's.
+#[tokio::test(start_paused = true)]
+async fn two_undos_of_one_session_run_one_after_the_other() {
+    let mut steps = RecordingSteps::new(&[RunState::Running]);
+    steps.pause_wait = Duration::from_secs(5);
+    let files = RecordingFiles { steps: &steps };
+    let undos = KeyedLock::new();
+
+    let first_request = request(&files);
+    let second_request = UndoRequest {
+        session_id: first_request.session_id,
+        ..request(&files)
+    };
+
+    let (first, second) = tokio::join!(
+        run_undo(&steps, &undos, first_request),
+        run_undo(&steps, &undos, second_request),
+    );
+
+    first.expect("the first undo applies");
+    second.expect("the second undo applies");
+    let second_undo = WHOLE_UNDO.iter().filter(|step| **step != Step::MakeLive);
+    let expected: Vec<Step> = WHOLE_UNDO.iter().chain(second_undo).copied().collect();
+    assert_eq!(steps.taken(), expected);
+}
+
+// A retry under the key of an undo whose cut applied, the outcome lost with the process, cuts
+// nothing again and sends the resend the key recorded, which goes under the key: with its files
+// recorded all put back it answers both applied and moves nothing; with no put-back recorded it
+// finishes them to the checkpoint the key kept, its stops and captures first, and records them,
+// unless a lead turn started since the cut, where it stops nothing, puts nothing back and answers
+// the partial put-back it recorded, its paths kept and its reason led by that turn. Killed by the
+// recorded cut not looked for, where the retry reads its own cut's point as superseded or cuts a
+// second time, by the files answered failed or left unfinished, by files recorded put back run
+// again, by files finished over a later turn, by a partial put-back answered as no file back, and
+// by the recorded resend dropped.
+#[rstest]
+#[case::files_recorded(Some(FilesPutBack::Restored(file_outcome())), false)]
+#[case::files_not_recorded(None, false)]
+#[case::turn_started_since_a_partial_put_back(
+    Some(FilesPutBack::Partial { outcome: file_outcome(), failure: failure("one file failed") }),
+    true
+)]
+#[tokio::test]
+async fn a_retry_after_its_recorded_cut_answers_applied_and_cuts_nothing(
+    #[case] recorded_files: Option<FilesPutBack>,
+    #[case] is_lead_turn_started_since: bool,
+) {
+    let is_files_recorded = recorded_files.is_some();
+    let mut steps = RecordingSteps::new(&[RunState::Running]);
+    steps.recorded = Some(RecordedCut {
+        checkpoint: reach_at_point(steps.run_id).checkpoint,
+        resend: Some(edited()),
+        files: recorded_files,
+        is_lead_turn_started_since,
+    });
+    let files = RecordingFiles { steps: &steps };
+
+    let undone = run_undo(&steps, &KeyedLock::new(), request(&files)).await;
+
+    let undone = undone.expect("a recorded cut answers");
+    assert_eq!(
+        undone,
+        SessionRestoreOutcome::RestoreFinished {
+            requested: SessionRestoreScope::ConversationAndFiles,
+            restored: SessionRestoredScope::ConversationAndFiles,
+            files: Some(file_outcome()),
+            failures: is_lead_turn_started_since.then(|| SessionRestoreFailures {
+                conversation: None,
+                files: Some(failure(
+                    "a turn started after the undo's cut, so its files were not all put back: \
+                     one file failed"
+                )),
+            }),
+        }
+    );
+    let finished: &[Step] = if is_files_recorded || is_lead_turn_started_since {
+        &[]
+    } else {
+        &[
+            Step::ReadLead,
+            Step::WaitOutPause,
+            Step::ReadLead,
+            Step::CloseFork,
+            Step::MakeLive,
+            Step::Stop,
+            Step::Settle,
+            Step::Interrupt,
+            Step::CaptureAfter,
+            Step::PutBack,
+            Step::RecordFiles,
+        ]
+    };
+    assert_eq!(
+        steps.taken(),
+        [
+            &[Step::Hold, Step::ReadRecordedCut][..],
+            finished,
+            &[Step::Release, Step::Unstage][..]
+        ]
+        .concat()
+    );
+    assert_eq!(*lock(&steps.released_resends), [Some(edited())]);
+}
+
+// More running after the point than the person agreed to stop answers what would stop now, with
+// nothing stopped, interrupted or cut and the hold let go. Killed by the grown set read as a
+// failure and by the undo carrying on past it.
+#[tokio::test]
+async fn a_grown_set_of_stops_answers_it_and_moves_nothing() {
+    let grown = SessionRestoreStops {
+        command_ids: vec![CommandId::new("command-2".to_owned()).expect("a command id")],
+        ..SessionRestoreStops::default()
+    };
+    let mut steps = RecordingSteps::new(&[RunState::Running]);
+    steps.grown = Some(grown.clone());
+    let files = RecordingFiles { steps: &steps };
+
+    let undone = run_undo(&steps, &KeyedLock::new(), request(&files)).await;
+
+    assert_eq!(
+        undone.expect("a grown set is an answer"),
+        SessionRestoreOutcome::StopsChanged { stops: grown }
+    );
+    assert_eq!(
+        steps.taken(),
+        [&WHOLE_UNDO[..10], &[Step::Release, Step::Unstage][..]].concat()
+    );
+}
+
+#[tokio::test]
+async fn replacing_a_consented_command_refuses_the_undo_before_anything_moves() {
+    let command = |id: &str| CommandId::new(id.to_owned()).expect("a command id");
+    let consented = UndoStopSet {
+        commands: vec![command("first"), command("second")],
+        ..UndoStopSet::default()
+    }
+    .named_stops();
+    let mut steps = RecordingSteps::new(&[RunState::Running]);
+    steps.visible_stops.commands = vec![command("first"), command("second")];
+    assert!(!steps.visible_stops.has_grown_past(&consented));
+    steps.visible_stops.commands.truncate(1);
+    assert!(!steps.visible_stops.has_grown_past(&consented));
+    steps.visible_stops.commands.push(command("substitute"));
+    let files = RecordingFiles { steps: &steps };
+    let request = UndoRequest {
+        consented_stops: Some(consented),
+        ..request(&files)
+    };
+
+    let undone = run_undo(&steps, &KeyedLock::new(), request).await;
+
+    assert_eq!(
+        undone.expect("a substituted command asks for new consent"),
+        SessionRestoreOutcome::StopsChanged {
+            stops: steps.visible_stops.named_stops()
+        }
+    );
+    assert_eq!(
+        steps.taken(),
+        [&WHOLE_UNDO[..6], &[Step::Release, Step::Unstage][..]].concat()
+    );
 }
 
 impl RecordingSteps {
@@ -351,11 +563,6 @@ impl UndoSteps for RecordingSteps {
     }
 }
 
-/// A files leg that records its steps on `steps`, its capture failing when `steps` fails it.
-struct RecordingFiles<'steps> {
-    steps: &'steps RecordingSteps,
-}
-
 impl UndoFiles for RecordingFiles<'_> {
     fn capture_after<'a>(
         &'a self,
@@ -437,212 +644,4 @@ fn request<'files>(files: &'files RecordingFiles<'files>) -> UndoRequest<'files>
         companions: RollbackCompanions::default(),
         resend: Some(edited()),
     }
-}
-
-/// The steps a whole undo of a running lead takes, in the one order.
-const WHOLE_UNDO: [Step; 19] = [
-    Step::Hold,
-    Step::ReadRecordedCut,
-    Step::ReadPoint,
-    Step::ReadLead,
-    Step::WaitOutPause,
-    Step::ReadLead,
-    Step::CloseFork,
-    Step::MakeLive,
-    Step::ReadProviderCut,
-    Step::Stop,
-    Step::Settle,
-    Step::Interrupt,
-    Step::CaptureAfter,
-    Step::Stage,
-    Step::Cut,
-    Step::PutBack,
-    Step::RecordFiles,
-    Step::Release,
-    Step::Unstage,
-];
-
-// An undo of a running lead in a session with no live process takes every step once, in the one
-// order: the hold, the recorded cut looked for, the point, the lead's pause or resume waited out
-// and the lead read again, a fork an earlier cut left unrecorded closed, the process opened, the
-// provider asked whether it already cut, the stops, the held calls' settle, the lead's interrupt,
-// the after-captures, the resend kept, the cut, the put-back and its record, the release and the
-// kept resend dropped. Killed by any two steps swapped and by any step skipped.
-#[tokio::test]
-async fn an_undo_takes_its_steps_in_the_one_order() {
-    let steps = RecordingSteps::new(&[RunState::Running]);
-    let files = RecordingFiles { steps: &steps };
-
-    run_undo(&steps, &KeyedLock::new(), request(&files))
-        .await
-        .expect("every step succeeds");
-
-    assert_eq!(steps.taken(), WHOLE_UNDO);
-}
-
-// Two undos of one session run one after the other: the second takes its hold, its point and its
-// key only once the first has let its hold go, though the first waits out a pause on the way; the
-// second finds the process the first opened. Killed by the session's undos left to run at once,
-// where the second's steps fall among the first's.
-#[tokio::test(start_paused = true)]
-async fn two_undos_of_one_session_run_one_after_the_other() {
-    let mut steps = RecordingSteps::new(&[RunState::Running]);
-    steps.pause_wait = Duration::from_secs(5);
-    let files = RecordingFiles { steps: &steps };
-    let undos = KeyedLock::new();
-
-    let first_request = request(&files);
-    let second_request = UndoRequest {
-        session_id: first_request.session_id,
-        ..request(&files)
-    };
-
-    let (first, second) = tokio::join!(
-        run_undo(&steps, &undos, first_request),
-        run_undo(&steps, &undos, second_request),
-    );
-
-    first.expect("the first undo applies");
-    second.expect("the second undo applies");
-    let second_undo = WHOLE_UNDO.iter().filter(|step| **step != Step::MakeLive);
-    let expected: Vec<Step> = WHOLE_UNDO.iter().chain(second_undo).copied().collect();
-    assert_eq!(steps.taken(), expected);
-}
-
-// A retry under the key of an undo whose cut applied, the outcome lost with the process, cuts
-// nothing again and sends the resend the key recorded, which goes under the key: with its files
-// recorded all put back it answers both applied and moves nothing; with no put-back recorded it
-// finishes them to the checkpoint the key kept, its stops and captures first, and records them,
-// unless a lead turn started since the cut, where it stops nothing, puts nothing back and answers
-// the partial put-back it recorded, its paths kept and its reason led by that turn. Killed by the
-// recorded cut not looked for, where the retry reads its own cut's point as superseded or cuts a
-// second time, by the files answered failed or left unfinished, by files recorded put back run
-// again, by files finished over a later turn, by a partial put-back answered as no file back, and
-// by the recorded resend dropped.
-#[rstest]
-#[case::files_recorded(Some(FilesPutBack::Restored(file_outcome())), false)]
-#[case::files_not_recorded(None, false)]
-#[case::turn_started_since_a_partial_put_back(
-    Some(FilesPutBack::Partial { outcome: file_outcome(), failure: failure("one file failed") }),
-    true
-)]
-#[tokio::test]
-async fn a_retry_after_its_recorded_cut_answers_applied_and_cuts_nothing(
-    #[case] recorded_files: Option<FilesPutBack>,
-    #[case] is_lead_turn_started_since: bool,
-) {
-    let is_files_recorded = recorded_files.is_some();
-    let mut steps = RecordingSteps::new(&[RunState::Running]);
-    steps.recorded = Some(RecordedCut {
-        checkpoint: reach_at_point(steps.run_id).checkpoint,
-        resend: Some(edited()),
-        files: recorded_files,
-        is_lead_turn_started_since,
-    });
-    let files = RecordingFiles { steps: &steps };
-
-    let undone = run_undo(&steps, &KeyedLock::new(), request(&files)).await;
-
-    let undone = undone.expect("a recorded cut answers");
-    assert_eq!(
-        undone,
-        SessionRestoreOutcome::RestoreFinished {
-            requested: SessionRestoreScope::ConversationAndFiles,
-            restored: SessionRestoredScope::ConversationAndFiles,
-            files: Some(file_outcome()),
-            failures: is_lead_turn_started_since.then(|| SessionRestoreFailures {
-                conversation: None,
-                files: Some(failure(
-                    "a turn started after the undo's cut, so its files were not all put back: \
-                     one file failed"
-                )),
-            }),
-        }
-    );
-    let finished: &[Step] = if is_files_recorded || is_lead_turn_started_since {
-        &[]
-    } else {
-        &[
-            Step::ReadLead,
-            Step::WaitOutPause,
-            Step::ReadLead,
-            Step::CloseFork,
-            Step::MakeLive,
-            Step::Stop,
-            Step::Settle,
-            Step::Interrupt,
-            Step::CaptureAfter,
-            Step::PutBack,
-            Step::RecordFiles,
-        ]
-    };
-    assert_eq!(
-        steps.taken(),
-        [
-            &[Step::Hold, Step::ReadRecordedCut][..],
-            finished,
-            &[Step::Release, Step::Unstage][..]
-        ]
-        .concat()
-    );
-    assert_eq!(*lock(&steps.released_resends), [Some(edited())]);
-}
-
-// More running after the point than the person agreed to stop answers what would stop now, with
-// nothing stopped, interrupted or cut and the hold let go. Killed by the grown set read as a
-// failure and by the undo carrying on past it.
-#[tokio::test]
-async fn a_grown_set_of_stops_answers_it_and_moves_nothing() {
-    let grown = SessionRestoreStops {
-        command_ids: vec![CommandId::new("command-2".to_owned()).expect("a command id")],
-        ..SessionRestoreStops::default()
-    };
-    let mut steps = RecordingSteps::new(&[RunState::Running]);
-    steps.grown = Some(grown.clone());
-    let files = RecordingFiles { steps: &steps };
-
-    let undone = run_undo(&steps, &KeyedLock::new(), request(&files)).await;
-
-    assert_eq!(
-        undone.expect("a grown set is an answer"),
-        SessionRestoreOutcome::StopsChanged { stops: grown }
-    );
-    assert_eq!(
-        steps.taken(),
-        [&WHOLE_UNDO[..10], &[Step::Release, Step::Unstage][..]].concat()
-    );
-}
-
-#[tokio::test]
-async fn replacing_a_consented_command_refuses_the_undo_before_anything_moves() {
-    let command = |id: &str| CommandId::new(id.to_owned()).expect("a command id");
-    let consented = UndoStopSet {
-        commands: vec![command("first"), command("second")],
-        ..UndoStopSet::default()
-    }
-    .named_stops();
-    let mut steps = RecordingSteps::new(&[RunState::Running]);
-    steps.visible_stops.commands = vec![command("first"), command("second")];
-    assert!(!steps.visible_stops.has_grown_past(&consented));
-    steps.visible_stops.commands.truncate(1);
-    assert!(!steps.visible_stops.has_grown_past(&consented));
-    steps.visible_stops.commands.push(command("substitute"));
-    let files = RecordingFiles { steps: &steps };
-    let request = UndoRequest {
-        consented_stops: Some(consented),
-        ..request(&files)
-    };
-
-    let undone = run_undo(&steps, &KeyedLock::new(), request).await;
-
-    assert_eq!(
-        undone.expect("a substituted command asks for new consent"),
-        SessionRestoreOutcome::StopsChanged {
-            stops: steps.visible_stops.named_stops()
-        }
-    );
-    assert_eq!(
-        steps.taken(),
-        [&WHOLE_UNDO[..6], &[Step::Release, Step::Unstage][..]].concat()
-    );
 }

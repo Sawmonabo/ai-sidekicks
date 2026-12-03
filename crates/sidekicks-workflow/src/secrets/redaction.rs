@@ -58,6 +58,18 @@ struct NeedleSet {
     automaton: AhoCorasick,
 }
 
+/// Masks one stream of the run's output as it arrives in chunks, holding back the bytes a secret
+/// split across two chunks could still be starting in.
+pub struct StreamScrubber {
+    /// The run's needle set, read afresh at each push.
+    needle_set: Arc<RwLock<Arc<NeedleSet>>>,
+    /// The bytes held back from the last push, not yet written.
+    carry: Vec<u8>,
+    /// How many bytes at the carry's start lie inside a mask already written, `Some(0)` when the
+    /// last byte written was masked; `None` when it was not.
+    masked_start: Option<usize>,
+}
+
 impl RunRedaction {
     /// A redaction masking each of `values`, the secrets the run resolved at its start.
     pub fn new(values: &[SecretString]) -> Self {
@@ -149,18 +161,6 @@ impl RunRedaction {
             masked_start: None,
         }
     }
-}
-
-/// Masks one stream of the run's output as it arrives in chunks, holding back the bytes a secret
-/// split across two chunks could still be starting in.
-pub struct StreamScrubber {
-    /// The run's needle set, read afresh at each push.
-    needle_set: Arc<RwLock<Arc<NeedleSet>>>,
-    /// The bytes held back from the last push, not yet written.
-    carry: Vec<u8>,
-    /// How many bytes at the carry's start lie inside a mask already written, `Some(0)` when the
-    /// last byte written was masked; `None` when it was not.
-    masked_start: Option<usize>,
 }
 
 impl StreamScrubber {

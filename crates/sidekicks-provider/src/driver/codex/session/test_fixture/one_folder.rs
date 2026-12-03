@@ -15,6 +15,9 @@ use crate::driver::test_registry::TestProviderAccounts;
 use crate::driver::{CurrentProviderAccount, SessionSpawnContext, SessionSpawnContextResolver};
 use crate::runtime_binding::test_store::test_provider_account_id;
 
+/// Every session runs in one folder on the test's one account, whose home sits beside the folder.
+pub(crate) struct OneFolder(pub(crate) PathBuf);
+
 /// The spawn-context port with [`OneFolder`] over `folder` registered on it.
 pub(crate) fn one_folder_spawn_contexts(
     folder: PathBuf,
@@ -25,9 +28,6 @@ pub(crate) fn one_folder_spawn_contexts(
         .expect("a fresh port registers");
     spawn_contexts
 }
-
-/// Every session runs in one folder on the test's one account, whose home sits beside the folder.
-pub(crate) struct OneFolder(pub(crate) PathBuf);
 
 impl OneFolder {
     /// The accounts reader of the test account, whose folders are both its Codex home beside the

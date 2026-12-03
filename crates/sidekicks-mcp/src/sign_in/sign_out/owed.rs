@@ -126,23 +126,6 @@ pub(crate) enum OwedSignOutError {
     AddressKey(#[from] ServerAddressKeyError),
 }
 
-impl From<OwedSignOutError> for McpRefusal {
-    /// A digest or a row that could not be read or kept fails the call closed as the store
-    /// unavailable, naming the keychain's cause where the address key was the one refused.
-    fn from(error: OwedSignOutError) -> Self {
-        match error {
-            OwedSignOutError::AddressKey(error) => Self::from(error),
-            error @ (OwedSignOutError::Write(_)
-            | OwedSignOutError::Database(_)
-            | OwedSignOutError::Pool(_)
-            | OwedSignOutError::Binding(_)) => Self::BindingStoreUnavailable {
-                cause: None,
-                source: Some(Box::new(error)),
-            },
-        }
-    }
-}
-
 /// Why a settle stopped before it reached every record, which it keeps.
 #[derive(Debug, thiserror::Error)]
 enum SettleError {
@@ -162,6 +145,55 @@ struct OwedSignOutStore {
     writer: Arc<DatabaseWriter>,
     targets: Arc<SignInTargetReads>,
     bindings: McpBindingStore,
+}
+
+// Each provider's bindings' last declared digests, read from the binding store once per provider.
+#[derive(Default)]
+struct LastDeclaredDigests(HashMap<ProviderId, HashMap<McpBindingKey, ServerAddressDigest>>);
+
+// The removals between their record and their own settle: how many are counted at each server,
+// and the latest number each server was stamped with, by a removal's count or release or by a
+// press, which a settle compares with the number it began at.
+#[derive(Default)]
+struct RemovalsInFlight {
+    counts: HashMap<ServerAddressDigest, usize>,
+    stamped_at: HashMap<ServerAddressDigest, u64>,
+    next: u64,
+    // The servers a settle is signing out, each with what wakes a press waiting on it.
+    signing_out: HashMap<ServerAddressDigest, Arc<Notify>>,
+}
+
+// A settle's sign-out of one server, marked from its check until it drops, which wakes every
+// press waiting there, the settle's task ended by the stop among the ways it drops.
+struct SigningOut {
+    in_flight: Arc<Mutex<RemovalsInFlight>>,
+    digest: ServerAddressDigest,
+}
+
+// The one settle task's state: whether it runs, and how many runs were asked for.
+#[derive(Default)]
+struct SettleRuns {
+    is_running: bool,
+    requested: u64,
+}
+
+/// The sign-outs the bindings' removals owe: recorded before each removal's write and settled
+/// after it, at the daemon's start and after each sign-in or sign-out press.
+pub struct OwedSignOuts {
+    this: Weak<Self>,
+    sign_ins: Arc<SignInService>,
+    targets: Arc<SignInTargetReads>,
+    records: Arc<OwedSignOutStore>,
+    bindings: McpBindingStore,
+    /// The removals in flight, by digest.
+    in_flight: Arc<Mutex<RemovalsInFlight>>,
+    /// Held while a removal is counted and while a settle decides on one record or clears it, so
+    /// a removal counted after a settle's check never has its record cleared by that settle.
+    deciding: tokio::sync::Mutex<()>,
+    /// The one settle task's state.
+    runs: Mutex<SettleRuns>,
+    /// The number of the last run asked for that has finished.
+    finished: watch::Sender<u64>,
 }
 
 impl OwedSignOutStore {
@@ -303,19 +335,6 @@ impl ServerDigestRows for OwedSignOutStore {
     }
 }
 
-// The statement `sql` run with `kept_digests`, a JSON array of digests under a new address key.
-fn kept_digests_statement(sql: &'static str, kept_digests: &str) -> WriteStatement {
-    WriteStatement {
-        sql: sql.into(),
-        bindings: StatementBindings::Named(vec![text_binding("@kept_digests", kept_digests)]),
-        expected_row_count: None,
-    }
-}
-
-// Each provider's bindings' last declared digests, read from the binding store once per provider.
-#[derive(Default)]
-struct LastDeclaredDigests(HashMap<ProviderId, HashMap<McpBindingKey, ServerAddressDigest>>);
-
 impl LastDeclaredDigests {
     // The digest `binding` last read as, if one has, its provider's read from `bindings` the first
     // time.
@@ -337,48 +356,6 @@ impl LastDeclaredDigests {
     }
 }
 
-// The statement `sql` run for a moved sign-in's `old` digest and, where it takes one, its `new`.
-fn moved_digest_statement(
-    sql: &'static str,
-    old: &ServerAddressDigest,
-    new: Option<&ServerAddressDigest>,
-) -> WriteStatement {
-    let mut bindings = vec![text_binding("@old_digest", old.as_str())];
-    bindings.extend(new.map(|new| text_binding("@new_digest", new.as_str())));
-    WriteStatement {
-        sql: sql.into(),
-        bindings: StatementBindings::Named(bindings),
-        expected_row_count: None,
-    }
-}
-
-// The removals between their record and their own settle: how many are counted at each server,
-// and the latest number each server was stamped with, by a removal's count or release or by a
-// press, which a settle compares with the number it began at.
-#[derive(Default)]
-struct RemovalsInFlight {
-    counts: HashMap<ServerAddressDigest, usize>,
-    stamped_at: HashMap<ServerAddressDigest, u64>,
-    next: u64,
-    // The servers a settle is signing out, each with what wakes a press waiting on it.
-    signing_out: HashMap<ServerAddressDigest, Arc<Notify>>,
-}
-
-// A settle's sign-out of one server, marked from its check until it drops, which wakes every
-// press waiting there, the settle's task ended by the stop among the ways it drops.
-struct SigningOut {
-    in_flight: Arc<Mutex<RemovalsInFlight>>,
-    digest: ServerAddressDigest,
-}
-
-impl Drop for SigningOut {
-    fn drop(&mut self) {
-        if let Some(waiting) = lock(&self.in_flight).signing_out.remove(&self.digest) {
-            waiting.notify_waiters();
-        }
-    }
-}
-
 impl RemovalsInFlight {
     // Stamps `digest`'s server with the next number, no earlier than any a running settle began at.
     fn stamp(&mut self, digest: &ServerAddressDigest) {
@@ -396,32 +373,6 @@ impl RemovalsInFlight {
                 .get(digest)
                 .is_some_and(|stamped| *stamped >= began)
     }
-}
-
-// The one settle task's state: whether it runs, and how many runs were asked for.
-#[derive(Default)]
-struct SettleRuns {
-    is_running: bool,
-    requested: u64,
-}
-
-/// The sign-outs the bindings' removals owe: recorded before each removal's write and settled
-/// after it, at the daemon's start and after each sign-in or sign-out press.
-pub struct OwedSignOuts {
-    this: Weak<Self>,
-    sign_ins: Arc<SignInService>,
-    targets: Arc<SignInTargetReads>,
-    records: Arc<OwedSignOutStore>,
-    bindings: McpBindingStore,
-    /// The removals in flight, by digest.
-    in_flight: Arc<Mutex<RemovalsInFlight>>,
-    /// Held while a removal is counted and while a settle decides on one record or clears it, so
-    /// a removal counted after a settle's check never has its record cleared by that settle.
-    deciding: tokio::sync::Mutex<()>,
-    /// The one settle task's state.
-    runs: Mutex<SettleRuns>,
-    /// The number of the last run asked for that has finished.
-    finished: watch::Sender<u64>,
 }
 
 impl OwedSignOuts {
@@ -802,6 +753,55 @@ impl McpRemovalSignOut for OwedSignOuts {
 
     fn settle_owed_sign_outs(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.settle_after_request())
+    }
+}
+
+// The statement `sql` run for a moved sign-in's `old` digest and, where it takes one, its `new`.
+fn moved_digest_statement(
+    sql: &'static str,
+    old: &ServerAddressDigest,
+    new: Option<&ServerAddressDigest>,
+) -> WriteStatement {
+    let mut bindings = vec![text_binding("@old_digest", old.as_str())];
+    bindings.extend(new.map(|new| text_binding("@new_digest", new.as_str())));
+    WriteStatement {
+        sql: sql.into(),
+        bindings: StatementBindings::Named(bindings),
+        expected_row_count: None,
+    }
+}
+
+// The statement `sql` run with `kept_digests`, a JSON array of digests under a new address key.
+fn kept_digests_statement(sql: &'static str, kept_digests: &str) -> WriteStatement {
+    WriteStatement {
+        sql: sql.into(),
+        bindings: StatementBindings::Named(vec![text_binding("@kept_digests", kept_digests)]),
+        expected_row_count: None,
+    }
+}
+
+impl From<OwedSignOutError> for McpRefusal {
+    /// A digest or a row that could not be read or kept fails the call closed as the store
+    /// unavailable, naming the keychain's cause where the address key was the one refused.
+    fn from(error: OwedSignOutError) -> Self {
+        match error {
+            OwedSignOutError::AddressKey(error) => Self::from(error),
+            error @ (OwedSignOutError::Write(_)
+            | OwedSignOutError::Database(_)
+            | OwedSignOutError::Pool(_)
+            | OwedSignOutError::Binding(_)) => Self::BindingStoreUnavailable {
+                cause: None,
+                source: Some(Box::new(error)),
+            },
+        }
+    }
+}
+
+impl Drop for SigningOut {
+    fn drop(&mut self) {
+        if let Some(waiting) = lock(&self.in_flight).signing_out.remove(&self.digest) {
+            waiting.notify_waiters();
+        }
     }
 }
 

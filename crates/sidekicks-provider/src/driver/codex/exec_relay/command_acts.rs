@@ -141,6 +141,32 @@ impl CodexDriver {
         Err(not_stopped(&params.command_id).into())
     }
 
+    /// Writes the person's input to the command `params` names, its end of input as the byte a
+    /// terminal reads as one. Refused `agent.command.takesNoInput` for a command the relay does not
+    /// hold, whose input closed or that the executor no longer runs, and `provider.timeout` when
+    /// neither the write nor its one resend was answered in time.
+    pub(crate) async fn write_command_input(
+        &self,
+        params: WriteCommandInputParams,
+    ) -> Result<(), DriverError> {
+        let command_id = &params.command.command_id;
+        let found = self
+            .find_relayed(&params.command, CodexExecRelay::relayed_command)
+            .and_then(|(_service, relay, command)| Some((relay.executor()?, command)));
+        let Some((executor, command)) = found else {
+            return Err(takes_no_input(command_id).into());
+        };
+        let mut text = params.text.unwrap_or_default();
+        if params.is_end_of_input {
+            text.push_str(if command.has_terminal {
+                COMMAND_TERMINAL_END_OF_INPUT
+            } else {
+                STREAM_END_OF_INPUT
+            });
+        }
+        write_input(&executor, &command, &text, command_id).await
+    }
+
     // Stops the command `params` names, which the relay does not hold, as Codex's background
     // terminal, reading where it runs from the session's open row.
     async fn stop_background_terminal(
@@ -167,32 +193,6 @@ impl CodexDriver {
         } else {
             Err(not_stopped(&params.command_id).into())
         }
-    }
-
-    /// Writes the person's input to the command `params` names, its end of input as the byte a
-    /// terminal reads as one. Refused `agent.command.takesNoInput` for a command the relay does not
-    /// hold, whose input closed or that the executor no longer runs, and `provider.timeout` when
-    /// neither the write nor its one resend was answered in time.
-    pub(crate) async fn write_command_input(
-        &self,
-        params: WriteCommandInputParams,
-    ) -> Result<(), DriverError> {
-        let command_id = &params.command.command_id;
-        let found = self
-            .find_relayed(&params.command, CodexExecRelay::relayed_command)
-            .and_then(|(_service, relay, command)| Some((relay.executor()?, command)));
-        let Some((executor, command)) = found else {
-            return Err(takes_no_input(command_id).into());
-        };
-        let mut text = params.text.unwrap_or_default();
-        if params.is_end_of_input {
-            text.push_str(if command.has_terminal {
-                COMMAND_TERMINAL_END_OF_INPUT
-            } else {
-                STREAM_END_OF_INPUT
-            });
-        }
-        write_input(&executor, &command, &text, command_id).await
     }
 
     // The service, relay and record of the command `params` names that `read` answers from a

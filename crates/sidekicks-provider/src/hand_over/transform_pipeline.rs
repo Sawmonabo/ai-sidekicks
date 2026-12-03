@@ -38,6 +38,13 @@ pub(crate) struct TransformedTranscript {
     pub(crate) declared_losses: Vec<DeclaredLossKind>,
 }
 
+/// A turn's place and author, kept while its segments are walked out of order.
+struct TurnHead {
+    position: u64,
+    role: CanonicalTranscriptRole,
+    segment_count: usize,
+}
+
 /// Whether `segment` stands in for a body the fold could not read. The loss this transform
 /// declares and the brief's rendering of the segment both decide by it.
 pub(crate) fn segment_content_is_unavailable(segment: &CanonicalTranscriptSegment) -> bool {
@@ -113,13 +120,6 @@ fn carry_reasoning_as_text(
         }
     }
     turns
-}
-
-/// A turn's place and author, kept while its segments are walked out of order.
-struct TurnHead {
-    position: u64,
-    role: CanonicalTranscriptRole,
-    segment_count: usize,
 }
 
 /// `turns` with every call answered exactly once, and whether anything was repaired. Pairing is by

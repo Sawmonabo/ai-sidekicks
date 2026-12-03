@@ -43,6 +43,24 @@ use crate::client::tasks::{
 /// The most input requests of one task the client answers; the rest are ignored.
 const MAX_TASK_INPUT_REQUESTS: usize = 16;
 
+/// One input request of a task the client takes.
+enum TaskInput {
+    /// An elicitation, asked on the questions card.
+    Elicitation(Box<ElicitRequest>),
+    /// A roots request, answered with an empty list.
+    Roots,
+}
+
+/// The answer to one input request of a 2026-07-28 task, sent as `tasks/update` over the live
+/// connection of the endpoint that accepted the task.
+struct V2TaskAnswer {
+    standing: McpStandingConnection,
+    endpoint: McpServerEndpoint,
+    mcp_task_id: String,
+    key: String,
+    params: Value,
+}
+
 /// Calls `call`'s tool, answering its rounds of input and following a task to its end, whose
 /// answers go over `standing`'s live connection. Fails as a round fails, when the server asks for
 /// sampling or more rounds than a call drives, or answers another request's result.
@@ -109,46 +127,6 @@ pub(super) async fn call_tool(
     Err(McpToolCallError::InputRoundsExceeded {
         max_rounds: DEFAULT_MRTR_MAX_ROUNDS,
     })
-}
-
-/// The answers to one round of input asked of the call itself, each elicitation asked on the card
-/// under the call's run in turn and a roots request answered with an empty list. Fails on
-/// sampling, as rmcp's own client fails a call its default method-not-found answers.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "rmcp marks the input request non-exhaustive, so a later kind is named by the wildcard"
-)]
-async fn answer_call_input(
-    connection: &McpServerConnection,
-    in_flight: &TrackedCall<'_>,
-    requests: InputRequests,
-) -> Result<InputResponses, McpToolCallError> {
-    let mut responses = InputResponses::new();
-    for (key, request) in requests {
-        let elicitation = match request {
-            InputRequest::Elicitation(elicitation) => elicitation,
-            InputRequest::ListRoots(_) => {
-                responses.insert(key, empty_roots());
-                continue;
-            }
-            _ => return Err(McpToolCallError::UnsupportedInputRequest),
-        };
-        let params = serde_json::to_value(&elicitation.params)
-            .map_err(|_unwritable| McpToolCallError::UnexpectedResult)?;
-        let response = match in_flight.ask(&connection.scope, params).await {
-            QuestionOutcome::Answered(content) => {
-                json!({ "action": "accept", "content": Value::Object(content) })
-            }
-            QuestionOutcome::Withdrawn => json!({ "action": "cancel" }),
-        };
-        responses.insert(key, response);
-    }
-    Ok(responses)
-}
-
-/// rmcp's own client's answer to a roots request: an empty list.
-fn empty_roots() -> Value {
-    json!({ "roots": [] })
 }
 
 /// Follows run `run_id`'s task `mcp_task_id` to its end, its questions asked in that run and
@@ -246,6 +224,46 @@ pub(super) async fn read_task_end(
     Ok(read_terminal_payload(reply.task.payload).ok())
 }
 
+/// The answers to one round of input asked of the call itself, each elicitation asked on the card
+/// under the call's run in turn and a roots request answered with an empty list. Fails on
+/// sampling, as rmcp's own client fails a call its default method-not-found answers.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "rmcp marks the input request non-exhaustive, so a later kind is named by the wildcard"
+)]
+async fn answer_call_input(
+    connection: &McpServerConnection,
+    in_flight: &TrackedCall<'_>,
+    requests: InputRequests,
+) -> Result<InputResponses, McpToolCallError> {
+    let mut responses = InputResponses::new();
+    for (key, request) in requests {
+        let elicitation = match request {
+            InputRequest::Elicitation(elicitation) => elicitation,
+            InputRequest::ListRoots(_) => {
+                responses.insert(key, empty_roots());
+                continue;
+            }
+            _ => return Err(McpToolCallError::UnsupportedInputRequest),
+        };
+        let params = serde_json::to_value(&elicitation.params)
+            .map_err(|_unwritable| McpToolCallError::UnexpectedResult)?;
+        let response = match in_flight.ask(&connection.scope, params).await {
+            QuestionOutcome::Answered(content) => {
+                json!({ "action": "accept", "content": Value::Object(content) })
+            }
+            QuestionOutcome::Withdrawn => json!({ "action": "cancel" }),
+        };
+        responses.insert(key, response);
+    }
+    Ok(responses)
+}
+
+/// rmcp's own client's answer to a roots request: an empty list.
+fn empty_roots() -> Value {
+    json!({ "roots": [] })
+}
+
 /// The end a terminal task payload carries; any other payload is handed back.
 #[expect(
     clippy::wildcard_enum_match_arm,
@@ -258,14 +276,6 @@ fn read_terminal_payload(payload: TaskPayload) -> Result<McpToolCallEnd, TaskPay
         TaskPayload::Cancelled => Ok(McpToolCallEnd::Canceled),
         open => Err(open),
     }
-}
-
-/// One input request of a task the client takes.
-enum TaskInput {
-    /// An elicitation, asked on the questions card.
-    Elicitation(Box<ElicitRequest>),
-    /// A roots request, answered with an empty list.
-    Roots,
 }
 
 /// Cancels task `mcp_task_id`, which asked for input the client does not take; a failed cancel is
@@ -344,16 +354,6 @@ async fn answer_input_request(
 /// The `tasks/update` carrying `response` to task `mcp_task_id`'s input request `key`.
 fn input_response(mcp_task_id: &str, key: &str, response: Value) -> UpdateTaskParams {
     UpdateTaskParams::new(mcp_task_id, BTreeMap::from([(key.to_owned(), response)]))
-}
-
-/// The answer to one input request of a 2026-07-28 task, sent as `tasks/update` over the live
-/// connection of the endpoint that accepted the task.
-struct V2TaskAnswer {
-    standing: McpStandingConnection,
-    endpoint: McpServerEndpoint,
-    mcp_task_id: String,
-    key: String,
-    params: Value,
 }
 
 impl ToolServerQuestionAnswer for V2TaskAnswer {

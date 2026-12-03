@@ -22,66 +22,6 @@ use crate::observability::diagnostic_buckets::recorders::{
 // One line as a provider wrote it, its spacing kept, which a recorder must not normalize.
 const SCRIPTED_LINE: &str = r#"{"type":"result", "spaced" : 1}"#;
 
-// Each line of every day file in `folder`, parsed, oldest file first; none where the folder was
-// never made.
-fn recorded_lines(folder: &Path) -> Vec<Value> {
-    let Ok(entries) = fs::read_dir(folder) else {
-        return Vec::new();
-    };
-    let mut files: Vec<_> = entries
-        .map(|entry| entry.expect("the folder lists").path())
-        .collect();
-    files.sort();
-    files
-        .iter()
-        .flat_map(|file| {
-            fs::read_to_string(file)
-                .expect("the day file reads")
-                .lines()
-                .map(|line| serde_json::from_str(line).expect("a line is JSON"))
-                .collect::<Vec<Value>>()
-        })
-        .collect()
-}
-
-// The daemon started on `home`, and a client connected to it.
-async fn start_with_client(home: &TestHome) -> (DaemonProcess, DaemonConnection) {
-    let process = home
-        .start(CancellationToken::new())
-        .await
-        .expect("the daemon starts");
-    let client = DaemonConnection::connect(DaemonEndpoint::new(home.run_folder.clone()))
-        .await
-        .expect("the client connects");
-    (process, client)
-}
-
-async fn set_switch(client: &DaemonConnection, setting: DaemonConfigUpdateRequest) {
-    client
-        .client()
-        .call::<DaemonConfigUpdate>(&setting)
-        .await
-        .expect("the switch is set");
-}
-
-fn provider() -> ProviderId {
-    ProviderId::new("claude".to_owned()).expect("the id is a provider id")
-}
-
-// A trace of the call `tool_call_id`, its arguments and result spaced as a provider wrote them.
-fn trace(tool_call_id: &str) -> ToolTrace {
-    ToolTrace {
-        session_id: SessionId::new("7d3f8a52-2c1e-4f6b-9a0d-5e8b1c4d2f3a")
-            .expect("the id is a UUID"),
-        provider: provider(),
-        tool_call_id: tool_call_id.to_owned(),
-        tool_name: "Bash".to_owned(),
-        arguments: RawValue::from_string(r#"{ "command" : "ls" }"#.to_owned())
-            .expect("the arguments are JSON"),
-        result: RawValue::from_string(SCRIPTED_LINE.to_owned()).expect("the result is JSON"),
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn each_diagnostic_switch_records_only_while_its_own_setting_is_on() {
     if !CAN_BIND_A_SOCKET_LISTENER {
@@ -152,4 +92,64 @@ async fn each_diagnostic_switch_records_only_while_its_own_setting_is_on() {
         traces[0]["result"],
         json!({ "type": "result", "spaced": 1 })
     );
+}
+
+// Each line of every day file in `folder`, parsed, oldest file first; none where the folder was
+// never made.
+fn recorded_lines(folder: &Path) -> Vec<Value> {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries
+        .map(|entry| entry.expect("the folder lists").path())
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .flat_map(|file| {
+            fs::read_to_string(file)
+                .expect("the day file reads")
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("a line is JSON"))
+                .collect::<Vec<Value>>()
+        })
+        .collect()
+}
+
+// The daemon started on `home`, and a client connected to it.
+async fn start_with_client(home: &TestHome) -> (DaemonProcess, DaemonConnection) {
+    let process = home
+        .start(CancellationToken::new())
+        .await
+        .expect("the daemon starts");
+    let client = DaemonConnection::connect(DaemonEndpoint::new(home.run_folder.clone()))
+        .await
+        .expect("the client connects");
+    (process, client)
+}
+
+async fn set_switch(client: &DaemonConnection, setting: DaemonConfigUpdateRequest) {
+    client
+        .client()
+        .call::<DaemonConfigUpdate>(&setting)
+        .await
+        .expect("the switch is set");
+}
+
+fn provider() -> ProviderId {
+    ProviderId::new("claude".to_owned()).expect("the id is a provider id")
+}
+
+// A trace of the call `tool_call_id`, its arguments and result spaced as a provider wrote them.
+fn trace(tool_call_id: &str) -> ToolTrace {
+    ToolTrace {
+        session_id: SessionId::new("7d3f8a52-2c1e-4f6b-9a0d-5e8b1c4d2f3a")
+            .expect("the id is a UUID"),
+        provider: provider(),
+        tool_call_id: tool_call_id.to_owned(),
+        tool_name: "Bash".to_owned(),
+        arguments: RawValue::from_string(r#"{ "command" : "ls" }"#.to_owned())
+            .expect("the arguments are JSON"),
+        result: RawValue::from_string(SCRIPTED_LINE.to_owned()).expect("the result is JSON"),
+    }
 }

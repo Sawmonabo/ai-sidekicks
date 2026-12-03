@@ -58,6 +58,13 @@ pub(crate) struct TerminalControl {
     pub(super) exit_reported: watch::Sender<bool>,
 }
 
+/// A write handed to a terminal, waiting for its write queue to take it; dropping it leaves the
+/// write in line.
+pub struct WriteTaken {
+    pub(super) answer: oneshot::Receiver<Result<(), TerminalWriteError>>,
+    pub(super) control: Arc<TerminalControl>,
+}
+
 impl TerminalControl {
     /// The process id of the program the terminal started, where the system gives one.
     pub(crate) fn process_id(&self) -> Option<u32> {
@@ -282,13 +289,6 @@ impl TerminalControl {
             .lock()
             .expect("no panic holds a terminal's lock, since a panic ends the daemon")
     }
-}
-
-/// A write handed to a terminal, waiting for its write queue to take it; dropping it leaves the
-/// write in line.
-pub struct WriteTaken {
-    pub(super) answer: oneshot::Receiver<Result<(), TerminalWriteError>>,
-    pub(super) control: Arc<TerminalControl>,
 }
 
 impl WriteTaken {

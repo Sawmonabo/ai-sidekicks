@@ -10,6 +10,10 @@ use sidekicks_std::file::remove_tree_awaited;
 
 use crate::driver::contract::error::DriverError;
 
+// A read's own folder while the read runs: a read dropped before it answers, as a bound on the
+// read drops it, removes the folder on a blocking thread.
+struct ReadFolder(Option<PathBuf>);
+
 /// Runs `read` on a folder of its own under `reads_folder` in `data_folder`, then removes the
 /// folder, also when the read is dropped before it answers; the read's answer stands whether or
 /// not the folder goes, and a failed removal is logged. Fails as the folder cannot be made, or as
@@ -36,10 +40,6 @@ pub(crate) fn compose_reads_folder(data_folder: &Path, reads_folder: &[&str]) ->
         .iter()
         .fold(data_folder.to_path_buf(), |folder, name| folder.join(name))
 }
-
-// A read's own folder while the read runs: a read dropped before it answers, as a bound on the
-// read drops it, removes the folder on a blocking thread.
-struct ReadFolder(Option<PathBuf>);
 
 impl Drop for ReadFolder {
     fn drop(&mut self) {

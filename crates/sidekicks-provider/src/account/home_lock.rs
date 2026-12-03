@@ -36,6 +36,35 @@ struct SigningIn {
     ended: Notify,
 }
 
+/// A home's mark as one a sign-in's flow runs in, let go when dropped.
+pub struct SigningInMark {
+    signing_in: Arc<SigningIn>,
+    provider_account_id: ProviderAccountId,
+}
+
+// How a shared act takes its account's home: only when no other act holds it, or once it is free.
+#[derive(Clone, Copy)]
+enum HomeWait {
+    IfFree,
+    UntilFree,
+}
+
+/// A shared act ended without an answer: its task panicked or the runtime stopped under it.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("the act in the account's credential home ended without an answer")]
+pub struct AccountHomeActEnded(#[source] Arc<JoinError>);
+
+// One act in flight, which every asker on its account awaits; `None` when the home was held.
+type AccountHomeFlight<Answer> =
+    Shared<BoxFuture<'static, Result<Option<Answer>, AccountHomeActEnded>>>;
+
+/// One kind of act in account homes whose answer serves every asker: at most one in flight per
+/// account, run under the home's hold; see the module doc.
+pub struct AccountHomeFlights<Answer> {
+    home_lock: Arc<AccountHomeLock>,
+    in_flight: Arc<Mutex<HashMap<ProviderAccountId, AccountHomeFlight<Answer>>>>,
+}
+
 impl AccountHomeLock {
     /// Waits for `provider_account_id`'s home behind every act that asked for it first and answers
     /// the hold, which frees the home when it drops.
@@ -74,42 +103,6 @@ impl AccountHomeLock {
             ended.await;
         }
     }
-}
-
-/// A home's mark as one a sign-in's flow runs in, let go when dropped.
-pub struct SigningInMark {
-    signing_in: Arc<SigningIn>,
-    provider_account_id: ProviderAccountId,
-}
-
-impl Drop for SigningInMark {
-    fn drop(&mut self) {
-        lock(&self.signing_in.homes).remove(&self.provider_account_id);
-        self.signing_in.ended.notify_waiters();
-    }
-}
-
-// How a shared act takes its account's home: only when no other act holds it, or once it is free.
-#[derive(Clone, Copy)]
-enum HomeWait {
-    IfFree,
-    UntilFree,
-}
-
-/// A shared act ended without an answer: its task panicked or the runtime stopped under it.
-#[derive(Clone, Debug, thiserror::Error)]
-#[error("the act in the account's credential home ended without an answer")]
-pub struct AccountHomeActEnded(#[source] Arc<JoinError>);
-
-// One act in flight, which every asker on its account awaits; `None` when the home was held.
-type AccountHomeFlight<Answer> =
-    Shared<BoxFuture<'static, Result<Option<Answer>, AccountHomeActEnded>>>;
-
-/// One kind of act in account homes whose answer serves every asker: at most one in flight per
-/// account, run under the home's hold; see the module doc.
-pub struct AccountHomeFlights<Answer> {
-    home_lock: Arc<AccountHomeLock>,
-    in_flight: Arc<Mutex<HashMap<ProviderAccountId, AccountHomeFlight<Answer>>>>,
 }
 
 impl<Answer: Clone + Send + Sync + 'static> AccountHomeFlights<Answer> {
@@ -201,5 +194,12 @@ impl<Answer: Clone + Send + Sync + 'static> AccountHomeFlights<Answer> {
         }
         .boxed()
         .shared()
+    }
+}
+
+impl Drop for SigningInMark {
+    fn drop(&mut self) {
+        lock(&self.signing_in.homes).remove(&self.provider_account_id);
+        self.signing_in.ended.notify_waiters();
     }
 }

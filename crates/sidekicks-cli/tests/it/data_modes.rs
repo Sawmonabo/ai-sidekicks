@@ -13,16 +13,6 @@ use sidekicks_contracts::daemon::data::{DAEMON_DATA_FOLDER_NAME, DAEMON_LOCK_FIL
 
 use crate::helpers::{DaemonEnding, PrivateFolders, built_daemon_program, path_text, text};
 
-/// Makes the data folder under the folders' home with a file in it, and answers the folder and
-/// the file.
-fn make_data_folder_with_marker(folders: &PrivateFolders) -> (PathBuf, PathBuf) {
-    let data_folder = folders.path().join("h").join(DAEMON_DATA_FOLDER_NAME);
-    fs::create_dir(&data_folder).expect("the data folder is made");
-    let marker = data_folder.join("kept");
-    fs::write(&marker, "kept").expect("the marker is written");
-    (data_folder, marker)
-}
-
 // Fails when the restore mode reads the backup before it takes the data folder's lock, since the
 // missing backup then exits 66; when a held folder's refusal maps to any code but 78; and when a
 // mode changes a folder it does not hold.
@@ -132,4 +122,14 @@ fn an_erase_with_no_terminal_and_no_yes_exits_64_and_keeps_the_data_folder() {
         "error: no terminal is here to confirm the command: run it again with --yes\n"
     );
     assert!(marker.is_file(), "the erase changed the data folder");
+}
+
+/// Makes the data folder under the folders' home with a file in it, and answers the folder and
+/// the file.
+fn make_data_folder_with_marker(folders: &PrivateFolders) -> (PathBuf, PathBuf) {
+    let data_folder = folders.path().join("h").join(DAEMON_DATA_FOLDER_NAME);
+    fs::create_dir(&data_folder).expect("the data folder is made");
+    let marker = data_folder.join("kept");
+    fs::write(&marker, "kept").expect("the marker is written");
+    (data_folder, marker)
 }

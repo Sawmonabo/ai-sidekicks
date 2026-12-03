@@ -13,12 +13,6 @@
 //! it, which a change of holder forgets, or else from the console theme the desktop last reported
 //! for every shell.
 
-mod end;
-mod open;
-mod output;
-#[cfg(test)]
-mod tests;
-
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::PathBuf;
@@ -63,6 +57,10 @@ use crate::refusals::terminal_not_found;
 use crate::resize::{ShellResizeError, ShellSize};
 use crate::start::SHELL_TERMINAL_PROGRAM;
 use crate::write::run_command::{CommandShell, ShellRunRequest, ShellRunStart, start_run_command};
+
+mod end;
+mod open;
+mod output;
 
 /// Reads a session's shape and working folder; refuses a session this daemon does not hold
 /// `session.notFound`.
@@ -656,3 +654,6 @@ fn log_failure(shell: &ShellRecord, what: &str, error: &(dyn Error + 'static)) {
         "a shell's work failed"
     );
 }
+
+#[cfg(test)]
+mod tests;

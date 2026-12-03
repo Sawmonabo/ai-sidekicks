@@ -7,21 +7,6 @@
 //! once sent. Beside the read sit the observe, compose, guarded edit and write of one server's
 //! entry in the person's own config, which keep values only in memory.
 
-mod account_switch_offs;
-mod compose;
-mod edit;
-mod entry;
-mod lock;
-mod observe;
-mod plugin_manifest;
-mod policy;
-mod project_key;
-mod write;
-
-pub(crate) use self::account_switch_offs::add_claude_switch_offs;
-pub(crate) use self::compose::compose_claude_mcp_entry;
-pub(crate) use self::entry::{ClaudeDeclaredEntry, ClaudePluginFolders, ClaudeServerEntryReader};
-
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -54,6 +39,21 @@ use crate::driver::mcp_server::address::{ServerAddressIdentity, read_server_addr
 use crate::driver::mcp_server::read::{McpServerPolicy, McpServerSignInSettings};
 use crate::inbound_json::decode_inbound_json;
 
+mod account_switch_offs;
+mod compose;
+mod edit;
+mod entry;
+mod lock;
+mod observe;
+mod plugin_manifest;
+mod policy;
+mod project_key;
+mod write;
+
+pub(crate) use self::account_switch_offs::add_claude_switch_offs;
+pub(crate) use self::compose::compose_claude_mcp_entry;
+pub(crate) use self::entry::{ClaudeDeclaredEntry, ClaudePluginFolders, ClaudeServerEntryReader};
+
 // The settings key naming a project's `.mcp.json` servers its sessions refuse.
 const DISABLED_MCPJSON_SERVERS_KEY: &str = "disabledMcpjsonServers";
 // The stem of the person's own config file, `.claude<suffix>.json`, which holds the `user` and
@@ -84,6 +84,18 @@ pub(crate) const URL_MEMBER: &str = "url";
 /// signs in to the server itself.
 pub(crate) const OAUTH_MEMBER: &str = "oauth";
 
+/// The member of a server entry naming a program Claude Code runs for each request's headers.
+pub(crate) const HEADERS_HELPER_MEMBER: &str = "headersHelper";
+
+/// The `type` of an entry that starts a program, and the transport of an entry with no `type`.
+pub(crate) const STDIO_TYPE: &str = "stdio";
+
+/// The `type` of an entry reached over streamable HTTP.
+pub(crate) const HTTP_TYPE: &str = "http";
+
+/// The `type` of an entry reached over server-sent events.
+pub(crate) const SSE_TYPE: &str = "sse";
+
 /// A remote entry's `oauth` member, read leniently: one that is no object reads as naming nothing.
 pub(super) type ClaudeOAuthMember = Tolerated<ClaudeServerOAuth>;
 
@@ -102,47 +114,6 @@ pub(super) struct ClaudeServerOAuth {
     #[serde(default)]
     auth_server_metadata_url: Tolerated<String>,
 }
-
-impl ClaudeOAuthMember {
-    /// The sign-in settings and the scopes a remote entry with this member names: the client id,
-    /// the callback Claude Code registers for a positive `callbackPort`
-    /// (`http://localhost:<port>/callback`), the metadata address as written, and the space-split
-    /// scopes, `None` where they name none. Every remote entry's settings ask for `offline_access`
-    /// where the authorization server lists it, as Claude Code does.
-    pub(super) fn read_sign_in(&self) -> (McpServerSignInSettings, Option<Vec<String>>) {
-        let absent = ClaudeServerOAuth::default();
-        let oauth = self.read().unwrap_or(&absent);
-        let settings = McpServerSignInSettings {
-            client_id: oauth.client_id.read().cloned(),
-            callback_url: oauth
-                .callback_port
-                .read()
-                .filter(|port| **port > 0)
-                .map(|port| format!("http://localhost:{port}/callback")),
-            authorization_server_metadata_url: oauth.auth_server_metadata_url.read().cloned(),
-            asks_offline_access_where_listed: true,
-        };
-        let scopes = oauth.scopes.read().map(|scopes| {
-            scopes
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect::<Vec<String>>()
-        });
-        (settings, scopes.filter(|scopes| !scopes.is_empty()))
-    }
-}
-
-/// The member of a server entry naming a program Claude Code runs for each request's headers.
-pub(crate) const HEADERS_HELPER_MEMBER: &str = "headersHelper";
-
-/// The `type` of an entry that starts a program, and the transport of an entry with no `type`.
-pub(crate) const STDIO_TYPE: &str = "stdio";
-
-/// The `type` of an entry reached over streamable HTTP.
-pub(crate) const HTTP_TYPE: &str = "http";
-
-/// The `type` of an entry reached over server-sent events.
-pub(crate) const SSE_TYPE: &str = "sse";
 
 /// One attached project root and the folder its files are read at on this computer.
 #[derive(Clone, Debug)]
@@ -166,42 +137,6 @@ pub(crate) struct ClaudePersonConfigFiles {
     pub(crate) person_config: PathBuf,
     /// The user settings file.
     pub(crate) user_settings: PathBuf,
-}
-
-impl ClaudePersonConfigFiles {
-    /// The person's files as a Claude Code process started in `environment` on `home` reads them:
-    /// the config file as Claude Code picks it, a non-empty `.config.json` in the config folder
-    /// over the `.claude.json` in `CLAUDE_CONFIG_DIR`, else in the home, which takes the custom
-    /// sign-in suffix where `CLAUDE_CODE_CUSTOM_OAUTH_URL` holds anything.
-    pub(crate) async fn resolve(environment: &[(String, String)], home: &Path) -> Self {
-        let suffix = PathRules::NATIVE
-            .environment_value(environment, CUSTOM_SIGN_IN_HOST_VARIABLE)
-            .filter(|host| !host.is_empty())
-            .map_or("", |_host| CUSTOM_SIGN_IN_CONFIG_SUFFIX);
-        let person_config_file = format!("{PERSON_CONFIG_FILE_STEM}{suffix}.json");
-        let (config_folder, person_config) = match PathRules::NATIVE
-            .environment_value(environment, CONFIG_FOLDER_VARIABLE)
-            .filter(|folder| !folder.is_empty())
-        {
-            Some(folder) => (
-                Path::new(folder).to_path_buf(),
-                Path::new(folder).join(&person_config_file),
-            ),
-            None => (home.join(".claude"), home.join(&person_config_file)),
-        };
-        let legacy_config = config_folder.join(LEGACY_PERSON_CONFIG_FILE);
-        let is_legacy_read = tokio::fs::metadata(&legacy_config)
-            .await
-            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0);
-        Self {
-            person_config: if is_legacy_read {
-                legacy_config
-            } else {
-                person_config
-            },
-            user_settings: config_folder.join(CLAUDE_USER_SETTINGS_FILE),
-        }
-    }
 }
 
 /// Where the read finds the person's Claude Code config and the files beside it.
@@ -272,25 +207,6 @@ pub(crate) struct ClaudeMcpRootConfig {
     pub(crate) project_key: Option<String>,
 }
 
-/// Whether `kept_out_server_names` names `server_name`, matched as Claude Code matches them: a
-/// `plugin:` name exactly, any other after the fold of each character outside ASCII letters,
-/// digits, `_` and `-` to `_`, so `my server` keeps out `my_server`.
-pub(crate) fn is_kept_out_server(
-    kept_out_server_names: &[McpServerName],
-    server_name: &McpServerName,
-) -> bool {
-    let server_name = server_name.as_str();
-    kept_out_server_names.iter().any(|kept_out| {
-        let kept_out = kept_out.as_str();
-        if kept_out.starts_with("plugin:") || server_name.starts_with("plugin:") {
-            kept_out == server_name
-        } else {
-            compose_claude_tool_server_name(kept_out)
-                == compose_claude_tool_server_name(server_name)
-        }
-    })
-}
-
 /// The person's Claude Code MCP config as the read found it.
 #[derive(Clone, Debug)]
 pub(crate) struct ClaudeMcpConfigReading {
@@ -317,6 +233,140 @@ pub(crate) struct ClaudePluginRoot {
     /// The name Claude Code loads it under from that root: its manifest's `name`, else the root's
     /// folder name, which can differ from the id part the binding takes.
     pub(crate) loaded_name: String,
+}
+
+// A value the read takes when it has the shape it expects, and skips otherwise, so one malformed
+// entry leaves the rest of the file read.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum Tolerated<T> {
+    Read(T),
+    Skipped(IgnoredAny),
+}
+
+// A file's `mcpServers` map, by server name.
+type ClaudeServerMap = Tolerated<BTreeMap<String, Tolerated<ClaudeServerEntry>>>;
+
+// A list of server names.
+type ClaudeNameList = Tolerated<Vec<Tolerated<String>>>;
+
+// The parts of `.claude.json` the read takes; Claude Code keeps much else there.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudePersonConfigFile {
+    #[serde(default)]
+    mcp_servers: ClaudeServerMap,
+    #[serde(default)]
+    projects: Tolerated<BTreeMap<String, Tolerated<ClaudeProjectEntry>>>,
+}
+
+// One project's entry in `.claude.json`, keyed by its root.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_field_names,
+    reason = "the fields name the file's own members"
+)]
+struct ClaudeProjectEntry {
+    #[serde(default)]
+    mcp_servers: ClaudeServerMap,
+    #[serde(default)]
+    disabled_mcp_servers: ClaudeNameList,
+    #[serde(default)]
+    disabled_mcpjson_servers: ClaudeNameList,
+}
+
+// A file holding servers under `mcpServers`: a project's or a plugin's `.mcp.json`, or a plugin's
+// manifest.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeMcpServersFile {
+    #[serde(default)]
+    mcp_servers: ClaudeServerMap,
+}
+
+// One server entry. Environment and header values are skipped as they are read, so no value
+// outlives the parse; the address is held only until it is stripped and folded. It derives no
+// `Debug`, so nothing prints the address.
+#[derive(Deserialize)]
+#[expect(
+    clippy::zero_sized_map_values,
+    reason = "only the keys are read; each value is skipped unread so none outlives the parse"
+)]
+struct ClaudeServerEntry {
+    #[serde(rename = "type", default)]
+    transport: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    env: Option<BTreeMap<String, IgnoredAny>>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    headers: Option<BTreeMap<String, IgnoredAny>>,
+    #[serde(default)]
+    oauth: ClaudeOAuthMember,
+}
+
+// The plugin home's list of installed plugins, by plugin id (`<name>@<marketplace>`).
+#[derive(Default, Deserialize)]
+struct ClaudeInstalledPluginsFile {
+    #[serde(default)]
+    plugins: Tolerated<BTreeMap<String, Tolerated<Vec<Tolerated<ClaudeInstalledPlugin>>>>>,
+}
+
+// One install of a plugin.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeInstalledPlugin {
+    install_path: PathBuf,
+}
+
+// One plugin `installed_plugins.json` lists: its name, its whole id, the root of its first
+// install and its manifest, values included, parsed once for the read; `None` where it has none.
+struct InstalledPluginRoot {
+    name: PluginToken,
+    id: String,
+    root: PathBuf,
+    manifest: Option<Value>,
+}
+
+impl ClaudePersonConfigFiles {
+    /// The person's files as a Claude Code process started in `environment` on `home` reads them:
+    /// the config file as Claude Code picks it, a non-empty `.config.json` in the config folder
+    /// over the `.claude.json` in `CLAUDE_CONFIG_DIR`, else in the home, which takes the custom
+    /// sign-in suffix where `CLAUDE_CODE_CUSTOM_OAUTH_URL` holds anything.
+    pub(crate) async fn resolve(environment: &[(String, String)], home: &Path) -> Self {
+        let suffix = PathRules::NATIVE
+            .environment_value(environment, CUSTOM_SIGN_IN_HOST_VARIABLE)
+            .filter(|host| !host.is_empty())
+            .map_or("", |_host| CUSTOM_SIGN_IN_CONFIG_SUFFIX);
+        let person_config_file = format!("{PERSON_CONFIG_FILE_STEM}{suffix}.json");
+        let (config_folder, person_config) = match PathRules::NATIVE
+            .environment_value(environment, CONFIG_FOLDER_VARIABLE)
+            .filter(|folder| !folder.is_empty())
+        {
+            Some(folder) => (
+                Path::new(folder).to_path_buf(),
+                Path::new(folder).join(&person_config_file),
+            ),
+            None => (home.join(".claude"), home.join(&person_config_file)),
+        };
+        let legacy_config = config_folder.join(LEGACY_PERSON_CONFIG_FILE);
+        let is_legacy_read = tokio::fs::metadata(&legacy_config)
+            .await
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0);
+        Self {
+            person_config: if is_legacy_read {
+                legacy_config
+            } else {
+                person_config
+            },
+            user_settings: config_folder.join(CLAUDE_USER_SETTINGS_FILE),
+        }
+    }
 }
 
 /// Reads the person's Claude Code MCP config from `sources`. A file that is absent, not the
@@ -442,13 +492,33 @@ pub(crate) async fn read_claude_mcp_config(
     })
 }
 
-// A value the read takes when it has the shape it expects, and skips otherwise, so one malformed
-// entry leaves the rest of the file read.
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub(super) enum Tolerated<T> {
-    Read(T),
-    Skipped(IgnoredAny),
+impl ClaudeOAuthMember {
+    /// The sign-in settings and the scopes a remote entry with this member names: the client id,
+    /// the callback Claude Code registers for a positive `callbackPort`
+    /// (`http://localhost:<port>/callback`), the metadata address as written, and the space-split
+    /// scopes, `None` where they name none. Every remote entry's settings ask for `offline_access`
+    /// where the authorization server lists it, as Claude Code does.
+    pub(super) fn read_sign_in(&self) -> (McpServerSignInSettings, Option<Vec<String>>) {
+        let absent = ClaudeServerOAuth::default();
+        let oauth = self.read().unwrap_or(&absent);
+        let settings = McpServerSignInSettings {
+            client_id: oauth.client_id.read().cloned(),
+            callback_url: oauth
+                .callback_port
+                .read()
+                .filter(|port| **port > 0)
+                .map(|port| format!("http://localhost:{port}/callback")),
+            authorization_server_metadata_url: oauth.auth_server_metadata_url.read().cloned(),
+            asks_offline_access_where_listed: true,
+        };
+        let scopes = oauth.scopes.read().map(|scopes| {
+            scopes
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<String>>()
+        });
+        (settings, scopes.filter(|scopes| !scopes.is_empty()))
+    }
 }
 
 impl<T> Default for Tolerated<T> {
@@ -466,84 +536,23 @@ impl<T> Tolerated<T> {
     }
 }
 
-// A file's `mcpServers` map, by server name.
-type ClaudeServerMap = Tolerated<BTreeMap<String, Tolerated<ClaudeServerEntry>>>;
-
-// A list of server names.
-type ClaudeNameList = Tolerated<Vec<Tolerated<String>>>;
-
-// The parts of `.claude.json` the read takes; Claude Code keeps much else there.
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClaudePersonConfigFile {
-    #[serde(default)]
-    mcp_servers: ClaudeServerMap,
-    #[serde(default)]
-    projects: Tolerated<BTreeMap<String, Tolerated<ClaudeProjectEntry>>>,
-}
-
-// One project's entry in `.claude.json`, keyed by its root.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[expect(
-    clippy::struct_field_names,
-    reason = "the fields name the file's own members"
-)]
-struct ClaudeProjectEntry {
-    #[serde(default)]
-    mcp_servers: ClaudeServerMap,
-    #[serde(default)]
-    disabled_mcp_servers: ClaudeNameList,
-    #[serde(default)]
-    disabled_mcpjson_servers: ClaudeNameList,
-}
-
-// A file holding servers under `mcpServers`: a project's or a plugin's `.mcp.json`, or a plugin's
-// manifest.
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClaudeMcpServersFile {
-    #[serde(default)]
-    mcp_servers: ClaudeServerMap,
-}
-
-// One server entry. Environment and header values are skipped as they are read, so no value
-// outlives the parse; the address is held only until it is stripped and folded. It derives no
-// `Debug`, so nothing prints the address.
-#[derive(Deserialize)]
-#[expect(
-    clippy::zero_sized_map_values,
-    reason = "only the keys are read; each value is skipped unread so none outlives the parse"
-)]
-struct ClaudeServerEntry {
-    #[serde(rename = "type", default)]
-    transport: Option<String>,
-    #[serde(default)]
-    command: Option<String>,
-    #[serde(default)]
-    args: Option<Vec<String>>,
-    #[serde(default)]
-    env: Option<BTreeMap<String, IgnoredAny>>,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    headers: Option<BTreeMap<String, IgnoredAny>>,
-    #[serde(default)]
-    oauth: ClaudeOAuthMember,
-}
-
-// The plugin home's list of installed plugins, by plugin id (`<name>@<marketplace>`).
-#[derive(Default, Deserialize)]
-struct ClaudeInstalledPluginsFile {
-    #[serde(default)]
-    plugins: Tolerated<BTreeMap<String, Tolerated<Vec<Tolerated<ClaudeInstalledPlugin>>>>>,
-}
-
-// One install of a plugin.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClaudeInstalledPlugin {
-    install_path: PathBuf,
+/// Whether `kept_out_server_names` names `server_name`, matched as Claude Code matches them: a
+/// `plugin:` name exactly, any other after the fold of each character outside ASCII letters,
+/// digits, `_` and `-` to `_`, so `my server` keeps out `my_server`.
+pub(crate) fn is_kept_out_server(
+    kept_out_server_names: &[McpServerName],
+    server_name: &McpServerName,
+) -> bool {
+    let server_name = server_name.as_str();
+    kept_out_server_names.iter().any(|kept_out| {
+        let kept_out = kept_out.as_str();
+        if kept_out.starts_with("plugin:") || server_name.starts_with("plugin:") {
+            kept_out == server_name
+        } else {
+            compose_claude_tool_server_name(kept_out)
+                == compose_claude_tool_server_name(server_name)
+        }
+    })
 }
 
 // The value at `keys` in `value`, each key a member of the object before it; `None` where one is
@@ -769,15 +778,6 @@ async fn read_plugin_servers(
         });
     }
     Ok((servers, roots))
-}
-
-// One plugin `installed_plugins.json` lists: its name, its whole id, the root of its first
-// install and its manifest, values included, parsed once for the read; `None` where it has none.
-struct InstalledPluginRoot {
-    name: PluginToken,
-    id: String,
-    root: PathBuf,
-    manifest: Option<Value>,
 }
 
 // Each plugin `installed_plugins.json` lists in the plugin home, named as Claude Code names it in

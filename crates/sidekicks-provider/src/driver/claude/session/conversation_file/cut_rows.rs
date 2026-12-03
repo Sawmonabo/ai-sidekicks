@@ -29,6 +29,59 @@ const BLOCK_BYTES: u64 = 1024 * 1024;
 const CONVERSATION_ENTRY_TYPES: [&str; 5] =
     ["user", "assistant", "system", "attachment", "progress"];
 
+// The read from the end back: every row after the last turn's entry or explicit row with no
+// `rewound`, then the entry holding the message.
+struct CutRowsRead<'id> {
+    message_id: &'id str,
+    // Finds the message's id in the file's bytes, from the end back.
+    message_finder: FinderRev<'id>,
+    // The entries the standing cuts began at, as their rows name them.
+    cut_starts: Vec<String>,
+    // Whether every row of the tail, after the last turn's entry or explicit row with no
+    // `rewound`, was read.
+    is_tail_read: bool,
+}
+
+// The last place a finder found its needle in a block before the lines not yet taken, searched
+// again only once the read passes it.
+#[derive(Default)]
+enum LastHit {
+    #[default]
+    Unsearched,
+    At(usize),
+    Absent,
+}
+
+// The members of an entry the read takes, each leniently.
+#[derive(Deserialize)]
+struct ConversationEntry {
+    #[serde(rename = "type", default, deserialize_with = "read_lenient")]
+    entry_type: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    uuid: Option<String>,
+    #[serde(rename = "isSidechain", default, deserialize_with = "read_lenient")]
+    is_sidechain: Option<bool>,
+    #[serde(rename = "explicit", default, deserialize_with = "read_lenient")]
+    is_explicit: Option<bool>,
+    #[serde(rename = "rewound", default, deserialize_with = "read_lenient")]
+    is_rewound: Option<bool>,
+    #[serde(rename = "cutUuid", default, deserialize_with = "read_lenient")]
+    cut_uuid: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    attachment: Option<EntryAttachment>,
+    #[serde(rename = "mergedSendUuids", default, deserialize_with = "read_lenient")]
+    merged_send_uuids: Option<LenientList<String>>,
+}
+
+// An attachment's kind and, for a prompt Claude Code took mid-turn, the id it was sent with.
+#[derive(Deserialize)]
+struct EntryAttachment {
+    #[serde(rename = "type", default, deserialize_with = "read_lenient")]
+    attachment_type: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    source_uuid: Option<String>,
+}
+
 /// Whether a cut Claude Code made took the person's message `message_id` from the conversation
 /// `file`: `CutAway` where a standing cut began at the entry holding it, as its own uuid, as a
 /// prompt Claude Code took mid-turn by its `source_uuid`, or among a merged command's
@@ -142,19 +195,6 @@ fn read_cut_rows(
     Ok(RewindTargetPresence::Held)
 }
 
-// The read from the end back: every row after the last turn's entry or explicit row with no
-// `rewound`, then the entry holding the message.
-struct CutRowsRead<'id> {
-    message_id: &'id str,
-    // Finds the message's id in the file's bytes, from the end back.
-    message_finder: FinderRev<'id>,
-    // The entries the standing cuts began at, as their rows name them.
-    cut_starts: Vec<String>,
-    // Whether every row of the tail, after the last turn's entry or explicit row with no
-    // `rewound`, was read.
-    is_tail_read: bool,
-}
-
 impl<'id> CutRowsRead<'id> {
     fn new(message_id: &'id str) -> Self {
         Self {
@@ -266,16 +306,6 @@ impl<'id> CutRowsRead<'id> {
     }
 }
 
-// The last place a finder found its needle in a block before the lines not yet taken, searched
-// again only once the read passes it.
-#[derive(Default)]
-enum LastHit {
-    #[default]
-    Unsearched,
-    At(usize),
-    Absent,
-}
-
 impl LastHit {
     fn before(&mut self, finder: &FinderRev<'_>, region: &[u8]) -> Option<usize> {
         let is_stale = match *self {
@@ -315,36 +345,6 @@ fn read_whole_object(text: &str) -> sonic_rs::Result<Option<ConversationEntry>> 
     let entry = ConversationEntry::read(&mut deserializer)?;
     deserializer.end()?;
     Ok(entry)
-}
-
-// The members of an entry the read takes, each leniently.
-#[derive(Deserialize)]
-struct ConversationEntry {
-    #[serde(rename = "type", default, deserialize_with = "read_lenient")]
-    entry_type: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    uuid: Option<String>,
-    #[serde(rename = "isSidechain", default, deserialize_with = "read_lenient")]
-    is_sidechain: Option<bool>,
-    #[serde(rename = "explicit", default, deserialize_with = "read_lenient")]
-    is_explicit: Option<bool>,
-    #[serde(rename = "rewound", default, deserialize_with = "read_lenient")]
-    is_rewound: Option<bool>,
-    #[serde(rename = "cutUuid", default, deserialize_with = "read_lenient")]
-    cut_uuid: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    attachment: Option<EntryAttachment>,
-    #[serde(rename = "mergedSendUuids", default, deserialize_with = "read_lenient")]
-    merged_send_uuids: Option<LenientList<String>>,
-}
-
-// An attachment's kind and, for a prompt Claude Code took mid-turn, the id it was sent with.
-#[derive(Deserialize)]
-struct EntryAttachment {
-    #[serde(rename = "type", default, deserialize_with = "read_lenient")]
-    attachment_type: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    source_uuid: Option<String>,
 }
 
 impl ConversationEntry {

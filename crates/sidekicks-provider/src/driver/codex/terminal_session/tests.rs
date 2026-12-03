@@ -57,6 +57,120 @@ const STAND_IN: &str = "driver::codex::terminal_session::tests::a_codex_service_
 /// Codex's notice on the stored turn a service of the daemon's own lists.
 const STORED_FAILURE: &str = "The model refused the request.";
 
+// What the home's service does while a wait on an unread turn end is open.
+#[derive(Debug, Clone, Copy)]
+enum ServiceWhileWaiting {
+    // Its connection drops and the wait reads before the away state is published.
+    DropsBeforeAway,
+    // Another service took its home over and it ended.
+    Replaced,
+    // It is shut down with the daemon.
+    ShutDown,
+    // Its restarts are spent.
+    RestartsSpent,
+    // It stays up while the seat a read opened on the turn still in progress loses its connection.
+    SeatEndsWhileUp,
+    // It stays up while the first read goes unanswered past its deadline.
+    ReadTimesOut,
+    // It answers the first read with a reply that is no page.
+    PageUnparsed,
+    // It answers every read of the first round overloaded, and a service of the daemon's own
+    // cannot start, so only the retry Codex asks for reads the turn.
+    Overloaded,
+    // It answers every read of the first round with a reply that is no page, and a service of the
+    // daemon's own cannot start, so only the conversation's next status change reads the home's
+    // service again.
+    StatusChangeOnlyWake,
+}
+
+// Kills: a wait that gives up on Codex's own service, which the daemon only joined, at the
+// terminal's reconnect window (closed early or read as not reachable while the answer is stored),
+// one that asks whether a terminal still holds the conversation before reading its stored turn,
+// and one answered with a fixed line instead of the turn's own reply.
+#[tokio::test(start_paused = true)]
+async fn an_unread_turn_end_past_the_window_is_answered_from_the_stored_turn() {
+    let mut scripted = start_scripted_joined_service();
+    let (recorded, readings) = recorded_readings();
+    let registry = CodexServiceRegistry::holding(&scripted);
+    let connection = scripted.publish_reconnecting();
+
+    let publishing = publish_unread_turn_end(&registry, &scripted.service, MESSAGE, &readings);
+    tokio::task::yield_now().await;
+    tokio::time::advance(TERMINAL_RECONNECT_WINDOW * 3).await;
+    let while_away = lock(&recorded.readings).clone();
+    scripted.publish_up(connection);
+    let turn = json!({"id": TURN, "status": "completed", "completedAt": 1_767_000_000});
+    answer_turn_list(&mut scripted, &turn).await;
+    answer_reply(&mut scripted, REPLY).await;
+    await_publishing(publishing).await;
+
+    assert!(while_away.is_empty(), "the wait stays open: {while_away:?}");
+    assert_eq!(
+        *lock(&recorded.readings),
+        [SessionMessageReading::Answered {
+            message_id: MESSAGE.to_owned(),
+            turn_record: MESSAGE.to_owned(),
+            answer: Some(REPLY.to_owned()),
+        }]
+    );
+}
+
+// Kills: a failed read in the gap before the away state is published read as not reachable, a
+// wait that holds on to a service another took the home over from, a shutdown with the daemon
+// answered at all, a service whose restarts are spent left open, asked again or read as anything
+// but not reachable with the reopen line, a wait left open on a service that stays up after its
+// seat's connection ends, a read times out, a page does not parse or the service stays overloaded
+// with no service of the daemon's own to read on, one that reads Codex's overloaded answer as the
+// turn's failure, one that polls or never wakes once its reads fail and the conversation's status
+// changes, one left open while Codex's own service stays up answering nothing though the stored
+// turn has ended, and two waits on one folder each starting a service of the daemon's own.
+#[tokio::test(start_paused = true)]
+async fn an_unread_turn_end_reads_not_reachable_only_once_the_homes_service_is_down_for_good() {
+    let answered = SessionMessageReading::Answered {
+        message_id: MESSAGE.to_owned(),
+        turn_record: MESSAGE.to_owned(),
+        answer: Some(REPLY.to_owned()),
+    };
+    let not_reachable = SessionMessageReading::NotReachable {
+        message_id: MESSAGE.to_owned(),
+        reopen: format!("Reopen it in a terminal: codex resume {THREAD}"),
+    };
+    let stored_failure = SessionMessageReading::Failed {
+        message_id: MESSAGE.to_owned(),
+        notice: STORED_FAILURE.to_owned(),
+    };
+    let rows = [
+        (ServiceWhileWaiting::DropsBeforeAway, vec![answered.clone()]),
+        (ServiceWhileWaiting::Replaced, vec![answered.clone()]),
+        (ServiceWhileWaiting::ShutDown, Vec::new()),
+        (ServiceWhileWaiting::RestartsSpent, vec![not_reachable]),
+        (ServiceWhileWaiting::SeatEndsWhileUp, vec![answered.clone()]),
+        (ServiceWhileWaiting::ReadTimesOut, vec![answered.clone()]),
+        (ServiceWhileWaiting::PageUnparsed, vec![answered.clone()]),
+        (ServiceWhileWaiting::Overloaded, vec![answered.clone()]),
+        (ServiceWhileWaiting::StatusChangeOnlyWake, vec![answered]),
+    ];
+
+    for (row, expected) in rows {
+        let readings = read_unread_turn_end(row).await;
+        assert_eq!(readings, expected, "{row:?}");
+    }
+    let (past_silence, launches) = read_past_a_silent_joined_service().await;
+    let other_failure = SessionMessageReading::Failed {
+        message_id: OTHER_MESSAGE.to_owned(),
+        notice: STORED_FAILURE.to_owned(),
+    };
+    assert_eq!(
+        past_silence,
+        [vec![stored_failure], vec![other_failure]],
+        "a joined service up and silent"
+    );
+    assert_eq!(
+        launches, 1,
+        "both waits read on one service of the daemon's own"
+    );
+}
+
 // Listens as Codex does, answering the daemon's start and listing the stored turn its test
 // program gives. Skips unless a test's script started it.
 #[tokio::test]
@@ -116,64 +230,6 @@ fn publish_unread_turn_end(
         ended,
         Arc::clone(readings),
     ))
-}
-
-// Kills: a wait that gives up on Codex's own service, which the daemon only joined, at the
-// terminal's reconnect window (closed early or read as not reachable while the answer is stored),
-// one that asks whether a terminal still holds the conversation before reading its stored turn,
-// and one answered with a fixed line instead of the turn's own reply.
-#[tokio::test(start_paused = true)]
-async fn an_unread_turn_end_past_the_window_is_answered_from_the_stored_turn() {
-    let mut scripted = start_scripted_joined_service();
-    let (recorded, readings) = recorded_readings();
-    let registry = CodexServiceRegistry::holding(&scripted);
-    let connection = scripted.publish_reconnecting();
-
-    let publishing = publish_unread_turn_end(&registry, &scripted.service, MESSAGE, &readings);
-    tokio::task::yield_now().await;
-    tokio::time::advance(TERMINAL_RECONNECT_WINDOW * 3).await;
-    let while_away = lock(&recorded.readings).clone();
-    scripted.publish_up(connection);
-    let turn = json!({"id": TURN, "status": "completed", "completedAt": 1_767_000_000});
-    answer_turn_list(&mut scripted, &turn).await;
-    answer_reply(&mut scripted, REPLY).await;
-    await_publishing(publishing).await;
-
-    assert!(while_away.is_empty(), "the wait stays open: {while_away:?}");
-    assert_eq!(
-        *lock(&recorded.readings),
-        [SessionMessageReading::Answered {
-            message_id: MESSAGE.to_owned(),
-            turn_record: MESSAGE.to_owned(),
-            answer: Some(REPLY.to_owned()),
-        }]
-    );
-}
-
-// What the home's service does while a wait on an unread turn end is open.
-#[derive(Debug, Clone, Copy)]
-enum ServiceWhileWaiting {
-    // Its connection drops and the wait reads before the away state is published.
-    DropsBeforeAway,
-    // Another service took its home over and it ended.
-    Replaced,
-    // It is shut down with the daemon.
-    ShutDown,
-    // Its restarts are spent.
-    RestartsSpent,
-    // It stays up while the seat a read opened on the turn still in progress loses its connection.
-    SeatEndsWhileUp,
-    // It stays up while the first read goes unanswered past its deadline.
-    ReadTimesOut,
-    // It answers the first read with a reply that is no page.
-    PageUnparsed,
-    // It answers every read of the first round overloaded, and a service of the daemon's own
-    // cannot start, so only the retry Codex asks for reads the turn.
-    Overloaded,
-    // It answers every read of the first round with a reply that is no page, and a service of the
-    // daemon's own cannot start, so only the conversation's next status change reads the home's
-    // service again.
-    StatusChangeOnlyWake,
 }
 
 // The readings a wait on an unread turn end publishes while the home's service does `row`, the
@@ -432,60 +488,4 @@ async fn await_publishing(publishing: tokio::task::JoinHandle<()>) {
         .await
         .expect("the wait ends")
         .expect("the publishing task ends");
-}
-
-// Kills: a failed read in the gap before the away state is published read as not reachable, a
-// wait that holds on to a service another took the home over from, a shutdown with the daemon
-// answered at all, a service whose restarts are spent left open, asked again or read as anything
-// but not reachable with the reopen line, a wait left open on a service that stays up after its
-// seat's connection ends, a read times out, a page does not parse or the service stays overloaded
-// with no service of the daemon's own to read on, one that reads Codex's overloaded answer as the
-// turn's failure, one that polls or never wakes once its reads fail and the conversation's status
-// changes, one left open while Codex's own service stays up answering nothing though the stored
-// turn has ended, and two waits on one folder each starting a service of the daemon's own.
-#[tokio::test(start_paused = true)]
-async fn an_unread_turn_end_reads_not_reachable_only_once_the_homes_service_is_down_for_good() {
-    let answered = SessionMessageReading::Answered {
-        message_id: MESSAGE.to_owned(),
-        turn_record: MESSAGE.to_owned(),
-        answer: Some(REPLY.to_owned()),
-    };
-    let not_reachable = SessionMessageReading::NotReachable {
-        message_id: MESSAGE.to_owned(),
-        reopen: format!("Reopen it in a terminal: codex resume {THREAD}"),
-    };
-    let stored_failure = SessionMessageReading::Failed {
-        message_id: MESSAGE.to_owned(),
-        notice: STORED_FAILURE.to_owned(),
-    };
-    let rows = [
-        (ServiceWhileWaiting::DropsBeforeAway, vec![answered.clone()]),
-        (ServiceWhileWaiting::Replaced, vec![answered.clone()]),
-        (ServiceWhileWaiting::ShutDown, Vec::new()),
-        (ServiceWhileWaiting::RestartsSpent, vec![not_reachable]),
-        (ServiceWhileWaiting::SeatEndsWhileUp, vec![answered.clone()]),
-        (ServiceWhileWaiting::ReadTimesOut, vec![answered.clone()]),
-        (ServiceWhileWaiting::PageUnparsed, vec![answered.clone()]),
-        (ServiceWhileWaiting::Overloaded, vec![answered.clone()]),
-        (ServiceWhileWaiting::StatusChangeOnlyWake, vec![answered]),
-    ];
-
-    for (row, expected) in rows {
-        let readings = read_unread_turn_end(row).await;
-        assert_eq!(readings, expected, "{row:?}");
-    }
-    let (past_silence, launches) = read_past_a_silent_joined_service().await;
-    let other_failure = SessionMessageReading::Failed {
-        message_id: OTHER_MESSAGE.to_owned(),
-        notice: STORED_FAILURE.to_owned(),
-    };
-    assert_eq!(
-        past_silence,
-        [vec![stored_failure], vec![other_failure]],
-        "a joined service up and silent"
-    );
-    assert_eq!(
-        launches, 1,
-        "both waits read on one service of the daemon's own"
-    );
 }

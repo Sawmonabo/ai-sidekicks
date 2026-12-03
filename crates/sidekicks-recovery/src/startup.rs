@@ -25,10 +25,6 @@
 //! before the next page it would fold; what it had yet to rebuild stays listed for the next start's
 //! pass, and a step that fails once the stop came is never read as a failed store.
 
-mod heal;
-mod receipt_sessions;
-mod session;
-
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::PathBuf;
@@ -90,6 +86,10 @@ use crate::projection_rebuild::{
 use crate::restart_settle::{RestartSettle, RestartSettleError, RestartTally};
 use crate::status::RecoveryStatusTracker;
 use crate::stop_intent::{StopIntent, StopIntentError, StopIntentFile};
+
+mod heal;
+mod receipt_sessions;
+mod session;
 
 /// The statements the pass's own reads run: the failed passes since the last that succeeded, and
 /// the eight every-session listings of what the restart left (the live runs, which the settle at
@@ -223,6 +223,15 @@ struct PassListing {
     holding_tool_calls: BTreeSet<SessionId>,
     // Every closed one, whose close a restart cut short before its calls settled.
     closed_holding_tool_calls: BTreeSet<SessionId>,
+}
+
+// What every recovery event of one pass names.
+struct PassRecord {
+    machine_id: MachineId,
+    recovery_id: RecoveryId,
+    phase: RecoveryPhase,
+    attempt_number: SafeInt<1>,
+    started: Instant,
 }
 
 impl StartupRecovery {
@@ -705,15 +714,6 @@ impl StartupRecovery {
             .await?;
         Ok(())
     }
-}
-
-// What every recovery event of one pass names.
-struct PassRecord {
-    machine_id: MachineId,
-    recovery_id: RecoveryId,
-    phase: RecoveryPhase,
-    attempt_number: SafeInt<1>,
-    started: Instant,
 }
 
 impl PassRecord {

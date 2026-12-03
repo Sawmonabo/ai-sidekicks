@@ -8,11 +8,6 @@
 //! `result`). A record or span naming another session than its process's is refused and counted,
 //! and an export of a process no session holds is passed over, since its own `result` prices it.
 
-mod records;
-mod requests;
-#[cfg(test)]
-mod tests;
-
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{Arc, Mutex, Weak};
@@ -48,6 +43,9 @@ use crate::pricing::receiver::bearers::TelemetryHolderId;
 use crate::pricing::receiver::records::RecordRefusal;
 use crate::pricing::receiver::{TelemetryExport, TelemetryExportReader};
 use crate::usage_delta_accountant::{MeteredUsageDelta, UsageRequestFacts, meter_from_zero};
+
+mod records;
+mod requests;
 
 /// Claude Code's log and trace batch interval, which every process's settings document sets.
 pub(crate) const CLAUDE_EXPORT_INTERVAL: Duration = Duration::from_secs(1);
@@ -462,3 +460,6 @@ impl TelemetryExportReader for ClaudeExports {
         Box::pin(ready(()))
     }
 }
+
+#[cfg(test)]
+mod tests;

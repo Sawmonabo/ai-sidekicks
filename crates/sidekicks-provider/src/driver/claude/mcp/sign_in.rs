@@ -21,10 +21,6 @@
 //! credentials file holds for the process before it starts, as the person's own credentials hold
 //! it for their Claude Code.
 
-pub(crate) mod address;
-pub(crate) mod owner_client_secret;
-pub(crate) mod saved_credentials;
-
 use std::error::Error;
 use std::future;
 use std::path::{Path, PathBuf};
@@ -82,6 +78,10 @@ use crate::driver::mcp_server::address::names_server_at;
 use crate::driver::mcp_server::sign_in_folder::SignInFolder;
 use crate::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS;
 use crate::spawn_environment::remove_environment_names;
+
+pub(crate) mod address;
+pub(crate) mod owner_client_secret;
+pub(crate) mod saved_credentials;
 
 /// The data folder's folder each sign-in makes its own folder in.
 const CLAUDE_MCP_SIGN_IN_FOLDER: [&str; 2] = ["claude", "mcp-sign-in"];
@@ -160,40 +160,6 @@ pub(crate) enum ClaudeSignInError {
 #[error("{0}")]
 pub(crate) struct ClaudeReportedError(String);
 
-impl From<ClaudeSignInError> for DriverError {
-    /// A sign-in that ran out of time, an answer that does not read, or a sign-in Claude Code did
-    /// not save whole is the sign-in's failure of that kind; a process that ended, or reported an
-    /// error, before the sign-in finished answers `provider.unavailable` with its words bounded as
-    /// `providerFailureDetail`; every other failure is the daemon's own.
-    fn from(error: ClaudeSignInError) -> Self {
-        match error {
-            ClaudeSignInError::Unfinished => {
-                Self::SignInFailed(ProviderSignInFailure::DidNotFinishInTime)
-            }
-            ClaudeSignInError::ReplyUnreadable(_cause) => {
-                Self::SignInFailed(ProviderSignInFailure::ReplyUnreadable)
-            }
-            ClaudeSignInError::NoSavedSignIn | ClaudeSignInError::NoClient => {
-                Self::SignInFailed(ProviderSignInFailure::SignInNotSaved)
-            }
-            ended @ (ClaudeSignInError::ProcessReported(_) | ClaudeSignInError::ProcessEnded) => {
-                Self::from(provider_failure_refusal(
-                    &DESCRIPTOR.provider_id(),
-                    "Claude Code's MCP sign-in process failed before the sign-in finished",
-                    RefusalCode::ProviderUnavailable,
-                    ended,
-                ))
-            }
-            other @ (ClaudeSignInError::FolderUnmade(_)
-            | ClaudeSignInError::CallerGone
-            | ClaudeSignInError::NoDaemonReceiver
-            | ClaudeSignInError::WatchFailed(_)
-            | ClaudeSignInError::CredentialsUnreadable(_)
-            | ClaudeSignInError::KeychainItemLeft { .. }) => Self::Internal(Box::new(other)),
-        }
-    }
-}
-
 /// What starts the one process of a sign-in: its environment, the account it runs for, the
 /// sign-in's own folder it runs in, and the file declaring the server it loads, where it is handed
 /// one.
@@ -228,6 +194,53 @@ pub(crate) struct ClaudeMcpSignInSources<'sources> {
     pub(crate) account_servers: &'sources ClaudeAccountServerReads,
     /// Reads Claude Code's stored credentials and removes the sign-in's keychain item.
     pub(crate) credentials: &'sources ClaudeSignInReader,
+}
+
+// Removes, when dropped armed, the keychain item named for the sign-in's credential folder on a
+// task of its own, so a sign-in dropped or failed before its read leaves no token in the keychain.
+struct KeychainItemRemoval {
+    credentials: ClaudeSignInReader,
+    environment: Vec<(String, String)>,
+    is_armed: bool,
+}
+
+// Where a sign-in's saved credentials appear: the folder's file, which the folder's watch
+// reports, and the keychain item named for the folder, which `credentials` reads.
+struct SavedSignInPlaces<'places> {
+    credentials: &'places ClaudeSignInReader,
+    environment: &'places [(String, String)],
+    folder: &'places Path,
+}
+
+// The members of `mcp_authenticate`'s answer the sign-in reads.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthenticateReply {
+    #[serde(default)]
+    auth_url: Option<String>,
+    #[serde(default)]
+    redirect_scheme: Option<String>,
+}
+
+// The browser's legs of one sign-in: where its authorization address goes out, and the daemon's
+// receiver the browser comes back to.
+struct SignInBrowser<'redirect> {
+    authorization_url: oneshot::Sender<Url>,
+    redirect_url: &'redirect Url,
+    browser_return: oneshot::Receiver<Url>,
+}
+
+// The members of a frame that say it reports an error.
+#[derive(Deserialize)]
+struct ReportedErrorFrame {
+    #[serde(default)]
+    error: Option<Value>,
+    #[serde(default)]
+    is_error: Option<bool>,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    errors: Vec<Value>,
 }
 
 /// Signs in to `request`'s server through Claude Code's own client, in one process `starts`
@@ -431,6 +444,40 @@ pub(crate) async fn remove_left_claude_sign_ins(
         .map_err(|error| DriverError::Internal(Box::new(error)))
 }
 
+impl From<ClaudeSignInError> for DriverError {
+    /// A sign-in that ran out of time, an answer that does not read, or a sign-in Claude Code did
+    /// not save whole is the sign-in's failure of that kind; a process that ended, or reported an
+    /// error, before the sign-in finished answers `provider.unavailable` with its words bounded as
+    /// `providerFailureDetail`; every other failure is the daemon's own.
+    fn from(error: ClaudeSignInError) -> Self {
+        match error {
+            ClaudeSignInError::Unfinished => {
+                Self::SignInFailed(ProviderSignInFailure::DidNotFinishInTime)
+            }
+            ClaudeSignInError::ReplyUnreadable(_cause) => {
+                Self::SignInFailed(ProviderSignInFailure::ReplyUnreadable)
+            }
+            ClaudeSignInError::NoSavedSignIn | ClaudeSignInError::NoClient => {
+                Self::SignInFailed(ProviderSignInFailure::SignInNotSaved)
+            }
+            ended @ (ClaudeSignInError::ProcessReported(_) | ClaudeSignInError::ProcessEnded) => {
+                Self::from(provider_failure_refusal(
+                    &DESCRIPTOR.provider_id(),
+                    "Claude Code's MCP sign-in process failed before the sign-in finished",
+                    RefusalCode::ProviderUnavailable,
+                    ended,
+                ))
+            }
+            other @ (ClaudeSignInError::FolderUnmade(_)
+            | ClaudeSignInError::CallerGone
+            | ClaudeSignInError::NoDaemonReceiver
+            | ClaudeSignInError::WatchFailed(_)
+            | ClaudeSignInError::CredentialsUnreadable(_)
+            | ClaudeSignInError::KeychainItemLeft { .. }) => Self::Internal(Box::new(other)),
+        }
+    }
+}
+
 // Removes the keychain item of the sign-in that left `folder`, its account read from the folder's
 // record over the environment `environment_on` composes for it. Fails as the record cannot be
 // read, absent included, as the environment fails, and as the keychain refuses.
@@ -482,13 +529,13 @@ fn sign_in_parent(data_folder: &Path) -> PathBuf {
 }
 
 // The entry `binding`'s server declares: the person's own, re-read with its values through
-// `entries`, for a user, local, project or plugin server, a plugin's placeholders filled, since Claude Code fills them
-// only in the plugin's own files; and for an organization's server the administrator's MCP file's
-// entry of its name, else the one `account`'s managed settings declare, since Claude Code takes
-// the file's entry where both define a name. Fails with `NoPersonServerEntry` for a connector,
-// whose sign-in is the account's own, for an organization's server the file does not declare and
-// no `account` is read for, and where no entry declares the server, so another provider's flow is
-// asked.
+// `entries`, for a user, local, project or plugin server, a plugin's placeholders filled, since
+// Claude Code fills them only in the plugin's own files; and for an organization's server the
+// administrator's MCP file's entry of its name, else the one `account`'s managed settings
+// declare, since Claude Code takes the file's entry where both define a name.
+// Fails with `NoPersonServerEntry` for a connector, whose sign-in is the account's own, for an
+// organization's server the file does not declare and no `account` is read for, and where no
+// entry declares the server, so another provider's flow is asked.
 async fn read_sign_in_entry(
     sources: &ClaudeMcpSignInSources<'_>,
     entries: &mut ClaudeServerEntryReader<'_>,
@@ -567,14 +614,6 @@ fn declares_server_at(
         .is_some_and(|url| names_server_at(&expand_remote_address(url, environment), address))
 }
 
-// Removes, when dropped armed, the keychain item named for the sign-in's credential folder on a
-// task of its own, so a sign-in dropped or failed before its read leaves no token in the keychain.
-struct KeychainItemRemoval {
-    credentials: ClaudeSignInReader,
-    environment: Vec<(String, String)>,
-    is_armed: bool,
-}
-
 impl Drop for KeychainItemRemoval {
     fn drop(&mut self) {
         if !self.is_armed || !self.credentials.has_keychain() {
@@ -597,32 +636,6 @@ impl Drop for KeychainItemRemoval {
             }
         });
     }
-}
-
-// Where a sign-in's saved credentials appear: the folder's file, which the folder's watch
-// reports, and the keychain item named for the folder, which `credentials` reads.
-struct SavedSignInPlaces<'places> {
-    credentials: &'places ClaudeSignInReader,
-    environment: &'places [(String, String)],
-    folder: &'places Path,
-}
-
-// The members of `mcp_authenticate`'s answer the sign-in reads.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AuthenticateReply {
-    #[serde(default)]
-    auth_url: Option<String>,
-    #[serde(default)]
-    redirect_scheme: Option<String>,
-}
-
-// The browser's legs of one sign-in: where its authorization address goes out, and the daemon's
-// receiver the browser comes back to.
-struct SignInBrowser<'redirect> {
-    authorization_url: oneshot::Sender<Url>,
-    redirect_url: &'redirect Url,
-    browser_return: oneshot::Receiver<Url>,
 }
 
 // Runs the sign-in on `channel`: the authorization address handed out through `browser`, then
@@ -729,19 +742,6 @@ async fn read_sign_in_arrivals(
             None => return future::pending().await,
         }
     }
-}
-
-// The members of a frame that say it reports an error.
-#[derive(Deserialize)]
-struct ReportedErrorFrame {
-    #[serde(default)]
-    error: Option<Value>,
-    #[serde(default)]
-    is_error: Option<bool>,
-    #[serde(default)]
-    result: Option<Value>,
-    #[serde(default)]
-    errors: Vec<Value>,
 }
 
 // The error text `frame` reports, sanitized and cut to a bound: its `error`, as text or as an

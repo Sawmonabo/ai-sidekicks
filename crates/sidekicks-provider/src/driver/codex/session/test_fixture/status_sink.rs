@@ -12,6 +12,13 @@ use crate::driver::codex::event_normalizer::CODEX_MCP_SERVER_STARTUP_STATUS_UPDA
 use crate::driver::codex::session::inbound::CodexSessionInbound;
 use crate::driver::mcp_server::status::{McpServerStatusEmission, McpServerStatusSink};
 
+/// A status sink that keeps each emission in order and counts each end of its leg.
+#[derive(Default)]
+pub(crate) struct CountingStatusSink {
+    reported: Mutex<Vec<McpServerStatusEmission>>,
+    ends: AtomicUsize,
+}
+
 /// A tool server's startup in `status` on `thread_id`, with its `error` text where one is given,
 /// as the service sends it.
 pub(crate) fn mcp_server_startup(
@@ -26,13 +33,6 @@ pub(crate) fn mcp_server_startup(
         method: CODEX_MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD.to_owned(),
         params: RawValue::from_string(params.to_string()).expect("the params are JSON"),
     }
-}
-
-/// A status sink that keeps each emission in order and counts each end of its leg.
-#[derive(Default)]
-pub(crate) struct CountingStatusSink {
-    reported: Mutex<Vec<McpServerStatusEmission>>,
-    ends: AtomicUsize,
 }
 
 impl CountingStatusSink {

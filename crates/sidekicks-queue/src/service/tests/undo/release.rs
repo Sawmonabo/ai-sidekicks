@@ -29,73 +29,13 @@ use super::{Fixture, applied_in_place, device, scene};
 use crate::error::QueueError;
 use crate::service::undo::ProviderCut;
 
-/// The edited message an undo sends again, saying `text`.
-fn resend_of(text: &str) -> SessionRestoreResend {
-    SessionRestoreResend {
-        content: MessageText::new(text.to_owned()).expect("a test message"),
-        attachments: None,
-        skills: None,
-        output_speed_for_turn: None,
-    }
-}
-
-impl Fixture {
-    /// The edited message the undo `key` sent.
-    fn resent(&self, key: &ClientUuid) -> QueueItemRecord {
-        QueueItemReader::new(&self.database.reader())
-            .get_by_idempotency_key(&self.session_id, key)
-            .expect("the test reads the edit")
-            .expect("the edit is stored")
-    }
-
-    /// The items of the messages sent after the session's last conversation cut, in log order.
-    fn sent_after_cut(&self) -> Vec<QueueItemId> {
-        let reader = self.database.reader();
-        let mut statement = reader
-            .prepare(
-                "SELECT type, payload FROM session_events WHERE session_id = ?1 ORDER BY sequence",
-            )
-            .expect("the test reads the log");
-        let events: Vec<(String, String)> = statement
-            .query_map([self.session_id.text().as_str()], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .expect("the test reads the log")
-            .collect::<Result<_, _>>()
-            .expect("each event reads as text");
-        let cut_at = events
-            .iter()
-            .rposition(|(event_type, _)| event_type == "agent.run.rolledBack")
-            .expect("the cut is recorded");
-        events[cut_at + 1..]
-            .iter()
-            .filter(|(event_type, _)| event_type == "user.message.sent")
-            .map(|(_, payload)| {
-                let payload: Value = serde_json::from_str(payload).expect("a stored payload");
-                serde_json::from_value(payload["queueItemId"].clone()).expect("a sent item's id")
-            })
-            .collect()
-    }
-
-    /// Puts the lead's waiting messages in `order` as a person does.
-    async fn reorder_lead(&self, order: Vec<QueueItemId>) {
-        self.queue
-            .reorder(AgentQueueItemReorderRequest {
-                session_id: self.session_id,
-                child_handle: None,
-                queue_item_ids: UniqueList::new(order).expect("the order names each once"),
-            })
-            .await
-            .expect("the queue takes the order");
-    }
-
-    /// Makes `run_id` the session's lead run resting interrupted, as the lifecycle leaves one a
-    /// person interrupted.
-    async fn rest_interrupted(&self, run_id: RunId) {
-        self.set_run_state(run_id, "interrupted");
-        self.insert_interrupted_end(run_id, None);
-        self.settle_end(run_id).await;
-    }
+/// What was under way when the undo held the session.
+#[derive(Clone, Copy, Debug)]
+enum UnderWay {
+    /// A send's start of the run it queued.
+    Start,
+    /// A send's continue of the run resting interrupted.
+    Continue,
 }
 
 /// The lead run a send made during an undo goes to.
@@ -402,15 +342,6 @@ async fn back_to_back_undos_resume_a_paused_run_once_with_the_newer_edit_first()
     );
 }
 
-/// What was under way when the undo held the session.
-#[derive(Clone, Copy, Debug)]
-enum UnderWay {
-    /// A send's start of the run it queued.
-    Start,
-    /// A send's continue of the run resting interrupted.
-    Continue,
-}
-
 // An undo retried under the key of one that was canceled holds the session apart from it: the
 // canceled hold's release, which runs on the queue's task once the retry holds, leaves the retry's
 // hold in place, and the send made meanwhile is handed only at the retry's release. Killed by
@@ -517,4 +448,72 @@ async fn an_opening_read_under_way_waits_out_the_undo(#[case] under_way: UnderWa
     let resent = fixture.resent(&key);
     assert_eq!(calls.starts(), [(run_id, resent.id)]);
     assert_eq!(calls.steers(), [(earlier_send, false)]);
+}
+/// The edited message an undo sends again, saying `text`.
+fn resend_of(text: &str) -> SessionRestoreResend {
+    SessionRestoreResend {
+        content: MessageText::new(text.to_owned()).expect("a test message"),
+        attachments: None,
+        skills: None,
+        output_speed_for_turn: None,
+    }
+}
+
+impl Fixture {
+    /// The edited message the undo `key` sent.
+    fn resent(&self, key: &ClientUuid) -> QueueItemRecord {
+        QueueItemReader::new(&self.database.reader())
+            .get_by_idempotency_key(&self.session_id, key)
+            .expect("the test reads the edit")
+            .expect("the edit is stored")
+    }
+
+    /// The items of the messages sent after the session's last conversation cut, in log order.
+    fn sent_after_cut(&self) -> Vec<QueueItemId> {
+        let reader = self.database.reader();
+        let mut statement = reader
+            .prepare(
+                "SELECT type, payload FROM session_events WHERE session_id = ?1 ORDER BY sequence",
+            )
+            .expect("the test reads the log");
+        let events: Vec<(String, String)> = statement
+            .query_map([self.session_id.text().as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .expect("the test reads the log")
+            .collect::<Result<_, _>>()
+            .expect("each event reads as text");
+        let cut_at = events
+            .iter()
+            .rposition(|(event_type, _)| event_type == "agent.run.rolledBack")
+            .expect("the cut is recorded");
+        events[cut_at + 1..]
+            .iter()
+            .filter(|(event_type, _)| event_type == "user.message.sent")
+            .map(|(_, payload)| {
+                let payload: Value = serde_json::from_str(payload).expect("a stored payload");
+                serde_json::from_value(payload["queueItemId"].clone()).expect("a sent item's id")
+            })
+            .collect()
+    }
+
+    /// Puts the lead's waiting messages in `order` as a person does.
+    async fn reorder_lead(&self, order: Vec<QueueItemId>) {
+        self.queue
+            .reorder(AgentQueueItemReorderRequest {
+                session_id: self.session_id,
+                child_handle: None,
+                queue_item_ids: UniqueList::new(order).expect("the order names each once"),
+            })
+            .await
+            .expect("the queue takes the order");
+    }
+
+    /// Makes `run_id` the session's lead run resting interrupted, as the lifecycle leaves one a
+    /// person interrupted.
+    async fn rest_interrupted(&self, run_id: RunId) {
+        self.set_run_state(run_id, "interrupted");
+        self.insert_interrupted_end(run_id, None);
+        self.settle_end(run_id).await;
+    }
 }

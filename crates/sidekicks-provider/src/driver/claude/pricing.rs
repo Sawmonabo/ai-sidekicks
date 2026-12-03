@@ -49,9 +49,6 @@ use crate::usage_delta_accountant::{
     MeteredUsageDelta, UsageAxisCounts, UsageRequestFacts, meter_from_zero,
 };
 
-// A model id as a usage row carries it.
-type ModelId = FreeFormText<EVENT_FIELD_MAX_LEN>;
-
 // The figures a result states per model that a row records: input, cached input, cache write,
 // output and web searches.
 const SPEND_FIGURES: usize = 5;
@@ -72,96 +69,12 @@ const CLAUDE_FAST_SPEED: &str = "fast";
 /// The context size every search is priced at: each Anthropic row prices every size alike.
 const CLAUDE_SEARCH_CONTEXT_SIZE: &str = "medium";
 
+// A model id as a usage row carries it.
+type ModelId = FreeFormText<EVENT_FIELD_MAX_LEN>;
+
 /// Claude Code's pricing rule, which reads no sign-in kind: a plan and an API key take the same
 /// rates.
 pub(crate) struct ClaudeRequestPricer;
-
-impl RequestPricer for ClaudeRequestPricer {
-    fn needs_sign_in_kind(&self) -> bool {
-        false
-    }
-
-    fn prices_key(&self, table: &PriceTable, key: &UnpricedUsageKey) -> bool {
-        let Some(row) = key
-            .model_id
-            .as_ref()
-            .and_then(|model_id| table.row(model_id.as_str()))
-        else {
-            return false;
-        };
-        let Some(speed) = ClaudeSpeed::read(key.speed.as_ref().map(BoundedText::as_str)) else {
-            return false;
-        };
-        let region = key.processing_region.as_ref().map(BoundedText::as_str);
-        row.speed(speed.row_word()).is_some() && row.region(region, CLAUDE_REGION_WORDS).is_some()
-    }
-
-    // A model listed as fast may run at `fast` besides the standard speed.
-    fn prices_listed_model(&self, table: &PriceTable, model: &ProviderModel) -> bool {
-        table
-            .row(model.id.as_str())
-            .is_some_and(|row| !model.fast || row.speed(ClaudeSpeed::Fast.row_word()).is_some())
-    }
-
-    fn price(
-        &self,
-        table: &PriceTable,
-        key: &UnpricedUsageKey,
-        request: &UnpricedRequest,
-        _sign_in_kind: Option<ProviderAuthMode>,
-    ) -> RequestPricing {
-        let (Some(model_id), Some(speed)) = (
-            key.model_id.as_ref(),
-            ClaudeSpeed::read(key.speed.as_ref().map(BoundedText::as_str)),
-        ) else {
-            return RequestPricing::HeldForPrice;
-        };
-        let long_context_tokens = request
-            .rows
-            .iter()
-            .map(|row| {
-                let counts = RowCounts::of(row);
-                counts
-                    .input
-                    .saturating_add(counts.cache_read)
-                    .saturating_add(counts.cache_write)
-            })
-            .fold(0, u64::saturating_add);
-        let rows: Vec<RequestUsage<'_>> = request
-            .rows
-            .iter()
-            .map(|row| {
-                let counts = RowCounts::of(row);
-                let cache_write_extended = count(row.cache_write_extended_tokens);
-                RequestUsage {
-                    model_id: model_id.as_str(),
-                    speed: speed.row_word(),
-                    region: key.processing_region.as_ref().map(BoundedText::as_str),
-                    region_words: CLAUDE_REGION_WORDS,
-                    long_context_tokens,
-                    extended_cache_lifetime_hours: 1,
-                    tokens: RequestTokenCounts {
-                        input: counts.input,
-                        output: counts.output,
-                        cache_read: counts.cache_read,
-                        cache_write: counts.cache_write.saturating_sub(cache_write_extended),
-                        cache_write_extended,
-                    },
-                    web_searches: count(row.web_search_requests),
-                    search_context_size: CLAUDE_SEARCH_CONTEXT_SIZE,
-                    published_search_rate: None,
-                }
-            })
-            .collect();
-        match quote_request_rows(table, &rows) {
-            Ok(shares) => RequestPricing::Priced {
-                cost_source: UsageCostSource::DerivedExact,
-                shares,
-            },
-            Err(_refusal) => RequestPricing::HeldForPrice,
-        }
-    }
-}
 
 /// One process's rows waiting for their price, by model, with what its results' figures and its
 /// rows have not yet matched: the calls streamed ahead of the result that states them.
@@ -197,6 +110,44 @@ pub(crate) struct ClaudeKeptRow {
     row: LiveUsageRow,
     spent: [u64; SPEND_FIGURES],
     region: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
+}
+
+/// Where a one-turn process's spend is charged: its session, the binding and owner its rows are
+/// recorded on, and the account it ran on.
+pub(crate) struct ClaudeOneTurnCharge {
+    /// The session.
+    pub(crate) session_id: SessionId,
+    /// The binding the rows are recorded on.
+    pub(crate) binding_id: RuntimeBindingId,
+    /// Whose spend the rows are.
+    pub(crate) owner: MeteredUsageOwner,
+    /// The account the process ran on.
+    pub(crate) provider_account_id: ProviderAccountId,
+}
+
+/// Records and prices what one-turn processes spent, through the usage record and the live
+/// pricing the session's stream shares.
+pub(crate) struct ClaudeOneTurnPricing {
+    /// The usage record, once registered.
+    pub(crate) usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
+    /// The live pricing.
+    pub(crate) live: Arc<LivePricing>,
+}
+
+// A stored row's input, output, cache-read and whole cache-write counts, each 0 where it holds
+// none.
+struct RowCounts {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+}
+
+// The speeds a Claude request is priced at.
+#[derive(Clone, Copy)]
+enum ClaudeSpeed {
+    Standard,
+    Fast,
 }
 
 /// Records `metered` through `sink`, answering the row to keep for its price where the record
@@ -241,28 +192,6 @@ pub(crate) async fn price_claude_rows(
             .price(session_id, &model.model_id, model.rows, figure)
             .await;
     }
-}
-
-/// Where a one-turn process's spend is charged: its session, the binding and owner its rows are
-/// recorded on, and the account it ran on.
-pub(crate) struct ClaudeOneTurnCharge {
-    /// The session.
-    pub(crate) session_id: SessionId,
-    /// The binding the rows are recorded on.
-    pub(crate) binding_id: RuntimeBindingId,
-    /// Whose spend the rows are.
-    pub(crate) owner: MeteredUsageOwner,
-    /// The account the process ran on.
-    pub(crate) provider_account_id: ProviderAccountId,
-}
-
-/// Records and prices what one-turn processes spent, through the usage record and the live
-/// pricing the session's stream shares.
-pub(crate) struct ClaudeOneTurnPricing {
-    /// The usage record, once registered.
-    pub(crate) usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
-    /// The live pricing.
-    pub(crate) live: Arc<LivePricing>,
 }
 
 impl ClaudeOneTurnPricing {
@@ -486,20 +415,98 @@ impl ClaudeResultPricing {
     }
 }
 
+impl RequestPricer for ClaudeRequestPricer {
+    fn needs_sign_in_kind(&self) -> bool {
+        false
+    }
+
+    fn prices_key(&self, table: &PriceTable, key: &UnpricedUsageKey) -> bool {
+        let Some(row) = key
+            .model_id
+            .as_ref()
+            .and_then(|model_id| table.row(model_id.as_str()))
+        else {
+            return false;
+        };
+        let Some(speed) = ClaudeSpeed::read(key.speed.as_ref().map(BoundedText::as_str)) else {
+            return false;
+        };
+        let region = key.processing_region.as_ref().map(BoundedText::as_str);
+        row.speed(speed.row_word()).is_some() && row.region(region, CLAUDE_REGION_WORDS).is_some()
+    }
+
+    // A model listed as fast may run at `fast` besides the standard speed.
+    fn prices_listed_model(&self, table: &PriceTable, model: &ProviderModel) -> bool {
+        table
+            .row(model.id.as_str())
+            .is_some_and(|row| !model.fast || row.speed(ClaudeSpeed::Fast.row_word()).is_some())
+    }
+
+    fn price(
+        &self,
+        table: &PriceTable,
+        key: &UnpricedUsageKey,
+        request: &UnpricedRequest,
+        _sign_in_kind: Option<ProviderAuthMode>,
+    ) -> RequestPricing {
+        let (Some(model_id), Some(speed)) = (
+            key.model_id.as_ref(),
+            ClaudeSpeed::read(key.speed.as_ref().map(BoundedText::as_str)),
+        ) else {
+            return RequestPricing::HeldForPrice;
+        };
+        let long_context_tokens = request
+            .rows
+            .iter()
+            .map(|row| {
+                let counts = RowCounts::of(row);
+                counts
+                    .input
+                    .saturating_add(counts.cache_read)
+                    .saturating_add(counts.cache_write)
+            })
+            .fold(0, u64::saturating_add);
+        let rows: Vec<RequestUsage<'_>> = request
+            .rows
+            .iter()
+            .map(|row| {
+                let counts = RowCounts::of(row);
+                let cache_write_extended = count(row.cache_write_extended_tokens);
+                RequestUsage {
+                    model_id: model_id.as_str(),
+                    speed: speed.row_word(),
+                    region: key.processing_region.as_ref().map(BoundedText::as_str),
+                    region_words: CLAUDE_REGION_WORDS,
+                    long_context_tokens,
+                    extended_cache_lifetime_hours: 1,
+                    tokens: RequestTokenCounts {
+                        input: counts.input,
+                        output: counts.output,
+                        cache_read: counts.cache_read,
+                        cache_write: counts.cache_write.saturating_sub(cache_write_extended),
+                        cache_write_extended,
+                    },
+                    web_searches: count(row.web_search_requests),
+                    search_context_size: CLAUDE_SEARCH_CONTEXT_SIZE,
+                    published_search_rate: None,
+                }
+            })
+            .collect();
+        match quote_request_rows(table, &rows) {
+            Ok(shares) => RequestPricing::Priced {
+                cost_source: UsageCostSource::DerivedExact,
+                shares,
+            },
+            Err(_refusal) => RequestPricing::HeldForPrice,
+        }
+    }
+}
+
 // The figure `entry` states in micro-dollars where its basis is `list` or `managed`.
 fn stated_figure(entry: &ClaudeModelCost) -> Option<f64> {
     let is_figure = matches!(entry.cost_basis.as_deref(), Some("list" | "managed"));
     let cost_usd = entry.cost_usd.filter(|_| is_figure);
     cost_usd.map(|cost_usd| cost_usd * MICRO_DOLLARS_PER_DOLLAR)
-}
-
-// A stored row's input, output, cache-read and whole cache-write counts, each 0 where it holds
-// none.
-struct RowCounts {
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_write: u64,
 }
 
 impl RowCounts {
@@ -516,13 +523,6 @@ impl RowCounts {
 
 fn count(figure: Option<SafeInt<0>>) -> u64 {
     figure.map_or(0, SafeInt::get)
-}
-
-// The speeds a Claude request is priced at.
-#[derive(Clone, Copy)]
-enum ClaudeSpeed {
-    Standard,
-    Fast,
 }
 
 impl ClaudeSpeed {

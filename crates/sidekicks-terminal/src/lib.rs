@@ -5,17 +5,6 @@
 //! [`TerminalOutput`], its screen copy and scrollback through its [`TerminalScreen`], and the
 //! screen's answers to a program's questions go back through its [`TerminalAnswers`].
 
-mod exit;
-mod input;
-mod kill;
-mod osc_limit;
-mod pty;
-mod read_loop;
-mod screen;
-mod scrollback;
-#[cfg(feature = "test-support")]
-pub mod test_support;
-
 use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -34,6 +23,21 @@ use tokio::sync::OnceCell;
 use tokio::task::{JoinError, JoinSet};
 use uuid::Uuid;
 
+use crate::input::answers::ConsoleInputRead;
+use crate::kill::{ChildEnding, Escalation};
+use crate::read_loop::control::TerminalControl;
+
+mod exit;
+mod input;
+mod kill;
+mod osc_limit;
+mod pty;
+mod read_loop;
+mod screen;
+mod scrollback;
+#[cfg(feature = "test-support")]
+pub mod test_support;
+
 pub use exit::TerminalExit;
 pub use input::answers::{ANSWER_BYTES_LIMIT, TerminalAnswers};
 pub use input::queue::TerminalWriteError;
@@ -44,31 +48,9 @@ pub use read_loop::output::{OutputFilter, TerminalEvent, TerminalOutput};
 pub use screen::{ScreenListener, ScrollbackRead, TerminalScreen};
 pub use sidekicks_platforms::TerminalSignal;
 
-use crate::input::answers::ConsoleInputRead;
-use crate::kill::{ChildEnding, Escalation};
-use crate::read_loop::control::TerminalControl;
-
 /// One terminal's handle for its life, minted at its spawn and stored nowhere.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TerminalHandle(Uuid);
-
-impl TerminalHandle {
-    /// A fresh handle for a terminal being spawned.
-    fn mint() -> Self {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a terminal handle is an ephemeral token no row or event stores"
-        )]
-        let id = Uuid::now_v7();
-        Self(id)
-    }
-}
-
-impl fmt::Display for TerminalHandle {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
 
 /// A shell just started: its handle, its program's process id where the system gives one, its
 /// screen copy and scrollback, and its output and exit.
@@ -134,6 +116,28 @@ pub struct Terminals {
     is_draining: AtomicBool,
     /// The one drain's result, which a later drain answers with.
     drain_result: OnceCell<DrainResult>,
+}
+
+/// How one terminal's drain ended.
+enum DrainOutcome {
+    /// It ended on the graceful stop.
+    Drained,
+    /// It took the kill, or an outright end of its tree had begun.
+    Forced,
+}
+
+/// One live terminal: its loop's control, its pending escalation and how it is ended on Windows.
+struct TerminalEntry {
+    /// Its read loop's control.
+    control: Arc<TerminalControl>,
+    /// Its pending escalation from a stop to an outright end.
+    escalation: Escalation,
+    /// The thread its ending programs start on.
+    spawner: Spawner,
+    /// The daemon's `console` mode, which ends it on Windows.
+    console_helper: Arc<CommandLine>,
+    /// Set once an outright end of its tree began, so the drain counts its exit as forced.
+    is_escalated: AtomicBool,
 }
 
 impl Terminals {
@@ -331,6 +335,23 @@ impl Terminals {
             .await
     }
 
+    /// The process ids of the programs the live terminals started whose exit has not come, a
+    /// terminal whose close failed among them; every program a terminal runs descends from one.
+    pub fn process_ids(&self) -> Vec<u32> {
+        lock_live(&self.live)
+            .values()
+            .filter_map(|entry| running_process_id(entry))
+            .collect()
+    }
+
+    /// The process id of the program the terminal `handle` started, `None` once it exited or for a
+    /// terminal that is gone.
+    pub fn process_id(&self, handle: TerminalHandle) -> Option<u32> {
+        lock_live(&self.live)
+            .get(&handle)
+            .and_then(|entry| running_process_id(entry))
+    }
+
     /// Stops every running terminal within `bound`, the work the first drain does.
     async fn drain_once(&self, bound: Duration) -> DrainResult {
         let running: Vec<Arc<TerminalEntry>> = {
@@ -362,23 +383,6 @@ impl Terminals {
             }
         }
         result
-    }
-
-    /// The process ids of the programs the live terminals started whose exit has not come, a
-    /// terminal whose close failed among them; every program a terminal runs descends from one.
-    pub fn process_ids(&self) -> Vec<u32> {
-        lock_live(&self.live)
-            .values()
-            .filter_map(|entry| running_process_id(entry))
-            .collect()
-    }
-
-    /// The process id of the program the terminal `handle` started, `None` once it exited or for a
-    /// terminal that is gone.
-    pub fn process_id(&self, handle: TerminalHandle) -> Option<u32> {
-        lock_live(&self.live)
-            .get(&handle)
-            .and_then(|entry| running_process_id(entry))
     }
 
     /// Reads how much input waits on the console of the program `process_id`, through the console
@@ -415,73 +419,22 @@ impl Terminals {
     }
 }
 
-/// The process id of the program `entry` started, while its exit has not come.
-fn running_process_id(entry: &TerminalEntry) -> Option<u32> {
-    if entry.control.has_child_exited() {
-        return None;
+impl TerminalHandle {
+    /// A fresh handle for a terminal being spawned.
+    fn mint() -> Self {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a terminal handle is an ephemeral token no row or event stores"
+        )]
+        let id = Uuid::now_v7();
+        Self(id)
     }
-    entry.control.process_id()
 }
 
-/// Locks the live terminals.
-fn lock_live(
-    live: &Mutex<HashMap<TerminalHandle, Arc<TerminalEntry>>>,
-) -> MutexGuard<'_, HashMap<TerminalHandle, Arc<TerminalEntry>>> {
-    live.lock()
-        .expect("no panic holds the terminals' lock, since a panic ends the daemon")
-}
-
-/// How one terminal's drain ended.
-enum DrainOutcome {
-    /// It ended on the graceful stop.
-    Drained,
-    /// It took the kill, or an outright end of its tree had begun.
-    Forced,
-}
-
-/// Gives one terminal the graceful stop, then the kill once `bound` passes without its end; the
-/// bound covers the stop's delivery too.
-async fn drain_terminal(entry: Arc<TerminalEntry>, bound: Duration) -> DrainOutcome {
-    let stopped = tokio::time::timeout(bound, async {
-        let stop = terminal_signal_route(TerminalSignal::Terminate);
-        if let Err(error) = kill::deliver_signal(&entry, &entry.escalation, stop).await {
-            tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                "the graceful stop did not reach a terminal at the drain"
-            );
-        }
-        entry.control.ended().await;
-    })
-    .await;
-    if stopped.is_ok() {
-        return if entry.is_escalated.load(Ordering::SeqCst) {
-            DrainOutcome::Forced
-        } else {
-            DrainOutcome::Drained
-        };
+impl fmt::Display for TerminalHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
     }
-    let kill = terminal_signal_route(TerminalSignal::Kill);
-    if let Err(error) = kill::deliver_signal(&entry, &entry.escalation, kill).await {
-        tracing::warn!(
-            error = &error as &(dyn Error + 'static),
-            "the kill did not reach a terminal at the drain"
-        );
-    }
-    DrainOutcome::Forced
-}
-
-/// One live terminal: its loop's control, its pending escalation and how it is ended on Windows.
-struct TerminalEntry {
-    /// Its read loop's control.
-    control: Arc<TerminalControl>,
-    /// Its pending escalation from a stop to an outright end.
-    escalation: Escalation,
-    /// The thread its ending programs start on.
-    spawner: Spawner,
-    /// The daemon's `console` mode, which ends it on Windows.
-    console_helper: Arc<CommandLine>,
-    /// Set once an outright end of its tree began, so the drain counts its exit as forced.
-    is_escalated: AtomicBool,
 }
 
 impl ChildEnding for TerminalEntry {
@@ -531,4 +484,51 @@ impl ChildEnding for TerminalEntry {
     fn report_forced_end(&self) {
         self.control.report_forced_end();
     }
+}
+
+/// The process id of the program `entry` started, while its exit has not come.
+fn running_process_id(entry: &TerminalEntry) -> Option<u32> {
+    if entry.control.has_child_exited() {
+        return None;
+    }
+    entry.control.process_id()
+}
+
+/// Locks the live terminals.
+fn lock_live(
+    live: &Mutex<HashMap<TerminalHandle, Arc<TerminalEntry>>>,
+) -> MutexGuard<'_, HashMap<TerminalHandle, Arc<TerminalEntry>>> {
+    live.lock()
+        .expect("no panic holds the terminals' lock, since a panic ends the daemon")
+}
+
+/// Gives one terminal the graceful stop, then the kill once `bound` passes without its end; the
+/// bound covers the stop's delivery too.
+async fn drain_terminal(entry: Arc<TerminalEntry>, bound: Duration) -> DrainOutcome {
+    let stopped = tokio::time::timeout(bound, async {
+        let stop = terminal_signal_route(TerminalSignal::Terminate);
+        if let Err(error) = kill::deliver_signal(&entry, &entry.escalation, stop).await {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "the graceful stop did not reach a terminal at the drain"
+            );
+        }
+        entry.control.ended().await;
+    })
+    .await;
+    if stopped.is_ok() {
+        return if entry.is_escalated.load(Ordering::SeqCst) {
+            DrainOutcome::Forced
+        } else {
+            DrainOutcome::Drained
+        };
+    }
+    let kill = terminal_signal_route(TerminalSignal::Kill);
+    if let Err(error) = kill::deliver_signal(&entry, &entry.escalation, kill).await {
+        tracing::warn!(
+            error = &error as &(dyn Error + 'static),
+            "the kill did not reach a terminal at the drain"
+        );
+    }
+    DrainOutcome::Forced
 }

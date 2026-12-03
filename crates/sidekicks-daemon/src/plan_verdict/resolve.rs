@@ -28,9 +28,6 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadError, Databa
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 
-#[cfg(test)]
-mod tests;
-
 /// Resolves the person's verdicts on plans through the planning session's driver and the plan's
 /// guarded settle.
 #[cfg_attr(
@@ -248,3 +245,6 @@ fn plan_not_found(plan_id: PlanId) -> DomainError {
     DomainError::new("This daemon holds no such plan", RefusalCode::PlanNotFound)
         .with_detail(json!({ "planId": plan_id }))
 }
+
+#[cfg(test)]
+mod tests;

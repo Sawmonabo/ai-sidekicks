@@ -99,17 +99,6 @@ pub(crate) struct TokenizerThreadOptions {
     pub(crate) before_line: Option<LineHook>,
 }
 
-impl Default for TokenizerThreadOptions {
-    fn default() -> Self {
-        Self {
-            idle_drop: IDLE_DROP,
-            scope_naming_bytes_budget: SCOPE_NAMING_BYTES_BUDGET,
-            #[cfg(test)]
-            before_line: None,
-        }
-    }
-}
-
 /// What the colorer sends the thread.
 enum ThreadMessage {
     /// A job and the oneshot its answer goes on.
@@ -143,6 +132,53 @@ pub(crate) struct TokenizerThread {
     /// What the thread did, for tests.
     #[cfg(test)]
     counts: Arc<WorkCounts>,
+}
+
+/// What the thread owns: its queue, its settings, and the flag the colorer's stop sets.
+struct ColoringThread {
+    /// The colorer's messages, in order.
+    messages: mpsc::Receiver<ThreadMessage>,
+    /// How the thread runs.
+    options: TokenizerThreadOptions,
+    /// Set once the colorer stops.
+    is_stopped: Arc<AtomicBool>,
+    /// What the thread did, for tests.
+    #[cfg(test)]
+    counts: Arc<WorkCounts>,
+}
+
+/// A built tokenizer and what lives only as long as it: the blocks' settled lines, whose grammar
+/// states belong to its registry, and the bytes it colored in languages that name scopes from
+/// matched text.
+struct BuiltTokenizer {
+    /// The engine and its grammars.
+    tokenizer: Tokenizer,
+    /// Where each recent block's last version settled, least recently colored dropped first.
+    settled_blocks: LruCache<BlockKey, SettledBlock>,
+    /// Source bytes colored in languages whose grammars name scopes from the text they match.
+    scope_naming_bytes: usize,
+}
+
+/// Where a block's last colored version settled, from which its next version resumes.
+#[derive(Clone)]
+struct SettledBlock {
+    /// The language the version was colored as.
+    language: HighlightLanguage,
+    /// Where the version's last complete line ends, with the grammar state after it and the hash
+    /// of the text before it.
+    settled: SettledLines,
+    /// The version's packed spans; those before the boundary are `spans[..settled.span_count]`.
+    spans: Arc<[u32]>,
+}
+
+/// Where a job's tokenization starts.
+enum TokenizeStart {
+    /// From the source's first line.
+    FirstLine,
+    /// After the lines its block's last version settled, which the source may begin with.
+    Settled(SettledBlock),
+    /// Nowhere: no reader holds the source any more.
+    Unwanted,
 }
 
 impl TokenizerThread {
@@ -209,36 +245,15 @@ impl TokenizerThread {
     }
 }
 
-/// Answers a job. Readers that all left need no answer, and their spans are dropped with it.
-fn send_reply(reply: oneshot::Sender<TokenizeReply>, answer: TokenizeReply) {
-    if reply.send(answer).is_err() {
-        tracing::trace!("a tokenization's readers left before its answer");
+impl Default for TokenizerThreadOptions {
+    fn default() -> Self {
+        Self {
+            idle_drop: IDLE_DROP,
+            scope_naming_bytes_budget: SCOPE_NAMING_BYTES_BUDGET,
+            #[cfg(test)]
+            before_line: None,
+        }
     }
-}
-
-/// What the thread owns: its queue, its settings, and the flag the colorer's stop sets.
-struct ColoringThread {
-    /// The colorer's messages, in order.
-    messages: mpsc::Receiver<ThreadMessage>,
-    /// How the thread runs.
-    options: TokenizerThreadOptions,
-    /// Set once the colorer stops.
-    is_stopped: Arc<AtomicBool>,
-    /// What the thread did, for tests.
-    #[cfg(test)]
-    counts: Arc<WorkCounts>,
-}
-
-/// A built tokenizer and what lives only as long as it: the blocks' settled lines, whose grammar
-/// states belong to its registry, and the bytes it colored in languages that name scopes from
-/// matched text.
-struct BuiltTokenizer {
-    /// The engine and its grammars.
-    tokenizer: Tokenizer,
-    /// Where each recent block's last version settled, least recently colored dropped first.
-    settled_blocks: LruCache<BlockKey, SettledBlock>,
-    /// Source bytes colored in languages whose grammars name scopes from the text they match.
-    scope_naming_bytes: usize,
 }
 
 impl BuiltTokenizer {
@@ -249,18 +264,6 @@ impl BuiltTokenizer {
             self.scope_naming_bytes += colored_bytes;
         }
     }
-}
-
-/// Where a block's last colored version settled, from which its next version resumes.
-#[derive(Clone)]
-struct SettledBlock {
-    /// The language the version was colored as.
-    language: HighlightLanguage,
-    /// Where the version's last complete line ends, with the grammar state after it and the hash
-    /// of the text before it.
-    settled: SettledLines,
-    /// The version's packed spans; those before the boundary are `spans[..settled.span_count]`.
-    spans: Arc<[u32]>,
 }
 
 impl ColoringThread {
@@ -414,6 +417,13 @@ impl ColoringThread {
     }
 }
 
+/// Answers a job. Readers that all left need no answer, and their spans are dropped with it.
+fn send_reply(reply: oneshot::Sender<TokenizeReply>, answer: TokenizeReply) {
+    if reply.send(answer).is_err() {
+        tracing::trace!("a tokenization's readers left before its answer");
+    }
+}
+
 /// Builds a fresh tokenizer with an empty settled-lines store.
 fn build_tokenizer() -> Result<BuiltTokenizer, TokenizerBuildError> {
     Ok(BuiltTokenizer {
@@ -421,16 +431,6 @@ fn build_tokenizer() -> Result<BuiltTokenizer, TokenizerBuildError> {
         settled_blocks: LruCache::new(SETTLED_BLOCKS_LIMIT),
         scope_naming_bytes: 0,
     })
-}
-
-/// Where a job's tokenization starts.
-enum TokenizeStart {
-    /// From the source's first line.
-    FirstLine,
-    /// After the lines its block's last version settled, which the source may begin with.
-    Settled(SettledBlock),
-    /// Nowhere: no reader holds the source any more.
-    Unwanted,
 }
 
 /// Where `job` starts: after its block's last settled lines when the source may begin with

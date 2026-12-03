@@ -36,36 +36,6 @@ pub struct Link {
     client: Arc<ClientShared>,
 }
 
-impl Link {
-    /// The handle over `link`, keeping `client` alive.
-    pub(crate) fn new(link: Arc<LinkShared>, client: Arc<ClientShared>) -> Self {
-        Self { link, client }
-    }
-
-    /// The connection this handle holds.
-    pub(crate) fn shared(&self) -> &Arc<LinkShared> {
-        &self.link
-    }
-
-    /// When the last frame of any kind arrived from the daemon.
-    pub fn last_frame_at(&self) -> Instant {
-        self.link.lock().last_frame_at
-    }
-
-    /// Resolves once the link has ended, with why.
-    pub async fn ended(&self) -> LinkFault {
-        self.link.ended.cancelled().await;
-        self.link
-            .fault()
-            .expect("a link's fault is set before it is marked ended")
-    }
-
-    /// Ends the link for `fault`; its calls settle or wait for a resend as any drop does.
-    pub fn close(&self, fault: LinkFault) {
-        self.client.end_link(&self.link, fault);
-    }
-}
-
 /// What one connection's tasks, its client and its subscriptions share.
 pub(crate) struct LinkShared {
     /// The link's number in its client, so a call knows which link it went out on.
@@ -97,6 +67,64 @@ struct LinkState {
     released: HashSet<SubscriptionId>,
     last_frame_at: Instant,
     fault: Option<LinkFault>,
+}
+
+/// Fires the link's socket-closed signal once both tasks have dropped their half.
+struct SocketHalves(CancellationToken);
+
+/// Starts a link over `stream` for `client`: its reader and writer run on their own tasks, which
+/// hold the client weakly, so dropping the client's last handle ends the link and closes the
+/// socket.
+pub(crate) fn start<S>(client: Weak<ClientShared>, generation: u64, stream: S) -> Arc<LinkShared>
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let link = Arc::new(LinkShared::new(generation));
+    let (read_half, write_half) = tokio::io::split(stream);
+    let halves = Arc::new(SocketHalves(link.socket_closed.clone()));
+    tokio::spawn(read_frames(
+        Weak::clone(&client),
+        Arc::clone(&link),
+        FramedRead::new(read_half, FrameCodec),
+        Arc::clone(&halves),
+    ));
+    tokio::spawn(write_frames(
+        client,
+        Arc::clone(&link),
+        FramedWrite::new(write_half, FrameCodec),
+        halves,
+    ));
+    link
+}
+
+impl Link {
+    /// The handle over `link`, keeping `client` alive.
+    pub(crate) fn new(link: Arc<LinkShared>, client: Arc<ClientShared>) -> Self {
+        Self { link, client }
+    }
+
+    /// The connection this handle holds.
+    pub(crate) fn shared(&self) -> &Arc<LinkShared> {
+        &self.link
+    }
+
+    /// When the last frame of any kind arrived from the daemon.
+    pub fn last_frame_at(&self) -> Instant {
+        self.link.lock().last_frame_at
+    }
+
+    /// Resolves once the link has ended, with why.
+    pub async fn ended(&self) -> LinkFault {
+        self.link.ended.cancelled().await;
+        self.link
+            .fault()
+            .expect("a link's fault is set before it is marked ended")
+    }
+
+    /// Ends the link for `fault`; its calls settle or wait for a resend as any drop does.
+    pub fn close(&self, fault: LinkFault) {
+        self.client.end_link(&self.link, fault);
+    }
 }
 
 impl LinkState {
@@ -281,38 +309,10 @@ impl LinkShared {
     }
 }
 
-/// Fires the link's socket-closed signal once both tasks have dropped their half.
-struct SocketHalves(CancellationToken);
-
 impl Drop for SocketHalves {
     fn drop(&mut self) {
         self.0.cancel();
     }
-}
-
-/// Starts a link over `stream` for `client`: its reader and writer run on their own tasks, which
-/// hold the client weakly, so dropping the client's last handle ends the link and closes the
-/// socket.
-pub(crate) fn start<S>(client: Weak<ClientShared>, generation: u64, stream: S) -> Arc<LinkShared>
-where
-    S: AsyncRead + AsyncWrite + Send + 'static,
-{
-    let link = Arc::new(LinkShared::new(generation));
-    let (read_half, write_half) = tokio::io::split(stream);
-    let halves = Arc::new(SocketHalves(link.socket_closed.clone()));
-    tokio::spawn(read_frames(
-        Weak::clone(&client),
-        Arc::clone(&link),
-        FramedRead::new(read_half, FrameCodec),
-        Arc::clone(&halves),
-    ));
-    tokio::spawn(write_frames(
-        client,
-        Arc::clone(&link),
-        FramedWrite::new(write_half, FrameCodec),
-        halves,
-    ));
-    link
 }
 
 /// Ends `link` for `fault` through its client, which settles the calls on it; through the link

@@ -123,6 +123,127 @@ struct Fixture {
     home: TempDir,
 }
 
+// Killed by deleting the binding cursors' follow: a live run's cursor then outlives its session's
+// close.
+#[tokio::test]
+async fn the_started_follows_drop_a_closed_sessions_cursors() {
+    let mut fixture = fixture().await;
+    let followers = Arc::clone(&fixture.log.followers);
+    let binding_cursors = follow_binding_cursors(&fixture.session, &followers);
+    let attachments = start_session_attachments(&fixture.session, &followers, binding_cursors)
+        .await
+        .expect("the attachments start");
+    let session_id = test_session_id();
+    let live_binding = fixture.bind_new_run(session_id).await;
+    assert!(fixture.is_open(&live_binding));
+
+    fixture.publish(
+        session_id,
+        &SessionEvent::SessionClosed(SessionLifecycleChangePayload {
+            session_id,
+            previous_state: Some(SessionState::Active),
+            new_state: SessionState::Closed,
+            actor: None,
+        }),
+    );
+    assert!(
+        !fixture.is_open(&live_binding),
+        "the session's close drops every cursor it held"
+    );
+    // The workspaces' watch ends with the stop, which closes the writes' channel.
+    fixture.writes = None;
+    assert!(
+        attachments
+            .stop(&mut fixture.session, &fixture.workspaces)
+            .await
+            .is_empty()
+    );
+    fixture.folder_watch.stop().await;
+}
+
+// Killed by the stop aborting the chat-version recording instead of waiting for it: the writes
+// already sent are then lost.
+#[tokio::test]
+async fn the_stop_records_every_write_sent_before_it() {
+    const WRITES: usize = 8;
+    let mut fixture = fixture().await;
+    let session_id = test_session_id();
+    insert_session_row(
+        &fixture.database.reader(),
+        session_id.text().as_str(),
+        None,
+        None,
+    );
+    let workspace = managed_workspaces_folder(fixture.home.path()).join(session_id.to_string());
+    std::fs::create_dir_all(&workspace).expect("the test makes the chat's workspace");
+    // The chat's folder is its managed mount, which the chat holds.
+    insert_held_managed_mount(
+        &fixture.database.reader(),
+        &mint_uuid_v7().to_string(),
+        &workspace,
+        session_id.text().as_str(),
+    );
+    let writes = fixture.writes.take().expect("the writes are sent once");
+    for index in 0..WRITES {
+        let name = format!("note-{index}.txt");
+        std::fs::write(workspace.join(&name), format!("note {index}"))
+            .expect("the test writes a file");
+        writes
+            .send(ManagedWorkspaceReport::Write(ManagedWorkspaceWrite {
+                session_id,
+                relative_path: name.into(),
+                kind: ManagedWorkspaceWriteKind::File,
+            }))
+            .await
+            .expect("the recording reads the writes");
+    }
+    drop(writes);
+    let followers = Arc::clone(&fixture.log.followers);
+    let binding_cursors = follow_binding_cursors(&fixture.session, &followers);
+    let attachments = start_session_attachments(&fixture.session, &followers, binding_cursors)
+        .await
+        .expect("the attachments start");
+
+    let failures = attachments
+        .stop(&mut fixture.session, &fixture.workspaces)
+        .await;
+
+    assert!(failures.is_empty(), "{failures:?}");
+    let recorded: i64 = fixture
+        .database
+        .reader()
+        .query_row(
+            "SELECT count(*) FROM artifact_manifests WHERE session_id = ?1",
+            [session_id.text().as_str()],
+            |row| row.get(0),
+        )
+        .expect("the test counts the versions");
+    assert_eq!(recorded, i64::try_from(WRITES).expect("a small count"));
+    fixture.folder_watch.stop().await;
+}
+
+// Killed by deleting either cycle's close from the build: the engine then still takes a run queue
+// or an interventions service, and a run's end or a limit finds none.
+#[tokio::test]
+async fn the_build_closes_the_engines_cycles_before_it_returns() {
+    let fixture = fixture().await;
+    let engine = &fixture.session.engine;
+
+    assert!(
+        engine
+            .set_interrupt_queue(Arc::downgrade(&fixture.session.queue) as Weak<_>)
+            .is_err(),
+        "the engine already holds the run queue"
+    );
+    assert!(
+        engine
+            .set_limit_interrupter(Arc::downgrade(&fixture.session.interventions) as Weak<_>)
+            .is_err(),
+        "the engine already holds the interventions service"
+    );
+    fixture.folder_watch.stop().await;
+}
+
 async fn fixture() -> Fixture {
     let database = TestDatabase::new(schema_parts());
     let log = open_log(&database, None).await;
@@ -332,125 +453,4 @@ impl Fixture {
     fn is_open(&self, binding_id: &RuntimeBindingId) -> bool {
         self.session.binding_cursors.is_binding_open(binding_id)
     }
-}
-
-// Killed by deleting the binding cursors' follow: a live run's cursor then outlives its session's
-// close.
-#[tokio::test]
-async fn the_started_follows_drop_a_closed_sessions_cursors() {
-    let mut fixture = fixture().await;
-    let followers = Arc::clone(&fixture.log.followers);
-    let binding_cursors = follow_binding_cursors(&fixture.session, &followers);
-    let attachments = start_session_attachments(&fixture.session, &followers, binding_cursors)
-        .await
-        .expect("the attachments start");
-    let session_id = test_session_id();
-    let live_binding = fixture.bind_new_run(session_id).await;
-    assert!(fixture.is_open(&live_binding));
-
-    fixture.publish(
-        session_id,
-        &SessionEvent::SessionClosed(SessionLifecycleChangePayload {
-            session_id,
-            previous_state: Some(SessionState::Active),
-            new_state: SessionState::Closed,
-            actor: None,
-        }),
-    );
-    assert!(
-        !fixture.is_open(&live_binding),
-        "the session's close drops every cursor it held"
-    );
-    // The workspaces' watch ends with the stop, which closes the writes' channel.
-    fixture.writes = None;
-    assert!(
-        attachments
-            .stop(&mut fixture.session, &fixture.workspaces)
-            .await
-            .is_empty()
-    );
-    fixture.folder_watch.stop().await;
-}
-
-// Killed by the stop aborting the chat-version recording instead of waiting for it: the writes
-// already sent are then lost.
-#[tokio::test]
-async fn the_stop_records_every_write_sent_before_it() {
-    const WRITES: usize = 8;
-    let mut fixture = fixture().await;
-    let session_id = test_session_id();
-    insert_session_row(
-        &fixture.database.reader(),
-        session_id.text().as_str(),
-        None,
-        None,
-    );
-    let workspace = managed_workspaces_folder(fixture.home.path()).join(session_id.to_string());
-    std::fs::create_dir_all(&workspace).expect("the test makes the chat's workspace");
-    // The chat's folder is its managed mount, which the chat holds.
-    insert_held_managed_mount(
-        &fixture.database.reader(),
-        &mint_uuid_v7().to_string(),
-        &workspace,
-        session_id.text().as_str(),
-    );
-    let writes = fixture.writes.take().expect("the writes are sent once");
-    for index in 0..WRITES {
-        let name = format!("note-{index}.txt");
-        std::fs::write(workspace.join(&name), format!("note {index}"))
-            .expect("the test writes a file");
-        writes
-            .send(ManagedWorkspaceReport::Write(ManagedWorkspaceWrite {
-                session_id,
-                relative_path: name.into(),
-                kind: ManagedWorkspaceWriteKind::File,
-            }))
-            .await
-            .expect("the recording reads the writes");
-    }
-    drop(writes);
-    let followers = Arc::clone(&fixture.log.followers);
-    let binding_cursors = follow_binding_cursors(&fixture.session, &followers);
-    let attachments = start_session_attachments(&fixture.session, &followers, binding_cursors)
-        .await
-        .expect("the attachments start");
-
-    let failures = attachments
-        .stop(&mut fixture.session, &fixture.workspaces)
-        .await;
-
-    assert!(failures.is_empty(), "{failures:?}");
-    let recorded: i64 = fixture
-        .database
-        .reader()
-        .query_row(
-            "SELECT count(*) FROM artifact_manifests WHERE session_id = ?1",
-            [session_id.text().as_str()],
-            |row| row.get(0),
-        )
-        .expect("the test counts the versions");
-    assert_eq!(recorded, i64::try_from(WRITES).expect("a small count"));
-    fixture.folder_watch.stop().await;
-}
-
-// Killed by deleting either cycle's close from the build: the engine then still takes a run queue
-// or an interventions service, and a run's end or a limit finds none.
-#[tokio::test]
-async fn the_build_closes_the_engines_cycles_before_it_returns() {
-    let fixture = fixture().await;
-    let engine = &fixture.session.engine;
-
-    assert!(
-        engine
-            .set_interrupt_queue(Arc::downgrade(&fixture.session.queue) as Weak<_>)
-            .is_err(),
-        "the engine already holds the run queue"
-    );
-    assert!(
-        engine
-            .set_limit_interrupter(Arc::downgrade(&fixture.session.interventions) as Weak<_>)
-            .is_err(),
-        "the engine already holds the interventions service"
-    );
-    fixture.folder_watch.stop().await;
 }

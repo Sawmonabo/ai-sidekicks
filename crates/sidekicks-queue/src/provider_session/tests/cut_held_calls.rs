@@ -22,56 +22,6 @@ use crate::provider_session::errors::ProviderSessionError;
 // The instant every test row is stored at.
 const STORED_AT: &str = "2026-10-14T09:00:00.000Z";
 
-// Writes a row of `event_type` for `tool_call_id` of `run_id` in `session_id`, its payload
-// `members` beside the members every tool row carries; answers its sequence.
-fn write_tool_row(
-    writer: &Connection,
-    (session_id, run_id): (SessionId, RunId),
-    event_type: &str,
-    tool_call_id: &str,
-    mut members: Value,
-) -> i64 {
-    members["sessionId"] = json!(session_id);
-    members["runId"] = json!(run_id);
-    members["toolName"] = json!("mcp__files__export");
-    members["toolCallId"] = json!(tool_call_id);
-    let (sequence, _) = insert_test_event(
-        writer,
-        session_id,
-        json!({ "type": event_type, "payload": members }),
-        None,
-        STORED_AT,
-    );
-    sequence
-}
-
-// The background row of `tool_call_id`.
-fn write_backgrounded(writer: &Connection, run: (SessionId, RunId), tool_call_id: &str) {
-    write_tool_row(
-        writer,
-        run,
-        "agent.toolCall.backgrounded",
-        tool_call_id,
-        json!({ "taskId": format!("task-of-{tool_call_id}"), "survivesRestart": true }),
-    );
-}
-
-// The opening of `tool_call_id`, answering its sequence.
-fn write_invoked(writer: &Connection, run: (SessionId, RunId), tool_call_id: &str) -> i64 {
-    write_tool_row(
-        writer,
-        run,
-        "agent.toolCall.invoked",
-        tool_call_id,
-        json!({}),
-    )
-}
-
-// A call id.
-fn tool_call_id(id: &str) -> ToolCallId {
-    ToolCallId::new(id.to_owned()).expect("a call id")
-}
-
 // The settle names to the driver only the call opened after the point: `call-before`, opened
 // before it and moved to the background after it, stays open in the log. When the driver closes
 // what it was named the settle answers; when it leaves it open the settle fails naming it.
@@ -158,4 +108,54 @@ async fn only_the_cut_turns_held_calls_are_named(#[case] is_closed_by_the_driver
         expected_open.insert(0, tool_call_id("call-after"));
     }
     assert_eq!(still_open, expected_open);
+}
+
+// Writes a row of `event_type` for `tool_call_id` of `run_id` in `session_id`, its payload
+// `members` beside the members every tool row carries; answers its sequence.
+fn write_tool_row(
+    writer: &Connection,
+    (session_id, run_id): (SessionId, RunId),
+    event_type: &str,
+    tool_call_id: &str,
+    mut members: Value,
+) -> i64 {
+    members["sessionId"] = json!(session_id);
+    members["runId"] = json!(run_id);
+    members["toolName"] = json!("mcp__files__export");
+    members["toolCallId"] = json!(tool_call_id);
+    let (sequence, _) = insert_test_event(
+        writer,
+        session_id,
+        json!({ "type": event_type, "payload": members }),
+        None,
+        STORED_AT,
+    );
+    sequence
+}
+
+// The background row of `tool_call_id`.
+fn write_backgrounded(writer: &Connection, run: (SessionId, RunId), tool_call_id: &str) {
+    write_tool_row(
+        writer,
+        run,
+        "agent.toolCall.backgrounded",
+        tool_call_id,
+        json!({ "taskId": format!("task-of-{tool_call_id}"), "survivesRestart": true }),
+    );
+}
+
+// The opening of `tool_call_id`, answering its sequence.
+fn write_invoked(writer: &Connection, run: (SessionId, RunId), tool_call_id: &str) -> i64 {
+    write_tool_row(
+        writer,
+        run,
+        "agent.toolCall.invoked",
+        tool_call_id,
+        json!({}),
+    )
+}
+
+// A call id.
+fn tool_call_id(id: &str) -> ToolCallId {
+    ToolCallId::new(id.to_owned()).expect("a call id")
 }

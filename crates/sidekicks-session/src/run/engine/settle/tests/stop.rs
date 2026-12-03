@@ -33,43 +33,6 @@ use crate::run::state_change::RunWriteCompanions;
 // The stand-in's table for the one statement it adds with no event, as the composer's draft is.
 const CREATE_STOP_MARKS_SQL: &str = "CREATE TABLE stop_marks (session_id TEXT NOT NULL)";
 
-// The stand-in for the queue's builder, which takes no message as taken: each waiting message
-// `canceled` with its event, then one statement with no event.
-fn cancel_waiting(
-    items: &[QueueItemRecord],
-    _run_id: RunId,
-    _taken: &[QueueItemId],
-    now: &WireInstant,
-) -> Result<RunWriteCompanions, SessionEventDraftError> {
-    let mut companions = RunWriteCompanions::default();
-    for item in items {
-        companions.statements.push(leave_queued_statement(
-            &item.id,
-            &QueueItemExit::Outcome(QueueItemOutcome::Canceled),
-            now,
-        ));
-        companions
-            .preceding_events
-            .push(SessionEventDraft::of_session(
-                item.session_id,
-                &SessionEvent::AgentQueueItemCanceled(AgentQueueItemCanceledPayload {
-                    session_id: item.session_id,
-                    queue_item_id: item.id,
-                    state: AgentQueueItemCanceledState::Value,
-                }),
-            )?);
-    }
-    companions.statements.push(WriteStatement {
-        sql: Cow::Borrowed("INSERT INTO stop_marks (session_id) VALUES (@session_id)"),
-        bindings: StatementBindings::Named(vec![text_binding(
-            "@session_id",
-            test_session_id().text().as_str(),
-        )]),
-        expected_row_count: Some(1),
-    });
-    Ok(companions)
-}
-
 // One row of the Stop's settle and what lands between its read and its write.
 #[derive(Clone, Copy, Debug)]
 enum StopCase {
@@ -85,56 +48,6 @@ enum StopCase {
     QueuedWhoseMessageLeftMeanwhile,
     // A running lead, a message queued for it after the read.
     RunningWithAMessageQueuedMeanwhile,
-}
-
-// The run's state and what the case writes for it before the settle.
-struct Seeded {
-    state: RunState,
-    messages: usize,
-}
-
-fn seeded(case: StopCase) -> Seeded {
-    match case {
-        StopCase::QueuedWithTwoMessages | StopCase::QueuedWithAThirdQueuedMeanwhile => Seeded {
-            state: RunState::Queued,
-            messages: 2,
-        },
-        StopCase::QueuedWhoseMessageLeftMeanwhile => Seeded {
-            state: RunState::Queued,
-            messages: 1,
-        },
-        StopCase::WaitingOnTheRefusal | StopCase::WaitingOnUsageCredits => Seeded {
-            state: RunState::WaitingForInput,
-            messages: 0,
-        },
-        StopCase::RunningWithAMessageQueuedMeanwhile => Seeded {
-            state: RunState::Running,
-            messages: 0,
-        },
-    }
-}
-
-// Each run and queue item event of the session's log, in order, with its payload's `member`.
-fn stored_events_of(database: &TestDatabase, member: &str) -> Vec<(String, Option<String>)> {
-    database
-        .reader()
-        .prepare(&format!(
-            "SELECT type, json_extract(payload, '$.{member}') FROM session_events
-              WHERE type LIKE 'agent.run.%' OR type LIKE 'agent.queueItem.%'
-              ORDER BY sequence"
-        ))
-        .expect("the test reads the log")
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .expect("the log reads")
-        .collect::<Result<_, _>>()
-        .expect("each event reads")
-}
-
-fn owned(expected: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
-    expected
-        .iter()
-        .map(|(event_type, member)| ((*event_type).to_owned(), member.map(str::to_owned)))
-        .collect()
 }
 
 // Killed by the builder's pairs dropped (`queued_with_two_messages` keeps its messages queued); by
@@ -353,4 +266,91 @@ async fn a_stop_ends_a_run_and_its_waiting_messages_in_one_write(#[case] case: S
             );
         }
     }
+}
+
+// The run's state and what the case writes for it before the settle.
+struct Seeded {
+    state: RunState,
+    messages: usize,
+}
+
+fn seeded(case: StopCase) -> Seeded {
+    match case {
+        StopCase::QueuedWithTwoMessages | StopCase::QueuedWithAThirdQueuedMeanwhile => Seeded {
+            state: RunState::Queued,
+            messages: 2,
+        },
+        StopCase::QueuedWhoseMessageLeftMeanwhile => Seeded {
+            state: RunState::Queued,
+            messages: 1,
+        },
+        StopCase::WaitingOnTheRefusal | StopCase::WaitingOnUsageCredits => Seeded {
+            state: RunState::WaitingForInput,
+            messages: 0,
+        },
+        StopCase::RunningWithAMessageQueuedMeanwhile => Seeded {
+            state: RunState::Running,
+            messages: 0,
+        },
+    }
+}
+
+// Each run and queue item event of the session's log, in order, with its payload's `member`.
+fn stored_events_of(database: &TestDatabase, member: &str) -> Vec<(String, Option<String>)> {
+    database
+        .reader()
+        .prepare(&format!(
+            "SELECT type, json_extract(payload, '$.{member}') FROM session_events
+              WHERE type LIKE 'agent.run.%' OR type LIKE 'agent.queueItem.%'
+              ORDER BY sequence"
+        ))
+        .expect("the test reads the log")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("the log reads")
+        .collect::<Result<_, _>>()
+        .expect("each event reads")
+}
+
+fn owned(expected: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
+    expected
+        .iter()
+        .map(|(event_type, member)| ((*event_type).to_owned(), member.map(str::to_owned)))
+        .collect()
+}
+
+// The stand-in for the queue's builder, which takes no message as taken: each waiting message
+// `canceled` with its event, then one statement with no event.
+fn cancel_waiting(
+    items: &[QueueItemRecord],
+    _run_id: RunId,
+    _taken: &[QueueItemId],
+    now: &WireInstant,
+) -> Result<RunWriteCompanions, SessionEventDraftError> {
+    let mut companions = RunWriteCompanions::default();
+    for item in items {
+        companions.statements.push(leave_queued_statement(
+            &item.id,
+            &QueueItemExit::Outcome(QueueItemOutcome::Canceled),
+            now,
+        ));
+        companions
+            .preceding_events
+            .push(SessionEventDraft::of_session(
+                item.session_id,
+                &SessionEvent::AgentQueueItemCanceled(AgentQueueItemCanceledPayload {
+                    session_id: item.session_id,
+                    queue_item_id: item.id,
+                    state: AgentQueueItemCanceledState::Value,
+                }),
+            )?);
+    }
+    companions.statements.push(WriteStatement {
+        sql: Cow::Borrowed("INSERT INTO stop_marks (session_id) VALUES (@session_id)"),
+        bindings: StatementBindings::Named(vec![text_binding(
+            "@session_id",
+            test_session_id().text().as_str(),
+        )]),
+        expected_row_count: Some(1),
+    });
+    Ok(companions)
 }

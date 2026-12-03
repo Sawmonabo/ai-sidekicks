@@ -23,6 +23,55 @@ use crate::runs::spent_account::{SpentAccountColumns, spent_account_columns};
 /// and the account waits.
 pub const WORKFLOW_RUN_ATTENTION_STATEMENT_CAPACITY: usize = 2;
 
+// Waiting steps are read only in going runs, the set the runs table's partial status index holds.
+// A run with several steps waiting on a person is one line, named by the step that waits longest.
+static PERSON_WAITS_SQL: LazyLock<String> = LazyLock::new(|| {
+    let waiting = <&'static str>::from(WorkflowStepStatus::Waiting);
+    let account = <&'static str>::from(WorkflowWaitCause::Account);
+    format!(
+        "SELECT run_id, wait_cause, waiting_since, workflow_name, step_name
+  FROM (
+    SELECT step.workflow_run_id AS run_id, step.wait_cause, step.wait_started_at AS waiting_since,
+      json_extract(version.definition_body, '$.name') AS workflow_name,
+      (SELECT json_extract(node.value, '$.name')
+         FROM json_each(version.definition_body, '$.nodes') AS node
+        WHERE json_extract(node.value, '$.id') = step.node_id) AS step_name,
+      ROW_NUMBER() OVER (
+        PARTITION BY step.workflow_run_id ORDER BY step.wait_started_at, step.execution_index
+      ) AS place_in_run
+    FROM workflow_runs AS run
+    JOIN workflow_versions AS version ON version.id = run.workflow_version_id
+    JOIN workflow_steps AS step ON step.workflow_run_id = run.id
+    WHERE run.status IN ({going})
+      AND step.status = '{waiting}' AND step.wait_cause <> '{account}'
+  )
+  WHERE place_in_run = 1
+  ORDER BY waiting_since, run_id",
+        going = *GOING_RUN_STATUSES_SQL,
+    )
+});
+
+// The earliest armed resume instant stands for the account: the first of its runs to go on.
+static ACCOUNT_WAITS_SQL: LazyLock<String> = LazyLock::new(|| {
+    let waiting = <&'static str>::from(WorkflowStepStatus::Waiting);
+    let account = <&'static str>::from(WorkflowWaitCause::Account);
+    format!(
+        "SELECT step.wait_account_id,
+    COUNT(DISTINCT step.workflow_run_id) AS affected_run_count,
+    MIN(step.wait_started_at) AS waiting_since, MIN(step.resume_at) AS resume_at,
+    {account_columns}
+  FROM workflow_runs AS run
+  JOIN workflow_steps AS step ON step.workflow_run_id = run.id
+  LEFT JOIN provider_accounts AS account ON account.account_id = step.wait_account_id
+  WHERE run.status IN ({going})
+    AND step.status = '{waiting}' AND step.wait_cause = '{account}'
+  GROUP BY step.wait_account_id
+  ORDER BY waiting_since, step.wait_account_id",
+        going = *GOING_RUN_STATUSES_SQL,
+        account_columns = spent_account_columns("account"),
+    )
+});
+
 /// One line of the runs-needing-you section as the rows hold it. An account line names its
 /// account by id, with the columns it is labeled from while the account's row is stored.
 #[derive(Clone, Debug, PartialEq)]
@@ -78,55 +127,6 @@ pub(crate) enum WorkflowRunAttentionError {
     #[error("reading the runs needing someone failed")]
     Database(#[from] rusqlite::Error),
 }
-
-// Waiting steps are read only in going runs, the set the runs table's partial status index holds.
-// A run with several steps waiting on a person is one line, named by the step that waits longest.
-static PERSON_WAITS_SQL: LazyLock<String> = LazyLock::new(|| {
-    let waiting = <&'static str>::from(WorkflowStepStatus::Waiting);
-    let account = <&'static str>::from(WorkflowWaitCause::Account);
-    format!(
-        "SELECT run_id, wait_cause, waiting_since, workflow_name, step_name
-  FROM (
-    SELECT step.workflow_run_id AS run_id, step.wait_cause, step.wait_started_at AS waiting_since,
-      json_extract(version.definition_body, '$.name') AS workflow_name,
-      (SELECT json_extract(node.value, '$.name')
-         FROM json_each(version.definition_body, '$.nodes') AS node
-        WHERE json_extract(node.value, '$.id') = step.node_id) AS step_name,
-      ROW_NUMBER() OVER (
-        PARTITION BY step.workflow_run_id ORDER BY step.wait_started_at, step.execution_index
-      ) AS place_in_run
-    FROM workflow_runs AS run
-    JOIN workflow_versions AS version ON version.id = run.workflow_version_id
-    JOIN workflow_steps AS step ON step.workflow_run_id = run.id
-    WHERE run.status IN ({going})
-      AND step.status = '{waiting}' AND step.wait_cause <> '{account}'
-  )
-  WHERE place_in_run = 1
-  ORDER BY waiting_since, run_id",
-        going = *GOING_RUN_STATUSES_SQL,
-    )
-});
-
-// The earliest armed resume instant stands for the account: the first of its runs to go on.
-static ACCOUNT_WAITS_SQL: LazyLock<String> = LazyLock::new(|| {
-    let waiting = <&'static str>::from(WorkflowStepStatus::Waiting);
-    let account = <&'static str>::from(WorkflowWaitCause::Account);
-    format!(
-        "SELECT step.wait_account_id,
-    COUNT(DISTINCT step.workflow_run_id) AS affected_run_count,
-    MIN(step.wait_started_at) AS waiting_since, MIN(step.resume_at) AS resume_at,
-    {account_columns}
-  FROM workflow_runs AS run
-  JOIN workflow_steps AS step ON step.workflow_run_id = run.id
-  LEFT JOIN provider_accounts AS account ON account.account_id = step.wait_account_id
-  WHERE run.status IN ({going})
-    AND step.status = '{waiting}' AND step.wait_cause = '{account}'
-  GROUP BY step.wait_account_id
-  ORDER BY waiting_since, step.wait_account_id",
-        going = *GOING_RUN_STATUSES_SQL,
-        account_columns = spent_account_columns("account"),
-    )
-});
 
 /// Reads the runs-needing-you section that the Runs tab and `Next waiting` walk, on one of the
 /// daemon's read connections.

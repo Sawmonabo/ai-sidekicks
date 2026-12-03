@@ -83,29 +83,6 @@ pub(crate) enum WorkflowVersionsError {
     Database(#[from] rusqlite::Error),
 }
 
-impl From<WorkflowVersionsError> for HandlerError {
-    /// A version not found and a diff of two workflows answer their refusals; any other failure is
-    /// a fault in the daemon.
-    fn from(error: WorkflowVersionsError) -> Self {
-        let message = error.to_string();
-        match error {
-            WorkflowVersionsError::NotFound(not_found) => Self::Refused(not_found.into()),
-            WorkflowVersionsError::DiffCrossWorkflow {
-                from_workflow_version_id,
-                to_workflow_version_id,
-            } => Self::Refused(
-                DomainError::new(message, RefusalCode::WorkflowVersionDiffCrossWorkflow)
-                    .with_detail(WorkflowVersionDiffCrossWorkflowDetails {
-                        from_workflow_version_id,
-                        to_workflow_version_id,
-                    }),
-            ),
-            fault @ (WorkflowVersionsError::StoredDocument(_)
-            | WorkflowVersionsError::Database(_)) => Self::Internal(Box::new(fault)),
-        }
-    }
-}
-
 /// One version as its row stores it.
 pub(crate) struct VersionRow {
     workflow_version_id: WorkflowVersionId,
@@ -267,6 +244,29 @@ impl<'connection> WorkflowVersions<'connection> {
                 workflow_version_id,
             })
             .into()),
+        }
+    }
+}
+
+impl From<WorkflowVersionsError> for HandlerError {
+    /// A version not found and a diff of two workflows answer their refusals; any other failure is
+    /// a fault in the daemon.
+    fn from(error: WorkflowVersionsError) -> Self {
+        let message = error.to_string();
+        match error {
+            WorkflowVersionsError::NotFound(not_found) => Self::Refused(not_found.into()),
+            WorkflowVersionsError::DiffCrossWorkflow {
+                from_workflow_version_id,
+                to_workflow_version_id,
+            } => Self::Refused(
+                DomainError::new(message, RefusalCode::WorkflowVersionDiffCrossWorkflow)
+                    .with_detail(WorkflowVersionDiffCrossWorkflowDetails {
+                        from_workflow_version_id,
+                        to_workflow_version_id,
+                    }),
+            ),
+            fault @ (WorkflowVersionsError::StoredDocument(_)
+            | WorkflowVersionsError::Database(_)) => Self::Internal(Box::new(fault)),
         }
     }
 }

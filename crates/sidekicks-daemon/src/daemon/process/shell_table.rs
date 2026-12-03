@@ -86,6 +86,17 @@ pub(crate) enum ShellTableStartError {
     StartupFoldersInterrupted(#[source] tokio::task::JoinError),
 }
 
+// Why a shell's read of its session failed: the session's own refusal, or a fault.
+#[derive(Debug, thiserror::Error)]
+enum ShellSessionReadError {
+    #[error(transparent)]
+    Folder(#[from] WorkingFolderReadError),
+    #[error("the read pool did not run the read")]
+    Pool(#[from] DatabaseReadError),
+    #[error(transparent)]
+    ProjectRows(#[from] ProjectEnvironmentReadError),
+}
+
 /// Builds the shell table from `start`, holding no shell. Fails when the daemon's program cannot
 /// be named or the startup folders cannot be prepared. Runs inside the daemon's runtime.
 pub(crate) async fn build_shell_table(
@@ -138,6 +149,19 @@ pub(crate) async fn build_shell_table(
         orphan_guard,
         runtime: Handle::current(),
     }))
+}
+
+impl From<ShellSessionReadError> for HandlerError {
+    fn from(error: ShellSessionReadError) -> Self {
+        match error {
+            ShellSessionReadError::Folder(WorkingFolderReadError::Refused(refusal)) => {
+                Self::Refused(refusal)
+            }
+            error @ (ShellSessionReadError::Folder(WorkingFolderReadError::Database(_))
+            | ShellSessionReadError::Pool(_)
+            | ShellSessionReadError::ProjectRows(_)) => Self::Internal(Box::new(error)),
+        }
+    }
 }
 
 // The daemon's `shell` mode of `daemon_program`, naming the daemon's own process.
@@ -193,30 +217,6 @@ fn session_of(change: &TerminalControlChangedPayload) -> SessionId {
         | TerminalControlChangedPayload::AutoReleasedPaneClosed { session_id, .. }
         | TerminalControlChangedPayload::AutoReleasedCommandEnded { session_id, .. }
         | TerminalControlChangedPayload::AutoReleasedRunIdle { session_id, .. } => *session_id,
-    }
-}
-
-// Why a shell's read of its session failed: the session's own refusal, or a fault.
-#[derive(Debug, thiserror::Error)]
-enum ShellSessionReadError {
-    #[error(transparent)]
-    Folder(#[from] WorkingFolderReadError),
-    #[error("the read pool did not run the read")]
-    Pool(#[from] DatabaseReadError),
-    #[error(transparent)]
-    ProjectRows(#[from] ProjectEnvironmentReadError),
-}
-
-impl From<ShellSessionReadError> for HandlerError {
-    fn from(error: ShellSessionReadError) -> Self {
-        match error {
-            ShellSessionReadError::Folder(WorkingFolderReadError::Refused(refusal)) => {
-                Self::Refused(refusal)
-            }
-            error @ (ShellSessionReadError::Folder(WorkingFolderReadError::Database(_))
-            | ShellSessionReadError::Pool(_)
-            | ShellSessionReadError::ProjectRows(_)) => Self::Internal(Box::new(error)),
-        }
     }
 }
 

@@ -63,8 +63,9 @@ impl ClaudeRunControls {
 
 #[cfg(test)]
 mod tests {
-    use sidekicks_contracts::wire::id::mint_uuid_v7;
     use std::sync::Arc;
+
+    use sidekicks_contracts::wire::id::mint_uuid_v7;
     use tokio::task::JoinHandle;
 
     use crate::driver::claude::session::errors::{

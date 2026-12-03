@@ -78,133 +78,6 @@ pub const SESSION_SERVICE_STATEMENT_CAPACITY: usize = 7 + 3 + 5 + 6;
 // A negative limit reads every event.
 const NO_LIMIT: i64 = -1;
 
-/// One session as its stored row, tags and console settings answer `session.read`: every member
-/// of the wire's session record but the held draft, the staged files and the inbox addresses,
-/// which the handler composes.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SessionReadRecord {
-    /// The session.
-    pub id: SessionId,
-    /// Its lifecycle state.
-    pub state: SessionState,
-    /// Its shape.
-    pub shape: SessionShape,
-    /// Where it runs; `None` on macOS and Linux.
-    pub place: Option<Place>,
-    /// Its name, `None` while untitled.
-    pub name: Option<FreeFormText<SESSION_NAME_MAX_LEN>>,
-    /// Whether the person muted its notifications.
-    pub muted: bool,
-    /// The move its next run boundary applies, `None` when none waits.
-    pub pending_working_folder: Option<SessionPendingWorkingFolder>,
-    /// When it was made.
-    pub created_at: WireInstant,
-    /// When it last changed.
-    pub updated_at: WireInstant,
-    /// Its own bound on the steps one turn may take, `None` where the person set none.
-    pub max_steps_per_turn: Option<SafeInt<1>>,
-    /// The level it runs at.
-    pub permission_level: PermissionLevel,
-    /// Whether its next turns plan or build.
-    pub session_mode: SessionMode,
-    /// Its tags as first written, in the order of their case fold.
-    pub tags: TagList,
-}
-
-/// A session's read as its row, tags, console settings, runs and log answer it, standing events
-/// included.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SessionLogRead {
-    /// The session.
-    pub session: SessionReadRecord,
-    /// Its transcript cursors.
-    pub transcript_cursors: SessionTranscriptCursors,
-    /// Every run not yet ended.
-    pub live_runs: Vec<SessionLiveRun>,
-    /// The events a reader keeps a standing fact from, in sequence order: the newest of each kind
-    /// and subject, and each notice that still stands.
-    pub standing_events: Vec<SessionStandingEvent>,
-}
-
-/// A page of a session's events after a known sequence; with no `limit`, every later event.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EventsReadAfterSequenceRequest {
-    /// The session.
-    pub session_id: SessionId,
-    /// The last sequence already read, or `-1` to read from the session's first event.
-    pub after_sequence: i64,
-    /// The most events the page holds; every later event when `None`.
-    pub limit: Option<u32>,
-    /// Only events of these types; every type when `None`.
-    pub event_types: Option<Arc<[String]>>,
-    /// Only events before this sequence; every later event when `None`.
-    pub before_sequence: Option<i64>,
-}
-
-/// The page: its events in sequence order, and where the next page starts.
-#[derive(Clone, Debug, PartialEq)]
-pub struct EventsReadAfterSequenceResponse {
-    /// The events.
-    pub events: Vec<EventEnvelope>,
-    /// The `after_sequence` that reads the next page: the page's last sequence, or the request's.
-    pub next_sequence: i64,
-    /// Whether another page follows.
-    pub has_more: bool,
-}
-
-/// Why a session service read failed.
-#[derive(Debug, thiserror::Error)]
-pub enum SessionServiceError {
-    /// The session is not one this daemon holds (`session.notFound`).
-    #[error(transparent)]
-    Refused(#[from] DomainError),
-    /// SQLite refused a read, or a stored column does not read as its type.
-    #[error("a read of a session's rows failed")]
-    Database(#[from] rusqlite::Error),
-    /// A read of the session's log failed, or a stored row is not a well-formed event envelope.
-    #[error(transparent)]
-    Log(#[from] SessionLogReadError),
-    /// A live run's creation names no agent, which only a write outside admission can leave.
-    #[error("run {run_id} of session {session_id} names no agent")]
-    RunNamesNoAgent {
-        /// The run.
-        run_id: RunId,
-        /// Its session.
-        session_id: SessionId,
-    },
-    /// A live run's creation names no account, which admission never writes.
-    #[error("run {run_id} of session {session_id} names no account")]
-    RunNamesNoAccount {
-        /// The run.
-        run_id: RunId,
-        /// Its session.
-        session_id: SessionId,
-    },
-    /// The log does not rebuild into a record.
-    #[error(transparent)]
-    Rebuild(#[from] SessionRebuildError),
-    /// The read pool is closed, a connection did not open, or the read's blocking task did not
-    /// finish.
-    #[error(transparent)]
-    Pool(#[from] DatabaseReadError),
-}
-
-impl From<SessionServiceError> for HandlerError {
-    /// A session the daemon does not hold answers `session.notFound`; every other failure is a
-    /// fault in the daemon.
-    fn from(error: SessionServiceError) -> Self {
-        match error {
-            SessionServiceError::Refused(refusal) => Self::Refused(refusal),
-            fault @ (SessionServiceError::Database(_)
-            | SessionServiceError::Log(_)
-            | SessionServiceError::RunNamesNoAgent { .. }
-            | SessionServiceError::RunNamesNoAccount { .. }
-            | SessionServiceError::Rebuild(_)
-            | SessionServiceError::Pool(_)) => Self::Internal(Box::new(fault)),
-        }
-    }
-}
-
 const SELECT_ROW_SQL: &str = "SELECT state, shape, name, muted_at, pending_working_folder,
        created_at, updated_at, place
   FROM sessions
@@ -355,6 +228,117 @@ static SELECT_STANDING_SEQUENCES_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// One session as its stored row, tags and console settings answer `session.read`: every member
+/// of the wire's session record but the held draft, the staged files and the inbox addresses,
+/// which the handler composes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionReadRecord {
+    /// The session.
+    pub id: SessionId,
+    /// Its lifecycle state.
+    pub state: SessionState,
+    /// Its shape.
+    pub shape: SessionShape,
+    /// Where it runs; `None` on macOS and Linux.
+    pub place: Option<Place>,
+    /// Its name, `None` while untitled.
+    pub name: Option<FreeFormText<SESSION_NAME_MAX_LEN>>,
+    /// Whether the person muted its notifications.
+    pub muted: bool,
+    /// The move its next run boundary applies, `None` when none waits.
+    pub pending_working_folder: Option<SessionPendingWorkingFolder>,
+    /// When it was made.
+    pub created_at: WireInstant,
+    /// When it last changed.
+    pub updated_at: WireInstant,
+    /// Its own bound on the steps one turn may take, `None` where the person set none.
+    pub max_steps_per_turn: Option<SafeInt<1>>,
+    /// The level it runs at.
+    pub permission_level: PermissionLevel,
+    /// Whether its next turns plan or build.
+    pub session_mode: SessionMode,
+    /// Its tags as first written, in the order of their case fold.
+    pub tags: TagList,
+}
+
+/// A session's read as its row, tags, console settings, runs and log answer it, standing events
+/// included.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionLogRead {
+    /// The session.
+    pub session: SessionReadRecord,
+    /// Its transcript cursors.
+    pub transcript_cursors: SessionTranscriptCursors,
+    /// Every run not yet ended.
+    pub live_runs: Vec<SessionLiveRun>,
+    /// The events a reader keeps a standing fact from, in sequence order: the newest of each kind
+    /// and subject, and each notice that still stands.
+    pub standing_events: Vec<SessionStandingEvent>,
+}
+
+/// A page of a session's events after a known sequence; with no `limit`, every later event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventsReadAfterSequenceRequest {
+    /// The session.
+    pub session_id: SessionId,
+    /// The last sequence already read, or `-1` to read from the session's first event.
+    pub after_sequence: i64,
+    /// The most events the page holds; every later event when `None`.
+    pub limit: Option<u32>,
+    /// Only events of these types; every type when `None`.
+    pub event_types: Option<Arc<[String]>>,
+    /// Only events before this sequence; every later event when `None`.
+    pub before_sequence: Option<i64>,
+}
+
+/// The page: its events in sequence order, and where the next page starts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EventsReadAfterSequenceResponse {
+    /// The events.
+    pub events: Vec<EventEnvelope>,
+    /// The `after_sequence` that reads the next page: the page's last sequence, or the request's.
+    pub next_sequence: i64,
+    /// Whether another page follows.
+    pub has_more: bool,
+}
+
+/// Why a session service read failed.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionServiceError {
+    /// The session is not one this daemon holds (`session.notFound`).
+    #[error(transparent)]
+    Refused(#[from] DomainError),
+    /// SQLite refused a read, or a stored column does not read as its type.
+    #[error("a read of a session's rows failed")]
+    Database(#[from] rusqlite::Error),
+    /// A read of the session's log failed, or a stored row is not a well-formed event envelope.
+    #[error(transparent)]
+    Log(#[from] SessionLogReadError),
+    /// A live run's creation names no agent, which only a write outside admission can leave.
+    #[error("run {run_id} of session {session_id} names no agent")]
+    RunNamesNoAgent {
+        /// The run.
+        run_id: RunId,
+        /// Its session.
+        session_id: SessionId,
+    },
+    /// A live run's creation names no account, which admission never writes.
+    #[error("run {run_id} of session {session_id} names no account")]
+    RunNamesNoAccount {
+        /// The run.
+        run_id: RunId,
+        /// Its session.
+        session_id: SessionId,
+    },
+    /// The log does not rebuild into a record.
+    #[error(transparent)]
+    Rebuild(#[from] SessionRebuildError),
+    /// The read pool is closed, a connection did not open, or the read's blocking task did not
+    /// finish.
+    #[error(transparent)]
+    Pool(#[from] DatabaseReadError),
+}
+
 /// Answers the driver of a provider, `None` where no driver answers it.
 pub type ProviderDriverLookup =
     dyn Fn(&ProviderId) -> Option<Arc<dyn ProviderDriver>> + Send + Sync;
@@ -369,6 +353,18 @@ pub struct SessionService {
     driver_of: Arc<ProviderDriverLookup>,
     // The cuts of ended replies its body reads keep, so a later part decodes only its frames.
     block_cuts: Arc<BlockCuts>,
+}
+
+/// The `sessions` columns `session.read` answers from.
+struct SessionRow {
+    state: SessionState,
+    shape: SessionShape,
+    name: Option<FreeFormText<SESSION_NAME_MAX_LEN>>,
+    is_muted: bool,
+    pending_working_folder: Option<FilesystemPath>,
+    created_at: WireInstant,
+    updated_at: WireInstant,
+    place: Option<Place>,
 }
 
 impl SessionService {
@@ -609,6 +605,22 @@ impl SessionService {
     }
 }
 
+impl From<SessionServiceError> for HandlerError {
+    /// A session the daemon does not hold answers `session.notFound`; every other failure is a
+    /// fault in the daemon.
+    fn from(error: SessionServiceError) -> Self {
+        match error {
+            SessionServiceError::Refused(refusal) => Self::Refused(refusal),
+            fault @ (SessionServiceError::Database(_)
+            | SessionServiceError::Log(_)
+            | SessionServiceError::RunNamesNoAgent { .. }
+            | SessionServiceError::RunNamesNoAccount { .. }
+            | SessionServiceError::Rebuild(_)
+            | SessionServiceError::Pool(_)) => Self::Internal(Box::new(fault)),
+        }
+    }
+}
+
 fn read_session(
     reader: &Connection,
     read_damaged_from_sequence: &DamagedFromSequenceReader,
@@ -795,18 +807,6 @@ fn read_events(
         None => Ok(Vec::new()),
         Some(head) => event_reads.read_window(session_id, 0, head),
     }
-}
-
-/// The `sessions` columns `session.read` answers from.
-struct SessionRow {
-    state: SessionState,
-    shape: SessionShape,
-    name: Option<FreeFormText<SESSION_NAME_MAX_LEN>>,
-    is_muted: bool,
-    pending_working_folder: Option<FilesystemPath>,
-    created_at: WireInstant,
-    updated_at: WireInstant,
-    place: Option<Place>,
 }
 
 impl SessionRow {

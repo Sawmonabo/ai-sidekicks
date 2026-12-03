@@ -30,135 +30,6 @@ use crate::schema::McpMutationReceiptStatus;
 /// The distinct statements the receipt store keeps prepared on each read connection.
 pub(crate) const MCP_MUTATION_RECEIPTS_STATEMENT_CAPACITY: usize = 2;
 
-/// The daemon's 32-byte key every receipt digest is keyed with, wiped when it drops.
-pub(crate) struct McpReceiptKey(SecretBox<[u8; 32]>);
-
-/// A keyed digest a receipt keeps in place of a request or a declaration. Two digests compare in
-/// constant time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct McpReceiptDigest(blake3::Hash);
-
-impl McpReceiptDigest {
-    /// The digest whose 32 bytes are `bytes`, as a receipt row stores them.
-    pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(blake3::Hash::from_bytes(bytes))
-    }
-
-    /// The digest's 32 bytes.
-    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
-        self.0.as_bytes()
-    }
-}
-
-impl McpReceiptKey {
-    /// The receipt key whose bytes are `key`.
-    pub(crate) fn new(key: SecretBox<[u8; 32]>) -> Self {
-        Self(key)
-    }
-
-    /// The digest of `request` spent under `idempotency_key` on the wire method `method`. Fails
-    /// when the request has no canonical form.
-    pub(crate) fn digest_request(
-        &self,
-        idempotency_key: &ClientUuid,
-        method: &str,
-        request: &Value,
-    ) -> Result<McpReceiptDigest, CanonicalizationRefusal> {
-        self.digest(&json!({
-            "idempotencyKey": idempotency_key.as_str(),
-            "method": method,
-            "request": request,
-        }))
-    }
-
-    /// The digest of `binding`'s declaration `entry` under `idempotency_key`, the binding taken
-    /// from its key alone so a stored key digests as the live one does. Fails when the entry has
-    /// no canonical form.
-    pub(crate) fn digest_declaration(
-        &self,
-        idempotency_key: &ClientUuid,
-        binding: &McpBindingKey,
-        entry: &Map<String, Value>,
-    ) -> Result<McpReceiptDigest, CanonicalizationRefusal> {
-        self.digest(&json!({
-            "idempotencyKey": idempotency_key.as_str(),
-            "binding": {
-                "provider": binding.provider.as_str(),
-                "scope": <&'static str>::from(binding.scope),
-                "scopeRef": binding.scope_ref,
-                "scopePlace": binding.scope_place,
-                "serverName": binding.server_name.as_str(),
-            },
-            "entry": entry,
-        }))
-    }
-
-    // The keyed hash of `input`'s canonical bytes, so members in any order digest alike.
-    fn digest(&self, input: &Value) -> Result<McpReceiptDigest, CanonicalizationRefusal> {
-        let bytes = canonicalize_json(input)?;
-        Ok(McpReceiptDigest(blake3::keyed_hash(
-            self.0.expose_secret(),
-            bytes.as_bytes(),
-        )))
-    }
-}
-
-/// A mutation's intent as its `pending` receipt keeps it: what it is, the binding it writes and
-/// the digests its settle compares against.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct McpIntentReceipt {
-    /// The client's idempotency key, which names the mutation.
-    pub(crate) idempotency_key: ClientUuid,
-    /// The `mcp.*` method the key was spent on.
-    pub(crate) operation: String,
-    /// The binding the mutation writes.
-    pub(crate) binding: McpBindingKey,
-    /// The digest of the idempotency key, the method and the request.
-    pub(crate) request_digest: McpReceiptDigest,
-    /// The digest of the binding's declaration before the write; `None` where it had none.
-    pub(crate) before_digest: Option<McpReceiptDigest>,
-    /// The digest of the declaration the write leaves; `None` for a remove.
-    pub(crate) after_digest: Option<McpReceiptDigest>,
-    /// A switch's wanted state, or the daemon's switch an upsert of an emulated `local` server
-    /// sets; `None` for every other mutation.
-    pub(crate) wanted_enabled: Option<bool>,
-}
-
-impl McpIntentReceipt {
-    /// Whether the receipt is a switch's, which settles by its wanted state.
-    pub(crate) fn is_switch(&self) -> bool {
-        self.operation == McpServerEnabledUpdate::DESCRIPTOR.method
-    }
-}
-
-/// What an idempotency key's receipt says about a request made under it.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum McpSavedCheck {
-    /// The key has no receipt: the mutation runs.
-    Fresh,
-    /// The key's mutation finished: its saved response is the answer, nothing is run.
-    Saved(Value),
-    /// The key was spent on another request.
-    Conflict,
-    /// The key's mutation began and did not finish: it is settled before it answers.
-    Pending(McpIntentReceipt),
-}
-
-/// Why the receipt store did not write a receipt or answer a read.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum McpReceiptStoreError {
-    /// The write failed or a statement's row count was not the one it expected; none of it was
-    /// kept.
-    #[error("the MCP mutation receipt could not be written")]
-    Write(#[source] WriteError),
-    /// SQLite refused the read, or a stored column does not read as its type.
-    #[error("the MCP mutation receipts could not be read")]
-    Database(#[from] rusqlite::Error),
-    /// The read pool is closed, a connection did not open, or the read's task did not finish.
-    #[error(transparent)]
-    Pool(#[from] DatabaseReadError),
-}
-
 // The columns `read_intent` reads, the binding's key first as `read_key` reads it.
 const INTENT_COLUMNS: &str = "scope, scope_ref, scope_place, server_name, provider, \
                               client_idempotency_key, operation, request_digest, before_digest, \
@@ -231,6 +102,63 @@ static EXPIRE_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// The daemon's 32-byte key every receipt digest is keyed with, wiped when it drops.
+pub(crate) struct McpReceiptKey(SecretBox<[u8; 32]>);
+
+/// A keyed digest a receipt keeps in place of a request or a declaration. Two digests compare in
+/// constant time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct McpReceiptDigest(blake3::Hash);
+
+/// A mutation's intent as its `pending` receipt keeps it: what it is, the binding it writes and
+/// the digests its settle compares against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct McpIntentReceipt {
+    /// The client's idempotency key, which names the mutation.
+    pub(crate) idempotency_key: ClientUuid,
+    /// The `mcp.*` method the key was spent on.
+    pub(crate) operation: String,
+    /// The binding the mutation writes.
+    pub(crate) binding: McpBindingKey,
+    /// The digest of the idempotency key, the method and the request.
+    pub(crate) request_digest: McpReceiptDigest,
+    /// The digest of the binding's declaration before the write; `None` where it had none.
+    pub(crate) before_digest: Option<McpReceiptDigest>,
+    /// The digest of the declaration the write leaves; `None` for a remove.
+    pub(crate) after_digest: Option<McpReceiptDigest>,
+    /// A switch's wanted state, or the daemon's switch an upsert of an emulated `local` server
+    /// sets; `None` for every other mutation.
+    pub(crate) wanted_enabled: Option<bool>,
+}
+
+/// What an idempotency key's receipt says about a request made under it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum McpSavedCheck {
+    /// The key has no receipt: the mutation runs.
+    Fresh,
+    /// The key's mutation finished: its saved response is the answer, nothing is run.
+    Saved(Value),
+    /// The key was spent on another request.
+    Conflict,
+    /// The key's mutation began and did not finish: it is settled before it answers.
+    Pending(McpIntentReceipt),
+}
+
+/// Why the receipt store did not write a receipt or answer a read.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum McpReceiptStoreError {
+    /// The write failed or a statement's row count was not the one it expected; none of it was
+    /// kept.
+    #[error("the MCP mutation receipt could not be written")]
+    Write(#[source] WriteError),
+    /// SQLite refused the read, or a stored column does not read as its type.
+    #[error("the MCP mutation receipts could not be read")]
+    Database(#[from] rusqlite::Error),
+    /// The read pool is closed, a connection did not open, or the read's task did not finish.
+    #[error(transparent)]
+    Pool(#[from] DatabaseReadError),
+}
+
 /// Writes the governance mutations' receipts and reads them back.
 #[derive(Clone)]
 pub(crate) struct McpMutationReceipts {
@@ -238,6 +166,78 @@ pub(crate) struct McpMutationReceipts {
     writer: Arc<DatabaseWriter>,
     /// The read pool every read borrows a connection from.
     reads: Arc<DatabaseReadPool>,
+}
+
+impl McpIntentReceipt {
+    /// Whether the receipt is a switch's, which settles by its wanted state.
+    pub(crate) fn is_switch(&self) -> bool {
+        self.operation == McpServerEnabledUpdate::DESCRIPTOR.method
+    }
+}
+
+impl McpReceiptDigest {
+    /// The digest whose 32 bytes are `bytes`, as a receipt row stores them.
+    pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(blake3::Hash::from_bytes(bytes))
+    }
+
+    /// The digest's 32 bytes.
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+}
+
+impl McpReceiptKey {
+    /// The receipt key whose bytes are `key`.
+    pub(crate) fn new(key: SecretBox<[u8; 32]>) -> Self {
+        Self(key)
+    }
+
+    /// The digest of `request` spent under `idempotency_key` on the wire method `method`. Fails
+    /// when the request has no canonical form.
+    pub(crate) fn digest_request(
+        &self,
+        idempotency_key: &ClientUuid,
+        method: &str,
+        request: &Value,
+    ) -> Result<McpReceiptDigest, CanonicalizationRefusal> {
+        self.digest(&json!({
+            "idempotencyKey": idempotency_key.as_str(),
+            "method": method,
+            "request": request,
+        }))
+    }
+
+    /// The digest of `binding`'s declaration `entry` under `idempotency_key`, the binding taken
+    /// from its key alone so a stored key digests as the live one does. Fails when the entry has
+    /// no canonical form.
+    pub(crate) fn digest_declaration(
+        &self,
+        idempotency_key: &ClientUuid,
+        binding: &McpBindingKey,
+        entry: &Map<String, Value>,
+    ) -> Result<McpReceiptDigest, CanonicalizationRefusal> {
+        self.digest(&json!({
+            "idempotencyKey": idempotency_key.as_str(),
+            "binding": {
+                "provider": binding.provider.as_str(),
+                "scope": <&'static str>::from(binding.scope),
+                "scopeRef": binding.scope_ref,
+                "scopePlace": binding.scope_place,
+                "serverName": binding.server_name.as_str(),
+            },
+            "entry": entry,
+        }))
+    }
+
+    // The keyed hash of `input`'s canonical bytes, so members in any order digest alike.
+    fn digest(&self, input: &Value) -> Result<McpReceiptDigest, CanonicalizationRefusal> {
+        let bytes = canonicalize_json(input)?;
+        Ok(McpReceiptDigest(blake3::keyed_hash(
+            self.0.expose_secret(),
+            bytes.as_bytes(),
+        )))
+    }
 }
 
 impl McpMutationReceipts {

@@ -167,6 +167,37 @@ pub struct AgentRow {
     pub updated_at: String,
 }
 
+/// The `agents` rows as a rebuild replaces them, keeping each pending switch.
+#[derive(Clone, Copy, Debug)]
+pub struct AgentsProjection;
+
+// The agents a rebuild of `session_id` has written so far: an agent's first birth refreshes the
+// row the clear kept for its pending switch, and any later one keeps what is there; a kept row
+// whose birth never came is dropped once the log is read.
+struct AgentsFold {
+    session_id: SessionId,
+    born: HashSet<AgentId>,
+}
+
+// What an agent's birth does to a row already holding its id.
+enum BirthConflict {
+    // Leaves it as it is.
+    Keep,
+    // Writes the birth's columns over it, its pending switch kept.
+    Refresh,
+}
+
+// An agent's birth, as the event that brings it in carries it.
+struct AgentBirth<'event> {
+    agent_id: &'event AgentId,
+    session_id: SessionId,
+    name: &'event ToolName,
+    binding: &'event AgentProviderBinding,
+    instructions: Option<&'event str>,
+    resolved_from_definition_id: Option<&'event AgentDefinitionId>,
+    created_at: &'event str,
+}
+
 /// The statements that keep the agents in step with an append, run in the append's own write for
 /// each event it stores. Fails when the event's payload does not read as its type's, which refuses
 /// the append.
@@ -240,10 +271,6 @@ pub fn read_session_agents(
         .collect()
 }
 
-/// The `agents` rows as a rebuild replaces them, keeping each pending switch.
-#[derive(Clone, Copy, Debug)]
-pub struct AgentsProjection;
-
 impl SessionProjection for AgentsProjection {
     fn name(&self) -> &'static str {
         "agents"
@@ -269,14 +296,6 @@ impl SessionProjection for AgentsProjection {
             born: HashSet::new(),
         })
     }
-}
-
-// The agents a rebuild of `session_id` has written so far: an agent's first birth refreshes the
-// row the clear kept for its pending switch, and any later one keeps what is there; a kept row
-// whose birth never came is dropped once the log is read.
-struct AgentsFold {
-    session_id: SessionId,
-    born: HashSet<AgentId>,
 }
 
 impl SessionProjectionFold for AgentsFold {
@@ -318,25 +337,6 @@ impl SessionProjectionFold for AgentsFold {
             expected_row_count: None,
         }]
     }
-}
-
-// What an agent's birth does to a row already holding its id.
-enum BirthConflict {
-    // Leaves it as it is.
-    Keep,
-    // Writes the birth's columns over it, its pending switch kept.
-    Refresh,
-}
-
-// An agent's birth, as the event that brings it in carries it.
-struct AgentBirth<'event> {
-    agent_id: &'event AgentId,
-    session_id: SessionId,
-    name: &'event ToolName,
-    binding: &'event AgentProviderBinding,
-    instructions: Option<&'event str>,
-    resolved_from_definition_id: Option<&'event AgentDefinitionId>,
-    created_at: &'event str,
 }
 
 // The statements `event`, occurring at `occurred_at`, writes; `conflict_of` answers what a birth

@@ -4,11 +4,6 @@
 //! message ahead of the held sends, and the ends a retried undo comes to. The scenes and the
 //! fixture's writes they share are here.
 
-mod cut;
-mod release;
-mod retry;
-mod steer;
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -54,6 +49,11 @@ use super::{DriverCalls, Fixture, HELD_WATCH, fixture, recording_driver, take_on
 use crate::service::undo::reach::{ReachRead, UndoReach};
 use crate::session_lock::QueueSessionLock;
 use crate::test_items::Form;
+
+mod cut;
+mod release;
+mod retry;
+mod steer;
 
 /// The run position the undo's target message, the opening of its run's second turn, takes; the
 /// cut keeps the positions before it.

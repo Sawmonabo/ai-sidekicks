@@ -27,78 +27,6 @@ use crate::checkpoints::volume_folders::restored_clone_folder;
 // Twice the age past which a file no row names is an orphan.
 const TWO_HOURS: Duration = Duration::from_hours(2);
 
-// One orphans walk with the sweep's clock at `now`.
-async fn walk_at(
-    sweep: &CheckpointSweep,
-    clock: &TestWallClock,
-    now: SystemTime,
-) -> CheckpointSweepCounts {
-    clock.set_now(now);
-    let mut counts = CheckpointSweepCounts::default();
-    sweep
-        .walk_orphans(&CancellationToken::new(), &mut counts)
-        .await
-        .expect("the walk reads");
-    counts
-}
-
-// A copy's name: 64 lowercase hex digits of `digit`.
-fn copy_name(digit: char) -> String {
-    digit.to_string().repeat(64)
-}
-
-// The edit version of the fixture's checkpoint that names the copy `name`.
-fn copy_version(fixture: &Fixture, name: &str) -> WriteStatement {
-    let checkout = real_path(&fixture.checkout).expect("the checkout's real path reads");
-    insert_version_statement(
-        &fixture.checkpoint_id,
-        &CheckpointVersion {
-            path: fixture.recorded(&format!("{name}.txt")),
-            leg: CheckpointVersionLeg::Edit,
-            content: CheckpointVersionContent::Copy {
-                hash: Sha256Hex::new(name.to_owned()).expect("a copy's hash"),
-                mode: CopyMode::Permissions(0o644),
-            },
-            parent_real_path: FilesystemPath::new(utf8(&checkout).to_owned())
-                .expect("a recorded folder"),
-            window_id: None,
-            tool_call_id: None,
-        },
-    )
-}
-
-// A shadow of the fixture's session whose clone, written into `folder`, a row of `relative` names.
-fn cloned_shadow(
-    fixture: &Fixture,
-    folder: &Path,
-    relative: &str,
-    volume_id: Option<VolumeId>,
-) -> (Shadow, PathBuf) {
-    let shadow_id = ShadowId::mint();
-    let clone = folder.join(shadow_id.text().as_str());
-    fs::write(&clone, "clone").expect("a clone is written");
-    let shadow = Shadow {
-        shadow_id,
-        session_id: fixture.session_id,
-        path: fixture.recorded(relative),
-        content: ShadowContent::Cloned {
-            clone_path: FilesystemPath::new(utf8(&clone).to_owned()).expect("a clone path"),
-            volume_id,
-        },
-        facts: Some(file_facts(&clone).expect("the clone's facts are read")),
-        taken_at: jiff::Timestamp::now(),
-        time_precision: Duration::from_secs(1),
-    };
-    (shadow, clone)
-}
-
-// A file in `folder` named as an unnamed clone.
-fn unnamed_clone(folder: &Path) -> PathBuf {
-    let clone = folder.join(ShadowId::mint().text().as_str());
-    fs::write(&clone, "orphan").expect("an orphan is written");
-    clone
-}
-
 // Kills: a named file removed (a named copy or clone goes), the age ignored (the first walk removes
 // one), a place not walked (its unnamed file stays), the temporary kept, and a too-young orphan not
 // marked (the second walk, which this session's activity does not bring, keeps every orphan).
@@ -226,4 +154,76 @@ async fn a_copy_named_between_the_listing_and_the_lock_is_kept() {
 
     assert!(copy.exists(), "the copy named while the walk waited stays");
     assert_eq!(counts.entries_removed, 0);
+}
+
+// One orphans walk with the sweep's clock at `now`.
+async fn walk_at(
+    sweep: &CheckpointSweep,
+    clock: &TestWallClock,
+    now: SystemTime,
+) -> CheckpointSweepCounts {
+    clock.set_now(now);
+    let mut counts = CheckpointSweepCounts::default();
+    sweep
+        .walk_orphans(&CancellationToken::new(), &mut counts)
+        .await
+        .expect("the walk reads");
+    counts
+}
+
+// A copy's name: 64 lowercase hex digits of `digit`.
+fn copy_name(digit: char) -> String {
+    digit.to_string().repeat(64)
+}
+
+// The edit version of the fixture's checkpoint that names the copy `name`.
+fn copy_version(fixture: &Fixture, name: &str) -> WriteStatement {
+    let checkout = real_path(&fixture.checkout).expect("the checkout's real path reads");
+    insert_version_statement(
+        &fixture.checkpoint_id,
+        &CheckpointVersion {
+            path: fixture.recorded(&format!("{name}.txt")),
+            leg: CheckpointVersionLeg::Edit,
+            content: CheckpointVersionContent::Copy {
+                hash: Sha256Hex::new(name.to_owned()).expect("a copy's hash"),
+                mode: CopyMode::Permissions(0o644),
+            },
+            parent_real_path: FilesystemPath::new(utf8(&checkout).to_owned())
+                .expect("a recorded folder"),
+            window_id: None,
+            tool_call_id: None,
+        },
+    )
+}
+
+// A shadow of the fixture's session whose clone, written into `folder`, a row of `relative` names.
+fn cloned_shadow(
+    fixture: &Fixture,
+    folder: &Path,
+    relative: &str,
+    volume_id: Option<VolumeId>,
+) -> (Shadow, PathBuf) {
+    let shadow_id = ShadowId::mint();
+    let clone = folder.join(shadow_id.text().as_str());
+    fs::write(&clone, "clone").expect("a clone is written");
+    let shadow = Shadow {
+        shadow_id,
+        session_id: fixture.session_id,
+        path: fixture.recorded(relative),
+        content: ShadowContent::Cloned {
+            clone_path: FilesystemPath::new(utf8(&clone).to_owned()).expect("a clone path"),
+            volume_id,
+        },
+        facts: Some(file_facts(&clone).expect("the clone's facts are read")),
+        taken_at: jiff::Timestamp::now(),
+        time_precision: Duration::from_secs(1),
+    };
+    (shadow, clone)
+}
+
+// A file in `folder` named as an unnamed clone.
+fn unnamed_clone(folder: &Path) -> PathBuf {
+    let clone = folder.join(ShadowId::mint().text().as_str());
+    fs::write(&clone, "orphan").expect("an orphan is written");
+    clone
 }

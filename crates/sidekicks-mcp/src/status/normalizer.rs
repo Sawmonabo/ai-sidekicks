@@ -39,6 +39,29 @@ pub struct McpSessionAttribution {
     root: Option<PlacedPath>,
 }
 
+/// The daemon's own sign-in state of the MCP servers it signs in to: a provider reports the sign-in
+/// of a server the daemon signed in for it as unknown, so the daemon's state decides `needsAuth`.
+#[expect(
+    dead_code,
+    reason = "the fronted route reads servers under the daemon's sign-ins"
+)]
+pub(crate) trait McpSignInStateReader: Send + Sync {
+    /// Whether the daemon holds `binding`'s sign-in and has none it can use.
+    fn lacks_sign_in(&self, binding: &McpServerBindingRef) -> bool;
+}
+
+// One leg's producer: its sink on the tracker, where its names are attributed, whether its leg
+// has ended, the newest report of each name that resolved to no binding yet, whether it waits on
+// the table's next replacement, and itself, which it hands the table to wait on.
+struct McpLegStatusProducer {
+    sink: McpLegStatusSink,
+    attribution: McpSessionAttribution,
+    is_ended: AtomicBool,
+    unresolved: Mutex<HashMap<McpServerName, McpServerStatusEmission>>,
+    is_waiting: AtomicBool,
+    this: Weak<McpLegStatusProducer>,
+}
+
 impl McpSessionAttribution {
     /// The attribution of a session of `provider` in the project whose folder is `root`, or in
     /// no root where it is `None`, as a chat is, that sent `tool_servers`: a name sent twice keeps
@@ -84,16 +107,24 @@ pub fn open_mcp_leg_status_producer(
     })
 }
 
-// One leg's producer: its sink on the tracker, where its names are attributed, whether its leg
-// has ended, the newest report of each name that resolved to no binding yet, whether it waits on
-// the table's next replacement, and itself, which it hands the table to wait on.
-struct McpLegStatusProducer {
-    sink: McpLegStatusSink,
-    attribution: McpSessionAttribution,
-    is_ended: AtomicBool,
-    unresolved: Mutex<HashMap<McpServerName, McpServerStatusEmission>>,
-    is_waiting: AtomicBool,
-    this: Weak<McpLegStatusProducer>,
+/// `reading` of the server `binding` serves as the daemon's sign-in state reads it: an observed
+/// status reads `needsAuth` where the daemon holds the server's sign-in and lacks it; a switch-off
+/// stands.
+#[expect(
+    dead_code,
+    reason = "the fronted route reads servers under the daemon's sign-ins"
+)]
+pub(crate) fn read_under_sign_in_state(
+    reading: McpServerReading,
+    binding: &McpServerBindingRef,
+    sign_ins: &dyn McpSignInStateReader,
+) -> McpServerReading {
+    match reading {
+        McpServerReading::Observed(_) if sign_ins.lacks_sign_in(binding) => {
+            McpServerReading::Observed(McpServerStatus::NeedsAuth)
+        }
+        McpServerReading::Observed(_) | McpServerReading::SwitchedOff => reading,
+    }
 }
 
 impl McpLegStatusProducer {
@@ -191,37 +222,6 @@ impl McpServerStatusSink for McpLegStatusProducer {
 impl Drop for McpLegStatusProducer {
     fn drop(&mut self) {
         self.retire_once();
-    }
-}
-
-/// The daemon's own sign-in state of the MCP servers it signs in to: a provider reports the sign-in
-/// of a server the daemon signed in for it as unknown, so the daemon's state decides `needsAuth`.
-#[expect(
-    dead_code,
-    reason = "the fronted route reads servers under the daemon's sign-ins"
-)]
-pub(crate) trait McpSignInStateReader: Send + Sync {
-    /// Whether the daemon holds `binding`'s sign-in and has none it can use.
-    fn lacks_sign_in(&self, binding: &McpServerBindingRef) -> bool;
-}
-
-/// `reading` of the server `binding` serves as the daemon's sign-in state reads it: an observed
-/// status reads `needsAuth` where the daemon holds the server's sign-in and lacks it; a switch-off
-/// stands.
-#[expect(
-    dead_code,
-    reason = "the fronted route reads servers under the daemon's sign-ins"
-)]
-pub(crate) fn read_under_sign_in_state(
-    reading: McpServerReading,
-    binding: &McpServerBindingRef,
-    sign_ins: &dyn McpSignInStateReader,
-) -> McpServerReading {
-    match reading {
-        McpServerReading::Observed(_) if sign_ins.lacks_sign_in(binding) => {
-            McpServerReading::Observed(McpServerStatus::NeedsAuth)
-        }
-        McpServerReading::Observed(_) | McpServerReading::SwitchedOff => reading,
     }
 }
 

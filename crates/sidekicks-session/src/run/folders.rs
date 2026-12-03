@@ -60,6 +60,10 @@ static OTHER_SESSIONS_LIVE_RUN_FOLDERS_SQL: LazyLock<String> = LazyLock::new(|| 
 const IS_AGENT_RUN_SQL: &str =
     "SELECT @run_id, EXISTS (SELECT 1 FROM runs WHERE runs.run_id = @run_id)";
 
+/// The statements the live runs' folders prepare on a read connection: the other sessions' live
+/// runs, whether one run is an agent's, and the run agent reader's.
+pub const SESSION_LIVE_RUN_FOLDERS_STATEMENT_CAPACITY: usize = 2 + RUN_AGENT_STATEMENT_CAPACITY;
+
 // Why the read failed, kept whole as the port's cause.
 #[derive(Debug, thiserror::Error)]
 enum LiveRunFoldersError {
@@ -71,9 +75,12 @@ enum LiveRunFoldersError {
     Agent(#[from] RunAgentReadError),
 }
 
-/// The statements the live runs' folders prepare on a read connection: the other sessions' live
-/// runs, whether one run is an agent's, and the run agent reader's.
-pub const SESSION_LIVE_RUN_FOLDERS_STATEMENT_CAPACITY: usize = 2 + RUN_AGENT_STATEMENT_CAPACITY;
+/// A live run by its id: an agent's run, whose agent its session's log names, or a workflow run.
+#[derive(Clone, Copy)]
+enum LiveRun {
+    Agent(RunId),
+    WorkflowRun(WorkflowRunId),
+}
 
 /// Reads the live runs' folders, and what one running run is, from the daemon's database, each
 /// agent run's agent from its session's log on the same connection.
@@ -126,13 +133,6 @@ impl RunningHolderLookup for SessionLiveRunFolders {
                 .map_err(|failure: LiveRunFoldersError| RunningHolderLookupError(Box::new(failure)))
         })
     }
-}
-
-/// A live run by its id: an agent's run, whose agent its session's log names, or a workflow run.
-#[derive(Clone, Copy)]
-enum LiveRun {
-    Agent(RunId),
-    WorkflowRun(WorkflowRunId),
 }
 
 // The run whose id is at `id_index` and whether it is an agent's at `is_agent_run_index`.

@@ -72,6 +72,10 @@ pub enum Frame {
     },
 }
 
+/// Reads and writes frames on a byte stream; a fault in either direction is a [`FramingError`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameCodec;
+
 impl Frame {
     /// The frame's lane.
     pub const fn lane(&self) -> LaneId {
@@ -106,10 +110,6 @@ impl Frame {
         })
     }
 }
-
-/// Reads and writes frames on a byte stream; a fault in either direction is a [`FramingError`].
-#[derive(Clone, Copy, Debug, Default)]
-pub struct FrameCodec;
 
 impl Decoder for FrameCodec {
     type Item = Frame;

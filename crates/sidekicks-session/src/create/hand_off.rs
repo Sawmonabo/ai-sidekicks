@@ -12,9 +12,6 @@
 //! - The daemon's start hands each hand-off whose seed no run has taken to the port, which takes
 //!   the plan's lock and then runs the finish, so the plan's lock is always taken before the key.
 
-#[cfg(test)]
-mod tests;
-
 use std::borrow::Cow;
 use std::error::Error;
 use std::sync::{Arc, LazyLock, Weak};
@@ -150,6 +147,14 @@ pub struct HandOffStepFailure {
 #[error("the hand-off seeding port is not set")]
 struct HandOffSeedingUnset;
 
+/// What a hand-off's birth reads in one go: its record, where the planning session works and the
+/// project the fresh session is made in, `None` for a chat.
+struct HandOffBirth {
+    hand_off: SessionHandOff,
+    planning_folder: SessionWorkingFolder,
+    project_id: Option<ProjectId>,
+}
+
 /// The insert of `hand_off`'s record, for the write that settles the plan's verdict.
 pub fn record_hand_off_statement(hand_off: &SessionHandOff) -> WriteStatement {
     let lead = serde_json::to_string(&hand_off.lead).expect("a session lead serializes to JSON");
@@ -182,54 +187,6 @@ pub fn read_hand_off(
         .prepare_cached(&SELECT_HAND_OFF_SQL)?
         .query_row(named_params! { "@key": key.as_str() }, hand_off_of_row)
         .optional()
-}
-
-// Every hand-off whose seed no run has taken, those whose fresh session was made in `project_id`
-// when it names one: no seed in the fresh session's queue, or one still waiting or never
-// delivered.
-fn query_unseeded_hand_offs(
-    reader: &Connection,
-    project_id: Option<ProjectId>,
-) -> rusqlite::Result<Vec<SessionHandOff>> {
-    let project = project_id.map(|project_id| project_id.text().as_str().to_owned());
-    let hand_offs = reader
-        .prepare_cached(&SELECT_HAND_OFFS_IN_ORDER_SQL)?
-        .query_map(named_params! { "@projectId": project }, hand_off_of_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let queue = QueueItemReader::new(reader);
-    let mut unseeded = Vec::new();
-    for hand_off in hand_offs {
-        let seed = queue.get_plan_message(
-            &hand_off.session_id,
-            &hand_off.plan_id,
-            PlanMessageKind::Seed,
-        )?;
-        if seed.is_none_or(|seed| seed.state != RecordedQueueItemState::Admitted) {
-            unseeded.push(hand_off);
-        }
-    }
-    Ok(unseeded)
-}
-
-fn hand_off_of_row(row: &Row<'_>) -> rusqlite::Result<SessionHandOff> {
-    Ok(SessionHandOff {
-        session_id: text_column(row, 0, |text| SessionId::new(&text))?,
-        client_idempotency_key: text_column(row, 1, closed_word::<ClientUuid>)?,
-        plan_id: text_column(row, 2, |text| PlanId::new(&text))?,
-        planning_session_id: text_column(row, 3, |text| SessionId::new(&text))?,
-        lead: text_column(row, 4, |text| serde_json::from_str::<SessionLead>(&text))?,
-        permission_level: text_column(row, 5, closed_word::<PermissionLevel>)?,
-        title: row.get(6)?,
-        device_id: text_column(row, 7, closed_word::<DeviceId>)?,
-    })
-}
-
-/// What a hand-off's birth reads in one go: its record, where the planning session works and the
-/// project the fresh session is made in, `None` for a chat.
-struct HandOffBirth {
-    hand_off: SessionHandOff,
-    planning_folder: SessionWorkingFolder,
-    project_id: Option<ProjectId>,
 }
 
 impl SessionCreation {
@@ -445,6 +402,46 @@ impl SessionCreation {
     }
 }
 
+// Every hand-off whose seed no run has taken, those whose fresh session was made in `project_id`
+// when it names one: no seed in the fresh session's queue, or one still waiting or never
+// delivered.
+fn query_unseeded_hand_offs(
+    reader: &Connection,
+    project_id: Option<ProjectId>,
+) -> rusqlite::Result<Vec<SessionHandOff>> {
+    let project = project_id.map(|project_id| project_id.text().as_str().to_owned());
+    let hand_offs = reader
+        .prepare_cached(&SELECT_HAND_OFFS_IN_ORDER_SQL)?
+        .query_map(named_params! { "@projectId": project }, hand_off_of_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let queue = QueueItemReader::new(reader);
+    let mut unseeded = Vec::new();
+    for hand_off in hand_offs {
+        let seed = queue.get_plan_message(
+            &hand_off.session_id,
+            &hand_off.plan_id,
+            PlanMessageKind::Seed,
+        )?;
+        if seed.is_none_or(|seed| seed.state != RecordedQueueItemState::Admitted) {
+            unseeded.push(hand_off);
+        }
+    }
+    Ok(unseeded)
+}
+
+fn hand_off_of_row(row: &Row<'_>) -> rusqlite::Result<SessionHandOff> {
+    Ok(SessionHandOff {
+        session_id: text_column(row, 0, |text| SessionId::new(&text))?,
+        client_idempotency_key: text_column(row, 1, closed_word::<ClientUuid>)?,
+        plan_id: text_column(row, 2, |text| PlanId::new(&text))?,
+        planning_session_id: text_column(row, 3, |text| SessionId::new(&text))?,
+        lead: text_column(row, 4, |text| serde_json::from_str::<SessionLead>(&text))?,
+        permission_level: text_column(row, 5, closed_word::<PermissionLevel>)?,
+        title: row.get(6)?,
+        device_id: text_column(row, 7, closed_word::<DeviceId>)?,
+    })
+}
+
 // The hand-off `key` holds, its planning session's working folder and the project the fresh
 // session is made in, read in one snapshot.
 fn read_hand_off_birth(
@@ -510,3 +507,6 @@ fn directory_in_mount(planning_folder: &SessionWorkingFolder) -> Option<String> 
         Some(_) | None => Some(working_folder.to_string_lossy().into_owned()),
     }
 }
+
+#[cfg(test)]
+mod tests;

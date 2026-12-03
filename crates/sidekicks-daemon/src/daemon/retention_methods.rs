@@ -117,13 +117,6 @@ enum SelectionReadError {
     Pool(#[from] DatabaseReadError),
 }
 
-impl From<SelectionReadError> for HandlerError {
-    /// A selection the daemon cannot read is a fault in the daemon.
-    fn from(error: SelectionReadError) -> Self {
-        Self::Internal(Box::new(error))
-    }
-}
-
 /// Registers `daemon.retention.read`, `.update`, `.purge` and `.subscribe`. Fails the start when a
 /// method is already registered.
 pub(crate) fn register_retention_methods(
@@ -173,6 +166,13 @@ pub(crate) fn register_retention_methods(
             .boxed()
         },
     )
+}
+
+impl From<SelectionReadError> for HandlerError {
+    /// A selection the daemon cannot read is a fault in the daemon.
+    fn from(error: SelectionReadError) -> Self {
+        Self::Internal(Box::new(error))
+    }
 }
 
 // The bounds, and what the purge would remove at the cutoff `Keep sessions for` sets now.

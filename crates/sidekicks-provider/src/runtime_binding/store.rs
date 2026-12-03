@@ -50,12 +50,6 @@ use crate::output_validation::{
     ProviderOutputValidationError, check_contract_version, check_resume_handle,
 };
 
-/// A new binding's id, which its caller mints before the provider runs under it.
-pub fn mint_runtime_binding_id() -> RuntimeBindingId {
-    RuntimeBindingId::new(mint_uuid_v7().to_string())
-        .expect("a UUID's text is within the binding id's bound")
-}
-
 /// The statements the binding reads prepare on a read connection: one binding, a run's, many
 /// runs', the newest resumable one of many runs, and every resumable one.
 pub const RUNTIME_BINDING_STORE_STATEMENT_CAPACITY: usize = 5;
@@ -310,6 +304,13 @@ pub struct RuntimeBindingRelaunch {
     pub left_conversations: Vec<LeftConversation>,
 }
 
+/// Writes runtime bindings through the database writer, reading a stored one first through the
+/// read pool where a write is gated on it.
+pub struct RuntimeBindingStore {
+    reads: Arc<DatabaseReadPool>,
+    writer: Arc<DatabaseWriter>,
+}
+
 /// A stored binding row with a column that does not read as its type: the daemon's own record is
 /// damaged, so the read fails rather than pass it on. It names the binding and the column, never
 /// the value.
@@ -376,118 +377,10 @@ pub enum RuntimeBindingStoreError {
     },
 }
 
-/// The binding `id`, or `None`. Fails on a database error or a stored row that does not read.
-pub fn read_binding(
-    reader: &Connection,
-    id: &RuntimeBindingId,
-) -> rusqlite::Result<Option<RuntimeBinding>> {
-    reader
-        .prepare_cached(SELECT_BINDING_SQL)?
-        .query_row([id.as_str()], binding_from_row)
-        .optional()
-}
-
-/// A run's bindings, oldest first; empty when it has none. Fails on a database error or a stored
-/// row that does not read.
-pub fn read_run_bindings(
-    reader: &Connection,
-    run_id: &RunId,
-) -> rusqlite::Result<Vec<RuntimeBinding>> {
-    let mut statement = reader.prepare_cached(SELECT_RUN_BINDINGS_SQL)?;
-    let rows = statement.query_map([run_id.text().as_str()], binding_from_row)?;
-    rows.collect()
-}
-
-/// Every binding of `run_ids` in one read, superseded ones included, ordered by run, then oldest
-/// first; the caller groups them. Fails as a whole on a database error or any row that does not
-/// read.
-pub fn read_bindings_of_runs(
-    reader: &Connection,
-    run_ids: &[RunId],
-) -> rusqlite::Result<Vec<RuntimeBinding>> {
-    if run_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut statement = reader.prepare_cached(SELECT_BINDINGS_OF_RUNS_SQL)?;
-    let listed = [json_list_binding("@run_ids", &run_ids)];
-    let rows = statement.query_map(named_bindings(&listed).as_slice(), binding_from_row)?;
-    rows.collect()
-}
-
-/// The newest binding of `run_ids` with a resume handle, by when each was recorded and then by id,
-/// in a one-row read; `None` when none has one. Fails on a database error or a stored row that
-/// does not read.
-pub fn read_newest_resumable_binding_of_runs(
-    reader: &Connection,
-    run_ids: &[RunId],
-) -> rusqlite::Result<Option<RuntimeBinding>> {
-    if run_ids.is_empty() {
-        return Ok(None);
-    }
-    let listed = [json_list_binding("@run_ids", &run_ids)];
-    reader
-        .prepare_cached(SELECT_NEWEST_RESUMABLE_BINDING_OF_RUNS_SQL)?
-        .query_row(named_bindings(&listed).as_slice(), binding_from_row)
-        .optional()
-}
-
-/// Every binding with a resume handle, oldest first, for recovery. Fails as a whole on a row that
-/// does not read, since dropping it would read as nothing to recover.
-#[expect(dead_code, reason = "recovery rebuilds a resume from it")]
-pub(crate) fn read_resumable_bindings(
-    reader: &Connection,
-) -> rusqlite::Result<Vec<RuntimeBinding>> {
-    let mut statement = reader.prepare_cached(SELECT_RESUMABLE_BINDINGS_SQL)?;
-    let rows = statement.query_map([], binding_from_row)?;
-    rows.collect()
-}
-
-/// The statements of one write recording `relaunch`: a new row on the predecessor's run, provider,
-/// legs and recovery data, so the new binding holds that data from its first instant, with the
-/// relaunched build's own version and path, naming the conversation the leg runs on now, and each
-/// conversation it left; the row's statement is refused where the predecessor has no row. Fails
-/// with [`RuntimeBindingStoreError::InvalidOutput`] for an invalid resume handle.
-pub fn compose_relaunch_statements(
-    relaunch: &RuntimeBindingRelaunch,
-) -> Result<Vec<WriteStatement>, RuntimeBindingStoreError> {
-    check_resume_handle(&relaunch.resume_handle)?;
-    let timestamp = WireInstant::now().as_str().to_owned();
-    let cli_version = &relaunch.spawned_version.cli_version;
-    let mut statements = Vec::with_capacity(1 + relaunch.left_conversations.len());
-    statements.push(WriteStatement {
-        sql: Cow::Borrowed(INSERT_RELAUNCHED_BINDING_SQL),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@id", relaunch.binding_id.as_str()),
-            text_binding("@cli_version_raw", &cli_version.raw_version),
-            nullable_text_binding("@cli_version_semver", cli_version.parsed_version.as_deref()),
-            text_binding("@resume_handle", &relaunch.resume_handle),
-            text_binding(
-                "@resolved_executable_path",
-                &relaunch
-                    .spawned_version
-                    .resolved_executable_path
-                    .to_string_lossy(),
-            ),
-            text_binding(
-                "@path_member",
-                &format!("$.{RESOLVED_EXECUTABLE_PATH_MEMBER}"),
-            ),
-            text_binding("@timestamp", &timestamp),
-            text_binding("@predecessor_id", relaunch.predecessor_id.as_str()),
-        ]),
-        expected_row_count: Some(1),
-    });
-    statements.extend(relaunch.left_conversations.iter().map(|conversation| {
-        compose_left_conversation_insert(&relaunch.binding_id, &timestamp, conversation)
-    }));
-    Ok(statements)
-}
-
-/// Writes runtime bindings through the database writer, reading a stored one first through the
-/// read pool where a write is gated on it.
-pub struct RuntimeBindingStore {
-    reads: Arc<DatabaseReadPool>,
-    writer: Arc<DatabaseWriter>,
+/// A new binding's id, which its caller mints before the provider runs under it.
+pub fn mint_runtime_binding_id() -> RuntimeBindingId {
+    RuntimeBindingId::new(mint_uuid_v7().to_string())
+        .expect("a UUID's text is within the binding id's bound")
 }
 
 impl RuntimeBindingStore {
@@ -717,10 +610,135 @@ impl RuntimeBindingStore {
     }
 }
 
+/// The binding `id`, or `None`. Fails on a database error or a stored row that does not read.
+pub fn read_binding(
+    reader: &Connection,
+    id: &RuntimeBindingId,
+) -> rusqlite::Result<Option<RuntimeBinding>> {
+    reader
+        .prepare_cached(SELECT_BINDING_SQL)?
+        .query_row([id.as_str()], binding_from_row)
+        .optional()
+}
+
+/// A run's bindings, oldest first; empty when it has none. Fails on a database error or a stored
+/// row that does not read.
+pub fn read_run_bindings(
+    reader: &Connection,
+    run_id: &RunId,
+) -> rusqlite::Result<Vec<RuntimeBinding>> {
+    let mut statement = reader.prepare_cached(SELECT_RUN_BINDINGS_SQL)?;
+    let rows = statement.query_map([run_id.text().as_str()], binding_from_row)?;
+    rows.collect()
+}
+
+/// Every binding of `run_ids` in one read, superseded ones included, ordered by run, then oldest
+/// first; the caller groups them. Fails as a whole on a database error or any row that does not
+/// read.
+pub fn read_bindings_of_runs(
+    reader: &Connection,
+    run_ids: &[RunId],
+) -> rusqlite::Result<Vec<RuntimeBinding>> {
+    if run_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = reader.prepare_cached(SELECT_BINDINGS_OF_RUNS_SQL)?;
+    let listed = [json_list_binding("@run_ids", &run_ids)];
+    let rows = statement.query_map(named_bindings(&listed).as_slice(), binding_from_row)?;
+    rows.collect()
+}
+
+/// The newest binding of `run_ids` with a resume handle, by when each was recorded and then by id,
+/// in a one-row read; `None` when none has one. Fails on a database error or a stored row that
+/// does not read.
+pub fn read_newest_resumable_binding_of_runs(
+    reader: &Connection,
+    run_ids: &[RunId],
+) -> rusqlite::Result<Option<RuntimeBinding>> {
+    if run_ids.is_empty() {
+        return Ok(None);
+    }
+    let listed = [json_list_binding("@run_ids", &run_ids)];
+    reader
+        .prepare_cached(SELECT_NEWEST_RESUMABLE_BINDING_OF_RUNS_SQL)?
+        .query_row(named_bindings(&listed).as_slice(), binding_from_row)
+        .optional()
+}
+
+/// Every binding with a resume handle, oldest first, for recovery. Fails as a whole on a row that
+/// does not read, since dropping it would read as nothing to recover.
+#[expect(dead_code, reason = "recovery rebuilds a resume from it")]
+pub(crate) fn read_resumable_bindings(
+    reader: &Connection,
+) -> rusqlite::Result<Vec<RuntimeBinding>> {
+    let mut statement = reader.prepare_cached(SELECT_RESUMABLE_BINDINGS_SQL)?;
+    let rows = statement.query_map([], binding_from_row)?;
+    rows.collect()
+}
+
+/// The statements of one write recording `relaunch`: a new row on the predecessor's run, provider,
+/// legs and recovery data, so the new binding holds that data from its first instant, with the
+/// relaunched build's own version and path, naming the conversation the leg runs on now, and each
+/// conversation it left; the row's statement is refused where the predecessor has no row. Fails
+/// with [`RuntimeBindingStoreError::InvalidOutput`] for an invalid resume handle.
+pub fn compose_relaunch_statements(
+    relaunch: &RuntimeBindingRelaunch,
+) -> Result<Vec<WriteStatement>, RuntimeBindingStoreError> {
+    check_resume_handle(&relaunch.resume_handle)?;
+    let timestamp = WireInstant::now().as_str().to_owned();
+    let cli_version = &relaunch.spawned_version.cli_version;
+    let mut statements = Vec::with_capacity(1 + relaunch.left_conversations.len());
+    statements.push(WriteStatement {
+        sql: Cow::Borrowed(INSERT_RELAUNCHED_BINDING_SQL),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@id", relaunch.binding_id.as_str()),
+            text_binding("@cli_version_raw", &cli_version.raw_version),
+            nullable_text_binding("@cli_version_semver", cli_version.parsed_version.as_deref()),
+            text_binding("@resume_handle", &relaunch.resume_handle),
+            text_binding(
+                "@resolved_executable_path",
+                &relaunch
+                    .spawned_version
+                    .resolved_executable_path
+                    .to_string_lossy(),
+            ),
+            text_binding(
+                "@path_member",
+                &format!("$.{RESOLVED_EXECUTABLE_PATH_MEMBER}"),
+            ),
+            text_binding("@timestamp", &timestamp),
+            text_binding("@predecessor_id", relaunch.predecessor_id.as_str()),
+        ]),
+        expected_row_count: Some(1),
+    });
+    statements.extend(relaunch.left_conversations.iter().map(|conversation| {
+        compose_left_conversation_insert(&relaunch.binding_id, &timestamp, conversation)
+    }));
+    Ok(statements)
+}
+
 /// The statement that sets binding `id`'s requested output speed to `output_speed`, for a caller
 /// committing it in its own write; it changes no row when the binding has none.
 pub fn write_output_speed(id: &RuntimeBindingId, output_speed: &ProviderToken) -> WriteStatement {
     set_spawn_config_member(id, OUTPUT_SPEED_MEMBER, output_speed.as_str())
+}
+
+/// The stored text of a spawn record: the legs and the build's path as one JSON object, which the
+/// binding reader reads back.
+pub(crate) fn compose_spawn_config_text(
+    spawn_config: &RuntimeBindingSpawnConfig,
+    resolved_executable_path: &str,
+) -> String {
+    let mut record =
+        serde_json::to_value(spawn_config).expect("every spawn leg is JSON data with text keys");
+    record
+        .as_object_mut()
+        .expect("a struct serializes to a JSON object")
+        .insert(
+            RESOLVED_EXECUTABLE_PATH_MEMBER.to_owned(),
+            Value::String(resolved_executable_path.to_owned()),
+        );
+    record.to_string()
 }
 
 // Sets the spawn record's `member` of binding `id` to `value`.
@@ -843,24 +861,6 @@ fn stored_column_unreadable(
             cause,
         }),
     )
-}
-
-/// The stored text of a spawn record: the legs and the build's path as one JSON object, which the
-/// binding reader reads back.
-pub(crate) fn compose_spawn_config_text(
-    spawn_config: &RuntimeBindingSpawnConfig,
-    resolved_executable_path: &str,
-) -> String {
-    let mut record =
-        serde_json::to_value(spawn_config).expect("every spawn leg is JSON data with text keys");
-    record
-        .as_object_mut()
-        .expect("a struct serializes to a JSON object")
-        .insert(
-            RESOLVED_EXECUTABLE_PATH_MEMBER.to_owned(),
-            Value::String(resolved_executable_path.to_owned()),
-        );
-    record.to_string()
 }
 
 // The build's path and the legs of a stored spawn record; a record with no path, or with a member

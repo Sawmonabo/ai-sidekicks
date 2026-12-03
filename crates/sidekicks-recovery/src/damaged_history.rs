@@ -185,37 +185,6 @@ pub enum RecoveryActionError {
     Purge(#[source] Box<dyn Error + Send + Sync>),
 }
 
-impl From<RecoveryActionError> for HandlerError {
-    /// A session not held and an action it cannot take answer their refusals; any other failure is
-    /// a fault in the daemon.
-    fn from(error: RecoveryActionError) -> Self {
-        match error {
-            RecoveryActionError::NotFound(session_id) => {
-                Self::Refused(DomainError::session_not_found(
-                    format!("No session {session_id} is held"),
-                    SessionTargetRequest { session_id },
-                ))
-            }
-            RecoveryActionError::Refused { session_id, reason } => Self::Refused(
-                DomainError::new(
-                    format!("Session {session_id} cannot take that recovery action"),
-                    RefusalCode::SessionRecoveryRefused,
-                )
-                .with_detail(SessionRecoveryRefusedDetails { session_id, reason }),
-            ),
-            fault @ (RecoveryActionError::Read(_)
-            | RecoveryActionError::Pool(_)
-            | RecoveryActionError::Rebuild(_)
-            | RecoveryActionError::Draft(_)
-            | RecoveryActionError::Skip(_)
-            | RecoveryActionError::Settle(_)
-            | RecoveryActionError::StopIntent(_)
-            | RecoveryActionError::Unfinished(_)
-            | RecoveryActionError::Purge(_)) => Self::Internal(Box::new(fault)),
-        }
-    }
-}
-
 /// Why a session's last good point was not found; the store's own failures, as they came.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DamagedHistoryError {
@@ -527,6 +496,37 @@ impl DamagedHistory {
                 return Ok(None);
             }
             after_sequence = page.next_sequence;
+        }
+    }
+}
+
+impl From<RecoveryActionError> for HandlerError {
+    /// A session not held and an action it cannot take answer their refusals; any other failure is
+    /// a fault in the daemon.
+    fn from(error: RecoveryActionError) -> Self {
+        match error {
+            RecoveryActionError::NotFound(session_id) => {
+                Self::Refused(DomainError::session_not_found(
+                    format!("No session {session_id} is held"),
+                    SessionTargetRequest { session_id },
+                ))
+            }
+            RecoveryActionError::Refused { session_id, reason } => Self::Refused(
+                DomainError::new(
+                    format!("Session {session_id} cannot take that recovery action"),
+                    RefusalCode::SessionRecoveryRefused,
+                )
+                .with_detail(SessionRecoveryRefusedDetails { session_id, reason }),
+            ),
+            fault @ (RecoveryActionError::Read(_)
+            | RecoveryActionError::Pool(_)
+            | RecoveryActionError::Rebuild(_)
+            | RecoveryActionError::Draft(_)
+            | RecoveryActionError::Skip(_)
+            | RecoveryActionError::Settle(_)
+            | RecoveryActionError::StopIntent(_)
+            | RecoveryActionError::Unfinished(_)
+            | RecoveryActionError::Purge(_)) => Self::Internal(Box::new(fault)),
         }
     }
 }

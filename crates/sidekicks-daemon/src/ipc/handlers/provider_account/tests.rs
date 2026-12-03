@@ -88,6 +88,12 @@ mod wake_switch;
 /// This start's session token.
 const SESSION_TOKEN: &str = "the-session-token";
 
+// The statements the tests' read pool prepares, every reader's together.
+const READ_STATEMENT_CAPACITY: usize = 64;
+
+// How long a test waits for a notification before it fails.
+const WAIT: Duration = Duration::from_secs(10);
+
 /// The dispatch behind the gate: it records every call that reaches it and serves only the
 /// handshake, so a recorded account method is one the gate let through.
 struct RecordingDispatch {
@@ -95,22 +101,25 @@ struct RecordingDispatch {
     reached: Mutex<Vec<String>>,
 }
 
-impl Dispatch for RecordingDispatch {
-    fn dispatch(
-        &self,
-        request: Request,
-        context: HandlerContext,
-    ) -> BoxFuture<'static, Result<Reply, DispatchError>> {
-        self.reached
-            .lock()
-            .expect("no test thread panics holding the record")
-            .push(request.method.clone());
-        if request.method == CONNECTION_INITIALIZE_METHOD {
-            self.registry.dispatch(request, context)
-        } else {
-            futures::future::ready(Err(DispatchError::MethodNotFound)).boxed()
-        }
-    }
+// The `provider.account.*` methods over a test database, the real registry, token custody,
+// observer, broker and switch, a first provider whose status read accepts every token and whose
+// sign-in never ends, and the test's wake helper.
+struct MethodInputs {
+    _database: TestDatabase,
+    _log: TestLog,
+    data_folder: TempDir,
+    accounts: Arc<ProviderAccountRegistry>,
+    _keychain_folder: TempDir,
+    keychain: Arc<CountingKeychain>,
+    sign_in: Arc<ProviderSignInBroker>,
+    registry: MethodRegistry,
+}
+
+// The act a sign-in in flight refuses.
+#[derive(Clone, Copy)]
+enum ActDuringSignIn {
+    Switch,
+    Reset,
 }
 
 // The caller is untracked by the system and its parent is the daemon (the test's own process),
@@ -187,24 +196,274 @@ async fn a_daemon_started_caller_reaches_no_provider_account_method(#[case] toke
     );
 }
 
-// The statements the tests' read pool prepares, every reader's together.
-const READ_STATEMENT_CAPACITY: usize = 64;
+// A client subscribed before a pasted token is registered reads that account, as the registration
+// answered it, on its stream. Killed by the subscription left unregistered, and by a feed that
+// reads a broadcast other than the one the methods publish on.
+#[tokio::test]
+async fn a_subscriber_reads_the_account_a_pasted_token_registered() {
+    let inputs =
+        MethodInputs::new(Arc::new(ScriptedWakeHelper::new(WakeHelperStatus::Missing))).await;
+    let mut feed = inputs.subscribe().await;
 
-// How long a test waits for a notification before it fails.
-const WAIT: Duration = Duration::from_secs(10);
+    let registered = inputs.register_token_account().await;
 
-// The `provider.account.*` methods over a test database, the real registry, token custody,
-// observer, broker and switch, a first provider whose status read accepts every token and whose
-// sign-in never ends, and the test's wake helper.
-struct MethodInputs {
-    _database: TestDatabase,
-    _log: TestLog,
-    data_folder: TempDir,
-    accounts: Arc<ProviderAccountRegistry>,
-    _keychain_folder: TempDir,
-    keychain: Arc<CountingKeychain>,
-    sign_in: Arc<ProviderSignInBroker>,
-    registry: MethodRegistry,
+    assert_eq!(
+        next_notification(&mut *feed).await,
+        ProviderAccountNotification::AccountChanged {
+            account: registered.account
+        }
+    );
+}
+
+// An account registered as the provider's default goes through the switch, which answers the
+// account whose mark it moved off, so a subscriber reads that account no longer current before the
+// new one. Killed by a registration that moves the mark itself, which leaves the switch's moves and
+// the old account's notice out.
+#[tokio::test]
+async fn an_account_registered_as_default_is_made_current_through_the_switch() {
+    let inputs =
+        MethodInputs::new(Arc::new(ScriptedWakeHelper::new(WakeHelperStatus::Missing))).await;
+    let first = inputs.register_token_account().await.account;
+    assert!(first.is_default());
+    let mut feed = inputs.subscribe().await;
+
+    let made: ProviderAccountRegisterResponse = inputs
+        .call(
+            ProviderAccountRegister::DESCRIPTOR.method,
+            &json!({
+                "provider": first_provider().as_str(),
+                "displayLabel": "Home",
+                "billingMode": "subscription",
+                "nonInteractiveToken": "another-pasted-token",
+                "makeDefault": true,
+            }),
+        )
+        .await;
+
+    assert!(made.account.is_default());
+    let ProviderAccountNotification::AccountChanged { account: left } =
+        next_notification(&mut *feed).await
+    else {
+        panic!("the first notice is an account change");
+    };
+    assert_eq!(left.account_id(), first.account_id());
+    assert!(!left.is_default());
+    assert_eq!(
+        next_notification(&mut *feed).await,
+        ProviderAccountNotification::AccountChanged {
+            account: made.account
+        }
+    );
+}
+
+// A pasted-token registration sent after the daemon's stop is refused before anything is minted,
+// so the data folder an erase reads stays empty. Killed by a registration that mints without
+// asking whether the sign-in broker has stopped.
+#[tokio::test]
+async fn a_token_registration_after_the_stop_mints_nothing() {
+    let inputs =
+        MethodInputs::new(Arc::new(ScriptedWakeHelper::new(WakeHelperStatus::Missing))).await;
+    assert!(inputs.sign_in.stop(WAIT).await, "the broker stops");
+
+    let answer = inputs
+        .registry
+        .dispatch(
+            request(
+                ProviderAccountRegister::DESCRIPTOR.method,
+                Some(&json!({
+                    "provider": first_provider().as_str(),
+                    "displayLabel": "Work",
+                    "billingMode": "subscription",
+                    "nonInteractiveToken": "a-pasted-token",
+                })),
+            ),
+            context(1),
+        )
+        .await;
+
+    assert!(
+        answer.is_err(),
+        "the registration after the stop was accepted"
+    );
+    let left = std::fs::read_dir(inputs.data_folder.path())
+        .expect("the data folder reads")
+        .count();
+    assert_eq!(left, 0, "nothing is minted into the data folder");
+}
+
+// A refused resupply must leave both the registry label and the sealed token unchanged.
+#[tokio::test]
+async fn a_refused_token_resupply_leaves_the_label_and_token() {
+    let inputs =
+        MethodInputs::new(Arc::new(ScriptedWakeHelper::new(WakeHelperStatus::Missing))).await;
+    inputs.register_token_account().await;
+    let other: ProviderAccountRegisterResponse = inputs
+        .call(
+            ProviderAccountRegister::DESCRIPTOR.method,
+            &json!({
+                "provider": first_provider().as_str(),
+                "displayLabel": "Home",
+                "billingMode": "subscription",
+                "nonInteractiveToken": "the-other-pasted-token",
+            }),
+        )
+        .await;
+    let account_id = other.account.account_id();
+
+    for (label, keychain_refusal, code) in [
+        (
+            "Renamed",
+            Some(KeychainRefusalCause::Unavailable),
+            RefusalCode::ProviderAccountCredentialSealRefused,
+        ),
+        ("work", None, RefusalCode::ProviderAccountDisplayLabelTaken),
+    ] {
+        inputs.keychain.set_write_refusal(keychain_refusal);
+        let answer = inputs
+            .registry
+            .dispatch(
+                request(
+                    ProviderAccountRegister::DESCRIPTOR.method,
+                    Some(&json!({
+                        "provider": first_provider().as_str(),
+                        "accountId": account_id.as_str(),
+                        "displayLabel": label,
+                        "billingMode": "subscription",
+                        "nonInteractiveToken": "a-fresh-token",
+                    })),
+                ),
+                context(1),
+            )
+            .await;
+        let Err(DispatchError::Refused(refusal)) = answer else {
+            panic!("the resupply to {label} must be refused");
+        };
+        assert_eq!(refusal.code, code);
+        let stored = inputs
+            .accounts
+            .read(account_id.clone())
+            .await
+            .expect("the account reads");
+        assert_eq!(
+            stored.display_label.as_ref().map(FreeFormText::as_str),
+            Some("Home")
+        );
+        let token = read_sealed_token(inputs.keychain.inner(), account_id)
+            .await
+            .expect("the keychain reads")
+            .expect("the account keeps its token");
+        assert_eq!(token.expose_secret(), "the-other-pasted-token");
+    }
+}
+
+// While a sign-in is in flight on an account, a switch onto it and a reset of its home are each
+// refused as a second sign-in is, the mark and the home's generation left as they were. Killed by
+// the switch's check or the reset's check dropped, where the call is answered.
+#[rstest]
+#[case::switch(ActDuringSignIn::Switch)]
+#[case::reset(ActDuringSignIn::Reset)]
+#[tokio::test]
+async fn an_account_signing_in_is_neither_switched_to_nor_reset(#[case] act: ActDuringSignIn) {
+    let inputs =
+        MethodInputs::new(Arc::new(ScriptedWakeHelper::new(WakeHelperStatus::Missing))).await;
+    let current = inputs.register_token_account().await.account;
+    // An account its provider signs in, since one with a pasted token takes no brokered sign-in.
+    let minted = inputs
+        .accounts
+        .mint(first_provider())
+        .expect("the account is minted");
+    let other = inputs
+        .accounts
+        .admit(
+            &minted,
+            &AccountAdmission {
+                display_label: None,
+                billing_mode: BillingMode::Subscription,
+                health: None,
+                observed_auth_mode: Some(ProviderAuthMode::OauthSubscription),
+            },
+        )
+        .await
+        .expect("the account is admitted");
+    let account_id = other.account_id;
+    let before = inputs
+        .accounts
+        .read(account_id.clone())
+        .await
+        .expect("the account reads");
+    let _started: ProviderAccountSignInResponse = inputs
+        .call(
+            ProviderAccountSignIn::DESCRIPTOR.method,
+            &json!({ "accountId": account_id.as_str() }),
+        )
+        .await;
+
+    let method = match act {
+        ActDuringSignIn::Switch => ProviderAccountCurrentUpdate::DESCRIPTOR.method,
+        ActDuringSignIn::Reset => ProviderAccountCredentialHomeReset::DESCRIPTOR.method,
+    };
+    let answer = inputs
+        .registry
+        .dispatch(
+            request(method, Some(&json!({ "accountId": account_id.as_str() }))),
+            context(1),
+        )
+        .await;
+
+    let Err(DispatchError::Refused(refusal)) = answer else {
+        panic!("{method} went through during a sign-in");
+    };
+    assert_eq!(refusal.code, RefusalCode::ProviderAccountSignInInFlight);
+    let after = inputs
+        .accounts
+        .read(account_id)
+        .await
+        .expect("the account reads");
+    assert!(!after.is_default);
+    assert_eq!(after.credential_generation, before.credential_generation);
+    let still_current = inputs
+        .accounts
+        .read(current.account_id().clone())
+        .await
+        .expect("the account reads");
+    assert!(still_current.is_default);
+}
+
+// Making current the account already current moves no mark, so no change goes out: the next
+// notice a subscriber reads is the rename after it. Killed by a switch that publishes the
+// account and the one it left whatever the mark did.
+#[tokio::test]
+async fn making_the_current_account_current_again_publishes_nothing() {
+    let inputs =
+        MethodInputs::new(Arc::new(ScriptedWakeHelper::new(WakeHelperStatus::Missing))).await;
+    let account_id = inputs
+        .register_token_account()
+        .await
+        .account
+        .account_id()
+        .clone();
+    let mut feed = inputs.subscribe().await;
+
+    let made: ProviderAccountCurrentUpdateResponse = inputs
+        .call(
+            ProviderAccountCurrentUpdate::DESCRIPTOR.method,
+            &json!({ "accountId": account_id.as_str() }),
+        )
+        .await;
+    let renamed: ProviderAccountUpdateResponse = inputs
+        .call(
+            ProviderAccountUpdate::DESCRIPTOR.method,
+            &json!({ "accountId": account_id.as_str(), "displayLabel": "Renamed" }),
+        )
+        .await;
+
+    assert!(made.account.is_default());
+    assert_eq!(
+        next_notification(&mut *feed).await,
+        ProviderAccountNotification::AccountChanged {
+            account: renamed.account
+        }
+    );
 }
 
 impl MethodInputs {
@@ -379,23 +638,22 @@ impl MethodInputs {
     }
 }
 
-// A client subscribed before a pasted token is registered reads that account, as the registration
-// answered it, on its stream. Killed by the subscription left unregistered, and by a feed that
-// reads a broadcast other than the one the methods publish on.
-#[tokio::test]
-async fn a_subscriber_reads_the_account_a_pasted_token_registered() {
-    let inputs =
-        MethodInputs::new(Arc::new(ScriptedWakeHelper::new(WakeHelperStatus::Missing))).await;
-    let mut feed = inputs.subscribe().await;
-
-    let registered = inputs.register_token_account().await;
-
-    assert_eq!(
-        next_notification(&mut *feed).await,
-        ProviderAccountNotification::AccountChanged {
-            account: registered.account
+impl Dispatch for RecordingDispatch {
+    fn dispatch(
+        &self,
+        request: Request,
+        context: HandlerContext,
+    ) -> BoxFuture<'static, Result<Reply, DispatchError>> {
+        self.reached
+            .lock()
+            .expect("no test thread panics holding the record")
+            .push(request.method.clone());
+        if request.method == CONNECTION_INITIALIZE_METHOD {
+            self.registry.dispatch(request, context)
+        } else {
+            futures::future::ready(Err(DispatchError::MethodNotFound)).boxed()
         }
-    );
+    }
 }
 
 // The next notification on `feed`, within the wait.
@@ -407,262 +665,4 @@ async fn next_notification(feed: &mut dyn EncodedFeed) -> ProviderAccountNotific
         .expect("the notification reads")
         .expect("the stream goes on");
     serde_json::from_slice(&emission.json).expect("the emission reads as its type")
-}
-
-// An account registered as the provider's default goes through the switch, which answers the
-// account whose mark it moved off, so a subscriber reads that account no longer current before the
-// new one. Killed by a registration that moves the mark itself, which leaves the switch's moves and
-// the old account's notice out.
-#[tokio::test]
-async fn an_account_registered_as_default_is_made_current_through_the_switch() {
-    let inputs =
-        MethodInputs::new(Arc::new(ScriptedWakeHelper::new(WakeHelperStatus::Missing))).await;
-    let first = inputs.register_token_account().await.account;
-    assert!(first.is_default());
-    let mut feed = inputs.subscribe().await;
-
-    let made: ProviderAccountRegisterResponse = inputs
-        .call(
-            ProviderAccountRegister::DESCRIPTOR.method,
-            &json!({
-                "provider": first_provider().as_str(),
-                "displayLabel": "Home",
-                "billingMode": "subscription",
-                "nonInteractiveToken": "another-pasted-token",
-                "makeDefault": true,
-            }),
-        )
-        .await;
-
-    assert!(made.account.is_default());
-    let ProviderAccountNotification::AccountChanged { account: left } =
-        next_notification(&mut *feed).await
-    else {
-        panic!("the first notice is an account change");
-    };
-    assert_eq!(left.account_id(), first.account_id());
-    assert!(!left.is_default());
-    assert_eq!(
-        next_notification(&mut *feed).await,
-        ProviderAccountNotification::AccountChanged {
-            account: made.account
-        }
-    );
-}
-
-// A pasted-token registration sent after the daemon's stop is refused before anything is minted,
-// so the data folder an erase reads stays empty. Killed by a registration that mints without
-// asking whether the sign-in broker has stopped.
-#[tokio::test]
-async fn a_token_registration_after_the_stop_mints_nothing() {
-    let inputs =
-        MethodInputs::new(Arc::new(ScriptedWakeHelper::new(WakeHelperStatus::Missing))).await;
-    assert!(inputs.sign_in.stop(WAIT).await, "the broker stops");
-
-    let answer = inputs
-        .registry
-        .dispatch(
-            request(
-                ProviderAccountRegister::DESCRIPTOR.method,
-                Some(&json!({
-                    "provider": first_provider().as_str(),
-                    "displayLabel": "Work",
-                    "billingMode": "subscription",
-                    "nonInteractiveToken": "a-pasted-token",
-                })),
-            ),
-            context(1),
-        )
-        .await;
-
-    assert!(
-        answer.is_err(),
-        "the registration after the stop was accepted"
-    );
-    let left = std::fs::read_dir(inputs.data_folder.path())
-        .expect("the data folder reads")
-        .count();
-    assert_eq!(left, 0, "nothing is minted into the data folder");
-}
-
-// A refused resupply must leave both the registry label and the sealed token unchanged.
-#[tokio::test]
-async fn a_refused_token_resupply_leaves_the_label_and_token() {
-    let inputs =
-        MethodInputs::new(Arc::new(ScriptedWakeHelper::new(WakeHelperStatus::Missing))).await;
-    inputs.register_token_account().await;
-    let other: ProviderAccountRegisterResponse = inputs
-        .call(
-            ProviderAccountRegister::DESCRIPTOR.method,
-            &json!({
-                "provider": first_provider().as_str(),
-                "displayLabel": "Home",
-                "billingMode": "subscription",
-                "nonInteractiveToken": "the-other-pasted-token",
-            }),
-        )
-        .await;
-    let account_id = other.account.account_id();
-
-    for (label, keychain_refusal, code) in [
-        (
-            "Renamed",
-            Some(KeychainRefusalCause::Unavailable),
-            RefusalCode::ProviderAccountCredentialSealRefused,
-        ),
-        ("work", None, RefusalCode::ProviderAccountDisplayLabelTaken),
-    ] {
-        inputs.keychain.set_write_refusal(keychain_refusal);
-        let answer = inputs
-            .registry
-            .dispatch(
-                request(
-                    ProviderAccountRegister::DESCRIPTOR.method,
-                    Some(&json!({
-                        "provider": first_provider().as_str(),
-                        "accountId": account_id.as_str(),
-                        "displayLabel": label,
-                        "billingMode": "subscription",
-                        "nonInteractiveToken": "a-fresh-token",
-                    })),
-                ),
-                context(1),
-            )
-            .await;
-        let Err(DispatchError::Refused(refusal)) = answer else {
-            panic!("the resupply to {label} must be refused");
-        };
-        assert_eq!(refusal.code, code);
-        let stored = inputs
-            .accounts
-            .read(account_id.clone())
-            .await
-            .expect("the account reads");
-        assert_eq!(
-            stored.display_label.as_ref().map(FreeFormText::as_str),
-            Some("Home")
-        );
-        let token = read_sealed_token(inputs.keychain.inner(), account_id)
-            .await
-            .expect("the keychain reads")
-            .expect("the account keeps its token");
-        assert_eq!(token.expose_secret(), "the-other-pasted-token");
-    }
-}
-
-// The act a sign-in in flight refuses.
-#[derive(Clone, Copy)]
-enum ActDuringSignIn {
-    Switch,
-    Reset,
-}
-
-// While a sign-in is in flight on an account, a switch onto it and a reset of its home are each
-// refused as a second sign-in is, the mark and the home's generation left as they were. Killed by
-// the switch's check or the reset's check dropped, where the call is answered.
-#[rstest]
-#[case::switch(ActDuringSignIn::Switch)]
-#[case::reset(ActDuringSignIn::Reset)]
-#[tokio::test]
-async fn an_account_signing_in_is_neither_switched_to_nor_reset(#[case] act: ActDuringSignIn) {
-    let inputs =
-        MethodInputs::new(Arc::new(ScriptedWakeHelper::new(WakeHelperStatus::Missing))).await;
-    let current = inputs.register_token_account().await.account;
-    // An account its provider signs in, since one with a pasted token takes no brokered sign-in.
-    let minted = inputs
-        .accounts
-        .mint(first_provider())
-        .expect("the account is minted");
-    let other = inputs
-        .accounts
-        .admit(
-            &minted,
-            &AccountAdmission {
-                display_label: None,
-                billing_mode: BillingMode::Subscription,
-                health: None,
-                observed_auth_mode: Some(ProviderAuthMode::OauthSubscription),
-            },
-        )
-        .await
-        .expect("the account is admitted");
-    let account_id = other.account_id;
-    let before = inputs
-        .accounts
-        .read(account_id.clone())
-        .await
-        .expect("the account reads");
-    let _started: ProviderAccountSignInResponse = inputs
-        .call(
-            ProviderAccountSignIn::DESCRIPTOR.method,
-            &json!({ "accountId": account_id.as_str() }),
-        )
-        .await;
-
-    let method = match act {
-        ActDuringSignIn::Switch => ProviderAccountCurrentUpdate::DESCRIPTOR.method,
-        ActDuringSignIn::Reset => ProviderAccountCredentialHomeReset::DESCRIPTOR.method,
-    };
-    let answer = inputs
-        .registry
-        .dispatch(
-            request(method, Some(&json!({ "accountId": account_id.as_str() }))),
-            context(1),
-        )
-        .await;
-
-    let Err(DispatchError::Refused(refusal)) = answer else {
-        panic!("{method} went through during a sign-in");
-    };
-    assert_eq!(refusal.code, RefusalCode::ProviderAccountSignInInFlight);
-    let after = inputs
-        .accounts
-        .read(account_id)
-        .await
-        .expect("the account reads");
-    assert!(!after.is_default);
-    assert_eq!(after.credential_generation, before.credential_generation);
-    let still_current = inputs
-        .accounts
-        .read(current.account_id().clone())
-        .await
-        .expect("the account reads");
-    assert!(still_current.is_default);
-}
-
-// Making current the account already current moves no mark, so no change goes out: the next
-// notice a subscriber reads is the rename after it. Killed by a switch that publishes the
-// account and the one it left whatever the mark did.
-#[tokio::test]
-async fn making_the_current_account_current_again_publishes_nothing() {
-    let inputs =
-        MethodInputs::new(Arc::new(ScriptedWakeHelper::new(WakeHelperStatus::Missing))).await;
-    let account_id = inputs
-        .register_token_account()
-        .await
-        .account
-        .account_id()
-        .clone();
-    let mut feed = inputs.subscribe().await;
-
-    let made: ProviderAccountCurrentUpdateResponse = inputs
-        .call(
-            ProviderAccountCurrentUpdate::DESCRIPTOR.method,
-            &json!({ "accountId": account_id.as_str() }),
-        )
-        .await;
-    let renamed: ProviderAccountUpdateResponse = inputs
-        .call(
-            ProviderAccountUpdate::DESCRIPTOR.method,
-            &json!({ "accountId": account_id.as_str(), "displayLabel": "Renamed" }),
-        )
-        .await;
-
-    assert!(made.account.is_default());
-    assert_eq!(
-        next_notification(&mut *feed).await,
-        ProviderAccountNotification::AccountChanged {
-            account: renamed.account
-        }
-    );
 }

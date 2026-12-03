@@ -18,15 +18,6 @@
 //! its connection or its hold is gone is ended the same way. Once the executor ends, the relay
 //! answers its connections itself, as `executor_end` says, and asks its service to start again.
 
-mod command_acts;
-mod endpoint;
-mod executor;
-mod executor_end;
-mod message;
-mod methods;
-mod start_rewrite;
-mod terminate_hold;
-
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -65,30 +56,20 @@ use crate::driver::codex::session::errors::CodexError;
 use crate::port::command_capture::CommandCapture;
 use crate::port::running_command_publisher::{ProviderCommandEnd, RunningCommandPublisher as _};
 
+mod command_acts;
+mod endpoint;
+mod executor;
+mod executor_end;
+mod message;
+mod methods;
+mod start_rewrite;
+mod terminate_hold;
+
 /// The id of the environment every relayed conversation's turns name, the relay's executor.
 pub(crate) const CODEX_RELAY_ENVIRONMENT_ID: &str = "sidekicks-relay";
 
-/// The arguments that start Codex's executor on its standard input and output on a home of
-/// `kind`: the home's own switches first, every exporter off among them.
-pub(crate) fn compose_codex_executor_arguments(kind: &CodexHomeKind) -> Vec<String> {
-    let mut arguments = home_exec_switches(kind);
-    arguments.extend(["exec-server", "--listen", "stdio"].map(str::to_owned));
-    arguments
-}
-
 /// The folder under a session's channel folder that its relayed commands' channel opens in.
 const RELAY_CHANNEL_FOLDER: &str = "codex-relay";
-
-/// The channel folder of `session_id`'s relayed commands under `command_channel_root`, which the
-/// session's command sandbox lets commands write.
-pub(crate) fn compose_codex_command_channel_folder(
-    command_channel_root: &Path,
-    session_id: SessionId,
-) -> PathBuf {
-    command_channel_root
-        .join(session_id.to_string())
-        .join(RELAY_CHANNEL_FOLDER)
-}
 
 /// What every relay of one driver starts and reports through.
 pub(crate) struct CodexExecRelayDependencies {
@@ -174,6 +155,25 @@ pub(crate) struct CodexExecRelay {
     // The process starts Codex sent through the relay, which a test reads.
     #[cfg(test)]
     process_starts: AtomicU64,
+}
+
+/// The arguments that start Codex's executor on its standard input and output on a home of
+/// `kind`: the home's own switches first, every exporter off among them.
+pub(crate) fn compose_codex_executor_arguments(kind: &CodexHomeKind) -> Vec<String> {
+    let mut arguments = home_exec_switches(kind);
+    arguments.extend(["exec-server", "--listen", "stdio"].map(str::to_owned));
+    arguments
+}
+
+/// The channel folder of `session_id`'s relayed commands under `command_channel_root`, which the
+/// session's command sandbox lets commands write.
+pub(crate) fn compose_codex_command_channel_folder(
+    command_channel_root: &Path,
+    session_id: SessionId,
+) -> PathBuf {
+    command_channel_root
+        .join(session_id.to_string())
+        .join(RELAY_CHANNEL_FOLDER)
 }
 
 impl CodexExecRelay {
@@ -321,131 +321,6 @@ impl CodexExecRelay {
         self.close_session_channel(session_id, &channel).await
     }
 
-    // Closes `session_id`'s `channel`, which a session's close and an open that found its session
-    // gone can both reach, and removes the session's folder once nothing else is in it; a folder
-    // the other already removed is no failure.
-    async fn close_session_channel(
-        &self,
-        session_id: SessionId,
-        channel: &SessionChannel,
-    ) -> std::io::Result<()> {
-        match channel.follower.close_channel().await {
-            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
-            Err(_) | Ok(()) => {}
-        }
-        let session_folder = compose_codex_command_channel_folder(
-            &self.dependencies.command_channel_root,
-            session_id,
-        );
-        match session_folder.parent().map(tokio::fs::remove_dir) {
-            Some(removed) => match removed.await {
-                Err(error)
-                    if !matches!(
-                        error.kind(),
-                        ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
-                    ) =>
-                {
-                    Err(error)
-                }
-                _ => Ok(()),
-            },
-            None => Ok(()),
-        }
-    }
-
-    /// Acts as the relay does once its running executor ended, without ending one.
-    #[cfg(test)]
-    pub(crate) fn report_executor_ended(&self) {
-        (self.on_executor_ended)();
-    }
-
-    // The start of the service now, which a command started now is stamped with.
-    fn current_service_start(&self) -> u64 {
-        self.service_start.load(Ordering::Acquire)
-    }
-
-    // Keeps `command`, the call `call`, until its item or its process ends.
-    fn record_command(&self, call: String, command: RelayedCommand) {
-        lock(&self.commands).insert(call, CommandRecord { command, end: None });
-    }
-
-    // Forgets the call `call`, whose start the executor refused.
-    fn forget_command(&self, call: &str) {
-        lock(&self.commands).remove(call);
-    }
-
-    // The process of the call `call` ended as `end`: a command of the service's current start
-    // waits for its item, which ends its row; one of a former start ends its row now.
-    fn command_exited(&self, call: &str, end: Option<ProcessEnd>) {
-        let current = self.current_service_start();
-        let ended = {
-            let mut commands = lock(&self.commands);
-            let Some(record) = commands.get_mut(call) else {
-                return;
-            };
-            if record.command.service_start == current {
-                record.end = end;
-                return;
-            }
-            commands.remove(call)
-        };
-        if let Some(record) = ended {
-            self.end_row(call, &record.command, end);
-        }
-    }
-
-    // Ends the row of `command`, the call `call`, with the exit code its process ended with.
-    fn end_row(&self, call: &str, command: &RelayedCommand, end: Option<ProcessEnd>) {
-        let (Some(sets), Some(command_id)) = (
-            self.dependencies.command_output.port(),
-            CommandId::new(call.to_owned()),
-        ) else {
-            return;
-        };
-        let exit_code = end
-            .and_then(|end| end.exit_code)
-            .and_then(|code| ExitCode::new(i64::from(code)));
-        sets.command_ended(
-            command.session_id,
-            command_id,
-            ProviderCommandEnd {
-                exit_code,
-                is_stopped_by_provider: false,
-                summary: None,
-            },
-        );
-    }
-
-    // Makes `executor` the relay's: every open channel admits the parties under it, and its end
-    // starts the service again and settles its connections. The former executor's commands end as
-    // its connection did.
-    fn take_executor(&self, executor: Arc<CodexExecutor>) {
-        if let Some(process) = executor.process() {
-            for channel in lock(&self.channels).values().filter_map(|cell| cell.get()) {
-                channel.channel.bind(process.clone());
-            }
-        }
-        let mut ended = executor.ended();
-        // Weak, so a relay let go of with its executor running still drops it, which ends it.
-        let watched = Arc::downgrade(&executor);
-        let on_executor_ended = Arc::clone(&self.on_executor_ended);
-        let tasks = self.dependencies.tasks.clone();
-        // The wait itself is no tracked task, since an executor outlives the driver's shutdown,
-        // which waits for its tracked tasks; what the end does is one, so a shutdown waits for it.
-        tokio::spawn(async move {
-            if ended.wait_for(|is_ended| *is_ended).await.is_err() {
-                return;
-            }
-            tasks.spawn(async move {
-                on_executor_ended();
-                if let Some(executor) = watched.upgrade() {
-                    executor.settle_clients();
-                }
-            });
-        });
-        *lock(&self.executor) = Some(executor);
-    }
-
     /// Attaches `client`, the queue of a connection `environment`'s token admitted, onto the
     /// running executor, answering the executor and the connection's id; `None` while no executor
     /// runs. `closed` is cancelled once the queue falls behind its bound, for the connection to
@@ -471,55 +346,6 @@ impl CodexExecRelay {
                 self.end_unowned_processes(executor, processes).await;
             }
         }
-    }
-
-    // Ends `hold` once its window passed, unless the connection's resume or a fresh open of its
-    // environment came first. Weak both ways, so the wait keeps neither the relay nor its
-    // executor; no tracked task, so a driver's shutdown never waits out the window.
-    fn end_hold_at_its_window(&self, executor: &Arc<CodexExecutor>, hold: ConnectionHold) {
-        let relay = self.me.clone();
-        let executor = Arc::downgrade(executor);
-        tokio::spawn(async move {
-            tokio::time::sleep(DETACHED_CONNECTION_HOLD).await;
-            let (Some(relay), Some(executor)) = (relay.upgrade(), executor.upgrade()) else {
-                return;
-            };
-            let Some(processes) = executor.end_hold(&hold) else {
-                return;
-            };
-            let terminated = relay.end_unowned_processes(&executor, processes);
-            drop((relay, executor));
-            terminated.await;
-        });
-    }
-
-    // Ends each of `processes`, by their relay ids, that no connection owns any more, an ended
-    // hold's or a sessionless connection's: every one is terminated but a command the relay
-    // started under a call, which runs to its end. The terminates are composed at once and their
-    // sends hold neither the relay nor the executor.
-    fn end_unowned_processes(
-        &self,
-        executor: &CodexExecutor,
-        processes: Vec<String>,
-    ) -> impl Future<Output = ()> + Send + use<> {
-        let terminates: Vec<_> = processes
-            .into_iter()
-            .filter(|relay_id| !self.runs_command(relay_id))
-            .map(|relay_id| forward(executor, executor.compose_process_terminate(&relay_id)))
-            .collect();
-        async move {
-            for terminate in terminates {
-                terminate.await;
-            }
-        }
-    }
-
-    // Whether the executor's process `relay_id` is a command the relay started under a call and
-    // still holds, which runs to its end once no connection owns it.
-    fn runs_command(&self, relay_id: &str) -> bool {
-        lock(&self.commands)
-            .values()
-            .any(|record| record.end.is_none() && record.command.executor_process_id == relay_id)
     }
 
     /// Carries one of the connection `connection`'s messages to `executor`: an `initialize` is
@@ -657,6 +483,174 @@ impl CodexExecRelay {
         }
     }
 
+    // Closes `session_id`'s `channel`, which a session's close and an open that found its session
+    // gone can both reach, and removes the session's folder once nothing else is in it; a folder
+    // the other already removed is no failure.
+    async fn close_session_channel(
+        &self,
+        session_id: SessionId,
+        channel: &SessionChannel,
+    ) -> std::io::Result<()> {
+        match channel.follower.close_channel().await {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+            Err(_) | Ok(()) => {}
+        }
+        let session_folder = compose_codex_command_channel_folder(
+            &self.dependencies.command_channel_root,
+            session_id,
+        );
+        match session_folder.parent().map(tokio::fs::remove_dir) {
+            Some(removed) => match removed.await {
+                Err(error)
+                    if !matches!(
+                        error.kind(),
+                        ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    Err(error)
+                }
+                _ => Ok(()),
+            },
+            None => Ok(()),
+        }
+    }
+
+    // The start of the service now, which a command started now is stamped with.
+    fn current_service_start(&self) -> u64 {
+        self.service_start.load(Ordering::Acquire)
+    }
+
+    // Keeps `command`, the call `call`, until its item or its process ends.
+    fn record_command(&self, call: String, command: RelayedCommand) {
+        lock(&self.commands).insert(call, CommandRecord { command, end: None });
+    }
+
+    // Forgets the call `call`, whose start the executor refused.
+    fn forget_command(&self, call: &str) {
+        lock(&self.commands).remove(call);
+    }
+
+    // The process of the call `call` ended as `end`: a command of the service's current start
+    // waits for its item, which ends its row; one of a former start ends its row now.
+    fn command_exited(&self, call: &str, end: Option<ProcessEnd>) {
+        let current = self.current_service_start();
+        let ended = {
+            let mut commands = lock(&self.commands);
+            let Some(record) = commands.get_mut(call) else {
+                return;
+            };
+            if record.command.service_start == current {
+                record.end = end;
+                return;
+            }
+            commands.remove(call)
+        };
+        if let Some(record) = ended {
+            self.end_row(call, &record.command, end);
+        }
+    }
+
+    // Ends the row of `command`, the call `call`, with the exit code its process ended with.
+    fn end_row(&self, call: &str, command: &RelayedCommand, end: Option<ProcessEnd>) {
+        let (Some(sets), Some(command_id)) = (
+            self.dependencies.command_output.port(),
+            CommandId::new(call.to_owned()),
+        ) else {
+            return;
+        };
+        let exit_code = end
+            .and_then(|end| end.exit_code)
+            .and_then(|code| ExitCode::new(i64::from(code)));
+        sets.command_ended(
+            command.session_id,
+            command_id,
+            ProviderCommandEnd {
+                exit_code,
+                is_stopped_by_provider: false,
+                summary: None,
+            },
+        );
+    }
+
+    // Makes `executor` the relay's: every open channel admits the parties under it, and its end
+    // starts the service again and settles its connections. The former executor's commands end as
+    // its connection did.
+    fn take_executor(&self, executor: Arc<CodexExecutor>) {
+        if let Some(process) = executor.process() {
+            for channel in lock(&self.channels).values().filter_map(|cell| cell.get()) {
+                channel.channel.bind(process.clone());
+            }
+        }
+        let mut ended = executor.ended();
+        // Weak, so a relay let go of with its executor running still drops it, which ends it.
+        let watched = Arc::downgrade(&executor);
+        let on_executor_ended = Arc::clone(&self.on_executor_ended);
+        let tasks = self.dependencies.tasks.clone();
+        // The wait itself is no tracked task, since an executor outlives the driver's shutdown,
+        // which waits for its tracked tasks; what the end does is one, so a shutdown waits for it.
+        tokio::spawn(async move {
+            if ended.wait_for(|is_ended| *is_ended).await.is_err() {
+                return;
+            }
+            tasks.spawn(async move {
+                on_executor_ended();
+                if let Some(executor) = watched.upgrade() {
+                    executor.settle_clients();
+                }
+            });
+        });
+        *lock(&self.executor) = Some(executor);
+    }
+
+    // Ends `hold` once its window passed, unless the connection's resume or a fresh open of its
+    // environment came first. Weak both ways, so the wait keeps neither the relay nor its
+    // executor; no tracked task, so a driver's shutdown never waits out the window.
+    fn end_hold_at_its_window(&self, executor: &Arc<CodexExecutor>, hold: ConnectionHold) {
+        let relay = self.me.clone();
+        let executor = Arc::downgrade(executor);
+        tokio::spawn(async move {
+            tokio::time::sleep(DETACHED_CONNECTION_HOLD).await;
+            let (Some(relay), Some(executor)) = (relay.upgrade(), executor.upgrade()) else {
+                return;
+            };
+            let Some(processes) = executor.end_hold(&hold) else {
+                return;
+            };
+            let terminated = relay.end_unowned_processes(&executor, processes);
+            drop((relay, executor));
+            terminated.await;
+        });
+    }
+
+    // Ends each of `processes`, by their relay ids, that no connection owns any more, an ended
+    // hold's or a sessionless connection's: every one is terminated but a command the relay
+    // started under a call, which runs to its end. The terminates are composed at once and their
+    // sends hold neither the relay nor the executor.
+    fn end_unowned_processes(
+        &self,
+        executor: &CodexExecutor,
+        processes: Vec<String>,
+    ) -> impl Future<Output = ()> + Send + use<> {
+        let terminates: Vec<_> = processes
+            .into_iter()
+            .filter(|relay_id| !self.runs_command(relay_id))
+            .map(|relay_id| forward(executor, executor.compose_process_terminate(&relay_id)))
+            .collect();
+        async move {
+            for terminate in terminates {
+                terminate.await;
+            }
+        }
+    }
+
+    // Whether the executor's process `relay_id` is a command the relay started under a call and
+    // still holds, which runs to its end once no connection owns it.
+    fn runs_command(&self, relay_id: &str) -> bool {
+        lock(&self.commands)
+            .values()
+            .any(|record| record.end.is_none() && record.command.executor_process_id == relay_id)
+    }
+
     /// `session_id`'s channel for its relayed commands, opened and followed at its first command,
     /// once for the session however many commands start at once; `None` while the running
     /// commands are not registered or no executor runs.
@@ -783,6 +777,12 @@ impl CodexExecRelay {
             environment,
             follower: CommandChannelFollower::new(Arc::clone(channel), Some(follower)),
         }))
+    }
+
+    /// Acts as the relay does once its running executor ended, without ending one.
+    #[cfg(test)]
+    pub(crate) fn report_executor_ended(&self) {
+        (self.on_executor_ended)();
     }
 }
 

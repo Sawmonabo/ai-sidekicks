@@ -21,58 +21,6 @@ mod owed_continuation;
 /// How long a test waits before it counts a hold on the session's task as a deadlock.
 const DEADLOCK_BOUND: Duration = Duration::from_secs(10);
 
-/// The test session's run control, with the run `run_id` live on turn `turn-1`.
-async fn live_run(session: &mut TestCodexSession) -> (Arc<CodexRunControl>, RunId) {
-    let binding_id = session.record_binding().await;
-    let run_id = new_run_id();
-    let session_id = session.task.record.session_id;
-    let run_routes = Arc::clone(&session.task.run_routes);
-    run_routes.bind_run_delivery(
-        run_id,
-        CodexRunBinding {
-            session_id,
-            binding_id,
-            agent_id: session.daemon_turn_bindings.agent_id,
-            step_bound: None,
-        },
-    );
-    session
-        .task
-        .record
-        .add_active_turn("turn-1".to_owned(), run_id);
-    run_routes.bind_run(run_id, session_id);
-    (Arc::clone(&session.task.run_control), run_id)
-}
-
-fn steer(run_id: RunId, message_id: QueueItemId) -> CodexSteerRunRequest {
-    CodexSteerRunRequest {
-        run_id,
-        content: MessageText::new("also check the tests".to_owned()).expect("the words"),
-        skills: Vec::new(),
-        attachments: Vec::new(),
-        expected_turn_id: None,
-        client_idempotency_key: message_id,
-    }
-}
-
-/// The `userMessage` echo of the steer `message_id` on `turn-1`, as Codex writes it.
-fn echo(message_id: QueueItemId) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "method": "item/completed",
-        "params": {
-            "threadId": TEST_THREAD,
-            "turnId": "turn-1",
-            "item": {
-                "type": "userMessage",
-                "id": format!("item-{message_id}"),
-                "clientId": message_id.to_string(),
-                "content": [],
-            },
-        },
-    })
-}
-
 // Kills: `canceled` left empty; `canceled` read at the interrupt's answer rather than after the
 // turn's end, which names the echo that came between the interrupt's send and its answer; a steer
 // registered on its reply rather than before its send, which leaves the echo that came first
@@ -164,4 +112,56 @@ async fn an_interrupt_cancels_only_the_steers_codex_dropped_unechoed() {
         vec![echoed_first.to_string(), echoed_after_interrupt.to_string()],
         "each echoed steer is taken once"
     );
+}
+
+/// The test session's run control, with the run `run_id` live on turn `turn-1`.
+async fn live_run(session: &mut TestCodexSession) -> (Arc<CodexRunControl>, RunId) {
+    let binding_id = session.record_binding().await;
+    let run_id = new_run_id();
+    let session_id = session.task.record.session_id;
+    let run_routes = Arc::clone(&session.task.run_routes);
+    run_routes.bind_run_delivery(
+        run_id,
+        CodexRunBinding {
+            session_id,
+            binding_id,
+            agent_id: session.daemon_turn_bindings.agent_id,
+            step_bound: None,
+        },
+    );
+    session
+        .task
+        .record
+        .add_active_turn("turn-1".to_owned(), run_id);
+    run_routes.bind_run(run_id, session_id);
+    (Arc::clone(&session.task.run_control), run_id)
+}
+
+fn steer(run_id: RunId, message_id: QueueItemId) -> CodexSteerRunRequest {
+    CodexSteerRunRequest {
+        run_id,
+        content: MessageText::new("also check the tests".to_owned()).expect("the words"),
+        skills: Vec::new(),
+        attachments: Vec::new(),
+        expected_turn_id: None,
+        client_idempotency_key: message_id,
+    }
+}
+
+/// The `userMessage` echo of the steer `message_id` on `turn-1`, as Codex writes it.
+fn echo(message_id: QueueItemId) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "item/completed",
+        "params": {
+            "threadId": TEST_THREAD,
+            "turnId": "turn-1",
+            "item": {
+                "type": "userMessage",
+                "id": format!("item-{message_id}"),
+                "clientId": message_id.to_string(),
+                "content": [],
+            },
+        },
+    })
 }

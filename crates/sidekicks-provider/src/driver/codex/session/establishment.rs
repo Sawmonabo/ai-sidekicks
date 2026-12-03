@@ -3,21 +3,10 @@
 //! (`resume`); then its record composed, its routing band bound and its conversation registered on
 //! the service. A failed resume never becomes a new conversation: it answers the failure.
 
-pub(crate) mod adoption;
-pub(crate) mod answer_steer;
-pub(crate) mod continuation;
-pub(crate) mod helpers;
-mod kept_writers;
-pub(super) mod mcp_read;
-mod resume;
-mod resumed_thread;
-mod settings;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::value::RawValue;
-
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
@@ -46,9 +35,14 @@ use crate::driver::codex::service::threads::ThreadClaim;
 use crate::driver::codex::service::trust::confirm_codex_daemon_hook_rows;
 use crate::driver::codex::session::context_reading::CodexFixedStart;
 use crate::driver::codex::session::errors::CodexError;
+use crate::driver::codex::session::establishment::adoption::CodexRestoredHelper;
 use crate::driver::codex::session::establishment::answer_steer::CodexAnswerSteer;
 use crate::driver::codex::session::establishment::mcp_read::{
     compose_codex_call_table, send_with_stale_name_resend,
+};
+use crate::driver::codex::session::establishment::resumed_thread::request_thread_resume;
+use crate::driver::codex::session::establishment::settings::{
+    CodexSettingsRequest, compose_resume_settings_request, require_execution_posture,
 };
 use crate::driver::codex::session::history::{CodexListedTurn, compose_codex_newest_turn_page};
 use crate::driver::codex::session::inbound::{CodexSessionInboundReceiver, codex_session_inbound};
@@ -82,12 +76,15 @@ use crate::run::posture::ExecutionPostureService;
 use crate::spawn_environment::ReservedEnvironmentNames;
 use crate::spawned_version::to_binding_version_carriers;
 use crate::usage_delta_accountant::{ThreadBaseEstablishment, UsageAxisCounts};
-
-use crate::driver::codex::session::establishment::adoption::CodexRestoredHelper;
-use crate::driver::codex::session::establishment::resumed_thread::request_thread_resume;
-use crate::driver::codex::session::establishment::settings::{
-    CodexSettingsRequest, compose_resume_settings_request, require_execution_posture,
-};
+pub(crate) mod adoption;
+pub(crate) mod answer_steer;
+pub(crate) mod continuation;
+pub(crate) mod helpers;
+mod kept_writers;
+pub(super) mod mcp_read;
+mod resume;
+mod resumed_thread;
+mod settings;
 
 /// What the establishment reads and composes through, shared by every session of the driver.
 pub(crate) struct CodexSessionEstablishmentDependencies {
@@ -140,20 +137,6 @@ pub(crate) struct CodexEstablishedSession {
     // The steer of the person's answers a held lead's running continuation is owed once the
     // session's task runs; none for a fresh conversation.
     answer_steer: Option<CodexAnswerSteer>,
-}
-
-impl CodexEstablishedSession {
-    /// Takes the steer of the person's answers the adopted conversation owes its lead, which the
-    /// caller sends once the session's task runs.
-    pub(crate) fn take_answer_steer(&mut self) -> Option<CodexAnswerSteer> {
-        self.answer_steer.take()
-    }
-
-    /// The helpers an adopted conversation holds again, each with the spend its usage is based on,
-    /// which the caller reads before the session opens.
-    pub(crate) fn restored_helpers_mut(&mut self) -> &mut [CodexRestoredHelper] {
-        &mut self.helpers
-    }
 }
 
 /// A conversation open on its service: what its session's task holds, and the frames binding it
@@ -497,6 +480,22 @@ impl CodexSessionEstablishment {
         }
     }
 
+    /// Takes `session_id` out of the daemon's provider processes, as its record is let go.
+    pub(crate) fn let_go_service_process(&self, session_id: SessionId) {
+        let processes = &self.dependencies.processes;
+        if let Some(identity) = processes.process_identity(&session_id) {
+            processes.remove_exited(session_id, identity);
+        }
+    }
+
+    /// Takes every session on `service` out of the daemon's provider processes once its process
+    /// ended.
+    pub(crate) fn forget_service_process(&self, service: &CodexService) {
+        for inbound in service.attached_sessions() {
+            self.let_go_service_process(inbound.session_id());
+        }
+    }
+
     // `thread/resume` of the record's conversation on `service` with every setting the record
     // holds, its output speed rebuilt from the record and its tool servers against the resume's own
     // read, the daemon's on the entries `tool_servers` opened for the resume, and the reply. Fails
@@ -604,21 +603,38 @@ impl CodexSessionEstablishment {
         };
         self.dependencies.processes.record(session_id, identity);
     }
+}
 
-    /// Takes `session_id` out of the daemon's provider processes, as its record is let go.
-    pub(crate) fn let_go_service_process(&self, session_id: SessionId) {
-        let processes = &self.dependencies.processes;
-        if let Some(identity) = processes.process_identity(&session_id) {
-            processes.remove_exited(session_id, identity);
-        }
+impl CodexEstablishedSession {
+    /// Takes the steer of the person's answers the adopted conversation owes its lead, which the
+    /// caller sends once the session's task runs.
+    pub(crate) fn take_answer_steer(&mut self) -> Option<CodexAnswerSteer> {
+        self.answer_steer.take()
     }
 
-    /// Takes every session on `service` out of the daemon's provider processes once its process
-    /// ended.
-    pub(crate) fn forget_service_process(&self, service: &CodexService) {
-        for inbound in service.attached_sessions() {
-            self.let_go_service_process(inbound.session_id());
-        }
+    /// The helpers an adopted conversation holds again, each with the spend its usage is based on,
+    /// which the caller reads before the session opens.
+    pub(crate) fn restored_helpers_mut(&mut self) -> &mut [CodexRestoredHelper] {
+        &mut self.helpers
+    }
+}
+
+/// A failed resume's result: the recovery its failure needs, read from the service where one was
+/// reached, and its words bounded.
+pub(crate) async fn compose_failed_resume(
+    service: Option<&CodexService>,
+    error: &CodexError,
+) -> DriverResumeResult {
+    let recovery_condition = match service {
+        Some(service) => classify_codex_resume_recovery_condition(service, error).await,
+        None => RecoveryCondition::RecoveryNeeded,
+    };
+    DriverResumeResult::Failed {
+        recovery_condition,
+        provider_failure_detail: bound_failure_detail(
+            &error.to_string(),
+            UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
+        ),
     }
 }
 
@@ -641,25 +657,6 @@ async fn confirm_larger_window(
         requested: larger_window,
         offered,
     })
-}
-
-/// A failed resume's result: the recovery its failure needs, read from the service where one was
-/// reached, and its words bounded.
-pub(crate) async fn compose_failed_resume(
-    service: Option<&CodexService>,
-    error: &CodexError,
-) -> DriverResumeResult {
-    let recovery_condition = match service {
-        Some(service) => classify_codex_resume_recovery_condition(service, error).await,
-        None => RecoveryCondition::RecoveryNeeded,
-    };
-    DriverResumeResult::Failed {
-        recovery_condition,
-        provider_failure_detail: bound_failure_detail(
-            &error.to_string(),
-            UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
-        ),
-    }
 }
 
 #[cfg(test)]

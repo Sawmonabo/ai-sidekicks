@@ -68,52 +68,6 @@ struct PreToolUseDenial<'reason> {
     permission_decision_reason: &'reason str,
 }
 
-impl Serialize for ClaudeHookAnswer {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Pass => serializer.serialize_map(Some(0))?.end(),
-            Self::Deny { reason } => {
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry(
-                    "hookSpecificOutput",
-                    &PreToolUseDenial {
-                        hook_event_name: "PreToolUse",
-                        permission_decision: "deny",
-                        permission_decision_reason: reason,
-                    },
-                )?;
-                map.end()
-            }
-            Self::Stop { reason } => {
-                let mut map = serializer.serialize_map(Some(2))?;
-                map.serialize_entry("continue", &false)?;
-                map.serialize_entry("stopReason", reason)?;
-                map.end()
-            }
-            Self::AddContext {
-                hook_event_name,
-                context,
-            } => {
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry(
-                    "hookSpecificOutput",
-                    &AddedContext {
-                        hook_event_name,
-                        additional_context: context,
-                    },
-                )?;
-                map.end()
-            }
-            Self::Block { reason } => {
-                let mut map = serializer.serialize_map(Some(2))?;
-                map.serialize_entry("decision", "block")?;
-                map.serialize_entry("reason", reason)?;
-                map.end()
-            }
-        }
-    }
-}
-
 /// How the pause answers one callback: at once, or held with no answer yet. `has_taken_effect`
 /// marks the first hold of a helper's pause, the moment it took effect.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -477,15 +431,62 @@ impl ClaudeRunPauses {
     }
 }
 
+impl Serialize for ClaudeHookAnswer {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Pass => serializer.serialize_map(Some(0))?.end(),
+            Self::Deny { reason } => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(
+                    "hookSpecificOutput",
+                    &PreToolUseDenial {
+                        hook_event_name: "PreToolUse",
+                        permission_decision: "deny",
+                        permission_decision_reason: reason,
+                    },
+                )?;
+                map.end()
+            }
+            Self::Stop { reason } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("continue", &false)?;
+                map.serialize_entry("stopReason", reason)?;
+                map.end()
+            }
+            Self::AddContext {
+                hook_event_name,
+                context,
+            } => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(
+                    "hookSpecificOutput",
+                    &AddedContext {
+                        hook_event_name,
+                        additional_context: context,
+                    },
+                )?;
+                map.end()
+            }
+            Self::Block { reason } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("decision", "block")?;
+                map.serialize_entry("reason", reason)?;
+                map.end()
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    use sidekicks_contracts::provider::tool_call::ToolCallId;
 
     use super::{ClaudeHookAnswer, ClaudeReleasedCallback, ClaudeResumedHelper, ClaudeRunPauses};
     use crate::driver::claude::hooks::callbacks::ClaudeToolCapture;
     use crate::driver::test_registry::fixed_session_id;
     use crate::port::edit_checkpoint::EditCheckpointRequest;
-    use sidekicks_contracts::provider::tool_call::ToolCallId;
 
     // An edit to `path` by the call `tool_call_id` in the fixed session.
     fn edit_of(path: &str, tool_call_id: &str) -> EditCheckpointRequest {

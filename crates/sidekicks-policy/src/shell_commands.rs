@@ -8,6 +8,21 @@
 //! what it could not read. A reading owns its line once and holds its words as pieces of it, so its
 //! memory and each query's time grow with the line alone.
 
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use tree_sitter::{Node, Parser};
+
+use self::command_string::{
+    CommandStringWords, command_string_words, reads_its_line_from_input, runs_its_words_as_a_line,
+};
+use self::listed_programs::{FIND_COMMAND_PRIMARIES, command_wrapper, standing_rule_of};
+use self::reading_forms::ReadingForms;
+use self::words::{
+    BytePositions, JoinedWords, Piece, PieceTexts, ShellText, Word, WordBuilder, node_text, offset,
+};
+use self::wrappers::{WrapperRead, take_wrapper_words};
+
 mod command_string;
 pub mod fills;
 mod listed_programs;
@@ -17,24 +32,10 @@ mod unread_words;
 mod words;
 mod wrappers;
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
-
-use tree_sitter::{Node, Parser};
-
-use self::command_string::{
-    CommandStringWords, command_string_words, reads_its_line_from_input, runs_its_words_as_a_line,
-};
 pub use self::command_string::{PROVIDER_LINE_SHELLS, ShellGrammar, unwrap_shell_command_line};
 pub(crate) use self::listed_programs::folded_program_name;
-use self::listed_programs::{FIND_COMMAND_PRIMARIES, command_wrapper, standing_rule_of};
 pub use self::listed_programs::{SHELL_RESERVED_WORDS, StandingRule, shell_grammar_for_program};
-use self::reading_forms::ReadingForms;
-use self::words::{
-    BytePositions, JoinedWords, Piece, PieceTexts, ShellText, Word, WordBuilder, node_text, offset,
-};
 pub use self::words::{PositionedByte, ShellWord, WordText, is_option};
-use self::wrappers::{WrapperRead, take_wrapper_words};
 
 /// The simple commands of one line, nested ones included, in the order they appear, outer ones
 /// before those nested in them; `is_whole` is false when the parser could not read some of the
@@ -72,93 +73,6 @@ struct CommandEntry {
     has_leading_assignments: bool,
 }
 
-impl ShellLineReading {
-    /// The commands read.
-    pub fn commands(&self) -> impl ExactSizeIterator<Item = ShellCommand<'_>> {
-        self.commands.iter().map(|&entry| ShellCommand {
-            reading: self,
-            entry,
-        })
-    }
-
-    /// Whether the parser read every part of the line.
-    pub fn is_whole(&self) -> bool {
-        self.is_whole
-    }
-
-    /// Every assignment the line makes as its own word, `NAME=value`: before a command, alone, or
-    /// in a declaration such as `export`, but not one a wrapper such as env takes as its word.
-    pub fn assignment_words(&self) -> impl ExactSizeIterator<Item = ShellWord<'_>> {
-        self.assignments
-            .iter()
-            .map(|&word| ShellWord::new(self.texts(), &self.pieces, word))
-    }
-
-    /// Whether every form of the line read is one a line that only reads may hold: no redirect
-    /// writes a file (`/dev/null` and a duplication onto a descriptor number write none), every
-    /// redirect has a command, nothing sets a variable or evaluates arithmetic, and every
-    /// substitution, expansion and here-document is one whose commands the reading holds.
-    pub(crate) fn holds_only_reading_forms(&self) -> bool {
-        self.holds_only_reading_forms
-    }
-
-    /// The line with every here-document start the parser misreads put in single quotes, which
-    /// the shell reads the same way, so the line's forms are judged on that line's reading; `None`
-    /// when no start needs it.
-    pub(crate) fn requoted_line(&self) -> Option<&str> {
-        self.requoted_line.as_deref()
-    }
-
-    fn unread() -> Self {
-        Self {
-            line: Arc::from(""),
-            decoded: Box::default(),
-            positions: BytePositions::default(),
-            pieces: Box::default(),
-            words: Box::default(),
-            commands: Box::default(),
-            assignments: Box::default(),
-            holds_only_reading_forms: false,
-            requoted_line: None,
-            is_whole: false,
-        }
-    }
-
-    fn parse(parser: &mut Parser, line: Arc<str>) -> Self {
-        let tree = parser
-            .parse(&*line, None)
-            .expect("a parser with its language set and no cancellation always returns a tree");
-        let root = tree.root_node();
-        let has_error = root.has_error();
-        let mut builder = WordBuilder::new(&line);
-        let (words, commands, assignments, forms) = commands_in(root, &mut builder);
-        // The tree goes before the arrays shrink to their length, so the two never meet.
-        drop(tree);
-        let (decoded, pieces, positions, is_split_past_bound) = builder.finish();
-        let requoted_line = forms.requote_delimiters(&line);
-        Self {
-            line,
-            decoded,
-            positions,
-            pieces,
-            words: words.into_boxed_slice(),
-            commands: commands.into_boxed_slice(),
-            assignments: assignments.into_boxed_slice(),
-            holds_only_reading_forms: forms.is_reading(),
-            requoted_line,
-            is_whole: !has_error && !is_split_past_bound,
-        }
-    }
-
-    fn texts(&self) -> PieceTexts<'_> {
-        PieceTexts::new(&self.line, &self.decoded, &self.positions)
-    }
-
-    fn word(&self, index: u32) -> ShellWord<'_> {
-        ShellWord::new(self.texts(), &self.pieces, self.words[index as usize])
-    }
-}
-
 /// One simple command of a reading: its program's own name, with any folder taken off, the words
 /// after it, dequoted as the shell would pass them, and the programs it was run through, such as
 /// `sudo` or `env`, outermost first, each with its own words.
@@ -166,78 +80,6 @@ impl ShellLineReading {
 pub struct ShellCommand<'r> {
     reading: &'r ShellLineReading,
     entry: CommandEntry,
-}
-
-impl<'r> ShellCommand<'r> {
-    /// The program's name, without its folder.
-    pub fn program(self) -> ShellWord<'r> {
-        self.reading.word(self.entry.program)
-    }
-
-    /// The program as the text writes it, its folder included, as `./cargo` is.
-    pub fn written_program(self) -> ShellWord<'r> {
-        self.reading.word(self.entry.written_program)
-    }
-
-    /// Whether the text leaves the program's name to the run: its word holds an expansion, a
-    /// substitution or a pattern, or its folder a `$` expansion outside double quotes that the
-    /// shell can split into another program and its words.
-    pub fn is_program_undecided(self) -> bool {
-        self.entry.is_program_undecided
-    }
-
-    /// Whether the shell's own assignments come before the command, as in `PAGER=less git log`.
-    pub fn has_leading_assignments(self) -> bool {
-        self.entry.has_leading_assignments
-    }
-
-    /// What a standing rule on this command may name, as the list's entry for its program gives
-    /// it; a program off the list takes its name and its first subcommand word, unless its name
-    /// folds to a listed one.
-    pub fn standing_rule(self) -> StandingRule {
-        standing_rule_of(self.program(), self.argument_words())
-    }
-
-    /// The words after the program.
-    pub fn argument_words(self) -> impl ExactSizeIterator<Item = ShellWord<'r>> + Clone {
-        (self.entry.program + 1..self.entry.end).map(move |index| self.reading.word(index))
-    }
-
-    /// The words before the program: each program that ran this command after its own options,
-    /// outermost first, followed by the options, values, operands and assignments it took.
-    pub fn wrapper_words(self) -> impl ExactSizeIterator<Item = ShellWord<'r>> {
-        (self.entry.first..self.entry.program).map(move |index| self.reading.word(index))
-    }
-
-    /// Whether the program, or a wrapper it ran through, was named with a folder, as `./cat` or
-    /// `/usr/bin/env` name one, so it need not be the system program its name is.
-    pub(crate) fn is_named_by_path(self) -> bool {
-        self.entry.is_named_by_path
-    }
-
-    // The words this command hands a shell as each of its lines: an `eval`'s words, the string a
-    // shell runs with `-c`, a command `su` hands one, or the line it reads from its input.
-    fn command_strings(self) -> impl Iterator<Item = JoinedWords<'r>> {
-        let reading = self.reading;
-        let arguments = &reading.words[self.entry.program as usize + 1..self.entry.end as usize];
-        let input_line = self
-            .entry
-            .input_line
-            .map(|index| (&reading.words[index as usize..=index as usize], 0));
-        command_string_words(self.program(), self.argument_words())
-            .into_iter()
-            .map(move |string| match string {
-                CommandStringWords::Joined { from, end } => (&arguments[from..end], 0),
-                CommandStringWords::One {
-                    index,
-                    skipped_bytes,
-                } => (&arguments[index..=index], skipped_bytes),
-            })
-            .chain(input_line)
-            .map(move |(words, skipped_bytes)| {
-                JoinedWords::new(reading.texts(), &reading.pieces, words, skipped_bytes)
-            })
-    }
 }
 
 /// Reads the shell lines of one ask, workflow save or command step's launch: its line, at most one
@@ -351,6 +193,165 @@ impl ShellLineReader {
             self.bytes_left -= length;
         }
         is_within
+    }
+}
+
+impl ShellLineReading {
+    /// The commands read.
+    pub fn commands(&self) -> impl ExactSizeIterator<Item = ShellCommand<'_>> {
+        self.commands.iter().map(|&entry| ShellCommand {
+            reading: self,
+            entry,
+        })
+    }
+
+    /// Whether the parser read every part of the line.
+    pub fn is_whole(&self) -> bool {
+        self.is_whole
+    }
+
+    /// Every assignment the line makes as its own word, `NAME=value`: before a command, alone, or
+    /// in a declaration such as `export`, but not one a wrapper such as env takes as its word.
+    pub fn assignment_words(&self) -> impl ExactSizeIterator<Item = ShellWord<'_>> {
+        self.assignments
+            .iter()
+            .map(|&word| ShellWord::new(self.texts(), &self.pieces, word))
+    }
+
+    /// Whether every form of the line read is one a line that only reads may hold: no redirect
+    /// writes a file (`/dev/null` and a duplication onto a descriptor number write none), every
+    /// redirect has a command, nothing sets a variable or evaluates arithmetic, and every
+    /// substitution, expansion and here-document is one whose commands the reading holds.
+    pub(crate) fn holds_only_reading_forms(&self) -> bool {
+        self.holds_only_reading_forms
+    }
+
+    /// The line with every here-document start the parser misreads put in single quotes, which
+    /// the shell reads the same way, so the line's forms are judged on that line's reading; `None`
+    /// when no start needs it.
+    pub(crate) fn requoted_line(&self) -> Option<&str> {
+        self.requoted_line.as_deref()
+    }
+
+    fn unread() -> Self {
+        Self {
+            line: Arc::from(""),
+            decoded: Box::default(),
+            positions: BytePositions::default(),
+            pieces: Box::default(),
+            words: Box::default(),
+            commands: Box::default(),
+            assignments: Box::default(),
+            holds_only_reading_forms: false,
+            requoted_line: None,
+            is_whole: false,
+        }
+    }
+
+    fn parse(parser: &mut Parser, line: Arc<str>) -> Self {
+        let tree = parser
+            .parse(&*line, None)
+            .expect("a parser with its language set and no cancellation always returns a tree");
+        let root = tree.root_node();
+        let has_error = root.has_error();
+        let mut builder = WordBuilder::new(&line);
+        let (words, commands, assignments, forms) = commands_in(root, &mut builder);
+        // The tree goes before the arrays shrink to their length, so the two never meet.
+        drop(tree);
+        let (decoded, pieces, positions, is_split_past_bound) = builder.finish();
+        let requoted_line = forms.requote_delimiters(&line);
+        Self {
+            line,
+            decoded,
+            positions,
+            pieces,
+            words: words.into_boxed_slice(),
+            commands: commands.into_boxed_slice(),
+            assignments: assignments.into_boxed_slice(),
+            holds_only_reading_forms: forms.is_reading(),
+            requoted_line,
+            is_whole: !has_error && !is_split_past_bound,
+        }
+    }
+
+    fn texts(&self) -> PieceTexts<'_> {
+        PieceTexts::new(&self.line, &self.decoded, &self.positions)
+    }
+
+    fn word(&self, index: u32) -> ShellWord<'_> {
+        ShellWord::new(self.texts(), &self.pieces, self.words[index as usize])
+    }
+}
+
+impl<'r> ShellCommand<'r> {
+    /// The program's name, without its folder.
+    pub fn program(self) -> ShellWord<'r> {
+        self.reading.word(self.entry.program)
+    }
+
+    /// The program as the text writes it, its folder included, as `./cargo` is.
+    pub fn written_program(self) -> ShellWord<'r> {
+        self.reading.word(self.entry.written_program)
+    }
+
+    /// Whether the text leaves the program's name to the run: its word holds an expansion, a
+    /// substitution or a pattern, or its folder a `$` expansion outside double quotes that the
+    /// shell can split into another program and its words.
+    pub fn is_program_undecided(self) -> bool {
+        self.entry.is_program_undecided
+    }
+
+    /// Whether the shell's own assignments come before the command, as in `PAGER=less git log`.
+    pub fn has_leading_assignments(self) -> bool {
+        self.entry.has_leading_assignments
+    }
+
+    /// What a standing rule on this command may name, as the list's entry for its program gives
+    /// it; a program off the list takes its name and its first subcommand word, unless its name
+    /// folds to a listed one.
+    pub fn standing_rule(self) -> StandingRule {
+        standing_rule_of(self.program(), self.argument_words())
+    }
+
+    /// The words after the program.
+    pub fn argument_words(self) -> impl ExactSizeIterator<Item = ShellWord<'r>> + Clone {
+        (self.entry.program + 1..self.entry.end).map(move |index| self.reading.word(index))
+    }
+
+    /// The words before the program: each program that ran this command after its own options,
+    /// outermost first, followed by the options, values, operands and assignments it took.
+    pub fn wrapper_words(self) -> impl ExactSizeIterator<Item = ShellWord<'r>> {
+        (self.entry.first..self.entry.program).map(move |index| self.reading.word(index))
+    }
+
+    /// Whether the program, or a wrapper it ran through, was named with a folder, as `./cat` or
+    /// `/usr/bin/env` name one, so it need not be the system program its name is.
+    pub(crate) fn is_named_by_path(self) -> bool {
+        self.entry.is_named_by_path
+    }
+
+    // The words this command hands a shell as each of its lines: an `eval`'s words, the string a
+    // shell runs with `-c`, a command `su` hands one, or the line it reads from its input.
+    fn command_strings(self) -> impl Iterator<Item = JoinedWords<'r>> {
+        let reading = self.reading;
+        let arguments = &reading.words[self.entry.program as usize + 1..self.entry.end as usize];
+        let input_line = self
+            .entry
+            .input_line
+            .map(|index| (&reading.words[index as usize..=index as usize], 0));
+        command_string_words(self.program(), self.argument_words())
+            .into_iter()
+            .map(move |string| match string {
+                CommandStringWords::Joined { from, end } => (&arguments[from..end], 0),
+                CommandStringWords::One {
+                    index,
+                    skipped_bytes,
+                } => (&arguments[index..=index], skipped_bytes),
+            })
+            .chain(input_line)
+            .map(move |(words, skipped_bytes)| {
+                JoinedWords::new(reading.texts(), &reading.pieces, words, skipped_bytes)
+            })
     }
 }
 

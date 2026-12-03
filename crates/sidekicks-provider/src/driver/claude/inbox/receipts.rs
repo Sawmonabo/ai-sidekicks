@@ -137,40 +137,6 @@ pub(crate) fn read_receipt(line: &[u8]) -> Option<ClaudeInboxReceipt> {
     }
 }
 
-fn read_control(control: ControlFrame) -> Option<ClaudeInboxReceipt> {
-    let orig_msg_id = control.orig_msg_id?;
-    match control.action?.as_str() {
-        MESSAGE_STATUS_ACTION => Some(ClaudeInboxReceipt::MessageStatus {
-            orig_msg_id,
-            status: control.status?,
-            status_detail: control.status_detail,
-            drop_reason: control.drop_reason,
-            reason: control.reason,
-            dropped_msg_ids: control
-                .dropped_msg_ids
-                .map(|LenientList(ids)| ids)
-                .unwrap_or_default(),
-        }),
-        IDLE_NOTICE_ACTION => Some(ClaudeInboxReceipt::IdleNotice {
-            orig_msg_id,
-            state: control.state?,
-        }),
-        _ => None,
-    }
-}
-
-fn read_far_reply(user: UserFrame) -> Option<ClaudeInboxReceipt> {
-    let msg_id = user.msg_id?;
-    let element = read_cross_session_message(&user.message?.content?)?;
-    Some(ClaudeInboxReceipt::FarReply {
-        from: element.from?,
-        msg_id,
-        body: element.body,
-        hop_chain: element.hop_chain,
-        from_name: element.from_name,
-    })
-}
-
 /// The session message readings `receipt` tells: a status by what became of its message, one
 /// refusal per message a `dropped` status coalesces, and a far reply as itself. A status of
 /// another word, and an idle notice no reply wait awaits, tell none and are logged at debug.
@@ -251,6 +217,40 @@ pub(crate) fn session_message_readings(receipt: ClaudeInboxReceipt) -> Vec<Sessi
             from_name,
         })],
     }
+}
+
+fn read_control(control: ControlFrame) -> Option<ClaudeInboxReceipt> {
+    let orig_msg_id = control.orig_msg_id?;
+    match control.action?.as_str() {
+        MESSAGE_STATUS_ACTION => Some(ClaudeInboxReceipt::MessageStatus {
+            orig_msg_id,
+            status: control.status?,
+            status_detail: control.status_detail,
+            drop_reason: control.drop_reason,
+            reason: control.reason,
+            dropped_msg_ids: control
+                .dropped_msg_ids
+                .map(|LenientList(ids)| ids)
+                .unwrap_or_default(),
+        }),
+        IDLE_NOTICE_ACTION => Some(ClaudeInboxReceipt::IdleNotice {
+            orig_msg_id,
+            state: control.state?,
+        }),
+        _ => None,
+    }
+}
+
+fn read_far_reply(user: UserFrame) -> Option<ClaudeInboxReceipt> {
+    let msg_id = user.msg_id?;
+    let element = read_cross_session_message(&user.message?.content?)?;
+    Some(ClaudeInboxReceipt::FarReply {
+        from: element.from?,
+        msg_id,
+        body: element.body,
+        hop_chain: element.hop_chain,
+        from_name: element.from_name,
+    })
 }
 
 // One element as Claude Code writes it: `<cross-session-message` and its `name="value"`

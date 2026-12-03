@@ -64,15 +64,6 @@ impl CallbackToolApprovalSeam for Ports {
     }
 }
 
-/// Sets its flag when the held call's work is dropped.
-struct DropMark(Arc<AtomicBool>);
-
-impl Drop for DropMark {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-}
-
 impl CallbackToolExecutor for Ports {
     fn execute(
         &self,
@@ -107,68 +98,6 @@ impl CallbackToolActivitySink for Ports {
     }
 }
 
-/// The server's handler with the HTTP parts of one route put on every request it serves.
-struct Routed {
-    server: AgentToolServer,
-    path: String,
-    secret: String,
-}
-
-impl Routed {
-    fn route(&self, context: &mut RequestContext<RoleServer>) {
-        let (parts, ()) = http::Request::builder()
-            .uri(&self.path)
-            .header(AUTHORIZATION, format!("Bearer {}", self.secret))
-            .body(())
-            .expect("the request builds")
-            .into_parts();
-        context.extensions.insert(parts);
-    }
-}
-
-impl ServerHandler for Routed {
-    fn get_info(&self) -> InitializeResult {
-        self.server.get_info()
-    }
-
-    async fn initialize(
-        &self,
-        request: InitializeRequestParams,
-        mut context: RequestContext<RoleServer>,
-    ) -> Result<InitializeResult, McpError> {
-        self.route(&mut context);
-        self.server.initialize(request, context).await
-    }
-
-    async fn list_tools(
-        &self,
-        request: Option<PaginatedRequestParams>,
-        mut context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, McpError> {
-        self.route(&mut context);
-        self.server.list_tools(request, context).await
-    }
-
-    async fn call_tool(
-        &self,
-        request: CallToolRequestParams,
-        mut context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResponse, McpError> {
-        self.route(&mut context);
-        self.server.call_tool(request, context).await
-    }
-}
-
-/// The route of `session`'s own conversation on the daemon's server.
-fn session_path(session: &str) -> ToolServerPath {
-    let session_id = SessionId::new(session).expect("the text is a UUID");
-    ToolServerPath {
-        session_id,
-        conversation: ToolServerConversation::of_session(session_id),
-        server_name: DAEMON_TOOL_SERVER_NAME.to_owned(),
-    }
-}
-
 /// The host, the entry table and the two providers' drivers every connection shares, and the
 /// spawns of one Claude Code session and one Codex session, each a callback-tool binding, its
 /// entry's guard and its secret.
@@ -181,21 +110,6 @@ pub(in crate::tools) struct Fixture {
         Option<ToolServerEntryGuard>,
         String,
     )>,
-}
-
-/// A driver whose every call maps to `run_id`.
-fn driver_answering(run_id: RunId) -> MockProviderDriver {
-    let mut driver = MockProviderDriver::new();
-    driver.expect_calling_run().returning(move |_, _| {
-        async move {
-            Some(AgentToolCaller {
-                run_id,
-                tool_call_id: None,
-            })
-        }
-        .boxed()
-    });
-    driver
 }
 
 pub(in crate::tools) fn fixture() -> Fixture {
@@ -259,29 +173,6 @@ pub(in crate::tools) fn fixture() -> Fixture {
         }),
         spawns,
     }
-}
-
-/// A client connected to the server on `session`'s route, spawn `spawn` of the fixture.
-async fn connect(fixture: &Fixture, spawn: usize, session: &str) -> RunningService<RoleClient, ()> {
-    let routed = Routed {
-        server: (fixture.server)(),
-        path: session_path(session).to_string(),
-        secret: fixture.spawns[spawn].2.clone(),
-    };
-    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(async move {
-        let running = routed.serve(server_io).await.expect("the server starts");
-        running.waiting().await.expect("the server ends cleanly");
-    });
-    ().serve(client_io).await.expect("the client connects")
-}
-
-fn text_of(result: &CallToolResult) -> &str {
-    result
-        .content
-        .first()
-        .and_then(|block| block.as_text())
-        .map_or("", |text| text.text.as_str())
 }
 
 // Each provider gets the listing its descriptor asks for, the rules where it takes them on
@@ -406,4 +297,113 @@ async fn a_held_call_is_canceled_and_its_work_dropped_when_its_process_is_gone()
             )
             .is_none()
     );
+}
+
+/// A client connected to the server on `session`'s route, spawn `spawn` of the fixture.
+async fn connect(fixture: &Fixture, spawn: usize, session: &str) -> RunningService<RoleClient, ()> {
+    let routed = Routed {
+        server: (fixture.server)(),
+        path: session_path(session).to_string(),
+        secret: fixture.spawns[spawn].2.clone(),
+    };
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let running = routed.serve(server_io).await.expect("the server starts");
+        running.waiting().await.expect("the server ends cleanly");
+    });
+    ().serve(client_io).await.expect("the client connects")
+}
+
+fn text_of(result: &CallToolResult) -> &str {
+    result
+        .content
+        .first()
+        .and_then(|block| block.as_text())
+        .map_or("", |text| text.text.as_str())
+}
+
+/// A driver whose every call maps to `run_id`.
+fn driver_answering(run_id: RunId) -> MockProviderDriver {
+    let mut driver = MockProviderDriver::new();
+    driver.expect_calling_run().returning(move |_, _| {
+        async move {
+            Some(AgentToolCaller {
+                run_id,
+                tool_call_id: None,
+            })
+        }
+        .boxed()
+    });
+    driver
+}
+
+/// The server's handler with the HTTP parts of one route put on every request it serves.
+struct Routed {
+    server: AgentToolServer,
+    path: String,
+    secret: String,
+}
+
+impl Routed {
+    fn route(&self, context: &mut RequestContext<RoleServer>) {
+        let (parts, ()) = http::Request::builder()
+            .uri(&self.path)
+            .header(AUTHORIZATION, format!("Bearer {}", self.secret))
+            .body(())
+            .expect("the request builds")
+            .into_parts();
+        context.extensions.insert(parts);
+    }
+}
+
+impl ServerHandler for Routed {
+    fn get_info(&self) -> InitializeResult {
+        self.server.get_info()
+    }
+
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        mut context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        self.route(&mut context);
+        self.server.initialize(request, context).await
+    }
+
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        mut context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        self.route(&mut context);
+        self.server.list_tools(request, context).await
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        mut context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        self.route(&mut context);
+        self.server.call_tool(request, context).await
+    }
+}
+
+/// The route of `session`'s own conversation on the daemon's server.
+fn session_path(session: &str) -> ToolServerPath {
+    let session_id = SessionId::new(session).expect("the text is a UUID");
+    ToolServerPath {
+        session_id,
+        conversation: ToolServerConversation::of_session(session_id),
+        server_name: DAEMON_TOOL_SERVER_NAME.to_owned(),
+    }
+}
+
+/// Sets its flag when the held call's work is dropped.
+struct DropMark(Arc<AtomicBool>);
+
+impl Drop for DropMark {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }

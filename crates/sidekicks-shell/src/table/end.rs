@@ -3,8 +3,6 @@
 //! subscriptions and releases the holds they carried before the shell leaves its session, then has
 //! the terminal let it go and forgets its child in the orphan registry.
 
-mod folder;
-
 use std::sync::{Arc, Weak};
 
 use futures::FutureExt as _;
@@ -24,18 +22,12 @@ use crate::refusals::terminal_not_found;
 use crate::table::open::discard_unread_nonce;
 use crate::table::{ShellTable, TableShared};
 
+mod folder;
+
 /// Holds a deleted session's opens refused until it drops.
 pub struct SessionShellsClosed {
     table: Weak<TableShared>,
     session_id: SessionId,
-}
-
-impl Drop for SessionShellsClosed {
-    fn drop(&mut self) {
-        if let Some(table) = self.table.upgrade() {
-            table.allow_opens(&self.session_id);
-        }
-    }
 }
 
 impl ShellTable {
@@ -153,6 +145,14 @@ impl TableShared {
             session.close_holds -= 1;
         }
         self.forget_if_idle(session_id);
+    }
+}
+
+impl Drop for SessionShellsClosed {
+    fn drop(&mut self) {
+        if let Some(table) = self.table.upgrade() {
+            table.allow_opens(&self.session_id);
+        }
     }
 }
 

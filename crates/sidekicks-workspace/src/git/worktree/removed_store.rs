@@ -20,9 +20,6 @@
 //! size reads and the restored copies' deletions run in the background after their call answered,
 //! one size read at a time, and [`RemovedWorktreeStore::settle`] waits for them.
 
-mod restore;
-pub(crate) mod rows;
-
 use std::collections::HashSet;
 use std::error::Error;
 use std::ffi::OsStr;
@@ -79,6 +76,11 @@ use crate::git::worktree::stale_record::{StaleRecordTools, at, remove_stale_reco
 use crate::git::worktree::tree_records::{hold_records, try_hold_records};
 use crate::git::worktree::unfinished_discards::{UnfinishedKeptWorktree, read_unfinished_discards};
 use crate::trust_envelope::components_equal;
+
+mod restore;
+pub(crate) mod rows;
+#[cfg(test)]
+pub(crate) mod test_fixture;
 
 /// The statements the kept worktrees' store prepares on a read connection: its listings, its id
 /// reads, its mount reads, the live tree read and the retired folder read.
@@ -827,7 +829,5 @@ fn put_back_copy(kept: &RemovedWorktreeRow) -> WorktreeCopy {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod test_fixture;
 #[cfg(test)]
 mod tests;

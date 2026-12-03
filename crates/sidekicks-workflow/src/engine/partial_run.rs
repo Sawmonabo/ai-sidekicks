@@ -6,8 +6,6 @@
 //! its pass, so the retried step and what it feeds run again. A branch a first-to-arrive merge
 //! canceled counts as settled: it passed nothing on, and the walk cancels it again.
 
-mod dirty;
-
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock};
 
@@ -40,6 +38,8 @@ use crate::definitions::stored_document::StoredDocumentError;
 use crate::definitions::versions::history::{VersionRow, WorkflowVersionsError};
 use crate::engine::tick::{RunGraph, RunPin};
 use crate::runs::step_payload::stored_output_lengths;
+
+mod dirty;
 
 /// The statements a partial run's plan prepares on a read connection beside those of
 /// `WorkflowVersions`: the read of a node's source run and the read of its steps in that run.

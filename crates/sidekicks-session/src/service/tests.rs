@@ -23,6 +23,46 @@ const LEAD: &str = "019a0000-0000-7000-8000-000000000002";
 /// A second agent of the session, on `codex` until a move in the log takes it off.
 const REVIEWER: &str = "019a0000-0000-7000-8000-000000000003";
 
+/// A crash loop stands until the restart, the build move or the new start's reading that ends it,
+/// per provider, and a later crash loop draws it again; a reading of one file ends none. Killed by
+/// dropping the crash-loop arm, by keeping the newest row of either kind, by grouping across
+/// providers, by a build move or a new start's reading that leaves the loop standing, and by a
+/// file's clean load that ends it.
+#[tokio::test]
+async fn a_crash_loop_stands_until_its_restart() {
+    let restarted = json!({ "kind": "providerRestarted", "provider": "codex" });
+    let moved = json!({
+        "kind": "providerUpdated",
+        "provider": "codex",
+        "fromVersion": "0.166.0",
+        "toVersion": "0.167.0",
+    });
+    let started = json!({ "kind": "settingsLoaded", "provider": "codex" });
+    let file_loaded =
+        json!({ "kind": "settingsLoaded", "provider": "codex", "file": "/c/config.toml" });
+    // The build move ends the loop and stands itself until a send.
+    assert_eq!(
+        standing_notices(&[crash_loop("codex"), moved.clone()]).await,
+        [moved]
+    );
+    assert_eq!(
+        standing_notices(&[crash_loop("codex"), started]).await,
+        Vec::<Value>::new()
+    );
+    assert_eq!(
+        standing_notices(&[crash_loop("codex"), file_loaded]).await,
+        [crash_loop("codex")]
+    );
+    assert_eq!(
+        standing_notices(&[crash_loop("codex"), crash_loop("claude"), restarted.clone(),]).await,
+        [crash_loop("claude")]
+    );
+    assert_eq!(
+        standing_notices(&[crash_loop("codex"), restarted, crash_loop("codex")]).await,
+        [crash_loop("codex")]
+    );
+}
+
 /// A session with the lead on `claude` and the reviewer on `codex`, whose log holds `notices`,
 /// each a `session.notice.posted` payload but its session, or a whole event where it names its
 /// `type`, in order, a binding change also moving its agent; answers the notice payloads of its
@@ -89,44 +129,4 @@ async fn standing_notices(notices: &[Value]) -> Vec<Value> {
 
 fn crash_loop(provider: &str) -> Value {
     json!({ "kind": "providerCrashLoop", "provider": provider, "exitCode": 1 })
-}
-
-/// A crash loop stands until the restart, the build move or the new start's reading that ends it,
-/// per provider, and a later crash loop draws it again; a reading of one file ends none. Killed by
-/// dropping the crash-loop arm, by keeping the newest row of either kind, by grouping across
-/// providers, by a build move or a new start's reading that leaves the loop standing, and by a
-/// file's clean load that ends it.
-#[tokio::test]
-async fn a_crash_loop_stands_until_its_restart() {
-    let restarted = json!({ "kind": "providerRestarted", "provider": "codex" });
-    let moved = json!({
-        "kind": "providerUpdated",
-        "provider": "codex",
-        "fromVersion": "0.166.0",
-        "toVersion": "0.167.0",
-    });
-    let started = json!({ "kind": "settingsLoaded", "provider": "codex" });
-    let file_loaded =
-        json!({ "kind": "settingsLoaded", "provider": "codex", "file": "/c/config.toml" });
-    // The build move ends the loop and stands itself until a send.
-    assert_eq!(
-        standing_notices(&[crash_loop("codex"), moved.clone()]).await,
-        [moved]
-    );
-    assert_eq!(
-        standing_notices(&[crash_loop("codex"), started]).await,
-        Vec::<Value>::new()
-    );
-    assert_eq!(
-        standing_notices(&[crash_loop("codex"), file_loaded]).await,
-        [crash_loop("codex")]
-    );
-    assert_eq!(
-        standing_notices(&[crash_loop("codex"), crash_loop("claude"), restarted.clone(),]).await,
-        [crash_loop("claude")]
-    );
-    assert_eq!(
-        standing_notices(&[crash_loop("codex"), restarted, crash_loop("codex")]).await,
-        [crash_loop("codex")]
-    );
 }

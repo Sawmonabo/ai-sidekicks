@@ -34,40 +34,6 @@ pub struct McpServerEntry {
     members: Map<String, Value>,
 }
 
-impl McpServerEntry {
-    /// The entry holding `members`, as the provider's config writes them.
-    pub fn from_members(members: Map<String, Value>) -> Self {
-        Self { members }
-    }
-
-    /// The entry's members, values included.
-    pub fn members(&self) -> &Map<String, Value> {
-        &self.members
-    }
-
-    /// Whether the entry runs its server: its `enabled` member, on where it sets none, as an
-    /// entry of a provider that keeps no switch in its entries always reads.
-    pub fn switch(&self) -> bool {
-        self.members
-            .get(ENTRY_SWITCH_MEMBER)
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
-    }
-
-    /// The entry a test writes as a JSON object; panics on any other value.
-    #[cfg(test)]
-    pub(crate) fn from_json(members: Value) -> Self {
-        Self::from_members(serde_json::from_value(members).expect("the test's entry is an object"))
-    }
-}
-
-impl fmt::Debug for McpServerEntry {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("McpServerEntry ")?;
-        formatter.debug_set().entries(self.members.keys()).finish()
-    }
-}
-
 /// What the provider's config holds for one binding.
 #[derive(Clone, Debug, PartialEq)]
 pub enum McpServerObservedEntry {
@@ -132,15 +98,6 @@ pub enum McpServerWriteOutcome {
     Unknown,
 }
 
-impl McpServerWriteOutcome {
-    /// A refusal in the provider's or the daemon's `words`, its quoted values and paths removed.
-    pub(crate) fn refused_in_words(words: &str) -> Self {
-        Self::Refused(McpServerWriteRefusal::Provider {
-            words: provider_words_without_values(words),
-        })
-    }
-}
-
 /// Why the provider surely does not hold a write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McpServerWriteRefusal {
@@ -174,6 +131,49 @@ pub enum McpServerWriteRefusal {
         /// The provider's words, with no config value.
         words: String,
     },
+}
+
+impl McpServerWriteOutcome {
+    /// A refusal in the provider's or the daemon's `words`, its quoted values and paths removed.
+    pub(crate) fn refused_in_words(words: &str) -> Self {
+        Self::Refused(McpServerWriteRefusal::Provider {
+            words: provider_words_without_values(words),
+        })
+    }
+}
+
+impl McpServerEntry {
+    /// The entry holding `members`, as the provider's config writes them.
+    pub fn from_members(members: Map<String, Value>) -> Self {
+        Self { members }
+    }
+
+    /// The entry's members, values included.
+    pub fn members(&self) -> &Map<String, Value> {
+        &self.members
+    }
+
+    /// Whether the entry runs its server: its `enabled` member, on where it sets none, as an
+    /// entry of a provider that keeps no switch in its entries always reads.
+    pub fn switch(&self) -> bool {
+        self.members
+            .get(ENTRY_SWITCH_MEMBER)
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    /// The entry a test writes as a JSON object; panics on any other value.
+    #[cfg(test)]
+    pub(crate) fn from_json(members: Value) -> Self {
+        Self::from_members(serde_json::from_value(members).expect("the test's entry is an object"))
+    }
+}
+
+impl fmt::Debug for McpServerEntry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("McpServerEntry ")?;
+        formatter.debug_set().entries(self.members.keys()).finish()
+    }
 }
 
 /// `words`, a provider's own words about a write, with every `"…"` and backtick span replaced by

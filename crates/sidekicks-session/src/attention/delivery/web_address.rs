@@ -2,17 +2,15 @@
 //! The address is a secret, since chat services put their token in it, so it is kept in the
 //! keychain beside its signing secret and shown back only as its scheme and host.
 
-mod message;
-mod post;
-pub(crate) mod queue;
-#[cfg(test)]
-mod receiver_double;
-pub mod sender;
-pub(crate) mod signature;
-
 use reqwest::Url;
 use sidekicks_contracts::web_address::WebAddress;
 use sidekicks_contracts::wire::text::NonEmptyText;
+
+mod message;
+mod post;
+pub(crate) mod queue;
+pub mod sender;
+pub(crate) mod signature;
 
 /// The delivery secrets' keychain account holding the saved address.
 pub(crate) const WEB_ADDRESS_ACCOUNT: &str = "web-address";
@@ -31,3 +29,6 @@ pub(crate) fn shown_host(address: &WebAddress) -> NonEmptyText {
     NonEmptyText::new(format!("{}://{host}", parsed.scheme()))
         .expect("a scheme and host are not empty")
 }
+
+#[cfg(test)]
+mod receiver_double;

@@ -1,3 +1,11 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use serde_json::{Map, Value, json};
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
+use tempfile::TempDir;
+
 use super::{ClaudeMcpProbeSources, ClaudeProbePlan, plan_claude_probe, probe_claude_mcp_servers};
 use crate::driver::claude::DESCRIPTOR;
 use crate::driver::claude::mcp::config::ClaudePersonConfigFiles;
@@ -8,12 +16,6 @@ use crate::driver::contract::error::DriverError;
 use crate::driver::mcp_server::read::{McpProbeReading, McpProbeTarget};
 use crate::driver::mcp_server::status::McpServerReading;
 use crate::runtime_binding::test_store::test_provider_account_id;
-use serde_json::{Map, Value, json};
-use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::Arc;
-use tempfile::TempDir;
 
 // A home whose `.claude.json` declares each of `servers` as a `user` server.
 fn home_declaring(servers: &Value) -> TempDir {

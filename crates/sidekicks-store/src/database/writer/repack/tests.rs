@@ -29,50 +29,6 @@ const TEST_REPACK_BUDGET: JobBudget<StoreWorkUnit> = JobBudget::new(&[BudgetTerm
     unit: StoreWorkUnit::Bytes,
 }]);
 
-// A store holding free pages and live rows, the later half of a filler table deleted, so a `VACUUM`
-// copies thousands of instructions' worth of rows.
-fn store_with_free_pages() -> TestDatabase {
-    let database = TestDatabase::new(schema_parts());
-    let connection =
-        open_database(&database.path(), &schema_parts().into_schema()).expect("the store opens");
-    connection
-        .execute_batch(
-            "CREATE TABLE filler (id INTEGER PRIMARY KEY, body BLOB);
-             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
-             INSERT INTO filler SELECT i, zeroblob(1000) FROM n;
-             DELETE FROM filler WHERE id > 1000;",
-        )
-        .expect("the filler is written and half deleted");
-    connection
-        .close()
-        .map_err(|(_connection, failure)| failure)
-        .expect("the store closes");
-    database
-}
-
-fn freelist_count(database: &TestDatabase) -> i64 {
-    database
-        .reader()
-        .pragma_query_value(None, "freelist_count", |row| row.get(0))
-        .expect("the test reads the free pages")
-}
-
-fn repack_deps(
-    database: &TestDatabase,
-    writer: &Arc<DatabaseWriter>,
-    live_runs: watch::Receiver<u32>,
-    read_volume_free_bytes: VolumeFreeBytesReader,
-) -> Arc<RepackJobDeps> {
-    Arc::new(RepackJobDeps::new(
-        Arc::clone(writer),
-        Arc::new(WriteAheadLogTruncation::new(Arc::clone(writer))),
-        database.path(),
-        read_volume_free_bytes,
-        live_runs,
-        TEST_REPACK_BUDGET,
-    ))
-}
-
 // A `VACUUM` the store refuses ends the job without failing it and changes nothing, so the next
 // purge's repack tries again. Killed by a refused repack failing the job.
 #[tokio::test]
@@ -212,22 +168,6 @@ async fn a_short_temporary_volume_skips_the_repack() {
     assert_eq!(freelist_count(&database), 0);
 }
 
-// The truncation before the `VACUUM`, which runs after the repack's first check.
-fn is_truncation(action: &AuthAction<'_>) -> bool {
-    matches!(
-        action,
-        AuthAction::Pragma {
-            pragma_name: "wal_checkpoint",
-            ..
-        }
-    )
-}
-
-// The `VACUUM`'s attach of its new file, which it makes once it is running.
-fn is_vacuum_running(action: &AuthAction<'_>) -> bool {
-    matches!(action, AuthAction::Attach { .. })
-}
-
 // A cancel that comes after the repack's first check, before its `VACUUM` begins or while it runs,
 // stops the `VACUUM`, which rolls back and leaves the file's pages and free pages as they were.
 // No queue interrupts this connection, so only the `VACUUM`'s own read of its cancel stops it.
@@ -259,4 +199,64 @@ fn a_cancel_after_the_first_check_stops_the_vacuum(
     assert_eq!(ended, RepackEnd::Interrupted);
     assert!(cancel.is_cancelled());
     assert_eq!(read_pages(&connection).expect("the pages read"), before);
+}
+
+// A store holding free pages and live rows, the later half of a filler table deleted, so a `VACUUM`
+// copies thousands of instructions' worth of rows.
+fn store_with_free_pages() -> TestDatabase {
+    let database = TestDatabase::new(schema_parts());
+    let connection =
+        open_database(&database.path(), &schema_parts().into_schema()).expect("the store opens");
+    connection
+        .execute_batch(
+            "CREATE TABLE filler (id INTEGER PRIMARY KEY, body BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+             INSERT INTO filler SELECT i, zeroblob(1000) FROM n;
+             DELETE FROM filler WHERE id > 1000;",
+        )
+        .expect("the filler is written and half deleted");
+    connection
+        .close()
+        .map_err(|(_connection, failure)| failure)
+        .expect("the store closes");
+    database
+}
+
+fn freelist_count(database: &TestDatabase) -> i64 {
+    database
+        .reader()
+        .pragma_query_value(None, "freelist_count", |row| row.get(0))
+        .expect("the test reads the free pages")
+}
+
+fn repack_deps(
+    database: &TestDatabase,
+    writer: &Arc<DatabaseWriter>,
+    live_runs: watch::Receiver<u32>,
+    read_volume_free_bytes: VolumeFreeBytesReader,
+) -> Arc<RepackJobDeps> {
+    Arc::new(RepackJobDeps::new(
+        Arc::clone(writer),
+        Arc::new(WriteAheadLogTruncation::new(Arc::clone(writer))),
+        database.path(),
+        read_volume_free_bytes,
+        live_runs,
+        TEST_REPACK_BUDGET,
+    ))
+}
+
+// The truncation before the `VACUUM`, which runs after the repack's first check.
+fn is_truncation(action: &AuthAction<'_>) -> bool {
+    matches!(
+        action,
+        AuthAction::Pragma {
+            pragma_name: "wal_checkpoint",
+            ..
+        }
+    )
+}
+
+// The `VACUUM`'s attach of its new file, which it makes once it is running.
+fn is_vacuum_running(action: &AuthAction<'_>) -> bool {
+    matches!(action, AuthAction::Attach { .. })
 }

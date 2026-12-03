@@ -99,6 +99,26 @@ impl ArtifactAttachmentResolver {
     }
 }
 
+/// The file name the manifest `artifact_id` of `session_id` records, read on `connection`; `None`
+/// when the session holds no such manifest or its name is not text. Fails as SQLite does.
+pub fn read_manifest_file_name(
+    connection: &Connection,
+    session_id: &SessionId,
+    artifact_id: &ArtifactId,
+) -> rusqlite::Result<Option<String>> {
+    let file_name = connection
+        .prepare_cached(&SELECT_FILE_NAME_SQL)?
+        .query_row(
+            named_params! {
+                "@artifactId": artifact_id.text().as_str(),
+                "@sessionId": session_id.text().as_str(),
+            },
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(file_name.flatten())
+}
+
 impl AttachmentResolver for ArtifactAttachmentResolver {
     fn resolve_attachments(
         &self,
@@ -140,26 +160,6 @@ fn read_stored_payload(
         .optional()?)
 }
 
-/// The file name the manifest `artifact_id` of `session_id` records, read on `connection`; `None`
-/// when the session holds no such manifest or its name is not text. Fails as SQLite does.
-pub fn read_manifest_file_name(
-    connection: &Connection,
-    session_id: &SessionId,
-    artifact_id: &ArtifactId,
-) -> rusqlite::Result<Option<String>> {
-    let file_name = connection
-        .prepare_cached(&SELECT_FILE_NAME_SQL)?
-        .query_row(
-            named_params! {
-                "@artifactId": artifact_id.text().as_str(),
-                "@sessionId": session_id.text().as_str(),
-            },
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(file_name.flatten())
-}
-
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
@@ -178,39 +178,6 @@ mod tests {
 
     const CONTENT_HASH: &str =
         "sha256:0000000000000000000000000000000000000000000000000000000000000000";
-
-    // A manifest of `session_id` with one payload reference, named `notes.txt`.
-    fn manifest_rows(artifact_id: &ArtifactId, session_id: &str) -> Vec<WriteStatement> {
-        let artifact_text = artifact_id.text();
-        vec![
-            WriteStatement {
-                sql: Cow::Borrowed(
-                    "INSERT INTO artifact_manifests (id, session_id, artifact_type,
-                       content_hash, size_bytes, metadata, created_at)
-                     VALUES (@id, @sessionId, 'file', @hash, 5,
-                       '{\"fileName\":\"notes.txt\"}', '2026-10-18T09:00:00.000Z')",
-                ),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@id", artifact_text.as_str()),
-                    text_binding("@sessionId", session_id),
-                    text_binding("@hash", CONTENT_HASH),
-                ]),
-                expected_row_count: Some(1),
-            },
-            WriteStatement {
-                sql: Cow::Borrowed(
-                    "INSERT INTO artifact_payload_refs (id, manifest_id, storage_path, media_type,
-                       size_bytes, created_at)
-                     VALUES (@id, @id, @hash, 'text/plain', 5, '2026-10-18T09:00:00.000Z')",
-                ),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@id", artifact_text.as_str()),
-                    text_binding("@hash", CONTENT_HASH),
-                ]),
-                expected_row_count: Some(1),
-            },
-        ]
-    }
 
     /// A manifest of another session never binds, so one session cannot read another's file; the
     /// session's own binds in its place, and a missing one keeps its place as a marker.
@@ -256,5 +223,38 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    // A manifest of `session_id` with one payload reference, named `notes.txt`.
+    fn manifest_rows(artifact_id: &ArtifactId, session_id: &str) -> Vec<WriteStatement> {
+        let artifact_text = artifact_id.text();
+        vec![
+            WriteStatement {
+                sql: Cow::Borrowed(
+                    "INSERT INTO artifact_manifests (id, session_id, artifact_type,
+                       content_hash, size_bytes, metadata, created_at)
+                     VALUES (@id, @sessionId, 'file', @hash, 5,
+                       '{\"fileName\":\"notes.txt\"}', '2026-10-18T09:00:00.000Z')",
+                ),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@id", artifact_text.as_str()),
+                    text_binding("@sessionId", session_id),
+                    text_binding("@hash", CONTENT_HASH),
+                ]),
+                expected_row_count: Some(1),
+            },
+            WriteStatement {
+                sql: Cow::Borrowed(
+                    "INSERT INTO artifact_payload_refs (id, manifest_id, storage_path, media_type,
+                       size_bytes, created_at)
+                     VALUES (@id, @id, @hash, 'text/plain', 5, '2026-10-18T09:00:00.000Z')",
+                ),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@id", artifact_text.as_str()),
+                    text_binding("@hash", CONTENT_HASH),
+                ]),
+                expected_row_count: Some(1),
+            },
+        ]
     }
 }

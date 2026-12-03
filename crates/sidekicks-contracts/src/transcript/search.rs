@@ -66,22 +66,6 @@ pub struct TranscriptSearchHit {
     pub match_ranges: BoundedVec<SearchMatchRange, 1, { usize::MAX }>,
 }
 
-/// Holds a page's hits to the page budget and its `matchCount` to at least the matches it carries,
-/// since the count speaks for the whole session.
-fn require_hits_counted(hits: &[TranscriptSearchHit], match_count: SafeInt<0>) -> garde::Result {
-    fits_one_page(&hits, &())?;
-    let page_match_count: usize = hits
-        .iter()
-        .map(|hit| hit.match_ranges.as_slice().len())
-        .sum();
-    if u64::try_from(page_match_count).is_ok_and(|count| count > match_count.get()) {
-        return Err(garde::Error::new(
-            "matchCount counts the whole session, so it is at least the matches this page carries",
-        ));
-    }
-    Ok(())
-}
-
 /// A page's hits, `MIN` to [`TRANSCRIPT_READ_LIMIT_MAX`] of them.
 pub type SearchHits<const MIN: usize> =
     BoundedVec<TranscriptSearchHit, MIN, TRANSCRIPT_READ_LIMIT_MAX>;
@@ -134,6 +118,22 @@ pub enum TranscriptSearchResponse {
     Continuing(#[garde(dive)] TranscriptSearchContinuing),
     /// The last page.
     Terminal(#[garde(dive)] TranscriptSearchTerminal),
+}
+
+/// Holds a page's hits to the page budget and its `matchCount` to at least the matches it carries,
+/// since the count speaks for the whole session.
+fn require_hits_counted(hits: &[TranscriptSearchHit], match_count: SafeInt<0>) -> garde::Result {
+    fits_one_page(&hits, &())?;
+    let page_match_count: usize = hits
+        .iter()
+        .map(|hit| hit.match_ranges.as_slice().len())
+        .sum();
+    if u64::try_from(page_match_count).is_ok_and(|count| count > match_count.get()) {
+        return Err(garde::Error::new(
+            "matchCount counts the whole session, so it is at least the matches this page carries",
+        ));
+    }
+    Ok(())
 }
 
 /// The module's TypeScript face.

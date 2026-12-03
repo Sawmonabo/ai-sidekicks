@@ -32,33 +32,6 @@ pub const DESCRIPTION: ToolDescription = ToolDescription {
 /// The members of which a call names at least one, besides `delete`.
 const ACTIONS: &[&str] = &["add", "remove", "rename_to"];
 
-/// The words a model reads about a list of sessions.
-fn sessions_words() -> String {
-    format!(
-        "Session names or ids; \"this\" means the session you are in. Each {}",
-        text_limits(SESSION_NAME_MAX_LEN)
-    )
-}
-
-/// States in the schema that a call names an action, and that `delete: true` comes alone.
-fn require_one_action(schema: &mut schemars::Schema) {
-    require_one_of(schema, ACTIONS);
-    let deletes = json!({
-        "type": "object",
-        "required": ["delete"],
-        "properties": { "delete": { "const": true } },
-    });
-    if let Some(serde_json::Value::Array(arms)) = schema.get_mut("anyOf") {
-        arms.push(deletes.clone());
-    }
-    let others: Vec<serde_json::Value> = ACTIONS
-        .iter()
-        .map(|action| json!({ "type": "object", "required": [action] }))
-        .collect();
-    schema.insert("if".into(), deletes);
-    schema.insert("then".into(), json!({ "not": { "anyOf": others } }));
-}
-
 /// `session_group`'s arguments: a group and one thing to do to it. `delete: true` ungroups the
 /// group, so it comes with nothing else.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -108,21 +81,6 @@ pub struct SessionGroupArguments {
     pub delete: Option<bool>,
 }
 
-impl SessionGroupArguments {
-    /// Refuses a call that names no action, and `delete: true` beside another.
-    fn names_one_action(&self) -> garde::Result {
-        let names_another = self.add.is_some() || self.remove.is_some() || self.rename_to.is_some();
-        let deletes = self.delete == Some(true);
-        match (deletes, names_another) {
-            (true, true) => Err(garde::Error::new("delete: true comes with nothing else")),
-            (false, false) => Err(garde::Error::new(
-                "name add, remove, rename_to or delete: true",
-            )),
-            (true, false) | (false, true) => Ok(()),
-        }
-    }
-}
-
 /// What `session_group` did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionGroupResult {
@@ -156,12 +114,18 @@ pub enum SessionGroupResult {
     },
 }
 
-/// `count` sessions, in words.
-fn sessions(count: usize) -> String {
-    if count == 1 {
-        "1 session".to_owned()
-    } else {
-        format!("{count} sessions")
+impl SessionGroupArguments {
+    /// Refuses a call that names no action, and `delete: true` beside another.
+    fn names_one_action(&self) -> garde::Result {
+        let names_another = self.add.is_some() || self.remove.is_some() || self.rename_to.is_some();
+        let deletes = self.delete == Some(true);
+        match (deletes, names_another) {
+            (true, true) => Err(garde::Error::new("delete: true comes with nothing else")),
+            (false, false) => Err(garde::Error::new(
+                "name add, remove, rename_to or delete: true",
+            )),
+            (true, false) | (false, true) => Ok(()),
+        }
     }
 }
 
@@ -180,4 +144,39 @@ impl fmt::Display for SessionGroupResult {
             }
         }
     }
+}
+/// `count` sessions, in words.
+fn sessions(count: usize) -> String {
+    if count == 1 {
+        "1 session".to_owned()
+    } else {
+        format!("{count} sessions")
+    }
+}
+
+/// The words a model reads about a list of sessions.
+fn sessions_words() -> String {
+    format!(
+        "Session names or ids; \"this\" means the session you are in. Each {}",
+        text_limits(SESSION_NAME_MAX_LEN)
+    )
+}
+
+/// States in the schema that a call names an action, and that `delete: true` comes alone.
+fn require_one_action(schema: &mut schemars::Schema) {
+    require_one_of(schema, ACTIONS);
+    let deletes = json!({
+        "type": "object",
+        "required": ["delete"],
+        "properties": { "delete": { "const": true } },
+    });
+    if let Some(serde_json::Value::Array(arms)) = schema.get_mut("anyOf") {
+        arms.push(deletes.clone());
+    }
+    let others: Vec<serde_json::Value> = ACTIONS
+        .iter()
+        .map(|action| json!({ "type": "object", "required": [action] }))
+        .collect();
+    schema.insert("if".into(), deletes);
+    schema.insert("then".into(), json!({ "not": { "anyOf": others } }));
 }

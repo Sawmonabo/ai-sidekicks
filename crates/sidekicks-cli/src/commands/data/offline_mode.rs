@@ -49,31 +49,6 @@ pub(crate) fn run_offline_command(
     })
 }
 
-/// Refuses the `data` command named `command` when one handshake finds a service: any answer,
-/// a repairing one or a refusal among them. Fails with [`CommandFailure::ServiceRunning`] then,
-/// with `ClientError::Canceled` once `cancel` is canceled, and as the handshake fails other than
-/// as a stopped or starting service's does.
-async fn refuse_while_running(
-    command: &'static str,
-    cancel: &CancellationToken,
-) -> anyhow::Result<()> {
-    let endpoint = DaemonEndpoint::this_machine()
-        .context("could not find where the background service listens")?;
-    // A repairing service is running too, so its details are not shown.
-    let mut on_repairing = |_| {};
-    let answered = tokio::select! {
-        answered = is_daemon_answering(&endpoint, &mut on_repairing) => answered,
-        () = cancel.cancelled() => return Err(ClientError::Canceled.into()),
-    };
-    match answered {
-        Ok(true) | Err(ClientError::Remote(_)) => {
-            Err(CommandFailure::ServiceRunning { command }.into())
-        }
-        Ok(false) => Ok(()),
-        Err(failure) => Err(failure.into()),
-    }
-}
-
 /// Runs the daemon's program `program` with `arguments`, its input empty and its error output on
 /// this command's, on a blocking thread, and reads its one answer from its standard output. Fails
 /// with the mode's refusal or failure as a `ClientError::Remote`, so the command ends as it would
@@ -109,6 +84,31 @@ pub(crate) async fn run_offline_mode(
             "the background service's program ended {} with no answer that reads",
             describe_child_ending(&read_child_exit(&output.status, None))
         ))),
+    }
+}
+
+/// Refuses the `data` command named `command` when one handshake finds a service: any answer,
+/// a repairing one or a refusal among them. Fails with [`CommandFailure::ServiceRunning`] then,
+/// with `ClientError::Canceled` once `cancel` is canceled, and as the handshake fails other than
+/// as a stopped or starting service's does.
+async fn refuse_while_running(
+    command: &'static str,
+    cancel: &CancellationToken,
+) -> anyhow::Result<()> {
+    let endpoint = DaemonEndpoint::this_machine()
+        .context("could not find where the background service listens")?;
+    // A repairing service is running too, so its details are not shown.
+    let mut on_repairing = |_| {};
+    let answered = tokio::select! {
+        answered = is_daemon_answering(&endpoint, &mut on_repairing) => answered,
+        () = cancel.cancelled() => return Err(ClientError::Canceled.into()),
+    };
+    match answered {
+        Ok(true) | Err(ClientError::Remote(_)) => {
+            Err(CommandFailure::ServiceRunning { command }.into())
+        }
+        Ok(false) => Ok(()),
+        Err(failure) => Err(failure.into()),
     }
 }
 

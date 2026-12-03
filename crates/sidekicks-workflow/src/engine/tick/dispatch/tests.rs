@@ -66,6 +66,93 @@ struct ScriptedExecutor {
     probe: Arc<ExecutorProbe>,
 }
 
+/// A canceled step settles `Canceled` only once its executor returns, and a step whose reports the
+/// tick stopped taking is canceled and reports nothing more. Mutations: drop the executor's future
+/// at the cancel; ignore a closed report channel.
+#[rstest]
+#[case::canceled(false)]
+#[case::reports_closed(true)]
+#[tokio::test]
+async fn a_canceled_step_settles_once_its_executor_returns(#[case] is_receiver_dropped: bool) {
+    let probe = Arc::new(ExecutorProbe::default());
+    let node = test_node(&json!({}));
+    let database = TestDatabase::new(schema_parts());
+    let (dispatch, mut received) = test_dispatch(
+        &database,
+        vec![scripted_kind(
+            Script::AwaitCancel,
+            StepAdmissionNeed::Unweighed,
+            &probe,
+            false,
+        )],
+    );
+    let scope = Arc::new(test_run_scope(WorkflowRunMode::Manual, vec![node.clone()]));
+    let ready = test_ready_step(&scope, &node, vec![vec![json!({})]]);
+    let step = ready.step.clone();
+    let dispatched = dispatch
+        .dispatch(&scope, &test_run_snapshot(&node), vec![ready])
+        .remove(0);
+    drop(dispatch);
+    assert_eq!(next_report(&mut received, &step).await, Some(started()));
+
+    if is_receiver_dropped {
+        drop(received);
+        probe.release.notify_one();
+        timeout(WAIT, probe.canceled.notified())
+            .await
+            .expect("the closed report channel cancels the step");
+        assert!(dispatched.cancel.is_cancelled());
+        return;
+    }
+    probe.release.notify_one();
+    assert_eq!(
+        next_report(&mut received, &step).await,
+        Some(json!("progressed"))
+    );
+    dispatched.cancel.cancel();
+    let settled = next_report(&mut received, &step).await;
+    assert!(probe.is_canceled.load(Ordering::SeqCst));
+    assert_eq!(
+        settled,
+        Some(json!({ "canceled": { "holdStartedAt": null, "cancellationReason": null } }))
+    );
+    assert_eq!(next_report(&mut received, &step).await, None);
+}
+
+/// A step's output items reach the tick with the run's secret masked wherever they carry it: in
+/// their data at any depth, in a member name and in an item's failure. Mutation: settle the
+/// executor's outputs unscrubbed.
+#[tokio::test]
+async fn a_steps_outputs_reach_the_tick_masked() {
+    let probe = Arc::new(ExecutorProbe::default());
+    let node = test_node(&json!({}));
+    let mut scope = test_run_scope(WorkflowRunMode::Manual, vec![node.clone()]);
+    scope.redaction = Arc::new(RunRedaction::new(&[SecretString::from(SECRET)]));
+
+    let database = TestDatabase::new(schema_parts());
+    let (dispatch, mut received) = test_dispatch(
+        &database,
+        vec![scripted_kind(
+            Script::OutputSecret,
+            StepAdmissionNeed::Unweighed,
+            &probe,
+            false,
+        )],
+    );
+    let scope = Arc::new(scope);
+    let ready = test_ready_step(&scope, &node, vec![vec![json!({})]]);
+    let step = ready.step.clone();
+    let _dispatched = dispatch.dispatch(&scope, &test_run_snapshot(&node), vec![ready]);
+    drop(dispatch);
+    let mut settlement = None;
+    while let Some(report) = next_report(&mut received, &step).await {
+        settlement = Some(report);
+    }
+    let settlement = settlement.expect("the step settled");
+    assert!(settlement.get("completed").is_some(), "{settlement}");
+    assert_masked(&settlement);
+}
+
 impl NodeExecutor for ScriptedExecutor {
     fn execute<'step>(
         &'step self,
@@ -284,91 +371,4 @@ pub(super) async fn next_report(
 /// The `Started` every test step sends.
 fn started() -> Value {
     json!({ "started": { "inputRef": { "kind": "inline", "items": [] }, "permissionLevel": null } })
-}
-
-/// A canceled step settles `Canceled` only once its executor returns, and a step whose reports the
-/// tick stopped taking is canceled and reports nothing more. Mutations: drop the executor's future
-/// at the cancel; ignore a closed report channel.
-#[rstest]
-#[case::canceled(false)]
-#[case::reports_closed(true)]
-#[tokio::test]
-async fn a_canceled_step_settles_once_its_executor_returns(#[case] is_receiver_dropped: bool) {
-    let probe = Arc::new(ExecutorProbe::default());
-    let node = test_node(&json!({}));
-    let database = TestDatabase::new(schema_parts());
-    let (dispatch, mut received) = test_dispatch(
-        &database,
-        vec![scripted_kind(
-            Script::AwaitCancel,
-            StepAdmissionNeed::Unweighed,
-            &probe,
-            false,
-        )],
-    );
-    let scope = Arc::new(test_run_scope(WorkflowRunMode::Manual, vec![node.clone()]));
-    let ready = test_ready_step(&scope, &node, vec![vec![json!({})]]);
-    let step = ready.step.clone();
-    let dispatched = dispatch
-        .dispatch(&scope, &test_run_snapshot(&node), vec![ready])
-        .remove(0);
-    drop(dispatch);
-    assert_eq!(next_report(&mut received, &step).await, Some(started()));
-
-    if is_receiver_dropped {
-        drop(received);
-        probe.release.notify_one();
-        timeout(WAIT, probe.canceled.notified())
-            .await
-            .expect("the closed report channel cancels the step");
-        assert!(dispatched.cancel.is_cancelled());
-        return;
-    }
-    probe.release.notify_one();
-    assert_eq!(
-        next_report(&mut received, &step).await,
-        Some(json!("progressed"))
-    );
-    dispatched.cancel.cancel();
-    let settled = next_report(&mut received, &step).await;
-    assert!(probe.is_canceled.load(Ordering::SeqCst));
-    assert_eq!(
-        settled,
-        Some(json!({ "canceled": { "holdStartedAt": null, "cancellationReason": null } }))
-    );
-    assert_eq!(next_report(&mut received, &step).await, None);
-}
-
-/// A step's output items reach the tick with the run's secret masked wherever they carry it: in
-/// their data at any depth, in a member name and in an item's failure. Mutation: settle the
-/// executor's outputs unscrubbed.
-#[tokio::test]
-async fn a_steps_outputs_reach_the_tick_masked() {
-    let probe = Arc::new(ExecutorProbe::default());
-    let node = test_node(&json!({}));
-    let mut scope = test_run_scope(WorkflowRunMode::Manual, vec![node.clone()]);
-    scope.redaction = Arc::new(RunRedaction::new(&[SecretString::from(SECRET)]));
-
-    let database = TestDatabase::new(schema_parts());
-    let (dispatch, mut received) = test_dispatch(
-        &database,
-        vec![scripted_kind(
-            Script::OutputSecret,
-            StepAdmissionNeed::Unweighed,
-            &probe,
-            false,
-        )],
-    );
-    let scope = Arc::new(scope);
-    let ready = test_ready_step(&scope, &node, vec![vec![json!({})]]);
-    let step = ready.step.clone();
-    let _dispatched = dispatch.dispatch(&scope, &test_run_snapshot(&node), vec![ready]);
-    drop(dispatch);
-    let mut settlement = None;
-    while let Some(report) = next_report(&mut received, &step).await {
-        settlement = Some(report);
-    }
-    let settlement = settlement.expect("the step settled");
-    assert!(settlement.get("completed").is_some(), "{settlement}");
-    assert_masked(&settlement);
 }

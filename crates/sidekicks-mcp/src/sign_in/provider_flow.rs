@@ -99,27 +99,6 @@ pub(super) enum ProviderFlowError {
     TaskFailed(#[source] tokio::task::JoinError),
 }
 
-impl ProviderFlowError {
-    // The launch's refusal for `binding` with this failure: a driver's failure answers as the
-    // driver's error does, but for a sign-in that did not finish, which, like every other
-    // failure, is `mcp.server.signInFailed`.
-    fn into_launch_error(self, binding: &McpServerBindingRef) -> SignInLaunchError {
-        match self {
-            Self::Driver(error) if !matches!(error, DriverError::SignInFailed(_)) => {
-                SignInLaunchError::Provider(error)
-            }
-            failure @ (Self::Driver(_)
-            | Self::NoAuthorizationAddress
-            | Self::Ended
-            | Self::TaskFailed(_)) => McpRefusal::ServerSignInFailed {
-                binding: Box::new(binding.clone()),
-                source: Box::new(failure),
-            }
-            .into(),
-        }
-    }
-}
-
 /// Whether this press has run the providers' flows yet, and once it has, what they came to: no
 /// flow admitted the server, with the failure of the one asked, where one failed.
 pub(super) enum ProviderFlowsTried {
@@ -142,6 +121,37 @@ struct RunningFlow {
     stop: CancellationToken,
     // The server's sign-outs when the flow began; a later one keeps the flow's sign-in out.
     since: SignOutGeneration,
+}
+
+// The owner of a provider flow's receiver: it hands the browser's first return to the driver and
+// shows the browser the flow's outcome.
+struct BrowserReturnForward {
+    browser_return: Mutex<Option<oneshot::Sender<Url>>>,
+    outcome: watch::Receiver<Option<bool>>,
+    // The receiver, kept once a return was handed on until it has served its result page:
+    // dropping it before its answer is written would cut the browser off.
+    parked: Mutex<Option<RedirectReceiver>>,
+}
+
+impl ProviderFlowError {
+    // The launch's refusal for `binding` with this failure: a driver's failure answers as the
+    // driver's error does, but for a sign-in that did not finish, which, like every other
+    // failure, is `mcp.server.signInFailed`.
+    fn into_launch_error(self, binding: &McpServerBindingRef) -> SignInLaunchError {
+        match self {
+            Self::Driver(error) if !matches!(error, DriverError::SignInFailed(_)) => {
+                SignInLaunchError::Provider(error)
+            }
+            failure @ (Self::Driver(_)
+            | Self::NoAuthorizationAddress
+            | Self::Ended
+            | Self::TaskFailed(_)) => McpRefusal::ServerSignInFailed {
+                binding: Box::new(binding.clone()),
+                source: Box::new(failure),
+            }
+            .into(),
+        }
+    }
 }
 
 impl SignInService {
@@ -566,16 +576,6 @@ fn stored_credentials(
         Some(received_at_seconds),
     )
     .with_issuer(takeover.issuer)
-}
-
-// The owner of a provider flow's receiver: it hands the browser's first return to the driver and
-// shows the browser the flow's outcome.
-struct BrowserReturnForward {
-    browser_return: Mutex<Option<oneshot::Sender<Url>>>,
-    outcome: watch::Receiver<Option<bool>>,
-    // The receiver, kept once a return was handed on until it has served its result page:
-    // dropping it before its answer is written would cut the browser off.
-    parked: Mutex<Option<RedirectReceiver>>,
 }
 
 impl BrowserReturnForward {

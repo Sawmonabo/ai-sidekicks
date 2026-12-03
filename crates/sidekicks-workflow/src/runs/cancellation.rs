@@ -36,26 +36,6 @@ use crate::engine::waits::step_key;
 use crate::runs::record::{FIRST_NON_RETRY_MODE_SQL, end_run_statements};
 use crate::runs::step_rows::CLEAR_WAIT_COLUMNS_SQL;
 
-/// A cancel as the run's rows record it.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the run engine's cancel, which writes them with the run's canceled event"
-    )
-)]
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct WorkflowRunCancellation {
-    /// The run canceled.
-    pub(crate) workflow_run_id: WorkflowRunId,
-    /// When it ended, in the stored form.
-    pub(crate) finished_at: WireInstant,
-    /// The person's reason, where one was given; a chain's `Stop them all` gives none.
-    pub(crate) reason: Option<WorkflowCancelReason>,
-    /// The run's error the cancel stores, carrying the reason as its message.
-    pub(crate) error: Option<WorkflowStepError>,
-}
-
 // Run-scoped rather than per waiting step: parallel branches wait independently, so every step row
 // of the run is cleared, and a step still going reads canceled while a pending one stays pending.
 // SQLite evaluates every SET expression against the row as it was, so each CASE reads the old
@@ -81,36 +61,6 @@ static CANCEL_STEPS_SQL: LazyLock<String> = LazyLock::new(|| {
   WHERE workflow_run_id = @workflow_run_id"
     )
 });
-
-/// What a cancel of a run the engine's tick does not hold writes beside its
-/// `workflow.run.canceled`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the run engine's cancel, which writes them with the run's canceled event"
-    )
-)]
-pub(crate) struct WorkflowRunCancellationWrite {
-    /// The session whose log takes the write.
-    pub(crate) session_id: SessionId,
-    /// The statements that apply the cancel.
-    pub(crate) statements: [WriteStatement; 4],
-    /// The run's `workflow.run.canceled`, carrying the cancel's reason and error.
-    pub(crate) canceled: SessionEvent,
-    /// One `question.wait.settled` `ended` for each form or reply wait the cancel ends, appended
-    /// after its canceled event in the same write.
-    pub(crate) questions_settled: Vec<SessionEvent>,
-    /// The run's results event, with its summary line, appended after its canceled event in the
-    /// same write, for a run whose mode posts its results.
-    pub(crate) results_posted: Option<SessionEvent>,
-    /// The approval waits the cancel ends, each with its step, whose cards are withdrawn once the
-    /// write commits.
-    pub(crate) withdrawn_cards: Vec<(WorkflowStepKey, UuidTextForm)>,
-    /// Whether the run held an execution context, which the write releases, so its session is
-    /// swept out of a removed tree once the write commits.
-    pub(crate) is_bound: bool,
-}
 
 // The session a run's results post into, its mode and its summary line, the definition and
 // version its events name, how the first run of its retries that is not a retry was started, and
@@ -144,6 +94,56 @@ static OPEN_WAITS_SQL: LazyLock<String> = LazyLock::new(|| {
 const CANCELED_EVENT_SQL: &str = "SELECT id FROM session_events
   WHERE session_id = ?1 AND workflow_run_id = ?2 AND type = 'workflow.run.canceled'
   ORDER BY sequence LIMIT 1";
+
+/// A cancel as the run's rows record it.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the run engine's cancel, which writes them with the run's canceled event"
+    )
+)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WorkflowRunCancellation {
+    /// The run canceled.
+    pub(crate) workflow_run_id: WorkflowRunId,
+    /// When it ended, in the stored form.
+    pub(crate) finished_at: WireInstant,
+    /// The person's reason, where one was given; a chain's `Stop them all` gives none.
+    pub(crate) reason: Option<WorkflowCancelReason>,
+    /// The run's error the cancel stores, carrying the reason as its message.
+    pub(crate) error: Option<WorkflowStepError>,
+}
+
+/// What a cancel of a run the engine's tick does not hold writes beside its
+/// `workflow.run.canceled`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the run engine's cancel, which writes them with the run's canceled event"
+    )
+)]
+pub(crate) struct WorkflowRunCancellationWrite {
+    /// The session whose log takes the write.
+    pub(crate) session_id: SessionId,
+    /// The statements that apply the cancel.
+    pub(crate) statements: [WriteStatement; 4],
+    /// The run's `workflow.run.canceled`, carrying the cancel's reason and error.
+    pub(crate) canceled: SessionEvent,
+    /// One `question.wait.settled` `ended` for each form or reply wait the cancel ends, appended
+    /// after its canceled event in the same write.
+    pub(crate) questions_settled: Vec<SessionEvent>,
+    /// The run's results event, with its summary line, appended after its canceled event in the
+    /// same write, for a run whose mode posts its results.
+    pub(crate) results_posted: Option<SessionEvent>,
+    /// The approval waits the cancel ends, each with its step, whose cards are withdrawn once the
+    /// write commits.
+    pub(crate) withdrawn_cards: Vec<(WorkflowStepKey, UuidTextForm)>,
+    /// Whether the run held an execution context, which the write releases, so its session is
+    /// swept out of a removed tree once the write commits.
+    pub(crate) is_bound: bool,
+}
 
 /// The write of `cancellation`, the run's session, mode, summary, definition, version and open
 /// waits read on `connection`; `None` when no row has the run. Its `workflow.run.canceled` carries

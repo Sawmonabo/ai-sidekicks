@@ -20,6 +20,13 @@ use crate::port::held_tool_calls::HeldToolCall;
 
 use super::{STORED_CONVERSATION, closed_calls, holding_session, stopped_tasks};
 
+// How Claude Code answers the first of an undo's stops.
+#[derive(Clone, Copy, Debug)]
+enum FirstStop {
+    Refused,
+    Unanswered,
+}
+
 // The params of an undo's settle of `session_id`'s `calls`, on a leg of no account or conversation
 // the live settle reads.
 fn undo_settle(session_id: SessionId, calls: Vec<HeldToolCall>) -> SettleHeldToolCallsParams {
@@ -80,13 +87,6 @@ async fn an_undo_ends_a_cut_held_call_stopped_and_it_never_closes_again() {
     };
     assert_eq!(closed_by_the_settle, [stopped()]);
     assert_eq!(closed_calls(&fixture), [stopped()]);
-}
-
-// How Claude Code answers the first of an undo's stops.
-#[derive(Clone, Copy, Debug)]
-enum FirstStop {
-    Refused,
-    Unanswered,
 }
 
 // An undo's settle whose stop of one task Claude Code refuses, or does not answer within the

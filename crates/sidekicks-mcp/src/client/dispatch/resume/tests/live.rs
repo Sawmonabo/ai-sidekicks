@@ -34,100 +34,6 @@ pub(super) fn task_elicitation(progress: &str) -> Value {
     json!({ "method": "elicitation/create", "params": params })
 }
 
-/// A 2025-11-25 server whose task `task-1` waits on input, its held `tasks/result` asking
-/// [`task_elicitation`] and never answering.
-fn asking_task_server() -> Responder {
-    task_server(|method, _| match method {
-        "tasks/get" => v1_status_reply("input_required"),
-        "tasks/result" => Reply::AskThenSilent {
-            request: task_elicitation("first"),
-        },
-        _ => method_not_found(),
-    })
-}
-
-/// The answer to `tasks/result` once the task ended: the result [`text_result`] `tracked`.
-fn tracked_result() -> Reply {
-    Reply::Answer(json!({ "result": text_result("tracked") }))
-}
-
-/// A session's standing connection fed by hand, publishing a first connection to the tracker at
-/// its address, which answers through `responder`.
-async fn connect_by_hand(
-    fixture: &Fixture,
-    responder: Responder,
-) -> (
-    McpStandingConnection,
-    McpStandingConnectionFeed,
-    Arc<McpServerConnection>,
-    TestServer,
-) {
-    let (standing, feed) = McpStandingConnection::new(CancellationToken::new());
-    let (opened, server) = fixture
-        .open(responder, fixture.address_digest.as_ref())
-        .await;
-    let connection = Arc::new(opened);
-    feed.publish(Some(Arc::clone(&connection)));
-    (standing, feed, connection, server)
-}
-
-/// Closes `connection` with no connection of its server left live, as a Reconnect's close does
-/// before its replacement is published, and waits until the follow waits for the replacement.
-async fn close_unreplaced(
-    feed: &McpStandingConnectionFeed,
-    connection: &McpServerConnection,
-    contact: &watch::Sender<McpTaskContact>,
-) {
-    feed.publish(None);
-    connection.close().await;
-    wait_for_contact(contact, NotConfigured).await;
-}
-
-/// A re-bound 2025-11-25 server whose task waits on input, its first held `tasks/result` never
-/// answering, until `is_done` is set, then completes.
-fn reasked_task_server(is_done: &Arc<AtomicBool>) -> Responder {
-    let is_done = Arc::clone(is_done);
-    task_server(move |method, earlier| match (method, earlier) {
-        ("tasks/get", _) if is_done.load(Ordering::SeqCst) => v1_status_reply("completed"),
-        ("tasks/get", _) => v1_status_reply("input_required"),
-        ("tasks/result", 0) => Reply::Silent,
-        ("tasks/result", _) => tracked_result(),
-        _ => method_not_found(),
-    })
-}
-
-/// Has `server` ask [`task_elicitation`] again under the request id `server-reask`, the same form
-/// under another progress token, once the follow polls it, and waits for the client's answer.
-async fn reask(server: &TestServer) {
-    server
-        .wait_until(|server| !server.requests("tasks/get").is_empty())
-        .await;
-    let mut reask = task_elicitation("second");
-    reask["jsonrpc"] = json!("2.0");
-    reask["id"] = json!("server-reask");
-    server
-        .unasked
-        .send(reask.to_string())
-        .expect("the server is running");
-    server
-        .wait_until(|server| server.answer_to("server-reask").is_some())
-        .await;
-}
-
-/// Publishes a connection to the tracker at its address answering through `responder`, as a
-/// Reconnect's replacement.
-async fn replace(
-    fixture: &Fixture,
-    feed: &McpStandingConnectionFeed,
-    responder: Responder,
-) -> TestServer {
-    let (opened, server) = fixture
-        .open(responder, fixture.address_digest.as_ref())
-        .await;
-    feed.publish(Some(Arc::new(opened)));
-    server
-}
-
 // Mutations: in `create_elicitation`, withdraw a task's question on the closing connection's
 // cancel (nothing open after the close); in `ask_v1_task_question`, ask the re-ask as a fresh
 // question or compare its `_meta` (two taken); in `V1TaskAnswer`, drop an answer no request
@@ -186,16 +92,6 @@ async fn a_kept_question_stays_open_across_a_reconnect_and_its_answer_goes_to_th
         [address_task_receipt("completed", true)]
     );
     assert_eq!(*contact.borrow(), Reached);
-}
-
-/// The answer to the bound's `tasks/cancel`: taken, the task `cancelled`.
-fn cancel_taken() -> Reply {
-    Reply::Answer(json!({ "result": v1_task("cancelled") }))
-}
-
-/// The answer to the bound's `tasks/cancel` for a task that completed meanwhile: `-32602`.
-fn cancel_of_an_ended_task() -> Reply {
-    Reply::Answer(json!({ "error": { "code": -32602, "message": "task ended" } }))
 }
 
 // Mutations: no bound, or none for a follow that kept a question (the follow runs past 30
@@ -339,4 +235,108 @@ async fn a_bound_whose_cancel_is_refused_follows_on_until_the_sessions_close() {
     );
     assert!(matches!(written, Err(McpCallCompletionError::Settled)));
     assert_eq!(fixture.receipts(), [address_task_receipt("unknown", true)]);
+}
+
+/// The answer to the bound's `tasks/cancel`: taken, the task `cancelled`.
+fn cancel_taken() -> Reply {
+    Reply::Answer(json!({ "result": v1_task("cancelled") }))
+}
+
+/// The answer to the bound's `tasks/cancel` for a task that completed meanwhile: `-32602`.
+fn cancel_of_an_ended_task() -> Reply {
+    Reply::Answer(json!({ "error": { "code": -32602, "message": "task ended" } }))
+}
+
+/// A 2025-11-25 server whose task `task-1` waits on input, its held `tasks/result` asking
+/// [`task_elicitation`] and never answering.
+fn asking_task_server() -> Responder {
+    task_server(|method, _| match method {
+        "tasks/get" => v1_status_reply("input_required"),
+        "tasks/result" => Reply::AskThenSilent {
+            request: task_elicitation("first"),
+        },
+        _ => method_not_found(),
+    })
+}
+
+/// The answer to `tasks/result` once the task ended: the result [`text_result`] `tracked`.
+fn tracked_result() -> Reply {
+    Reply::Answer(json!({ "result": text_result("tracked") }))
+}
+
+/// A session's standing connection fed by hand, publishing a first connection to the tracker at
+/// its address, which answers through `responder`.
+async fn connect_by_hand(
+    fixture: &Fixture,
+    responder: Responder,
+) -> (
+    McpStandingConnection,
+    McpStandingConnectionFeed,
+    Arc<McpServerConnection>,
+    TestServer,
+) {
+    let (standing, feed) = McpStandingConnection::new(CancellationToken::new());
+    let (opened, server) = fixture
+        .open(responder, fixture.address_digest.as_ref())
+        .await;
+    let connection = Arc::new(opened);
+    feed.publish(Some(Arc::clone(&connection)));
+    (standing, feed, connection, server)
+}
+
+/// Closes `connection` with no connection of its server left live, as a Reconnect's close does
+/// before its replacement is published, and waits until the follow waits for the replacement.
+async fn close_unreplaced(
+    feed: &McpStandingConnectionFeed,
+    connection: &McpServerConnection,
+    contact: &watch::Sender<McpTaskContact>,
+) {
+    feed.publish(None);
+    connection.close().await;
+    wait_for_contact(contact, NotConfigured).await;
+}
+
+/// A re-bound 2025-11-25 server whose task waits on input, its first held `tasks/result` never
+/// answering, until `is_done` is set, then completes.
+fn reasked_task_server(is_done: &Arc<AtomicBool>) -> Responder {
+    let is_done = Arc::clone(is_done);
+    task_server(move |method, earlier| match (method, earlier) {
+        ("tasks/get", _) if is_done.load(Ordering::SeqCst) => v1_status_reply("completed"),
+        ("tasks/get", _) => v1_status_reply("input_required"),
+        ("tasks/result", 0) => Reply::Silent,
+        ("tasks/result", _) => tracked_result(),
+        _ => method_not_found(),
+    })
+}
+
+/// Has `server` ask [`task_elicitation`] again under the request id `server-reask`, the same form
+/// under another progress token, once the follow polls it, and waits for the client's answer.
+async fn reask(server: &TestServer) {
+    server
+        .wait_until(|server| !server.requests("tasks/get").is_empty())
+        .await;
+    let mut reask = task_elicitation("second");
+    reask["jsonrpc"] = json!("2.0");
+    reask["id"] = json!("server-reask");
+    server
+        .unasked
+        .send(reask.to_string())
+        .expect("the server is running");
+    server
+        .wait_until(|server| server.answer_to("server-reask").is_some())
+        .await;
+}
+
+/// Publishes a connection to the tracker at its address answering through `responder`, as a
+/// Reconnect's replacement.
+async fn replace(
+    fixture: &Fixture,
+    feed: &McpStandingConnectionFeed,
+    responder: Responder,
+) -> TestServer {
+    let (opened, server) = fixture
+        .open(responder, fixture.address_digest.as_ref())
+        .await;
+    feed.publish(Some(Arc::new(opened)));
+    server
 }

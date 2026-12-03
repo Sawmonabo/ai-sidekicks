@@ -51,18 +51,6 @@ enum Expected {
     NextRun,
 }
 
-impl Fixture {
-    /// Ends `run_id` as the lifecycle settles a run's end, then waits for what that end started.
-    pub(super) async fn settle_end(&self, run_id: RunId) {
-        self.queue
-            .lifecycle
-            .settle_ended_run(self.session_id, run_id);
-        timeout(WAIT, self.queue.stop())
-            .await
-            .expect("the run's end settles");
-    }
-}
-
 // A run's end with a message waiting: the session's current run a person interrupted rests and
 // is continued with it; a newer run that failed before it ran gives it to the interrupted run
 // before it, which is continued with it; a run ended under a live run steers it into that run;
@@ -265,6 +253,45 @@ async fn a_lead_whose_hand_failed_after_its_continue_stays_running() {
     );
 }
 
+// A message withheld while the lead waits on its own ask is handed once the person answers and
+// the lead moves to running, with no reconcile behind it, in a live session as after a restart.
+// Killed by the withheld message never handed at the lead's move to running.
+#[tokio::test]
+async fn a_message_withheld_on_a_leads_own_ask_is_handed_when_it_runs_again() {
+    let calls = Arc::new(DriverCalls::default());
+    let fixture = fixture(recording_driver(&calls)).await;
+    let lead = fixture.insert_run("running").await;
+    fixture.orphaned_approvals.set_open_ask(lead, true);
+    let item_id = fixture.queue_message(lead).await;
+    fixture.reconcile().await;
+    let steered_while_asking = calls.steers();
+
+    fixture.orphaned_approvals.set_open_ask(lead, false);
+    fixture.observe_running(lead);
+    timeout(WAIT, async {
+        while calls.steers().is_empty() {
+            sleep(HELD_WATCH).await;
+        }
+    })
+    .await
+    .expect("the withheld message is handed");
+
+    assert!(steered_while_asking.is_empty(), "the message was steered");
+    assert_eq!(calls.steers(), [(item_id, false)]);
+}
+
+impl Fixture {
+    /// Ends `run_id` as the lifecycle settles a run's end, then waits for what that end started.
+    pub(super) async fn settle_end(&self, run_id: RunId) {
+        self.queue
+            .lifecycle
+            .settle_ended_run(self.session_id, run_id);
+        timeout(WAIT, self.queue.stop())
+            .await
+            .expect("the run's end settles");
+    }
+}
+
 impl Fixture {
     // Has the lifecycle take `run_id`'s move from a wait to running, as the log's follow delivers
     // it.
@@ -297,31 +324,4 @@ impl Fixture {
             .expect("the reconcile is heard")
             .expect("the reconcile reads the session");
     }
-}
-
-// A message withheld while the lead waits on its own ask is handed once the person answers and
-// the lead moves to running, with no reconcile behind it, in a live session as after a restart.
-// Killed by the withheld message never handed at the lead's move to running.
-#[tokio::test]
-async fn a_message_withheld_on_a_leads_own_ask_is_handed_when_it_runs_again() {
-    let calls = Arc::new(DriverCalls::default());
-    let fixture = fixture(recording_driver(&calls)).await;
-    let lead = fixture.insert_run("running").await;
-    fixture.orphaned_approvals.set_open_ask(lead, true);
-    let item_id = fixture.queue_message(lead).await;
-    fixture.reconcile().await;
-    let steered_while_asking = calls.steers();
-
-    fixture.orphaned_approvals.set_open_ask(lead, false);
-    fixture.observe_running(lead);
-    timeout(WAIT, async {
-        while calls.steers().is_empty() {
-            sleep(HELD_WATCH).await;
-        }
-    })
-    .await
-    .expect("the withheld message is handed");
-
-    assert!(steered_while_asking.is_empty(), "the message was steered");
-    assert_eq!(calls.steers(), [(item_id, false)]);
 }

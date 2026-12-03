@@ -54,13 +54,6 @@ pub(crate) struct ChildRecord {
     nonce: String,
 }
 
-impl ChildRecord {
-    /// Forgets the child, once its reap saw it end.
-    pub(crate) async fn retire(self) {
-        self.records.retire(&self.nonce).await;
-    }
-}
-
 /// A secret a child is handed on a pipe it inherits, which no variable and no argument carries.
 pub(crate) struct ChildSecret {
     /// The system's pipe the secret is handed on.
@@ -70,6 +63,10 @@ pub(crate) struct ChildSecret {
     /// The secret.
     pub(crate) secret: SecretString,
 }
+
+/// Child records that record nothing, for the tests whose drivers start no child a sweep follows.
+#[cfg(any(test, feature = "test-support"))]
+pub struct UnrecordedChildren;
 
 /// Starts `command` on `spawner`'s thread as a child of the daemon leading a process group of its
 /// own, so the sweep's kill and its end of survivors reach what the child started, while the
@@ -129,6 +126,13 @@ pub(crate) async fn spawn_recorded_child(
     }
 }
 
+impl ChildRecord {
+    /// Forgets the child, once its reap saw it end.
+    pub(crate) async fn retire(self) {
+        self.records.retire(&self.nonce).await;
+    }
+}
+
 // Kills a child that could not be recorded, reaps it and forgets its intent; one whose kill or
 // reap fails keeps its intent for the next start's sweep.
 async fn end_unrecorded_child(child: &mut dyn ChildWrapper, record: ChildRecord) {
@@ -145,10 +149,6 @@ async fn end_unrecorded_child(child: &mut dyn ChildWrapper, record: ChildRecord)
         ),
     }
 }
-
-/// Child records that record nothing, for the tests whose drivers start no child a sweep follows.
-#[cfg(any(test, feature = "test-support"))]
-pub struct UnrecordedChildren;
 
 #[cfg(any(test, feature = "test-support"))]
 impl DaemonChildRecords for UnrecordedChildren {

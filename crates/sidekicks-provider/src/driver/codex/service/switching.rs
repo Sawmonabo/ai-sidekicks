@@ -20,18 +20,6 @@
 //! A switch, a session start's hand onto another account and a re-supplied key's hand are held
 //! until no turn runs on the service, in `held`.
 
-pub(crate) mod hand_back;
-pub(crate) mod held;
-mod refresh;
-/// What a test of the switching service's moves runs its sessions and binding store on.
-#[cfg(test)]
-pub(crate) mod test_moves;
-/// What a test signs its accounts in with: each account's home holding a `ChatGPT` sign-in Codex
-/// wrote, an accounts reader resolving each account to its home and to its pasted key, and a hand
-/// answered through its login, tokens or key alike.
-#[cfg(test)]
-pub(crate) mod test_sign_in;
-
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -50,7 +38,6 @@ use sidekicks_std::unix_time::read_unix_time_ms;
 use tokio::sync::{oneshot, watch};
 
 use self::held::{CodexSwitchAsker, CodexSwitchLanding, HeldSwitch};
-
 use crate::driver::codex::DESCRIPTOR;
 use crate::driver::codex::account::api_key::read_codex_api_key;
 use crate::driver::codex::account::auth_file::{
@@ -72,6 +59,22 @@ use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::driver::contract::account::FirstRequestAfterMove;
 use crate::driver::contract::error::DriverError;
 use crate::driver::{ProviderAccountReader, read_current_account};
+
+pub(crate) mod hand_back;
+pub(crate) mod held;
+mod refresh;
+/// What a test of the switching service's moves runs its sessions and binding store on.
+#[cfg(test)]
+pub(crate) mod test_moves;
+/// What a test signs its accounts in with: each account's home holding a `ChatGPT` sign-in Codex
+/// wrote, an accounts reader resolving each account to its home and to its pasted key, and a hand
+/// answered through its login, tokens or key alike.
+#[cfg(test)]
+pub(crate) mod test_sign_in;
+
+/// How many changes of its carried account a switching service remembers, so a request exported
+/// after a switch is still charged to the account it ran on.
+const ACCOUNT_SWITCHES_KEPT: usize = 16;
 
 /// A session a switch names, moved at the switch's acknowledgment with its lead's binding, and
 /// where the switch waits on that move.
@@ -117,42 +120,11 @@ struct CarriedAccount {
     sign_in: CarriedSignIn,
 }
 
-/// How many changes of its carried account a switching service remembers, so a request exported
-/// after a switch is still charged to the account it ran on.
-const ACCOUNT_SWITCHES_KEPT: usize = 16;
-
 // The changes of the carried account, oldest first, each when it landed, in Unix milliseconds by
 // the wall clock Codex stamps its records with, and the account carried before it.
 #[derive(Default)]
 struct AccountSwitches {
     switches: Mutex<VecDeque<(u64, Option<ProviderAccountId>)>>,
-}
-
-impl AccountSwitches {
-    // Notes a change from `before` to `after` now; a hand onto the same account changes nothing.
-    fn note(&self, before: Option<ProviderAccountId>, after: Option<&ProviderAccountId>) {
-        if before.as_ref() == after {
-            return;
-        }
-        let mut switches = lock(&self.switches);
-        if switches.len() >= ACCOUNT_SWITCHES_KEPT {
-            switches.pop_front();
-        }
-        switches.push_back((read_unix_time_ms(), before));
-    }
-
-    // The account carried at `at_ms`: the one carried before the first change noted after it,
-    // else `current`, where no change was noted since.
-    fn carried_at(
-        &self,
-        at_ms: u64,
-        current: Option<ProviderAccountId>,
-    ) -> Option<ProviderAccountId> {
-        lock(&self.switches)
-            .iter()
-            .find(|(switched_at_ms, _before)| *switched_at_ms > at_ms)
-            .map_or(current, |(_switched_at_ms, before)| before.clone())
-    }
 }
 
 // The sign-in a carried account was handed.
@@ -592,6 +564,33 @@ impl CodexSwitchingAccount {
             .await
             .map_err(|error| CodexError::Driver(error.into()))?;
         Ok(folders.configuration_folder)
+    }
+}
+
+impl AccountSwitches {
+    // Notes a change from `before` to `after` now; a hand onto the same account changes nothing.
+    fn note(&self, before: Option<ProviderAccountId>, after: Option<&ProviderAccountId>) {
+        if before.as_ref() == after {
+            return;
+        }
+        let mut switches = lock(&self.switches);
+        if switches.len() >= ACCOUNT_SWITCHES_KEPT {
+            switches.pop_front();
+        }
+        switches.push_back((read_unix_time_ms(), before));
+    }
+
+    // The account carried at `at_ms`: the one carried before the first change noted after it,
+    // else `current`, where no change was noted since.
+    fn carried_at(
+        &self,
+        at_ms: u64,
+        current: Option<ProviderAccountId>,
+    ) -> Option<ProviderAccountId> {
+        lock(&self.switches)
+            .iter()
+            .find(|(switched_at_ms, _before)| *switched_at_ms > at_ms)
+            .map_or(current, |(_switched_at_ms, before)| before.clone())
     }
 }
 

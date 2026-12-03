@@ -88,13 +88,6 @@ struct ClaudeOfferedLevels {
     can_run_sandbox: bool,
 }
 
-impl ClaudeOfferedLevels {
-    // Whether a process on `model` runs at `level` on this account and system.
-    fn offers(&self, level: PermissionLevel, model: &str) -> bool {
-        can_run_claude_level(level, model, &self.auto_mode_models, self.can_run_sandbox)
-    }
-}
-
 impl ClaudeDriver {
     /// The level and mode a new session starts at, as Claude Code's own settings for the folder set
     /// them, moved to the nearest more careful level the model and this system run. A catalog that
@@ -719,6 +712,13 @@ impl ClaudeDriver {
     )]
     pub(crate) fn session_inbox_addresser(&self) -> Option<Arc<dyn SessionInboxAddresser>> {
         Some(Arc::clone(&self.inbox_addresser) as Arc<dyn SessionInboxAddresser>)
+    }
+}
+
+impl ClaudeOfferedLevels {
+    // Whether a process on `model` runs at `level` on this account and system.
+    fn offers(&self, level: PermissionLevel, model: &str) -> bool {
+        can_run_claude_level(level, model, &self.auto_mode_models, self.can_run_sandbox)
     }
 }
 

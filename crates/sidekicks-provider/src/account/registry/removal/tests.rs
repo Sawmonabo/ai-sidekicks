@@ -41,12 +41,6 @@ use crate::driver::test_registry::{new_session_id, registry_of_first_provider};
 // The sessions a test says have a turn live on every account.
 struct LiveSessions(Vec<SessionId>);
 
-impl AccountLiveTurns for LiveSessions {
-    fn sessions_with_live_turns(&self, _provider_account_id: &ProviderAccountId) -> Vec<SessionId> {
-        self.0.clone()
-    }
-}
-
 struct Fixture {
     database: TestDatabase,
     data_folder: tempfile::TempDir,
@@ -57,6 +51,13 @@ struct Fixture {
     home_lock: AccountHomeLock,
     account: RegisteredAccount,
     _keychain_folder: tempfile::TempDir,
+}
+
+// What a refused removal is refused for.
+#[derive(Clone, Copy)]
+enum Holder {
+    ParkedStep,
+    RunningSession,
 }
 
 impl Fixture {
@@ -184,11 +185,10 @@ impl Fixture {
     }
 }
 
-// What a refused removal is refused for.
-#[derive(Clone, Copy)]
-enum Holder {
-    ParkedStep,
-    RunningSession,
+impl AccountLiveTurns for LiveSessions {
+    fn sessions_with_live_turns(&self, _provider_account_id: &ProviderAccountId) -> Vec<SessionId> {
+        self.0.clone()
+    }
 }
 
 /// A step parked on the account, or a session running on it, refuses the removal

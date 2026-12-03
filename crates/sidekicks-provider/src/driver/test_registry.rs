@@ -56,11 +56,6 @@ use crate::command_search::ProviderCommandSearch;
 use crate::compaction_wait::PendingCompactionRegistry;
 use crate::driver::attachments::{AttachmentResolver, ProviderAttachment};
 use crate::driver::child_records::UnrecordedChildren;
-pub use crate::driver::codex::{
-    CodexServiceScript, CodexServiceStandIn, CodexServicesBeside, RESUMED_TURN_NAME,
-    ScriptedCodexService, serve_as_codex_service_stand_in, stand_in_codex_service,
-    start_scripted_codex_service, write_codex_service_script,
-};
 use crate::driver::contract::{MockProviderDriver, ProviderDriver};
 use crate::driver::ports::DriverPorts;
 #[cfg(test)]
@@ -86,11 +81,23 @@ use crate::runtime_binding::test_store::{spawn_config_on, test_provider_account_
 use crate::runtime_binding::writer::RuntimeBindingWriter;
 use crate::spawn_environment::ReservedEnvironmentNames;
 
+pub use crate::driver::codex::{
+    CodexServiceScript, CodexServiceStandIn, CodexServicesBeside, RESUMED_TURN_NAME,
+    ScriptedCodexService, serve_as_codex_service_stand_in, stand_in_codex_service,
+    start_scripted_codex_service, write_codex_service_script,
+};
+
 /// The statements a test's read pool caches.
 const TEST_POOL_STATEMENT_CAPACITY: usize = 16;
 
 /// The most line bytes the test bound lets the shell-line reader parse at once.
 const TEST_SHELL_LINE_LIMIT: usize = 1 << 20;
+
+thread_local! {
+    // The drivers the next registry this thread builds registers, in the table's order.
+    static NEXT_DRIVERS: RefCell<VecDeque<Arc<dyn ProviderDriver>>> =
+        const { RefCell::new(VecDeque::new()) };
+}
 
 /// What a test that resolves no attachment, or writes no binding, answers: the daemon's part that
 /// serves it is not built in that test.
@@ -100,6 +107,25 @@ struct NotServedInTest(&'static str);
 
 /// An attachment resolver and binding writer that serve nothing.
 pub struct NothingServed;
+
+/// What the run queue's intake and the session message readings were told, telling a waiter at
+/// each.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct RecordedQueue {
+    /// The messages told taken, in order.
+    pub(super) taken: Mutex<Vec<String>>,
+    /// The messages told refused, each with why, in order.
+    pub(super) refused: Mutex<Vec<(String, QueueItemNotDeliveredReason)>>,
+    /// The messages told given back, in order.
+    pub(super) given_back: Mutex<Vec<String>>,
+    /// The leads whose continue was told given back, in order.
+    pub(super) continues_given_back: Mutex<Vec<RunId>>,
+    /// The session message readings published, in order.
+    pub(super) readings: Mutex<Vec<SessionMessageReading>>,
+    /// Tells a waiter at each.
+    pub(super) changed: Notify,
+}
 
 impl RuntimeBindingWriter for NothingServed {
     fn rebind(
@@ -308,12 +334,6 @@ pub fn test_driver_services() -> DriverServices {
     }
 }
 
-thread_local! {
-    // The drivers the next registry this thread builds registers, in the table's order.
-    static NEXT_DRIVERS: RefCell<VecDeque<Arc<dyn ProviderDriver>>> =
-        const { RefCell::new(VecDeque::new()) };
-}
-
 // Hands the registry the next driver the test queued.
 fn take_next_driver(_services: &DriverServices) -> Arc<dyn ProviderDriver> {
     NEXT_DRIVERS
@@ -454,25 +474,6 @@ pub(crate) fn fixed_session_id() -> SessionId {
 #[cfg(test)]
 pub(crate) fn new_message_id() -> QueueItemId {
     QueueItemId::new(&mint_uuid_v7().to_string()).expect("a minted UUID is a queue item id")
-}
-
-/// What the run queue's intake and the session message readings were told, telling a waiter at
-/// each.
-#[cfg(test)]
-#[derive(Default)]
-pub(super) struct RecordedQueue {
-    /// The messages told taken, in order.
-    pub(super) taken: Mutex<Vec<String>>,
-    /// The messages told refused, each with why, in order.
-    pub(super) refused: Mutex<Vec<(String, QueueItemNotDeliveredReason)>>,
-    /// The messages told given back, in order.
-    pub(super) given_back: Mutex<Vec<String>>,
-    /// The leads whose continue was told given back, in order.
-    pub(super) continues_given_back: Mutex<Vec<RunId>>,
-    /// The session message readings published, in order.
-    pub(super) readings: Mutex<Vec<SessionMessageReading>>,
-    /// Tells a waiter at each.
-    pub(super) changed: Notify,
 }
 
 #[cfg(test)]

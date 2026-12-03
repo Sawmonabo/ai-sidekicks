@@ -24,30 +24,6 @@ use crate::driver::test_registry::new_run_id;
 // The line the person's approval of `npm publish` reads as in the continuation.
 const ANSWER_LINE: &str = "You asked to approve Bash: npm publish. The person approved it.";
 
-// The continue of lead `run_id` the person's approval of its `npm publish` card `card` owes.
-fn approved_publish(run_id: RunId, card: ApprovalRequestId) -> HeldRunContinue {
-    HeldRunContinue {
-        lead_run_id: run_id,
-        entries: vec![ContinueEntry {
-            run_id,
-            subagent_id: None,
-            answer: ContinueAnswer::Approval {
-                approval_request_id: card,
-                subject: "npm publish".to_owned(),
-                tool_name: Some("Bash".to_owned()),
-                decision: ApprovalDecision::Approved,
-                decline_reason: None,
-                edited_action: None,
-            },
-        }],
-        missed_fires: Vec::new(),
-    }
-}
-
-fn new_card() -> ApprovalRequestId {
-    ApprovalRequestId::try_from(mint_uuid_v7()).expect("a minted UUID is an ask's id")
-}
-
 // A running lead whose continuation Codex still runs on a joined service is sent no turn: the
 // continuation is held, so its end leaves the lead live, and the adoption owes it a steer of the
 // answer under the answered card's id, the lead answered still running. Killed by the key minted
@@ -93,4 +69,28 @@ async fn an_answer_reaches_a_running_continuation_as_a_keyed_steer() {
         QueueItemId::new(card.text().as_str()).expect("a card's id is a UUID")
     );
     assert!(steer.answer_text.ends_with(ANSWER_LINE));
+}
+
+// The continue of lead `run_id` the person's approval of its `npm publish` card `card` owes.
+fn approved_publish(run_id: RunId, card: ApprovalRequestId) -> HeldRunContinue {
+    HeldRunContinue {
+        lead_run_id: run_id,
+        entries: vec![ContinueEntry {
+            run_id,
+            subagent_id: None,
+            answer: ContinueAnswer::Approval {
+                approval_request_id: card,
+                subject: "npm publish".to_owned(),
+                tool_name: Some("Bash".to_owned()),
+                decision: ApprovalDecision::Approved,
+                decline_reason: None,
+                edited_action: None,
+            },
+        }],
+        missed_fires: Vec::new(),
+    }
+}
+
+fn new_card() -> ApprovalRequestId {
+    ApprovalRequestId::try_from(mint_uuid_v7()).expect("a minted UUID is an ask's id")
 }

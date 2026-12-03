@@ -28,26 +28,6 @@ use tokio_util::sync::CancellationToken;
 use super::{resumed_on, resuming_driver, still_running};
 use crate::test_pass::{PassFixture, insert_runs};
 
-// The conversation relaunched under the binding the resume minted, the lead's turn still running.
-fn relaunched_still_running(params: &ResumeSessionParams) -> DriverResumeResult {
-    resumed_on(params, params.binding_id.clone(), still_running)
-}
-
-// No process started, every run the resume names answered with its turn gone, as a provider that
-// defers a lone pausing lead answers.
-fn deferred_turn_gone(params: &ResumeSessionParams) -> DriverResumeResult {
-    DriverResumeResult::Deferred {
-        runs: params
-            .live_runs
-            .iter()
-            .map(|run| ResumedRunAnswer {
-                run_id: run.run_id,
-                turn: ProviderTurnAnswer::Gone,
-            })
-            .collect(),
-    }
-}
-
 // A session whose only live run is a pausing lead with its first turn open is opened, since the
 // lead is in progress. A provider whose turn still runs leaves the lead pausing, its turn open, and
 // the lead is counted resumed under the binding the resume recorded; a provider that defers the
@@ -315,4 +295,24 @@ async fn a_lead_continued_with_no_turn_reads_paused_after_a_restart() {
         panic!("one pass succeeded: {succeeded:?}");
     };
     assert_eq!(succeeded["runsResumed"], json!(0));
+}
+
+// The conversation relaunched under the binding the resume minted, the lead's turn still running.
+fn relaunched_still_running(params: &ResumeSessionParams) -> DriverResumeResult {
+    resumed_on(params, params.binding_id.clone(), still_running)
+}
+
+// No process started, every run the resume names answered with its turn gone, as a provider that
+// defers a lone pausing lead answers.
+fn deferred_turn_gone(params: &ResumeSessionParams) -> DriverResumeResult {
+    DriverResumeResult::Deferred {
+        runs: params
+            .live_runs
+            .iter()
+            .map(|run| ResumedRunAnswer {
+                run_id: run.run_id,
+                turn: ProviderTurnAnswer::Gone,
+            })
+            .collect(),
+    }
 }

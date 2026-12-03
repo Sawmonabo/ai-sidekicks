@@ -100,102 +100,6 @@ struct ClaudeThreadMessages {
     confirmed: UsageAxisCounts,
 }
 
-impl ClaudeMessageUsageObservation {
-    /// Raises this message to its `later` reading: the larger counts, cache write and searches,
-    /// every other fact as `later` reads it.
-    pub(crate) fn raise(&mut self, later: &ClaudeMessageUsageObservation) {
-        let (so_far, read) = (&self.request, &later.request);
-        let larger = |so_far, read| combine_count(so_far, read, u64::max);
-        self.counts = self.counts.larger(later.counts);
-        self.request = ClaudeMessageRequestFacts {
-            cache_write_extended_tokens: larger(
-                so_far.cache_write_extended_tokens,
-                read.cache_write_extended_tokens,
-            ),
-            web_search_requests: larger(so_far.web_search_requests, read.web_search_requests),
-            ..read.clone()
-        };
-    }
-
-    /// What prices this message's whole request, its whole cache write and searches included.
-    pub(crate) fn whole_request(&self) -> UsageRequestFacts {
-        UsageRequestFacts {
-            cache_write_extended_tokens: self.request.cache_write_extended_tokens,
-            web_search_requests: self.request.web_search_requests,
-            ..request_selectors(&self.message_id, &self.request)
-        }
-    }
-}
-
-impl ClaudeThreadMessages {
-    // A thread whose sum starts at `base`, the accountant's base for it.
-    fn starting_at(base: UsageAxisCounts) -> Self {
-        Self {
-            finished: base,
-            open: None,
-            confirmed: base,
-        }
-    }
-
-    fn total(&self) -> UsageAxisCounts {
-        self.open
-            .as_ref()
-            .map_or(self.finished, |open| self.finished.added(open.counts))
-    }
-
-    // A message's reading, with the thread's sum and what prices the change: the same message's
-    // counts only grow, and another message closes the one before it. The change carries the
-    // growth of the longer-lifetime cache write and of the searches since the same message's last
-    // reading, the whole figure for a new message.
-    fn observe_message(
-        &mut self,
-        message: &ClaudeMessageUsageObservation,
-    ) -> (UsageAxisCounts, UsageRequestFacts) {
-        if self
-            .open
-            .as_ref()
-            .is_none_or(|open| open.message_id != message.message_id)
-            && let Some(closed) = self.open.take()
-        {
-            self.finished = self.finished.added(closed.counts);
-        }
-        let open = self
-            .open
-            .get_or_insert_with(|| ClaudeMessageUsageObservation {
-                message_id: message.message_id.clone(),
-                counts: UsageAxisCounts::default(),
-                request: ClaudeMessageRequestFacts::default(),
-            });
-        let read = &message.request;
-        let so_far = &open.request;
-        let request = UsageRequestFacts {
-            cache_write_extended_tokens: growth(
-                so_far.cache_write_extended_tokens,
-                read.cache_write_extended_tokens,
-            ),
-            web_search_requests: growth(so_far.web_search_requests, read.web_search_requests),
-            ..request_selectors(&message.message_id, read)
-        };
-        open.raise(message);
-        (self.total(), request)
-    }
-
-    // A turn's own usage, which the thread's sum reaches at least, with the turn's last message's
-    // key and selectors, or none where no message is open.
-    fn confirm_turn(&mut self, turn: UsageAxisCounts) -> (UsageAxisCounts, UsageRequestFacts) {
-        let total = self.total().larger(self.confirmed.added(turn));
-        let request = self
-            .open
-            .take()
-            .map_or_else(UsageRequestFacts::default, |open| {
-                request_selectors(&open.message_id, &open.request)
-            });
-        self.finished = total;
-        self.confirmed = total;
-        (total, request)
-    }
-}
-
 /// Routes and meters every session's frames through the routing band each session holds.
 pub(crate) struct ClaudeFrameRouting {
     handshakes: Arc<ClaudeHandshakeRegister>,
@@ -465,6 +369,102 @@ pub(crate) fn route_in_band(
         frame: frame.frame,
         routed,
         released_helper_frames,
+    }
+}
+
+impl ClaudeMessageUsageObservation {
+    /// Raises this message to its `later` reading: the larger counts, cache write and searches,
+    /// every other fact as `later` reads it.
+    pub(crate) fn raise(&mut self, later: &ClaudeMessageUsageObservation) {
+        let (so_far, read) = (&self.request, &later.request);
+        let larger = |so_far, read| combine_count(so_far, read, u64::max);
+        self.counts = self.counts.larger(later.counts);
+        self.request = ClaudeMessageRequestFacts {
+            cache_write_extended_tokens: larger(
+                so_far.cache_write_extended_tokens,
+                read.cache_write_extended_tokens,
+            ),
+            web_search_requests: larger(so_far.web_search_requests, read.web_search_requests),
+            ..read.clone()
+        };
+    }
+
+    /// What prices this message's whole request, its whole cache write and searches included.
+    pub(crate) fn whole_request(&self) -> UsageRequestFacts {
+        UsageRequestFacts {
+            cache_write_extended_tokens: self.request.cache_write_extended_tokens,
+            web_search_requests: self.request.web_search_requests,
+            ..request_selectors(&self.message_id, &self.request)
+        }
+    }
+}
+
+impl ClaudeThreadMessages {
+    // A thread whose sum starts at `base`, the accountant's base for it.
+    fn starting_at(base: UsageAxisCounts) -> Self {
+        Self {
+            finished: base,
+            open: None,
+            confirmed: base,
+        }
+    }
+
+    fn total(&self) -> UsageAxisCounts {
+        self.open
+            .as_ref()
+            .map_or(self.finished, |open| self.finished.added(open.counts))
+    }
+
+    // A message's reading, with the thread's sum and what prices the change: the same message's
+    // counts only grow, and another message closes the one before it. The change carries the
+    // growth of the longer-lifetime cache write and of the searches since the same message's last
+    // reading, the whole figure for a new message.
+    fn observe_message(
+        &mut self,
+        message: &ClaudeMessageUsageObservation,
+    ) -> (UsageAxisCounts, UsageRequestFacts) {
+        if self
+            .open
+            .as_ref()
+            .is_none_or(|open| open.message_id != message.message_id)
+            && let Some(closed) = self.open.take()
+        {
+            self.finished = self.finished.added(closed.counts);
+        }
+        let open = self
+            .open
+            .get_or_insert_with(|| ClaudeMessageUsageObservation {
+                message_id: message.message_id.clone(),
+                counts: UsageAxisCounts::default(),
+                request: ClaudeMessageRequestFacts::default(),
+            });
+        let read = &message.request;
+        let so_far = &open.request;
+        let request = UsageRequestFacts {
+            cache_write_extended_tokens: growth(
+                so_far.cache_write_extended_tokens,
+                read.cache_write_extended_tokens,
+            ),
+            web_search_requests: growth(so_far.web_search_requests, read.web_search_requests),
+            ..request_selectors(&message.message_id, read)
+        };
+        open.raise(message);
+        (self.total(), request)
+    }
+
+    // A turn's own usage, which the thread's sum reaches at least, with the turn's last message's
+    // key and selectors, or none where no message is open.
+    fn confirm_turn(&mut self, turn: UsageAxisCounts) -> (UsageAxisCounts, UsageRequestFacts) {
+        let total = self.total().larger(self.confirmed.added(turn));
+        let request = self
+            .open
+            .take()
+            .map_or_else(UsageRequestFacts::default, |open| {
+                request_selectors(&open.message_id, &open.request)
+            });
+        self.finished = total;
+        self.confirmed = total;
+        (total, request)
     }
 }
 

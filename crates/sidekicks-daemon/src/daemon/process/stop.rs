@@ -35,6 +35,8 @@ use crate::daemon::process::{DAEMON_STOP_DRAIN_BOUND, DaemonProcess};
 use crate::daemon::stop_drain::describe_drain;
 use crate::data_acts::erase::EraseStep;
 
+mod mcp;
+
 /// Why the daemon stops, which sets what its drivers are told. `daemon.stop` asks for `Stop`, a
 /// start it cut short in the database file's repair included; `daemon.restart`, the system's stop
 /// request, damage found in the database file and any other failed start restart; the erase's
@@ -47,51 +49,6 @@ pub(crate) enum DaemonStopReason {
     Restart,
     /// The erase ends the daemon with everything it kept.
     Erase,
-}
-
-impl DaemonStopReason {
-    /// What the drivers are told: a restart keeps a service that outlives the daemon, while a
-    /// stop and an erase end every service the daemon started.
-    pub(crate) fn driver_intent(self) -> DaemonStopIntent {
-        match self {
-            Self::Stop | Self::Erase => DaemonStopIntent::Stop,
-            Self::Restart => DaemonStopIntent::Restart,
-        }
-    }
-
-    /// Whether the person stopped the daemon.
-    pub(crate) fn is_persons_stop(self) -> bool {
-        matches!(self, Self::Stop)
-    }
-
-    /// The reason once `later` is asked for after `self`: the person's stop replaces a restart,
-    /// and every other later ask keeps the first. Every place an ask lands applies this rule.
-    pub(crate) fn joined(self, later: Self) -> Self {
-        if self == Self::Restart && later.is_persons_stop() {
-            later
-        } else {
-            self
-        }
-    }
-
-    /// Joins the stop `later` asks for to the one `asked` holds, the first ask taken as it is;
-    /// answers whether `asked` changed.
-    pub(crate) fn join_ask(asked: &mut Option<Self>, later: Self) -> bool {
-        let joined = asked.map_or(later, |first| first.joined(later));
-        let is_changed = *asked != Some(joined);
-        *asked = Some(joined);
-        is_changed
-    }
-
-    /// The reason a failed start's release stops for: the reason of a stop asked for over the
-    /// repairing socket, which cut the start short, else a restart.
-    pub(super) fn of_failed_start(error: &DaemonStartError) -> Self {
-        if let DaemonStartError::DatabaseFile(DatabaseFileOpenError::Stopped(reason)) = error {
-            *reason
-        } else {
-            Self::Restart
-        }
-    }
 }
 
 /// Why a step of the stop failed; every other step still ran.
@@ -172,38 +129,12 @@ pub(crate) struct TaskStopFailure {
     pub(crate) error: JoinError,
 }
 
-/// Waits within `bound` for each background task, one the start began or a service's own, named
-/// by what it does, and ends one still running then. Answers each task that ended abnormally or
-/// ran past the bound.
-pub(crate) async fn end_start_tasks(
-    tasks: impl IntoIterator<Item = (&'static str, JoinHandle<()>)>,
-    bound: Duration,
-) -> Vec<DaemonStopFailure> {
-    let deadline = tokio::time::Instant::now() + bound;
-    let mut failures = Vec::new();
-    for (task, mut handle) in tasks {
-        match tokio::time::timeout_at(deadline, &mut handle).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => failures.push(TaskStopFailure { task, error }.into()),
-            Err(_elapsed) => {
-                handle.abort();
-                failures.push(DaemonStopFailure::StartTaskRunning(task));
-            }
-        }
-    }
-    failures
-}
-
-// Waits on `step` of the stop within `bound`, answering its own output, or the step's failure once
-// the bound runs out, the wait then dropped.
-async fn wait_within<T>(
-    bound: Duration,
-    step: &'static str,
-    wait: impl Future<Output = T>,
-) -> Result<T, DaemonStopFailure> {
-    tokio::time::timeout(bound, wait)
-        .await
-        .map_err(|_elapsed| DaemonStopFailure::StepRunning(step))
+/// A step of the erase the process runs on the task that owns it, answering once the step ran.
+pub(super) enum DaemonCommand {
+    /// Ends the daemon's work as the stop does.
+    StopWork(oneshot::Sender<()>),
+    /// Closes everything that holds a file in the data folder.
+    CloseDataFolder(oneshot::Sender<()>),
 }
 
 /// Why the crash monitor's end failed.
@@ -743,12 +674,71 @@ pub(super) async fn close_data_folder_contents(
     failures
 }
 
-/// A step of the erase the process runs on the task that owns it, answering once the step ran.
-pub(super) enum DaemonCommand {
-    /// Ends the daemon's work as the stop does.
-    StopWork(oneshot::Sender<()>),
-    /// Closes everything that holds a file in the data folder.
-    CloseDataFolder(oneshot::Sender<()>),
+/// Waits within `bound` for each background task, one the start began or a service's own, named
+/// by what it does, and ends one still running then. Answers each task that ended abnormally or
+/// ran past the bound.
+pub(crate) async fn end_start_tasks(
+    tasks: impl IntoIterator<Item = (&'static str, JoinHandle<()>)>,
+    bound: Duration,
+) -> Vec<DaemonStopFailure> {
+    let deadline = tokio::time::Instant::now() + bound;
+    let mut failures = Vec::new();
+    for (task, mut handle) in tasks {
+        match tokio::time::timeout_at(deadline, &mut handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => failures.push(TaskStopFailure { task, error }.into()),
+            Err(_elapsed) => {
+                handle.abort();
+                failures.push(DaemonStopFailure::StartTaskRunning(task));
+            }
+        }
+    }
+    failures
+}
+
+impl DaemonStopReason {
+    /// What the drivers are told: a restart keeps a service that outlives the daemon, while a
+    /// stop and an erase end every service the daemon started.
+    pub(crate) fn driver_intent(self) -> DaemonStopIntent {
+        match self {
+            Self::Stop | Self::Erase => DaemonStopIntent::Stop,
+            Self::Restart => DaemonStopIntent::Restart,
+        }
+    }
+
+    /// Whether the person stopped the daemon.
+    pub(crate) fn is_persons_stop(self) -> bool {
+        matches!(self, Self::Stop)
+    }
+
+    /// The reason once `later` is asked for after `self`: the person's stop replaces a restart,
+    /// and every other later ask keeps the first. Every place an ask lands applies this rule.
+    pub(crate) fn joined(self, later: Self) -> Self {
+        if self == Self::Restart && later.is_persons_stop() {
+            later
+        } else {
+            self
+        }
+    }
+
+    /// Joins the stop `later` asks for to the one `asked` holds, the first ask taken as it is;
+    /// answers whether `asked` changed.
+    pub(crate) fn join_ask(asked: &mut Option<Self>, later: Self) -> bool {
+        let joined = asked.map_or(later, |first| first.joined(later));
+        let is_changed = *asked != Some(joined);
+        *asked = Some(joined);
+        is_changed
+    }
+
+    /// The reason a failed start's release stops for: the reason of a stop asked for over the
+    /// repairing socket, which cut the start short, else a restart.
+    pub(super) fn of_failed_start(error: &DaemonStartError) -> Self {
+        if let DaemonStartError::DatabaseFile(DatabaseFileOpenError::Stopped(reason)) = error {
+            *reason
+        } else {
+            Self::Restart
+        }
+    }
 }
 
 impl DaemonProcess {
@@ -875,6 +865,17 @@ impl DaemonProcess {
     }
 }
 
-mod mcp;
+// Waits on `step` of the stop within `bound`, answering its own output, or the step's failure once
+// the bound runs out, the wait then dropped.
+async fn wait_within<T>(
+    bound: Duration,
+    step: &'static str,
+    wait: impl Future<Output = T>,
+) -> Result<T, DaemonStopFailure> {
+    tokio::time::timeout(bound, wait)
+        .await
+        .map_err(|_elapsed| DaemonStopFailure::StepRunning(step))
+}
+
 #[cfg(test)]
 mod tests;

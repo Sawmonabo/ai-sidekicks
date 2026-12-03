@@ -22,80 +22,13 @@ use crate::engine::tick::turns::tests::harness::{
 use crate::engine::tick::{StepReport, StepReportKind, StepSettlement};
 use crate::engine::waits::PersonWaitAnswer;
 use crate::runs::gate_resolution::tests::gate_answer;
-/// The key of the step of `node_id`, read from its row.
-fn step_key(harness: &Harness, node_id: &str) -> WorkflowStepKey {
-    let (attempt, execution_index): (i64, i64) = harness
-        .rows
-        .query_row(
-            "SELECT attempt, execution_index FROM workflow_steps WHERE node_id = ?1",
-            [node_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .expect("the step's row reads");
-    serde_json::from_value(json!({
-        "workflowRunId": harness.scope.run_id, "nodeId": node_id,
-        "attempt": attempt, "executionIndex": execution_index,
-    }))
-    .expect("the step's key reads")
-}
-
-/// `kind` reported on the step of `node_id` now, as its driver or the deadline clock would.
-async fn report(harness: &Harness, node_id: &str, kind: StepReportKind) {
-    let report = StepReport {
-        step: step_key(harness, node_id),
-        at: WireInstant::now(),
-        kind,
-    };
-    harness
-        .reports
-        .send(report)
-        .await
-        .unwrap_or_else(|_| panic!("the loop takes the report"));
-}
-
-/// The run cap of 60 s passing, reported on the step of `node_id` as the deadline clock would.
-async fn report_run_cap(harness: &Harness, node_id: &str) {
-    let limit_ms = SafeInt::new(60_000).expect("a cap");
-    report(harness, node_id, StepReportKind::RunCapped { limit_ms }).await;
-}
-
-/// The step's completion passing its one item on, as its driver would report it.
-fn completed() -> StepReportKind {
-    StepReportKind::Settled(StepSettlement::Completed {
-        outputs: vec![vec![item(json!({}))]],
-        cost: None,
-        log_lines: Vec::new(),
-        run_variables: BTreeMap::new(),
-    })
-}
-
-/// The stored error of the step of `node_id`, as JSON.
-fn step_error(harness: &Harness, node_id: &str) -> Value {
-    let error_json =
-        step_column(&harness.rows, node_id, "error_json").expect("the step keeps its error");
-    serde_json::from_str(&error_json).expect("a stored error is JSON")
-}
-
-/// The run's status, end and error as its row stores them.
-fn run_row(rows: &Connection) -> (String, Option<String>, Option<String>) {
-    rows.query_row(
-        "SELECT status, finished_at, error_json FROM workflow_runs",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )
-    .expect("the run's row reads")
-}
-
-/// Each run event of the log, as its type and payload, in sequence order.
-fn run_events(harness: &Harness) -> Vec<(String, Value)> {
-    harness
-        .events()
-        .into_iter()
-        .filter(|(_, event_type, _, _)| {
-            event_type.starts_with("workflow.run.") || event_type == "workflow.results.posted"
-        })
-        .map(|(_, event_type, _, payload)| (event_type, payload))
-        .collect()
+/// How the test's approval wait ends.
+#[derive(Clone, Copy, Debug)]
+enum ApprovalWaitEnding {
+    /// A person's cancel of its run.
+    Canceled,
+    /// An approval of its card.
+    Answered,
 }
 
 /// `flow.stopError` ends the run `failed` with its error and `outcome: ended`, in the write
@@ -252,15 +185,6 @@ async fn a_cancel_in_the_turn_the_last_step_settles_leaves_the_run_succeeded() {
     assert_eq!(run_row(&harness.rows).0, "succeeded");
 }
 
-/// How the test's approval wait ends.
-#[derive(Clone, Copy, Debug)]
-enum ApprovalWaitEnding {
-    /// A person's cancel of its run.
-    Canceled,
-    /// An approval of its card.
-    Answered,
-}
-
 /// A cancel of a run waiting on an approval withdraws the wait's card once, after the write that
 /// ends the wait commits, its intent and outcome recorded; an answered approval withdraws none.
 /// Kills: the withdraw not queued in `report_settlement`; the withdraw made before the write; an
@@ -333,4 +257,79 @@ async fn an_approval_wait_ended_unanswered_withdraws_its_card_after_its_write(
             .collect();
         assert_eq!(outcomes, [json!("done")]);
     }
+}
+/// The key of the step of `node_id`, read from its row.
+fn step_key(harness: &Harness, node_id: &str) -> WorkflowStepKey {
+    let (attempt, execution_index): (i64, i64) = harness
+        .rows
+        .query_row(
+            "SELECT attempt, execution_index FROM workflow_steps WHERE node_id = ?1",
+            [node_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("the step's row reads");
+    serde_json::from_value(json!({
+        "workflowRunId": harness.scope.run_id, "nodeId": node_id,
+        "attempt": attempt, "executionIndex": execution_index,
+    }))
+    .expect("the step's key reads")
+}
+
+/// `kind` reported on the step of `node_id` now, as its driver or the deadline clock would.
+async fn report(harness: &Harness, node_id: &str, kind: StepReportKind) {
+    let report = StepReport {
+        step: step_key(harness, node_id),
+        at: WireInstant::now(),
+        kind,
+    };
+    harness
+        .reports
+        .send(report)
+        .await
+        .unwrap_or_else(|_| panic!("the loop takes the report"));
+}
+
+/// The run cap of 60 s passing, reported on the step of `node_id` as the deadline clock would.
+async fn report_run_cap(harness: &Harness, node_id: &str) {
+    let limit_ms = SafeInt::new(60_000).expect("a cap");
+    report(harness, node_id, StepReportKind::RunCapped { limit_ms }).await;
+}
+
+/// The step's completion passing its one item on, as its driver would report it.
+fn completed() -> StepReportKind {
+    StepReportKind::Settled(StepSettlement::Completed {
+        outputs: vec![vec![item(json!({}))]],
+        cost: None,
+        log_lines: Vec::new(),
+        run_variables: BTreeMap::new(),
+    })
+}
+
+/// The stored error of the step of `node_id`, as JSON.
+fn step_error(harness: &Harness, node_id: &str) -> Value {
+    let error_json =
+        step_column(&harness.rows, node_id, "error_json").expect("the step keeps its error");
+    serde_json::from_str(&error_json).expect("a stored error is JSON")
+}
+
+/// The run's status, end and error as its row stores them.
+fn run_row(rows: &Connection) -> (String, Option<String>, Option<String>) {
+    rows.query_row(
+        "SELECT status, finished_at, error_json FROM workflow_runs",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .expect("the run's row reads")
+}
+
+/// Each run event of the log, as its type and payload, in sequence order.
+fn run_events(harness: &Harness) -> Vec<(String, Value)> {
+    harness
+        .events()
+        .into_iter()
+        .filter(|(_, event_type, _, _)| {
+            event_type.starts_with("workflow.run.") || event_type == "workflow.results.posted"
+        })
+        .map(|(_, event_type, _, payload)| (event_type, payload))
+        .collect()
 }

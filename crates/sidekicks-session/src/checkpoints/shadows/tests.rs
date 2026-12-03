@@ -13,29 +13,8 @@ use crate::checkpoints::schema::NotKeptReason;
 use crate::checkpoints::store::shadows::{Shadow, ShadowContent, ShadowId, VolumeFolder};
 
 const SESSION: &str = "01900000-0000-7000-8000-000000000001";
-fn session_id() -> SessionId {
-    SessionId::new(SESSION).expect("a session id")
-}
-
-fn volume_id() -> VolumeId {
-    "volume-one".parse().expect("a volume id")
-}
-
-fn recorded(path: impl AsRef<Path>) -> FilesystemPath {
-    FilesystemPath::new(path.as_ref().to_string_lossy().into_owned()).expect("a test path")
-}
-
 /// The capture's clock in the compare cases, in nanoseconds since the epoch.
 const TAKEN_AT_NANOSECONDS: i128 = 1_700_000_000_000_000_000;
-
-/// The facts every compare case starts from: times ten seconds before the capture.
-fn settled(facts: FileFacts) -> FileFacts {
-    FileFacts {
-        modified: TAKEN_AT_NANOSECONDS - 10_000_000_000,
-        changed: TAKEN_AT_NANOSECONDS - 10_000_000_000,
-        ..facts
-    }
-}
 
 /// Half a second before the capture: within the one-second precision the cases take.
 const RACY: i128 = TAKEN_AT_NANOSECONDS - 500_000_000;
@@ -193,12 +172,6 @@ fn a_coarse_timestamp_collision_requires_byte_evidence_before_saving_a_version()
     );
 }
 
-// The capture's clock a few seconds ahead, past every time the test's writes set, so a file not
-// touched since reads as settled even at the coarsest precision.
-fn capture_clock() -> jiff::Timestamp {
-    jiff::Timestamp::now() + jiff::SignedDuration::from_secs(5)
-}
-
 // Kills a removal that takes whatever path a shadow row holds, and one that knows only the capture
 // folder: a clone path outside the session's capture folder and its volume folders is refused and
 // its file left, and one inside the capture folder or a volume folder is removed.
@@ -253,4 +226,31 @@ fn a_clone_is_removed_only_from_the_session_s_own_folders() {
     );
     assert!(!inside.exists(), "the clone stayed");
     assert!(!on_volume.exists(), "the clone on the volume stayed");
+}
+
+// The capture's clock a few seconds ahead, past every time the test's writes set, so a file not
+// touched since reads as settled even at the coarsest precision.
+fn capture_clock() -> jiff::Timestamp {
+    jiff::Timestamp::now() + jiff::SignedDuration::from_secs(5)
+}
+
+/// The facts every compare case starts from: times ten seconds before the capture.
+fn settled(facts: FileFacts) -> FileFacts {
+    FileFacts {
+        modified: TAKEN_AT_NANOSECONDS - 10_000_000_000,
+        changed: TAKEN_AT_NANOSECONDS - 10_000_000_000,
+        ..facts
+    }
+}
+
+fn session_id() -> SessionId {
+    SessionId::new(SESSION).expect("a session id")
+}
+
+fn volume_id() -> VolumeId {
+    "volume-one".parse().expect("a volume id")
+}
+
+fn recorded(path: impl AsRef<Path>) -> FilesystemPath {
+    FilesystemPath::new(path.as_ref().to_string_lossy().into_owned()).expect("a test path")
 }

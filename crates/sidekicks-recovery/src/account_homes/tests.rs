@@ -18,10 +18,6 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 
 use super::LeftoverMintedHomes;
 
-fn claude() -> ProviderId {
-    ProviderId::new("claude".to_owned()).expect("the Claude Code provider id")
-}
-
 // A start signs out and removes a marked home no row names, keeps one whose sign-out the provider
 // refuses, clears the mark of an account a row names and of one whose home was never made, and
 // leaves a removed account's home with no row, which carries only a removed mark, as it is. Killed
@@ -110,4 +106,8 @@ async fn a_start_removes_only_the_homes_minted_for_accounts_no_row_took() {
         .map(|home| home.account_id)
         .collect();
     assert_eq!(still_marked, vec![refused.account_id().clone()]);
+}
+
+fn claude() -> ProviderId {
+    ProviderId::new("claude".to_owned()).expect("the Claude Code provider id")
 }

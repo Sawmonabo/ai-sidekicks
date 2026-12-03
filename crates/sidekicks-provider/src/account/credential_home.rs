@@ -44,6 +44,10 @@ use crate::driver::contract::account::ProviderAccountLegs;
 use crate::driver::contract::error::DriverError;
 use crate::driver::{ProviderAccountFolders, descriptor_of};
 
+pub mod marks;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_legs;
+
 // The data folder's folder of account homes, one folder per account named by its id.
 const ACCOUNT_HOMES_FOLDER_NAME: &str = "accounts";
 
@@ -55,6 +59,81 @@ pub const ACCOUNT_SIGN_OUT_BOUND: Duration = Duration::from_secs(30);
 /// an absolute path. Its `Debug` names no path, so a log line that prints it carries none.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CredentialHome(PathBuf);
+
+/// Whether a registered account's home is there to run in: missing, present but holding no
+/// sign-in its last observation found, or present and signed in when last observed. Read from the
+/// folder and the stored health alone; no credential file is opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialHomeCondition {
+    /// No folder stands at the home's path.
+    Absent,
+    /// The folder is there, but its last observation found no usable sign-in, or none was made.
+    Husked,
+    /// The folder is there and its last observation found it signed in.
+    SignedIn,
+}
+
+/// Why a credential home could not be reset.
+#[derive(Debug, thiserror::Error)]
+pub enum CredentialHomeResetError {
+    /// The provider's own sign-out could not run or was refused, so the home was left as it was.
+    #[error("the provider's own sign-out did not complete")]
+    SignOut(#[source] DriverError),
+    /// The account could not be read, its home could not be emptied, or its reset not stored.
+    #[error(transparent)]
+    Registry(#[from] ProviderAccountRegistryError),
+}
+
+/// Why [`sign_out_homes`] could not sign an account out.
+#[derive(Debug, thiserror::Error)]
+pub enum HomeSignOutError {
+    /// No registered provider runs the account's sign-out.
+    #[error("no registered provider signs the account out")]
+    NoProvider,
+    /// The provider's own sign-out could not run or was refused.
+    #[error("the provider's own sign-out did not complete")]
+    SignOut(#[source] DriverError),
+    /// The sign-out did not end within its bound.
+    #[error("the provider's own sign-out outlived its bound")]
+    Overran,
+}
+
+/// One account [`sign_out_homes`] signs out: its id, its provider, how it stood on the list and its
+/// home's folders.
+pub struct HomeSignOut {
+    /// The account's id.
+    pub account_id: ProviderAccountId,
+    /// The account's provider.
+    pub provider: ProviderId,
+    /// How the account stood on the list.
+    pub listing: DataEraseAccountListing,
+    /// The account's home's folders, which the sign-out runs in.
+    pub folders: ProviderAccountFolders,
+}
+
+/// An account [`sign_out_homes`] left signed in: its id, its provider, how it stood on the list,
+/// and why.
+#[derive(Debug)]
+pub struct HomeLeftSignedIn {
+    /// The account's id.
+    pub account_id: ProviderAccountId,
+    /// The account's provider.
+    pub provider: ProviderId,
+    /// How the account stood on the list.
+    pub listing: DataEraseAccountListing,
+    /// Why it was not signed out.
+    pub cause: HomeSignOutError,
+}
+
+/// What [`sign_out_every_home`] did: each account it left signed in, with why, and whether a row
+/// named no valid account or provider id, so the account list could not all be read.
+#[derive(Debug)]
+pub struct HomesSignOut {
+    /// Each account left signed in, with why.
+    pub left_signed_in: Vec<HomeLeftSignedIn>,
+    /// Whether a row named no valid account or provider id, so its home was left signed in.
+    pub has_unnamed_home: bool,
+}
 
 impl CredentialHome {
     /// The home's folder.
@@ -72,25 +151,6 @@ impl CredentialHome {
     pub(crate) fn at(path: PathBuf) -> Self {
         Self(path)
     }
-}
-
-impl fmt::Debug for CredentialHome {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("CredentialHome(..)")
-    }
-}
-
-/// Whether a registered account's home is there to run in: missing, present but holding no
-/// sign-in its last observation found, or present and signed in when last observed. Read from the
-/// folder and the stored health alone; no credential file is opened.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CredentialHomeCondition {
-    /// No folder stands at the home's path.
-    Absent,
-    /// The folder is there, but its last observation found no usable sign-in, or none was made.
-    Husked,
-    /// The folder is there and its last observation found it signed in.
-    SignedIn,
 }
 
 /// The condition of `home`, given the account's stored health state, `None` where it was never
@@ -136,38 +196,6 @@ pub(super) fn create_credential_home(
         return Err(error);
     }
     Ok(home)
-}
-
-// Makes what an empty `home` holds before any sign-in: `provider`'s memory link and the folder it
-// keeps the account's sign-in in, readable by its owner alone.
-fn furnish_credential_home(
-    data_folder: &Path,
-    provider: &ProviderId,
-    home: &CredentialHome,
-) -> io::Result<()> {
-    link_agent_memory(data_folder, provider, home)?;
-    create_missing_private_folders(&credential_home_folders(provider, home).credential_store_folder)
-}
-
-// Links the folder `provider` keeps its agents' memory in under `home` to the daemon's own
-// agent-memory folder in `data_folder`, made where it is missing; a provider that keeps none in
-// its home gets no link.
-fn link_agent_memory(
-    data_folder: &Path,
-    provider: &ProviderId,
-    home: &CredentialHome,
-) -> io::Result<()> {
-    let Some(components) = descriptor_of(provider.as_str())
-        .and_then(|descriptor| descriptor.account_home_memory_folder)
-    else {
-        return Ok(());
-    };
-    let shared = agent_memory_folder(data_folder);
-    create_missing_private_folders(&shared)?;
-    let link = components
-        .iter()
-        .fold(home.path().to_path_buf(), |path, part| path.join(part));
-    make_folder_link(&shared, &link)
 }
 
 /// Signs `home` out through its provider's legs among `legs`, where they are given and the home
@@ -229,17 +257,6 @@ pub async fn remove_unadmitted_home<S: BuildHasher>(
     }
 }
 
-/// Why a credential home could not be reset.
-#[derive(Debug, thiserror::Error)]
-pub enum CredentialHomeResetError {
-    /// The provider's own sign-out could not run or was refused, so the home was left as it was.
-    #[error("the provider's own sign-out did not complete")]
-    SignOut(#[source] DriverError),
-    /// The account could not be read, its home could not be emptied, or its reset not stored.
-    #[error(transparent)]
-    Registry(#[from] ProviderAccountRegistryError),
-}
-
 /// Resets `account_id`'s home under its hold on `home_lock`, so no other act runs there meanwhile:
 /// the provider's own sign-out through `legs`, run in `folders`, then every entry of the home
 /// removed and its memory link made again, the folder itself kept, then the reset stored as the
@@ -286,58 +303,6 @@ pub async fn reset_credential_home(
         .await?)
 }
 
-impl From<CredentialHomeResetError> for HandlerError {
-    /// A refused or failed sign-out answers as the driver's error, and a registry failure as the
-    /// registry answers it.
-    fn from(error: CredentialHomeResetError) -> Self {
-        match error {
-            CredentialHomeResetError::SignOut(failure) => failure.into(),
-            CredentialHomeResetError::Registry(failure) => failure.into(),
-        }
-    }
-}
-
-/// Why [`sign_out_homes`] could not sign an account out.
-#[derive(Debug, thiserror::Error)]
-pub enum HomeSignOutError {
-    /// No registered provider runs the account's sign-out.
-    #[error("no registered provider signs the account out")]
-    NoProvider,
-    /// The provider's own sign-out could not run or was refused.
-    #[error("the provider's own sign-out did not complete")]
-    SignOut(#[source] DriverError),
-    /// The sign-out did not end within its bound.
-    #[error("the provider's own sign-out outlived its bound")]
-    Overran,
-}
-
-/// One account [`sign_out_homes`] signs out: its id, its provider, how it stood on the list and its
-/// home's folders.
-pub struct HomeSignOut {
-    /// The account's id.
-    pub account_id: ProviderAccountId,
-    /// The account's provider.
-    pub provider: ProviderId,
-    /// How the account stood on the list.
-    pub listing: DataEraseAccountListing,
-    /// The account's home's folders, which the sign-out runs in.
-    pub folders: ProviderAccountFolders,
-}
-
-/// An account [`sign_out_homes`] left signed in: its id, its provider, how it stood on the list,
-/// and why.
-#[derive(Debug)]
-pub struct HomeLeftSignedIn {
-    /// The account's id.
-    pub account_id: ProviderAccountId,
-    /// The account's provider.
-    pub provider: ProviderId,
-    /// How the account stood on the list.
-    pub listing: DataEraseAccountListing,
-    /// Why it was not signed out.
-    pub cause: HomeSignOutError,
-}
-
 /// Signs every account of `accounts` out in its home through the provider's own sign-out that
 /// `sign_out` starts for its provider, all at once and each within `bound`. Answers each account
 /// left signed in, with why: [`HomeSignOutError::NoProvider`] where `sign_out` answers `None`.
@@ -378,16 +343,6 @@ pub async fn sign_out_homes<'legs>(
         .into_iter()
         .flatten()
         .collect()
-}
-
-/// What [`sign_out_every_home`] did: each account it left signed in, with why, and whether a row
-/// named no valid account or provider id, so the account list could not all be read.
-#[derive(Debug)]
-pub struct HomesSignOut {
-    /// Each account left signed in, with why.
-    pub left_signed_in: Vec<HomeLeftSignedIn>,
-    /// Whether a row named no valid account or provider id, so its home was left signed in.
-    pub has_unnamed_home: bool,
 }
 
 /// Signs every home `Erase all data` deletes out through its provider's legs among `legs`, as
@@ -434,8 +389,54 @@ pub async fn sign_out_every_home<S: BuildHasher>(
     })
 }
 
-pub mod marks;
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_legs;
+impl From<CredentialHomeResetError> for HandlerError {
+    /// A refused or failed sign-out answers as the driver's error, and a registry failure as the
+    /// registry answers it.
+    fn from(error: CredentialHomeResetError) -> Self {
+        match error {
+            CredentialHomeResetError::SignOut(failure) => failure.into(),
+            CredentialHomeResetError::Registry(failure) => failure.into(),
+        }
+    }
+}
+
+impl fmt::Debug for CredentialHome {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CredentialHome(..)")
+    }
+}
+
+// Makes what an empty `home` holds before any sign-in: `provider`'s memory link and the folder it
+// keeps the account's sign-in in, readable by its owner alone.
+fn furnish_credential_home(
+    data_folder: &Path,
+    provider: &ProviderId,
+    home: &CredentialHome,
+) -> io::Result<()> {
+    link_agent_memory(data_folder, provider, home)?;
+    create_missing_private_folders(&credential_home_folders(provider, home).credential_store_folder)
+}
+
+// Links the folder `provider` keeps its agents' memory in under `home` to the daemon's own
+// agent-memory folder in `data_folder`, made where it is missing; a provider that keeps none in
+// its home gets no link.
+fn link_agent_memory(
+    data_folder: &Path,
+    provider: &ProviderId,
+    home: &CredentialHome,
+) -> io::Result<()> {
+    let Some(components) = descriptor_of(provider.as_str())
+        .and_then(|descriptor| descriptor.account_home_memory_folder)
+    else {
+        return Ok(());
+    };
+    let shared = agent_memory_folder(data_folder);
+    create_missing_private_folders(&shared)?;
+    let link = components
+        .iter()
+        .fold(home.path().to_path_buf(), |path, part| path.join(part));
+    make_folder_link(&shared, &link)
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

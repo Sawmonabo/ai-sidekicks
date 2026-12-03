@@ -58,14 +58,17 @@ use crate::driver::contract::account::{
 };
 use crate::driver::contract::error::DriverError;
 
+mod arm;
+mod attempt;
+
+// The random bytes of a minted attempt id, written as hexadecimal.
+const ATTEMPT_ID_BYTES: usize = 16;
+
 /// One sign-in attempt's daemon-minted id.
 type AttemptId = FreeFormText<PROVIDER_SIGN_IN_ATTEMPT_ID_MAX_LEN>;
 
 /// The text a failed attempt's notification carries for the person.
 type FailureReason = FreeFormText<PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN>;
-
-// The random bytes of a minted attempt id, written as hexadecimal.
-const ATTEMPT_ID_BYTES: usize = 16;
 
 /// Where a sign-in was started, which bounds the arm it may run on: a browser on another device
 /// cannot reach a provider's callback on this machine.
@@ -99,36 +102,11 @@ pub trait SignedInAccountWatcher: Send + Sync {
 #[derive(Default)]
 pub struct AccountsInFlight(Mutex<HashSet<ProviderAccountId>>);
 
-impl AccountsInFlight {
-    /// Whether `account_id` has a sign-in, a switch onto it or its home's reset in flight.
-    pub fn is_in_flight(&self, account_id: &ProviderAccountId) -> bool {
-        lock(&self.0).contains(account_id)
-    }
-
-    /// Puts `account_id` in flight until the answered guard is dropped; `None` where it is in
-    /// flight already, by a sign-in, a switch onto it or its home's reset.
-    pub fn begin(self: &Arc<Self>, account_id: ProviderAccountId) -> Option<InFlightGuard> {
-        if !lock(&self.0).insert(account_id.clone()) {
-            return None;
-        }
-        Some(InFlightGuard {
-            accounts: Arc::clone(self),
-            account_id,
-        })
-    }
-}
-
 /// One account's place in [`AccountsInFlight`], held by the act that began it and let go when
 /// dropped.
 pub struct InFlightGuard {
     accounts: Arc<AccountsInFlight>,
     account_id: ProviderAccountId,
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        lock(&self.accounts.0).remove(&self.account_id);
-    }
 }
 
 /// Why a sign-in start, a code submit or a cancel failed; a failed start leaves no attempt, no
@@ -172,59 +150,63 @@ pub enum ProviderSignInError {
     StartEnded,
 }
 
-impl From<ProviderSignInError> for HandlerError {
-    /// An open attempt in the way refuses `provider.account.signInInFlight` with details naming
-    /// it and its account, and a switch or a reset in flight refuses it with none; a provider
-    /// with no legs, the browser arm from another device and an account with a pasted key or token
-    /// refuse `provider.account.signInUnsupported`; the registry's and the driver's
-    /// failures answer as their own conversions say, and a failed mint is the daemon's.
-    fn from(error: ProviderSignInError) -> Self {
-        match error {
-            ProviderSignInError::InFlight => Self::Refused(DomainError::new(
-                "A sign-in, a switch or a reset is already in flight for the provider account",
-                RefusalCode::ProviderAccountSignInInFlight,
-            )),
-            ProviderSignInError::AttemptOpen {
-                account_id,
-                attempt_id,
-            } => Self::Refused(
-                DomainError::new(
-                    "Another sign-in is open for the provider account or on this machine",
-                    RefusalCode::ProviderAccountSignInInFlight,
-                )
-                .with_detail(ProviderAccountSignInInFlightDetails {
-                    account_id,
-                    attempt_id,
-                }),
-            ),
-            ProviderSignInError::Unsupported => Self::Refused(DomainError::new(
-                "The provider's sign-in cannot be brokered",
-                RefusalCode::ProviderAccountSignInUnsupported,
-            )),
-            ProviderSignInError::PastedCredential => Self::Refused(DomainError::new(
-                "This account uses a pasted key or token; paste a new one to replace it",
-                RefusalCode::ProviderAccountSignInUnsupported,
-            )),
-            ProviderSignInError::BrowserFromAnotherDevice => Self::Refused(DomainError::new(
-                "A browser sign-in cannot be finished from another device; sign in with a device \
-                 code instead",
-                RefusalCode::ProviderAccountSignInUnsupported,
-            )),
-            ProviderSignInError::Registry(error) => error.into(),
-            ProviderSignInError::Driver(error) => error.into(),
-            error @ (ProviderSignInError::Mint(_) | ProviderSignInError::StartEnded) => {
-                Self::Internal(Box::new(error))
-            }
-        }
-    }
-}
-
 /// The sign-in broker over the registry and each provider's sign-in legs. Its attempts live in
 /// memory and run on its own tracked tasks on the current tokio runtime, so it must run inside
 /// one, and the daemon's stop ends them through [`Self::stop`].
 pub struct ProviderSignInBroker {
     attempt: AttemptServices,
     legs: HashMap<ProviderId, Arc<dyn ProviderSignInLegs>>,
+}
+
+/// What an attempt reaches beyond its own flow: the registry, each provider's account legs that
+/// sign a new account's home out, the notification publisher, the watcher of a signed-in account,
+/// the lock on account homes, the accounts in flight, the broker's live attempts, the tasks they
+/// run on and the broker's stop.
+#[derive(Clone)]
+struct AttemptServices {
+    registry: Arc<ProviderAccountRegistry>,
+    account_legs: Arc<HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>>,
+    publisher: Arc<dyn ProviderAccountNotificationPublisher>,
+    watcher: Arc<dyn SignedInAccountWatcher>,
+    home_lock: Arc<AccountHomeLock>,
+    accounts_in_flight: Arc<AccountsInFlight>,
+    attempts: Arc<Mutex<LiveAttempts>>,
+    tasks: TaskTracker,
+    stopping: CancellationToken,
+}
+
+/// The attempts in flight, by id.
+#[derive(Default)]
+struct LiveAttempts {
+    attempts: HashMap<AttemptId, LiveAttempt>,
+}
+
+/// One attempt in flight, listed from its reservation until it settles: the account it signs in,
+/// its provider, whether it holds what the machine has only one of, and how far it has come.
+struct LiveAttempt {
+    account_id: ProviderAccountId,
+    provider: ProviderId,
+    is_one_per_machine: bool,
+    stage: AttemptStage,
+}
+
+/// How far a listed attempt has come.
+enum AttemptStage {
+    /// Its flow is starting; a cancel asked meanwhile is sent once it has started.
+    Starting {
+        /// Whether a cancel was asked before the flow started.
+        is_cancel_asked: bool,
+    },
+    /// Its flow runs, taking a pasted code or a cancel through its input.
+    Open {
+        /// The flow's input.
+        input: Arc<dyn ProviderSignInInput>,
+        /// Whether the flow waits for a pasted code.
+        is_waiting_for_code: bool,
+    },
+    /// Its flow has ended and its status read is being stored; a start on its account still meets
+    /// it by name, and nothing else reaches it.
+    Settling,
 }
 
 impl ProviderSignInBroker {
@@ -432,21 +414,76 @@ impl ProviderSignInBroker {
     }
 }
 
-/// What an attempt reaches beyond its own flow: the registry, each provider's account legs that
-/// sign a new account's home out, the notification publisher, the watcher of a signed-in account,
-/// the lock on account homes, the accounts in flight, the broker's live attempts, the tasks they
-/// run on and the broker's stop.
-#[derive(Clone)]
-struct AttemptServices {
-    registry: Arc<ProviderAccountRegistry>,
-    account_legs: Arc<HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>>,
-    publisher: Arc<dyn ProviderAccountNotificationPublisher>,
-    watcher: Arc<dyn SignedInAccountWatcher>,
-    home_lock: Arc<AccountHomeLock>,
-    accounts_in_flight: Arc<AccountsInFlight>,
-    attempts: Arc<Mutex<LiveAttempts>>,
-    tasks: TaskTracker,
-    stopping: CancellationToken,
+impl AccountsInFlight {
+    /// Whether `account_id` has a sign-in, a switch onto it or its home's reset in flight.
+    pub fn is_in_flight(&self, account_id: &ProviderAccountId) -> bool {
+        lock(&self.0).contains(account_id)
+    }
+
+    /// Puts `account_id` in flight until the answered guard is dropped; `None` where it is in
+    /// flight already, by a sign-in, a switch onto it or its home's reset.
+    pub fn begin(self: &Arc<Self>, account_id: ProviderAccountId) -> Option<InFlightGuard> {
+        if !lock(&self.0).insert(account_id.clone()) {
+            return None;
+        }
+        Some(InFlightGuard {
+            accounts: Arc::clone(self),
+            account_id,
+        })
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        lock(&self.accounts.0).remove(&self.account_id);
+    }
+}
+
+impl From<ProviderSignInError> for HandlerError {
+    /// An open attempt in the way refuses `provider.account.signInInFlight` with details naming
+    /// it and its account, and a switch or a reset in flight refuses it with none; a provider
+    /// with no legs, the browser arm from another device and an account with a pasted key or token
+    /// refuse `provider.account.signInUnsupported`; the registry's and the driver's
+    /// failures answer as their own conversions say, and a failed mint is the daemon's.
+    fn from(error: ProviderSignInError) -> Self {
+        match error {
+            ProviderSignInError::InFlight => Self::Refused(DomainError::new(
+                "A sign-in, a switch or a reset is already in flight for the provider account",
+                RefusalCode::ProviderAccountSignInInFlight,
+            )),
+            ProviderSignInError::AttemptOpen {
+                account_id,
+                attempt_id,
+            } => Self::Refused(
+                DomainError::new(
+                    "Another sign-in is open for the provider account or on this machine",
+                    RefusalCode::ProviderAccountSignInInFlight,
+                )
+                .with_detail(ProviderAccountSignInInFlightDetails {
+                    account_id,
+                    attempt_id,
+                }),
+            ),
+            ProviderSignInError::Unsupported => Self::Refused(DomainError::new(
+                "The provider's sign-in cannot be brokered",
+                RefusalCode::ProviderAccountSignInUnsupported,
+            )),
+            ProviderSignInError::PastedCredential => Self::Refused(DomainError::new(
+                "This account uses a pasted key or token; paste a new one to replace it",
+                RefusalCode::ProviderAccountSignInUnsupported,
+            )),
+            ProviderSignInError::BrowserFromAnotherDevice => Self::Refused(DomainError::new(
+                "A browser sign-in cannot be finished from another device; sign in with a device \
+                 code instead",
+                RefusalCode::ProviderAccountSignInUnsupported,
+            )),
+            ProviderSignInError::Registry(error) => error.into(),
+            ProviderSignInError::Driver(error) => error.into(),
+            error @ (ProviderSignInError::Mint(_) | ProviderSignInError::StartEnded) => {
+                Self::Internal(Box::new(error))
+            }
+        }
+    }
 }
 
 impl AttemptServices {
@@ -509,12 +546,6 @@ impl AttemptServices {
     }
 }
 
-/// The attempts in flight, by id.
-#[derive(Default)]
-struct LiveAttempts {
-    attempts: HashMap<AttemptId, LiveAttempt>,
-}
-
 impl LiveAttempts {
     // The open attempt a new start on `account_id` meets, as the refusal naming it: the
     // account's own, else, for a start that holds what the machine has only one of, the
@@ -556,34 +587,6 @@ fn attempt_open((attempt_id, attempt): (&AttemptId, &LiveAttempt)) -> ProviderSi
     }
 }
 
-/// One attempt in flight, listed from its reservation until it settles: the account it signs in,
-/// its provider, whether it holds what the machine has only one of, and how far it has come.
-struct LiveAttempt {
-    account_id: ProviderAccountId,
-    provider: ProviderId,
-    is_one_per_machine: bool,
-    stage: AttemptStage,
-}
-
-/// How far a listed attempt has come.
-enum AttemptStage {
-    /// Its flow is starting; a cancel asked meanwhile is sent once it has started.
-    Starting {
-        /// Whether a cancel was asked before the flow started.
-        is_cancel_asked: bool,
-    },
-    /// Its flow runs, taking a pasted code or a cancel through its input.
-    Open {
-        /// The flow's input.
-        input: Arc<dyn ProviderSignInInput>,
-        /// Whether the flow waits for a pasted code.
-        is_waiting_for_code: bool,
-    },
-    /// Its flow has ended and its status read is being stored; a start on its account still meets
-    /// it by name, and nothing else reaches it.
-    Settling,
-}
-
 fn mint_attempt_id() -> Result<AttemptId, ProviderSignInError> {
     let id = random_hex(ATTEMPT_ID_BYTES).map_err(ProviderSignInError::Mint)?;
     Ok(AttemptId::new(id).expect("a hexadecimal id of a fixed length is an attempt id"))
@@ -593,7 +596,5 @@ fn failure_reason_text(reason: &'static str) -> FailureReason {
     FailureReason::new(reason.to_owned()).expect("a fixed failure reason is within its cap")
 }
 
-mod arm;
-mod attempt;
 #[cfg(test)]
 pub(crate) mod tests;

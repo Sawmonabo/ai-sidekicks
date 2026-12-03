@@ -61,6 +61,30 @@ struct OpenSubscription {
     lane_closed: CancellationToken,
 }
 
+/// One frame of a subscription's lane.
+pub enum SubscriptionFrame {
+    /// One value, which the gateway sends as `$/subscription/notify` under the subscription's id.
+    Notify(EncodedValue),
+    /// The daemon's end of the stream, sent as `$/subscription/end`; nothing follows it.
+    End(SubscriptionEndParams),
+}
+
+/// One open subscription, which the gateway drives only once the acknowledgment's END chunk is
+/// written. Dropping it takes it out of the table, then drops its feed, then signals its lane
+/// closed to a cancel waiting on it.
+pub struct Subscription {
+    subscriptions: Arc<Subscriptions>,
+    /// The subscribe method's wire name, which the subscription's log lines carry.
+    method: &'static str,
+    id: SubscriptionId,
+    cancellation: CancellationToken,
+    /// Set once the subscription ended, so no frame follows its end.
+    has_ended: bool,
+    feed: Box<dyn EncodedFeed>,
+    /// Signals the lane closed when the subscription drops, after its feed.
+    _lane_closed: DropGuard,
+}
+
 impl SubscriptionTable {
     /// Takes `subscription_id` out of both maps, dropping its connection's set once empty.
     fn remove(&mut self, subscription_id: &SubscriptionId) {
@@ -227,30 +251,6 @@ pub fn subscription_limit_reached() -> DomainError {
         RefusalCode::ConnectionSubscriptionLimitReached,
     )
     .with_detail(json!({ "limit": MAX_OPEN_LANES }))
-}
-
-/// One frame of a subscription's lane.
-pub enum SubscriptionFrame {
-    /// One value, which the gateway sends as `$/subscription/notify` under the subscription's id.
-    Notify(EncodedValue),
-    /// The daemon's end of the stream, sent as `$/subscription/end`; nothing follows it.
-    End(SubscriptionEndParams),
-}
-
-/// One open subscription, which the gateway drives only once the acknowledgment's END chunk is
-/// written. Dropping it takes it out of the table, then drops its feed, then signals its lane
-/// closed to a cancel waiting on it.
-pub struct Subscription {
-    subscriptions: Arc<Subscriptions>,
-    /// The subscribe method's wire name, which the subscription's log lines carry.
-    method: &'static str,
-    id: SubscriptionId,
-    cancellation: CancellationToken,
-    /// Set once the subscription ended, so no frame follows its end.
-    has_ended: bool,
-    feed: Box<dyn EncodedFeed>,
-    /// Signals the lane closed when the subscription drops, after its feed.
-    _lane_closed: DropGuard,
 }
 
 impl Subscription {

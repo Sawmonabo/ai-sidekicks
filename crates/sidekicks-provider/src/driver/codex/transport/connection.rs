@@ -2,10 +2,6 @@
 //! under a deadline, the requests the service sends answered or held for the person, notifications
 //! handed up, and a close that leaves no request waiting.
 
-mod asks;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) mod scripted_service;
-
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -42,6 +38,10 @@ use crate::driver::codex::transport::socket::{
 use crate::inbound_json::decode_inbound_json;
 use crate::port::raw_provider_messages::{RawProviderMessages, record_raw_provider_message};
 
+mod asks;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod scripted_service;
+
 /// How long a request waits for its answer before it fails with `CodexError::Unanswered`.
 pub(crate) const CODEX_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -64,37 +64,6 @@ pub(crate) struct CodexForgottenRequest {
     pub(crate) thread_id: Option<String>,
 }
 
-/// Where one connection hands what the service sends it that is no answer to the daemon's own
-/// requests. The connection routes nothing by conversation: every frame goes up.
-pub(crate) trait CodexConnectionEvents: Send + Sync {
-    /// A notification, with its params as sent (`null` when it sent none). Called on the
-    /// connection's reader, in arrival order.
-    fn notification(&self, method: &str, params: Box<RawValue>);
-
-    /// The socket closed without the daemon closing it: the connection dropped or the service
-    /// ended. `reason` says how, in words.
-    fn dropped(&self, reason: &str);
-
-    /// The connection closed holding asks for the person. Nothing can answer them on it now; Codex
-    /// keeps each and sends it again, under the same id, on the connection that next resumes its
-    /// conversation.
-    fn held_requests_dropped(&self, dropped: Vec<CodexForgottenRequest>);
-
-    /// The service answered a request that it drains toward its exit, in `message`, its own words:
-    /// it takes no new work, while its running turns, reads and interrupts go on until it closes
-    /// the connection. Called once per such answer, off the reader.
-    fn service_draining(&self, message: &str);
-
-    /// A request on the still open connection went unanswered past its deadline, `silent_for`
-    /// after the send of the oldest request still unanswered or the service's last frame,
-    /// whichever came later. Called once until the service next sends anything, which
-    /// [`Self::answered_after_timeout`] reports.
-    fn request_timed_out(&self, silent_for: Duration);
-
-    /// The service sent something after a request went unanswered. Called on the reader.
-    fn answered_after_timeout(&self);
-}
-
 /// What one connection hands up: notifications and its close to `events`, routed asks to
 /// `responder`, token refreshes to `token_refresher`, and every message the service sends, before
 /// it is read, to `raw_messages`. With no responder, every routed ask answers its own refusal;
@@ -109,83 +78,6 @@ pub(crate) struct CodexConnectionHandlers {
     pub(crate) token_refresher: Option<Arc<dyn CodexTokenRefresher>>,
     /// Where every message the service sends is recorded word for word, while it is recording.
     pub(crate) raw_messages: Arc<PortRegistration<Arc<dyn RawProviderMessages>>>,
-}
-
-/// The sending half of the socket a connection writes to.
-trait ServiceMessageWriter: Send {
-    /// The largest message the service takes, in UTF-8 bytes.
-    fn sent_message_byte_limit(&self) -> usize;
-
-    /// Sends `text`, the encoded message of `method`; refused unsent past the limit.
-    fn send_text<'call>(
-        &'call mut self,
-        method: &'call str,
-        text: String,
-    ) -> BoxFuture<'call, Result<(), CodexError>>;
-
-    /// Closes the socket with the closing handshake.
-    fn close(self: Box<Self>) -> BoxFuture<'static, Result<(), CodexError>>;
-}
-
-/// The receiving half of the socket a connection reads from.
-trait ServiceMessageReader: Send {
-    /// The next message or the close.
-    fn receive(&mut self) -> BoxFuture<'_, Result<CodexSocketEvent, CodexError>>;
-}
-
-impl ServiceMessageWriter for CodexServiceSocketSender {
-    fn sent_message_byte_limit(&self) -> usize {
-        CodexServiceSocketSender::sent_message_byte_limit(self)
-    }
-
-    fn send_text<'call>(
-        &'call mut self,
-        method: &'call str,
-        text: String,
-    ) -> BoxFuture<'call, Result<(), CodexError>> {
-        Box::pin(CodexServiceSocketSender::send_text(self, method, text))
-    }
-
-    fn close(self: Box<Self>) -> BoxFuture<'static, Result<(), CodexError>> {
-        Box::pin(CodexServiceSocketSender::close(*self))
-    }
-}
-
-impl ServiceMessageReader for CodexServiceSocketReceiver {
-    fn receive(&mut self) -> BoxFuture<'_, Result<CodexSocketEvent, CodexError>> {
-        Box::pin(CodexServiceSocketReceiver::receive(self))
-    }
-}
-
-/// Starts a connection on a service's open socket halves and runs the `initialize` handshake
-/// under `client_name`, answering the connection and the handshake's reply, which carries the
-/// service's version. Fails as a request does when the handshake fails or outlives
-/// `handshake_timeout`; the connection is let go of then, which closes the socket.
-pub(crate) async fn open_codex_connection(
-    sender: CodexServiceSocketSender,
-    receiver: CodexServiceSocketReceiver,
-    handlers: CodexConnectionHandlers,
-    client_name: &str,
-    handshake_timeout: Duration,
-) -> Result<(CodexAppServerConnection, Box<RawValue>), CodexError> {
-    let connection =
-        CodexAppServerConnection::start(Box::new(sender), Box::new(receiver), handlers);
-    // On because `thread/settings/update`, `thread/backgroundTerminals/*`, the thread's
-    // `permissions` member and `thread/turns/list` answer only then. One service has one opt-out
-    // list, so it is every notification no conversation on it reads.
-    let initialize = json!({
-        "clientInfo": { "name": client_name, "title": APP_DISPLAY_NAME, "version": "1" },
-        "capabilities": {
-            "experimentalApi": true,
-            "requestAttestation": false,
-            "optOutNotificationMethods": CODEX_OPT_OUT_NOTIFICATION_METHODS.as_slice(),
-        },
-    });
-    let reply = connection
-        .request_within("initialize", &initialize, handshake_timeout)
-        .await?;
-    connection.notify_initialized().await;
-    Ok((connection, reply))
 }
 
 /// One WebSocket connection to a Codex service. The pending requests and held asks sit behind a
@@ -282,6 +174,96 @@ struct OutboundRequest<'message, Params> {
     params: &'message Params,
 }
 
+/// A request's place among the pending ones, given up when the request ends however it ends.
+struct PendingRequestSlot<'connection> {
+    shared: &'connection ConnectionShared,
+    request_id: u64,
+}
+
+/// Where one connection hands what the service sends it that is no answer to the daemon's own
+/// requests. The connection routes nothing by conversation: every frame goes up.
+pub(crate) trait CodexConnectionEvents: Send + Sync {
+    /// A notification, with its params as sent (`null` when it sent none). Called on the
+    /// connection's reader, in arrival order.
+    fn notification(&self, method: &str, params: Box<RawValue>);
+
+    /// The socket closed without the daemon closing it: the connection dropped or the service
+    /// ended. `reason` says how, in words.
+    fn dropped(&self, reason: &str);
+
+    /// The connection closed holding asks for the person. Nothing can answer them on it now; Codex
+    /// keeps each and sends it again, under the same id, on the connection that next resumes its
+    /// conversation.
+    fn held_requests_dropped(&self, dropped: Vec<CodexForgottenRequest>);
+
+    /// The service answered a request that it drains toward its exit, in `message`, its own words:
+    /// it takes no new work, while its running turns, reads and interrupts go on until it closes
+    /// the connection. Called once per such answer, off the reader.
+    fn service_draining(&self, message: &str);
+
+    /// A request on the still open connection went unanswered past its deadline, `silent_for`
+    /// after the send of the oldest request still unanswered or the service's last frame,
+    /// whichever came later. Called once until the service next sends anything, which
+    /// [`Self::answered_after_timeout`] reports.
+    fn request_timed_out(&self, silent_for: Duration);
+
+    /// The service sent something after a request went unanswered. Called on the reader.
+    fn answered_after_timeout(&self);
+}
+
+/// The sending half of the socket a connection writes to.
+trait ServiceMessageWriter: Send {
+    /// The largest message the service takes, in UTF-8 bytes.
+    fn sent_message_byte_limit(&self) -> usize;
+
+    /// Sends `text`, the encoded message of `method`; refused unsent past the limit.
+    fn send_text<'call>(
+        &'call mut self,
+        method: &'call str,
+        text: String,
+    ) -> BoxFuture<'call, Result<(), CodexError>>;
+
+    /// Closes the socket with the closing handshake.
+    fn close(self: Box<Self>) -> BoxFuture<'static, Result<(), CodexError>>;
+}
+
+/// The receiving half of the socket a connection reads from.
+trait ServiceMessageReader: Send {
+    /// The next message or the close.
+    fn receive(&mut self) -> BoxFuture<'_, Result<CodexSocketEvent, CodexError>>;
+}
+
+/// Starts a connection on a service's open socket halves and runs the `initialize` handshake
+/// under `client_name`, answering the connection and the handshake's reply, which carries the
+/// service's version. Fails as a request does when the handshake fails or outlives
+/// `handshake_timeout`; the connection is let go of then, which closes the socket.
+pub(crate) async fn open_codex_connection(
+    sender: CodexServiceSocketSender,
+    receiver: CodexServiceSocketReceiver,
+    handlers: CodexConnectionHandlers,
+    client_name: &str,
+    handshake_timeout: Duration,
+) -> Result<(CodexAppServerConnection, Box<RawValue>), CodexError> {
+    let connection =
+        CodexAppServerConnection::start(Box::new(sender), Box::new(receiver), handlers);
+    // On because `thread/settings/update`, `thread/backgroundTerminals/*`, the thread's
+    // `permissions` member and `thread/turns/list` answer only then. One service has one opt-out
+    // list, so it is every notification no conversation on it reads.
+    let initialize = json!({
+        "clientInfo": { "name": client_name, "title": APP_DISPLAY_NAME, "version": "1" },
+        "capabilities": {
+            "experimentalApi": true,
+            "requestAttestation": false,
+            "optOutNotificationMethods": CODEX_OPT_OUT_NOTIFICATION_METHODS.as_slice(),
+        },
+    });
+    let reply = connection
+        .request_within("initialize", &initialize, handshake_timeout)
+        .await?;
+    connection.notify_initialized().await;
+    Ok((connection, reply))
+}
+
 impl CodexAppServerConnection {
     // Starts the reader on `reader` and answers the connection that writes to `writer`.
     fn start(
@@ -371,6 +353,23 @@ impl CodexAppServerConnection {
             .await
     }
 
+    /// Whether the connection has closed, by either end.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.shared.lock_state().close_reason.is_some()
+    }
+
+    /// Closes the socket, failing every request in flight and letting go of every held ask;
+    /// closing again does nothing. Fails with `CodexError::Transport` when the closing handshake
+    /// could not be sent; the connection is closed either way.
+    pub(crate) async fn close(&self) -> Result<(), CodexError> {
+        self.shared.mark_closed("the daemon closed the connection");
+        let writer = self.shared.writer.lock().await.take();
+        match writer {
+            Some(writer) => writer.close().await,
+            None => Ok(()),
+        }
+    }
+
     async fn request_hooked<Params: Serialize + Sync>(
         &self,
         method: &str,
@@ -435,23 +434,6 @@ impl CodexAppServerConnection {
         outcome
     }
 
-    /// Whether the connection has closed, by either end.
-    pub(crate) fn is_closed(&self) -> bool {
-        self.shared.lock_state().close_reason.is_some()
-    }
-
-    /// Closes the socket, failing every request in flight and letting go of every held ask;
-    /// closing again does nothing. Fails with `CodexError::Transport` when the closing handshake
-    /// could not be sent; the connection is closed either way.
-    pub(crate) async fn close(&self) -> Result<(), CodexError> {
-        self.shared.mark_closed("the daemon closed the connection");
-        let writer = self.shared.writer.lock().await.take();
-        match writer {
-            Some(writer) => writer.close().await,
-            None => Ok(()),
-        }
-    }
-
     // Sends `initialized`; a failure is reported, not returned, since the handshake answered and
     // the next request's failure is the one a caller acts on.
     async fn notify_initialized(&self) {
@@ -467,19 +449,23 @@ impl CodexAppServerConnection {
     }
 }
 
-impl Drop for CodexAppServerConnection {
-    fn drop(&mut self) {
-        // Held asks are withdrawn as on a close; the reader's end drops the socket's halves.
-        self.shared
-            .mark_closed("the daemon let go of the connection");
-        self.reader.abort();
+/// Reads `json`, text the service sent, into `Shape` when it is a JSON object, and `None`
+/// otherwise: serde would read an array into a struct by position, so anything but an object, or
+/// an object whose members do not read as `Shape` names them, is none.
+pub(crate) fn read_codex_object<Shape: DeserializeOwned>(json: &str) -> Option<Shape> {
+    let text = decode_inbound_json(json.as_bytes());
+    if !is_json_object_text(&text) {
+        return None;
     }
+    serde_json::from_str(&text).ok()
 }
 
-/// A request's place among the pending ones, given up when the request ends however it ends.
-struct PendingRequestSlot<'connection> {
-    shared: &'connection ConnectionShared,
-    request_id: u64,
+/// Reads `member`, a raw member the service sent, as text: `None` where it is not a string or is
+/// blank.
+pub(crate) fn read_codex_given_text(member: &RawValue) -> Option<String> {
+    serde_json::from_str::<String>(member.get())
+        .ok()
+        .filter(|text| !text.trim().is_empty())
 }
 
 impl PendingRequestSlot<'_> {
@@ -725,23 +711,37 @@ impl ConnectionShared {
     }
 }
 
-/// Reads `json`, text the service sent, into `Shape` when it is a JSON object, and `None`
-/// otherwise: serde would read an array into a struct by position, so anything but an object, or
-/// an object whose members do not read as `Shape` names them, is none.
-pub(crate) fn read_codex_object<Shape: DeserializeOwned>(json: &str) -> Option<Shape> {
-    let text = decode_inbound_json(json.as_bytes());
-    if !is_json_object_text(&text) {
-        return None;
+impl Drop for CodexAppServerConnection {
+    fn drop(&mut self) {
+        // Held asks are withdrawn as on a close; the reader's end drops the socket's halves.
+        self.shared
+            .mark_closed("the daemon let go of the connection");
+        self.reader.abort();
     }
-    serde_json::from_str(&text).ok()
 }
 
-/// Reads `member`, a raw member the service sent, as text: `None` where it is not a string or is
-/// blank.
-pub(crate) fn read_codex_given_text(member: &RawValue) -> Option<String> {
-    serde_json::from_str::<String>(member.get())
-        .ok()
-        .filter(|text| !text.trim().is_empty())
+impl ServiceMessageWriter for CodexServiceSocketSender {
+    fn sent_message_byte_limit(&self) -> usize {
+        CodexServiceSocketSender::sent_message_byte_limit(self)
+    }
+
+    fn send_text<'call>(
+        &'call mut self,
+        method: &'call str,
+        text: String,
+    ) -> BoxFuture<'call, Result<(), CodexError>> {
+        Box::pin(CodexServiceSocketSender::send_text(self, method, text))
+    }
+
+    fn close(self: Box<Self>) -> BoxFuture<'static, Result<(), CodexError>> {
+        Box::pin(CodexServiceSocketSender::close(*self))
+    }
+}
+
+impl ServiceMessageReader for CodexServiceSocketReceiver {
+    fn receive(&mut self) -> BoxFuture<'_, Result<CodexSocketEvent, CodexError>> {
+        Box::pin(CodexServiceSocketReceiver::receive(self))
+    }
 }
 
 // Whether `text` holds a JSON object, by its first byte past JSON's whitespace.

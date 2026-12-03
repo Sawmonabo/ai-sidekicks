@@ -88,15 +88,6 @@ pub enum ConfirmedCut {
     },
 }
 
-impl ConfirmedCut {
-    /// The run position the new epoch opens at.
-    pub fn point(&self) -> SourcePosition {
-        match self {
-            Self::InPlace { point, .. } | Self::ForkRestart { point, .. } => *point,
-        }
-    }
-}
-
 /// Why a cursor call was refused: the caller named a binding in the wrong state for it.
 #[derive(Debug, thiserror::Error)]
 pub enum EpochCursorError {
@@ -143,6 +134,15 @@ pub struct ExecutionEpochs {
     max_associations_per_binding: NonZeroUsize,
     // One entry per binding opened and not yet closed.
     cursors: HashMap<RuntimeBindingId, BindingCursor>,
+}
+
+impl ConfirmedCut {
+    /// The run position the new epoch opens at.
+    pub fn point(&self) -> SourcePosition {
+        match self {
+            Self::InPlace { point, .. } | Self::ForkRestart { point, .. } => *point,
+        }
+    }
 }
 
 impl ExecutionEpochs {

@@ -12,8 +12,6 @@
 //!   and with none in flight it is answered `cancel`, since nobody saw it. While it is open, the
 //!   connection's tool calls' idle window stands still.
 
-pub(super) mod standing;
-
 use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +49,8 @@ use crate::client::stdio::StdioProcess;
 use crate::client::tasks::watches::{QuestionOutcome, TaskWatches};
 use crate::client::tasks::{McpServerEndpoint, McpTaskGeneration};
 use crate::sign_in::address_digest::ServerAddressDigest;
+
+pub(super) mod standing;
 
 /// The notification a 2025-11-25 server sends when a task's status changes.
 const V1_TASK_STATUS_METHOD: &str = "notifications/tasks/status";
@@ -129,6 +129,52 @@ pub(super) struct McpConnectionStart {
     endpoint: Option<McpServerEndpoint>,
 }
 
+/// One open connection to a tool server.
+pub(crate) struct McpServerConnection {
+    pub(super) scope: McpConnectionScope,
+    /// Which server this is, stamped on each task it accepts; `None` for a connection at an
+    /// address that makes no task-augmented call.
+    pub(super) endpoint: Option<McpServerEndpoint>,
+    pub(super) service: RunningService<RoleClient, McpClientHandler>,
+    pub(super) requests: ServerRequests,
+    /// The Tasks protocol the server speaks, `None` when it offers no tasks.
+    pub(super) task_generation: Option<McpTaskGeneration>,
+    /// Whether the server takes `tasks/cancel`: on a 2025-11-25 server, when it declares
+    /// `tasks.cancel`; on a 2026-07-28 server always, since its Tasks extension carries the method.
+    pub(super) can_cancel_tasks: bool,
+    /// The tool calls in flight, with their runs.
+    pub(super) calls: Arc<CallsInFlight>,
+    /// On a 2025-11-25 server, each tool whose `execution.taskSupport` takes a task.
+    task_tools: Mutex<HashSet<String>>,
+    /// Set when the server says its tools changed, so the next task call reads them again.
+    are_tools_stale: Arc<AtomicBool>,
+    /// A stdio server's process, ended when the connection closes or drops.
+    pub(super) process: Option<StdioProcess>,
+    /// Canceled as the connection starts to close, before its service, so a 2025-11-25 task's
+    /// question whose request the close cuts is detached rather than withdrawn.
+    closing: CancellationToken,
+}
+
+/// The client's side of a connection: what it declares, and the server's requests and
+/// notifications it takes.
+pub(crate) struct McpClientHandler {
+    scope: McpConnectionScope,
+    are_tools_stale: Arc<AtomicBool>,
+    calls: Arc<CallsInFlight>,
+    activity: Arc<ToolCallActivity>,
+    /// The connection's closing mark.
+    closing: CancellationToken,
+    /// The requests whose answer the transport drops.
+    detached: DetachedRequests,
+}
+
+/// Marks a connection's tools changed again when dropped before their read succeeded: the read
+/// failed, or its caller stopped waiting.
+struct StaleToolsMark<'connection> {
+    are_tools_stale: &'connection AtomicBool,
+    is_read: bool,
+}
+
 impl McpConnectionStart {
     /// A stdio server's start, from now, within `startup_timeout` or the default.
     pub(super) fn stdio(startup_timeout: Option<Duration>, process: Option<StdioProcess>) -> Self {
@@ -175,32 +221,6 @@ impl McpConnectionStart {
     pub(super) fn hold(&mut self, process: StdioProcess) {
         self.process = Some(process);
     }
-}
-
-/// One open connection to a tool server.
-pub(crate) struct McpServerConnection {
-    pub(super) scope: McpConnectionScope,
-    /// Which server this is, stamped on each task it accepts; `None` for a connection at an
-    /// address that makes no task-augmented call.
-    pub(super) endpoint: Option<McpServerEndpoint>,
-    pub(super) service: RunningService<RoleClient, McpClientHandler>,
-    pub(super) requests: ServerRequests,
-    /// The Tasks protocol the server speaks, `None` when it offers no tasks.
-    pub(super) task_generation: Option<McpTaskGeneration>,
-    /// Whether the server takes `tasks/cancel`: on a 2025-11-25 server, when it declares
-    /// `tasks.cancel`; on a 2026-07-28 server always, since its Tasks extension carries the method.
-    pub(super) can_cancel_tasks: bool,
-    /// The tool calls in flight, with their runs.
-    pub(super) calls: Arc<CallsInFlight>,
-    /// On a 2025-11-25 server, each tool whose `execution.taskSupport` takes a task.
-    task_tools: Mutex<HashSet<String>>,
-    /// Set when the server says its tools changed, so the next task call reads them again.
-    are_tools_stale: Arc<AtomicBool>,
-    /// A stdio server's process, ended when the connection closes or drops.
-    pub(super) process: Option<StdioProcess>,
-    /// Canceled as the connection starts to close, before its service, so a 2025-11-25 task's
-    /// question whose request the close cuts is detached rather than withdrawn.
-    closing: CancellationToken,
 }
 
 impl McpServerConnection {
@@ -384,55 +404,12 @@ impl McpServerConnection {
     }
 }
 
-/// `error`, with the stdio server's exit beside it once its process was ended.
-async fn end_failed_start(
-    error: McpConnectionError,
-    process: Option<StdioProcess>,
-) -> McpConnectionError {
-    let Some(process) = process else {
-        return error;
-    };
-    match process.kill().await {
-        Ok(exit) => McpConnectionError::ProcessFailedStart {
-            cause: Box::new(error),
-            exit: Box::new(exit),
-        },
-        Err(wait_error) => {
-            tracing::warn!(
-                error = &*wait_error as &(dyn std::error::Error + 'static),
-                "a tool server's process that failed its start could not be waited for"
-            );
-            error
-        }
-    }
-}
-
-/// Marks a connection's tools changed again when dropped before their read succeeded: the read
-/// failed, or its caller stopped waiting.
-struct StaleToolsMark<'connection> {
-    are_tools_stale: &'connection AtomicBool,
-    is_read: bool,
-}
-
 impl Drop for StaleToolsMark<'_> {
     fn drop(&mut self) {
         if !self.is_read {
             self.are_tools_stale.store(true, Ordering::Release);
         }
     }
-}
-
-/// The client's side of a connection: what it declares, and the server's requests and
-/// notifications it takes.
-pub(crate) struct McpClientHandler {
-    scope: McpConnectionScope,
-    are_tools_stale: Arc<AtomicBool>,
-    calls: Arc<CallsInFlight>,
-    activity: Arc<ToolCallActivity>,
-    /// The connection's closing mark.
-    closing: CancellationToken,
-    /// The requests whose answer the transport drops.
-    detached: DetachedRequests,
 }
 
 impl ClientHandler for McpClientHandler {
@@ -545,5 +522,28 @@ impl ClientHandler for McpClientHandler {
             self.scope.task_watches.wake(&self.scope, task_id);
         }
         std::future::ready(())
+    }
+}
+
+/// `error`, with the stdio server's exit beside it once its process was ended.
+async fn end_failed_start(
+    error: McpConnectionError,
+    process: Option<StdioProcess>,
+) -> McpConnectionError {
+    let Some(process) = process else {
+        return error;
+    };
+    match process.kill().await {
+        Ok(exit) => McpConnectionError::ProcessFailedStart {
+            cause: Box::new(error),
+            exit: Box::new(exit),
+        },
+        Err(wait_error) => {
+            tracing::warn!(
+                error = &*wait_error as &(dyn std::error::Error + 'static),
+                "a tool server's process that failed its start could not be waited for"
+            );
+            error
+        }
     }
 }

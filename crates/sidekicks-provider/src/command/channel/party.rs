@@ -64,6 +64,17 @@ pub(crate) enum PartyStart {
     Joined(Box<ChannelParty>),
 }
 
+/// Why a party has no next request from the daemon.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RequestError {
+    /// One request could not be read and is lost; the next call goes on with the others.
+    #[error("a request from the daemon could not be read: {0}")]
+    Unreadable(#[source] io::Error),
+    /// The watch on the requests failed, so no later request can come.
+    #[error("the daemon's requests could not be watched: {0}")]
+    Watch(#[source] io::Error),
+}
+
 impl ChannelParty {
     /// Joins the channel the environment names, restarting this program once with a key pair of
     /// its own first: the public half as its first argument, the private half on a pipe, its name
@@ -134,11 +145,6 @@ pub(crate) fn own_arguments(process_arguments: &[OsString]) -> &[OsString] {
     process_arguments.get(skipped..).unwrap_or_default()
 }
 
-// The public key in hexadecimal a restarted party's first argument holds.
-fn party_key_argument(process_arguments: &[OsString]) -> Option<&str> {
-    party_key_of(process_arguments.get(1)?.to_str()?)
-}
-
 impl PartyRecords {
     /// Writes `record` to the daemon, sealed with this party's key. Blocks; fails with the
     /// write's error.
@@ -153,17 +159,6 @@ impl PartyRecords {
             &sealed,
         )
     }
-}
-
-/// Why a party has no next request from the daemon.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum RequestError {
-    /// One request could not be read and is lost; the next call goes on with the others.
-    #[error("a request from the daemon could not be read: {0}")]
-    Unreadable(#[source] io::Error),
-    /// The watch on the requests failed, so no later request can come.
-    #[error("the daemon's requests could not be watched: {0}")]
-    Watch(#[source] io::Error),
 }
 
 impl PartyRequests {
@@ -220,6 +215,11 @@ impl PartyRequests {
         self.last_sequence = sequence;
         Ok(Some(request))
     }
+}
+
+// The public key in hexadecimal a restarted party's first argument holds.
+fn party_key_argument(process_arguments: &[OsString]) -> Option<&str> {
+    party_key_of(process_arguments.get(1)?.to_str()?)
 }
 
 /// Restarts this program with a new key pair, its public half before its other arguments and its

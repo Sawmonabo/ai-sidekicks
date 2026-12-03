@@ -64,33 +64,6 @@ pub trait OwnerClientSecretReads: Send + Sync {
     ) -> BoxFuture<'read, Result<Option<SecretString>, HandlerError>>;
 }
 
-impl OwnerClientSecretReads for SignInTargetReads {
-    fn read_owner_client_secret<'read>(
-        &'read self,
-        binding: &'read McpServerBindingRef,
-    ) -> BoxFuture<'read, Result<Option<SecretString>, HandlerError>> {
-        async move {
-            let driver = self.providers.lookup(binding.provider())?;
-            let provider_accounts = self.read_provider_accounts().await?;
-            let (every_project_rows, project_rows) = EnvironmentRowReads::read(self)
-                .await?
-                .rows_of(&self.projects, binding)
-                .await?;
-            driver
-                .read_mcp_owner_client_secret(McpServerAddressRead {
-                    binding: binding.clone(),
-                    provider_account_id: provider_accounts.get(binding.provider()).cloned(),
-                    root_folder: root_folder_of(binding),
-                    every_project_rows,
-                    project_rows,
-                })
-                .await
-                .map_err(HandlerError::from)
-        }
-        .boxed()
-    }
-}
-
 /// A sign-in's target as read: the target, the scopes its entry asks for and the account each
 /// provider's flow runs for.
 pub(crate) struct SignInTargetRead {
@@ -101,6 +74,17 @@ pub(crate) struct SignInTargetRead {
     /// Each provider's current account; a provider with none offers no flow.
     pub(crate) provider_accounts: ProviderAccounts,
 }
+
+/// What the bindings' environment rows are read from, read once for any number of bindings: the
+/// machine's `Every project` rows, the attached roots and each project's rows once read.
+struct EnvironmentRowReads {
+    every_project_rows: Vec<EnvironmentRow>,
+    attached_roots: Vec<AttachedProjectRoot>,
+    project_rows: HashMap<ProjectId, Vec<EnvironmentRow>>,
+}
+
+/// An owner's callback that does not parse as an address.
+struct OwnerCallbackUnparsed;
 
 impl SignInTargetReads {
     /// The reads over `inventory`, the drivers of `providers`, the accounts reader
@@ -472,12 +456,31 @@ impl SignInTargetReads {
     }
 }
 
-/// What the bindings' environment rows are read from, read once for any number of bindings: the
-/// machine's `Every project` rows, the attached roots and each project's rows once read.
-struct EnvironmentRowReads {
-    every_project_rows: Vec<EnvironmentRow>,
-    attached_roots: Vec<AttachedProjectRoot>,
-    project_rows: HashMap<ProjectId, Vec<EnvironmentRow>>,
+impl OwnerClientSecretReads for SignInTargetReads {
+    fn read_owner_client_secret<'read>(
+        &'read self,
+        binding: &'read McpServerBindingRef,
+    ) -> BoxFuture<'read, Result<Option<SecretString>, HandlerError>> {
+        async move {
+            let driver = self.providers.lookup(binding.provider())?;
+            let provider_accounts = self.read_provider_accounts().await?;
+            let (every_project_rows, project_rows) = EnvironmentRowReads::read(self)
+                .await?
+                .rows_of(&self.projects, binding)
+                .await?;
+            driver
+                .read_mcp_owner_client_secret(McpServerAddressRead {
+                    binding: binding.clone(),
+                    provider_account_id: provider_accounts.get(binding.provider()).cloned(),
+                    root_folder: root_folder_of(binding),
+                    every_project_rows,
+                    project_rows,
+                })
+                .await
+                .map_err(HandlerError::from)
+        }
+        .boxed()
+    }
 }
 
 impl EnvironmentRowReads {
@@ -549,9 +552,6 @@ impl EnvironmentRowReads {
         Ok((every_project_rows, rows))
     }
 }
-
-/// An owner's callback that does not parse as an address.
-struct OwnerCallbackUnparsed;
 
 // The owner's client, built from whichever of its id and its callback the entry gives: the
 // callback the provider's own client sends where its driver read one, else the entry's whole one

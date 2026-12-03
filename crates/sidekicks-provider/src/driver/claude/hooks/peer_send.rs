@@ -35,35 +35,6 @@ static SOCKET_PATH: LazyLock<Regex> =
 static PIPE_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^[\\/]{2}[.?][\\/]pipe[\\/]").expect("the pattern is valid"));
 
-/// The words for a send to another session, naming it by `name` and telling the model to send to
-/// `target`, the session's name or, where that name is shared, its id.
-fn another_session(name: &str, target: &str) -> String {
-    format!(
-        "{name} is another session. Send with session_send {{\"to\": {}}}.",
-        quoted(target)
-    )
-}
-
-/// The words for a send to the address of the message that started the turn, from `name`, whose
-/// session is `id`.
-fn answer_goes_back(name: &str, id: &str) -> String {
-    format!(
-        "Your answer already reaches {name} when you finish this turn. To say more, use \
-         session_send {{\"to\": {}}}.",
-        quoted(id)
-    )
-}
-
-/// The words for a send to `to`, the calling session's own address.
-fn own_address(to: &str) -> String {
-    format!("Not sent: {to} is this session's own address.")
-}
-
-// `text` as a JSON string, so a name holding a quote still reads as one value.
-fn quoted(text: &str) -> String {
-    serde_json::to_string(text).expect("a string serializes")
-}
-
 /// A session that sent the open turn a message, as its arrival names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClaudePeerSender {
@@ -73,38 +44,12 @@ pub(crate) struct ClaudePeerSender {
     id: String,
 }
 
-impl ClaudePeerSender {
-    // The name the words give it: its own, else its id.
-    fn display_name(&self) -> &str {
-        self.name.as_deref().unwrap_or(&self.id)
-    }
-}
-
 /// Who sent the open turn's messages from other sessions: the session whose message started the
 /// turn, and the latest one whose message the running turn took in. A turn's end clears it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClaudeTurnSenders {
     started_by: Option<ClaudePeerSender>,
     latest_absorbed: Option<ClaudePeerSender>,
-}
-
-impl ClaudeTurnSenders {
-    /// Notes `arrival`'s sender, where the arrival names the sending session: as the turn's
-    /// starter when its message starts the turn, else as the latest taken in.
-    pub(crate) fn observe(&mut self, arrival: &SessionMessageArrival) {
-        let Some(id) = arrival.from_session.clone().filter(|id| !id.is_empty()) else {
-            return;
-        };
-        let sender = ClaudePeerSender {
-            name: arrival.from_name.clone().filter(|name| !name.is_empty()),
-            id,
-        };
-        if arrival.is_turn_start {
-            self.started_by = Some(sender);
-        } else {
-            self.latest_absorbed = Some(sender);
-        }
-    }
 }
 
 /// One `SendMessage` call the send hook judges, with what it reads to judge it.
@@ -142,6 +87,32 @@ pub(crate) async fn answer_peer_send(check: ClaudePeerSendCheck<'_>) -> ClaudeHo
         Err(error) => ClaudeHookAnswer::Deny {
             reason: target_unread_reason(&describe_error(&*error)),
         },
+    }
+}
+
+impl ClaudePeerSender {
+    // The name the words give it: its own, else its id.
+    fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.id)
+    }
+}
+
+impl ClaudeTurnSenders {
+    /// Notes `arrival`'s sender, where the arrival names the sending session: as the turn's
+    /// starter when its message starts the turn, else as the latest taken in.
+    pub(crate) fn observe(&mut self, arrival: &SessionMessageArrival) {
+        let Some(id) = arrival.from_session.clone().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let sender = ClaudePeerSender {
+            name: arrival.from_name.clone().filter(|name| !name.is_empty()),
+            id,
+        };
+        if arrival.is_turn_start {
+            self.started_by = Some(sender);
+        } else {
+            self.latest_absorbed = Some(sender);
+        }
     }
 }
 
@@ -281,6 +252,35 @@ fn registry_refusal(
         _ => name,
     };
     another_session(name, target)
+}
+
+/// The words for a send to another session, naming it by `name` and telling the model to send to
+/// `target`, the session's name or, where that name is shared, its id.
+fn another_session(name: &str, target: &str) -> String {
+    format!(
+        "{name} is another session. Send with session_send {{\"to\": {}}}.",
+        quoted(target)
+    )
+}
+
+/// The words for a send to the address of the message that started the turn, from `name`, whose
+/// session is `id`.
+fn answer_goes_back(name: &str, id: &str) -> String {
+    format!(
+        "Your answer already reaches {name} when you finish this turn. To say more, use \
+         session_send {{\"to\": {}}}.",
+        quoted(id)
+    )
+}
+
+/// The words for a send to `to`, the calling session's own address.
+fn own_address(to: &str) -> String {
+    format!("Not sent: {to} is this session's own address.")
+}
+
+// `text` as a JSON string, so a name holding a quote still reads as one value.
+fn quoted(text: &str) -> String {
+    serde_json::to_string(text).expect("a string serializes")
 }
 
 #[cfg(test)]

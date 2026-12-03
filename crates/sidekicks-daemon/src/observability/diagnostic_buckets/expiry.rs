@@ -87,19 +87,6 @@ const DIAGNOSTIC_EXPIRY_BUDGET: JobBudget<DiagnosticExpiryWorkUnit> = JobBudget:
 /// named, which leaves the pass deleting nothing.
 pub(crate) type LiveDiagnosticFiles = Arc<dyn Fn() -> io::Result<Vec<PathBuf>> + Send + Sync>;
 
-/// The files each pass leaves alone: the service log's live file and each running provider
-/// service's log, read at each pass.
-pub(crate) fn live_diagnostic_files(
-    service_log: ServiceLogFiles,
-    providers: Arc<ProviderRegistry>,
-) -> LiveDiagnosticFiles {
-    Arc::new(move || {
-        let mut files = providers.running_service_log_files()?;
-        files.extend(service_log.live_file());
-        Ok(files)
-    })
-}
-
 /// What the expiry job reads.
 pub(crate) struct DiagnosticExpiryDeps {
     /// The data folder, holding the service's logs, the buckets and the crash files.
@@ -134,6 +121,19 @@ pub(crate) fn diagnostic_expiry_job(
         DIAGNOSTIC_EXPIRY_BUDGET,
         Box::new(move |_stop| run_expiry(Arc::clone(&deps)).boxed()),
     )
+}
+
+/// The files each pass leaves alone: the service log's live file and each running provider
+/// service's log, read at each pass.
+pub(crate) fn live_diagnostic_files(
+    service_log: ServiceLogFiles,
+    providers: Arc<ProviderRegistry>,
+) -> LiveDiagnosticFiles {
+    Arc::new(move || {
+        let mut files = providers.running_service_log_files()?;
+        files.extend(service_log.live_file());
+        Ok(files)
+    })
 }
 
 // One pass: every deletion runs on one blocking thread, metered, and only the cut of a running

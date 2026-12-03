@@ -32,6 +32,10 @@ use crate::observability::diagnostic_buckets::expiry::{
 /// dump a crash left is reported within the hour.
 const CRASH_REPORT_INTERVAL: Duration = DIAGNOSTIC_LOG_EXPIRY_INTERVAL;
 
+/// How long the daemon's work stays quiet before its freed memory is handed back: past the
+/// allocator's own purge delay, so a burst's frees settle first.
+const IDLE_COLLECT_DELAY: Duration = Duration::from_secs(10);
+
 /// What the jobs run on.
 pub(crate) struct JobDeps {
     /// The writer whose connection checkpoints and optimizes the file.
@@ -62,6 +66,26 @@ pub(crate) enum JobScheduleError {
     /// refused it.
     #[error("the daily backup could not be scheduled")]
     DailyBackup(#[source] Box<dyn Error + Send + Sync>),
+}
+
+/// Hands the memory the daemon freed back to the system once, when no run is live and no call is
+/// in flight for [`IDLE_COLLECT_DELAY`]; new work resets the wait, and the next quiet arms it
+/// again. Dropping it ends the collect's task.
+pub(crate) struct IdleMemoryCollect {
+    calls: Arc<CallsInFlight>,
+    _collect: AbortOnDropHandle<()>,
+}
+
+/// One call the daemon is serving; while any is held the collect waits.
+pub(crate) struct CallInFlight {
+    calls: Arc<CallsInFlight>,
+}
+
+// The calls in flight, and the wake-up for the collect's task when the count leaves or reaches 0.
+#[derive(Default)]
+struct CallsInFlight {
+    count: AtomicU32,
+    moved: Notify,
 }
 
 /// Schedules every background job on `scheduler`, each run once it falls due and the job before it
@@ -144,30 +168,6 @@ pub(crate) async fn schedule_jobs(
         .map_err(JobScheduleError::DailyBackup)?;
     schedule_bun_install(bun, scheduler)?;
     Ok(())
-}
-
-/// How long the daemon's work stays quiet before its freed memory is handed back: past the
-/// allocator's own purge delay, so a burst's frees settle first.
-const IDLE_COLLECT_DELAY: Duration = Duration::from_secs(10);
-
-/// Hands the memory the daemon freed back to the system once, when no run is live and no call is
-/// in flight for [`IDLE_COLLECT_DELAY`]; new work resets the wait, and the next quiet arms it
-/// again. Dropping it ends the collect's task.
-pub(crate) struct IdleMemoryCollect {
-    calls: Arc<CallsInFlight>,
-    _collect: AbortOnDropHandle<()>,
-}
-
-/// One call the daemon is serving; while any is held the collect waits.
-pub(crate) struct CallInFlight {
-    calls: Arc<CallsInFlight>,
-}
-
-// The calls in flight, and the wake-up for the collect's task when the count leaves or reaches 0.
-#[derive(Default)]
-struct CallsInFlight {
-    count: AtomicU32,
-    moved: Notify,
 }
 
 impl IdleMemoryCollect {

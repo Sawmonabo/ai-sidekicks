@@ -26,13 +26,6 @@ static mut PLAIN: [u8; PLAIN_CAPACITY] = [0; PLAIN_CAPACITY];
 /// The packed buffer: what `compress` writes and `decompress` reads.
 static mut PACKED: [u8; PACKED_CAPACITY] = [0; PACKED_CAPACITY];
 
-/// Traps the module on a panic, which the page sees as a failed call.
-#[cfg(target_arch = "wasm32")]
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    core::arch::wasm32::unreachable()
-}
-
 /// The address of the plain buffer, 16 KiB, where a chunk is written before `compress` and read
 /// after `decompress`.
 #[unsafe(no_mangle)]
@@ -81,6 +74,13 @@ pub extern "C" fn decompress(length: u32) -> u32 {
         return FAILED;
     };
     lz4_flex::block::decompress_into(input, plain).map_or(FAILED, wire_length)
+}
+
+/// Traps the module on a panic, which the page sees as a failed call.
+#[cfg(target_arch = "wasm32")]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    core::arch::wasm32::unreachable()
 }
 
 /// A length one of the buffers holds, as the page reads it; both buffers are far below

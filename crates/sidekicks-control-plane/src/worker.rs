@@ -26,11 +26,6 @@ use crate::server::host::{self, CLIENT_ADDRESS_HEADER, REQUEST_ID_HEADER, read_s
 use crate::server::log_internal_failure;
 use crate::server::router::{ControlPlaneRefusal, RequestId, SourceAddress, add_refusal_fallbacks};
 
-#[event(fetch)]
-async fn fetch(request: HttpRequest, env: Env, _context: Context) -> Result<HttpResponse<Body>> {
-    Ok(host::serve(request, env).await)
-}
-
 /// The account object: one per account, named `account`, the one writer of the account's data.
 #[durable_object]
 pub struct AccountObject {
@@ -41,6 +36,22 @@ pub struct AccountObject {
     router: OnceCell<Router>,
     // The one clock the routes, their admission and the alarm read.
     clock: Clock,
+}
+
+/// An alarm the account object could not finish; the cause is kept.
+#[derive(Debug, thiserror::Error)]
+enum AlarmError {
+    /// The store could not be opened.
+    #[error("the account object's store could not be opened")]
+    Store(#[from] AccountStoreError),
+    /// The rate limit's cleanup failed.
+    #[error("the rate limit's cleanup failed")]
+    Cleanup(#[from] CleanupError),
+}
+
+#[event(fetch)]
+async fn fetch(request: HttpRequest, env: Env, _context: Context) -> Result<HttpResponse<Body>> {
+    Ok(host::serve(request, env).await)
 }
 
 impl DurableObject for AccountObject {
@@ -90,17 +101,6 @@ impl DurableObject for AccountObject {
             }
         }
     }
-}
-
-/// An alarm the account object could not finish; the cause is kept.
-#[derive(Debug, thiserror::Error)]
-enum AlarmError {
-    /// The store could not be opened.
-    #[error("the account object's store could not be opened")]
-    Store(#[from] AccountStoreError),
-    /// The rate limit's cleanup failed.
-    #[error("the rate limit's cleanup failed")]
-    Cleanup(#[from] CleanupError),
 }
 
 impl AccountObject {

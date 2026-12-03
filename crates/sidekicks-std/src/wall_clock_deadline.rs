@@ -39,38 +39,10 @@ struct DueDeadline {
     passed: oneshot::Sender<()>,
 }
 
-impl PartialEq for DueDeadline {
-    fn eq(&self, other: &Self) -> bool {
-        (self.at, self.id) == (other.at, other.id)
-    }
-}
-
-impl Eq for DueDeadline {}
-
-impl PartialOrd for DueDeadline {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for DueDeadline {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (self.at, self.id).cmp(&(other.at, other.id))
-    }
-}
-
 /// A deadline set by [`deadline_after`], removed when dropped, so one no longer waited for leaves
 /// nothing behind.
 pub(crate) struct Deadline {
     id: u64,
-}
-
-impl Drop for Deadline {
-    fn drop(&mut self) {
-        lock(&DEADLINES)
-            .due
-            .retain(|Reverse(due)| due.id != self.id);
-    }
 }
 
 /// Sets a deadline `wait` of wall-clock time from now: the receiver answers once it passes, while
@@ -91,6 +63,34 @@ pub(crate) fn deadline_after(wait: Duration) -> io::Result<(Deadline, oneshot::R
     drop(deadlines);
     DEADLINE_SET.notify_one();
     Ok((Deadline { id }, passed_received))
+}
+
+impl Drop for Deadline {
+    fn drop(&mut self) {
+        lock(&DEADLINES)
+            .due
+            .retain(|Reverse(due)| due.id != self.id);
+    }
+}
+
+impl PartialEq for DueDeadline {
+    fn eq(&self, other: &Self) -> bool {
+        (self.at, self.id) == (other.at, other.id)
+    }
+}
+
+impl Eq for DueDeadline {}
+
+impl PartialOrd for DueDeadline {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DueDeadline {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.at, self.id).cmp(&(other.at, other.id))
+    }
 }
 
 // The deadlines' thread: answers each deadline as it passes and sleeps until the earliest one left,

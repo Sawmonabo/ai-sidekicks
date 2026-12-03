@@ -10,12 +10,6 @@ use tokio::process::Command;
 
 use crate::{default_shell, login_shell};
 
-/// The shell a command line runs under: the account's login shell, else the system's default
-/// shell. Fails with the user database's error from the login shell's read.
-pub fn command_shell() -> io::Result<PathBuf> {
-    login_shell().map(|shell| shell.unwrap_or_else(default_shell))
-}
-
 /// A shell program that runs command lines: the file name a search along a search path looks for,
 /// and the paths the system installs it at, tried in order after that search.
 pub struct LineShellProgram {
@@ -92,6 +86,12 @@ pub const FALLBACK_LINE_SHELLS: &[LineShellProgram] = &[PWSH, POWERSHELL];
 /// The shell a program that runs command lines takes when no shell it looks for is found: `/bin/sh`
 /// on macOS and Linux, Windows' command interpreter on Windows.
 pub const ULTIMATE_FALLBACK_LINE_SHELL: &str = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+
+/// The shell a command line runs under: the account's login shell, else the system's default
+/// shell. Fails with the user database's error from the login shell's read.
+pub fn command_shell() -> io::Result<PathBuf> {
+    login_shell().map(|shell| shell.unwrap_or_else(default_shell))
+}
 
 /// A command that runs `line` through `shell`: `-c <line>` on macOS and Linux and for any shell on
 /// Windows but its command interpreter, which takes `/d /s /c "<line>"` as written, so the line

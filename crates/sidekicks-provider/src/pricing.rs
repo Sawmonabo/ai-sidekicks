@@ -3,6 +3,8 @@
 //! sign-in kind prices them, the receiver of the providers' telemetry exports, each process's
 //! export status, and the read of a provider's own usage files while its export is absent.
 
+use std::error::Error;
+
 pub mod decimal;
 pub(crate) mod export_status;
 mod fetch;
@@ -16,8 +18,6 @@ pub mod store;
 #[cfg(test)]
 pub(crate) mod test_fixture;
 pub(crate) mod usage_files;
-
-use std::error::Error;
 
 /// A failure a pricing port or store answers, boxed so each port keeps its own error type.
 pub(crate) type BoxedError = Box<dyn Error + Send + Sync>;

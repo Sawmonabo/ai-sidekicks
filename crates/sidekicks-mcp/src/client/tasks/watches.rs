@@ -1,8 +1,6 @@
 //! The tasks a client follows and their questions on the questions card: each task's watch, the
 //! takes that hand a question to the card, and the answers a server's request waits on.
 
-pub(in crate::client) mod answers;
-
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -27,6 +25,8 @@ use crate::client::connection::McpConnectionScope;
 use crate::client::poll::TaskContact;
 use crate::client::tasks::watches::answers::{V1TaskAnswer, V1TaskAnswerState};
 use crate::client::tasks::{McpServerEndpoint, McpTaskContact, McpToolCallEnd};
+
+pub(in crate::client) mod answers;
 
 /// A followed task's key: its session, its server's name and its id.
 type WatchKey = (SessionId, String, String);
@@ -86,32 +86,6 @@ pub(in crate::client) struct TaskQuestionDetach {
     answer: Weak<V1TaskAnswer>,
 }
 
-impl TaskQuestionDetach {
-    /// Leaves question `request_id` open in its task's entry, kept for the server's next ask, and
-    /// lets `leave` add to the entry; false when the connection is not closing or the task is no
-    /// longer followed, so the question is withdrawn as any.
-    fn keep(
-        &self,
-        watches: &TaskWatches,
-        request_id: &str,
-        leave: impl FnOnce(&mut WatchedTask),
-    ) -> bool {
-        if !self.closing.is_cancelled() {
-            return false;
-        }
-        let mut watched = lock(&watches.watched);
-        let Some(task) = watched.get_mut(&self.key) else {
-            return false;
-        };
-        task.kept_question = Some(KeptQuestion {
-            request_id: request_id.to_owned(),
-            answer: self.answer.clone(),
-        });
-        leave(task);
-        true
-    }
-}
-
 /// One task while it is followed; finished or dropped, it stops following and withdraws its
 /// questions still open, unless it was left for a re-bind to adopt.
 pub(in crate::client) struct TaskWatch<'watches> {
@@ -140,6 +114,29 @@ pub(in crate::client) enum QuestionOutcome {
     Answered(Map<String, Value>),
     /// The card did not take the question, or it was withdrawn before an answer.
     Withdrawn,
+}
+
+/// What a take running in its own task came to; dropped before it was read, it withdraws a
+/// question the card took after all, so a take whose asker stopped waiting leaves nothing open.
+/// A task's question whose asker its connection's close cut is left open instead, its take going
+/// on in its run's turn.
+struct PendingTake<'watches> {
+    watches: &'watches TaskWatches,
+    session_id: SessionId,
+    request_id: String,
+    /// Whether the card took the question, until it is read.
+    taken: Option<oneshot::Receiver<bool>>,
+    detach: Option<TaskQuestionDetach>,
+}
+
+/// A question the card took whose answer a server's request waits on; dropped before the answer
+/// comes, as when the server canceled its request, it is withdrawn from the card. A task's
+/// question whose request its connection's close cut is left open for the server's next ask.
+pub(in crate::client) struct AwaitedQuestion<'watches> {
+    watches: &'watches TaskWatches,
+    session_id: SessionId,
+    request_id: Option<String>,
+    detach: Option<TaskQuestionDetach>,
 }
 
 impl TaskWatches {
@@ -603,19 +600,6 @@ async fn withdraw_questions(
     }
 }
 
-/// What a take running in its own task came to; dropped before it was read, it withdraws a
-/// question the card took after all, so a take whose asker stopped waiting leaves nothing open.
-/// A task's question whose asker its connection's close cut is left open instead, its take going
-/// on in its run's turn.
-struct PendingTake<'watches> {
-    watches: &'watches TaskWatches,
-    session_id: SessionId,
-    request_id: String,
-    /// Whether the card took the question, until it is read.
-    taken: Option<oneshot::Receiver<bool>>,
-    detach: Option<TaskQuestionDetach>,
-}
-
 impl Drop for PendingTake<'_> {
     fn drop(&mut self) {
         if self.taken.is_none() {
@@ -640,16 +624,6 @@ impl Drop for PendingTake<'_> {
                 .withdraw_questions_later(self.session_id, vec![request_id]);
         }
     }
-}
-
-/// A question the card took whose answer a server's request waits on; dropped before the answer
-/// comes, as when the server canceled its request, it is withdrawn from the card. A task's
-/// question whose request its connection's close cut is left open for the server's next ask.
-pub(in crate::client) struct AwaitedQuestion<'watches> {
-    watches: &'watches TaskWatches,
-    session_id: SessionId,
-    request_id: Option<String>,
-    detach: Option<TaskQuestionDetach>,
 }
 
 impl<'watches> AwaitedQuestion<'watches> {
@@ -812,6 +786,32 @@ impl TaskWatch<'_> {
                 .withdraw_questions(self.key.0, task.open_questions)
                 .await;
         }
+    }
+}
+
+impl TaskQuestionDetach {
+    /// Leaves question `request_id` open in its task's entry, kept for the server's next ask, and
+    /// lets `leave` add to the entry; false when the connection is not closing or the task is no
+    /// longer followed, so the question is withdrawn as any.
+    fn keep(
+        &self,
+        watches: &TaskWatches,
+        request_id: &str,
+        leave: impl FnOnce(&mut WatchedTask),
+    ) -> bool {
+        if !self.closing.is_cancelled() {
+            return false;
+        }
+        let mut watched = lock(&watches.watched);
+        let Some(task) = watched.get_mut(&self.key) else {
+            return false;
+        };
+        task.kept_question = Some(KeptQuestion {
+            request_id: request_id.to_owned(),
+            answer: self.answer.clone(),
+        });
+        leave(task);
+        true
     }
 }
 

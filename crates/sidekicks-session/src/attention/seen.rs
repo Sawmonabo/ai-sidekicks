@@ -41,16 +41,6 @@ static BUMP_IF_UNSEEN_ENTRIES_SQL: LazyLock<String> = LazyLock::new(|| {
     ))
 });
 
-impl From<&AttentionSeenSubject> for AttentionSubject {
-    /// A named workflow run is its own subject; the session is the subject otherwise.
-    fn from(subject: &AttentionSeenSubject) -> Self {
-        match subject.run_id {
-            Some(workflow_run_id) => Self::WorkflowRun(workflow_run_id),
-            None => Self::Session(subject.session_id),
-        }
-    }
-}
-
 /// Marks `subject` seen through the session's newest event, in one write that also retires the
 /// session's entries the mark leaves past keeping and raises the counts when an entry turned
 /// seen. Fails with [`SessionWriteError::Refused`]: `session.notFound` for a session with no row,
@@ -94,5 +84,14 @@ pub async fn write_seen(
             (Some(1), Some(workflow_run_id)) => workflow_run_not_found(&workflow_run_id).into(),
             (Some(_) | None, _) => error.into(),
         }),
+    }
+}
+impl From<&AttentionSeenSubject> for AttentionSubject {
+    /// A named workflow run is its own subject; the session is the subject otherwise.
+    fn from(subject: &AttentionSeenSubject) -> Self {
+        match subject.run_id {
+            Some(workflow_run_id) => Self::WorkflowRun(workflow_run_id),
+            None => Self::Session(subject.session_id),
+        }
     }
 }

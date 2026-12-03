@@ -34,67 +34,6 @@ use crate::agent_tools::session::read::output::LineCursorKey;
 use crate::daemon::schema::schema_parts;
 use crate::orchestration::session_directory::SessionDirectory;
 
-// A database holding this machine's row.
-fn database_of_this_machine() -> (TestDatabase, rusqlite::Connection) {
-    let database = TestDatabase::new(schema_parts());
-    let reader = database.opener()().expect("the test creates its database");
-    reader
-        .execute(
-            "INSERT INTO local_machine (singleton, machine_id, owner_user_id, name, minted_at)
-             VALUES (1, ?1, ?2, 'this Mac', ?3)",
-            [
-                mint_uuid_v7().to_string(),
-                mint_uuid_v7().to_string(),
-                WireInstant::now().as_str().to_owned(),
-            ],
-        )
-        .expect("the test records this machine");
-    (database, reader)
-}
-
-// The directory and the session store over `database`, its one provider holding no session
-// typed in a terminal.
-fn directory_and_sessions(database: &TestDatabase) -> (SessionDirectory, SessionService) {
-    let mut driver = MockProviderDriver::new();
-    driver
-        .expect_list_terminal_sessions()
-        .returning(|| async { Ok(Vec::new()) }.boxed());
-    driver
-        .expect_list_standalone_terminal_sessions()
-        .returning(|| async { Ok(Vec::new()) }.boxed());
-    let pool = Arc::new(DatabaseReadPool::new(
-        database.path(),
-        SESSION_SERVICE_STATEMENT_CAPACITY,
-    ));
-    let directory = SessionDirectory {
-        pool: Arc::clone(&pool),
-        providers: Arc::new(registry_of_first_providers(vec![
-            Arc::new(driver) as Arc<dyn ProviderDriver>
-        ])),
-        read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
-    };
-    let sessions = SessionService::new(
-        pool,
-        Arc::new(|_: &SessionId| None),
-        Arc::new(|_: &ProviderId| None),
-    );
-    (directory, sessions)
-}
-
-// The line cursor key derived from the tool-server key `keychain` keeps, read back anew as each
-// start of the daemon reads it.
-async fn cursor_key(keychain: &dyn SecretKeychain) -> LineCursorKey {
-    let key = ToolServerSecretKey::read_or_create(keychain)
-        .await
-        .expect("the test keychain keeps the key");
-    LineCursorKey::of(&key)
-}
-
-// The text a cut row's last line, or a page's last line, quotes last: its cursor.
-fn quoted_cursor(line: &str) -> &str {
-    line.rsplit('"').nth(1).expect("the line quotes a cursor")
-}
-
 // A name two sessions share is refused with both holders before any transcript is read.
 // Killed by reading the first session the name matches.
 #[tokio::test]
@@ -479,4 +418,65 @@ fn a_page_cut_opens_no_empty_continued_line(
 ) {
     assert_eq!(page_cut(text, room), cut);
     assert_ne!(text[cut..].lines().next(), Some(""));
+}
+
+// A database holding this machine's row.
+fn database_of_this_machine() -> (TestDatabase, rusqlite::Connection) {
+    let database = TestDatabase::new(schema_parts());
+    let reader = database.opener()().expect("the test creates its database");
+    reader
+        .execute(
+            "INSERT INTO local_machine (singleton, machine_id, owner_user_id, name, minted_at)
+             VALUES (1, ?1, ?2, 'this Mac', ?3)",
+            [
+                mint_uuid_v7().to_string(),
+                mint_uuid_v7().to_string(),
+                WireInstant::now().as_str().to_owned(),
+            ],
+        )
+        .expect("the test records this machine");
+    (database, reader)
+}
+
+// The directory and the session store over `database`, its one provider holding no session
+// typed in a terminal.
+fn directory_and_sessions(database: &TestDatabase) -> (SessionDirectory, SessionService) {
+    let mut driver = MockProviderDriver::new();
+    driver
+        .expect_list_terminal_sessions()
+        .returning(|| async { Ok(Vec::new()) }.boxed());
+    driver
+        .expect_list_standalone_terminal_sessions()
+        .returning(|| async { Ok(Vec::new()) }.boxed());
+    let pool = Arc::new(DatabaseReadPool::new(
+        database.path(),
+        SESSION_SERVICE_STATEMENT_CAPACITY,
+    ));
+    let directory = SessionDirectory {
+        pool: Arc::clone(&pool),
+        providers: Arc::new(registry_of_first_providers(vec![
+            Arc::new(driver) as Arc<dyn ProviderDriver>
+        ])),
+        read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
+    };
+    let sessions = SessionService::new(
+        pool,
+        Arc::new(|_: &SessionId| None),
+        Arc::new(|_: &ProviderId| None),
+    );
+    (directory, sessions)
+}
+
+// The line cursor key derived from the tool-server key `keychain` keeps, read back anew as each
+// start of the daemon reads it.
+async fn cursor_key(keychain: &dyn SecretKeychain) -> LineCursorKey {
+    let key = ToolServerSecretKey::read_or_create(keychain)
+        .await
+        .expect("the test keychain keeps the key");
+    LineCursorKey::of(&key)
+}
+
+// The text a cut row's last line, or a page's last line, quotes last: its cursor.
+fn quoted_cursor(line: &str) -> &str {
+    line.rsplit('"').nth(1).expect("the line quotes a cursor")
 }

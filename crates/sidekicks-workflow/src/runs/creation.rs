@@ -29,60 +29,6 @@ use sidekicks_store::database::statement::{
 
 use crate::runs::step_rows::insert_pending_step;
 
-/// Everything a new run's row is written from; the run reads `new` until the engine admits it.
-#[derive(Clone, Debug)]
-pub(crate) struct WorkflowRunCreation {
-    /// The run.
-    pub(crate) workflow_run_id: WorkflowRunId,
-    /// The version the run pins for its whole life.
-    pub(crate) workflow_version_id: WorkflowVersionId,
-    /// The session the run belongs to.
-    pub(crate) session_id: SessionId,
-    /// How it was started.
-    pub(crate) mode: WorkflowRunMode,
-    /// The trigger node that started it.
-    pub(crate) trigger: WorkflowRunTrigger,
-    /// Who or what started it.
-    pub(crate) started_by: WorkflowStartedBy,
-    /// Its place in its chain.
-    pub(crate) chain: WorkflowRunChainPlace,
-    /// The guarded write of the run's execution context row, present only for a run that works in
-    /// a project's repository; refused, changing nothing, when its workspace's state changed since
-    /// it was bound. A rebuild writes none: the context's row is no projection.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the run engine's start, which writes the context with the run's row"
-        )
-    )]
-    pub(crate) execution_context: Option<WriteStatement>,
-    /// The workflow's provider as the run started; `None` when the workflow names none.
-    pub(crate) provider: Option<ProviderId>,
-    /// When the request, fire or call that started it did so, in the stored form.
-    pub(crate) started_at: WireInstant,
-    /// The input its trigger step starts on; `None` on a node run that reuses its trigger's step,
-    /// which writes no trigger row.
-    pub(crate) trigger_input: Option<WorkflowPayloadRef>,
-    /// The node a node run targets and what it covers; `None` on a whole run.
-    pub(crate) node_run: Option<WorkflowNodeRun>,
-    /// The run a retry retries; `None` on every run that is not a retry.
-    pub(crate) retried_run_id: Option<WorkflowRunId>,
-}
-
-/// The key of the step the run's trigger runs as: its first attempt, the run's first execution.
-pub(crate) fn trigger_step_key(
-    workflow_run_id: WorkflowRunId,
-    trigger: &WorkflowRunTrigger,
-) -> WorkflowStepKey {
-    WorkflowStepKey {
-        workflow_run_id,
-        node_id: trigger.node_id.clone(),
-        attempt: SafeInt::new(1).expect("one is a first attempt"),
-        execution_index: SafeInt::ZERO,
-    }
-}
-
 // A start's run row, `new`; a run id already stored is refused.
 static INSERT_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     let new_run = <&'static str>::from(WorkflowRunStatus::New);
@@ -164,6 +110,60 @@ static FULL_CHAIN_SQL: LazyLock<String> = LazyLock::new(|| {
   WHERE id = @chain_root_run_id AND chain_run_count IS NOT NULL AND NOT {CHAIN_HAS_ROOM_CONDITION}"
     )
 });
+
+/// Everything a new run's row is written from; the run reads `new` until the engine admits it.
+#[derive(Clone, Debug)]
+pub(crate) struct WorkflowRunCreation {
+    /// The run.
+    pub(crate) workflow_run_id: WorkflowRunId,
+    /// The version the run pins for its whole life.
+    pub(crate) workflow_version_id: WorkflowVersionId,
+    /// The session the run belongs to.
+    pub(crate) session_id: SessionId,
+    /// How it was started.
+    pub(crate) mode: WorkflowRunMode,
+    /// The trigger node that started it.
+    pub(crate) trigger: WorkflowRunTrigger,
+    /// Who or what started it.
+    pub(crate) started_by: WorkflowStartedBy,
+    /// Its place in its chain.
+    pub(crate) chain: WorkflowRunChainPlace,
+    /// The guarded write of the run's execution context row, present only for a run that works in
+    /// a project's repository; refused, changing nothing, when its workspace's state changed since
+    /// it was bound. A rebuild writes none: the context's row is no projection.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the run engine's start, which writes the context with the run's row"
+        )
+    )]
+    pub(crate) execution_context: Option<WriteStatement>,
+    /// The workflow's provider as the run started; `None` when the workflow names none.
+    pub(crate) provider: Option<ProviderId>,
+    /// When the request, fire or call that started it did so, in the stored form.
+    pub(crate) started_at: WireInstant,
+    /// The input its trigger step starts on; `None` on a node run that reuses its trigger's step,
+    /// which writes no trigger row.
+    pub(crate) trigger_input: Option<WorkflowPayloadRef>,
+    /// The node a node run targets and what it covers; `None` on a whole run.
+    pub(crate) node_run: Option<WorkflowNodeRun>,
+    /// The run a retry retries; `None` on every run that is not a retry.
+    pub(crate) retried_run_id: Option<WorkflowRunId>,
+}
+
+/// The key of the step the run's trigger runs as: its first attempt, the run's first execution.
+pub(crate) fn trigger_step_key(
+    workflow_run_id: WorkflowRunId,
+    trigger: &WorkflowRunTrigger,
+) -> WorkflowStepKey {
+    WorkflowStepKey {
+        workflow_run_id,
+        node_id: trigger.node_id.clone(),
+        attempt: SafeInt::new(1).expect("one is a first attempt"),
+        execution_index: SafeInt::ZERO,
+    }
+}
 
 /// Where the run's write holds its execution context's row, right after its chain's statements: a
 /// refusal at this statement is a workspace that left `ready`, a mount detached or a checkout

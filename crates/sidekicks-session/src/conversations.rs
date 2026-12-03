@@ -1,8 +1,6 @@
 //! The provider conversations a session ran on, each with the recovery data that names the home
 //! holding it, read for the whole-session purge and the memory switch.
 
-pub mod purge;
-
 use std::collections::HashSet;
 
 use rusqlite::Connection;
@@ -12,6 +10,8 @@ use sidekicks_provider::driver::session_control::SessionConversation;
 use sidekicks_provider::left_conversations::read_left_conversations;
 
 use crate::run::stored_leg::read_session_bindings;
+
+pub mod purge;
 
 /// The statements [`read_session_conversations`] prepares on a read connection: the session's
 /// runs, their bindings and the conversations the session left.

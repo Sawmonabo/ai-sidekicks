@@ -11,6 +11,11 @@ use sidekicks_store::database::schema::{SchemaPart, SchemaParts};
 use sidekicks_store::database::sql_list::sql_list_of_every;
 use strum::{IntoStaticStr, VariantArray};
 
+/// The workspace part of the daemon's schema: projects and their clone starts' keys, then the
+/// repository mounts that name them, then the chats holding each chat folder and the workspaces
+/// bound to those mounts, in foreign-key order.
+pub(crate) static WORKSPACE_SCHEMA_SQL: LazyLock<String> = LazyLock::new(workspace_schema_sql);
+
 /// Where a project's clone stands while the project is `cloning`: git running, failed with git's
 /// words, canceled by the person, or interrupted by the service's restart or stop. Converts to the
 /// word the `projects.clone_outcome` column holds.
@@ -39,11 +44,6 @@ pub enum MountOrigin {
     /// A chat's managed workspace.
     Managed,
 }
-
-/// The workspace part of the daemon's schema: projects and their clone starts' keys, then the
-/// repository mounts that name them, then the chats holding each chat folder and the workspaces
-/// bound to those mounts, in foreign-key order.
-pub(crate) static WORKSPACE_SCHEMA_SQL: LazyLock<String> = LazyLock::new(workspace_schema_sql);
 
 /// The store's list and the workspace part.
 pub(crate) fn schema_parts() -> SchemaParts {

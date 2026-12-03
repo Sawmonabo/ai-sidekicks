@@ -18,8 +18,7 @@ use sidekicks_workspace::project::records::ProjectRecords;
 use crate::daemon::process::repo_services::RepoServices;
 use crate::daemon::process::worktree_sources::WorktreeSources;
 
-/// What the worktree services are built from: the start's handles, lent, and the git and spawner the
-/// services keep, owned.
+/// The start's handles are lent to the worktree services, which own the git runner and spawner.
 pub(super) struct WorktreeServiceStart<'start> {
     /// The database's read pool.
     pub(super) reads: &'start Arc<DatabaseReadPool>,

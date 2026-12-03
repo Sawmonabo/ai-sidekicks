@@ -28,99 +28,6 @@ struct Caller {
     access: String,
 }
 
-async fn sign_in_caller(relay: &Relay) -> Caller {
-    relay.add_user_with_passkey(USER, HANDLE, PASSKEY, 0);
-    relay.add_user_with_passkey(OTHER_USER, OTHER_HANDLE, OTHER_PASSKEY, 0);
-    sign_in_holder(relay, PASSKEY, HANDLE).await
-}
-
-// Signs in the holder of `passkey`, whose user handle is `handle`, under a fresh key.
-async fn sign_in_holder(relay: &Relay, passkey: &str, handle: &str) -> Caller {
-    let key = DpopKey::generate();
-    let (status, _, signed_in) = sign_in(relay, &relay.router, &key, passkey, handle, 1).await;
-    assert_eq!(status, StatusCode::OK, "{signed_in}");
-    let access = signed_in["accessToken"]
-        .as_str()
-        .expect("a token")
-        .to_owned();
-    Caller { key, access }
-}
-
-// Issues registration options to `caller` and answers them.
-async fn issue_options(relay: &Relay, caller: &Caller) -> serde_json::Value {
-    let authorization = format!("DPoP {}", caller.access);
-    let proof = caller.key.prove(ISSUE_PATH, Some(&caller.access));
-    let headers = [
-        ("Authorization", authorization.as_str()),
-        ("DPoP", proof.as_str()),
-    ];
-    let (status, _, issued) = call(&relay.router, post(ISSUE_PATH, &json!({}), &headers)).await;
-    assert_eq!(status, StatusCode::OK, "{issued}");
-    issued
-}
-
-// Issues registration options and verifies `credential_id` under them, the verifier answering
-// `verdict`; answers the issued options and the verify's reply.
-async fn register(
-    relay: &Relay,
-    caller: &Caller,
-    credential_id: &str,
-    verdict: serde_json::Value,
-) -> (serde_json::Value, StatusCode, serde_json::Value) {
-    let issued = issue_options(relay, caller).await;
-    relay.verifier.answer(&verdict);
-    let (status, verified) =
-        verify_new_passkey(relay, caller, &issued["transactionId"], credential_id).await;
-    (issued, status, verified)
-}
-
-// Verifies `credential_id` as `caller`'s new passkey under `transaction_id`.
-async fn verify_new_passkey(
-    relay: &Relay,
-    caller: &Caller,
-    transaction_id: &serde_json::Value,
-    credential_id: &str,
-) -> (StatusCode, serde_json::Value) {
-    let authorization = format!("DPoP {}", caller.access);
-    let body = json!({
-        "transactionId": transaction_id,
-        "response": {
-            "id": credential_id,
-            "rawId": credential_id,
-            "type": "public-key",
-            "clientExtensionResults": {},
-            "response": {
-                "clientDataJSON": "AA",
-                "attestationObject": "AA",
-                "transports": ["internal", "hybrid"],
-            },
-        },
-    });
-    let proof = caller.key.prove(VERIFY_PATH, Some(&caller.access));
-    let headers = [
-        ("Authorization", authorization.as_str()),
-        ("DPoP", proof.as_str()),
-    ];
-    let (status, _, verified) = call(&relay.router, post(VERIFY_PATH, &body, &headers)).await;
-    (status, verified)
-}
-
-fn verified(credential_id: &str, aaguid: &str) -> serde_json::Value {
-    json!({
-        "verified": true,
-        "credentialId": credential_id,
-        "publicKey": { "coseAlgorithm": -7, "coseKey": "pQECAyYgAQ" },
-        "aaguid": aaguid,
-        "counter": 0,
-    })
-}
-
-fn count_challenges(relay: &Relay) -> usize {
-    relay
-        .query("SELECT challenge FROM webauthn_challenges")
-        .len()
-}
-
 #[tokio::test]
 async fn a_refused_attestation_writes_nothing_and_spends_its_challenge() {
     let relay = start_relay();
@@ -260,4 +167,97 @@ async fn a_new_passkey_is_named_from_the_authenticator_list() {
         retired.get("providerName").is_none(),
         "a retired list names none"
     );
+}
+
+async fn sign_in_caller(relay: &Relay) -> Caller {
+    relay.add_user_with_passkey(USER, HANDLE, PASSKEY, 0);
+    relay.add_user_with_passkey(OTHER_USER, OTHER_HANDLE, OTHER_PASSKEY, 0);
+    sign_in_holder(relay, PASSKEY, HANDLE).await
+}
+
+// Signs in the holder of `passkey`, whose user handle is `handle`, under a fresh key.
+async fn sign_in_holder(relay: &Relay, passkey: &str, handle: &str) -> Caller {
+    let key = DpopKey::generate();
+    let (status, _, signed_in) = sign_in(relay, &relay.router, &key, passkey, handle, 1).await;
+    assert_eq!(status, StatusCode::OK, "{signed_in}");
+    let access = signed_in["accessToken"]
+        .as_str()
+        .expect("a token")
+        .to_owned();
+    Caller { key, access }
+}
+
+// Issues registration options to `caller` and answers them.
+async fn issue_options(relay: &Relay, caller: &Caller) -> serde_json::Value {
+    let authorization = format!("DPoP {}", caller.access);
+    let proof = caller.key.prove(ISSUE_PATH, Some(&caller.access));
+    let headers = [
+        ("Authorization", authorization.as_str()),
+        ("DPoP", proof.as_str()),
+    ];
+    let (status, _, issued) = call(&relay.router, post(ISSUE_PATH, &json!({}), &headers)).await;
+    assert_eq!(status, StatusCode::OK, "{issued}");
+    issued
+}
+
+// Issues registration options and verifies `credential_id` under them, the verifier answering
+// `verdict`; answers the issued options and the verify's reply.
+async fn register(
+    relay: &Relay,
+    caller: &Caller,
+    credential_id: &str,
+    verdict: serde_json::Value,
+) -> (serde_json::Value, StatusCode, serde_json::Value) {
+    let issued = issue_options(relay, caller).await;
+    relay.verifier.answer(&verdict);
+    let (status, verified) =
+        verify_new_passkey(relay, caller, &issued["transactionId"], credential_id).await;
+    (issued, status, verified)
+}
+
+// Verifies `credential_id` as `caller`'s new passkey under `transaction_id`.
+async fn verify_new_passkey(
+    relay: &Relay,
+    caller: &Caller,
+    transaction_id: &serde_json::Value,
+    credential_id: &str,
+) -> (StatusCode, serde_json::Value) {
+    let authorization = format!("DPoP {}", caller.access);
+    let body = json!({
+        "transactionId": transaction_id,
+        "response": {
+            "id": credential_id,
+            "rawId": credential_id,
+            "type": "public-key",
+            "clientExtensionResults": {},
+            "response": {
+                "clientDataJSON": "AA",
+                "attestationObject": "AA",
+                "transports": ["internal", "hybrid"],
+            },
+        },
+    });
+    let proof = caller.key.prove(VERIFY_PATH, Some(&caller.access));
+    let headers = [
+        ("Authorization", authorization.as_str()),
+        ("DPoP", proof.as_str()),
+    ];
+    let (status, _, verified) = call(&relay.router, post(VERIFY_PATH, &body, &headers)).await;
+    (status, verified)
+}
+
+fn verified(credential_id: &str, aaguid: &str) -> serde_json::Value {
+    json!({
+        "verified": true,
+        "credentialId": credential_id,
+        "publicKey": { "coseAlgorithm": -7, "coseKey": "pQECAyYgAQ" },
+        "aaguid": aaguid,
+        "counter": 0,
+    })
+}
+
+fn count_challenges(relay: &Relay) -> usize {
+    relay
+        .query("SELECT challenge FROM webauthn_challenges")
+        .len()
 }

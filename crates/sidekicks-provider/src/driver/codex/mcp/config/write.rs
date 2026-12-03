@@ -58,6 +58,13 @@ const RELOAD_UNANSWERED_WORDS: &str =
 /// The words for a switch of a binding whose switch Codex's config does not keep.
 const NO_SWITCH_WORDS: &str = "Codex's config keeps no switch for this server.";
 
+/// The batch write's reply, by the status it names.
+#[derive(Deserialize)]
+struct BatchWriteReply {
+    /// Whether the write landed as written or under an override.
+    status: String,
+}
+
 impl CodexDriver {
     /// What Codex's config holds for `binding`, read on the service on the person's own Codex
     /// folder at the binding's folder. Fails as the service's start or the config read fails.
@@ -259,13 +266,6 @@ async fn write_user_file(
     }
 }
 
-/// The batch write's reply, by the status it names.
-#[derive(Deserialize)]
-struct BatchWriteReply {
-    /// Whether the write landed as written or under an override.
-    status: String,
-}
-
 /// The members of `server_name`'s entry that `edits` set: the key after the entry's own path, or
 /// every key of a value written to the entry's path whole.
 fn written_members(edits: &[(String, Value)], server_name: &McpServerName) -> Vec<String> {
@@ -455,47 +455,6 @@ mod tests {
     /// How long a write and its script run before the test fails instead of hanging.
     const SCRIPT_WAIT: Duration = Duration::from_secs(10);
 
-    fn user_binding(server_name: &str) -> McpWritableBindingRef {
-        serde_json::from_value(json!({
-            "scope": "user", "provider": "codex", "serverName": server_name,
-        }))
-        .expect("the test's binding reads")
-    }
-
-    fn members(value: Value) -> Map<String, Value> {
-        serde_json::from_value(value).expect("the test's entry is an object")
-    }
-
-    fn observed(entry: Value) -> McpServerObserved {
-        McpServerObserved {
-            entry: McpServerObservedEntry::Present(McpServerEntry::from_json(entry)),
-            config_version: Some("sha256:old".to_owned()),
-            config_files: vec![format!("{HOME}/.codex/config.toml")],
-        }
-    }
-
-    fn refusal(sent: &Value, code: i64, message: &str, data: &Value) -> Value {
-        json!({
-            "jsonrpc": "2.0",
-            "id": sent["id"],
-            "error": { "code": code, "message": message, "data": data },
-        })
-    }
-
-    // The batch write's edits by key path, each checked to replace what its path holds.
-    fn edits_by_path(sent: &Value) -> Map<String, Value> {
-        sent["params"]["edits"]
-            .as_array()
-            .expect("the write sends its edits")
-            .iter()
-            .map(|edit| {
-                assert_eq!(edit["mergeStrategy"], "replace", "{edit}");
-                let path = edit["keyPath"].as_str().expect("an edit names its path");
-                (path.to_owned(), edit["value"].clone())
-            })
-            .collect()
-    }
-
     // Killed by a retry, a reload after the conflict, and a version not read again.
     #[tokio::test]
     async fn a_version_conflict_answers_both_versions_and_sends_nothing_more() {
@@ -610,5 +569,46 @@ mod tests {
         assert_eq!(is_refused_as_file_fault, is_file_fault);
         assert!(!words.contains(SECRET), "{words}");
         assert!(script.sent.try_recv().is_err(), "nothing follows a refusal");
+    }
+
+    fn user_binding(server_name: &str) -> McpWritableBindingRef {
+        serde_json::from_value(json!({
+            "scope": "user", "provider": "codex", "serverName": server_name,
+        }))
+        .expect("the test's binding reads")
+    }
+
+    fn members(value: Value) -> Map<String, Value> {
+        serde_json::from_value(value).expect("the test's entry is an object")
+    }
+
+    fn observed(entry: Value) -> McpServerObserved {
+        McpServerObserved {
+            entry: McpServerObservedEntry::Present(McpServerEntry::from_json(entry)),
+            config_version: Some("sha256:old".to_owned()),
+            config_files: vec![format!("{HOME}/.codex/config.toml")],
+        }
+    }
+
+    fn refusal(sent: &Value, code: i64, message: &str, data: &Value) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": sent["id"],
+            "error": { "code": code, "message": message, "data": data },
+        })
+    }
+
+    // The batch write's edits by key path, each checked to replace what its path holds.
+    fn edits_by_path(sent: &Value) -> Map<String, Value> {
+        sent["params"]["edits"]
+            .as_array()
+            .expect("the write sends its edits")
+            .iter()
+            .map(|edit| {
+                assert_eq!(edit["mergeStrategy"], "replace", "{edit}");
+                let path = edit["keyPath"].as_str().expect("an edit names its path");
+                (path.to_owned(), edit["value"].clone())
+            })
+            .collect()
     }
 }

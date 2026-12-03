@@ -8,20 +8,6 @@ use super::{SECRET, secret_page};
 use crate::questions::orphaned_answers::OwedQuestionContinue;
 use crate::questions::service::test_fixture::{Fixture, choice_page};
 
-impl Fixture {
-    /// How many orphaned rows the database holds.
-    fn orphaned_rows(&self) -> i64 {
-        self.database
-            .reader()
-            .query_row(
-                "SELECT COUNT(*) FROM question_orphaned_answers",
-                [],
-                |row| row.get(0),
-            )
-            .expect("the orphaned rows count")
-    }
-}
-
 // An answer given while no request holds its question, as after a restart, settles it answered,
 // writes the person's turn and moves the run back to `running` with nothing sent, and keeps the
 // answer: the same pages asked again under a new request are answered with it once, through the
@@ -147,4 +133,18 @@ async fn a_secret_answer_is_kept_in_memory_only() {
         &handed[0].1[..],
         [QuestionAnswer::Secret { value }] if value.as_str() == SECRET
     ));
+}
+
+impl Fixture {
+    /// How many orphaned rows the database holds.
+    fn orphaned_rows(&self) -> i64 {
+        self.database
+            .reader()
+            .query_row(
+                "SELECT COUNT(*) FROM question_orphaned_answers",
+                [],
+                |row| row.get(0),
+            )
+            .expect("the orphaned rows count")
+    }
 }

@@ -3,11 +3,6 @@
 //! item of the session's queue handed to the test, which handles it the way the session's task
 //! does.
 
-mod daemon_turns;
-pub(crate) mod one_folder;
-pub(crate) mod relaunches;
-pub(crate) mod status_sink;
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -119,6 +114,11 @@ use crate::runtime_binding::test_store::{
 use crate::runtime_binding::writer::RuntimeBindingWriter;
 use crate::spawn_environment::ReservedEnvironmentNames;
 
+mod daemon_turns;
+pub(crate) mod one_folder;
+pub(crate) mod relaunches;
+pub(crate) mod status_sink;
+
 pub(crate) use self::daemon_turns::TestDaemonTurnBindings;
 
 /// The conversation a test session starts on.
@@ -178,6 +178,20 @@ pub(crate) struct TestCodexTask {
     items: mpsc::UnboundedReceiver<CodexSessionInbound>,
     context_readings: CodexSessionContextReadings,
 }
+
+/// A disposal the tests read none of.
+struct NoDisposal;
+
+/// Binds no file: the tests' messages carry none.
+struct NoAttachments;
+
+/// Hands each item of the session's queue to the test.
+struct ItemsToTest {
+    items: mpsc::UnboundedSender<CodexSessionInbound>,
+}
+
+/// Frame effects the tests read none of.
+struct NoEffects;
 
 impl TestCodexSession {
     /// A session on conversation [`TEST_THREAD`] at Ask, registered on its service, with no
@@ -528,6 +542,21 @@ impl TestCodexTask {
         self.waiters.settle(&self.record);
     }
 
+    /// Runs `flow` while handling each item of the session's queue as the session's task does,
+    /// in arrival order, and answers `flow`'s output.
+    pub(crate) async fn drive<Output>(&mut self, flow: impl Future<Output = Output>) -> Output {
+        let mut flow = std::pin::pin!(flow);
+        loop {
+            tokio::select! {
+                biased;
+                output = &mut flow => return output,
+                item = self.items.recv() => {
+                    self.handle(item.expect("the session's queue is open")).await;
+                }
+            }
+        }
+    }
+
     // What a frame's delivery reported, applied as the session's intake applies it.
     async fn apply(&mut self, routed: CodexRoutedFrames) {
         apply_codex_routed_frames(
@@ -544,21 +573,6 @@ impl TestCodexTask {
             routed,
         )
         .await;
-    }
-
-    /// Runs `flow` while handling each item of the session's queue as the session's task does,
-    /// in arrival order, and answers `flow`'s output.
-    pub(crate) async fn drive<Output>(&mut self, flow: impl Future<Output = Output>) -> Output {
-        let mut flow = std::pin::pin!(flow);
-        loop {
-            tokio::select! {
-                biased;
-                output = &mut flow => return output,
-                item = self.items.recv() => {
-                    self.handle(item.expect("the session's queue is open")).await;
-                }
-            }
-        }
     }
 }
 
@@ -626,14 +640,6 @@ pub(crate) async fn open_test_record(
         )
         .await;
     (record, routing)
-}
-
-/// The posture a test session's record runs at: read-only over the whole disk.
-fn test_record_posture() -> ExecutionPosture {
-    compose_execution_posture(
-        PermissionLevel::Readonly,
-        FilesystemPath::new("/".to_owned()).expect("the root is a path"),
-    )
 }
 
 /// The settings of a test session's conversation at Ask.
@@ -760,15 +766,9 @@ pub(crate) fn turn_reply(turn_id: &str) -> Value {
     json!({"turn": {"id": turn_id, "items": [], "status": "inProgress"}})
 }
 
-/// A disposal the tests read none of.
-struct NoDisposal;
-
 impl CodexSessionDisposal for NoDisposal {
     fn dispose(&self, _session_id: SessionId) {}
 }
-
-/// Binds no file: the tests' messages carry none.
-struct NoAttachments;
 
 impl AttachmentResolver for NoAttachments {
     fn resolve_attachments(
@@ -779,11 +779,6 @@ impl AttachmentResolver for NoAttachments {
     {
         async { Ok(Vec::new()) }.boxed()
     }
-}
-
-/// Hands each item of the session's queue to the test.
-struct ItemsToTest {
-    items: mpsc::UnboundedSender<CodexSessionInbound>,
 }
 
 impl ItemsToTest {
@@ -855,9 +850,6 @@ impl CodexSessionInboundHandler for ItemsToTest {
     }
 }
 
-/// Frame effects the tests read none of.
-struct NoEffects;
-
 impl CodexFrameEffects for NoEffects {
     fn withdraw_ask(
         &self,
@@ -879,4 +871,12 @@ impl CodexFrameEffects for NoEffects {
     fn plan_proposed(&self, _run: &CodexRowRun, _text: &str, _turn_id: &str, _item_id: &str) {}
 
     fn question_asked(&self, _question: ProviderQuestion) {}
+}
+
+/// The posture a test session's record runs at: read-only over the whole disk.
+fn test_record_posture() -> ExecutionPosture {
+    compose_execution_posture(
+        PermissionLevel::Readonly,
+        FilesystemPath::new("/".to_owned()).expect("the root is a path"),
+    )
 }

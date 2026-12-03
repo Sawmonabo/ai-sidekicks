@@ -33,6 +33,12 @@ use tokio::time::timeout;
 use super::{DriverCalls, Fixture, WAIT, client_key, fixture, queue_over, recording_driver};
 use crate::error::QueueError;
 
+/// The words of the plan messages the tests send.
+pub(super) const PLAN_MESSAGE_TEXT: &str = "Implement the plan.";
+
+/// The device whose verdict the tests' plan messages carry out.
+const VERDICT_DEVICE: &str = "device-verdict";
+
 // A send into a paused run resumes it with the message, which the provider is handed on the
 // continue and reads admitted, and the run is running. Killed by leaving the message waiting
 // while the run stays paused.
@@ -91,78 +97,6 @@ async fn a_send_whose_lead_run_started_meanwhile_goes_into_it() {
         .expect("the test counts the runs");
     assert_eq!(runs, 1);
     assert_eq!(calls.steers(), [(item_id, false)]);
-}
-
-impl Fixture {
-    /// Queues a review of the session's staged set under `key` as `session.codeReview.start` does,
-    /// and answers the queued item's id.
-    async fn queue_review(&self, key: ClientUuid) -> QueueItemId {
-        let queued = timeout(
-            WAIT,
-            self.queue.queue_review(SessionCodeReviewStartRequest {
-                session_id: self.session_id,
-                client_idempotency_key: key,
-                target: SessionReviewTarget::Staged,
-            }),
-        )
-        .await
-        .expect("the review answers")
-        .expect("the review is queued");
-        queue_item_id_of(&queued)
-    }
-
-    /// Sends again, or edits, the item `replaces` as a person's send naming it does, and answers
-    /// the send. Fails as the queue refuses it.
-    async fn replace_item(
-        &self,
-        replaces: QueueItemId,
-    ) -> Result<AgentQueueItemCreateResponse, QueueError> {
-        self.replace_item_carrying(replaces, |_| {}).await
-    }
-
-    /// Sends again the item `replaces` with what `carry` adds to the send, and answers the send.
-    pub(super) async fn replace_item_carrying(
-        &self,
-        replaces: QueueItemId,
-        carry: impl FnOnce(&mut AgentQueueItemCreateRequest),
-    ) -> Result<AgentQueueItemCreateResponse, QueueError> {
-        let mut request = AgentQueueItemCreateRequest {
-            session_id: self.session_id,
-            to: None,
-            workspace_id: None,
-            client_idempotency_key: client_key(),
-            content: MessageText::new("Look again".to_owned()).expect("a test message"),
-            attachments: None,
-            skills: None,
-            replaces_queue_item_id: Some(replaces),
-            answers_question_id: None,
-            output_speed_for_turn: None,
-        };
-        carry(&mut request);
-        timeout(
-            WAIT,
-            self.queue.create(
-                request,
-                DeviceId::new("device-1".to_owned()).expect("a test device id"),
-            ),
-        )
-        .await
-        .expect("the send answers")
-    }
-
-    /// The session's one stored review.
-    fn stored_review(&self) -> QueueItemRecord {
-        let item_id = self
-            .database
-            .reader()
-            .query_row(
-                "SELECT id FROM queue_items WHERE json_extract(payload, '$.kind') = 'review'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .expect("the test reads its one review");
-        self.stored_item(QueueItemId::new(&item_id).expect("a stored id is a queue item id"))
-    }
 }
 
 // A review queued behind a running turn waits for that run's end: a message sent after it is
@@ -335,11 +269,154 @@ async fn a_send_repeated_after_its_account_was_removed_answers_the_saved_one() {
     assert_eq!(fixture.count_items(), 1);
 }
 
-/// The words of the plan messages the tests send.
-pub(super) const PLAN_MESSAGE_TEXT: &str = "Implement the plan.";
+// A plan message on a session with no live run opens a run of its own at once, through the driver
+// as a message of its words alone, and reads admitted; its transcript row is `user.message.sent`
+// naming the verdict's device as its actor and carrying the plan, with no voice origin. Killed by
+// a plan message opened as a review, a row naming another actor, one without the plan, and the
+// plan put on the message's origin.
+#[tokio::test]
+async fn a_plan_message_at_rest_opens_a_run_of_its_own_recorded_with_its_plan() {
+    let calls = Arc::new(DriverCalls::default());
+    let fixture = fixture(recording_driver(&calls)).await;
+    let plan_id = new_plan_id();
 
-/// The device whose verdict the tests' plan messages carry out.
-const VERDICT_DEVICE: &str = "device-verdict";
+    let item_id = fixture
+        .send_plan_message(plan_id, PlanMessageKind::Build, client_key())
+        .await;
+    fixture.queue.stop().await;
+
+    let item = fixture.stored_item(item_id);
+    let run_id = item
+        .target_run_id
+        .expect("the plan message waits for its run");
+    assert_eq!(calls.starts(), [(run_id, item_id)]);
+    assert_eq!(calls.opening_items(), [plan_message_opening()]);
+    assert_eq!(item.state, RecordedQueueItemState::Admitted);
+    let sent = fixture.sent_message_payload(item_id);
+    assert_eq!(sent["actor"], json!(VERDICT_DEVICE));
+    assert_eq!(sent["deviceId"], json!(VERDICT_DEVICE));
+    assert_eq!(sent["message"], json!(PLAN_MESSAGE_TEXT));
+    assert_eq!(
+        sent["planMessage"],
+        json!({ "planId": plan_id, "kind": "build" })
+    );
+    assert!(sent.get("origin").is_none(), "{sent}");
+}
+
+// A person's removal of a waiting build message is admitted as any message of theirs and reads
+// canceled, while one of a hand-off's seed is refused `agent.queueItem.changeRefused`,
+// `handOffSeed`, the seed still waiting and nothing written. Killed by a seed a person cancels,
+// and by a build message's removal refused as a seed's.
+#[tokio::test]
+async fn a_person_removes_a_build_message_but_never_a_hand_off_s_seed() {
+    let calls = Arc::new(DriverCalls::default());
+    let fixture = fixture(recording_driver(&calls)).await;
+    fixture.insert_run("running").await;
+    let build_id = fixture
+        .send_plan_message(new_plan_id(), PlanMessageKind::Build, client_key())
+        .await;
+    let seed_id = fixture
+        .send_plan_message(new_plan_id(), PlanMessageKind::Seed, client_key())
+        .await;
+
+    fixture
+        .cancel_item(build_id)
+        .await
+        .expect("the build message is removed");
+    let events = fixture.count_events(None, None);
+    let seed_canceled = fixture.cancel_item(seed_id).await;
+    fixture.queue.stop().await;
+
+    assert_eq!(
+        fixture.stored_state(build_id),
+        RecordedQueueItemState::Canceled
+    );
+    let Err(QueueError::Refused(DomainError { code, detail, .. })) = seed_canceled else {
+        panic!("the seed's removal is refused, got {seed_canceled:?}");
+    };
+    assert_eq!(code, RefusalCode::AgentQueueItemChangeRefused);
+    assert_eq!(
+        detail.expect("the refusal names its reason")["reason"],
+        json!("handOffSeed")
+    );
+    assert_eq!(
+        fixture.stored_state(seed_id),
+        RecordedQueueItemState::Queued
+    );
+    assert_eq!(fixture.count_events(None, None), events);
+}
+
+impl Fixture {
+    /// Queues a review of the session's staged set under `key` as `session.codeReview.start` does,
+    /// and answers the queued item's id.
+    async fn queue_review(&self, key: ClientUuid) -> QueueItemId {
+        let queued = timeout(
+            WAIT,
+            self.queue.queue_review(SessionCodeReviewStartRequest {
+                session_id: self.session_id,
+                client_idempotency_key: key,
+                target: SessionReviewTarget::Staged,
+            }),
+        )
+        .await
+        .expect("the review answers")
+        .expect("the review is queued");
+        queue_item_id_of(&queued)
+    }
+
+    /// Sends again, or edits, the item `replaces` as a person's send naming it does, and answers
+    /// the send. Fails as the queue refuses it.
+    async fn replace_item(
+        &self,
+        replaces: QueueItemId,
+    ) -> Result<AgentQueueItemCreateResponse, QueueError> {
+        self.replace_item_carrying(replaces, |_| {}).await
+    }
+
+    /// Sends again the item `replaces` with what `carry` adds to the send, and answers the send.
+    pub(super) async fn replace_item_carrying(
+        &self,
+        replaces: QueueItemId,
+        carry: impl FnOnce(&mut AgentQueueItemCreateRequest),
+    ) -> Result<AgentQueueItemCreateResponse, QueueError> {
+        let mut request = AgentQueueItemCreateRequest {
+            session_id: self.session_id,
+            to: None,
+            workspace_id: None,
+            client_idempotency_key: client_key(),
+            content: MessageText::new("Look again".to_owned()).expect("a test message"),
+            attachments: None,
+            skills: None,
+            replaces_queue_item_id: Some(replaces),
+            answers_question_id: None,
+            output_speed_for_turn: None,
+        };
+        carry(&mut request);
+        timeout(
+            WAIT,
+            self.queue.create(
+                request,
+                DeviceId::new("device-1".to_owned()).expect("a test device id"),
+            ),
+        )
+        .await
+        .expect("the send answers")
+    }
+
+    /// The session's one stored review.
+    fn stored_review(&self) -> QueueItemRecord {
+        let item_id = self
+            .database
+            .reader()
+            .query_row(
+                "SELECT id FROM queue_items WHERE json_extract(payload, '$.kind') = 'review'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("the test reads its one review");
+        self.stored_item(QueueItemId::new(&item_id).expect("a stored id is a queue item id"))
+    }
+}
 
 impl Fixture {
     /// Sends the daemon's plan message of `kind` for `plan_id` under `key`, for the verdict of
@@ -426,81 +503,4 @@ fn plan_message_opening() -> RunOpeningItem {
         attachments: Vec::new(),
         skills: Vec::new(),
     }
-}
-
-// A plan message on a session with no live run opens a run of its own at once, through the driver
-// as a message of its words alone, and reads admitted; its transcript row is `user.message.sent`
-// naming the verdict's device as its actor and carrying the plan, with no voice origin. Killed by
-// a plan message opened as a review, a row naming another actor, one without the plan, and the
-// plan put on the message's origin.
-#[tokio::test]
-async fn a_plan_message_at_rest_opens_a_run_of_its_own_recorded_with_its_plan() {
-    let calls = Arc::new(DriverCalls::default());
-    let fixture = fixture(recording_driver(&calls)).await;
-    let plan_id = new_plan_id();
-
-    let item_id = fixture
-        .send_plan_message(plan_id, PlanMessageKind::Build, client_key())
-        .await;
-    fixture.queue.stop().await;
-
-    let item = fixture.stored_item(item_id);
-    let run_id = item
-        .target_run_id
-        .expect("the plan message waits for its run");
-    assert_eq!(calls.starts(), [(run_id, item_id)]);
-    assert_eq!(calls.opening_items(), [plan_message_opening()]);
-    assert_eq!(item.state, RecordedQueueItemState::Admitted);
-    let sent = fixture.sent_message_payload(item_id);
-    assert_eq!(sent["actor"], json!(VERDICT_DEVICE));
-    assert_eq!(sent["deviceId"], json!(VERDICT_DEVICE));
-    assert_eq!(sent["message"], json!(PLAN_MESSAGE_TEXT));
-    assert_eq!(
-        sent["planMessage"],
-        json!({ "planId": plan_id, "kind": "build" })
-    );
-    assert!(sent.get("origin").is_none(), "{sent}");
-}
-
-// A person's removal of a waiting build message is admitted as any message of theirs and reads
-// canceled, while one of a hand-off's seed is refused `agent.queueItem.changeRefused`,
-// `handOffSeed`, the seed still waiting and nothing written. Killed by a seed a person cancels,
-// and by a build message's removal refused as a seed's.
-#[tokio::test]
-async fn a_person_removes_a_build_message_but_never_a_hand_off_s_seed() {
-    let calls = Arc::new(DriverCalls::default());
-    let fixture = fixture(recording_driver(&calls)).await;
-    fixture.insert_run("running").await;
-    let build_id = fixture
-        .send_plan_message(new_plan_id(), PlanMessageKind::Build, client_key())
-        .await;
-    let seed_id = fixture
-        .send_plan_message(new_plan_id(), PlanMessageKind::Seed, client_key())
-        .await;
-
-    fixture
-        .cancel_item(build_id)
-        .await
-        .expect("the build message is removed");
-    let events = fixture.count_events(None, None);
-    let seed_canceled = fixture.cancel_item(seed_id).await;
-    fixture.queue.stop().await;
-
-    assert_eq!(
-        fixture.stored_state(build_id),
-        RecordedQueueItemState::Canceled
-    );
-    let Err(QueueError::Refused(DomainError { code, detail, .. })) = seed_canceled else {
-        panic!("the seed's removal is refused, got {seed_canceled:?}");
-    };
-    assert_eq!(code, RefusalCode::AgentQueueItemChangeRefused);
-    assert_eq!(
-        detail.expect("the refusal names its reason")["reason"],
-        json!("handOffSeed")
-    );
-    assert_eq!(
-        fixture.stored_state(seed_id),
-        RecordedQueueItemState::Queued
-    );
-    assert_eq!(fixture.count_events(None, None), events);
 }

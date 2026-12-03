@@ -9,10 +9,6 @@
 //! worked in when its session had none goes too, with the workflow's runs folder when that leaves
 //! it empty. Each deleted run's git common folder is answered, so its snapshot refs can be pruned.
 
-pub(crate) mod keep;
-#[cfg(test)]
-mod tests;
-
 use std::borrow::Cow;
 use std::error::Error;
 use std::fmt::{self, Display};
@@ -59,6 +55,8 @@ use crate::runs::record::{
     GOING_RUN_STATUSES_SQL, RunProgress, StoredInstantBound, finished_run_condition,
     parked_failed_run_condition, read_run_progress, stored_instant_bound,
 };
+
+pub(crate) mod keep;
 
 /// The statements the deletion's reads run: the run a delete removes, the runs a bulk delete
 /// removes, the bulk delete's preview, and a refused run's status.
@@ -882,3 +880,6 @@ pub(crate) async fn remove_run_folder(folder: PathBuf) -> Result<(), (PathBuf, i
         Err(removal) => Err((runs_folder, removal)),
     }
 }
+
+#[cfg(test)]
+mod tests;

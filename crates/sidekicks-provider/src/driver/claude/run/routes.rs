@@ -136,6 +136,15 @@ struct RouteTables {
     apart_stops: HashMap<RunId, ClaudeApartRunStop>,
 }
 
+/// The run-to-session routes of the Claude driver's sessions. Its lock is never held across an
+/// await.
+#[derive(Default)]
+pub(crate) struct ClaudeRunRoutes {
+    tables: Mutex<RouteTables>,
+    // Woken each time a helper's child run is bound.
+    child_bound: Notify,
+}
+
 impl RouteTables {
     // Changes the session's turn where `change` says it did, counting the change, and answers what
     // `change` answers; a session whose turn is not kept answers as a free turn would, and its turn
@@ -217,15 +226,6 @@ impl RouteTables {
             Some(TurnHolder::Run { .. } | TurnHolder::Command) | None => (false, ()),
         });
     }
-}
-
-/// The run-to-session routes of the Claude driver's sessions. Its lock is never held across an
-/// await.
-#[derive(Default)]
-pub(crate) struct ClaudeRunRoutes {
-    tables: Mutex<RouteTables>,
-    // Woken each time a helper's child run is bound.
-    child_bound: Notify,
 }
 
 impl ClaudeRunRoutes {

@@ -59,28 +59,6 @@ enum IntentLeft {
     Unwritable,
 }
 
-// The trigger of `run_id`'s one `interrupted` end in `home`'s store.
-fn interrupted_trigger(home: &TestHome, run_id: RunId) -> Option<String> {
-    let connection = Connection::open(home.data_folder().join(DAEMON_DATABASE_FILE_NAME))
-        .expect("the store opens");
-    let mut statement = connection
-        .prepare("SELECT payload FROM session_events WHERE type = 'agent.run.interrupted'")
-        .expect("the read prepares");
-    let ends = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .expect("the ends read")
-        .map(|payload| {
-            serde_json::from_str::<serde_json::Value>(&payload.expect("a payload reads"))
-                .expect("a JSON payload")
-        })
-        .filter(|payload| payload["runId"].as_str() == Some(run_id.text().as_str()))
-        .collect::<Vec<_>>();
-    let [end] = ends.as_slice() else {
-        panic!("run {run_id} ended interrupted once: {ends:?}");
-    };
-    end["trigger"].as_str().map(str::to_owned)
-}
-
 // Only the person's Stop writes the stop intent, whole, and drains the live runs once the drivers
 // are shut down: a Stop asked after the process took a restart writes and drains too, a failed
 // write is one of the stop's failures and the drain still runs, a Stop with no time left leaves the
@@ -252,4 +230,26 @@ async fn only_a_persons_stop_writes_the_intent_and_drains(#[case] case: Case) {
             "the next start's pass drops the intent"
         );
     }
+}
+
+// The trigger of `run_id`'s one `interrupted` end in `home`'s store.
+fn interrupted_trigger(home: &TestHome, run_id: RunId) -> Option<String> {
+    let connection = Connection::open(home.data_folder().join(DAEMON_DATABASE_FILE_NAME))
+        .expect("the store opens");
+    let mut statement = connection
+        .prepare("SELECT payload FROM session_events WHERE type = 'agent.run.interrupted'")
+        .expect("the read prepares");
+    let ends = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("the ends read")
+        .map(|payload| {
+            serde_json::from_str::<serde_json::Value>(&payload.expect("a payload reads"))
+                .expect("a JSON payload")
+        })
+        .filter(|payload| payload["runId"].as_str() == Some(run_id.text().as_str()))
+        .collect::<Vec<_>>();
+    let [end] = ends.as_slice() else {
+        panic!("run {run_id} ended interrupted once: {ends:?}");
+    };
+    end["trigger"].as_str().map(str::to_owned)
 }

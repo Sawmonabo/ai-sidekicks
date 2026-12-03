@@ -111,31 +111,6 @@ impl Harness {
     }
 }
 
-/// `session_id`'s `session.created`, its lead bound to a test provider.
-fn session_created(session_id: SessionId) -> UnsequencedEventEnvelope {
-    let event = serde_json::from_value(json!({
-        "type": "session.created",
-        "payload": {
-            "sessionId": session_id,
-            "shape": "chat",
-            "mainAgent": {
-                "agentId": mint_uuid_v7().to_string(),
-                "name": "lead",
-                "binding": {
-                    "providerName": "test-provider",
-                    "modelId": "test-model",
-                    "providerAccountId": null,
-                    "effort": null,
-                },
-                "ancestry": [],
-                "createdAt": "2026-10-25T09:00:00.000Z",
-            },
-        },
-    }))
-    .expect("the test writes a session.created event");
-    test_envelope(session_id, &event)
-}
-
 // A stop folds the write-ahead log into the file and records the clean stop, and a start after
 // it, vouched for by that record, stops cleanly again. Killed by dropping `record_clean_stop`
 // from the close: the record then reads `Unclean`.
@@ -272,18 +247,6 @@ async fn damage_found_mid_run_ends_the_writer_and_leaves_the_log_for_the_repair(
     assert_ne!(harness.last_run().await, LastRunEnd::Clean);
 }
 
-/// A write of the one statement `sql`, its row count unchecked.
-fn statement_write(sql: &'static str) -> WriteJob {
-    WriteJob {
-        statements: vec![WriteStatement {
-            sql: Cow::Borrowed(sql),
-            bindings: StatementBindings::Positional(Vec::new()),
-            expected_row_count: None,
-        }],
-        events: Vec::new(),
-    }
-}
-
 // Damage a write meets during the stop's own drain ends the writer before the close's checkpoint
 // and is recorded after the close: the log stays, the damage record reads and no clean stop is
 // recorded. A slow write queued first keeps the damaged one in the drain; the damage is a page the
@@ -410,4 +373,41 @@ async fn a_stop_during_the_check_waits_for_it_and_closes_the_writer_last() {
         "the writer closed last and left no log"
     );
     assert_ne!(harness.last_run().await, LastRunEnd::Clean);
+}
+
+/// A write of the one statement `sql`, its row count unchecked.
+fn statement_write(sql: &'static str) -> WriteJob {
+    WriteJob {
+        statements: vec![WriteStatement {
+            sql: Cow::Borrowed(sql),
+            bindings: StatementBindings::Positional(Vec::new()),
+            expected_row_count: None,
+        }],
+        events: Vec::new(),
+    }
+}
+
+/// `session_id`'s `session.created`, its lead bound to a test provider.
+fn session_created(session_id: SessionId) -> UnsequencedEventEnvelope {
+    let event = serde_json::from_value(json!({
+        "type": "session.created",
+        "payload": {
+            "sessionId": session_id,
+            "shape": "chat",
+            "mainAgent": {
+                "agentId": mint_uuid_v7().to_string(),
+                "name": "lead",
+                "binding": {
+                    "providerName": "test-provider",
+                    "modelId": "test-model",
+                    "providerAccountId": null,
+                    "effort": null,
+                },
+                "ancestry": [],
+                "createdAt": "2026-10-25T09:00:00.000Z",
+            },
+        },
+    }))
+    .expect("the test writes a session.created event");
+    test_envelope(session_id, &event)
 }

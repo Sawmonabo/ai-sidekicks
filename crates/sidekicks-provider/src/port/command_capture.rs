@@ -21,18 +21,6 @@ pub use test_support::{
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CommandWindowId(String);
 
-impl CommandWindowId {
-    /// The window the capture names `id`.
-    pub fn new(id: String) -> Self {
-        Self(id)
-    }
-
-    /// The capture's name for the window.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 /// A command an agent is about to run, as the leg that runs it tells it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandWindowStart {
@@ -124,4 +112,16 @@ pub trait CommandCapture: Send + Sync {
     /// or a run with no checkout, as an open is refused; where the record cannot be written, marks
     /// the session's capture failed. Answers at once.
     fn record_uncovered_command(&self, start: CommandWindowStart) -> BoxFuture<'_, ()>;
+}
+
+impl CommandWindowId {
+    /// The window the capture names `id`.
+    pub fn new(id: String) -> Self {
+        Self(id)
+    }
+
+    /// The capture's name for the window.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }

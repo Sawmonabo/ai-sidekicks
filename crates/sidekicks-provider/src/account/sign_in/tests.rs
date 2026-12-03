@@ -88,42 +88,10 @@ pub(crate) struct ScriptedFlow {
     written: Arc<Mutex<Vec<String>>>,
 }
 
-impl ScriptedFlow {
-    /// Ends the flow as `end`.
-    pub(crate) fn finish(&self, end: ProviderSignInEnd) {
-        let sender = lock(&self.end).take().expect("the flow has not ended");
-        sender.send(end).expect("the broker awaits the flow's end");
-    }
-
-    fn written(&self) -> Vec<String> {
-        lock(&self.written).clone()
-    }
-}
-
 /// The flow's input: codes are recorded, a cancel ends the flow canceled.
 struct ScriptedInput {
     end: Arc<Mutex<Option<oneshot::Sender<ProviderSignInEnd>>>>,
     written: Arc<Mutex<Vec<String>>>,
-}
-
-impl ProviderSignInInput for ScriptedInput {
-    fn write_code(&self, code: Code) -> BoxFuture<'_, Result<(), DriverError>> {
-        lock(&self.written).push(code.into_string());
-        async { Ok(()) }.boxed()
-    }
-
-    fn cancel(&self) -> BoxFuture<'_, Result<ProviderSignInCancelStatus, DriverError>> {
-        let status = match lock(&self.end).take() {
-            Some(sender) => {
-                sender
-                    .send(ProviderSignInEnd::Canceled)
-                    .expect("the broker awaits the flow's end");
-                ProviderSignInCancelStatus::Canceled
-            }
-            None => ProviderSignInCancelStatus::NotFound,
-        };
-        async move { Ok(status) }.boxed()
-    }
 }
 
 /// What the scripted provider does at the start and in its status read after the flow.
@@ -148,6 +116,44 @@ pub(crate) struct ScriptedLegs {
     pub(crate) homes: Mutex<Vec<PathBuf>>,
     /// Whether a browser sign-in holds what the machine has only one of.
     pub(crate) holds_machine_slot: bool,
+}
+
+struct RecordingPublisher(mpsc::UnboundedSender<ProviderAccountNotification>);
+
+/// A watcher that records each account it is handed.
+#[derive(Default)]
+pub(crate) struct RecordingWatcher(Mutex<Vec<ProviderAccountId>>);
+
+impl ScriptedFlow {
+    /// Ends the flow as `end`.
+    pub(crate) fn finish(&self, end: ProviderSignInEnd) {
+        let sender = lock(&self.end).take().expect("the flow has not ended");
+        sender.send(end).expect("the broker awaits the flow's end");
+    }
+
+    fn written(&self) -> Vec<String> {
+        lock(&self.written).clone()
+    }
+}
+
+impl ProviderSignInInput for ScriptedInput {
+    fn write_code(&self, code: Code) -> BoxFuture<'_, Result<(), DriverError>> {
+        lock(&self.written).push(code.into_string());
+        async { Ok(()) }.boxed()
+    }
+
+    fn cancel(&self) -> BoxFuture<'_, Result<ProviderSignInCancelStatus, DriverError>> {
+        let status = match lock(&self.end).take() {
+            Some(sender) => {
+                sender
+                    .send(ProviderSignInEnd::Canceled)
+                    .expect("the broker awaits the flow's end");
+                ProviderSignInCancelStatus::Canceled
+            }
+            None => ProviderSignInCancelStatus::NotFound,
+        };
+        async move { Ok(status) }.boxed()
+    }
 }
 
 impl ProviderSignInLegs for ScriptedLegs {
@@ -227,8 +233,6 @@ impl ProviderSignInLegs for ScriptedLegs {
     }
 }
 
-struct RecordingPublisher(mpsc::UnboundedSender<ProviderAccountNotification>);
-
 impl ProviderAccountNotificationPublisher for RecordingPublisher {
     fn publish(&self, notification: ProviderAccountNotification) {
         let printed = serde_json::to_string(&notification).expect("a notification writes");
@@ -239,10 +243,6 @@ impl ProviderAccountNotificationPublisher for RecordingPublisher {
             .expect("the test holds the notifications");
     }
 }
-
-/// A watcher that records each account it is handed.
-#[derive(Default)]
-pub(crate) struct RecordingWatcher(Mutex<Vec<ProviderAccountId>>);
 
 impl SignedInAccountWatcher for RecordingWatcher {
     fn watch_signed_in(&self, account: &RegisteredAccount) {

@@ -4,14 +4,6 @@
 
 use std::sync::Arc;
 
-use crate::driver::claude::session::scripted::channel::ScriptedChannel;
-use crate::driver::claude::session::scripted::driver::{ScriptedDriver, resume_params};
-use crate::driver::claude::session::transport::user_message::ClaudeWriteDelivery;
-use crate::driver::session_control::held_run_continue::{
-    ContinueAnswer, ContinueEntry, HeldRunContinue,
-};
-use crate::driver::session_control::{LiveRunResume, OpenTurnResume, ResumeSessionParams};
-use crate::driver::test_registry::new_run_id;
 use rstest::rstest;
 use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::run::id::RunId;
@@ -20,6 +12,16 @@ use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
+
+use crate::driver::claude::session::scripted::channel::ScriptedChannel;
+use crate::driver::claude::session::scripted::driver::{ScriptedDriver, resume_params};
+use crate::driver::claude::session::transport::user_message::ClaudeWriteDelivery;
+use crate::driver::session_control::held_run_continue::{
+    ContinueAnswer, ContinueEntry, HeldRunContinue,
+};
+use crate::driver::session_control::{LiveRunResume, OpenTurnResume, ResumeSessionParams};
+use crate::driver::test_registry::new_run_id;
+
 // A run started on its own with `open_turns`, as a resume names it.
 fn lead_run(run_id: RunId, open_turns: Vec<OpenTurnResume>) -> LiveRunResume {
     LiveRunResume {

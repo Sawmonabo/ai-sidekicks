@@ -1,10 +1,3 @@
-mod crash_monitor;
-mod diagnostic_recorders;
-mod provider_accounts;
-mod restart;
-mod status_record;
-mod stop_intent;
-
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -79,6 +72,13 @@ use crate::daemon::service_log::open_service_log;
 use crate::daemon::service_status::record_start_failure;
 use crate::data_acts::erase::{DataErase, DataEraseDeps};
 
+mod crash_monitor;
+mod diagnostic_recorders;
+mod provider_accounts;
+mod restart;
+mod status_record;
+mod stop_intent;
+
 // The variable the stand-in crash monitor reads its socket's path from.
 const MONITOR_SOCKET_VARIABLE: &str = "SIDEKICKS_TEST_CRASH_MONITOR_SOCKET";
 
@@ -96,6 +96,16 @@ const MONITOR_WAIT: Duration = Duration::from_secs(60);
 // The longest a test waits for the watch to spawn a monitor, which it does at once.
 const SPAWN_WAIT: Duration = Duration::from_secs(5);
 
+// A temporary home the daemon starts on, its run folder at `run_folder_path`, beside the data
+// folder as a runtime folder sits, the script that runs the stand-in monitor, and the environment
+// its providers start in.
+struct TestHome {
+    home: TempDir,
+    run_folder: DaemonRunFolder,
+    daemon_program: PathBuf,
+    provider_environment: Arc<[(String, String)]>,
+}
+
 // The crash monitor the daemon starts in these tests: this test binary, run through a script as
 // the daemon's own program, serving the socket the mode's argument names; the script fails every
 // other mode, the search index's build among them. Run only that way.
@@ -110,16 +120,6 @@ fn crash_monitor_stand_in() {
         .expect("the socket sits in its run folder")
         .join(CRASH_DUMPS_FOLDER_NAME);
     serve_crash_monitor(&socket_path, &dumps_folder).expect("the stand-in monitor serves");
-}
-
-// A temporary home the daemon starts on, its run folder at `run_folder_path`, beside the data
-// folder as a runtime folder sits, the script that runs the stand-in monitor, and the environment
-// its providers start in.
-struct TestHome {
-    home: TempDir,
-    run_folder: DaemonRunFolder,
-    daemon_program: PathBuf,
-    provider_environment: Arc<[(String, String)]>,
 }
 
 impl TestHome {
@@ -208,31 +208,6 @@ impl TestHome {
         }))
         .await
     }
-}
-
-// Writes the script run as the daemon's own program at `path`: it runs `monitor_command` for the
-// crash monitor's mode and fails every other mode.
-fn write_daemon_program(path: &Path, monitor_command: &str) {
-    let script =
-        format!("#!/bin/sh\n[ \"$1\" = {CRASH_MONITOR_MODE} ] || exit 1\n{monitor_command}\n");
-    replace_file_atomically(path, script.as_bytes(), 0o755, LeftoverSweep::Unswept)
-        .expect("the daemon program's script is written");
-}
-
-// Waits until the started daemon's watch has reached its crash monitor.
-async fn wait_for_crash_monitor(process: &DaemonProcess) {
-    let mut progress = process
-        .crash_monitor
-        .as_ref()
-        .expect("the start keeps its crash monitor")
-        .progress();
-    tokio::time::timeout(
-        MONITOR_WAIT,
-        progress.wait_for(|progress| progress.connected >= 1),
-    )
-    .await
-    .expect("the crash monitor answers")
-    .expect("the watch counts it");
 }
 
 // A start whose crash monitor runs and never answers is ready all the same, and its stop ends
@@ -453,45 +428,6 @@ async fn a_stop_before_ready_fails_the_start_as_stopped_and_leaves_no_socket() {
     );
     assert!(!home.run_folder.socket_path.exists());
     assert!(!home.monitor_socket_path().exists());
-}
-
-// Sends `method` on a new connection to the socket at `socket_path` before any handshake, and
-// answers the daemon's reply.
-async fn call_before_handshake(socket_path: &Path, method: &str) -> Value {
-    let stream = connect_local_socket(socket_path)
-        .await
-        .expect("the socket answers");
-    let mut frames = Framed::new(stream, FrameCodec);
-    let request = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": {},
-        "protocolVersion": CURRENT_PROTOCOL_VERSION,
-    });
-    let message = MessageBody {
-        json: Bytes::from(serde_json::to_vec(&request).expect("the request writes")),
-        attachments: Vec::new(),
-    }
-    .encode()
-    .expect("the request is within its caps");
-    for frame in Frame::data_chunks(LaneId::CONTROL, message, MAX_CHUNK_BYTES, false) {
-        frames.send(frame).await.expect("the request is sent");
-    }
-    let mut incoming = IncomingLanes::default();
-    loop {
-        let frame = frames
-            .next()
-            .await
-            .expect("the connection stays open for the reply")
-            .expect("the daemon's frames decode");
-        if let Some(reply) = incoming
-            .receive(frame)
-            .expect("the daemon's frames are well formed")
-        {
-            return serde_json::from_slice(&reply.body.json).expect("the reply is JSON");
-        }
-    }
 }
 
 // The started daemon registers its tool servers' client as the `/` list's prompt reader, and its
@@ -826,4 +762,68 @@ async fn a_store_of_another_build_fails_the_start_and_is_left_as_it_was() {
         before,
         "the store is as it was"
     );
+}
+
+// Sends `method` on a new connection to the socket at `socket_path` before any handshake, and
+// answers the daemon's reply.
+async fn call_before_handshake(socket_path: &Path, method: &str) -> Value {
+    let stream = connect_local_socket(socket_path)
+        .await
+        .expect("the socket answers");
+    let mut frames = Framed::new(stream, FrameCodec);
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": {},
+        "protocolVersion": CURRENT_PROTOCOL_VERSION,
+    });
+    let message = MessageBody {
+        json: Bytes::from(serde_json::to_vec(&request).expect("the request writes")),
+        attachments: Vec::new(),
+    }
+    .encode()
+    .expect("the request is within its caps");
+    for frame in Frame::data_chunks(LaneId::CONTROL, message, MAX_CHUNK_BYTES, false) {
+        frames.send(frame).await.expect("the request is sent");
+    }
+    let mut incoming = IncomingLanes::default();
+    loop {
+        let frame = frames
+            .next()
+            .await
+            .expect("the connection stays open for the reply")
+            .expect("the daemon's frames decode");
+        if let Some(reply) = incoming
+            .receive(frame)
+            .expect("the daemon's frames are well formed")
+        {
+            return serde_json::from_slice(&reply.body.json).expect("the reply is JSON");
+        }
+    }
+}
+
+// Writes the script run as the daemon's own program at `path`: it runs `monitor_command` for the
+// crash monitor's mode and fails every other mode.
+fn write_daemon_program(path: &Path, monitor_command: &str) {
+    let script =
+        format!("#!/bin/sh\n[ \"$1\" = {CRASH_MONITOR_MODE} ] || exit 1\n{monitor_command}\n");
+    replace_file_atomically(path, script.as_bytes(), 0o755, LeftoverSweep::Unswept)
+        .expect("the daemon program's script is written");
+}
+
+// Waits until the started daemon's watch has reached its crash monitor.
+async fn wait_for_crash_monitor(process: &DaemonProcess) {
+    let mut progress = process
+        .crash_monitor
+        .as_ref()
+        .expect("the start keeps its crash monitor")
+        .progress();
+    tokio::time::timeout(
+        MONITOR_WAIT,
+        progress.wait_for(|progress| progress.connected >= 1),
+    )
+    .await
+    .expect("the crash monitor answers")
+    .expect("the watch counts it");
 }

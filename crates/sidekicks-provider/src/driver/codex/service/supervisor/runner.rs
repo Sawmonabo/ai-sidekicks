@@ -60,14 +60,6 @@ pub(super) const SERVICE_STOP_GRACE: Duration =
 /// at the grace's end is reaped and its record removed before the deadline cuts the stop.
 const KILL_REAP_SHARE: Duration = Duration::from_millis(500);
 
-/// The grace of a service's stop that must end by the daemon's stop `deadline`: what is left of it
-/// less the kill's reap share.
-pub(super) fn stop_grace_by(deadline: tokio::time::Instant) -> Duration {
-    deadline
-        .saturating_duration_since(tokio::time::Instant::now())
-        .saturating_sub(KILL_REAP_SHARE)
-}
-
 /// One event for the runner, with what its outcome parked for the runner to adopt or tear down.
 pub(super) struct RunnerInput {
     event: SupervisorEvent,
@@ -78,27 +70,6 @@ pub(super) struct RunnerInput {
     start_lock: Option<CodexStartLock>,
     // The daemon's stop deadline, carried by the shutdown alone.
     deadline: Option<tokio::time::Instant>,
-}
-
-impl RunnerInput {
-    /// An event that parks nothing.
-    pub(super) fn event(event: SupervisorEvent) -> Self {
-        Self {
-            event,
-            parked: None,
-            exit: None,
-            start_lock: None,
-            deadline: None,
-        }
-    }
-
-    /// The daemon's stop or restart, every stop of the service from then on ending by `deadline`.
-    pub(super) fn shutdown(intent: DaemonStopIntent, deadline: tokio::time::Instant) -> Self {
-        Self {
-            deadline: Some(deadline),
-            ..Self::event(SupervisorEvent::Shutdown { intent })
-        }
-    }
 }
 
 /// What an outcome left for the runner, under its ticket.
@@ -135,6 +106,35 @@ pub(super) struct ServiceRunner {
     // The first stop deadline an input carried, which bounds every stop for the runner's life,
     // since the shutdown is for good.
     stop_deadline: Option<tokio::time::Instant>,
+}
+
+impl RunnerInput {
+    /// An event that parks nothing.
+    pub(super) fn event(event: SupervisorEvent) -> Self {
+        Self {
+            event,
+            parked: None,
+            exit: None,
+            start_lock: None,
+            deadline: None,
+        }
+    }
+
+    /// The daemon's stop or restart, every stop of the service from then on ending by `deadline`.
+    pub(super) fn shutdown(intent: DaemonStopIntent, deadline: tokio::time::Instant) -> Self {
+        Self {
+            deadline: Some(deadline),
+            ..Self::event(SupervisorEvent::Shutdown { intent })
+        }
+    }
+}
+
+/// The grace of a service's stop that must end by the daemon's stop `deadline`: what is left of it
+/// less the kill's reap share.
+pub(super) fn stop_grace_by(deadline: tokio::time::Instant) -> Duration {
+    deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .saturating_sub(KILL_REAP_SHARE)
 }
 
 impl ServiceRunner {

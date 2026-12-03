@@ -53,85 +53,10 @@ use crate::run::provider_choice::run_end::read_waiting_refusal;
 use crate::run::read::{LiveRun, read_helper_lead};
 use crate::run::state_change::RunWriteCompanions;
 
-// The interrupts with no outcome yet of the run the SQL expression `run_id` names (a parameter or
-// a column of an outer query), the person's or the daemon's own at a limit, in the order they were
-// asked for. An applied one ends its run in the outcome's own write, so a live run never holds one.
-// An undo's is left out: the undo it served ended with its process, so it is no stop, and the
-// run's end or the turn's end settles it.
-fn pending_interrupts_sql(run_id: &str) -> String {
-    format!(
-        "SELECT id, state, device_id, payload, expected_run_version, client_idempotency_key
-  FROM interventions
-  WHERE target_run_id = {run_id}
-    AND type = '{}'
-    AND state IN ('{}', '{}')
-    AND json_extract(payload, '$.undoKey') IS NULL
-  ORDER BY created_at, id",
-        <&'static str>::from(InterventionType::Interrupt),
-        <&'static str>::from(InterventionState::Requested),
-        <&'static str>::from(InterventionState::Accepted)
-    )
-}
-
 static SELECT_PENDING_INTERRUPTS_SQL: LazyLock<String> =
     LazyLock::new(|| pending_interrupts_sql("@run_id"));
 
-// The limit still owed by the run the SQL expression `run_id` names: one whose reached event no
-// end of the run by that limit followed. A token limit is discharged only by `agent.run.stopped`
-// with its trigger, since a stopped run is never live again; a step limit by any later
-// `agent.run.interrupted`, after which a continue counts the steps afresh. A token limit wins over
-// a step limit, since its end is final.
-fn owed_limit_sql(run_id: &str) -> String {
-    let step = SessionEventType::AgentRunStepLimitReached;
-    let token = SessionEventType::AgentRunTokenLimitReached;
-    let interrupted = SessionEventType::AgentRunInterrupted;
-    let stopped = SessionEventType::AgentRunStopped;
-    let token_trigger =
-        serde_json::to_value(StopTrigger::TokenLimit).expect("a closed word serializes");
-    format!(
-        "SELECT reached.type FROM session_events AS reached
-  WHERE reached.run_id = {run_id}
-    AND ((reached.category = '{token_category}' AND reached.type = '{token}')
-      OR (reached.category = '{step_category}' AND reached.type = '{step}'))
-    AND NOT EXISTS (
-      SELECT 1 FROM session_events AS ended
-       WHERE ended.run_id = {run_id}
-         AND ended.sequence > reached.sequence
-         AND ((reached.type = '{token}'
-             AND ended.category = '{stopped_category}'
-             AND ended.type = '{stopped}'
-             AND json_extract(ended.payload, '$.trigger') = '{token_trigger}')
-           OR (reached.type = '{step}'
-             AND ended.category = '{interrupted_category}'
-             AND ended.type = '{interrupted}')))
-  ORDER BY CASE reached.type WHEN '{token}' THEN 0 ELSE 1 END
-  LIMIT 1",
-        token = token.as_str(),
-        token_category = token.category().as_str(),
-        step = step.as_str(),
-        step_category = step.category().as_str(),
-        interrupted = interrupted.as_str(),
-        interrupted_category = interrupted.category().as_str(),
-        stopped = stopped.as_str(),
-        stopped_category = stopped.category().as_str(),
-        token_trigger = token_trigger
-            .as_str()
-            .expect("a closed word serializes as text"),
-    )
-}
-
 static SELECT_OWED_LIMIT_SQL: LazyLock<String> = LazyLock::new(|| owed_limit_sql("@run_id"));
-
-/// Holds when a stop of the run the SQL expression `run_id` names (a parameter or a column of an
-/// outer query) settles it, as [`read_has_own_stop`] reads its stops: an interrupt with no outcome
-/// yet, or a limit it still owes.
-pub(crate) fn run_has_own_stop_sql(run_id: &str) -> String {
-    format!(
-        "(EXISTS ({}) OR EXISTS ({}))",
-        pending_interrupts_sql(run_id),
-        owed_limit_sql(run_id)
-    )
-}
 
 // Every open turn of the run a limit's interrupt row names as the turn its stop cut, with that
 // limit: the row is the cut's one mark, read in any state but a failed or refused one's. The open
@@ -265,6 +190,47 @@ pub(crate) struct RestartDecision {
     /// The cause an open turn no limit cut ends with: `daemonRestart`, or `daemonStop` under the
     /// person's stop of the service.
     pub(crate) turn_cause: TurnEndCause,
+}
+
+/// How a resume that succeeded moves a run a restart left live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumedRunMove {
+    /// Left as it is: queued, resting, waiting on its provider's own end of the turn or of its
+    /// ask, or held on the person, whose answer continues it.
+    Left,
+    /// Left as it is with its provider running its turn again, so the limits it owes and its
+    /// pending interrupts, a person's or a limit's, go again.
+    Running,
+    /// `pausing → paused`; its open turns end interrupted with `daemonRestart` where the turn is
+    /// gone, and are otherwise left to the provider's own end.
+    Paused {
+        /// Whether the provider holds no turn of the run.
+        is_turn_gone: bool,
+    },
+    /// Its turn is gone, or a stop it waits on wins over the resume: settled by its stops, else
+    /// interrupted with `daemonRestart`.
+    TurnGone,
+}
+
+/// What a resume's finalize did to a run: the move it decided, and whether that move's write landed
+/// with the caller's companions in it, which `Left` and `Running` never write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResumedRunFinalized {
+    /// The move the finalize decided.
+    pub resumed_move: ResumedRunMove,
+    /// Whether the move's write landed; a run that moved since is left as it now is, unwritten.
+    pub is_written: bool,
+}
+
+/// Holds when a stop of the run the SQL expression `run_id` names (a parameter or a column of an
+/// outer query) settles it, as [`read_has_own_stop`] reads its stops: an interrupt with no outcome
+/// yet, or a limit it still owes.
+pub(crate) fn run_has_own_stop_sql(run_id: &str) -> String {
+    format!(
+        "(EXISTS ({}) OR EXISTS ({}))",
+        pending_interrupts_sql(run_id),
+        owed_limit_sql(run_id)
+    )
 }
 
 /// Reads what [`decide_restart_settlement`] and [`decide_stop_settlement`] need of `run` on
@@ -527,36 +493,6 @@ fn open_turn_end_of(settlement: RestartSettlement) -> RestartTurnEnd {
     }
 }
 
-/// How a resume that succeeded moves a run a restart left live.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResumedRunMove {
-    /// Left as it is: queued, resting, waiting on its provider's own end of the turn or of its
-    /// ask, or held on the person, whose answer continues it.
-    Left,
-    /// Left as it is with its provider running its turn again, so the limits it owes and its
-    /// pending interrupts, a person's or a limit's, go again.
-    Running,
-    /// `pausing → paused`; its open turns end interrupted with `daemonRestart` where the turn is
-    /// gone, and are otherwise left to the provider's own end.
-    Paused {
-        /// Whether the provider holds no turn of the run.
-        is_turn_gone: bool,
-    },
-    /// Its turn is gone, or a stop it waits on wins over the resume: settled by its stops, else
-    /// interrupted with `daemonRestart`.
-    TurnGone,
-}
-
-/// What a resume's finalize did to a run: the move it decided, and whether that move's write landed
-/// with the caller's companions in it, which `Left` and `Running` never write.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ResumedRunFinalized {
-    /// The move the finalize decided.
-    pub resumed_move: ResumedRunMove,
-    /// Whether the move's write landed; a run that moved since is left as it now is, unwritten.
-    pub is_written: bool,
-}
-
 /// Decides how a resume that succeeded moves a run that read `state_before` before the restart, a
 /// child where `is_child` and one a pending stop waits on where `is_stopping`, from what its
 /// provider holds of its turn. A queued run is left whatever the answer. A stop wins over the
@@ -753,6 +689,70 @@ pub(crate) fn applied_pending_interrupts_of(
             )?);
     }
     Ok(companions)
+}
+
+// The interrupts with no outcome yet of the run the SQL expression `run_id` names (a parameter or
+// a column of an outer query), the person's or the daemon's own at a limit, in the order they were
+// asked for. An applied one ends its run in the outcome's own write, so a live run never holds one.
+// An undo's is left out: the undo it served ended with its process, so it is no stop, and the
+// run's end or the turn's end settles it.
+fn pending_interrupts_sql(run_id: &str) -> String {
+    format!(
+        "SELECT id, state, device_id, payload, expected_run_version, client_idempotency_key
+  FROM interventions
+  WHERE target_run_id = {run_id}
+    AND type = '{}'
+    AND state IN ('{}', '{}')
+    AND json_extract(payload, '$.undoKey') IS NULL
+  ORDER BY created_at, id",
+        <&'static str>::from(InterventionType::Interrupt),
+        <&'static str>::from(InterventionState::Requested),
+        <&'static str>::from(InterventionState::Accepted)
+    )
+}
+
+// The limit still owed by the run the SQL expression `run_id` names: one whose reached event no
+// end of the run by that limit followed. A token limit is discharged only by `agent.run.stopped`
+// with its trigger, since a stopped run is never live again; a step limit by any later
+// `agent.run.interrupted`, after which a continue counts the steps afresh. A token limit wins over
+// a step limit, since its end is final.
+fn owed_limit_sql(run_id: &str) -> String {
+    let step = SessionEventType::AgentRunStepLimitReached;
+    let token = SessionEventType::AgentRunTokenLimitReached;
+    let interrupted = SessionEventType::AgentRunInterrupted;
+    let stopped = SessionEventType::AgentRunStopped;
+    let token_trigger =
+        serde_json::to_value(StopTrigger::TokenLimit).expect("a closed word serializes");
+    format!(
+        "SELECT reached.type FROM session_events AS reached
+  WHERE reached.run_id = {run_id}
+    AND ((reached.category = '{token_category}' AND reached.type = '{token}')
+      OR (reached.category = '{step_category}' AND reached.type = '{step}'))
+    AND NOT EXISTS (
+      SELECT 1 FROM session_events AS ended
+       WHERE ended.run_id = {run_id}
+         AND ended.sequence > reached.sequence
+         AND ((reached.type = '{token}'
+             AND ended.category = '{stopped_category}'
+             AND ended.type = '{stopped}'
+             AND json_extract(ended.payload, '$.trigger') = '{token_trigger}')
+           OR (reached.type = '{step}'
+             AND ended.category = '{interrupted_category}'
+             AND ended.type = '{interrupted}')))
+  ORDER BY CASE reached.type WHEN '{token}' THEN 0 ELSE 1 END
+  LIMIT 1",
+        token = token.as_str(),
+        token_category = token.category().as_str(),
+        step = step.as_str(),
+        step_category = step.category().as_str(),
+        interrupted = interrupted.as_str(),
+        interrupted_category = interrupted.category().as_str(),
+        stopped = stopped.as_str(),
+        stopped_category = stopped.category().as_str(),
+        token_trigger = token_trigger
+            .as_str()
+            .expect("a closed word serializes as text"),
+    )
 }
 
 #[cfg(test)]

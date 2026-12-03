@@ -74,85 +74,6 @@ pub trait OrphanedAnswerSource<Id>: Send + Sync {
     fn has_open_ask(&self, run_id: RunId) -> OrphanedAnswerFuture<'_, bool>;
 }
 
-impl OrphanedAnswerSource<ApprovalRequestId> for ApprovalService {
-    fn owed_continues(
-        &self,
-        session_id: SessionId,
-    ) -> OrphanedAnswerFuture<'_, Vec<OwedAnswer<ApprovalRequestId>>> {
-        async move {
-            let owed = self.orphaned_answers().owed_continues(session_id).await?;
-            Ok(owed
-                .into_iter()
-                .map(|card| OwedAnswer {
-                    id: card.approval_request_id,
-                    run_id: card.run_id,
-                    answer: ContinueAnswer::Approval {
-                        approval_request_id: card.approval_request_id,
-                        subject: card.subject.as_str().to_owned(),
-                        tool_name: card
-                            .tool_name
-                            .map(|tool_name| tool_name.as_str().to_owned()),
-                        decision: card.decision,
-                        decline_reason: card
-                            .decline_reason
-                            .map(|reason| reason.as_str().to_owned()),
-                        edited_action: card.edited_action.map(|edited| edited.as_str().to_owned()),
-                    },
-                })
-                .collect())
-        }
-        .boxed()
-    }
-
-    fn claim_continue(&self, id: ApprovalRequestId) -> OrphanedAnswerFuture<'_, bool> {
-        async move { Ok(self.orphaned_answers().claim_continue(id).await?) }.boxed()
-    }
-
-    fn release_continue(&self, id: ApprovalRequestId) -> OrphanedAnswerFuture<'_, ()> {
-        async move { Ok(self.orphaned_answers().release_continue(id).await?) }.boxed()
-    }
-
-    fn has_open_ask(&self, run_id: RunId) -> OrphanedAnswerFuture<'_, bool> {
-        async move { Ok(self.has_pending_ask(run_id).await?) }.boxed()
-    }
-}
-
-impl OrphanedAnswerSource<QuestionId> for QuestionsService {
-    fn owed_continues(
-        &self,
-        session_id: SessionId,
-    ) -> OrphanedAnswerFuture<'_, Vec<OwedAnswer<QuestionId>>> {
-        async move {
-            let owed = QuestionsService::owed_continues(self, session_id).await?;
-            Ok(owed
-                .into_iter()
-                .map(|orphaned| OwedAnswer {
-                    id: orphaned.question_id,
-                    run_id: orphaned.run_id,
-                    answer: ContinueAnswer::Question {
-                        question_id: orphaned.question_id,
-                        question: orphaned.question,
-                        answer: orphaned.answer,
-                    },
-                })
-                .collect())
-        }
-        .boxed()
-    }
-
-    fn claim_continue(&self, id: QuestionId) -> OrphanedAnswerFuture<'_, bool> {
-        async move { Ok(QuestionsService::claim_continue(self, id).await?) }.boxed()
-    }
-
-    fn release_continue(&self, id: QuestionId) -> OrphanedAnswerFuture<'_, ()> {
-        async move { Ok(QuestionsService::release_continue(self, id).await?) }.boxed()
-    }
-
-    fn has_open_ask(&self, run_id: RunId) -> OrphanedAnswerFuture<'_, bool> {
-        async move { Ok(self.has_open_question(run_id).await?) }.boxed()
-    }
-}
-
 /// The messages a paused run's continue kept for its held lead's continue, and the words they
 /// make, each file a line naming its path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,23 +141,10 @@ pub(crate) struct ContinueGivenBack {
     pub(crate) releases: TaskTracker,
 }
 
-impl ContinueGivenBackListener for ContinueGivenBack {
-    fn continue_given_back(&self, session_id: SessionId, lead_run_id: RunId) {
-        let Some(sessions) = self.sessions.upgrade() else {
-            return;
-        };
-        self.releases.spawn(async move {
-            if let Err(released) = sessions.give_back_continue(session_id, lead_run_id).await {
-                tracing::error!(
-                    session_id = %session_id,
-                    run_id = %lead_run_id,
-                    error = &*released as &(dyn Error + 'static),
-                    "the person's answers a provider did not carry could not be given back"
-                );
-            }
-        });
-    }
-}
+// The continue marks a give-back left claimed, each with why, so the next relaunch does not carry
+// their answers until they are given back.
+#[derive(Debug)]
+struct UnreleasedMarks(Vec<(ClaimedMark, Box<dyn Error + Send + Sync>)>);
 
 impl ProviderSessions {
     // Keeps the marks `claims` of the continue this relaunch hands `session_id`'s lead
@@ -610,10 +518,102 @@ impl ProviderSessions {
     }
 }
 
-// The continue marks a give-back left claimed, each with why, so the next relaunch does not carry
-// their answers until they are given back.
-#[derive(Debug)]
-struct UnreleasedMarks(Vec<(ClaimedMark, Box<dyn Error + Send + Sync>)>);
+impl ContinueGivenBackListener for ContinueGivenBack {
+    fn continue_given_back(&self, session_id: SessionId, lead_run_id: RunId) {
+        let Some(sessions) = self.sessions.upgrade() else {
+            return;
+        };
+        self.releases.spawn(async move {
+            if let Err(released) = sessions.give_back_continue(session_id, lead_run_id).await {
+                tracing::error!(
+                    session_id = %session_id,
+                    run_id = %lead_run_id,
+                    error = &*released as &(dyn Error + 'static),
+                    "the person's answers a provider did not carry could not be given back"
+                );
+            }
+        });
+    }
+}
+
+impl OrphanedAnswerSource<ApprovalRequestId> for ApprovalService {
+    fn owed_continues(
+        &self,
+        session_id: SessionId,
+    ) -> OrphanedAnswerFuture<'_, Vec<OwedAnswer<ApprovalRequestId>>> {
+        async move {
+            let owed = self.orphaned_answers().owed_continues(session_id).await?;
+            Ok(owed
+                .into_iter()
+                .map(|card| OwedAnswer {
+                    id: card.approval_request_id,
+                    run_id: card.run_id,
+                    answer: ContinueAnswer::Approval {
+                        approval_request_id: card.approval_request_id,
+                        subject: card.subject.as_str().to_owned(),
+                        tool_name: card
+                            .tool_name
+                            .map(|tool_name| tool_name.as_str().to_owned()),
+                        decision: card.decision,
+                        decline_reason: card
+                            .decline_reason
+                            .map(|reason| reason.as_str().to_owned()),
+                        edited_action: card.edited_action.map(|edited| edited.as_str().to_owned()),
+                    },
+                })
+                .collect())
+        }
+        .boxed()
+    }
+
+    fn claim_continue(&self, id: ApprovalRequestId) -> OrphanedAnswerFuture<'_, bool> {
+        async move { Ok(self.orphaned_answers().claim_continue(id).await?) }.boxed()
+    }
+
+    fn release_continue(&self, id: ApprovalRequestId) -> OrphanedAnswerFuture<'_, ()> {
+        async move { Ok(self.orphaned_answers().release_continue(id).await?) }.boxed()
+    }
+
+    fn has_open_ask(&self, run_id: RunId) -> OrphanedAnswerFuture<'_, bool> {
+        async move { Ok(self.has_pending_ask(run_id).await?) }.boxed()
+    }
+}
+
+impl OrphanedAnswerSource<QuestionId> for QuestionsService {
+    fn owed_continues(
+        &self,
+        session_id: SessionId,
+    ) -> OrphanedAnswerFuture<'_, Vec<OwedAnswer<QuestionId>>> {
+        async move {
+            let owed = QuestionsService::owed_continues(self, session_id).await?;
+            Ok(owed
+                .into_iter()
+                .map(|orphaned| OwedAnswer {
+                    id: orphaned.question_id,
+                    run_id: orphaned.run_id,
+                    answer: ContinueAnswer::Question {
+                        question_id: orphaned.question_id,
+                        question: orphaned.question,
+                        answer: orphaned.answer,
+                    },
+                })
+                .collect())
+        }
+        .boxed()
+    }
+
+    fn claim_continue(&self, id: QuestionId) -> OrphanedAnswerFuture<'_, bool> {
+        async move { Ok(QuestionsService::claim_continue(self, id).await?) }.boxed()
+    }
+
+    fn release_continue(&self, id: QuestionId) -> OrphanedAnswerFuture<'_, ()> {
+        async move { Ok(QuestionsService::release_continue(self, id).await?) }.boxed()
+    }
+
+    fn has_open_ask(&self, run_id: RunId) -> OrphanedAnswerFuture<'_, bool> {
+        async move { Ok(self.has_open_question(run_id).await?) }.boxed()
+    }
+}
 
 impl fmt::Display for UnreleasedMarks {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

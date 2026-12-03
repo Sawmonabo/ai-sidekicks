@@ -124,13 +124,6 @@ pub struct ComposedBrief {
     pub declared_losses: Vec<DeclaredLossKind>,
 }
 
-impl ComposedBrief {
-    /// The brief opening the person's next message, their `words` under the person's heading.
-    pub fn with_persons_message(&self, words: &str) -> String {
-        format!("{}\n\n{PERSONS_MESSAGE_HEADING}\n\n{words}", self.text)
-    }
-}
-
 /// Renders the brief's frame for one target model, under a budget that is that model's share of
 /// its context window.
 pub struct BriefFrame {
@@ -138,6 +131,40 @@ pub struct BriefFrame {
     projection: BriefProjection,
     /// The brief's share of the target's window.
     budget: BriefBudgetPolicy,
+}
+
+/// One tool call of the lead's runs, as its step line tells it.
+struct BriefStep {
+    /// The call's id, which pairs it with its result and with the tail's copy of it.
+    tool_call_id: String,
+    /// The step and what it was: the tool's name and its arguments on one line.
+    what: String,
+    /// How it ended; `None` while no result has come.
+    ending: Option<String>,
+    /// Whether its result had an output that the summary does not quote.
+    is_output_left_out: bool,
+}
+
+/// The session's steps and newest exchanges, gathered as its transcript is read: every tool call
+/// of the lead's runs as a step, and the turns of the newest exchanges, so memory holds the steps
+/// and the tail, never the session. A helper's run is read past.
+pub struct BriefHistory {
+    /// The old provider's summary, against which a left-out output is checked.
+    summary: String,
+    /// Every step, in log order.
+    steps: Vec<BriefStep>,
+    /// The steps of the run being read whose result has not come, by call id.
+    open_steps: HashMap<String, usize>,
+    /// Whether the run being read is a helper's.
+    is_reading_helper: bool,
+    /// Whether any helper's run was read past.
+    has_read_helper: bool,
+    /// The session and the newest lead run, which the tail is folded under.
+    tail_run: Option<(SessionId, RunId)>,
+    /// The newest exchanges' turns, from the first turn of the oldest still kept.
+    turns: Vec<CanonicalTranscriptTurn>,
+    /// How many exchanges came before the kept turns.
+    earlier_exchange_count: usize,
 }
 
 impl BriefFrame {
@@ -208,6 +235,13 @@ impl BriefFrame {
             text: frame_text(parts, is_diff_whole, &steps, &exchanges),
             declared_losses: order_declared_losses(losses),
         }
+    }
+}
+
+impl ComposedBrief {
+    /// The brief opening the person's next message, their `words` under the person's heading.
+    pub fn with_persons_message(&self, words: &str) -> String {
+        format!("{}\n\n{PERSONS_MESSAGE_HEADING}\n\n{words}", self.text)
     }
 }
 
@@ -282,40 +316,6 @@ fn or_placeholder<'text>(output: &'text str, placeholder: &'text str) -> &'text 
     } else {
         output.trim_end_matches('\n')
     }
-}
-
-/// One tool call of the lead's runs, as its step line tells it.
-struct BriefStep {
-    /// The call's id, which pairs it with its result and with the tail's copy of it.
-    tool_call_id: String,
-    /// The step and what it was: the tool's name and its arguments on one line.
-    what: String,
-    /// How it ended; `None` while no result has come.
-    ending: Option<String>,
-    /// Whether its result had an output that the summary does not quote.
-    is_output_left_out: bool,
-}
-
-/// The session's steps and newest exchanges, gathered as its transcript is read: every tool call
-/// of the lead's runs as a step, and the turns of the newest exchanges, so memory holds the steps
-/// and the tail, never the session. A helper's run is read past.
-pub struct BriefHistory {
-    /// The old provider's summary, against which a left-out output is checked.
-    summary: String,
-    /// Every step, in log order.
-    steps: Vec<BriefStep>,
-    /// The steps of the run being read whose result has not come, by call id.
-    open_steps: HashMap<String, usize>,
-    /// Whether the run being read is a helper's.
-    is_reading_helper: bool,
-    /// Whether any helper's run was read past.
-    has_read_helper: bool,
-    /// The session and the newest lead run, which the tail is folded under.
-    tail_run: Option<(SessionId, RunId)>,
-    /// The newest exchanges' turns, from the first turn of the oldest still kept.
-    turns: Vec<CanonicalTranscriptTurn>,
-    /// How many exchanges came before the kept turns.
-    earlier_exchange_count: usize,
 }
 
 impl BriefHistory {

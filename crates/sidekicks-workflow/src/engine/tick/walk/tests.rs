@@ -1,4 +1,3 @@
-mod first_to_arrive;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -16,6 +15,7 @@ use crate::kinds::{
     main_test_kind, test_kind,
 };
 
+mod first_to_arrive;
 /// A test executor whose step runs on its first main input with items, passing its inputs on.
 struct FirstInputExecutor;
 

@@ -65,6 +65,16 @@ pub(crate) struct ClaudeSpawnSources {
     pub(crate) ports: Arc<DriverPorts>,
 }
 
+/// Where a session's Claude Code settings are read from, read once for one process's environment
+/// and working folder; `sources` lends them.
+pub(crate) struct ClaudeSettingsSourcesReading {
+    managed_settings_folder: Option<PathBuf>,
+    working_folder: PathBuf,
+    repository: Option<(RepositoryReading, bool)>,
+    home_folder: PathBuf,
+    account_settings_file: PathBuf,
+}
+
 /// The environment every process the driver starts composes from the daemon's services.
 impl ClaudeSpawnSources {
     /// The environment a process starts with on `home`, with a session's environment rows where
@@ -190,16 +200,6 @@ impl ClaudeSpawnSources {
             account_settings_file: claude_account_settings_file(environment),
         })
     }
-}
-
-/// Where a session's Claude Code settings are read from, read once for one process's environment
-/// and working folder; `sources` lends them.
-pub(crate) struct ClaudeSettingsSourcesReading {
-    managed_settings_folder: Option<PathBuf>,
-    working_folder: PathBuf,
-    repository: Option<(RepositoryReading, bool)>,
-    home_folder: PathBuf,
-    account_settings_file: PathBuf,
 }
 
 impl ClaudeSettingsSourcesReading {

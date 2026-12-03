@@ -22,100 +22,6 @@ const COUNTS: UsageAxisCounts = UsageAxisCounts {
     total: Some(1100),
 };
 
-fn attribute(key: &str, value: Value) -> KeyValue {
-    KeyValue {
-        key: key.to_owned(),
-        value: Some(AnyValue { value: Some(value) }),
-        ..Default::default()
-    }
-}
-
-fn text(key: &str, value: &str) -> KeyValue {
-    attribute(key, Value::StringValue(value.to_owned()))
-}
-
-/// A record as Codex's log bridge sends it: tracing's call-site name in `event_name`, the event's
-/// own name among the attributes.
-pub(crate) fn codex_record(attributes: Vec<KeyValue>) -> LogRecord {
-    LogRecord {
-        event_name: "event core/src/client.rs:2753".to_owned(),
-        attributes,
-        ..Default::default()
-    }
-}
-
-// The attributes every record of Codex's on `thread_id` carries, the person's identity among them.
-fn shared_attributes(thread_id: &str) -> Vec<KeyValue> {
-    vec![
-        text("conversation.id", thread_id),
-        text("model", "gpt-5.6-luna"),
-        text("user.email", "person-email-value"),
-        text("user.account_id", "account-id-value"),
-        text("auth_mode", "Chatgpt"),
-        text("originator", "codex_cli_rs"),
-        text("event.timestamp", "2026-11-05T12:00:00.000Z"),
-    ]
-}
-
-/// The attributes of a completed response on `thread_id` carrying `counts`, as Codex logs them:
-/// input, output and total as digit strings, the rest as integers, an absent count left out.
-pub(crate) fn completed_response_attributes(
-    thread_id: &str,
-    counts: &UsageAxisCounts,
-) -> Vec<KeyValue> {
-    let mut attributes = vec![
-        text("event.name", "codex.sse_event"),
-        text("event.kind", "response.completed"),
-        text("service_tier", "priority"),
-    ];
-    let digits = [
-        ("input_token_count", counts.input),
-        ("output_token_count", counts.output),
-        ("tool_token_count", counts.total),
-    ];
-    for (key, count) in digits {
-        if let Some(count) = count {
-            attributes.push(text(key, &count.to_string()));
-        }
-    }
-    let integers = [
-        ("cached_token_count", counts.cached_input),
-        ("cache_write_token_count", counts.cache_write_input),
-        ("reasoning_token_count", counts.reasoning_output),
-    ];
-    for (key, count) in integers {
-        if let Some(count) = count {
-            let count = i64::try_from(count).expect("a test's count fits");
-            attributes.push(attribute(key, Value::IntValue(count)));
-        }
-    }
-    attributes.extend(shared_attributes(thread_id));
-    attributes
-}
-
-fn sse_record(kind: &str, extra: Vec<KeyValue>) -> LogRecord {
-    let mut attributes = vec![
-        text("event.name", "codex.sse_event"),
-        text("event.kind", kind),
-    ];
-    attributes.extend(extra);
-    attributes.extend(shared_attributes(THREAD));
-    codex_record(attributes)
-}
-
-fn one_resource(scopes: Vec<Vec<LogRecord>>) -> ResourceLogs {
-    ResourceLogs {
-        scope_logs: scopes
-            .into_iter()
-            .map(|log_records| ScopeLogs {
-                log_records,
-                ..Default::default()
-            })
-            .collect(),
-        ..Default::default()
-    }
-}
-
 // Killed by matching on the record's `event_name`, by reading integer counts only, by reading
 // every `response.completed` record, by reading the observed time in another unit, and by logging
 // the record's own attributes.
@@ -239,4 +145,98 @@ fn malformed_telemetry_records_are_refused_whole_without_logging_values() {
             "{texts:?}"
         );
     }
+}
+
+/// A record as Codex's log bridge sends it: tracing's call-site name in `event_name`, the event's
+/// own name among the attributes.
+pub(crate) fn codex_record(attributes: Vec<KeyValue>) -> LogRecord {
+    LogRecord {
+        event_name: "event core/src/client.rs:2753".to_owned(),
+        attributes,
+        ..Default::default()
+    }
+}
+
+/// The attributes of a completed response on `thread_id` carrying `counts`, as Codex logs them:
+/// input, output and total as digit strings, the rest as integers, an absent count left out.
+pub(crate) fn completed_response_attributes(
+    thread_id: &str,
+    counts: &UsageAxisCounts,
+) -> Vec<KeyValue> {
+    let mut attributes = vec![
+        text("event.name", "codex.sse_event"),
+        text("event.kind", "response.completed"),
+        text("service_tier", "priority"),
+    ];
+    let digits = [
+        ("input_token_count", counts.input),
+        ("output_token_count", counts.output),
+        ("tool_token_count", counts.total),
+    ];
+    for (key, count) in digits {
+        if let Some(count) = count {
+            attributes.push(text(key, &count.to_string()));
+        }
+    }
+    let integers = [
+        ("cached_token_count", counts.cached_input),
+        ("cache_write_token_count", counts.cache_write_input),
+        ("reasoning_token_count", counts.reasoning_output),
+    ];
+    for (key, count) in integers {
+        if let Some(count) = count {
+            let count = i64::try_from(count).expect("a test's count fits");
+            attributes.push(attribute(key, Value::IntValue(count)));
+        }
+    }
+    attributes.extend(shared_attributes(thread_id));
+    attributes
+}
+
+// The attributes every record of Codex's on `thread_id` carries, the person's identity among them.
+fn shared_attributes(thread_id: &str) -> Vec<KeyValue> {
+    vec![
+        text("conversation.id", thread_id),
+        text("model", "gpt-5.6-luna"),
+        text("user.email", "person-email-value"),
+        text("user.account_id", "account-id-value"),
+        text("auth_mode", "Chatgpt"),
+        text("originator", "codex_cli_rs"),
+        text("event.timestamp", "2026-11-05T12:00:00.000Z"),
+    ]
+}
+
+fn sse_record(kind: &str, extra: Vec<KeyValue>) -> LogRecord {
+    let mut attributes = vec![
+        text("event.name", "codex.sse_event"),
+        text("event.kind", kind),
+    ];
+    attributes.extend(extra);
+    attributes.extend(shared_attributes(THREAD));
+    codex_record(attributes)
+}
+
+fn one_resource(scopes: Vec<Vec<LogRecord>>) -> ResourceLogs {
+    ResourceLogs {
+        scope_logs: scopes
+            .into_iter()
+            .map(|log_records| ScopeLogs {
+                log_records,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn attribute(key: &str, value: Value) -> KeyValue {
+    KeyValue {
+        key: key.to_owned(),
+        value: Some(AnyValue { value: Some(value) }),
+        ..Default::default()
+    }
+}
+
+fn text(key: &str, value: &str) -> KeyValue {
+    attribute(key, Value::StringValue(value.to_owned()))
 }

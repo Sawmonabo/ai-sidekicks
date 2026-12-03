@@ -103,34 +103,6 @@ pub(crate) struct RestartTally {
     pub(crate) stopped: u64,
 }
 
-impl RestartTally {
-    /// Adds `other`'s counts to these.
-    pub(crate) fn add(&mut self, other: Self) {
-        self.resumed += other.resumed;
-        self.failed += other.failed;
-        self.interrupted += other.interrupted;
-        self.stopped += other.stopped;
-    }
-
-    // Counts a run that ended in `state`; a run still live or completed is counted nowhere.
-    fn count_end(&mut self, state: RunState) {
-        match state {
-            RunState::Failed => self.failed += 1,
-            RunState::Interrupted => self.interrupted += 1,
-            RunState::Stopped => self.stopped += 1,
-            // A run the settle left, as it read it or as it moved since.
-            RunState::Queued
-            | RunState::Starting
-            | RunState::Running
-            | RunState::WaitingForApproval
-            | RunState::WaitingForInput
-            | RunState::Pausing
-            | RunState::Paused
-            | RunState::Completed => {}
-        }
-    }
-}
-
 /// A session's live runs past their queue at a restart: those in progress, a pausing run among
 /// them, each re-armed, the ones among them a pending stop of their own wins over, and those the
 /// person paused, which are no work in progress and are re-armed only beside a run in progress,
@@ -199,6 +171,18 @@ pub enum RestartSettleError {
     /// A held plan could not be reopened.
     #[error("a plan a lost request held could not be reopened")]
     Plans(#[from] PlanError),
+}
+
+// Why the driver of a run the Stop ends was not found: its binding's read failed, or no driver
+// answers the run, which the Stop meets by asking no provider.
+#[derive(Debug, thiserror::Error)]
+enum TakenAskError {
+    #[error("the run's provider could not be read")]
+    Read(#[from] rusqlite::Error),
+    #[error("the run's provider could not be read")]
+    Pool(#[from] DatabaseReadError),
+    #[error("no driver answers the run")]
+    Driver(#[from] LiveRunDriverError),
 }
 
 impl RestartSettle {
@@ -603,16 +587,32 @@ impl RestartSettle {
     }
 }
 
-// Why the driver of a run the Stop ends was not found: its binding's read failed, or no driver
-// answers the run, which the Stop meets by asking no provider.
-#[derive(Debug, thiserror::Error)]
-enum TakenAskError {
-    #[error("the run's provider could not be read")]
-    Read(#[from] rusqlite::Error),
-    #[error("the run's provider could not be read")]
-    Pool(#[from] DatabaseReadError),
-    #[error("no driver answers the run")]
-    Driver(#[from] LiveRunDriverError),
+impl RestartTally {
+    /// Adds `other`'s counts to these.
+    pub(crate) fn add(&mut self, other: Self) {
+        self.resumed += other.resumed;
+        self.failed += other.failed;
+        self.interrupted += other.interrupted;
+        self.stopped += other.stopped;
+    }
+
+    // Counts a run that ended in `state`; a run still live or completed is counted nowhere.
+    fn count_end(&mut self, state: RunState) {
+        match state {
+            RunState::Failed => self.failed += 1,
+            RunState::Interrupted => self.interrupted += 1,
+            RunState::Stopped => self.stopped += 1,
+            // A run the settle left, as it read it or as it moved since.
+            RunState::Queued
+            | RunState::Starting
+            | RunState::Running
+            | RunState::WaitingForApproval
+            | RunState::WaitingForInput
+            | RunState::Pausing
+            | RunState::Paused
+            | RunState::Completed => {}
+        }
+    }
 }
 
 // The stop's word before a step, where the caller has a stop: a step past it would write what the

@@ -161,6 +161,72 @@ mod tests {
     /// A session with no files staged.
     struct NoStagedAttachments;
 
+    #[tokio::test]
+    async fn a_read_carries_the_place_and_the_draft_last_saved_and_an_empty_one_once_cleared() {
+        let database = TestDatabase::new(schema_parts());
+        let (registry, session_id) = registry_over_one_session(&database).await;
+        let read_params = json!({ "sessionId": session_id });
+
+        // A saved file reads back from its stored extras, and a cleared draft reads empty.
+        let saved = json!({
+            "text": "Half a thought about the",
+            "extras": { "attachments": ["01900000-0000-7000-8000-000000000001"] },
+        });
+        for (expected_revision, draft) in [(0, saved), (1, json!({ "text": "", "extras": {} }))] {
+            save(&registry, session_id, &draft, expected_revision)
+                .await
+                .expect("the save is taken");
+            let read = call(&registry, SessionRead::DESCRIPTOR.method, &read_params).await;
+            assert_eq!(read["session"]["heldDraft"]["draft"], draft);
+            assert_eq!(
+                read["session"]["heldDraft"]["revision"],
+                expected_revision + 1
+            );
+            assert_eq!(read["session"]["place"], json!({ "distro": "Ubuntu" }));
+            assert_eq!(
+                read["session"]["addresses"][0]["place"],
+                json!({ "distro": "Ubuntu" })
+            );
+            let address = read["session"]["addresses"][0]["address"]
+                .as_str()
+                .expect("an address is text");
+            assert!(address.starts_with("/tmp/cc-socks/"), "{address}");
+        }
+    }
+
+    /// A save typed over a revision the draft has moved past, as when another device saved first,
+    /// is refused and leaves the draft as it was. Mutation: drop the revision check from the save.
+    #[tokio::test]
+    async fn a_save_over_a_newer_draft_is_refused_and_changes_nothing() {
+        let database = TestDatabase::new(schema_parts());
+        let (registry, session_id) = registry_over_one_session(&database).await;
+        let newer = json!({ "text": "Saved on the other device", "extras": {} });
+        for (expected_revision, draft) in [
+            (0, json!({ "text": "First", "extras": {} })),
+            (1, newer.clone()),
+        ] {
+            save(&registry, session_id, &draft, expected_revision)
+                .await
+                .expect("the save is taken");
+        }
+
+        let stale = json!({ "text": "Typed over the first", "extras": {} });
+        let Err(DispatchError::Refused(refusal)) = save(&registry, session_id, &stale, 1).await
+        else {
+            panic!("a save over a newer draft is refused");
+        };
+
+        assert_eq!(refusal.code, RefusalCode::SessionDraftRevisionStale);
+        let read = call(
+            &registry,
+            SessionRead::DESCRIPTOR.method,
+            &json!({ "sessionId": session_id }),
+        )
+        .await;
+        assert_eq!(read["session"]["heldDraft"]["draft"], newer);
+        assert_eq!(read["session"]["heldDraft"]["revision"], 2);
+    }
+
     impl StagedAttachments for NoStagedAttachments {
         fn read(
             &self,
@@ -245,71 +311,5 @@ mod tests {
                 context(1),
             )
             .await
-    }
-
-    #[tokio::test]
-    async fn a_read_carries_the_place_and_the_draft_last_saved_and_an_empty_one_once_cleared() {
-        let database = TestDatabase::new(schema_parts());
-        let (registry, session_id) = registry_over_one_session(&database).await;
-        let read_params = json!({ "sessionId": session_id });
-
-        // A saved file reads back from its stored extras, and a cleared draft reads empty.
-        let saved = json!({
-            "text": "Half a thought about the",
-            "extras": { "attachments": ["01900000-0000-7000-8000-000000000001"] },
-        });
-        for (expected_revision, draft) in [(0, saved), (1, json!({ "text": "", "extras": {} }))] {
-            save(&registry, session_id, &draft, expected_revision)
-                .await
-                .expect("the save is taken");
-            let read = call(&registry, SessionRead::DESCRIPTOR.method, &read_params).await;
-            assert_eq!(read["session"]["heldDraft"]["draft"], draft);
-            assert_eq!(
-                read["session"]["heldDraft"]["revision"],
-                expected_revision + 1
-            );
-            assert_eq!(read["session"]["place"], json!({ "distro": "Ubuntu" }));
-            assert_eq!(
-                read["session"]["addresses"][0]["place"],
-                json!({ "distro": "Ubuntu" })
-            );
-            let address = read["session"]["addresses"][0]["address"]
-                .as_str()
-                .expect("an address is text");
-            assert!(address.starts_with("/tmp/cc-socks/"), "{address}");
-        }
-    }
-
-    /// A save typed over a revision the draft has moved past, as when another device saved first,
-    /// is refused and leaves the draft as it was. Mutation: drop the revision check from the save.
-    #[tokio::test]
-    async fn a_save_over_a_newer_draft_is_refused_and_changes_nothing() {
-        let database = TestDatabase::new(schema_parts());
-        let (registry, session_id) = registry_over_one_session(&database).await;
-        let newer = json!({ "text": "Saved on the other device", "extras": {} });
-        for (expected_revision, draft) in [
-            (0, json!({ "text": "First", "extras": {} })),
-            (1, newer.clone()),
-        ] {
-            save(&registry, session_id, &draft, expected_revision)
-                .await
-                .expect("the save is taken");
-        }
-
-        let stale = json!({ "text": "Typed over the first", "extras": {} });
-        let Err(DispatchError::Refused(refusal)) = save(&registry, session_id, &stale, 1).await
-        else {
-            panic!("a save over a newer draft is refused");
-        };
-
-        assert_eq!(refusal.code, RefusalCode::SessionDraftRevisionStale);
-        let read = call(
-            &registry,
-            SessionRead::DESCRIPTOR.method,
-            &json!({ "sessionId": session_id }),
-        )
-        .await;
-        assert_eq!(read["session"]["heldDraft"]["draft"], newer);
-        assert_eq!(read["session"]["heldDraft"]["revision"], 2);
     }
 }

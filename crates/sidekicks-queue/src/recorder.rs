@@ -168,22 +168,6 @@ pub enum QueueRecordError {
     },
 }
 
-impl QueueRecordError {
-    /// Whether a guard of the write refused it: an item had left `queued`, or the run no longer
-    /// reads as the write expected. Nothing was written.
-    pub(crate) fn is_refused(&self) -> bool {
-        match self {
-            Self::Append(error) => error.refused_statement_index().is_some(),
-            Self::Write(error) => error.refused_statement_index().is_some(),
-            Self::Draft(_)
-            | Self::Attachments(_)
-            | Self::Read(_)
-            | Self::Pool(_)
-            | Self::Unreadable { .. } => false,
-        }
-    }
-}
-
 /// What the recorder writes, reads and signals through.
 pub(crate) struct QueueRecorderDeps {
     /// The event log every queue event is appended to.
@@ -392,10 +376,11 @@ impl QueueRecorder {
         Ok(())
     }
 
-    /// Writes `ends`, waiting items' moves out of `queued` and their events, alone in one write, its
-    /// last event as the write's own; raises nothing, so the caller raises once it has settled the
-    /// items. Fails as [`QueueRecordError`] says, refused when an item has left `queued`; nothing
-    /// is written then.
+    /// Writes `ends`, waiting items' moves out of `queued` and their events, alone in one write.
+    /// The last event is the write's own. Nothing is raised here, so the caller raises once it has
+    /// settled the items.
+    /// Fails as [`QueueRecordError`] says, refused when an item has left `queued` and nothing is
+    /// written.
     pub(crate) async fn record_ends(
         &self,
         ends: RunWriteCompanions,
@@ -562,6 +547,22 @@ impl QueueRecorder {
     }
 }
 
+impl QueueRecordError {
+    /// Whether a guard of the write refused it: an item had left `queued`, or the run no longer
+    /// reads as the write expected. Nothing was written.
+    pub(crate) fn is_refused(&self) -> bool {
+        match self {
+            Self::Append(error) => error.refused_statement_index().is_some(),
+            Self::Write(error) => error.refused_statement_index().is_some(),
+            Self::Draft(_)
+            | Self::Attachments(_)
+            | Self::Read(_)
+            | Self::Pool(_)
+            | Self::Unreadable { .. } => false,
+        }
+    }
+}
+
 /// The event and the row move that take `item` out of `queued` to `outcome`, for a write another
 /// makes (the interrupt's end write cancels through it). Fails as the draft fails.
 pub(crate) fn outcome_draft_of(
@@ -587,25 +588,6 @@ pub(crate) fn outcome_draft_of(
     ))
 }
 
-// The `agent.queueItem.canceled` event of `item`.
-fn canceled_event(item: &QueueItemRecord) -> SessionEvent {
-    SessionEvent::AgentQueueItemCanceled(AgentQueueItemCanceledPayload {
-        session_id: item.session_id,
-        queue_item_id: item.id,
-        state: AgentQueueItemCanceledState::Value,
-    })
-}
-
-// The `agent.queueItem.admitted` event of `item` taken by `run_id`.
-fn admitted_event(item: &QueueItemRecord, run_id: RunId) -> SessionEvent {
-    SessionEvent::AgentQueueItemAdmitted(AgentQueueItemAdmittedPayload {
-        session_id: item.session_id,
-        queue_item_id: item.id,
-        state: AgentQueueItemAdmittedState::Value,
-        run_id,
-    })
-}
-
 /// The `agent.run.queued` record of the session's next lead run `run_id`, run by `agent_id` on
 /// `admitted_provider_account_id`'s account under `effective_run_config`'s limits, which a send
 /// or an ended run's leftovers queue.
@@ -629,6 +611,25 @@ pub(crate) fn lead_run_queued(
         effective_run_config,
         admitted_model_family: None,
         admitted_provider_account_id,
+    })
+}
+
+// The `agent.queueItem.canceled` event of `item`.
+fn canceled_event(item: &QueueItemRecord) -> SessionEvent {
+    SessionEvent::AgentQueueItemCanceled(AgentQueueItemCanceledPayload {
+        session_id: item.session_id,
+        queue_item_id: item.id,
+        state: AgentQueueItemCanceledState::Value,
+    })
+}
+
+// The `agent.queueItem.admitted` event of `item` taken by `run_id`.
+fn admitted_event(item: &QueueItemRecord, run_id: RunId) -> SessionEvent {
+    SessionEvent::AgentQueueItemAdmitted(AgentQueueItemAdmittedPayload {
+        session_id: item.session_id,
+        queue_item_id: item.id,
+        state: AgentQueueItemAdmittedState::Value,
+        run_id,
     })
 }
 

@@ -63,40 +63,6 @@ pub(crate) enum WorkflowDraftError {
     Pool(#[from] DatabaseReadError),
 }
 
-impl From<WorkflowDraftError> for HandlerError {
-    /// A draft of a workflow not in the library answers its not-found refusal; any other failure
-    /// is a fault in the daemon.
-    fn from(error: WorkflowDraftError) -> Self {
-        match error {
-            WorkflowDraftError::NotFound(not_found) => Self::Refused(not_found.into()),
-            fault @ (WorkflowDraftError::Write(_)
-            | WorkflowDraftError::Database(_)
-            | WorkflowDraftError::Pool(_)) => Self::Internal(Box::new(fault)),
-        }
-    }
-}
-
-/// The statement that clears a saved workflow's draft, or with no id the new workflow's, for a save
-/// or a delete to run inside its own write.
-pub(crate) fn clear_workflow_draft_statement(
-    definition_id: Option<WorkflowDefinitionId>,
-) -> WriteStatement {
-    let definition_text = definition_id.map(|id| id.text());
-    WriteStatement {
-        sql: Cow::Borrowed(DELETE_DRAFT_SQL),
-        bindings: StatementBindings::Named(vec![text_binding(
-            "@definition_id",
-            draft_key(definition_text.as_ref()),
-        )]),
-        expected_row_count: None,
-    }
-}
-
-// The key a draft is held under: its saved workflow's id, or the new workflow's key with none.
-fn draft_key(definition_text: Option<&UuidText>) -> &str {
-    definition_text.map_or(NEW_WORKFLOW_DRAFT_KEY, UuidText::as_str)
-}
-
 /// Holds the builder's drafts in `workflow_drafts`, reading through the daemon's read pool and
 /// writing through its writer. Each update replaces the draft it names whole, so the last write
 /// wins and a retried update needs no key.
@@ -232,4 +198,38 @@ fn read_draft(
             },
         )
         .optional()
+}
+
+impl From<WorkflowDraftError> for HandlerError {
+    /// A draft of a workflow not in the library answers its not-found refusal; any other failure
+    /// is a fault in the daemon.
+    fn from(error: WorkflowDraftError) -> Self {
+        match error {
+            WorkflowDraftError::NotFound(not_found) => Self::Refused(not_found.into()),
+            fault @ (WorkflowDraftError::Write(_)
+            | WorkflowDraftError::Database(_)
+            | WorkflowDraftError::Pool(_)) => Self::Internal(Box::new(fault)),
+        }
+    }
+}
+
+/// The statement that clears a saved workflow's draft, or with no id the new workflow's, for a save
+/// or a delete to run inside its own write.
+pub(crate) fn clear_workflow_draft_statement(
+    definition_id: Option<WorkflowDefinitionId>,
+) -> WriteStatement {
+    let definition_text = definition_id.map(|id| id.text());
+    WriteStatement {
+        sql: Cow::Borrowed(DELETE_DRAFT_SQL),
+        bindings: StatementBindings::Named(vec![text_binding(
+            "@definition_id",
+            draft_key(definition_text.as_ref()),
+        )]),
+        expected_row_count: None,
+    }
+}
+
+// The key a draft is held under: its saved workflow's id, or the new workflow's key with none.
+fn draft_key(definition_text: Option<&UuidText>) -> &str {
+    definition_text.map_or(NEW_WORKFLOW_DRAFT_KEY, UuidText::as_str)
 }

@@ -43,18 +43,6 @@ const DEFAULT_SEARCH_PATH: &str = "/usr/bin:/bin";
 #[cfg(target_os = "linux")]
 const DAEMON_GONE_ERRNO: Errno = Errno::ESRCH;
 
-enum ArmingFailure {
-    DaemonGone,
-    // Only Linux makes a call the system can refuse.
-    #[cfg(target_os = "linux")]
-    Refused(Errno),
-}
-
-/// The platform's default shell, started where the account's login shell cannot be.
-pub fn default_shell() -> PathBuf {
-    PathBuf::from(DEFAULT_SHELL)
-}
-
 /// Whether a shell's end with the daemon follows the thread that started it rather than the
 /// daemon's process: on Linux, whose parent-death signal fires when that thread ends; not on
 /// macOS, whose check follows the daemon's process.
@@ -68,6 +56,18 @@ pub const POSIX_SHELL: &str = "/bin/sh";
 /// distributions the tests run on; not on macOS, whose `/bin/sh` is bash.
 #[cfg(any(test, feature = "test-support"))]
 pub const DOES_POSIX_SHELL_LACK_BUILTIN: bool = cfg!(target_os = "linux");
+
+enum ArmingFailure {
+    DaemonGone,
+    // Only Linux makes a call the system can refuse.
+    #[cfg(target_os = "linux")]
+    Refused(Errno),
+}
+
+/// The platform's default shell, started where the account's login shell cannot be.
+pub fn default_shell() -> PathBuf {
+    PathBuf::from(DEFAULT_SHELL)
+}
 
 /// Arms the process to end with the daemon `daemon_pid`, checks the daemon is still its parent and
 /// clears the huge-page switch the daemon set for itself. Async-signal-safe and allocation-free, so

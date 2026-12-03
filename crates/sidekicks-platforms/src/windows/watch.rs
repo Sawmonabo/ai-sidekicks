@@ -33,6 +33,24 @@ pub(crate) struct ChangeWake {
     read: DirectoryRead,
 }
 
+/// The wake a blocking folder arrival watch waits on.
+pub(crate) struct BlockingChangeWake(DirectoryRead);
+
+// The buffer and OVERLAPPED stay at fixed addresses until the kernel completes each operation.
+// The notifications themselves need no parsing because a wake always causes a directory listing.
+struct DirectoryRead {
+    directory: File,
+    event: Arc<OwnedHandle>,
+    overlapped: Box<OVERLAPPED>,
+    buffer: Box<[u32; 1024]>,
+    pending: bool,
+}
+
+// SAFETY: moving the boxes does not move the storage the kernel accesses. Access to the
+// OVERLAPPED and buffer is exclusive to the kernel during an operation, which must finish before
+// the storage is reused or freed. Operations and cancellation do not depend on the calling thread.
+unsafe impl Send for DirectoryRead {}
+
 impl ChangeWake {
     /// Arms a watch on immediate file name changes in the folder. Fails with the system's error.
     pub(crate) fn on_folder_renames(folder: &Path) -> io::Result<Self> {
@@ -58,9 +76,6 @@ impl ChangeWake {
     }
 }
 
-/// The wake a blocking folder arrival watch waits on.
-pub(crate) struct BlockingChangeWake(DirectoryRead);
-
 impl BlockingChangeWake {
     /// Arms a watch on immediate file name changes in the folder. Fails with the system's error.
     pub(crate) fn on_folder_renames(folder: &Path) -> io::Result<Self> {
@@ -84,21 +99,6 @@ impl BlockingChangeWake {
         }
     }
 }
-
-// The buffer and OVERLAPPED stay at fixed addresses until the kernel completes each operation.
-// The notifications themselves need no parsing because a wake always causes a directory listing.
-struct DirectoryRead {
-    directory: File,
-    event: Arc<OwnedHandle>,
-    overlapped: Box<OVERLAPPED>,
-    buffer: Box<[u32; 1024]>,
-    pending: bool,
-}
-
-// SAFETY: moving the boxes does not move the storage the kernel accesses. Access to the
-// OVERLAPPED and buffer is exclusive to the kernel during an operation, which must finish before
-// the storage is reused or freed. Operations and cancellation do not depend on the calling thread.
-unsafe impl Send for DirectoryRead {}
 
 impl DirectoryRead {
     fn new(folder: &Path) -> io::Result<Self> {
