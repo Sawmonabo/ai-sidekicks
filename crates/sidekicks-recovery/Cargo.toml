@@ -30,6 +30,7 @@ sidekicks-session.workspace = true
 sidekicks-std.workspace = true
 sidekicks-store.workspace = true
 sysinfo.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -57,7 +58,6 @@ sidekicks-std = { workspace = true, features = ["test-support"] }
 sidekicks-store = { workspace = true, features = ["test-support"] }
 sidekicks-workflow.workspace = true
 sidekicks-workspace.workspace = true
-tempfile.workspace = true
 # The paused clock the recovery stall watch's tests drive.
 tokio = { workspace = true, features = ["test-util"] }
 

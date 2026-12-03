@@ -69,7 +69,7 @@ The person's messages and every queued message's body sit in the daemon's databa
 
 ## Schema Evolution
 
-Each database has one schema, created whole when it is first opened: the daemon's Local SQLite schema and the hosted account's SQLite schema. There are no numbered migrations and no upgrade steps. A feature that needs a table or a column adds it to its database's one schema, and to that schema's test, in the change that builds the feature. Every table in the daemon's schema is `STRICT`.
+Each database has one schema, created whole when it is first opened: the daemon's Local SQLite schema and the hosted account's SQLite schema. A feature changes the table or column and its callers together. Every table in the daemon's schema is `STRICT`.
 
 ## Cross-Version Compatibility
 

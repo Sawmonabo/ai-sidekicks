@@ -572,11 +572,10 @@ export class DaemonSupervisor implements ClientHelperListener {
       source: LOG_SOURCE,
       message: `The background service did not start: ${this.#lastError}`,
     });
-    // Saved sessions the service cannot open stay so until the person acts, so it is not started
-    // again until `Retry`.
+    // Saved sessions the service could not repair need the person to act before retrying.
     if (
       this.#consecutiveFailedStarts >= SERVICE_START_BACKOFF_MS.length ||
-      isOverSavedSessions(this.#cannotStart)
+      this.#cannotStart?.reason === "savedSessionsUnrepaired"
     ) {
       this.#phase = "degraded";
       this.#reportUnlinked({
@@ -658,14 +657,6 @@ function negotiationOf(response: ConnectionInitializeResponse): MainProcessNegot
           ? "service"
           : undefined,
   };
-}
-
-/** Whether the service cannot start over its saved sessions, which no later start mends. */
-function isOverSavedSessions(cannotStart: DaemonCannotStart | undefined): boolean {
-  return (
-    cannotStart?.reason === "savedSessionsUnrepaired" ||
-    cannotStart?.reason === "savedSessionsFromAnotherVersion"
-  );
 }
 
 /**

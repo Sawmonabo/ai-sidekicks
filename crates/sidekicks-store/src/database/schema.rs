@@ -4,7 +4,7 @@
 //! the program closes the daemon's whole list into the one schema it opens its file with. Every
 //! table is STRICT, so a column refuses a value of the wrong storage class instead of keeping it;
 //! JSON columns are TEXT. Every closed set a column holds is written from the enum that declares
-//! it. There are no migrations: a table or column a feature needs is added to its module's part.
+//! it. Each feature defines its tables and columns in the module that owns them.
 
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
@@ -74,13 +74,10 @@ pub struct SchemaParts {
     parts: Vec<SchemaPart>,
 }
 
-/// The schema a database is opened with: its whole SQL and its fingerprint, which the open writes
-/// into the file's `user_version` with the schema, so a later open can tell a file another build
-/// or another schema made.
+/// The schema a database is opened with, as one SQL script.
 #[derive(Clone, Debug)]
 pub struct DatabaseSchema {
     sql: Arc<str>,
-    fingerprint: i32,
 }
 
 impl SchemaPart {
@@ -109,16 +106,11 @@ impl SchemaParts {
         other.parts.into_iter().fold(self, Self::with_part)
     }
 
-    /// The schema these parts make: their SQL in order, and its fingerprint.
+    /// The schema these parts make, with their SQL in order.
     pub fn into_schema(self) -> DatabaseSchema {
         let sql: String = self.parts.iter().map(|part| part.sql.as_ref()).collect();
-        // The first 31 bits of the SQL's BLAKE3 hash, so the fingerprint is a positive `i32`.
-        let hash = blake3::hash(sql.as_bytes());
-        let [first, second, third, fourth, ..] = *hash.as_bytes();
-        let bits = u32::from_be_bytes([first, second, third, fourth]) >> 1;
         DatabaseSchema {
             sql: Arc::from(sql),
-            fingerprint: i32::try_from(bits).expect("31 bits fit an i32"),
         }
     }
 }
@@ -127,11 +119,6 @@ impl DatabaseSchema {
     /// Every table, index and trigger of the schema, as one script.
     pub fn sql(&self) -> &str {
         &self.sql
-    }
-
-    /// The schema's fingerprint, the first 31 bits of the BLAKE3 hash of its SQL.
-    pub fn fingerprint(&self) -> i32 {
-        self.fingerprint
     }
 }
 

@@ -151,13 +151,17 @@ describe("starting the service", () => {
     });
   });
 
-  it("says why from the status file and starts no service over saved sessions it cannot open", async () => {
+  it("reports an unsuccessful repair and waits for the person to retry", async () => {
     service.afterStart = undefined;
-    service.statusFile = { cannotStart: { reason: "savedSessionsFromAnotherVersion" } };
+    const cannotStart = {
+      reason: "savedSessionsUnrepaired",
+      asideFolder: "/data/damaged-copy",
+    } as const;
+    service.statusFile = { cannotStart };
     supervisor.start();
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(link.state.cannotStart).toStrictEqual({ reason: "savedSessionsFromAnotherVersion" });
+    expect(link.state.cannotStart).toStrictEqual(cannotStart);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(service.startTimes).toStrictEqual([0]);
     expect(link.state.connection.kind).toBe("degraded");

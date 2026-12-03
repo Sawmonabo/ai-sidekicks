@@ -2,7 +2,7 @@
 
 Canonical schema for the local daemon's SQLite database. Each machine keeps its own instance.
 
-The database is one schema, created whole when the daemon first opens it. There are no numbered migrations and no upgrade steps: a feature that needs a table or a column adds it to this schema, and to the schema's test, in the change that builds the feature. Every table is `STRICT`, so each column is typed `INTEGER`, `REAL`, `TEXT`, `BLOB` or `ANY`, JSON is stored as `TEXT`, and a value that cannot be stored losslessly in its column's type is refused on write rather than kept under a looser affinity. A primary-key column of a `STRICT` table is `NOT NULL` whether or not it says so ([SQLite, STRICT Tables](https://www.sqlite.org/stricttables.html)).
+The database is one schema, created whole when the daemon first opens it. A feature that changes a table or column updates its definition and callers together. Recreate disposable development data explicitly after an incompatible change. Every table is `STRICT`, so each column is typed `INTEGER`, `REAL`, `TEXT`, `BLOB` or `ANY`, JSON is stored as `TEXT`, and a value that cannot be stored losslessly in its column's type is refused on write rather than kept under a looser affinity. A primary-key column of a `STRICT` table is `NOT NULL` whether or not it says so ([SQLite, STRICT Tables](https://www.sqlite.org/stricttables.html)).
 
 **Storage boundary:** Machine-scoped execution truth and recovery data. See [Data Architecture](../data-architecture.md).
 
@@ -37,7 +37,7 @@ PRAGMA optimize = 0x10012;      -- on the writer, once at open after the schema 
 
 Five settings keep SQLite's default on purpose. `temp_store` stays a file, since in memory the copy a `VACUUM` builds would hold the whole database in memory. `mmap_size` stays 0, since an I/O error on a mapped page is a signal that ends the process. `auto_vacuum` stays off, since it can make fragmentation worse and the daemon reclaims space with `VACUUM`. `analysis_limit` is not set, since `PRAGMA optimize` sets its own limit and a lower connection limit would replace it. `journal_size_limit` is not set, since the `TRUNCATE` checkpoint after each backup and purge already bounds the write-ahead log.
 
-The schema is created only when the file has no `session_events` table, which exists exactly when every table does, since the whole schema commits at once. The creation runs in a `BEGIN IMMEDIATE` transaction that checks for the table again after taking the write lock, so of two daemons racing on one new file the second finds the first's schema and commits nothing. The transaction that creates the schema writes its fingerprint, the first 31 bits of the BLAKE3 hash of the schema's text, into `PRAGMA user_version`, and every open of a file that already holds the schema compares the two and refuses a file another build made, never migrating it.
+The writer creates the schema in an empty database. It takes the write lock with `BEGIN IMMEDIATE` and checks again, so two daemons opening one new file create the tables only once. The `session_events` table identifies an initialized store. The writer refuses a nonempty database that lacks this table. On later opens the writer uses the existing tables. A change to SQL formatting has no effect on saved sessions.
 
 ---
 

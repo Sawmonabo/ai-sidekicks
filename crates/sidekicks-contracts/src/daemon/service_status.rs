@@ -42,8 +42,6 @@ pub enum DaemonCannotStart {
         /// The folder the damaged saved sessions are copied aside in.
         aside_folder: FilesystemPath,
     },
-    /// The saved sessions are from another version of the service, which this one never migrates.
-    SavedSessionsFromAnotherVersion {},
     /// The run folder holds no token file once the service's start deadline passed, so no client
     /// can be let in: a client reads this itself, since the service never got as far as writing it.
     TokenFileMissing {},

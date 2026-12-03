@@ -1,36 +1,33 @@
 //! The `database restore` mode: the service's store and the person's kept files put back from one
 //! backup, run with the service stopped, since it replaces the file the service holds. It makes
 //! the data folder when it is missing and takes its lock, so it is refused while a service runs;
-//! reads the backup's manifest; reads the backup's database header, refusing a copy another
-//! build's schema wrote and naming both schemas and both service versions; and reads the mirror's
-//! list and checks that each place it keeps, under this computer's home folder, can be written,
-//! all before it replaces anything. It then writes the stop intent whole, so the next start ends
-//! the restored store's runs as a Stop ends them and resumes none, replaces the store, its log,
-//! its shared memory and its search index removed, brings each place the mirror keeps level with
-//! its copy, and records `daemon.backup.restored` in the restored store through the one writer
-//! before any service opens it. A restore that fails names its step and leaves what it had not
-//! reached as it was. The mode answers the command line with one JSON object on its standard
-//! output.
+//! checks the backup with SQLite and records the restore event in a staging copy. It then writes
+//! the stop intent whole, so the next start resumes none of the restored store's runs, and brings
+//! each place the mirror keeps level with its copy. The ready marker commits the verified database
+//! to replacement. If publication is interrupted, the next start finishes it before opening
+//! SQLite. The mode answers with one JSON object on standard output.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::{self, Read as _};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use sidekicks_contracts::daemon::backup::{
-    BACKUP_DATABASE_FILE_NAME, BackupManifest, BackupManifestError, DaemonBackupRestoredPayload,
+    BACKUP_DATABASE_FILE_NAME, BackupManifestError, DaemonBackupRestoredPayload,
     read_backup_manifest,
 };
+use sidekicks_contracts::daemon::data::{DAEMON_LOCK_FILE_NAME, DAEMON_PROCESS_ID_FILE_NAME};
 use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
 use sidekicks_contracts::event::envelope::{DAEMON_SCOPE_SENTINEL_SESSION_ID, EventOccurredAt};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::release_manifest::ReleaseVersion;
-use sidekicks_platforms::{create_private_folder, flush_folder, remove_tree, rename_replacing};
+use sidekicks_platforms::{PathRules, create_private_folder, real_path, remove_tree};
 use sidekicks_std::error_description::describe_error;
+use sidekicks_std::file::clone_or_copy::clone_or_copy;
+use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::file::time_precision::probe_time_precision;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::standard_error::write_error_line;
@@ -41,10 +38,12 @@ use sidekicks_store::backup_mirror::{
 use sidekicks_store::data_folder::data_folder;
 use sidekicks_store::data_folder::lock::{DataFolderLock, DataFolderLockError, HeldDataFolder};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::connection::setup::open_database_reader;
 use sidekicks_store::database::connection::writer_open::{
     DAEMON_DATABASE_FILE_NAME, SEARCH_INDEX_FOLDER_NAME, open_database,
 };
 use sidekicks_store::database::schema::DatabaseSchema;
+use sidekicks_store::database::schema::session_directory::read_session_state;
 use sidekicks_store::database::sibling_path;
 use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 use sidekicks_store::events::log_service::{
@@ -53,26 +52,26 @@ use sidekicks_store::events::log_service::{
 use sidekicks_store::events::session::appender::{SessionEventDraft, UnsequencedEventEnvelope};
 use sidekicks_store::events::session::followers::SessionEventFollowers;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
+use tempfile::{NamedTempFile, TempDir};
 use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 
-use crate::database_file::copy::copy_file_replacing;
-use crate::database_file::{SHARED_MEMORY_SUFFIX, WRITE_AHEAD_LOG_SUFFIX};
+use crate::database_file::aside_copy::DATABASE_COMPANION_FILE_SUFFIXES;
+use crate::database_file::check::SOUND_ROW;
+use crate::database_file::repair::{
+    DatabaseFileRepairError, mark_staged_database_ready, replace_database_file,
+};
+use crate::database_file::{ROLLBACK_JOURNAL_SUFFIX, WRITE_AHEAD_LOG_SUFFIX};
 use crate::stop_intent::{StopIntentError, StopIntentFile};
 
-// The SQLite file header's first bytes, and where in the header its `user_version` sits.
-const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
-const USER_VERSION_OFFSET: usize = 60;
-const HEADER_LENGTH: usize = 100;
+// The candidate has its own SQLite sidecars during preflight.
+const STAGED_DATABASE_FILE_NAME: &str = "staged.db";
 
-// The suffix of the store's copy on its way to its place.
+// Only one restore holds the data-folder lock, so a retry reclaims its predecessor's staging area.
 const RESTORING_SUFFIX: &str = ".restoring";
 
 // The restore appends one event, unprepared.
 const RESTORE_STATEMENT_CAPACITY: usize = 0;
-
-// The file a restore writes and removes in each place's folder to learn that it can write there.
-const PLACE_PROBE_FILE_NAME: &str = ".sidekicks-restore-probe";
 
 /// Why a restore failed, by its step.
 #[derive(Debug, thiserror::Error)]
@@ -104,46 +103,39 @@ pub(crate) enum RestoreError {
         #[source]
         source: Option<BackupManifestError>,
     },
-    /// The backup's database copy is not a SQLite file this restore can read.
-    #[error("the backup's database copy {} does not read", path.display())]
-    Header {
+    /// The backup's database copy could not be staged or did not pass SQLite's checks.
+    #[error("the backup's database copy {} could not be restored", path.display())]
+    BackupDatabase {
         /// The copy.
         path: PathBuf,
-        /// The system's failure, or why the header is not SQLite's.
+        /// The staging or validation failure.
         #[source]
-        source: io::Error,
-    },
-    /// Another build's schema wrote the backup's copy.
-    #[error(
-        "the backup's store has schema {backup_schema_version}, written by service version \
-         {backup_service_version}; this service version {build_service_version} reads schema \
-         {build_schema_version}"
-    )]
-    OtherBuild {
-        /// The schema the backup's copy names in its header.
-        backup_schema_version: i32,
-        /// The service version the backup's manifest names.
-        backup_service_version: String,
-        /// The schema this build reads.
-        build_schema_version: i32,
-        /// This build's service version.
-        build_service_version: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
     /// The stop intent could not be written, so the restored store's runs could not be ended as a
     /// Stop ends them; nothing was replaced.
     #[error("the stop intent could not be written before the store was replaced")]
     StopIntent(#[source] StopIntentError),
-    /// The store could not be replaced.
-    #[error("the service's store could not be replaced at {}", path.display())]
-    Replace {
-        /// Where.
+    /// A destination for the database or its companion files cannot be replaced.
+    #[error("the restored database cannot replace {}", path.display())]
+    Destination {
+        /// The unusable destination.
         path: PathBuf,
-        /// The system's failure.
+        /// Why the destination cannot be used.
         #[source]
         source: io::Error,
     },
+    /// The restored database could not be marked ready for publication.
+    #[error("the restored database could not be marked ready to replace the current store")]
+    Ready(#[source] DatabaseFileRepairError),
+    /// A ready replacement could not finish and the next start will retry.
+    #[error("the restored database is ready, and the next start will retry the replacement")]
+    Pending(#[source] DatabaseFileRepairError),
+    /// The restore's scratch folder could not be removed.
+    #[error("the temporary restore folder could not be removed")]
+    Cleanup(#[source] io::Error),
     /// The mirror's list did not read, or names a place outside the home folder.
-    #[error("the backup's list of kept files did not read")]
+    #[error("the backup's list of kept files is unusable")]
     MirrorList(#[source] io::Error),
     /// A kept place could not be put back.
     #[error("{} could not be put back from the backup", place.display())]
@@ -183,33 +175,23 @@ struct KeptPlace {
     place: PathBuf,
 }
 
-/// Runs the `database restore` mode on the argument after the mode's own, the backup's folder,
-/// with `schema` the daemon's and `service_version` this build's. Writes its outcome on standard
-/// output and exits 0 once the restore is recorded; exits 1 with `daemon.dataFolder.held` while
-/// the data folder is held, `daemon.backup.notFound` when the folder holds no backup whose
-/// manifest reads, an internal error naming the failed step otherwise, or, when the outcome cannot
-/// be written, that failure on standard error.
-pub fn run_database_restore(
-    arguments: &[OsString],
-    schema: &DatabaseSchema,
-    service_version: &ReleaseVersion,
-) -> ExitCode {
+/// Runs the `database restore` mode with the backup folder as its sole argument.
+/// Writes the outcome as JSON and exits with failure if the restore or outcome write fails.
+pub fn run_database_restore(arguments: &[OsString], schema: &DatabaseSchema) -> ExitCode {
     let outcome = match arguments {
-        [backup_folder] => {
-            match restore_from_home(Path::new(backup_folder), schema, service_version) {
-                Ok(()) => DaemonModeOutcome::Result(()),
-                Err(RestoreError::Held(held)) => held.mode_refusal(),
-                Err(missing @ RestoreError::Manifest { .. }) => DaemonModeOutcome::refused(
-                    RefusalCode::DaemonBackupNotFound,
-                    describe_error(&missing),
-                    BTreeMap::new(),
-                ),
-                Err(failure) => DaemonModeOutcome::failed(format!(
-                    "the restore failed: {}",
-                    describe_error(&failure)
-                )),
-            }
-        }
+        [backup_folder] => match restore_from_home(Path::new(backup_folder), schema) {
+            Ok(()) => DaemonModeOutcome::Result(()),
+            Err(RestoreError::Held(held)) => held.mode_refusal(),
+            Err(missing @ RestoreError::Manifest { .. }) => DaemonModeOutcome::refused(
+                RefusalCode::DaemonBackupNotFound,
+                describe_error(&missing),
+                BTreeMap::new(),
+            ),
+            Err(failure) => DaemonModeOutcome::failed(format!(
+                "the restore failed: {}",
+                describe_error(&failure)
+            )),
+        },
         _ => {
             DaemonModeOutcome::failed("the restore is started with the backup's folder".to_owned())
         }
@@ -228,19 +210,13 @@ pub fn run_database_restore(
     exit_code
 }
 
-/// Restores the backup in `backup_folder` into the service of the home folder `home`, as the
-/// mode's doc says, `schema` the daemon's and `service_version` this build's. Fails with the step
-/// that failed; before anything is replaced with [`RestoreError::Held`] while a service holds the
-/// data folder, [`RestoreError::OtherBuild`] naming both schemas and both service versions,
-/// [`RestoreError::Place`] for a kept place that cannot be written, and
-/// [`RestoreError::StopIntent`] when the intent that prevents the next start from resuming the
-/// restored store's runs cannot be written whole. [`RestoreError::Interrupted`] names the
-/// blocking step whose task ended first.
+/// Restores `backup_folder` into the daemon's data folder for `home` under its exclusive lock.
+/// Refuses an unusable backup before replacing live data and leaves a ready replacement for
+/// startup to finish if publication fails.
 pub(crate) async fn restore_backup(
     home: &Path,
     backup_folder: &Path,
     schema: &DatabaseSchema,
-    service_version: &ReleaseVersion,
 ) -> Result<(), RestoreError> {
     let data_folder = data_folder(home);
     let locked_folder = data_folder.clone();
@@ -260,66 +236,51 @@ pub(crate) async fn restore_backup(
     .map_err(interrupted("taking of the data folder"))??;
     let checked_backup = backup_folder.to_path_buf();
     let checked_home = home.to_path_buf();
-    let build_schema_version = schema.fingerprint();
-    let build_service_version = service_version.clone();
-    let (manifest, kept) = tokio::task::spawn_blocking(move || {
-        check_backup(
-            &checked_backup,
-            &checked_home,
-            build_schema_version,
-            &build_service_version,
-        )
+    let staging_parent = data_folder.clone();
+    let (record, kept, staging) = tokio::task::spawn_blocking(move || {
+        check_backup(&checked_backup, &checked_home, &staging_parent)
     })
     .await
     .map_err(interrupted("check of the backup"))??;
+    let staged = staging.path().join(STAGED_DATABASE_FILE_NAME);
+    record_restore(&staged, schema, record)
+        .await
+        .map_err(|source| RestoreError::BackupDatabase {
+            path: backup_folder.join(BACKUP_DATABASE_FILE_NAME),
+            source: Box::new(source),
+        })?;
     let store = data_folder.join(DAEMON_DATABASE_FILE_NAME);
+    check_destination(&store).await?;
+    let kept = check_kept_places(kept, &data_folder, backup_folder).await?;
     // The restored store's live runs end as a Stop ends them; the data folder's lock keeps the
     // service from writing the intent beside this one.
     StopIntentFile::new(&store)
         .write_whole()
         .await
         .map_err(RestoreError::StopIntent)?;
-    let backup_database = backup_folder.join(BACKUP_DATABASE_FILE_NAME);
-    let replaced_store = store.clone();
-    let index_folder = data_folder.join(SEARCH_INDEX_FOLDER_NAME);
-    tokio::task::spawn_blocking(move || {
-        replace_store(&backup_database, &replaced_store, &index_folder)
-    })
-    .await
-    .map_err(interrupted("replacing of the store"))?
-    .map_err(|(path, source)| RestoreError::Replace { path, source })?;
     tokio::task::spawn_blocking(move || restore_mirror(&kept))
         .await
         .map_err(interrupted("putting back of the kept files"))??;
-    record_restore(
-        &store,
-        schema,
-        SessionEvent::DaemonBackupRestored(DaemonBackupRestoredPayload {
-            backup_id: manifest.backup_id,
-            kept_distribution_parts: None,
-        }),
-    )
-    .await
+    mark_staged_database_ready(staged, &store)
+        .await
+        .map_err(RestoreError::Ready)?;
+    let index_folder = data_folder.join(SEARCH_INDEX_FOLDER_NAME);
+    replace_database_file(&store, &index_folder)
+        .await
+        .map_err(RestoreError::Pending)?;
+    tokio::task::spawn_blocking(move || staging.close())
+        .await
+        .map_err(interrupted("cleaning of the temporary restore folder"))?
+        .map_err(RestoreError::Cleanup)
 }
 
-// The mode's own start: the home folder, handed to the restore with the daemon's schema and this
-// build's service version.
-fn restore_from_home(
-    backup_folder: &Path,
-    schema: &DatabaseSchema,
-    service_version: &ReleaseVersion,
-) -> Result<(), RestoreError> {
+fn restore_from_home(backup_folder: &Path, schema: &DatabaseSchema) -> Result<(), RestoreError> {
     let home = std::env::home_dir().ok_or(RestoreError::NoHome)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(RestoreError::Runtime)?
-        .block_on(restore_backup(
-            &home,
-            backup_folder,
-            schema,
-            service_version,
-        ))
+        .block_on(restore_backup(&home, backup_folder, schema))
 }
 
 // The failure of the blocking `step` whose task ended before it finished.
@@ -327,15 +288,12 @@ fn interrupted(step: &'static str) -> impl FnOnce(JoinError) -> RestoreError {
     move |source| RestoreError::Interrupted { step, source }
 }
 
-// Reads the backup in `backup_folder`, its manifest and its database header, refuses a copy
-// whose schema is not `build_schema_version`, the one `build_service_version` reads, and answers
-// the manifest and the places the mirror keeps under `home`, each checked writable.
+// Reads the mirror list and verifies the staged copy that will replace the store.
 fn check_backup(
     backup_folder: &Path,
     home: &Path,
-    build_schema_version: i32,
-    build_service_version: &ReleaseVersion,
-) -> Result<(BackupManifest, Vec<KeptPlace>), RestoreError> {
+    data_folder: &Path,
+) -> Result<(SessionEvent, Vec<KeptPlace>, TempDir), RestoreError> {
     let missing_manifest = |source| RestoreError::Manifest {
         backup: backup_folder.to_path_buf(),
         source,
@@ -343,73 +301,111 @@ fn check_backup(
     let manifest = read_backup_manifest(backup_folder)
         .map_err(|failure| missing_manifest(Some(failure)))?
         .ok_or_else(|| missing_manifest(None))?;
+    let event = SessionEvent::DaemonBackupRestored(DaemonBackupRestoredPayload {
+        backup_id: manifest.backup_id,
+        kept_distribution_parts: None,
+    });
     let backup_database = backup_folder.join(BACKUP_DATABASE_FILE_NAME);
-    let backup_version =
-        read_user_version(&backup_database).map_err(|source| RestoreError::Header {
-            path: backup_database.clone(),
+    let staging = stage_database(&backup_database, data_folder).map_err(|source| {
+        RestoreError::BackupDatabase {
+            path: backup_database,
             source,
-        })?;
-    if backup_version != build_schema_version {
-        return Err(RestoreError::OtherBuild {
-            backup_schema_version: backup_version,
-            backup_service_version: manifest.service_version.as_str().to_owned(),
-            build_schema_version,
-            build_service_version: build_service_version.as_str().to_owned(),
-        });
-    }
+        }
+    })?;
     let kept = match backup_folder.parent() {
         Some(backups_folder) => read_kept_places(&backups_folder.join(MIRROR_FOLDER_NAME), home)?,
         None => Vec::new(),
     };
-    Ok((manifest, kept))
+    Ok((event, kept, staging))
 }
 
-// The `user_version` the header of the SQLite file at `path` holds, read without opening the
-// file through SQLite, which would make a log beside a copy that keeps a write-ahead-log mark.
-fn read_user_version(path: &Path) -> io::Result<i32> {
-    let mut header = [0_u8; HEADER_LENGTH];
-    File::open(path)?.read_exact(&mut header)?;
-    if !header.starts_with(SQLITE_HEADER_MAGIC) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "the file is not a SQLite database",
-        ));
+fn stage_database(
+    backup: &Path,
+    data_folder: &Path,
+) -> Result<TempDir, Box<dyn std::error::Error + Send + Sync>> {
+    if !fs::metadata(backup)?.is_file() {
+        return Err("the backup's database copy must be a regular file".into());
     }
-    let bytes: [u8; 4] = header[USER_VERSION_OFFSET..USER_VERSION_OFFSET + 4]
-        .try_into()
-        .expect("the header holds four bytes there");
-    Ok(i32::from_be_bytes(bytes))
+    // Published backups are standalone. A journal can hold pages missing from the main file.
+    for suffix in [WRITE_AHEAD_LOG_SUFFIX, ROLLBACK_JOURNAL_SUFFIX] {
+        let journal = sibling_path(backup, suffix);
+        if fs::metadata(&journal)
+            .none_if_missing()?
+            .is_some_and(|metadata| metadata.len() != 0)
+        {
+            return Err(format!("{} has a SQLite journal beside it", backup.display()).into());
+        }
+    }
+    let staging_path = sibling_path(
+        &data_folder.join(DAEMON_DATABASE_FILE_NAME),
+        RESTORING_SUFFIX,
+    );
+    let staging_name = staging_path
+        .file_name()
+        .expect("the staging folder has a name");
+    if paths_overlap(
+        &real_path(data_folder)?.join(staging_name),
+        &real_path(backup)?,
+    ) {
+        return Err("the backup is inside the restore's staging folder".into());
+    }
+    remove_tree(&staging_path)?;
+    let staging = tempfile::Builder::new()
+        .prefix(staging_name)
+        .rand_bytes(0)
+        .tempdir_in(data_folder)?;
+    let staged = staging.path().join(STAGED_DATABASE_FILE_NAME);
+    clone_or_copy(backup, &staged)?;
+    // A published store is writable even if the archive's file was read-only.
+    let writable = NamedTempFile::new_in(staging.path())?;
+    fs::set_permissions(&staged, writable.as_file().metadata()?.permissions())?;
+    writable.close()?;
+    // The only staging sidecars SQLite may create are private to this restore.
+    let connection = open_database_reader(&staged, RESTORE_STATEMENT_CAPACITY)?;
+    let _state = read_session_state(&connection, &DAEMON_SCOPE_SENTINEL_SESSION_ID)?;
+    let integrity: String =
+        connection.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
+    if integrity != SOUND_ROW {
+        return Err(format!("SQLite integrity check failed: {integrity}").into());
+    }
+    let foreign_keys_invalid: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_foreign_key_check)",
+        [],
+        |row| row.get(0),
+    )?;
+    if foreign_keys_invalid {
+        return Err("SQLite foreign key check failed".into());
+    }
+    connection.close().map_err(|(_, failure)| failure)?;
+    Ok(staging)
 }
 
-// Copies the backup's database beside the store, removes the store's log, its shared memory and
-// the search index at `index_folder`, so no start opens an index of rows the restored store does
-// not hold, and renames the copy over the store; answers the path a failure was at.
-fn replace_store(
-    backup_database: &Path,
-    store: &Path,
-    index_folder: &Path,
-) -> Result<(), (PathBuf, io::Error)> {
-    let at = |path: &Path| {
-        let path = path.to_path_buf();
-        move |failure| (path, failure)
-    };
-    let restoring = sibling_path(store, RESTORING_SUFFIX);
-    copy_file_replacing(backup_database, &restoring).map_err(at(&restoring))?;
-    for suffix in [WRITE_AHEAD_LOG_SUFFIX, SHARED_MEMORY_SUFFIX] {
-        let companion = sibling_path(store, suffix);
-        fs::remove_file(&companion)
+async fn check_destination(store: &Path) -> Result<(), RestoreError> {
+    let companions = DATABASE_COMPANION_FILE_SUFFIXES
+        .into_iter()
+        .chain([ROLLBACK_JOURNAL_SUFFIX])
+        .map(|suffix| sibling_path(store, suffix));
+    for path in std::iter::once(store.to_path_buf()).chain(companions) {
+        let destination_error = |source| RestoreError::Destination {
+            path: path.clone(),
+            source,
+        };
+        if tokio::fs::symlink_metadata(&path)
+            .await
             .none_if_missing()
-            .map_err(at(&companion))?;
+            .map_err(destination_error)?
+            .is_some_and(|metadata| metadata.is_dir())
+        {
+            return Err(destination_error(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "a folder stands where a database file goes",
+            )));
+        }
     }
-    remove_tree(index_folder).map_err(at(index_folder))?;
-    rename_replacing(&restoring, store).map_err(at(store))?;
-    let folder = store.parent().expect("the store's path names its folder");
-    flush_folder(folder).map_err(at(folder))
+    Ok(())
 }
 
-// Reads the mirror's list and answers each place whose copy the mirror holds, under `home`, once
-// every one of them is checked writable; nothing is written but each check's own file, removed
-// again. A missing list keeps no place.
+// Reads the mirror's list and answers each place whose copy the mirror holds under `home`.
 fn read_kept_places(mirror_folder: &Path, home: &Path) -> Result<Vec<KeptPlace>, RestoreError> {
     let Some(list) = fs::read(mirror_folder.join(MIRROR_ROOTS_FILE_NAME))
         .none_if_missing()
@@ -430,13 +426,89 @@ fn read_kept_places(mirror_folder: &Path, home: &Path) -> Result<Vec<KeptPlace>,
             continue;
         }
         let place = root.place(home);
-        check_place_writable(&place).map_err(|(path, source)| RestoreError::Place {
-            place: place.clone(),
-            source: MirrorError::Io { path, source },
-        })?;
         kept.push(KeptPlace { copy, place });
     }
     Ok(kept)
+}
+
+async fn check_kept_places(
+    kept: Vec<KeptPlace>,
+    data_folder: &Path,
+    backup_folder: &Path,
+) -> Result<Vec<KeptPlace>, RestoreError> {
+    let Some(first) = kept.first() else {
+        return Ok(kept);
+    };
+    let mirror_folder = first
+        .copy
+        .parent()
+        .expect("every copy is in the mirror folder");
+    let mirror = resolve_real_location(mirror_folder)
+        .await
+        .map_err(RestoreError::MirrorList)?;
+    let backup = resolve_real_location(backup_folder)
+        .await
+        .map_err(RestoreError::MirrorList)?;
+    let data = resolve_real_location(data_folder)
+        .await
+        .map_err(RestoreError::MirrorList)?;
+    for KeptPlace { place, .. } in &kept {
+        let resolved = resolve_real_location(place)
+            .await
+            .map_err(RestoreError::MirrorList)?;
+        if is_protected_store_place(data_folder, place)
+            || is_protected_store_place(&data, &resolved)
+            || paths_overlap(&backup, &resolved)
+            || paths_overlap(&mirror, &resolved)
+        {
+            return Err(RestoreError::MirrorList(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{} overlaps the service's store or the backup",
+                    place.display()
+                ),
+            )));
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        for KeptPlace { place, .. } in &kept {
+            check_place_writable(place).map_err(|(path, source)| RestoreError::Place {
+                place: place.clone(),
+                source: MirrorError::Io { path, source },
+            })?;
+        }
+        Ok(kept)
+    })
+    .await
+    .map_err(interrupted("check of the kept places"))?
+}
+
+fn paths_overlap(first: &Path, second: &Path) -> bool {
+    let first = PathRules::NATIVE.comparable_components(first);
+    let second = PathRules::NATIVE.comparable_components(second);
+    first.starts_with(&second) || second.starts_with(&first)
+}
+
+fn is_protected_store_place(data_folder: &Path, place: &Path) -> bool {
+    let rules = PathRules::NATIVE;
+    let data = rules.comparable_components(data_folder);
+    let place = rules.comparable_components(place);
+    if data.starts_with(&place) {
+        return true;
+    }
+    let Some(name) = place
+        .strip_prefix(data.as_slice())
+        .and_then(|tail| tail.first())
+        .and_then(|name| name.to_str())
+    else {
+        return false;
+    };
+    let database = rules.environment_name_key(DAEMON_DATABASE_FILE_NAME);
+    name == rules.environment_name_key(DAEMON_LOCK_FILE_NAME)
+        || name == rules.environment_name_key(DAEMON_PROCESS_ID_FILE_NAME)
+        || name
+            .strip_prefix(database.as_ref())
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(['-', '.']))
 }
 
 // Checks that the restore can write `place`: the nearest folder that exists on its way, or the
@@ -467,9 +539,9 @@ fn check_place_writable(place: &Path) -> Result<(), (PathBuf, io::Error)> {
         break;
     }
     let folder = written_folder.unwrap_or(place);
-    let probe = folder.join(PLACE_PROBE_FILE_NAME);
-    File::create(&probe).map_err(|failure| (folder.to_path_buf(), failure))?;
-    fs::remove_file(&probe).map_err(|failure| (probe, failure))
+    let probe = NamedTempFile::new_in(folder).map_err(|failure| (folder.to_path_buf(), failure))?;
+    let path = probe.path().to_path_buf();
+    probe.close().map_err(|failure| (path, failure))
 }
 
 // Brings each kept place level with its copy, making the folders on its way, its times compared
@@ -544,194 +616,4 @@ async fn record_restore(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::path::Path;
-
-    use serde_json::json;
-    use sidekicks_contracts::release_manifest::ReleaseVersion;
-    use sidekicks_store::data_folder::data_folder;
-    use sidekicks_store::data_folder::lock::DataFolderLock;
-    use sidekicks_store::database::connection::writer_open::{
-        DAEMON_DATABASE_FILE_NAME, SEARCH_INDEX_FOLDER_NAME, open_database,
-    };
-    use sidekicks_store::database::schema::{DatabaseSchema, schema_parts};
-    use sidekicks_store::database::sibling_path;
-
-    use super::{BACKUP_DATABASE_FILE_NAME, RestoreError, restore_backup};
-    use crate::stop_intent::{STOP_INTENT_SUFFIX, StopIntent, StopIntentFile};
-
-    // A backup folder holding a store opened with `schema`, its `user_version` set to `version`,
-    // its manifest naming `service_version`.
-    fn write_backup(backup: &Path, schema: &DatabaseSchema, version: i32, service_version: &str) {
-        fs::create_dir_all(backup).expect("the backup's folder is made");
-        let connection = open_database(&backup.join(BACKUP_DATABASE_FILE_NAME), schema)
-            .expect("the store opens");
-        connection
-            .pragma_update(None, "user_version", version)
-            .expect("the version is set");
-        connection
-            .close()
-            .map_err(|(_connection, failure)| failure)
-            .expect("the store closes");
-        let manifest = json!({
-            "backupId": "restored-backup",
-            "takenAt": "2026-10-20T03:00:00.000Z",
-            "appVersion": "0.1.0",
-            "serviceVersion": service_version,
-            "totalBytes": 4096,
-            "computerName": "Studio",
-        });
-        fs::write(
-            backup.join("manifest.json"),
-            serde_json::to_vec(&manifest).expect("a manifest writes"),
-        )
-        .expect("the manifest is written");
-    }
-
-    // Writes the mirror's list naming `roots`.
-    fn write_mirror_list(backups: &Path, roots: &serde_json::Value) {
-        fs::write(
-            backups.join("mirror/roots.json"),
-            serde_json::to_vec(roots).expect("the list writes"),
-        )
-        .expect("written");
-    }
-
-    // A restore makes a missing data folder and takes its lock, refusing a copy another build
-    // wrote by naming both schemas and both service versions; it is refused while the folder is
-    // held, and for a kept place it cannot write, each before the store is replaced. One that runs
-    // leaves the store holding `daemon.backup.restored` on the service's own session, the search
-    // index gone, and a kept file back under this home, whatever home wrote it. Killed by the
-    // folder not made, by the lock skipped, by the version check skipped, by the places checked
-    // after the store is replaced, by the index kept, and by the event written to the old store.
-    #[tokio::test]
-    async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_store() {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let home = scratch.path().join("home");
-        fs::create_dir_all(&home).expect("the home folder is made");
-        let data_folder = data_folder(&home);
-        let backups = scratch.path().join("backups");
-        let other_build = backups.join("other-build");
-        let schema = schema_parts().into_schema();
-        write_backup(&other_build, &schema, schema.fingerprint() ^ 1, "9.9.9");
-        let this_build = backups.join("this-build");
-        write_backup(&this_build, &schema, schema.fingerprint(), "1.2.3");
-        let service_version = ReleaseVersion::new("1.2.3".to_owned()).expect("a version");
-        fs::create_dir_all(backups.join("mirror/agent-memory")).expect("made");
-        fs::write(backups.join("mirror/agent-memory/notes.md"), b"learned").expect("written");
-
-        let refused = restore_backup(&home, &other_build, &schema, &service_version).await;
-        let Err(refusal @ RestoreError::OtherBuild { .. }) = refused else {
-            panic!("a copy another build wrote is refused, not {refused:?}");
-        };
-        let message = refusal.to_string();
-        for named in [
-            "9.9.9".to_owned(),
-            "1.2.3".to_owned(),
-            (schema.fingerprint() ^ 1).to_string(),
-            schema.fingerprint().to_string(),
-        ] {
-            assert!(message.contains(&named), "{message} names {named}");
-        }
-        let store = data_folder.join(DAEMON_DATABASE_FILE_NAME);
-        fs::write(&store, b"the store before the restore").expect("written");
-        let index = data_folder.join(SEARCH_INDEX_FOLDER_NAME);
-        fs::create_dir_all(&index).expect("the index folder is made");
-        fs::write(index.join("segment"), b"rows of the store before").expect("written");
-        let held = DataFolderLock::take(&data_folder).expect("the test holds the data folder");
-        let refused = restore_backup(&home, &this_build, &schema, &service_version).await;
-        assert!(matches!(refused, Err(RestoreError::Held(_))));
-        drop(held);
-        fs::write(home.join("blocked"), b"a file where a folder goes").expect("written");
-        write_mirror_list(
-            &backups,
-            &json!([{ "name": "agent-memory", "source": "blocked/agent-memory" }]),
-        );
-        let refused = restore_backup(&home, &this_build, &schema, &service_version).await;
-        assert!(
-            matches!(refused, Err(RestoreError::Place { .. })),
-            "{refused:?}"
-        );
-        assert_eq!(
-            fs::read(&store).expect("the store reads"),
-            b"the store before the restore"
-        );
-        assert!(index.join("segment").exists());
-
-        write_mirror_list(
-            &backups,
-            &json!([{ "name": "agent-memory", "source": ".agent/agent-memory" }]),
-        );
-        restore_backup(&home, &this_build, &schema, &service_version)
-            .await
-            .expect("the restore runs");
-        assert!(!index.exists());
-
-        let restored = rusqlite::Connection::open(&store).expect("the restored store opens");
-        let recorded: String = restored
-            .query_row(
-                "SELECT payload FROM session_events WHERE session_id = ?1 AND type = ?2",
-                [
-                    sidekicks_contracts::event::envelope::DAEMON_SCOPE_SENTINEL_SESSION_ID
-                        .text()
-                        .as_str(),
-                    "daemon.backup.restored",
-                ],
-                |row| row.get(0),
-            )
-            .expect("the restored store holds the restore's record");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&recorded).expect("the payload reads"),
-            json!({ "backupId": "restored-backup" })
-        );
-        assert_eq!(
-            fs::read(home.join(".agent/agent-memory/notes.md")).expect("the kept file is back"),
-            b"learned"
-        );
-    }
-
-    // A restore writes the stop intent whole before it replaces the store, so the next start ends
-    // the restored runs as a Stop does; where the intent cannot be written, here a folder standing
-    // at its path, the restore refuses and the store is left as it was. Killed by the intent
-    // written after the store is replaced, and by the write's failure dropped.
-    #[tokio::test]
-    async fn a_restore_writes_the_stop_intent_before_it_replaces_the_store() {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let home = scratch.path().join("home");
-        let data_folder = data_folder(&home);
-        fs::create_dir_all(&data_folder).expect("the data folder is made");
-        let backup = scratch.path().join("backups/this-build");
-        let schema = schema_parts().into_schema();
-        write_backup(&backup, &schema, schema.fingerprint(), "1.2.3");
-        let service_version = ReleaseVersion::new("1.2.3".to_owned()).expect("a version");
-        let store = data_folder.join(DAEMON_DATABASE_FILE_NAME);
-        fs::write(&store, b"the store before the restore").expect("written");
-        let intent_path = sibling_path(&store, STOP_INTENT_SUFFIX);
-        fs::create_dir_all(&intent_path).expect("a folder stands at the intent's path");
-        fs::write(intent_path.join("held"), b"a file in the way").expect("written");
-
-        let refused = restore_backup(&home, &backup, &schema, &service_version).await;
-        assert!(
-            matches!(refused, Err(RestoreError::StopIntent(_))),
-            "{refused:?}"
-        );
-        assert_eq!(
-            fs::read(&store).expect("the store reads"),
-            b"the store before the restore"
-        );
-
-        fs::remove_dir_all(&intent_path).expect("the folder in the way is removed");
-        restore_backup(&home, &backup, &schema, &service_version)
-            .await
-            .expect("the restore runs");
-        assert_eq!(
-            StopIntentFile::new(&store).read().await,
-            Some(StopIntent::Whole)
-        );
-        assert_ne!(
-            fs::read(&store).expect("the store reads"),
-            b"the store before the restore"
-        );
-    }
-}
+mod tests;

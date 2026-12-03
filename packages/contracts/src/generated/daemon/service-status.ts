@@ -55,9 +55,6 @@ export type DaemonCannotStart =
       asideFolder: string;
     }
   | {
-      reason: "savedSessionsFromAnotherVersion";
-    }
-  | {
       reason: "tokenFileMissing";
     };
 /**
