@@ -40,6 +40,4 @@ extend-exclude = [
   "crates/*/vendor/**",
   # Fuzz corpora are bytes, not words.
   "crates/*/fuzz/corpus/**",
-  # The colorer's fixtures: source text kept as it was colored, with its own spellings.
-  "crates/sidekicks-daemon/tests/fixtures/highlight/",
 ]

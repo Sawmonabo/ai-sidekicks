@@ -147,8 +147,6 @@ mod system_locale;
 mod terminal;
 #[cfg(any(test, feature = "test-support"))]
 mod test_program;
-#[cfg(test)]
-mod thread_cpu_time;
 mod tool_memory_cap;
 #[cfg(not(target_os = "linux"))]
 mod user_namespace;
