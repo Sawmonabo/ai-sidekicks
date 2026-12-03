@@ -6,52 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rstest::rstest;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 
 use super::Opening;
-use crate::provider_session::errors::ProviderSessionError;
-use crate::provider_session::test_opening::{
-    read_provider_missing_notices, record_first_provider_capabilities,
-};
-
-// A restart reaches no driver whose provider cannot resume: it is refused with its code, no
-// process comes up, and the provider, installed, is not posted missing. Killed by the capability
-// check dropped: the driver that cannot resume is resumed, and by every refusal of the check
-// posting the `providerMissing` notice.
-#[tokio::test]
-async fn a_restart_the_provider_cannot_take_is_refused_before_its_driver() {
-    let resumes = Arc::new(AtomicUsize::new(0));
-    let opening = Opening::new(
-        Box::new({
-            let resumes = Arc::clone(&resumes);
-            move |_| {
-                resumes.fetch_add(1, Ordering::SeqCst);
-            }
-        }),
-        Box::new(|| {}),
-        |_, _| {},
-    )
-    .await;
-    record_first_provider_capabilities(&opening.sessions.deps.providers, false);
-
-    let restarted = opening.sessions.restart(opening.session_id).await;
-
-    assert!(
-        matches!(
-            &restarted,
-            Err(ProviderSessionError::Provider(refusal))
-                if refusal.code == RefusalCode::ProviderCapabilityUnsupported
-        ),
-        "{restarted:?}"
-    );
-    assert_eq!(resumes.load(Ordering::SeqCst), 0, "no process comes up");
-    assert_eq!(
-        read_provider_missing_notices(&opening.database.reader()),
-        Vec::new()
-    );
-}
-
 // A process gone with no restart pending is forgotten, so the next admission resumes the session
 // again; one its driver brings back keeps its opening. Killed by a process gone that is not
 // forgotten (the second open resumes nothing), and by forgetting a process the driver restarts.

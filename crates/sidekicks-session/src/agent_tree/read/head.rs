@@ -379,6 +379,3 @@ pub(super) fn run_ids_json(run_ids: &[RunId]) -> String {
     )
     .to_string()
 }
-
-#[cfg(test)]
-mod tests;

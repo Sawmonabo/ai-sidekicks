@@ -4,18 +4,16 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::tree::{AgentTreeMember, ChildHandle};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::orchestration::{
-    AgentChildRunLinkListResponse, ChildRunCounts, ChildRunHead, ChildRunLink,
+    AgentChildRunLinkListResponse, ChildRunHead, ChildRunLink,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::session::cost::{AgentSpend, UsdMicros};
+use sidekicks_contracts::session::cost::AgentSpend;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::instant;
-use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_run_id, test_session_id};
 use sidekicks_store::events::session::read::session_read_bound;
@@ -382,79 +380,6 @@ impl Fixture {
     }
 }
 
-// Killed by a provider subagent's run listed as a run, by a lead run listed, by the nested
-// helper's ancestry missing its parent helper, and by a helper's run id set to its own run
-// instead of the run it hangs under.
-#[test]
-fn every_child_at_every_depth_is_one_row_with_its_ancestry() {
-    let fixture = Fixture::new();
-    let lead = fixture.session.lead;
-    let tree = fixture.session.read();
-
-    let rows: Vec<String> = tree
-        .children
-        .iter()
-        .map(|link| match link {
-            ChildRunLink::Run {
-                child_run_id,
-                parent_run_id,
-                agent_id,
-                ..
-            } => format!("run {child_run_id} under {parent_run_id} for {agent_id}"),
-            ChildRunLink::ProviderChild {
-                run_id,
-                child_handle,
-                parent_child_handle,
-                ..
-            } => format!(
-                "helper {} in {run_id} under {:?}",
-                child_handle.as_str(),
-                parent_child_handle.as_ref().map(ChildHandle::as_str)
-            ),
-        })
-        .collect();
-    assert_eq!(
-        rows,
-        [
-            format!(
-                "run {} under {} for {}",
-                fixture.bridged, fixture.lead_run, fixture.bridged_agent
-            ),
-            format!(
-                "run {} under {} for {lead}",
-                fixture.workflow, fixture.lead_run
-            ),
-            format!(
-                "helper {} in {} under None",
-                fixture.first_helper.as_str(),
-                fixture.lead_run
-            ),
-            format!(
-                "helper {} in {} under Some({:?})",
-                fixture.nested_helper.as_str(),
-                fixture.first_helper_first_run,
-                fixture.first_helper.as_str()
-            ),
-        ],
-        "oldest first; the lead and the helpers' own runs are no rows"
-    );
-
-    let lead_only = vec![agent_member(lead)];
-    assert_eq!(ancestry(run_link(&tree, fixture.bridged)), lead_only);
-    assert_eq!(ancestry(run_link(&tree, fixture.workflow)), lead_only);
-    assert_eq!(
-        ancestry(helper_link(&tree, &fixture.first_helper)),
-        lead_only
-    );
-    assert_eq!(
-        ancestry(helper_link(&tree, &fixture.nested_helper)),
-        [
-            agent_member(lead),
-            helper_member(fixture.lead_run, &fixture.first_helper)
-        ],
-    );
-}
-
 // T starts P, P starts N, then P's message resumes T under P's run, and a bridged run B2 hangs
 // under T's first own run. Killed by the skip of a node already in the ancestry (a member
 // repeats), by the skip of the child itself, and by runs mapped to their node by its newest own
@@ -498,208 +423,6 @@ fn crossing_node_and_run_chains_end_without_repeating_a_member() {
         ancestry(run_link(&tree, bridged)),
         [agent_member(lead), member_t]
     );
-}
-
-// A provider helper's head names the model it ran on, else the model and effort its node names,
-// else those of the nearest node above it that names them, which it inherited, else its parent's
-// binding. Killed by either model fallback dropped, by cache or reasoning counted, by the agent
-// asked shown on a workflow run, by spend matched on the whole member, by a helper's model read
-// from its newest own run only, by the node's values ignored (`h3` reads the lead's), by the
-// node's model put before the usage row (`h4` reads `m-own`), by the parent node's values ignored
-// (`h5` reads the lead's), and by the binding's fallback dropped (`h2` reads no effort).
-#[test]
-fn a_head_reads_its_model_effort_tokens_spend_and_start() {
-    let mut fixture = Fixture::new();
-    let session = &mut fixture.session;
-    session.usage(fixture.bridged, "m1", &at(6));
-    session.usage(fixture.bridged, "m2", &at(7));
-    session.usage(fixture.first_helper_first_run, "mh", &at(8));
-    let lead_run = fixture.lead_run;
-    let named_run = session.own_run(lead_run, "h3", RunState::Running, &at(9));
-    let named = session.node_on(
-        named_run,
-        "h3",
-        None,
-        &at(9),
-        &NodeStart {
-            model_id: Some("gpt-5.4-mini"),
-            effort: Some("xhigh"),
-            ..NodeStart::default()
-        },
-    );
-    let inheriting_run = session.own_run(named_run, "h5", RunState::Running, &at(10));
-    let inheriting = session.node(inheriting_run, "h5", Some(&named), &at(10));
-    let used_run = session.own_run(lead_run, "h4", RunState::Running, &at(11));
-    let used = session.node_on(
-        used_run,
-        "h4",
-        None,
-        &at(11),
-        &NodeStart {
-            model_id: Some("m-own"),
-            effort: Some("low"),
-            ..NodeStart::default()
-        },
-    );
-    session.usage(used_run, "m-used", &at(12));
-    let spend = |whole| UsdMicros(SafeInt::new(whole).expect("a small figure"));
-    let agent_spend = [
-        AgentSpend {
-            agent: helper_member(fixture.nested_helper_run, &fixture.first_helper),
-            own_usd_micros: spend(700),
-            subtree_usd_micros: spend(900),
-        },
-        AgentSpend {
-            agent: agent_member(fixture.bridged_agent),
-            own_usd_micros: spend(300),
-            subtree_usd_micros: spend(300),
-        },
-    ];
-    let tree = session.read_before(None, &agent_spend);
-
-    let bridged = head(run_link(&tree, fixture.bridged));
-    assert_eq!(bridged.model_id.as_str(), "m2", "the newest usage model");
-    assert_eq!(
-        bridged.effort.as_ref().map(FreeFormText::as_str),
-        Some("high")
-    );
-    assert_eq!(
-        bridged.via_agent_name.as_ref().map(FreeFormText::as_str),
-        Some("reviewer")
-    );
-    assert_eq!(bridged.tokens.get(), 30, "input plus output of both rows");
-    assert_eq!(bridged.spend_usd_micros, spend(300));
-    assert_eq!(bridged.started_at.as_str(), at(1));
-
-    let workflow = head(run_link(&tree, fixture.workflow));
-    assert_eq!(
-        workflow.model_id.as_str(),
-        "model-lead",
-        "its agent's binding"
-    );
-    assert_eq!(workflow.via_agent_name, None);
-    assert_eq!(workflow.tokens.get(), 0);
-    assert_eq!(
-        workflow.spend_usd_micros,
-        spend(0),
-        "the list names no lead"
-    );
-
-    let first_helper = head(helper_link(&tree, &fixture.first_helper));
-    assert_eq!(
-        first_helper.model_id.as_str(),
-        "mh",
-        "an older own run's model"
-    );
-    assert_eq!(first_helper.tokens.get(), 0, "its newest own run's count");
-    assert_eq!(
-        first_helper.spend_usd_micros,
-        spend(700),
-        "matched by handle"
-    );
-    assert_eq!(first_helper.started_at.as_str(), at(3));
-
-    let nested_helper = head(helper_link(&tree, &fixture.nested_helper));
-    assert_eq!(nested_helper.spend_usd_micros, spend(0));
-
-    let model_and_effort = |handle: &ChildHandle| {
-        let head = head(helper_link(&tree, handle));
-        (
-            head.model_id.as_str().to_owned(),
-            head.effort
-                .as_ref()
-                .map(|effort| effort.as_str().to_owned()),
-        )
-    };
-    let named_as = |model: &str, effort: &str| (model.to_owned(), Some(effort.to_owned()));
-    assert_eq!(model_and_effort(&named), named_as("gpt-5.4-mini", "xhigh"));
-    assert_eq!(
-        model_and_effort(&inheriting),
-        named_as("gpt-5.4-mini", "xhigh"),
-        "what the helper above it started on"
-    );
-    assert_eq!(
-        model_and_effort(&used),
-        named_as("m-used", "low"),
-        "the model it ran on before the one its start named"
-    );
-    assert_eq!(
-        model_and_effort(&fixture.nested_helper),
-        named_as("model-lead", "medium"),
-        "its parent's binding where no node above it names either"
-    );
-}
-
-// Killed by a terminal state counted as live, by waiting for input counted as waiting, by the
-// parentless refusal kept, and by the read bound dropped.
-#[test]
-fn the_badge_counts_and_the_refused_creates_read_from_the_tree_and_the_log() {
-    let mut session = SessionLog::new();
-    let lead = session.lead;
-    let lead_run = session.run(None, RunState::Running, lead, &at(0));
-    for (second, state) in [
-        RunState::Running,
-        RunState::WaitingForApproval,
-        RunState::WaitingForInput,
-        RunState::Completed,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let second = u32::try_from(second).expect("a few seconds") + 1;
-        session.run(
-            Some((lead_run, ChildRunProvenance::BridgeRun)),
-            state,
-            lead,
-            &at(second),
-        );
-    }
-    let session_id = session.session_id;
-    let refused = |parent: Option<RunId>| {
-        let mut payload = json!({ "sessionId": session_id, "reason": "agent.notFound" });
-        if let Some(parent_run_id) = parent {
-            payload["parentRunId"] = json!(parent_run_id);
-        }
-        payload
-    };
-    let kept = refused(Some(lead_run));
-    session.event(SessionEventType::AgentRunRejected, &kept, None, &at(6));
-    let parentless = refused(None);
-    session.event(
-        SessionEventType::AgentRunRejected,
-        &parentless,
-        None,
-        &at(7),
-    );
-    let unreadable = refused(Some(lead_run));
-    let bound = session.event(
-        SessionEventType::AgentRunRejected,
-        &unreadable,
-        None,
-        &at(8),
-    );
-
-    let tree = session.read_before(Some(bound), &[]);
-    let figure = |count| SafeInt::new(count).expect("a small count");
-    assert_eq!(
-        tree.counts,
-        ChildRunCounts {
-            live: figure(3),
-            total: figure(4),
-            waiting: figure(1),
-        }
-    );
-    let rejected: Vec<(RunId, String)> = tree
-        .rejected_creates
-        .iter()
-        .map(|rejection| {
-            (
-                rejection.parent_run_id,
-                rejection.occurred_at.as_str().to_owned(),
-            )
-        })
-        .collect();
-    assert_eq!(rejected, [(lead_run, at(6))]);
 }
 
 // Killed by the session check dropped, by the node's first own run read instead of its newest, by

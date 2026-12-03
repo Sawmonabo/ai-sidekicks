@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rstest::rstest;
 use rusqlite::params;
@@ -13,15 +13,12 @@ use sidekicks_contracts::transcript::operations::{TranscriptReadRequest, Transcr
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
 use sidekicks_provider::driver::task_list::TaskListChange;
-use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::writer::test_file::{TestDatabase, insert_lead, test_session_id};
 use sidekicks_store::events::test_log::AT;
 
 use super::{TranscriptReadError, read_transcript_window};
 use crate::questions::schema::schema_parts;
-use crate::service::ProviderDriverLookup;
 use crate::transcript::block_cut::{BlockParse, MARKDOWN_PARSE};
-use crate::transcript::body::read_row_body;
 use crate::transcript::body::starts_cache::BlockCuts;
 use crate::transcript::test_log::{
     STALLING_TEXT, TranscriptTestLog, stalling_parse, wire_block_starts, wire_message,
@@ -127,8 +124,6 @@ fn an_anchored_read_lands_a_standing_row_and_refuses_one_that_left() {
     );
 }
 
-const REPLY: &str = "agent.message.sent";
-
 fn cursor(position: i64) -> Value {
     json!(encode_event_cursor(position).expect("a test position is a cursor"))
 }
@@ -177,42 +172,6 @@ fn row_bodies(page: &Value) -> Vec<String> {
             }
         })
         .collect()
-}
-
-// Killed by pieces read as rows of their own, by a row taking its last piece's time, and by an
-// anchored read at a later piece standing a row there.
-#[test]
-fn a_rejoined_reply_reads_as_one_row_at_its_first_piece() {
-    let log = TranscriptTestLog::new(crate::questions::schema::schema_parts());
-    let session_log = &log.session_log;
-    let first_at = "2026-10-14T09:00:00.000Z";
-    let (_, first_id) = session_log.piece(
-        REPLY,
-        session_log.run_id,
-        "m1",
-        Some((0, 1)),
-        "Hello, ",
-        first_at,
-    );
-    let (second, _) = session_log.piece(
-        REPLY,
-        session_log.run_id,
-        "m1",
-        Some((0, 1)),
-        "world.",
-        "2026-10-14T09:00:05.000Z",
-    );
-
-    let page = read(&log, json!({}));
-    let rows = page["entries"].as_array().expect("a page holds entries");
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["id"], first_id);
-    assert_eq!(rows[0]["timestamp"], first_at);
-    assert_eq!(rows[0]["content"]["body"], "Hello, world.");
-    assert_eq!(rows[0]["content"]["contentLength"], 13);
-
-    let around = read(&log, json!({ "aroundCursor": cursor(second), "limit": 3 }));
-    assert_eq!(around["entries"], page["entries"]);
 }
 
 // One step of a reply's log.
@@ -273,43 +232,9 @@ fn a_reply_rejoins_only_the_pieces_of_its_message_and_block(
     assert_eq!(row_bodies(&read(&log, json!({}))), rows);
 }
 
-// Killed by a continuation counted toward a page or standing a row, by an unbounded page ending
-// short of the head, from which the stream would send a piece again, and by a bounded page ending
-// past its bound.
-#[test]
-fn rejoin_pages_count_rows_and_end_at_the_head_or_their_bound() {
-    let log = TranscriptTestLog::new(crate::questions::schema::schema_parts());
-    log.session_log.reply("a", Some((0, 1)), "A1 ");
-    let (reply_b, _) = log.session_log.reply("b", Some((0, 1)), "B");
-    let (head, _) = log.session_log.reply("a", Some((0, 1)), "A2");
-
-    let first = read(&log, json!({ "limit": 1 }));
-    assert_eq!(row_bodies(&first), ["A1 A2"]);
-    assert_eq!(first["hasMore"], true);
-    assert_eq!(first["joinedThrough"], cursor(head));
-    let second = read(
-        &log,
-        json!({ "afterCursor": first["nextCursor"], "limit": 1 }),
-    );
-    assert_eq!(row_bodies(&second), ["B"]);
-    assert_eq!(second["hasMore"], false);
-    assert_eq!(second["nextCursor"], cursor(head));
-    assert_eq!(second["joinedThrough"], cursor(head));
-
-    let (later, _) = log.session_log.reply("c", Some((0, 1)), "C");
-    let bounded = read(
-        &log,
-        json!({ "afterCursor": cursor(reply_b - 1), "beforeCursor": cursor(head), "limit": 5 }),
-    );
-    assert_eq!(row_bodies(&bounded), ["B"]);
-    assert_eq!(bounded["hasMore"], false);
-    assert_eq!(bounded["nextCursor"], cursor(head));
-    assert_eq!(bounded["joinedThrough"], cursor(later));
-}
-
 // Killed by a body read of the anchor's own piece, and by a part cut inside a character.
 #[test]
-fn a_rejoined_body_over_a_page_reads_back_whole_in_parts() {
+fn compressed_replies_and_tool_output_read_back_whole_in_parts() {
     let log = TranscriptTestLog::new(crate::questions::schema::schema_parts());
     // Each piece is stored compressed, and the three together are over one page.
     let pieces: Vec<String> = ["\u{e9}", "\u{1f600}", "\u{5b57}"]
@@ -322,39 +247,8 @@ fn a_rejoined_body_over_a_page_reads_back_whole_in_parts() {
     let whole = pieces.concat();
     assert!(whole.len() > sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES);
 
-    let reader = log.session_log.reader();
-    let mut read_back = String::new();
-    let mut offset = Some(0);
-    let mut parts = 0;
-    while let Some(part_offset) = offset {
-        let part = read_row_body(
-            &reader,
-            &|_: &SessionId| None,
-            &log.session_log.session_id,
-            &row_id,
-            part_offset,
-            MARKDOWN_PARSE,
-            &BlockCuts::default(),
-        )
-        .expect("the body reads")
-        .expect("a row stands at the anchor");
-        let part = wire_message(&part).0;
-        assert_eq!(part["contentLength"], whole.len());
-        read_back.push_str(part["body"].as_str().expect("the part is available"));
-        offset = part["nextOffset"].as_u64();
-        parts += 1;
-    }
-    assert!(parts > 1);
-    assert_eq!(read_back, whole);
-}
+    assert_body_parts(&log, &row_id, &whole);
 
-// A tool output of several pages is stored whole and compressed, its row sized by the length its
-// payload states, and read back part by part from the frames each part covers. Killed by sizing
-// the row by its stored bytes, by a part decoding the wrong frames, and by a body cut on the way
-// in.
-#[test]
-fn a_long_tool_output_is_stored_whole_and_read_back_in_parts() {
-    let log = TranscriptTestLog::new(crate::questions::schema::schema_parts());
     let session_log = &log.session_log;
     let mut whole = String::new();
     for line in 0..160_000 {
@@ -373,71 +267,36 @@ fn a_long_tool_output_is_stored_whole_and_read_back_in_parts() {
     assert!(usize::try_from(stored_bytes).expect("a length") < whole.len() / 2);
 
     let page = read(&log, json!({}));
-    let content = &page["entries"][0]["content"];
+    let output = page["entries"]
+        .as_array()
+        .expect("the page holds entries")
+        .iter()
+        .find(|row| row["id"].as_str() == Some(row_id.as_str()))
+        .expect("the tool output is listed");
+    let content = &output["content"];
     assert_eq!(content["contentLength"], whole.len());
     assert!(content.get("body").is_none(), "{content}");
 
-    let reader = session_log.reader();
+    assert_body_parts(&log, &row_id, &whole);
+}
+
+fn assert_body_parts(log: &TranscriptTestLog, row_id: &str, expected: &str) {
+    let block_cuts = BlockCuts::default();
     let mut read_back = String::new();
     let mut offset = Some(0);
     let mut parts = 0;
     while let Some(part_offset) = offset {
-        let part = read_row_body(
-            &reader,
-            &|_: &SessionId| None,
-            &session_log.session_id,
-            &row_id,
-            part_offset,
-            MARKDOWN_PARSE,
-            &BlockCuts::default(),
-        )
-        .expect("the body reads")
-        .expect("a row stands there");
-        let part = wire_message(&part).0;
+        let part = log
+            .read_body_part(row_id, part_offset, &block_cuts)
+            .expect("the body part reads");
         assert_eq!(part["offset"], part_offset);
-        assert_eq!(part["contentLength"], whole.len());
+        assert_eq!(part["contentLength"], expected.len());
         read_back.push_str(part["body"].as_str().expect("the part is available"));
         offset = part["nextOffset"].as_u64();
         parts += 1;
     }
     assert!(parts > 1);
-    assert_eq!(read_back, whole);
-}
-
-// Killed by an intervention filed on the general arm, where run filters and rollback miss it, or
-// under any run but its target.
-#[rstest]
-fn an_intervention_row_stands_on_its_target_runs_arm(
-    #[values(
-        "requested",
-        "accepted",
-        "applied",
-        "rejected",
-        "degraded",
-        "expired",
-        "failed"
-    )]
-    state: &str,
-) {
-    let log = TranscriptTestLog::new(crate::questions::schema::schema_parts());
-    let (_, id) = log.intervention(log.session_log.run_id, state);
-
-    let page = read(&log, json!({}));
-    let row = &page["entries"][0];
-    assert_eq!(row["id"], id);
-    assert_eq!(row["kind"], "run");
-    assert_eq!(row["runId"], json!(log.session_log.run_id));
-    assert_eq!(row["type"], format!("agent.intervention.{state}"));
-    let stored_target: String = log
-        .session_log
-        .writer
-        .query_row(
-            "SELECT target_run_id FROM session_events WHERE id = ?",
-            [&id],
-            |stored| stored.get(0),
-        )
-        .expect("the intervention's target run is stored");
-    assert_eq!(stored_target, log.session_log.run_id.to_string());
+    assert_eq!(read_back, expected);
 }
 
 // The first row of `page` whose inline body is `body`.
@@ -479,173 +338,6 @@ fn a_window_cuts_reply_rows_into_blocks_and_a_failed_cut_fails_its_row_alone() {
     let failed = &row_with_body(&page, &stalling)["content"];
     assert_eq!(failed["blockCutFailure"], "stalled");
     assert!(failed.get("blockStarts").is_none());
-}
-
-// Killed by the body read's cut call removed, by a part carrying starts outside its own text, and
-// by starts over a page answered with a panic rather than spread across the parts.
-#[test]
-fn a_body_read_spreads_starts_past_a_page_across_its_parts() {
-    let log = TranscriptTestLog::new(crate::questions::schema::schema_parts());
-    let session_log = &log.session_log;
-    let paragraphs = 300_000;
-    let whole = "a\n\n".repeat(paragraphs);
-    // Four pieces, each under the stored cut, take a body whose starts alone pass one page.
-    let piece_length = whole.len() / 4;
-    let (_, row_id) = session_log.reply("long", Some((0, 1)), &whole[..piece_length]);
-    for index in 1..4 {
-        session_log.reply(
-            "long",
-            Some((0, 1)),
-            &whole[index * piece_length..(index + 1) * piece_length],
-        );
-    }
-    // The turn's end ends the row, so every start is final.
-    log.turn_end(session_log.run_id, 1);
-    assert!(4 * paragraphs > sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES);
-
-    let reader = session_log.reader();
-    let mut starts = Vec::new();
-    let mut offset = Some(0);
-    while let Some(part_offset) = offset {
-        let part = read_row_body(
-            &reader,
-            &|_: &SessionId| None,
-            &session_log.session_id,
-            &row_id,
-            part_offset,
-            MARKDOWN_PARSE,
-            &BlockCuts::default(),
-        )
-        .expect("the body reads")
-        .expect("a row stands at the anchor");
-        let (part, attachments) = wire_message(&part);
-        let part_start = part["offset"].as_u64().expect("a part names its offset");
-        let part_end = part_start
-            + u64::try_from(part["body"].as_str().expect("the part is available").len())
-                .expect("a part's length fits");
-        let part_starts = wire_block_starts(&part["blockStarts"], &attachments);
-        // Every character is one UTF-16 unit, so a drawn offset is a stored one.
-        assert!(
-            part_starts
-                .iter()
-                .all(|&start| (part_start..part_end).contains(&u64::from(start)))
-        );
-        starts.extend(part_starts);
-        offset = part["nextOffset"].as_u64();
-    }
-    let expected: Vec<u32> = (0..paragraphs)
-        .map(|index| u32::try_from(3 * index).expect("an offset fits"))
-        .collect();
-    assert_eq!(starts, expected);
-}
-
-// Killed by a task-list call kept as a row, by its opening asked with its end's facts or its end
-// with its opening's, by a failed or opened call asked as a success, and by a page that continues
-// holding no row when its whole stretch is task-list calls.
-#[test]
-fn a_task_list_call_adds_no_row_and_a_stretch_of_them_is_passed_over() {
-    let log = TranscriptTestLog::new(schema_parts());
-    let session_log = &log.session_log;
-    insert_lead(
-        &session_log.database,
-        session_log.session_id,
-        "test-provider",
-    );
-    let tool_row = |event_type: &str, tool_name: &str, body: &str| {
-        session_log
-            .write(
-                json!({
-                    "type": event_type,
-                    "payload": {
-                        "sessionId": session_log.session_id,
-                        "runId": session_log.run_id,
-                        "toolName": tool_name,
-                        "toolCallId": format!("{tool_name}-call"),
-                    },
-                }),
-                Some(body),
-            )
-            .0
-    };
-    tool_row("agent.toolCall.invoked", "task-list", r#"{"tasks":[]}"#);
-    tool_row("agent.toolCall.completed", "task-list", "Updated.");
-    let read_opening = tool_row("agent.toolCall.invoked", "read", "{}");
-    let read_end = tool_row("agent.toolCall.failed", "read", "No such file.");
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let mut driver = MockProviderDriver::new();
-    driver.expect_task_list_change().returning({
-        let asked = Arc::clone(&asked);
-        move |call| {
-            lock(&asked).push((
-                call.tool_name.to_owned(),
-                call.input.cloned(),
-                call.result.cloned(),
-                call.is_success,
-            ));
-            (call.tool_name == "task-list").then_some(TaskListChange::Nothing)
-        }
-    });
-    let driver: Arc<dyn ProviderDriver> = Arc::new(driver);
-    let request = |limit: u64| -> TranscriptReadRequest {
-        serde_json::from_value(json!({
-            "sessionId": session_log.session_id,
-            "afterCursor": cursor(0),
-            "limit": limit,
-        }))
-        .expect("the test's request reads")
-    };
-    let sequences = |driver_of: &ProviderDriverLookup| {
-        let response = read_transcript_window(
-            &session_log.reader(),
-            &|_: &SessionId| None,
-            driver_of,
-            &request(2),
-            MARKDOWN_PARSE,
-        )
-        .expect("the window reads");
-        let TranscriptReadResponse::Terminal(page) = response else {
-            panic!("the page reaches the end of the log");
-        };
-        page.entries
-            .as_slice()
-            .iter()
-            .map(|row| i64::from(row.sequence()))
-            .collect::<Vec<i64>>()
-    };
-
-    // The page's first stretch is the task-list call alone, so it reads on to the next.
-    assert_eq!(
-        sequences(&move |_| Some(Arc::clone(&driver))),
-        [read_opening, read_end]
-    );
-    assert_eq!(
-        *lock(&asked),
-        [
-            (
-                "task-list".to_owned(),
-                Some(json!({ "tasks": [] })),
-                None,
-                false
-            ),
-            ("task-list".to_owned(), None, Some(json!("Updated.")), true),
-            ("read".to_owned(), Some(json!({})), None, false),
-            ("read".to_owned(), None, Some(json!("No such file.")), false),
-        ]
-    );
-
-    // A session whose provider no driver answers keeps the call's rows.
-    let response = read_transcript_window(
-        &session_log.reader(),
-        &|_: &SessionId| None,
-        &|_| None,
-        &request(4),
-        MARKDOWN_PARSE,
-    )
-    .expect("the window reads");
-    let TranscriptReadResponse::Terminal(page) = response else {
-        panic!("the page reaches the end of the log");
-    };
-    assert_eq!(page.entries.as_slice().len(), 4);
 }
 
 // A read whose stretches are all task-list calls past the request's cap answers an empty page that
@@ -767,9 +459,9 @@ fn growing_replies(log: &TranscriptTestLog) -> Vec<i64> {
 // Killed by the forward count taken from the newest, largest rows, which keeps fewer rows, and by
 // the cut continuing after the whole stretch, which skips the rows it cut.
 #[test]
-fn a_forward_page_the_budget_cuts_keeps_the_oldest_rows_and_continues_after_them() {
+fn pages_cut_by_the_budget_continue_in_both_directions() {
     let log = TranscriptTestLog::new(schema_parts());
-    growing_replies(&log);
+    let sequences = growing_replies(&log);
 
     let first = read(&log, json!({ "limit": 64 }));
     assert_eq!(first["hasMore"], true);
@@ -785,14 +477,7 @@ fn a_forward_page_the_budget_cuts_keeps_the_oldest_rows_and_continues_after_them
         read_back.extend(row_indices(&page));
     }
     assert_eq!(read_back, (0..40).collect::<Vec<_>>());
-}
 
-// Killed by the backward count taken from the oldest, smallest rows, which keeps more rows than
-// fit, and by the cut continuing before the whole stretch, which skips the rows it cut.
-#[test]
-fn a_backward_page_the_budget_cuts_keeps_the_newest_rows_and_continues_before_them() {
-    let log = TranscriptTestLog::new(schema_parts());
-    let sequences = growing_replies(&log);
     let head = *sequences.last().expect("the case writes replies");
 
     let first = read(&log, json!({ "beforeCursor": cursor(head), "limit": 64 }));

@@ -26,7 +26,6 @@ use serde_json::json;
 use sidekicks_contracts::approval::ApprovalRequestId;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::place::wsl_place;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -417,15 +416,6 @@ impl Opening {
             .cloned()
             .expect("an opening handed its process a binding")
     }
-
-    // The one notice a start on `provider` posts for the session in `TEST_PLACE`.
-    fn provider_missing_notice(&self, provider: ProviderId) -> SessionNotice {
-        SessionNotice::ProviderMissing {
-            session_id: self.session_id,
-            provider,
-            place: Some(wsl_place("Ubuntu")),
-        }
-    }
 }
 
 // The failure a driver answers when the provider's command names no build: a bare name no search
@@ -442,11 +432,6 @@ fn unresolvable_provider(is_typed_path: bool) -> DriverError {
         is_build_found: false,
         cause: io::Error::from(io::ErrorKind::NotFound),
     })
-}
-
-// A provider no driver of the fixture answers.
-fn unregistered_provider() -> ProviderId {
-    ProviderId::new("unregistered".to_owned()).expect("a provider id")
 }
 
 // Writes `run_id`'s `agent.run.queued` admitted against the test's account, as its admission

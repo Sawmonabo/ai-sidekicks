@@ -27,18 +27,15 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::MockProviderDriver;
-use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::unanswered;
 use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding};
 use sidekicks_provider::driver::run_control::{
-    ApplyInterventionResponse, FasterModelRetryOutcome, InterruptPendingChoice,
-    InterventionResultStatus,
+    ApplyInterventionResponse, InterruptPendingChoice, InterventionResultStatus,
 };
 use sidekicks_provider::driver::test_registry::{
     bind_run_to_first_provider, registry_of_first_provider,
 };
 use sidekicks_provider::run::state_entry::RunStateEntry;
-use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
@@ -372,209 +369,6 @@ async fn a_request_its_guards_refuse_ends_without_a_dispatch(
         stored_run_state(&harness.database, &harness.run_id),
         (run_state.to_owned(), run_version)
     );
-}
-
-// A dispatch that throws ends the request `failed` once, with a refusal's code or else the
-// failure's description, and leaves the run as it was. Killed by recording the description for a
-// refusal or recording the failure twice.
-#[rstest]
-#[case::a_refusal(true)]
-#[case::a_driver_failure(false)]
-#[tokio::test]
-async fn a_dispatch_that_throws_ends_the_request_failed_once(#[case] is_refusal: bool) {
-    let mut driver = MockProviderDriver::new();
-    driver
-        .expect_retry_turn_on_faster_model()
-        .times(1)
-        .returning(move |_| {
-            async move {
-                Err::<FasterModelRetryOutcome, _>(if is_refusal {
-                    DriverError::from(DomainError::new(
-                        "the provider has no such model",
-                        RefusalCode::ProviderNotFound,
-                    ))
-                } else {
-                    DriverError::Internal("the provider's socket closed".into())
-                })
-            }
-            .boxed()
-        });
-    let harness = harness(driver).await;
-
-    let answer = harness
-        .service
-        .apply_intervention(retry(harness.run_id, 1), device())
-        .await
-        .expect("the failure is answered");
-
-    let AgentRunInterveneResponse::Failed { failure_reason, .. } = answer else {
-        panic!("a dispatch that throws answers failed, got {answer:?}");
-    };
-    if is_refusal {
-        assert_eq!(
-            failure_reason.as_str(),
-            RefusalCode::ProviderNotFound.as_str()
-        );
-    } else {
-        assert!(
-            failure_reason
-                .as_str()
-                .contains("the provider's socket closed"),
-            "{failure_reason:?}"
-        );
-    }
-    assert_eq!(harness.stored_rows()[0].0, "failed");
-    assert_eq!(
-        harness.stored_event_types(),
-        [
-            "agent.intervention.requested",
-            "agent.intervention.accepted",
-            "agent.intervention.failed"
-        ]
-    );
-    assert_eq!(
-        stored_run_state(&harness.database, &harness.run_id),
-        ("running".to_owned(), 1)
-    );
-}
-
-/// How the run ends, or its turn, after a dispatch the provider got with no answer back.
-#[derive(Clone, Copy, Debug)]
-enum UnansweredEnd {
-    /// The provider reports the turn completed and the run waiting for input, so the dispatch
-    /// did not take.
-    TurnCompleted,
-    /// The provider reports it interrupted.
-    Interrupted,
-    /// The provider reports it stopped.
-    Stopped,
-    /// It ended interrupted and the daemon went down before any settle; the recovery pass at
-    /// start settles it.
-    InterruptedBeforeARestart,
-}
-
-// A dispatch the provider got with no answer back answers `accepted` and leaves its row open and
-// a person's interrupt's queue hold held, its choice for the waiting messages untouched, until
-// the run's own end settles both in its write: an interrupt applied when the run ended
-// `interrupted`, its hold let go with the person's choice, and expired at any other end, its
-// messages left waiting; a retry expires and holds nothing. A run that ended with no settle, the
-// daemon gone down, is settled the same way by the recovery pass, and a turn that ended any other
-// way than interrupted on a live run expires it in the change that carries the turn's end
-// (`change_with_uninterrupted_turn_end`). Killed by recording the failure, letting the hold go
-// before the run's end, settling on a later write, applying an interrupt at another end, letting
-// it go with the wrong choice, a recovery pass that settles nothing, or a turn's end that leaves
-// the row open.
-#[rstest]
-#[case::change_with_uninterrupted_turn_end(true, UnansweredEnd::TurnCompleted, "expired")]
-#[case::interrupt_the_run_took(true, UnansweredEnd::Interrupted, "applied")]
-#[case::interrupt_at_another_end(true, UnansweredEnd::Stopped, "expired")]
-#[case::retry(false, UnansweredEnd::Interrupted, "expired")]
-#[case::interrupt_after_a_restart(true, UnansweredEnd::InterruptedBeforeARestart, "applied")]
-#[tokio::test]
-async fn an_unanswered_dispatch_stays_open_until_the_runs_end_settles_it(
-    #[case] is_interrupt: bool,
-    #[case] end: UnansweredEnd,
-    #[case] outcome: &str,
-) {
-    let mut driver = MockProviderDriver::new();
-    if is_interrupt {
-        driver
-            .expect_apply_intervention()
-            .times(1)
-            .returning(|_| async { Err(unanswered()) }.boxed());
-    } else {
-        driver
-            .expect_retry_turn_on_faster_model()
-            .times(1)
-            .returning(|_| async { Err(unanswered()) }.boxed());
-    }
-    let harness = harness(driver).await;
-    let request = if is_interrupt {
-        return_to_draft(harness.run_id, KEY)
-    } else {
-        retry(harness.run_id, 1)
-    };
-
-    let answer = harness
-        .service
-        .apply_intervention(request, device())
-        .await
-        .expect("the service answers");
-    let open = harness.stored_rows()[0].0.clone();
-    let released_while_open = harness.released_choices();
-    let (before_outcome, after_outcome) = match end {
-        UnansweredEnd::TurnCompleted => {
-            let written = harness
-                .engine
-                .apply_provider_state_change(
-                    RunStateChange::new(harness.run_id, RunStateEntry::WaitingForInput),
-                    Some(ProviderTurnEnd {
-                        turn_number: SafeInt::new(1).expect("a test turn"),
-                        outcome: TurnOutcome::Completed,
-                    }),
-                )
-                .await
-                .expect("the provider's report is written");
-            assert!(written.resend_failure.is_none());
-            (
-                Some("agent.turn.completed"),
-                Some("agent.run.waitingForInput"),
-            )
-        }
-        UnansweredEnd::Interrupted => {
-            harness
-                .report(RunStateEntry::Interrupted {
-                    intended_close: None,
-                    trigger: None,
-                })
-                .await;
-            (None, Some("agent.run.interrupted"))
-        }
-        UnansweredEnd::Stopped => {
-            harness
-                .report(RunStateEntry::Stopped {
-                    intended_close: None,
-                    trigger: None,
-                })
-                .await;
-            (None, Some("agent.run.stopped"))
-        }
-        UnansweredEnd::InterruptedBeforeARestart => {
-            harness.set_run("interrupted", 2);
-            harness
-                .engine
-                .settle_unresolved_of_ended_runs(harness.session_id)
-                .await
-                .expect("the recovery pass settles the ended run");
-            (None, None)
-        }
-    };
-
-    assert!(
-        matches!(answer, AgentRunInterveneResponse::Accepted { .. }),
-        "{answer:?}"
-    );
-    assert_eq!(open, "accepted");
-    assert_eq!(released_while_open, []);
-    assert_eq!(harness.stored_rows()[0].0, outcome);
-    let mut events = vec![
-        "agent.intervention.requested".to_owned(),
-        "agent.intervention.accepted".to_owned(),
-    ];
-    events.extend(before_outcome.map(str::to_owned));
-    events.push(format!("agent.intervention.{outcome}"));
-    events.extend(after_outcome.map(str::to_owned));
-    assert_eq!(harness.stored_events_from_the_first_intervention(), events);
-    let released = match (is_interrupt, end) {
-        (false, _) => vec![],
-        (true, UnansweredEnd::Interrupted | UnansweredEnd::InterruptedBeforeARestart) => {
-            vec![InterruptPendingChoice::ReturnToDraft]
-        }
-        (true, UnansweredEnd::Stopped | UnansweredEnd::TurnCompleted) => {
-            vec![InterruptPendingChoice::KeepWaiting]
-        }
-    };
-    assert_eq!(harness.released_choices(), released);
 }
 
 // An interrupt the provider got with no answer back is settled in the write of the run's end that

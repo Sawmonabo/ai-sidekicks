@@ -1,12 +1,9 @@
 //! A long reply's parts read against its kept cut.
 
 use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
-use sidekicks_contracts::session::id::SessionId;
 
-use super::read_row_body;
 use super::starts_cache::BlockCuts;
-use crate::transcript::block_cut::MARKDOWN_PARSE;
-use crate::transcript::test_log::{TranscriptTestLog, wire_message};
+use crate::transcript::test_log::TranscriptTestLog;
 
 // A reply of three pages of paragraphs, stored as three frames.
 fn long_reply() -> String {
@@ -22,21 +19,9 @@ fn read_part(
     row_id: &str,
     offset: u64,
 ) -> Result<Option<u64>, String> {
-    let reader = log.session_log.reader();
-    read_row_body(
-        &reader,
-        &|_: &SessionId| None,
-        &log.session_log.session_id,
-        row_id,
-        offset,
-        MARKDOWN_PARSE,
-        block_cuts,
-    )
-    .map(|part| {
-        let part = part.expect("a row stands at the reply");
-        wire_message(&part).0["nextOffset"].as_u64()
-    })
-    .map_err(|error| error.to_string())
+    log.read_body_part(row_id, offset, block_cuts)
+        .map(|part| part["nextOffset"].as_u64())
+        .map_err(|error| error.to_string())
 }
 
 // Once an ended reply's first part has cut it, a later part decodes only the frames it covers:

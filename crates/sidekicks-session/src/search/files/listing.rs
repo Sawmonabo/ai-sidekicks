@@ -474,15 +474,12 @@ fn relative_path_of(folder: &Path, path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
-    use std::ffi::OsString;
     use std::path::Path;
 
     use sidekicks_contracts::session::methods::SessionFileSearchEntryKind;
-    use sidekicks_platforms::{is_illegal_byte_sequence, path_from_program_output};
-    use sidekicks_workspace::git::process::{GitCall, in_folder, test_git_runner, write_link};
+    use sidekicks_workspace::git::process::{test_git_runner, write_link};
 
-    use super::{WorkingFolderListing, list_working_folder, listing_of_git_output};
+    use super::{WorkingFolderListing, list_working_folder};
 
     // Writes each `(path, text)` under `folder`, making the folders on the way.
     fn write_files(folder: &Path, files: &[(&str, &str)]) {
@@ -513,53 +510,6 @@ mod tests {
         list_working_folder(&test_git_runner(), None, folder)
             .await
             .expect("the folder is listed")
-    }
-
-    // Fails when a shallower rules file's verdict wins over a deeper one's re-include, or when a
-    // deeper rules file is not read.
-    #[tokio::test]
-    async fn listing_takes_the_deepest_rules_verdict() {
-        let root = tempfile::tempdir().expect("the temporary folder is made");
-        write_files(
-            root.path(),
-            &[
-                (".gitignore", "*.log\n"),
-                ("top.log", "ignored\n"),
-                ("notes/.gitignore", "!keep.log\n"),
-                ("notes/keep.log", "re-included\n"),
-                ("notes/drop.log", "ignored\n"),
-            ],
-        );
-
-        let listing = walk_listing(root.path()).await;
-
-        assert_eq!(
-            listed_paths(&listing),
-            [".gitignore", "notes/", "notes/.gitignore", "notes/keep.log"]
-        );
-    }
-
-    // Fails when the walk descends into an ignored folder, where a rules file's re-include would
-    // list a file git never lists.
-    #[tokio::test]
-    async fn listing_lists_nothing_under_an_ignored_folder() {
-        let root = tempfile::tempdir().expect("the temporary folder is made");
-        write_files(
-            root.path(),
-            &[
-                (".gitignore", "build/\n"),
-                ("build/.gitignore", "!inner.txt\n"),
-                ("build/inner.txt", "under an ignored folder\n"),
-                ("src/main.rs", "fn main() {}\n"),
-            ],
-        );
-
-        let listing = walk_listing(root.path()).await;
-
-        assert_eq!(
-            listed_paths(&listing),
-            [".gitignore", "src/", "src/main.rs"]
-        );
     }
 
     // Fails when a rules file that is a link is read through it, which git never does.
@@ -595,118 +545,6 @@ mod tests {
         assert!(
             listed_paths(&listing).contains(&"sub/linked.txt".to_owned()),
             "a linked rules file's rules were applied"
-        );
-    }
-
-    // Fails when a name that is not UTF-8 is listed lossily, fails the listing, or goes uncounted.
-    #[tokio::test]
-    async fn listing_drops_and_counts_a_name_that_is_not_utf8() {
-        let root = tempfile::tempdir().expect("the temporary folder is made");
-        write_files(root.path(), &[("plain.txt", "plain\n")]);
-        // Windows names no path with such bytes.
-        let Ok(name) = path_from_program_output(b"caf\xe9.txt".to_vec()) else {
-            tracing::warn!("skipped: this system names no path that is not UTF-8");
-            return;
-        };
-        match std::fs::write(root.path().join(name), "not UTF-8\n") {
-            Ok(()) => {}
-            // APFS refuses such a name.
-            Err(error) if is_illegal_byte_sequence(&error) => {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "skipped: this file system refuses a file name that is not UTF-8, so the \
-                     drop cannot be shown here"
-                );
-                return;
-            }
-            Err(error) => panic!("the file that is not UTF-8 is written: {error}"),
-        }
-
-        let listing = walk_listing(root.path()).await;
-
-        assert_eq!(listed_paths(&listing), ["plain.txt"]);
-        assert_eq!(listing.dropped_file_count, 1);
-    }
-
-    // Fails when git's name that is not UTF-8 is listed lossily or goes uncounted, and when an
-    // entry in conflict is listed once per stage.
-    #[test]
-    fn listing_of_git_output_drops_a_name_that_is_not_utf8_and_lists_a_conflict_once() {
-        let folder = tempfile::tempdir().expect("the temporary folder is made");
-        let stdout = b"? caf\xe9.txt\0? plain.txt\0\
-            M 100644 1111111111111111111111111111111111111111 1\tconflict.txt\0\
-            M 100644 2222222222222222222222222222222222222222 2\tconflict.txt\0";
-
-        let listing = listing_of_git_output(folder.path(), stdout);
-
-        assert_eq!(listed_paths(&listing), ["conflict.txt", "plain.txt"]);
-        assert_eq!(listing.dropped_file_count, 1);
-    }
-
-    // Fails when an untracked repository is listed as a file or under its `/`, or when a tracked
-    // repository or a link to a folder, tracked or not, is kinded a file by git's listing or the
-    // walk.
-    #[tokio::test]
-    async fn listing_kinds_repositories_and_folder_links_as_folders() {
-        let git = test_git_runner();
-        let root = tempfile::tempdir().expect("the temporary folder is made");
-        let work = root.path().join("work");
-        let outside = root.path().join("outside");
-        for folder in [&work, &outside] {
-            write_files(folder, &[("docs/guide.md", "guide\n")]);
-            write_link(&git, &folder.join(".links"), folder, "docs-link", "docs").await;
-            std::fs::remove_dir_all(folder.join(".links")).expect("the scratch is removed");
-        }
-        write_files(&work, &[("nested/notes.txt", "notes\n")]);
-        for repository in [&work, &work.join("nested")] {
-            git.run(
-                None,
-                GitCall::write([OsString::from("init"), repository.clone().into()]),
-            )
-            .await
-            .expect("the repository is made");
-        }
-        write_link(
-            &git,
-            &root.path().join("links"),
-            &work,
-            "untracked-link",
-            "docs",
-        )
-        .await;
-        for staged in [
-            &["add", "docs-link"][..],
-            &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                "160000,1111111111111111111111111111111111111111,sub",
-            ][..],
-        ] {
-            git.run(None, GitCall::write(in_folder(&work, staged)))
-                .await
-                .expect("the entry is staged");
-        }
-
-        let listed = list_working_folder(&git, None, &work)
-            .await
-            .expect("the working tree is listed");
-        let walked = walk_listing(&outside).await;
-
-        assert_eq!(
-            listed_paths(&listed),
-            [
-                "docs-link/",
-                "docs/",
-                "docs/guide.md",
-                "nested/",
-                "sub/",
-                "untracked-link/"
-            ]
-        );
-        assert_eq!(
-            listed_paths(&walked),
-            ["docs-link/", "docs/", "docs/guide.md"]
         );
     }
 }

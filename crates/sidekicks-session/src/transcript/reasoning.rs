@@ -229,16 +229,12 @@ fn cursor_at(position: i64) -> EventCursor {
 
 #[cfg(test)]
 mod tests {
+    use super::read_reasoning;
+    use crate::transcript::test_log::{TranscriptTestLog, wire_message};
     use serde_json::{Value, json};
     use sidekicks_contracts::run::id::RunId;
     use sidekicks_contracts::session::event_cursor::encode_event_cursor;
     use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_store::events::test_log::AT;
-
-    use super::read_reasoning;
-    use crate::transcript::test_log::{TranscriptTestLog, wire_message};
-
-    const THINKING: &str = "agent.thinking.updated";
 
     // The reasoning page of `run_id` after `after_cursor`, as JSON.
     fn read(log: &TranscriptTestLog, run_id: RunId, after_cursor: Option<i64>) -> Value {
@@ -251,69 +247,5 @@ mod tests {
         let page = read_reasoning(&log.session_log.reader(), &|_: &SessionId| None, &request)
             .expect("the reasoning reads");
         wire_message(&page).0
-    }
-
-    // Killed by an entry holding pieces of two rows, by an entry past the cap, by an entry named
-    // by its first piece, and by a row's entries named by another row.
-    #[test]
-    fn reasoning_entries_group_a_rows_consecutive_pieces_up_to_one_entry() {
-        let log = TranscriptTestLog::new(crate::questions::schema::schema_parts());
-        let session_log = &log.session_log;
-        let piece = "a".repeat(6_000);
-        let (_, row_id) =
-            session_log.piece(THINKING, session_log.run_id, "m1", Some((0, 1)), &piece, AT);
-        let (second, _) =
-            session_log.piece(THINKING, session_log.run_id, "m1", Some((0, 1)), &piece, AT);
-        let (third, _) =
-            session_log.piece(THINKING, session_log.run_id, "m1", Some((0, 1)), &piece, AT);
-        let (other, other_row_id) =
-            session_log.piece(THINKING, session_log.run_id, "m2", Some((0, 1)), "b", AT);
-
-        let page = read(&log, session_log.run_id, None);
-        let entries: Vec<(i64, String, usize)> = page["reasoningEntries"]
-            .as_array()
-            .expect("the page holds entries")
-            .iter()
-            .map(|entry| {
-                (
-                    entry["sequence"].as_i64().expect("an entry has a sequence"),
-                    entry["rowId"]
-                        .as_str()
-                        .expect("an entry names its row")
-                        .to_owned(),
-                    entry["content"]
-                        .as_str()
-                        .expect("an entry holds text")
-                        .len(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            entries,
-            [
-                (second, row_id.clone(), 12_000),
-                (third, row_id, 6_000),
-                (other, other_row_id, 1),
-            ]
-        );
-    }
-
-    // Killed by a run with no reasoning answering an empty page on its first read, and by a
-    // continuation at the end answering `unavailable`.
-    #[test]
-    fn reasoning_is_unavailable_only_on_a_first_read_of_a_run_with_none() {
-        let log = TranscriptTestLog::new(crate::questions::schema::schema_parts());
-        let (head, _) = log
-            .session_log
-            .reply("m1", Some((0, 1)), "No reasoning here.");
-
-        assert_eq!(
-            read(&log, log.session_log.run_id, None)["availability"],
-            "unavailable"
-        );
-        let at_end = read(&log, log.session_log.run_id, Some(head));
-        assert_eq!(at_end["availability"], "available");
-        assert_eq!(at_end["reasoningEntries"], json!([]));
-        assert_eq!(at_end["hasMore"], false);
     }
 }

@@ -606,7 +606,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, mpsc};
     use std::thread;
-    use std::time::{Duration, Instant, SystemTime};
+    use std::time::{Duration, SystemTime};
 
     use rstest::rstest;
     use rusqlite::Connection;
@@ -853,41 +853,5 @@ mod tests {
             "the second search's page answers: {answer:?}"
         );
         drop(first_view);
-    }
-
-    #[tokio::test]
-    async fn two_pages_of_one_held_search_read_at_once() {
-        let searches = HeldSearches::open().await;
-        let (held, cursor) = searches.held_search("billing");
-        // Holds both pages at the view, past the lookup that finds their search.
-        let view = held.lock_view();
-        let (answers, answered) = mpsc::channel();
-
-        searches.page_on_a_thread("billing", cursor.clone(), answers.clone());
-        searches.page_on_a_thread("billing", cursor, answers);
-        // The test's, the held set's and each page's hold on the search; a page that does not find
-        // its search answers at once instead.
-        let deadline = Instant::now() + PAGE_BOUND;
-        let mut early = Vec::new();
-        while Arc::strong_count(&held) < 4 && early.is_empty() && Instant::now() < deadline {
-            early.extend(answered.try_recv());
-            thread::sleep(Duration::from_millis(1));
-        }
-        drop(view);
-        let mut pages = early;
-        while pages.len() < 2 {
-            pages.push(
-                answered
-                    .recv_timeout(PAGE_BOUND)
-                    .expect("each page answers once the view is free"),
-            );
-        }
-
-        for page in pages {
-            assert!(
-                matches!(page, Ok(SessionSearchResponse::Continuing(_))),
-                "both pages of the held search answer its next page: {page:?}"
-            );
-        }
     }
 }

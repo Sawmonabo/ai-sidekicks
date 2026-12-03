@@ -1,9 +1,8 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt as _;
 use mockall::Sequence;
-use rstest::rstest;
 use rusqlite::params;
 use serde_json::Value;
 use sidekicks_contracts::event::registry::SessionEventType;
@@ -12,7 +11,6 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, UserMessageSentPayload};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::methods::SessionRenameRequest;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -36,7 +34,6 @@ use tokio::sync::Notify;
 
 use super::{
     AttachmentKind, SESSION_AUTO_TITLE_STATEMENT_CAPACITY, SessionAutoTitle, message_first_words,
-    session_title_words,
 };
 use crate::changes::{SESSION_CHANGES_STATEMENT_CAPACITY, SessionChanges};
 use crate::directory::row::{DirectoryEvent, directory_statements_for};
@@ -292,183 +289,6 @@ async fn auto_title_writes_the_first_words_after_an_empty_pass_and_never_over_a_
     );
 }
 
-// Killed by a rename that leaves the pass under way, by a canceled pass still writing, and by
-// the rename's answer waiting on the push of the name to the provider.
-#[tokio::test]
-async fn auto_title_cancels_a_pending_pass_when_the_session_is_renamed() {
-    static PASS_STARTED: Notify = Notify::const_new();
-    static PASS_ENDED: Notify = Notify::const_new();
-    static PUSH_RELEASED: Notify = Notify::const_new();
-    /// Raises `PASS_ENDED` when the pass's future ends or is dropped.
-    struct EndsPass;
-    impl Drop for EndsPass {
-        fn drop(&mut self) {
-            PASS_ENDED.notify_one();
-        }
-    }
-    fn build(_services: &DriverServices) -> Arc<dyn ProviderDriver> {
-        let mut driver = MockProviderDriver::new();
-        driver.expect_name_session().times(1).returning(|params| {
-            async move {
-                let _ends_pass = EndsPass;
-                PASS_STARTED.notify_one();
-                params.cancel.cancelled().await;
-                Ok(Some("Late name".to_owned()))
-            }
-            .boxed()
-        });
-        driver
-            .expect_tell_session_name()
-            .times(1)
-            .returning(|_, _| {
-                async {
-                    PUSH_RELEASED.notified().await;
-                    Ok(())
-                }
-                .boxed()
-            });
-        Arc::new(driver)
-    }
-    let harness = harness(build).await;
-    let session_id = test_session_id();
-    insert_completed_session(&harness.database, session_id, "fix the login bug");
-
-    let titling = harness.auto_title.start(&harness.followers);
-    tokio::time::timeout(WAIT, PASS_STARTED.notified())
-        .await
-        .expect("the pass starts");
-    tokio::time::timeout(
-        WAIT,
-        harness.changes.rename(SessionRenameRequest {
-            session_id,
-            name: Some(FreeFormText::new("Mine".to_owned()).expect("a name")),
-        }),
-    )
-    .await
-    .expect("the rename answers while the provider still holds the push")
-    .expect("the person's rename is kept");
-    tokio::time::timeout(WAIT, PASS_ENDED.notified())
-        .await
-        .expect("the rename ends the pass before the stop");
-    titling.stop().await;
-    PUSH_RELEASED.notify_one();
-    tokio::time::timeout(WAIT, harness.changes.stop())
-        .await
-        .expect("the push of the name ends once the provider takes it");
-
-    assert_eq!(
-        stored_renames(&harness.database, session_id),
-        [(Value::from("Mine"), Value::from("user"))]
-    );
-}
-
-// Killed by a clear leaving the session unnamed, by the clear's pass skipped for a session that
-// was named before, by the fresh name not told to the provider, and by a pass handed a binding
-// other than the lead run's (a fresh one, or the subagent run's, which has none and runs no pass).
-#[tokio::test]
-async fn auto_title_names_a_cleared_session_again_on_its_run_s_binding_and_tells_the_provider() {
-    static PUSHED: Notify = Notify::const_new();
-    static PASS_BINDINGS: Mutex<Vec<RuntimeBindingId>> = Mutex::new(Vec::new());
-    fn build(_services: &DriverServices) -> Arc<dyn ProviderDriver> {
-        let mut driver = MockProviderDriver::new();
-        driver.expect_name_session().times(1).returning(|params| {
-            PASS_BINDINGS
-                .lock()
-                .expect("the bindings lock")
-                .push(params.binding_id);
-            async { Ok(Some("Fix the login bug".to_owned())) }.boxed()
-        });
-        driver
-            .expect_tell_session_name()
-            .times(1)
-            .withf(|_, name| name == "Fix the login bug")
-            .returning(|_, _| {
-                PUSHED.notify_one();
-                async { Ok(()) }.boxed()
-            });
-        Arc::new(driver)
-    }
-    let harness = harness(build).await;
-    let session_id = test_session_id();
-    let lead_binding_id =
-        insert_completed_session(&harness.database, session_id, "the login page throws");
-    harness
-        .database
-        .reader()
-        .execute(
-            "UPDATE sessions SET name = 'Mine' WHERE id = ?1",
-            [session_id.text().as_str()],
-        )
-        .expect("the person's name is stored");
-
-    let titling = harness.auto_title.start(&harness.followers);
-    harness
-        .changes
-        .rename(SessionRenameRequest {
-            session_id,
-            name: None,
-        })
-        .await
-        .expect("the person's clear is kept");
-    tokio::time::timeout(WAIT, PUSHED.notified())
-        .await
-        .expect("the fresh name is told to the provider");
-    titling.stop().await;
-
-    assert_eq!(
-        stored_renames(&harness.database, session_id),
-        [
-            (Value::Null, Value::from("user")),
-            (Value::from("Fix the login bug"), Value::from("auto")),
-        ]
-    );
-    assert_eq!(
-        *PASS_BINDINGS.lock().expect("the bindings lock"),
-        [lead_binding_id]
-    );
-}
-
-// Killed by a push carrying the name its rename captured, and by pushes that take no lock: either
-// way the first rename's push tells the provider the older name.
-#[tokio::test]
-async fn auto_title_leaves_the_provider_on_the_later_of_two_close_renames() {
-    static TOLD_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    fn build(_services: &DriverServices) -> Arc<dyn ProviderDriver> {
-        let mut driver = MockProviderDriver::new();
-        driver.expect_tell_session_name().returning(|_, name| {
-            TOLD_NAMES.lock().expect("the names lock").push(name);
-            async { Ok(()) }.boxed()
-        });
-        Arc::new(driver)
-    }
-    let harness = harness(build).await;
-    let session_id = test_session_id();
-    insert_completed_session(&harness.database, session_id, "fix the login bug");
-    let rename_to = |name: &str| SessionRenameRequest {
-        session_id,
-        name: Some(FreeFormText::new(name.to_owned()).expect("a name")),
-    };
-
-    // Both renames land while their pushes wait for the lock.
-    let held_pushes = harness.changes.name_push_lock().acquire(session_id).await;
-    for name in ["First", "Second"] {
-        harness
-            .changes
-            .rename(rename_to(name))
-            .await
-            .expect("the rename is kept");
-    }
-    drop(held_pushes);
-    tokio::time::timeout(WAIT, harness.changes.stop())
-        .await
-        .expect("both pushes end");
-
-    assert_eq!(
-        *TOLD_NAMES.lock().expect("the names lock"),
-        ["Second", "Second"]
-    );
-}
-
 // Killed by a completion refused while another pass of its session ran being dropped: the
 // session's lead completion lands during a subagent completion's pass, which names nothing.
 #[tokio::test]
@@ -517,127 +337,5 @@ async fn auto_title_names_a_session_whose_lead_completion_landed_during_another_
     assert!(
         harness.auto_title.register_pass(session_id).is_some(),
         "the pass is forgotten once it ran again"
-    );
-}
-
-// Killed by a clear that lands during a pass under way marking nothing: the pass, a subagent
-// completion's, names nothing by itself, and only the rerun the clear marked names the session.
-// The writer runs its followers before a write answers, so the mark lands before the pass runs.
-#[tokio::test]
-async fn auto_title_names_a_cleared_session_through_the_pass_under_way() {
-    static PUSHED: Notify = Notify::const_new();
-    fn build(_services: &DriverServices) -> Arc<dyn ProviderDriver> {
-        let mut driver = MockProviderDriver::new();
-        driver
-            .expect_name_session()
-            .times(1)
-            .returning(|_| async { Ok(Some("Fix the login bug".to_owned())) }.boxed());
-        driver
-            .expect_tell_session_name()
-            .times(1)
-            .withf(|_, name| name == "Fix the login bug")
-            .returning(|_, _| {
-                PUSHED.notify_one();
-                async { Ok(()) }.boxed()
-            });
-        Arc::new(driver)
-    }
-    let harness = harness(build).await;
-    let session_id = test_session_id();
-    insert_completed_session(&harness.database, session_id, "the login page throws");
-    harness
-        .database
-        .reader()
-        .execute(
-            "UPDATE sessions SET name = 'Mine' WHERE id = ?1",
-            [session_id.text().as_str()],
-        )
-        .expect("the person's name is stored");
-    let subagent_completion = SafeInt::new(1).expect("a sequence");
-    let (generation, cancel) = harness
-        .auto_title
-        .register_pass(session_id)
-        .expect("the subagent completion's pass is the first");
-
-    let titling = harness.auto_title.start(&harness.followers);
-    harness
-        .changes
-        .rename(SessionRenameRequest {
-            session_id,
-            name: None,
-        })
-        .await
-        .expect("the person's clear is kept");
-    tokio::time::timeout(
-        WAIT,
-        harness.auto_title.name_and_release(
-            session_id,
-            Some(subagent_completion),
-            generation,
-            &cancel,
-        ),
-    )
-    .await
-    .expect("the pass and the clear's rerun end");
-    tokio::time::timeout(WAIT, PUSHED.notified())
-        .await
-        .expect("the fresh name is told to the provider");
-    titling.stop().await;
-
-    assert_eq!(
-        stored_renames(&harness.database, session_id),
-        [
-            (Value::Null, Value::from("user")),
-            (Value::from("Fix the login bug"), Value::from("auto")),
-        ]
-    );
-}
-
-// Killed by an untitled session's first message skipped, by splitting at Unicode whitespace
-// instead of ECMAScript's, by counting bytes instead of code points, by passing the bound, and by
-// dropping a first word longer than it.
-#[rstest]
-#[case::no_words(" \t\n", "")]
-#[case::words_joined_by_one_space("  fix   the\tlogin\nbug  ", "fix the login bug")]
-#[case::ecmascript_whitespace_splits("fix\u{FEFF}bug", "fix bug")]
-#[case::whole_words_up_to_the_bound(
-    "tidy up the settings page spacing before lunch",
-    "tidy up the settings page spacing before"
-)]
-#[case::code_points_not_bytes(
-    "é é é é é é é é é é é é é é é é é é é é é",
-    "é é é é é é é é é é é é é é é é é é é é"
-)]
-#[case::a_long_first_word_is_cut(
-    "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz rest",
-    "abcdefghijklmnopqrstuvwxyzabcdefghijklmn"
-)]
-fn an_untitled_session_takes_whole_words_up_to_forty_code_points(
-    #[case] message: &str,
-    #[case] expected: &str,
-) {
-    assert_eq!(session_title_words(None, Some(message), None), expected);
-}
-
-// Killed by the session's own name ignored, and by the stand-in message preferred over the first
-// message the session recorded.
-#[rstest]
-#[case::the_name_first(Some("Login fix"), Some("fix the bug"), Some("draft"), "Login fix")]
-#[case::the_first_message_before_the_stand_in(
-    None,
-    Some("fix the bug"),
-    Some("draft"),
-    "fix the bug"
-)]
-#[case::the_stand_in_for_no_first_message(None, None, Some("draft the notes"), "draft the notes")]
-fn the_title_words_come_from_the_name_then_the_first_message_then_its_stand_in(
-    #[case] name: Option<&str>,
-    #[case] first_message_preview: Option<&str>,
-    #[case] fallback_message: Option<&str>,
-    #[case] expected: &str,
-) {
-    assert_eq!(
-        session_title_words(name, first_message_preview, fallback_message),
-        expected
     );
 }

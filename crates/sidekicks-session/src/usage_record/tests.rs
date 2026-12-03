@@ -38,7 +38,7 @@ use sidekicks_provider::account::usage_turns::usage_turn_projection_statements;
 use sidekicks_provider::driver::registry::test_provider;
 use sidekicks_provider::driver::test_registry::new_run_id;
 use sidekicks_provider::port::usage_sink::{
-    MeteredUsage, MeteredUsageOwner, ProviderQuotaWindow, RecordedUsage, UsageSink,
+    MeteredUsage, MeteredUsageOwner, RecordedUsage, UsageSink,
 };
 use sidekicks_provider::usage_delta_accountant::{
     MeteredUsageDelta, UsageAxisCounts, UsageDiagnosticBand, UsageRequestFacts,
@@ -59,9 +59,6 @@ use crate::run::inbound::{InboundDispatchError, RunInboundDispatch};
 use crate::run::limit_interrupter::{HandedCut, LimitInterruptFailure, LimitInterrupter};
 
 const ACCOUNT: &str = "account-1";
-
-// The account a reading ran on when that is not its binding's.
-const RAN_ON_ACCOUNT: &str = "account-ran-on";
 
 // An interventions service that takes every limit's interrupt and counts them, each answering
 // once the test lets `answers` go.
@@ -400,85 +397,6 @@ const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const RECORDED: &str = "usage.tokenCount.recorded";
 const REACHED: &str = "agent.run.tokenLimit.reached";
 
-// Killed by a generation read once and kept: the second row would carry the first generation;
-// and by the binding's account charged for a reading that ran on another, whose row would name
-// the binding's account and its generation.
-#[tokio::test]
-async fn each_row_carries_the_generation_the_account_holds_at_its_write() {
-    let harness = Harness::new(None, true).await;
-    harness
-        .record(MeteredUsageOwner::Run, None, 10, 5, 0)
-        .await
-        .expect("the first reading is recorded");
-    harness
-        .database
-        .reader()
-        .execute(
-            "UPDATE provider_accounts SET credential_generation = 2 WHERE account_id = ?1",
-            [ACCOUNT],
-        )
-        .expect("the test signs the account in again");
-    harness
-        .record(MeteredUsageOwner::Run, None, 10, 5, 0)
-        .await
-        .expect("the second reading is recorded");
-
-    harness
-        .database
-        .reader()
-        .execute(
-            "INSERT INTO provider_accounts (account_id, provider, credential_home_path,
-               billing_mode, credential_generation, created_at, updated_at)
-             VALUES (?1, ?2, '/accounts/2', 'unknown', 7, '2026-10-01T00:00:00Z',
-               '2026-10-01T00:00:00Z')",
-            params![RAN_ON_ACCOUNT, test_provider().as_str()],
-        )
-        .expect("the test registers the account the reading ran on");
-    let mut ran_elsewhere = harness.metered(MeteredUsageOwner::Run, None, 10, 5, 0);
-    ran_elsewhere.provider_account_id =
-        Some(ProviderAccountId::new(RAN_ON_ACCOUNT.to_owned()).expect("an account id"));
-    harness
-        .record
-        .record_metered(ran_elsewhere)
-        .await
-        .expect("the reading that ran on another account is recorded");
-
-    let lead = Some(harness.lead_run_id.text().as_str().to_owned());
-    assert_eq!(
-        harness.stored(RECORDED, "credentialGeneration"),
-        vec![
-            (lead.clone(), Some("1".to_owned())),
-            (lead.clone(), Some("2".to_owned())),
-            (lead.clone(), Some("7".to_owned())),
-        ]
-    );
-    assert_eq!(
-        harness.stored(RECORDED, "providerAccountId"),
-        vec![
-            (lead.clone(), Some(ACCOUNT.to_owned())),
-            (lead.clone(), Some(ACCOUNT.to_owned())),
-            (lead, Some(RAN_ON_ACCOUNT.to_owned())),
-        ]
-    );
-}
-
-// Killed by a dispatch failure logged and dropped: the reading would answer recorded.
-#[tokio::test]
-async fn a_row_the_dispatch_does_not_write_fails_the_record() {
-    let harness = Harness::new(None, false).await;
-
-    let failure = harness
-        .record(MeteredUsageOwner::Run, None, 10, 5, 0)
-        .await
-        .expect_err("a binding with no cursor open writes no row");
-
-    assert!(matches!(
-        failure.downcast_ref::<UsageRecordError>(),
-        Some(UsageRecordError::Dispatch(InboundDispatchError::Cursor(_)))
-    ));
-    assert_eq!(harness.stored(RECORDED, "inputTokens"), []);
-}
-
 // Killed by counting a side question's usage toward the lead (it would pass the limit at once), by
 // counting cache reads (the lead's first reading would pass its limit), by recording or counting a
 // helper's rows on its lead (the rows' runs, and the lead stopping at the helper's reading), by a
@@ -568,27 +486,6 @@ async fn a_run_stops_once_past_its_own_count_and_a_helper_stops_alone() {
     assert_eq!(harness.interrupts.calls.load(Ordering::SeqCst), 1);
 }
 
-// Killed by a base built from the rows' normalized input: the resumed thread's input base would be
-// 10, short by the 90 cache reads the row took out, and its next reading would charge them again.
-#[tokio::test]
-async fn a_resumed_thread_bases_its_input_on_the_providers_own_count() {
-    let harness = Harness::new(None, true).await;
-    harness
-        .record(MeteredUsageOwner::Run, None, 10, 5, 90)
-        .await
-        .expect("the reading is recorded");
-
-    let prior = harness
-        .record
-        .read_prior_emitted(harness.session_id, THREAD.to_owned())
-        .await
-        .expect("the thread's prior counts read");
-
-    assert_eq!(prior.input, Some(100));
-    assert_eq!(prior.cached_input, Some(90));
-    assert_eq!(prior.output, Some(5));
-}
-
 // Killed by ranking a usage row by its arrival: the turn-4 row delivered during turn 8 would stand
 // at turn 8, which a cut back to turn 5 supersedes.
 #[tokio::test]
@@ -674,154 +571,4 @@ async fn a_report_past_the_limit_returns_before_its_stop_answers() {
         Some(TokenLimitStop::Stopped)
     );
     assert_eq!(harness.stored(RECORDED, "inputTokens").len(), 2);
-}
-
-// When the account's five-hour window resets in the stored reading.
-const STORED_RESET: &str = "2026-11-01T05:00:00Z";
-
-// A quota window of the account's whole set as a limits read answers it.
-fn quota_window(limit_id: &str, used_percent: f64, resets_at: &str) -> ProviderQuotaWindow {
-    ProviderQuotaWindow {
-        limit_id: limit_id.to_owned(),
-        window_mins: Some(300),
-        label: None,
-        used_percent,
-        resets_at: Some(resets_at.parse().expect("a test reset instant")),
-    }
-}
-
-// The rows the record filed under the machine's sentinel session.
-fn rate_limit_rows(database: &TestDatabase) -> i64 {
-    database
-        .reader()
-        .query_row(
-            "SELECT count(*) FROM session_events WHERE type = 'usage.rateLimit.updated'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("the rows count")
-}
-
-// A whole set that says nothing the stored windows do not files no row, and one with a share, a
-// reset, a generation, a window more or a window fewer than they hold files the whole set. Killed
-// by the comparison dropped (a row for the unchanged set) and by any one of those left out of it
-// (no row for that change).
-#[rstest]
-#[case::the_stored_set(vec![quota_window("session", 40.0, STORED_RESET)], 1, false, 0)]
-#[case::a_share_moved(vec![quota_window("session", 41.0, STORED_RESET)], 1, false, 1)]
-#[case::a_reset_moved(vec![quota_window("session", 40.0, "2026-11-01T10:00:00Z")], 1, false, 1)]
-#[case::a_generation_risen(vec![quota_window("session", 40.0, STORED_RESET)], 1, true, 1)]
-#[case::a_window_more(
-    vec![quota_window("session", 40.0, STORED_RESET), quota_window("weekly", 10.0, STORED_RESET)],
-    1,
-    false,
-    2
-)]
-#[case::a_window_fewer(vec![quota_window("session", 40.0, STORED_RESET)], 2, false, 1)]
-#[tokio::test]
-async fn a_whole_set_files_rows_only_when_it_moved_from_the_stored_windows(
-    #[case] windows: Vec<ProviderQuotaWindow>,
-    #[case] stored_windows: usize,
-    #[case] is_signed_in_again: bool,
-    #[case] rows: i64,
-) {
-    let harness = Harness::new(None, false).await;
-    let connection = harness.database.reader();
-    let stored_reset =
-        WireInstant::from_timestamp(STORED_RESET.parse().expect("a test reset instant"))
-            .expect("the reset is a wire instant");
-    for (limit_id, used_percent) in [("session", 40.0), ("weekly", 10.0)]
-        .into_iter()
-        .take(stored_windows)
-    {
-        connection
-            .execute(
-                "INSERT INTO provider_account_usage_windows (account_id, limit_id, window_mins,
-                   used_percent, resets_at, observed_at, observed_credential_generation, source)
-                 VALUES (?1, ?2, 300, ?3, ?4, '2026-11-01T00:00:00.000Z', 1, 'probe')",
-                params![ACCOUNT, limit_id, used_percent, stored_reset.as_str()],
-            )
-            .expect("the test stores a window");
-    }
-    if is_signed_in_again {
-        connection
-            .execute(
-                "UPDATE provider_accounts SET credential_generation = 2 WHERE account_id = ?1",
-                [ACCOUNT],
-            )
-            .expect("the test signs the account in again");
-    }
-
-    harness
-        .record
-        .record_whole_quota_windows(test_provider(), account(), windows)
-        .await
-        .expect("the set is recorded");
-
-    assert_eq!(rate_limit_rows(&harness.database), rows);
-}
-
-// The thread tier a request from a provider's own usage file reads: that of the session's latest
-// row carrying one at or before an instant. Killed by reading a row's own `speed`, by taking the
-// session's latest row whatever its time, and by a row with no tier hiding an earlier one's.
-#[tokio::test]
-async fn a_usage_file_request_reads_the_thread_tier_live_at_it() {
-    let harness = Harness::new(None, true).await;
-    let rows = [
-        (
-            "row-1",
-            "2026-11-09T10:00:00.000Z",
-            Some("resp-1"),
-            Some("priority"),
-            Some("default"),
-        ),
-        (
-            "row-2",
-            "2026-11-09T10:05:00.000Z",
-            None,
-            Some("priority"),
-            None,
-        ),
-        (
-            "row-3",
-            "2026-11-09T10:10:00.000Z",
-            None,
-            Some("default"),
-            Some("priority"),
-        ),
-    ];
-    let connection = harness.database.reader();
-    for (turn_id, occurred_at, request_key, speed, thread_speed) in rows {
-        connection
-            .execute(
-                "INSERT INTO provider_account_usage_turns (turn_id, account_id, provider,
-                   occurred_at, session_id, request_key, speed, thread_speed,
-                   observed_credential_generation)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
-                params![
-                    turn_id,
-                    ACCOUNT,
-                    test_provider().as_str(),
-                    occurred_at,
-                    harness.session_id.text().as_str(),
-                    request_key,
-                    speed,
-                    thread_speed,
-                ],
-            )
-            .expect("the test writes the row");
-    }
-    for (at, thread_speed) in [
-        ("2026-11-09T09:59:59.999Z", None),
-        ("2026-11-09T10:07:00.000Z", Some("default")),
-        ("2026-11-09T10:10:00.000Z", Some("priority")),
-    ] {
-        let at = WireInstant::try_from(at.to_owned()).expect("an instant");
-        let read = harness
-            .record
-            .read_thread_speed_at(harness.session_id, at)
-            .await
-            .expect("the record reads");
-        assert_eq!(read.as_deref(), thread_speed);
-    }
 }

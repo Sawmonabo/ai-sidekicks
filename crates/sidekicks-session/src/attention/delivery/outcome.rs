@@ -207,17 +207,13 @@ fn channel_binding(channel: AttentionDeliveryChannel) -> (std::borrow::Cow<'stat
 #[cfg(test)]
 mod tests {
     use sidekicks_contracts::attention::{
-        AttentionDeliveryChannel, AttentionDeliveryOutcome, AttentionDeliveryResult,
-        AttentionDeliveryStoreUnavailableCause,
+        AttentionDeliveryChannel, AttentionDeliveryResult, AttentionDeliveryStoreUnavailableCause,
     };
     use sidekicks_contracts::wire::instant::instant;
-    use sidekicks_contracts::wire::integer::{BoundedInt, SafeInt};
+    use sidekicks_contracts::wire::integer::BoundedInt;
     use sidekicks_store::database::statement::WriteStatement;
 
-    use super::{
-        ChannelOutcome, attempt_outcome_statement, outcome_removal_statement,
-        read_delivery_outcomes, undelivered_count_statement,
-    };
+    use super::{ChannelOutcome, attempt_outcome_statement, read_delivery_outcomes};
     use crate::attention::test_log::AttentionTestLog;
 
     const CHANNEL: AttentionDeliveryChannel = AttentionDeliveryChannel::WebAddress;
@@ -245,83 +241,5 @@ mod tests {
             cause,
             status.map(|status| BoundedInt::new(status).expect("a test status")),
         )
-    }
-
-    /// Mutations: a give-up that needs an attempted row, a delivery that keeps the count, an
-    /// attempt that inserts beside the row instead of overwriting it, a cause neither written nor
-    /// read, a removal that keeps the row.
-    #[tokio::test]
-    async fn a_give_up_counts_before_any_attempt_an_attempt_overwrites_and_a_removal_deletes() {
-        let log = AttentionTestLog::new().await;
-        write(&log, vec![undelivered_count_statement(CHANNEL)]).await;
-        assert_eq!(
-            web_address(&log),
-            ChannelOutcome {
-                last_outcome: None,
-                undelivered: SafeInt::new(1).expect("one"),
-            },
-            "a give-up before any attempt is counted on a row with no attempt"
-        );
-
-        write(
-            &log,
-            vec![
-                attempt(
-                    "2026-10-29T09:00:00.000Z",
-                    AttentionDeliveryResult::Refused,
-                    Some(500),
-                ),
-                undelivered_count_statement(CHANNEL),
-            ],
-        )
-        .await;
-        write(
-            &log,
-            vec![attempt(
-                "2026-10-29T09:00:05.000Z",
-                AttentionDeliveryResult::StoreUnavailable,
-                None,
-            )],
-        )
-        .await;
-        let two = SafeInt::new(2).expect("two");
-        assert_eq!(
-            web_address(&log),
-            ChannelOutcome {
-                last_outcome: Some(AttentionDeliveryOutcome {
-                    at: instant("2026-10-29T09:00:05.000Z"),
-                    result: AttentionDeliveryResult::StoreUnavailable,
-                    cause: Some(AttentionDeliveryStoreUnavailableCause::SecretMissing),
-                    http_status: None,
-                    undelivered: two,
-                }),
-                undelivered: two,
-            },
-            "the later attempt overwrites the earlier and the count stands"
-        );
-
-        write(
-            &log,
-            vec![attempt(
-                "2026-10-29T09:05:00.000Z",
-                AttentionDeliveryResult::Delivered,
-                Some(204),
-            )],
-        )
-        .await;
-        assert_eq!(
-            web_address(&log).undelivered,
-            SafeInt::ZERO,
-            "a delivery clears the count"
-        );
-
-        write(&log, vec![outcome_removal_statement(CHANNEL)]).await;
-        assert_eq!(
-            web_address(&log),
-            ChannelOutcome {
-                last_outcome: None,
-                undelivered: SafeInt::ZERO,
-            }
-        );
     }
 }

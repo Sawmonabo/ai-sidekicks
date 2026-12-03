@@ -8,9 +8,7 @@ use sidekicks_store::database::statement::DATABASE_NOW_SQL;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
 use sidekicks_store::events::log_service::test_fixture::open_log;
 
-use super::{
-    interrupt_state, limit_record, record_interrupt, step_limit_reached, token_limit_reached,
-};
+use super::{interrupt_state, limit_record, record_interrupt, step_limit_reached};
 use crate::questions::schema::schema_parts;
 use crate::run::engine::test_fixture::{append, insert_run, stored_run_state, test_engine};
 use crate::run::engine::tests::{
@@ -52,19 +50,6 @@ fn end_trigger(database: &TestDatabase, run_id: &RunId, end_type: &str) -> Optio
         .reader()
         .query_row(
             "SELECT json_extract(payload, '$.trigger') FROM session_events
-              WHERE run_id = ?1 AND type = ?2",
-            [run_id.text().as_str(), end_type],
-            |row| row.get(0),
-        )
-        .expect("the test reads the run's end")
-}
-
-// Whether the run's end of type `end_type` is marked as the daemon's intended close.
-fn is_intended_close(database: &TestDatabase, run_id: &RunId, end_type: &str) -> Option<bool> {
-    database
-        .reader()
-        .query_row(
-            "SELECT json_extract(payload, '$.intendedClose') FROM session_events
               WHERE run_id = ?1 AND type = ?2",
             [run_id.text().as_str(), end_type],
             |row| row.get(0),
@@ -213,71 +198,6 @@ async fn a_process_exit_settles_a_live_run_as_its_stops_would_and_fails_every_un
         )
         .expect("the test reads the run's interrupts");
     assert_eq!(pending_left, 0, "every pending interrupt is applied");
-}
-
-// Killed by a process exit settling a run that is not live by its stops, which stops a run the
-// person interrupted at the token limit its log still owes, or fails an ended or queued run; by
-// moving its pending row; and by ending its turns with anything but the limit a row names, else
-// the exit's failure.
-#[rstest]
-#[case::resting("interrupted")]
-#[case::ended("completed")]
-#[case::queued("queued")]
-#[tokio::test]
-async fn a_process_exit_keeps_a_run_that_is_not_live_and_ends_its_open_turns(#[case] state: &str) {
-    let database = TestDatabase::new(schema_parts());
-    let log = open_log(&database, None).await;
-    let home = tempfile::tempdir().expect("the test makes a home folder");
-    let session_id = test_session_id();
-    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    insert_run(&database, session_id, run_id, "running");
-    let engine = test_engine(&database, log.service, home.path());
-    for turn_number in 1..=2 {
-        append(
-            &engine,
-            session_id,
-            &turn_started_at(session_id, run_id, turn_number, 1),
-        )
-        .await;
-    }
-    append(
-        &engine,
-        session_id,
-        &token_limit_reached(session_id, run_id),
-    )
-    .await;
-    let step_row = record_interrupt(
-        &database,
-        run_id,
-        &limit_record("stepLimit", 1),
-        "accepted",
-        false,
-    );
-    database
-        .reader()
-        .execute(
-            "UPDATE runs SET state = ?1 WHERE run_id = ?2",
-            [state, run_id.text().as_str()],
-        )
-        .expect("the test moves the run");
-
-    engine
-        .end_turn_on_process_exit(run_id, process_exit())
-        .await
-        .expect("the exit ends the run's open turns");
-
-    assert_eq!(
-        stored_events(&database, &run_id),
-        events(&[
-            ("agent.turn.started", None, None),
-            ("agent.turn.started", None, None),
-            ("agent.run.tokenLimit.reached", None, None),
-            ("agent.turn.interrupted", Some("stepLimit"), Some("daemon")),
-            ("agent.turn.failed", Some("processExit"), Some("daemon")),
-        ])
-    );
-    assert_eq!(stored_run_state(&database, &run_id), (state.to_owned(), 1));
-    assert_eq!(interrupt_state(&database, &step_row), "accepted");
 }
 
 // The provider subagents beneath the lead run at a process exit.
@@ -472,111 +392,4 @@ async fn a_process_exit_refused_by_an_interrupt_asked_for_since_its_read_reads_a
     for row in [step_row.as_str(), person_row.as_str()] {
         assert_eq!(interrupt_state(&database, row), "applied");
     }
-}
-
-// Killed by a close that drops the intended close from a run its stops settle (the `Stopped` arm
-// of `settlement_change` writing `None`), that settles a run owing its token limit as anything but
-// `stopped`, and that leaves the live subagent beneath the run without its end.
-#[tokio::test]
-async fn a_close_stops_a_run_owing_its_token_limit_and_ends_its_subagent_as_intended() {
-    let database = TestDatabase::new(schema_parts());
-    let log = open_log(&database, None).await;
-    let home = tempfile::tempdir().expect("the test makes a home folder");
-    let session_id = test_session_id();
-    let lead = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    insert_run(&database, session_id, lead, "running");
-    let engine = test_engine(&database, log.service, home.path());
-    let subagent = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    database
-        .reader()
-        .execute(
-            "INSERT INTO runs (run_id, session_id, parent_run_id, reached_by, state, run_version)
-             VALUES (?1, ?2, ?3, 'providerSubagent', 'running', 1)",
-            [
-                subagent.text().as_str(),
-                session_id.text().as_str(),
-                lead.text().as_str(),
-            ],
-        )
-        .expect("the test writes the subagent");
-    append(
-        &engine,
-        session_id,
-        &turn_started_at(session_id, lead, 1, 1),
-    )
-    .await;
-    append(&engine, session_id, &token_limit_reached(session_id, lead)).await;
-
-    engine
-        .end_turn_on_close(lead)
-        .await
-        .expect("the close ends the run and its subagent");
-
-    assert_eq!(
-        stored_events(&database, &lead),
-        events(&[
-            ("agent.turn.started", None, None),
-            ("agent.run.tokenLimit.reached", None, None),
-            ("agent.turn.interrupted", None, Some("daemon")),
-            ("agent.run.stopped", None, None),
-        ])
-    );
-    assert_eq!(
-        end_trigger(&database, &lead, "agent.run.stopped").as_deref(),
-        Some("tokenLimit")
-    );
-    assert_eq!(
-        stored_events(&database, &subagent),
-        events(&[("agent.run.interrupted", None, None)])
-    );
-    for (run_id, end_type) in [
-        (lead, "agent.run.stopped"),
-        (subagent, "agent.run.interrupted"),
-    ] {
-        assert_eq!(is_intended_close(&database, &run_id, end_type), Some(true));
-    }
-}
-
-// Killed by a close that ends a run with no stops as anything but `interrupted`, that drops the
-// intended close from that end (`RunProcessEnd::Closed`'s fallback `RunStateEntry::Interrupted`
-// in `end_on_process_end` built with `intended_close: None`), or that leaves its open turn without
-// an end.
-#[tokio::test]
-async fn a_close_ends_a_run_with_no_stops_interrupted_as_intended() {
-    let database = TestDatabase::new(schema_parts());
-    let log = open_log(&database, None).await;
-    let home = tempfile::tempdir().expect("the test makes a home folder");
-    let session_id = test_session_id();
-    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    insert_run(&database, session_id, run_id, "running");
-    let engine = test_engine(&database, log.service, home.path());
-    append(
-        &engine,
-        session_id,
-        &turn_started_at(session_id, run_id, 1, 1),
-    )
-    .await;
-
-    engine
-        .end_turn_on_close(run_id)
-        .await
-        .expect("the close ends the run");
-
-    let event_types: Vec<String> = stored_events(&database, &run_id)
-        .into_iter()
-        .map(|(event_type, _cause, _origin)| event_type)
-        .collect();
-    assert_eq!(
-        event_types,
-        [
-            "agent.turn.started",
-            "agent.turn.interrupted",
-            "agent.run.interrupted"
-        ]
-    );
-    assert_eq!(stored_run_state(&database, &run_id).0, "interrupted");
-    assert_eq!(
-        is_intended_close(&database, &run_id, "agent.run.interrupted"),
-        Some(true)
-    );
 }

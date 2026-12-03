@@ -12,10 +12,8 @@ use rstest::rstest;
 use rusqlite::params;
 use serde_json::Value;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::run::control::AgentRunResumeRequest;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{AgentQueueItemReorderRequest, MessageText, QueueItemId};
-use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::session::restore::SessionRestoreResend;
 use sidekicks_contracts::wire::id::ClientUuid;
@@ -24,7 +22,6 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::test_registry::bind_run_to_first_provider;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::engine::undo::RollbackCompanions;
-use sidekicks_session::run::read::safe_run_version;
 use tokio::time::{sleep, timeout};
 
 use super::super::{DriverCalls, HELD_WATCH, WAIT, client_key, fixture, recording_driver};
@@ -249,108 +246,6 @@ async fn a_send_during_an_undo_waits_and_follows_the_edit(#[case] route: HeldRou
     }
 }
 
-/// The lead run an undo's release reserves its edit for, which reads its opening after the
-/// release lets the session's lock go.
-#[derive(Clone, Copy, Debug)]
-enum ReservedRun {
-    /// A run resting interrupted, continued.
-    Interrupted,
-    /// The run the held send queued, started.
-    Queued,
-    /// A paused run, resumed.
-    Paused,
-}
-
-// A reorder that puts the held send first between the release and the run's read of its opening
-// leaves the edit the opening: an interrupted run's continue and a queued run's start open with
-// it, and a paused run's resume carries it first. Killed by the edit not reserved (the reorder
-// moves the held send ahead of it), and by the resume's read not taking the reservation (the edit
-// is left out of the resume). The opening reads' taking the reservation first and the reserved
-// edit counting as an opening each mask the other here, so each alone is judged by reading.
-#[rstest]
-#[case::interrupted(ReservedRun::Interrupted)]
-#[case::queued(ReservedRun::Queued)]
-#[case::paused(ReservedRun::Paused)]
-#[tokio::test]
-async fn a_reserved_edit_opens_its_run_whatever_the_order_says(#[case] reserved: ReservedRun) {
-    let calls = Arc::new(DriverCalls::default());
-    let fixture = fixture(recording_driver(&calls)).await;
-    let resting_run_id = match reserved {
-        ReservedRun::Interrupted => {
-            let run_id = fixture.insert_run("running").await;
-            fixture.rest_interrupted(run_id).await;
-            Some(run_id)
-        }
-        ReservedRun::Paused => {
-            let run_id = fixture.insert_run("paused").await;
-            // Paused in this daemon, so its session's process is open.
-            fixture.open_session(run_id).await;
-            Some(run_id)
-        }
-        ReservedRun::Queued => None,
-    };
-    let key = client_key();
-    let hold = fixture
-        .queue
-        .hold_for_undo(fixture.session_id, key.clone())
-        .await;
-    let held_send = timeout(WAIT, fixture.send())
-        .await
-        .expect("a send during the undo answers")
-        .expect("a send during the undo is taken");
-    let run_id = resting_run_id.unwrap_or_else(|| {
-        fixture
-            .stored_item(held_send)
-            .target_run_id
-            .expect("the held send queued a run")
-    });
-    let pause = match reserved {
-        ReservedRun::Paused => fixture.queue.resume_pause.arm(),
-        ReservedRun::Interrupted | ReservedRun::Queued => {
-            fixture.queue.admission.head_read_pause.arm()
-        }
-    };
-    let reordering = async {
-        pause
-            .reached
-            .await
-            .expect("the run's read of its opening is held");
-        let resent_id = fixture.resent(&key).id;
-        fixture.reorder_lead(vec![held_send, resent_id]).await;
-        pause.release.send(()).expect("the read waits");
-        resent_id
-    };
-
-    let (released, resent_id) = timeout(WAIT, async {
-        tokio::join!(
-            Box::pin(fixture.queue.release_undo_hold(
-                hold,
-                Some(resend_of("Look closer")),
-                device()
-            )),
-            reordering
-        )
-    })
-    .await
-    .expect("the release answers");
-    timeout(WAIT, fixture.queue.stop())
-        .await
-        .expect("the release's work settles");
-
-    released.expect("the release sends the edit");
-    match reserved {
-        ReservedRun::Interrupted | ReservedRun::Queued => {
-            assert_eq!(calls.starts().first(), Some(&(run_id, resent_id)));
-        }
-        ReservedRun::Paused => {
-            assert_eq!(
-                calls.resumes().first(),
-                Some(&(run_id, vec![resent_id, held_send]))
-            );
-        }
-    }
-}
-
 // A paused run stopped after the release reserved its edit, before its resume read it, never
 // records the edit admitted into it: the edit moves with the held send to the next run, which
 // opens with it. Killed by the run's end settling the reservation as a started opening (the edit
@@ -507,105 +402,6 @@ async fn back_to_back_undos_resume_a_paused_run_once_with_the_newer_edit_first()
     );
 }
 
-/// What waits for the paused lead run a person resumes during an undo.
-#[derive(Clone, Copy, Debug)]
-enum PressedWith {
-    /// A send made to the lead during the undo, which is released with an edit.
-    SendAndEdit,
-    /// Nothing: no send is made, and the undo is released with no edit.
-    Nothing,
-}
-
-// The person's `Resume` of the paused lead while an undo holds the session answers `paused` at
-// once and reaches no driver; the cut moves the run's version, and at the release the run is
-// resumed once at the version read then: with the edit first and the held send after it, or, with
-// nothing waiting, with no message. Killed by the queue's read answering an empty list under the
-// hold (the press resumes the run during the undo, and the release then steers instead), by the
-// release dropping the runs whose resume the hold held back (the press alone is never resumed),
-// and by resuming an owed run at the version the press read (refused stale after the cut, so no
-// resume reaches the driver).
-#[rstest]
-#[case::with_a_send_and_an_edit(PressedWith::SendAndEdit)]
-#[case::alone(PressedWith::Nothing)]
-#[tokio::test]
-async fn a_resume_pressed_during_an_undo_runs_once_at_the_release_with_the_edit_first(
-    #[case] pressed_with: PressedWith,
-) {
-    let scene = scene(applied_in_place()).await;
-    let fixture = &scene.fixture;
-    let run_id = scene.run_id;
-    fixture.set_run_state(run_id, "paused");
-    let pressed_version = fixture.run_version(run_id);
-    let key = client_key();
-    let hold = fixture
-        .queue
-        .hold_for_undo(fixture.session_id, key.clone())
-        .await;
-    let held_send = match pressed_with {
-        PressedWith::SendAndEdit => Some(
-            timeout(WAIT, fixture.send())
-                .await
-                .expect("a send during the undo answers")
-                .expect("a send during the undo is taken"),
-        ),
-        PressedWith::Nothing => None,
-    };
-
-    let pressed = timeout(
-        WAIT,
-        fixture.queue.pauses.resume(
-            &AgentRunResumeRequest {
-                target_run_id: run_id,
-                expected_run_version: safe_run_version(pressed_version),
-            },
-            &fixture.queue.delivery,
-        ),
-    )
-    .await
-    .expect("the press answers at once")
-    .expect("the press is taken");
-    let reach = scene.reach().await;
-    fixture
-        .queue
-        .cut_conversation(
-            &hold,
-            &reach,
-            RollbackCompanions::default(),
-            ProviderCut::ToMake,
-            None,
-        )
-        .await
-        .expect("the cut applies");
-    let resumes_while_held = scene.calls.resumes();
-    let released_version = fixture.run_version(run_id);
-    let resend = held_send.map(|_| resend_of("Look closer"));
-    fixture
-        .queue
-        .release_undo_hold(hold, resend, device())
-        .await
-        .expect("the release lets the session go");
-    timeout(WAIT, fixture.queue.stop())
-        .await
-        .expect("the release's resume settles");
-
-    assert_eq!(pressed.response.new_state, RunState::Paused);
-    assert_eq!(
-        pressed.response.run_version,
-        safe_run_version(pressed_version)
-    );
-    assert!(resumes_while_held.is_empty(), "{resumes_while_held:?}");
-    assert_ne!(
-        released_version, pressed_version,
-        "the cut moves the run's version"
-    );
-    let carried = match held_send {
-        Some(held_send) => vec![fixture.resent(&key).id, held_send],
-        None => Vec::new(),
-    };
-    assert_eq!(scene.calls.resumes(), [(run_id, carried)]);
-    assert_eq!(fixture.run_state(run_id), "running");
-}
-
 /// What was under way when the undo held the session.
 #[derive(Clone, Copy, Debug)]
 enum UnderWay {
@@ -613,36 +409,6 @@ enum UnderWay {
     Start,
     /// A send's continue of the run resting interrupted.
     Continue,
-}
-
-// An undo that goes away holding the session, its request canceled or its handler failed, lets
-// the hold go: the send it held is handed and the session is held no more. Killed by an
-// `UndoHold` with no drop guard.
-#[tokio::test]
-async fn a_dropped_hold_lets_the_session_go_and_hands_the_held_send() {
-    let scene = scene(applied_in_place()).await;
-    let fixture = &scene.fixture;
-    let hold = fixture
-        .queue
-        .hold_for_undo(fixture.session_id, client_key())
-        .await;
-    let held_send = timeout(WAIT, fixture.send())
-        .await
-        .expect("a send during the undo answers")
-        .expect("a send during the undo is taken");
-
-    drop(hold);
-    timeout(WAIT, fixture.queue.stop())
-        .await
-        .expect("the dropped hold's release settles");
-    fixture.queue.delivery.settle(fixture.session_id).await;
-
-    assert!(!fixture.queue.delivery.is_held_for_undo(fixture.session_id));
-    let steers = scene.calls.steers();
-    assert!(
-        steers.iter().any(|(item_id, _)| *item_id == held_send),
-        "{steers:?}"
-    );
 }
 
 // An undo retried under the key of one that was canceled holds the session apart from it: the

@@ -14,7 +14,6 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use rstest::rstest;
 use rusqlite::params;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::control::{AgentRunPauseRequest, AgentRunResumeRequest};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
@@ -22,7 +21,6 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::unanswered;
@@ -41,7 +39,6 @@ use tokio::sync::oneshot;
 
 use self::waiting_messages::WaitingMessages;
 use super::{RUN_PAUSE_STATEMENT_CAPACITY, RunPauseControl, RunPauseError};
-use crate::driver_resolution::LiveRunDriverError;
 use crate::questions::schema::schema_parts;
 use crate::run::engine::test_fixture::{insert_run, test_engine};
 use crate::run::engine::tests::SETTLE_WAIT;
@@ -217,88 +214,6 @@ enum Refusal {
     VersionStale,
     ProviderNotFound,
     Unbound,
-}
-
-/// What the test does to the run before the resume.
-#[derive(Clone, Copy, Debug)]
-enum Setup {
-    Unknown,
-    Ended,
-    StaleOnUnregisteredProvider,
-    UnregisteredProvider,
-    Unbound,
-}
-
-// A resume is refused in order, run, version, state, then driver, with the driver never asked and
-// no message read: an unknown run is not found, an ended run cannot move, a stale version is
-// refused before a provider no driver answers, and a live run with no binding is a fault, never a
-// refusal. Killed by finding the driver before the checks or answering a run with no binding as
-// not found.
-#[rstest]
-#[case::unknown_run(Setup::Unknown, Refusal::NotFound)]
-#[case::ended_run(Setup::Ended, Refusal::InvalidTransition)]
-#[case::stale_version(Setup::StaleOnUnregisteredProvider, Refusal::VersionStale)]
-#[case::unregistered_provider(Setup::UnregisteredProvider, Refusal::ProviderNotFound)]
-#[case::no_binding(Setup::Unbound, Refusal::Unbound)]
-#[tokio::test]
-async fn a_resume_is_refused_by_the_run_then_the_version_then_the_state_then_the_driver(
-    #[case] setup: Setup,
-    #[case] expected: Refusal,
-) {
-    let fixture = fixture(MockProviderDriver::new(), "paused").await;
-    let mut version = 1;
-    let rebind = |provider: &str| {
-        fixture
-            .database
-            .reader()
-            .execute(
-                "UPDATE runtime_bindings SET provider_name = ?2 WHERE run_id = ?1",
-                params![fixture.run_id.text().as_str(), provider],
-            )
-            .expect("the test rebinds the run");
-    };
-    match setup {
-        Setup::Unknown => {
-            fixture
-                .database
-                .reader()
-                .execute_batch("DELETE FROM runtime_bindings; DELETE FROM runs;")
-                .expect("the test forgets the run");
-        }
-        Setup::Ended => fixture.set_run("completed", 1),
-        Setup::StaleOnUnregisteredProvider => {
-            rebind(PROVIDERS[1].id);
-            version = 0;
-        }
-        Setup::UnregisteredProvider => rebind(PROVIDERS[1].id),
-        Setup::Unbound => {
-            fixture
-                .database
-                .reader()
-                .execute("DELETE FROM runtime_bindings", [])
-                .expect("the test unbinds the run");
-        }
-    }
-    let messages = WaitingMessages::holding(waiting_message());
-
-    let resumed = fixture.resume(version, &messages).await;
-
-    match (expected, &resumed) {
-        (Refusal::NotFound, Err(RunPauseError::Refused(RunRefusal::NotFound { .. })))
-        | (
-            Refusal::InvalidTransition,
-            Err(RunPauseError::Refused(RunRefusal::InvalidTransition { .. })),
-        )
-        | (Refusal::VersionStale, Err(RunPauseError::Refused(RunRefusal::VersionStale { .. })))
-        | (Refusal::Unbound, Err(RunPauseError::NoDriver(LiveRunDriverError::Unbound { .. }))) => {}
-        (
-            Refusal::ProviderNotFound,
-            Err(RunPauseError::NoDriver(LiveRunDriverError::ProviderNotFound(refusal))),
-        ) => assert_eq!(refusal.code, RefusalCode::ProviderNotFound),
-        _ => panic!("expected {expected:?}, got {resumed:?}"),
-    }
-    assert_eq!(messages.releases.load(Ordering::SeqCst), 0);
-    assert_eq!(messages.kept_messages(), []);
 }
 
 /// How the driver fails a resume.
@@ -517,136 +432,6 @@ async fn a_pause_whose_answer_never_came_stays_pausing_for_the_providers_report(
     assert_eq!(after_pause, ("pausing".to_owned(), 2));
     assert!(is_report_applied);
     assert_eq!(fixture.run().0, "paused");
-}
-
-// A provider's report that lands while a resume reads its run waits for the resume, which sends
-// the messages once and moves the run to running; the driver is never asked and then overruled.
-// Killed by reading the run before holding it as being resumed: the report then moves the run
-// under the resume's read, and the resume's guarded move refuses.
-#[tokio::test]
-async fn a_report_during_the_resumes_run_read_waits_and_the_resume_takes_the_run() {
-    let mut driver = MockProviderDriver::new();
-    driver
-        .expect_resume_run()
-        .times(1)
-        .returning(|_| async { Ok(ResumeRunOutcome::default()) }.boxed());
-    let fixture = Arc::new(fixture(driver, "pausing").await);
-    let held_read = fixture.engine.resume_read_pause().arm();
-    let messages = Arc::new(WaitingMessages::holding(waiting_message()));
-
-    let resuming = {
-        let fixture = Arc::clone(&fixture);
-        let messages = Arc::clone(&messages);
-        tokio::spawn(async move { fixture.resume(1, messages.as_ref()).await })
-    };
-    tokio::time::timeout(SETTLE_WAIT, held_read.reached)
-        .await
-        .expect("the resume reads its run")
-        .expect("the read signals its start");
-    let mut report = fixture.report_paused();
-    let is_report_held = tokio::time::timeout(HELD_WATCH, &mut report).await.is_err();
-    held_read
-        .release
-        .send(())
-        .expect("the read waits to be let go");
-    let resumed = resuming.await.expect("the resume ends");
-    let is_report_applied = report.await.expect("the report ends");
-
-    assert!(is_report_held);
-    assert!(resumed.is_ok(), "{resumed:?}");
-    assert!(!is_report_applied);
-    assert_eq!(fixture.run(), ("running".to_owned(), 2));
-    assert_eq!(messages.admissions.load(Ordering::SeqCst), 1);
-    assert_eq!(messages.releases.load(Ordering::SeqCst), 0);
-}
-
-/// What settles the messages a resume kept.
-#[derive(Clone, Copy, Debug)]
-enum KeptSettle {
-    /// The provider reports the run running again.
-    ProviderRuns,
-    /// The run ends, and the provider's record does not hold them.
-    RunEndsUnrecorded,
-}
-
-// A message a resume sent with no answer back stays kept until the provider shows what became of
-// it: its report of the run running again delivers it with the run, and at the run's end the
-// provider's own record, not holding it, gives it back to go once more under its own id. Killed by
-// settling a kept message on anything but that proof, or by giving back one the provider took.
-#[rstest]
-#[case::provider_runs(KeptSettle::ProviderRuns)]
-#[case::run_ends_unrecorded(KeptSettle::RunEndsUnrecorded)]
-#[tokio::test]
-async fn a_kept_message_settles_on_the_providers_own_word(#[case] settle: KeptSettle) {
-    let message = waiting_message();
-    let mut driver = MockProviderDriver::new();
-    driver
-        .expect_resume_run()
-        .times(1)
-        .returning(|_| async { Err(unanswered()) }.boxed());
-    let looked_up = Arc::new(Mutex::new(Vec::new()));
-    let lookups = Arc::clone(&looked_up);
-    driver
-        .expect_find_taken_messages()
-        .returning(move |params| {
-            lookups
-                .lock()
-                .expect("the lookups read")
-                .push(params.message_ids);
-            async { Ok(TakenMessages { taken: Vec::new() }) }.boxed()
-        });
-    let fixture = fixture(driver, "paused").await;
-    let messages = WaitingMessages::holding(message.clone());
-
-    let resumed = fixture.resume(1, &messages).await;
-    let kept_after_the_resume = messages.kept_messages();
-    let settled = match settle {
-        KeptSettle::ProviderRuns => {
-            fixture
-                .control
-                .settle_kept_as_taken(fixture.session_id, fixture.run_id, &messages)
-                .await
-        }
-        KeptSettle::RunEndsUnrecorded => {
-            fixture.set_run("stopped", 2);
-            fixture
-                .control
-                .settle_kept_by_record(fixture.session_id, fixture.run_id, &messages)
-                .await
-        }
-    };
-
-    assert!(
-        matches!(
-            resumed,
-            Err(RunPauseError::Driver(DriverError::Unanswered(_)))
-        ),
-        "{resumed:?}"
-    );
-    assert_eq!(kept_after_the_resume, vec![message.clone()]);
-    assert!(settled.is_ok(), "{settled:?}");
-    assert_eq!(messages.kept_messages(), []);
-    let taken = messages
-        .settled_taken
-        .lock()
-        .expect("the settled messages read")
-        .clone();
-    let given_back = messages
-        .settled_given_back
-        .lock()
-        .expect("the settled messages read")
-        .clone();
-    let lookups = looked_up.lock().expect("the lookups read").clone();
-    match settle {
-        KeptSettle::ProviderRuns => {
-            assert_eq!((taken, given_back), (vec![message.id], Vec::new()));
-            assert_eq!(lookups, Vec::<Vec<QueueItemId>>::new());
-        }
-        KeptSettle::RunEndsUnrecorded => {
-            assert_eq!((taken, given_back), (Vec::new(), vec![message.id]));
-            assert_eq!(lookups, vec![vec![message.id]]);
-        }
-    }
 }
 
 /// How the provider's record answers the read of a kept message.

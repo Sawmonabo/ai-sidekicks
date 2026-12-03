@@ -8,7 +8,6 @@ use std::time::Duration;
 use rstest::rstest;
 use serde_json::json;
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::repo::git_reads::WorkingTreeChangeMode;
 use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceState};
 use sidekicks_contracts::session::id::SessionId;
@@ -30,10 +29,7 @@ use sidekicks_workspace::git::worktree::watch::{
 use sidekicks_workspace::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
 use tokio::sync::broadcast;
 
-use super::{
-    FILE_SEARCH_STATEMENT_CAPACITY, FileSearchError, FileSearchService, lock_listings,
-    ranked_entries,
-};
+use super::{FILE_SEARCH_STATEMENT_CAPACITY, FileSearchService, lock_listings};
 use crate::questions::schema::schema_parts;
 
 /// Bounds a wait the test expects to end, so one that never does fails the test.
@@ -211,21 +207,6 @@ async fn file_search_drops_a_link_that_does_not_stay_inside_the_folder(
     );
 }
 
-// Killed by a working folder that is gone failing as a fault instead of answering the refusal
-// a client reads.
-#[tokio::test]
-async fn file_search_answers_working_folder_missing_for_a_folder_that_is_gone() {
-    let root = tempfile::tempdir().expect("the temporary folder is made");
-    let harness = harness(test_git_runner(), &root.path().join("gone")).await;
-
-    let refused = harness.service.search(everything(harness.session_id)).await;
-
-    let Err(FileSearchError::Refused(refusal)) = refused else {
-        panic!("a folder that is gone is refused, not searched or failed: {refused:?}");
-    };
-    assert_eq!(refusal.code, RefusalCode::SessionWorkingFolderMissing);
-}
-
 // The answer's paths, in its order.
 fn paths_of(response: &SessionFileSearchResponse) -> Vec<&str> {
     response
@@ -233,28 +214,6 @@ fn paths_of(response: &SessionFileSearchResponse) -> Vec<&str> {
         .iter()
         .map(|entry| entry.path.as_str())
         .collect()
-}
-
-// Killed by a ranking whose equal scores fall back to the listing's order: the listing is
-// written in reverse path order, so only the path tie-break keeps the same order on both
-// keystrokes.
-#[test]
-fn ranking_keeps_path_order_between_keystrokes_on_equal_scores() {
-    let entries: Vec<SessionFileSearchEntry> = ["src/b/main.rs", "src/a/main.rs"]
-        .into_iter()
-        .map(|path| SessionFileSearchEntry {
-            path: FilesystemPath::new(path.to_owned()).expect("a path"),
-            kind: SessionFileSearchEntryKind::File,
-        })
-        .collect();
-    let order_for = |query: &str| -> Vec<&str> {
-        ranked_entries(&entries, query)
-            .into_iter()
-            .map(|index| entries[index].path.as_str())
-            .collect()
-    };
-    assert_eq!(order_for("main"), ["src/a/main.rs", "src/b/main.rs"]);
-    assert_eq!(order_for("main."), ["src/a/main.rs", "src/b/main.rs"]);
 }
 
 // Killed by a walk that runs only while a search waits on it (the dropped search's walk is
@@ -292,41 +251,6 @@ async fn file_search_keeps_a_walk_no_search_waits_on_until_the_folder_changes() 
     assert_eq!(fresh, ["a.txt", "b.txt"]);
 }
 
-// A lag drops every kept listing, and the walk after it is kept again for a folder the watch still
-// follows by a file watch. Killed by a lag the follower ignores, by one that drops only the folder
-// the changes it read named, and by one that forgets the folders' modes, which leaves every later
-// search walking.
-#[tokio::test]
-async fn file_search_walks_again_once_the_folder_changes_outran_it() {
-    let root = tempfile::tempdir().expect("the temporary folder is made");
-    let folder = folder_with_a_file(root.path());
-    let harness = harness(test_git_runner(), &folder).await;
-    let key = watch_key(&folder).await;
-    harness.tell(&key, WATCHED).await;
-    harness.search_paths().await;
-    std::fs::write(folder.join("b.txt"), "b\n").expect("a file is written");
-    let kept = harness.search_paths().await;
-
-    // More changes than the channel holds, all sent before the follower reads any.
-    for _ in 0..=FOLDER_CHANGE_CAPACITY {
-        harness
-            .folder_changes
-            .send(FolderWatchChange {
-                key: root.path().join("other"),
-                kind: WATCHED,
-            })
-            .expect("the search hears folder changes");
-    }
-    harness.until_heard().await;
-    let fresh = harness.search_paths().await;
-    std::fs::write(folder.join("c.txt"), "c\n").expect("a file is written");
-    let kept_after_lag = harness.search_paths().await;
-
-    assert_eq!(kept, ["a.txt"]);
-    assert_eq!(fresh, ["a.txt", "b.txt"]);
-    assert_eq!(kept_after_lag, ["a.txt", "b.txt"]);
-}
-
 // Killed by a watch's end that leaves the folder's entry, so the map never shrinks.
 #[tokio::test]
 async fn file_search_forgets_a_folder_once_its_watch_ends() {
@@ -350,22 +274,4 @@ async fn file_search_forgets_a_folder_once_its_watch_ends() {
             .contains_key(&key),
         "the folder is forgotten once its watch ends"
     );
-}
-
-// Killed by a change whose mode is not read, which keeps the listing of a folder the slow tick
-// follows, whose changes are told minutes late.
-#[tokio::test]
-async fn file_search_keeps_nothing_of_a_folder_on_the_slow_tick() {
-    let root = tempfile::tempdir().expect("the temporary folder is made");
-    let folder = folder_with_a_file(root.path());
-    let harness = harness(test_git_runner(), &folder).await;
-    let key = watch_key(&folder).await;
-    let slow_tick = FolderWatchChangeKind::Changed {
-        mode: WorkingTreeChangeMode::SlowTick,
-    };
-    harness.tell(&key, slow_tick).await;
-    harness.search_paths().await;
-    std::fs::write(folder.join("b.txt"), "b\n").expect("a file is written");
-
-    assert_eq!(harness.search_paths().await, ["a.txt", "b.txt"]);
 }

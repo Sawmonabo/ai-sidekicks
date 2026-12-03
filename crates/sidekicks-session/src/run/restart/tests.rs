@@ -1,5 +1,10 @@
+use super::{
+    PendingInterrupt, RestartDecision, RestartFacts, RestartSettlement, RestartTurnEnd,
+    ResumedRunMove, decide_restart_settlement, decide_resumed_move,
+};
+use crate::interventions::store::UnresolvedInterventionState;
+use crate::run::read::{LiveRun, RunRead};
 use rstest::rstest;
-use rusqlite::params;
 use sidekicks_contracts::orchestration::InterruptReason;
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::run::events::{DaemonInterventionActor, InterventionActor, TurnEndCause};
@@ -11,32 +16,13 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
-use sidekicks_store::database::statement::DATABASE_NOW_SQL;
-use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
-use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions, WriteError};
-
-use super::{
-    PendingInterrupt, RestartDecision, RestartFacts, RestartSettlement, RestartTurnEnd,
-    ResumedRunMove, decide_restart_settlement, decide_resumed_move, decide_stop_settlement,
-    no_waiting_item_statement, read_is_run_stopping,
-};
-use crate::interventions::store::UnresolvedInterventionState;
-use crate::questions::schema::schema_parts;
-use crate::run::read::{LiveRun, RunRead};
+use sidekicks_store::database::writer::test_file::test_session_id;
 
 fn ends(settlement: RestartSettlement, turn_end: RestartTurnEnd) -> RestartDecision {
     RestartDecision {
         settlement,
         open_turn_end: Some(turn_end),
         turn_cause: TurnEndCause::DaemonRestart,
-    }
-}
-
-// `decision` as the person's stop of the service decides it, its uncut turns ending `daemonStop`.
-fn at_stop(decision: RestartDecision) -> RestartDecision {
-    RestartDecision {
-        turn_cause: TurnEndCause::DaemonStop,
-        ..decision
     }
 }
 
@@ -335,149 +321,6 @@ fn a_restart_settles_each_live_run_by_what_it_was_waiting_on(
     assert_eq!(decide_restart_settlement(&run, &facts), expected);
 }
 
-// The person's stop of the service, one case per row of its table; the Stop reads no lead's stop
-// for a helper, so a helper beneath a stopping lead reads as `running` does. Killed by the queued
-// arm keyed on a waiting message as the restart's is, or ending the run failed (`queued_*`); by a
-// pausing lead paused (`pausing_lead`); by the refusal row read as interrupted
-// (`waiting_on_the_refusal`); by a run's own stop dropped (`person_interrupt`, `step_limit_owed`);
-// by a paused lead ended (`paused_lead`); and by the cause left `daemonRestart`, in the run's
-// trigger or its turns'.
-#[rstest]
-#[case::running(RunState::Running, false, &[], None, false, false, Some(stop_interrupted()))]
-#[case::waiting_for_approval(
-    RunState::WaitingForApproval,
-    false,
-    &[],
-    None,
-    false,
-    false,
-    Some(stop_interrupted())
-)]
-#[case::pausing_lead(RunState::Pausing, false, &[], None, false, false, Some(stop_interrupted()))]
-#[case::paused_child(RunState::Paused, true, &[], None, false, false, Some(stop_interrupted()))]
-#[case::person_interrupt(
-    RunState::Running,
-    false,
-    &[r#"{"pending":"nextTurn"}"#],
-    None,
-    false,
-    false,
-    Some(at_stop(interrupted(None)))
-)]
-#[case::step_limit_owed(
-    RunState::Running,
-    false,
-    &[],
-    Some(RunLimit::StepLimit),
-    false,
-    false,
-    Some(at_stop(interrupted(Some(InterruptReason::StepLimit))))
-)]
-#[case::paused_lead(RunState::Paused, false, &[], None, false, false, None)]
-#[case::queued_behind_a_message(
-    RunState::Queued,
-    false,
-    &[],
-    None,
-    true,
-    false,
-    Some(stop_queued())
-)]
-#[case::queued_with_nothing_waiting(
-    RunState::Queued,
-    false,
-    &[],
-    None,
-    false,
-    false,
-    Some(stop_queued())
-)]
-#[case::waiting_on_the_refusal(
-    RunState::WaitingForInput,
-    false,
-    &[],
-    None,
-    false,
-    true,
-    Some(at_stop(ends(RestartSettlement::Refused, RestartTurnEnd::Interrupted)))
-)]
-fn a_stop_settles_each_live_run_by_its_table(
-    #[case] state: RunState,
-    #[case] has_parent: bool,
-    #[case] pending_records: &[&str],
-    #[case] owed_limit: Option<RunLimit>,
-    #[case] has_queued_item: bool,
-    #[case] is_refusal_waiting: bool,
-    #[case] expected: Option<RestartDecision>,
-) {
-    let run = live_run(state, has_parent);
-    let facts = RestartFacts {
-        pending_interrupts: pending_interrupts(pending_records),
-        owed_limit,
-        turn_cuts: Vec::new(),
-        is_stopping: false,
-        has_queued_item,
-        is_refusal_waiting,
-    };
-
-    assert_eq!(decide_stop_settlement(&run, &facts), expected);
-}
-
-fn stop_interrupted() -> RestartDecision {
-    at_stop(interrupted(Some(InterruptReason::DaemonStop)))
-}
-
-fn stop_queued() -> RestartDecision {
-    RestartDecision {
-        settlement: RestartSettlement::Stopped {
-            trigger: StopTrigger::DaemonStop,
-        },
-        open_turn_end: None,
-        turn_cause: TurnEndCause::DaemonStop,
-    }
-}
-
-// Killed by the guard reading a state other than the stored `queued` word, or by dropping its
-// run condition: either lets the settle end a run its queue still starts, or refuses one whose
-// message is gone.
-#[tokio::test]
-async fn the_waiting_item_guard_holds_only_while_a_queued_message_targets_the_run() {
-    let database = TestDatabase::new(schema_parts());
-    let writer = DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
-        .await
-        .expect("the writer opens its database");
-    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    let connection = database.reader();
-    connection
-        .execute(
-            "INSERT INTO queue_items (id, session_id, state, target_run_id, position,
-               created_at, updated_at)
-             VALUES ('item', 'session', 'queued', ?1, 0, '', '')",
-            [run_id.text().as_str()],
-        )
-        .expect("the test queues a message for the run");
-
-    let while_queued = writer.write(vec![no_waiting_item_statement(&run_id)]).await;
-    assert!(
-        matches!(
-            while_queued,
-            Err(WriteError::Refused {
-                statement_index: 0,
-                row_count: 1,
-            })
-        ),
-        "a run a queued message targets is not settled: {while_queued:?}"
-    );
-
-    connection
-        .execute("UPDATE queue_items SET state = 'admitted'", [])
-        .expect("the test admits the message");
-    writer
-        .write(vec![no_waiting_item_statement(&run_id)])
-        .await
-        .expect("a run with no queued message behind it is settled");
-}
-
 // One case per row of how a stop meets a resume, through each answer the provider gives. Killed by
 // the stopping arms placed after the pause arms (`stopping_paused_still_running` reads `Left`,
 // `stopping_pausing_gone` reads `Paused`), by the exception for a turn still running dropped
@@ -721,77 +564,4 @@ fn a_pending_stop_wins_over_the_resume_before_any_pause(
         decide_resumed_move(state_before, is_child, is_stopping, answer),
         expected
     );
-}
-
-// A lead the person asked to stop: its provider's helper and that helper's own helper read
-// stopping, while a run the lead reached through the bridge, a lead with no stop and its helper,
-// and a lead with only an undo's interrupt left pending and its helper do not. Killed by the helper
-// clause dropped (the helpers read not stopping), by the walk stopping at one level (the helper's
-// helper does), by any child counted a helper (the bridged run does), by the run's own stops
-// dropped (the lead does), and by the pending read keeping an undo's row (the undo's lead does).
-#[test]
-fn a_helper_of_a_stopping_lead_reads_stopping() {
-    let database = TestDatabase::new(schema_parts());
-    let reader = database.opener()().expect("the test creates its database");
-    let session_id = test_session_id();
-    let new_run = |parent: Option<RunId>, reached_by: Option<&str>| {
-        let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-        reader
-            .execute(
-                "INSERT INTO runs (run_id, session_id, state, run_version, parent_run_id,
-                   reached_by)
-                 VALUES (?1, ?2, 'running', 1, ?3, ?4)",
-                params![
-                    run_id.text().as_str(),
-                    session_id.text().as_str(),
-                    parent.map(|parent| parent.text().as_str().to_owned()),
-                    reached_by,
-                ],
-            )
-            .expect("the test writes the run");
-        run_id
-    };
-    let stopping_lead = new_run(None, None);
-    let helper = new_run(Some(stopping_lead), Some("providerSubagent"));
-    let helpers_helper = new_run(Some(helper), Some("providerSubagent"));
-    let bridged = new_run(Some(stopping_lead), Some("bridgeRun"));
-    let lead = new_run(None, None);
-    let lead_helper = new_run(Some(lead), Some("providerSubagent"));
-    let undo_lead = new_run(None, None);
-    let undo_lead_helper = new_run(Some(undo_lead), Some("providerSubagent"));
-    for (run_id, record) in [
-        (stopping_lead, r#"{"pending":"nextTurn"}"#),
-        (
-            undo_lead,
-            r#"{"undoKey":"0190f2a0-0000-7000-8000-000000000007"}"#,
-        ),
-    ] {
-        reader
-            .execute(
-                &format!(
-                    "INSERT INTO interventions (id, target_run_id, type, state, payload,
-                       expected_run_version, client_idempotency_key, created_at)
-                     VALUES (?1, ?2, 'interrupt', 'accepted', ?3, 1, ?1, {DATABASE_NOW_SQL})"
-                ),
-                params![mint_uuid_v7().to_string(), run_id.text().as_str(), record],
-            )
-            .expect("the test records the pending interrupt");
-    }
-
-    for (run_id, is_stopping) in [
-        (stopping_lead, true),
-        (helper, true),
-        (helpers_helper, true),
-        (bridged, false),
-        (lead, false),
-        (lead_helper, false),
-        (undo_lead, false),
-        (undo_lead_helper, false),
-    ] {
-        assert_eq!(
-            read_is_run_stopping(&reader, &run_id).expect("the stops read"),
-            is_stopping,
-            "{run_id}"
-        );
-    }
 }

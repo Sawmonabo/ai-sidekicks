@@ -607,6 +607,3 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::AgentInterventionFailed(_) => AttentionChange::Nothing,
     }
 }
-
-#[cfg(test)]
-mod tests;

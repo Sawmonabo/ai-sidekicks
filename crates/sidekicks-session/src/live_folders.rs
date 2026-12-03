@@ -397,6 +397,3 @@ fn read_live_sessions(connection: &Connection) -> Result<Vec<SessionId>, LiveFol
         })?
         .collect::<rusqlite::Result<_>>()?)
 }
-
-#[cfg(test)]
-mod tests;

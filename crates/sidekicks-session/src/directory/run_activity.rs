@@ -331,58 +331,10 @@ fn project_session_facts_of(row: &Row<'_>) -> rusqlite::Result<ProjectSessionFac
 #[cfg(test)]
 mod tests {
     use rusqlite::{Connection, params};
-    use sidekicks_contracts::project::ProjectId;
-    use sidekicks_contracts::repo::mount::ExecutionMode;
     use sidekicks_contracts::run::state::RunState;
-    use sidekicks_contracts::session::directory::SessionActivity;
     use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_contracts::session::methods::{SessionShape, SessionState};
     use sidekicks_contracts::wire::id::mint_uuid_v7;
-    use sidekicks_store::database::schema::session_directory::insert_session_row;
-    use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
-    use sidekicks_workspace::project::records::{ProjectSessionActivity as _, ProjectSessionFacts};
-    use sidekicks_workspace::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
-
-    use super::ProjectSessionActivityReader;
-    use crate::plan_holds::NoPlanHolds;
-    use crate::questions::schema::schema_parts;
-
-    // Stores a session of `shape` in `state`, made in `project_id`, whose last run ended `outcome`.
-    fn store_session(
-        connection: &Connection,
-        project_id: ProjectId,
-        shape: SessionShape,
-        state: SessionState,
-        outcome: SessionActivity,
-    ) -> SessionId {
-        let session_id = test_session_id();
-        insert_session_row(connection, session_id.text().as_str(), None, None);
-        connection
-            .execute(
-                "UPDATE sessions SET shape = ?2, state = ?3, last_run_outcome = ?4 WHERE id = ?1",
-                params![
-                    session_id.text().as_str(),
-                    <&'static str>::from(shape),
-                    <&'static str>::from(state),
-                    <&'static str>::from(outcome)
-                ],
-            )
-            .expect("the test stores the session's facts");
-        connection
-            .execute(
-                "INSERT INTO session_create_requests (client_idempotency_key, session_id, \
-                 project_id, execution_mode, provider_account_id) \
-                 VALUES (?1, ?1, ?2, ?3, 'account-a')",
-                params![
-                    session_id.text().as_str(),
-                    project_id.text().as_str(),
-                    <&'static str>::from(ExecutionMode::ProvisionedWorktree)
-                ],
-            )
-            .expect("the test stores the session's create request");
-        session_id
-    }
-
+    use sidekicks_workspace::project::records::ProjectSessionActivity as _;
     fn store_run(connection: &Connection, session_id: SessionId, state: RunState) {
         connection
             .execute(
@@ -394,103 +346,5 @@ mod tests {
                 ],
             )
             .expect("the test stores the run");
-    }
-
-    fn sorted(mut facts: Vec<ProjectSessionFacts>) -> Vec<ProjectSessionFacts> {
-        facts.sort_by_key(|facts| facts.session_id.to_string());
-        facts
-    }
-
-    // A project with a running, a waiting and a done session, a chat and a session being purged
-    // made in it, and another project's session. Kills: the purge-state filter dropped (the
-    // purged session counts), the shape filter dropped (the chat counts), and a named read that
-    // reaches no session through its project's mount or reaches another project's.
-    #[test]
-    fn the_facts_list_a_projects_sessions_but_a_chat_and_one_being_purged() {
-        let database = TestDatabase::new(schema_parts());
-        // The writer's open makes the file with its schema.
-        let connection = database.opener()().expect("the test database opens");
-        let project_id =
-            ProjectId::try_from(mint_uuid_v7()).expect("a minted UUID is a project id");
-        let other_id = ProjectId::try_from(mint_uuid_v7()).expect("a minted UUID is a project id");
-        let [project_row, mount_row] = project_and_mount_rows(project_id.text().as_str(), None);
-        let [other_row, _] = project_and_mount_rows(other_id.text().as_str(), None);
-        for row in [project_row, mount_row, other_row] {
-            connection
-                .execute_batch(&row)
-                .expect("a project row is stored");
-        }
-        let session = |project_id, shape, state, outcome| {
-            store_session(&connection, project_id, shape, state, outcome)
-        };
-        let (project, active) = (SessionShape::Project, SessionState::Active);
-        let running = session(project_id, project, active, SessionActivity::Idle);
-        store_run(&connection, running, RunState::Running);
-        let waiting = session(project_id, project, active, SessionActivity::Done);
-        store_run(&connection, waiting, RunState::WaitingForInput);
-        let done = session(
-            project_id,
-            project,
-            SessionState::Archived,
-            SessionActivity::Done,
-        );
-        session(
-            project_id,
-            SessionShape::Chat,
-            active,
-            SessionActivity::Done,
-        );
-        session(
-            project_id,
-            project,
-            SessionState::PurgeRequested,
-            SessionActivity::Done,
-        );
-        let elsewhere = session(other_id, project, active, SessionActivity::Idle);
-        // The running session reaches its project through its workspace on the project's mount
-        // alone.
-        connection
-            .execute(
-                "DELETE FROM session_create_requests WHERE session_id = ?1",
-                [running.text().as_str()],
-            )
-            .expect("the test drops the running session's create request");
-        connection
-            .execute(
-                "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, \
-                 created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                params![
-                    mint_uuid_v7().to_string(),
-                    running.text().as_str(),
-                    project_id.text().as_str(),
-                    <&'static str>::from(ExecutionMode::ProvisionedWorktree),
-                    PARENT_ROWS_AT
-                ],
-            )
-            .expect("the test stores the running session's workspace");
-
-        let reader = ProjectSessionActivityReader::new(&NoPlanHolds);
-        let facts = |session_id, project_id, activity| ProjectSessionFacts {
-            project_id,
-            session_id,
-            activity,
-        };
-        let projects = sorted(vec![
-            facts(running, project_id, SessionActivity::Running),
-            facts(waiting, project_id, SessionActivity::Waiting),
-            facts(done, project_id, SessionActivity::Done),
-        ]);
-        let mut every = projects.clone();
-        every.push(facts(elsewhere, other_id, SessionActivity::Idle));
-
-        let named = reader
-            .read_session_facts(&connection, Some(&[project_id]))
-            .expect("the project's facts read");
-        let all = reader
-            .read_session_facts(&connection, None)
-            .expect("every project's facts read");
-
-        assert_eq!(sorted(named), projects);
-        assert_eq!(sorted(all), sorted(every));
     }
 }

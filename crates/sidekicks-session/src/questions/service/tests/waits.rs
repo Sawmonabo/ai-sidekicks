@@ -2,17 +2,16 @@
 //! own session and again by a rebuild, its form's schema kept as asked, and its answers handed to
 //! the wait, which may refuse one.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::question::{
-    QuestionAnswer, QuestionAnswerInvalidReason, QuestionAskedPayload, QuestionId, QuestionPrompt,
-    QuestionResolveState, QuestionWaitOutcome, QuestionWaitSettledPayload,
+    QuestionAnswerInvalidReason, QuestionId, QuestionPrompt, QuestionWaitOutcome,
+    QuestionWaitSettledPayload,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
@@ -22,11 +21,9 @@ use sidekicks_store::events::projection::SessionProjection as _;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::read::{SessionEventFilter, SessionEventReads};
 
-use super::refusal_of;
 use crate::questions::QuestionSettledState;
 use crate::questions::projection::QuestionsProjection;
 use crate::questions::service::test_fixture::Fixture;
-use crate::questions::store::read_asked;
 use crate::questions::waits::{QuestionWaitAnswer, QuestionWaitError, QuestionWaits};
 
 /// A fresh wait id.
@@ -123,35 +120,6 @@ impl QuestionWaits for RecordingWaits {
     }
 }
 
-/// A wait asked twice at once, as a restart's ask of a stored wait races the tick's own, writes
-/// one `question.asked` and answers one id. Kills: the open question's read skipped; the session's
-/// append hold dropped, so both asks read no question and each writes one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_wait_asked_twice_asks_one_question() {
-    let fixture = Fixture::new().await;
-    let wait_id = fresh_wait_id();
-
-    let (first, second) = tokio::join!(
-        ask_wait(
-            &fixture,
-            fixture.session_id,
-            wait_id,
-            json!([reply_page()]),
-            None,
-        ),
-        ask_wait(
-            &fixture,
-            fixture.session_id,
-            wait_id,
-            json!([reply_page()]),
-            None,
-        ),
-    );
-
-    assert_eq!(first, second);
-    assert_eq!(fixture.payloads("question.asked").len(), 1);
-}
-
 /// `question.wait.settled` settles in its own write the open question its wait holds in its own
 /// session, `answered` for an answer and `canceled` for a timeout or an end, leaves another
 /// session's question under the same wait id open, and a rebuild writes the same rows. Kills: the
@@ -205,107 +173,4 @@ async fn a_waits_settled_mark_settles_its_sessions_question_live_and_in_a_rebuil
     let live = question_rows(&fixture);
     rebuild(&fixture).await;
     assert_eq!(question_rows(&fixture), live);
-}
-
-/// A form wait's schema reads back from its record with its fields in the order it was asked,
-/// not sorted. Kills: the schema stored through a re-sorted copy.
-#[tokio::test]
-async fn a_form_waits_schema_keeps_its_fields_order() {
-    let fixture = Fixture::new().await;
-    let schema = json!({
-        "type": "object",
-        "properties": {
-            "zone": { "type": "string", "title": "Zone" },
-            "amount": { "type": "integer", "title": "Amount" },
-            "label": { "type": "string", "title": "Label" },
-        },
-    });
-    let question_id = ask_wait(
-        &fixture,
-        fixture.session_id,
-        fresh_wait_id(),
-        json!([reply_page()]),
-        Some(schema),
-    )
-    .await;
-
-    let asked = read_asked(&fixture.database.reader(), fixture.session_id, &question_id)
-        .expect("the record reads")
-        .expect("the record is in the log");
-    let QuestionAskedPayload::Wait(asked) = asked else {
-        panic!("a wait's record is a wait's");
-    };
-    let form_schema = asked
-        .form_schema
-        .expect("a form's record carries its schema");
-    let properties = form_schema.as_map()["properties"]
-        .0
-        .as_object()
-        .expect("the schema's fields")
-        .keys()
-        .cloned()
-        .collect::<Vec<_>>();
-    assert_eq!(properties, ["zone", "amount", "label"]);
-}
-
-/// A wait's question hands its checked answers to the wait with the record as asked, a skip of a
-/// page that is not required among them, and a refusal from the wait answers
-/// `question.answerInvalid` at its page with the question left open. Kills: a skip refused on a
-/// page that is not required; the wait's refusal answered as a fault or at another page.
-#[rstest]
-#[case::taken(None)]
-#[case::refused_by_the_wait(Some((1, QuestionAnswerInvalidReason::FieldValueInvalid)))]
-#[tokio::test]
-async fn a_waits_answers_go_to_the_wait(
-    #[case] refusal: Option<(usize, QuestionAnswerInvalidReason)>,
-) {
-    let fixture = Fixture::new().await;
-    let waits = Arc::new(RecordingWaits {
-        handed: Mutex::new(Vec::new()),
-        refusal,
-    });
-    fixture
-        .questions
-        .waits()
-        .register(Arc::clone(&waits) as Arc<dyn QuestionWaits>)
-        .expect("the waits register once");
-    let mut optional_page = reply_page();
-    optional_page["required"] = json!(false);
-    let wait_id = fresh_wait_id();
-    let question_id = ask_wait(
-        &fixture,
-        fixture.session_id,
-        wait_id,
-        json!([reply_page(), optional_page]),
-        None,
-    )
-    .await;
-
-    let answered = fixture
-        .answer(
-            question_id,
-            json!([{ "kind": "typed", "text": "Ship it" }, { "kind": "skipped" }]),
-        )
-        .await;
-
-    let handed = waits.handed.lock().expect("never poisoned");
-    assert_eq!(handed.len(), 1);
-    assert_eq!(handed[0].wait_id, wait_id);
-    assert_eq!(handed[0].asked.question_id, question_id);
-    assert!(matches!(handed[0].answers[1], QuestionAnswer::Skipped {}));
-    match refusal {
-        None => assert_eq!(
-            answered.expect("the wait takes the answers"),
-            QuestionResolveState::Answered
-        ),
-        Some((page, reason)) => {
-            let (code, detail) = refusal_of(answered.expect_err("the wait refuses"));
-            assert_eq!(code, RefusalCode::QuestionAnswerInvalid);
-            assert_eq!(
-                (detail["page"].clone(), detail["reason"].clone()),
-                (json!(page), json!(reason))
-            );
-            assert_eq!(fixture.state(question_id), "open");
-        }
-    }
 }

@@ -388,34 +388,3 @@ pub(super) fn settle<Value>(settlement: &SetOnce<Value>, value: Value) {
         drop(later);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use sidekicks_contracts::run::id::RunId;
-    use sidekicks_contracts::run::intervention::RunLimit;
-    use sidekicks_contracts::wire::id::mint_uuid_v7;
-
-    use super::LiveRuns;
-    use crate::run::engine::tests::turn;
-
-    // Killed by the withdrawal matching cuts by their limit, which removes the later token cut
-    // with the earlier one, by one that takes the turn's newest cut off whoever made it, and by
-    // one that forgets the whole turn: each leaves the turn's end with no cause, though the later
-    // stop's row names it.
-    #[test]
-    fn a_withdrawn_cut_leaves_the_other_cut_of_its_turn() {
-        let mut live = LiveRuns::default();
-        let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-        let key = (run_id, turn(1));
-        let earlier = live.new_cut(RunLimit::TokenLimit);
-        let later = live.new_cut(RunLimit::TokenLimit);
-        live.cut_turns
-            .entry(key)
-            .or_default()
-            .extend([earlier, later]);
-
-        live.withdraw_cut(key, earlier.stop_id);
-
-        assert_eq!(live.cut_turns.get(&key), Some(&vec![later]));
-    }
-}

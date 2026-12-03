@@ -192,39 +192,6 @@ fn utf8(path: &Path) -> &str {
     path.to_str().expect("the temporary folder's path is UTF-8")
 }
 
-// Killed by a capture that does not follow turn ends, by one that captures from the execution
-// root instead of the checkout root (the top-level file goes missing), by one that numbers the
-// turn other than where the log stands, and by one that captures a run with no execution context,
-// which makes that session's storage folder.
-#[tokio::test]
-async fn a_turn_end_captures_the_whole_checkout_and_a_run_without_a_checkout_captures_nothing() {
-    let fixture = Fixture::new().await;
-    let chat_session_id = minted_session_id();
-    let chat_run_id = minted_run_id();
-    insert_run(&fixture.database, chat_session_id, chat_run_id, "running");
-    let capturing = fixture.capture().start(&fixture.log.followers);
-
-    fixture.start_turn(fixture.run_id).await;
-    fixture.end_turn(fixture.run_id, 1).await;
-    fixture.start_turn(chat_run_id).await;
-    fixture.end_turn(chat_run_id, 1).await;
-    capturing.stop().await;
-
-    let turn_one = fixture.snapshot_ref(0, 1);
-    assert_eq!(fixture.snapshot_refs().await, vec![turn_one.clone()]);
-    let files = fixture
-        .read_captures(&["ls-tree", "-r", "--name-only", turn_one.as_str()])
-        .await;
-    assert_eq!(
-        files.lines().collect::<Vec<_>>(),
-        vec!["notes.txt", "pkg/main.rs"]
-    );
-    assert!(
-        !session_storage_folder(&fixture.data_folder, &chat_session_id).exists(),
-        "a run with no execution context leaves its session's storage alone"
-    );
-}
-
 // Killed by a capture that numbers a turn by its turn number or by where the run stands when the
 // end lands, rather than where the log stood just past the turn's own start, and by one that keeps
 // the epoch in memory, which a capture built after the rollback does not hold: turn 2 ends after

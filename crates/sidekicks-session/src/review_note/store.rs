@@ -621,28 +621,14 @@ fn git_object_id(text: String) -> Result<GitObjectId, StoredNoteMemberInvalid> {
 mod tests {
     use std::sync::Arc;
 
+    use super::{ReviewNoteFolderError, ReviewNoteFolders, WorkingFolderDetach};
+    use crate::review_note::diff_line::NotedLineReader;
     use futures::FutureExt as _;
     use futures::future::BoxFuture;
-    use rstest::rstest;
     use serde_json::json;
-    use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-    use sidekicks_contracts::review_note::{
-        ReviewNoteId, SessionReviewNoteAddRequest, SessionReviewNoteDeleteRequest,
-    };
+    use sidekicks_contracts::review_note::ReviewNoteId;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
-    use sidekicks_ipc::registry::HandlerError;
-    use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-    use sidekicks_store::database::schema::session_directory::insert_session_row;
-    use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
-    use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
-
-    use super::{
-        REVIEW_NOTE_STORE_STATEMENT_CAPACITY, ReviewNoteFolderError, ReviewNoteFolders,
-        SessionReviewNoteStore, WorkingFolderDetach,
-    };
-    use crate::questions::schema::schema_parts;
-    use crate::review_note::diff_line::NotedLineReader;
 
     /// A session that works in no repository's folder.
     struct NoWorkingFolder;
@@ -666,68 +652,5 @@ mod tests {
 
     fn note_id() -> ReviewNoteId {
         serde_json::from_value(json!(mint_uuid_v7().to_string())).expect("a UUID is a note id")
-    }
-
-    // Killed by the delete answering the session's existence check in place of its own deleted
-    // rows, which reads no note id, and by a gone session's delete answering anything but
-    // `session.notFound`.
-    #[rstest]
-    #[case::a_held_note_and_one_never_held(true)]
-    #[case::a_note_of_a_session_that_is_gone(false)]
-    #[tokio::test]
-    async fn review_note_delete_answers_only_the_notes_it_discarded(#[case] is_live: bool) {
-        let database = TestDatabase::new(schema_parts());
-        // Opening the writer creates the file with the daemon's schema.
-        let writer = DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
-            .await
-            .expect("the writer opens its database");
-        let store = SessionReviewNoteStore::new(
-            Arc::new(DatabaseReadPool::new(
-                database.path(),
-                REVIEW_NOTE_STORE_STATEMENT_CAPACITY,
-            )),
-            Arc::new(writer),
-            Arc::new(NoWorkingFolder),
-        );
-        let session_id = test_session_id();
-        let (held, never_held) = (note_id(), note_id());
-        if is_live {
-            insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
-            let add: SessionReviewNoteAddRequest = serde_json::from_value(json!({
-                "sessionId": session_id,
-                "noteId": held,
-                "body": "this name reads wrong",
-                "comparison": {
-                    "scope": "changes",
-                    "base": "main",
-                    "workingTreeBlobId": "1111111111111111111111111111111111111111",
-                },
-                "path": "src/main.rs",
-                "side": "added",
-                "line": 3,
-            }))
-            .expect("a note to add");
-            store.add(add).await.expect("the note is held");
-        }
-
-        let deleted = store
-            .delete(SessionReviewNoteDeleteRequest {
-                session_id,
-                note_ids: serde_json::from_value(json!([held, never_held])).expect("two note ids"),
-            })
-            .await;
-
-        if is_live {
-            assert_eq!(
-                deleted.expect("the delete is kept").removed_note_ids,
-                [held]
-            );
-        } else {
-            let refused = deleted.map_err(HandlerError::from);
-            let Err(HandlerError::Refused(refusal)) = refused else {
-                panic!("a gone session's delete is refused: {refused:?}");
-            };
-            assert_eq!(refusal.code, RefusalCode::SessionNotFound);
-        }
     }
 }

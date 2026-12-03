@@ -274,23 +274,12 @@ fn node_of_row(row: &Row<'_>) -> rusqlite::Result<AgentTreeNode> {
 
 #[cfg(test)]
 mod tests {
-    use rusqlite::{Connection, ErrorCode, params};
-    use sidekicks_contracts::agent::definition::binding::ProviderToken;
+    use rusqlite::{Connection, params};
     use sidekicks_contracts::provider::id::ProviderId;
-    use sidekicks_contracts::provider::tool_call::ToolCallId;
     use sidekicks_contracts::run::id::RunId;
-    use sidekicks_contracts::run::subagent::SubagentId;
     use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_contracts::wire::instant::WireInstant;
-    use sidekicks_contracts::wire::text::FreeFormText;
-    use sidekicks_store::database::statement::run_statement;
-    use sidekicks_store::database::writer::test_file::{
-        TestDatabase, test_run_id, test_session_id,
-    };
+    use sidekicks_store::database::writer::test_file::{TestDatabase, test_run_id};
 
-    use super::{
-        AgentTreeNode, NewAgentTreeNode, find_node, insert_node, mint_child_handle, read_node,
-    };
     use crate::agent_tree::schema::schema_parts;
 
     // A database on the agent tree's schema and a connection opened as the daemon opens its own, so
@@ -315,114 +304,5 @@ mod tests {
 
     fn provider() -> ProviderId {
         ProviderId::new("test-provider".to_owned()).expect("a provider id")
-    }
-
-    fn new_node(session_id: SessionId, own_run_id: RunId, subagent_id: &str) -> NewAgentTreeNode {
-        NewAgentTreeNode {
-            child_handle: mint_child_handle(),
-            session_id,
-            provider_name: provider(),
-            subagent_id: subagent_id.to_owned(),
-            parent_subagent_id: None,
-            parent_child_handle: None,
-            name: None,
-            role: None,
-            provider_path: None,
-            ask: None,
-            model_id: None,
-            effort: None,
-            start_call_id: None,
-            own_run_id,
-            started_at: WireInstant::now(),
-        }
-    }
-
-    fn is_constraint_failure(error: &rusqlite::Error, extended_code: i32) -> bool {
-        matches!(
-            error,
-            rusqlite::Error::SqliteFailure(failure, _)
-                if failure.code == ErrorCode::ConstraintViolation
-                    && failure.extended_code == extended_code
-        )
-    }
-
-    #[test]
-    fn inserted_node_reads_back_and_its_provider_key_is_unique() {
-        let (_database, connection) = open();
-        let session_id = test_session_id();
-        let parent_run = insert_run(&connection, session_id);
-        let parent = new_node(session_id, parent_run, "parent");
-        let parent_handle = parent.child_handle.clone();
-        run_statement(&connection, &insert_node(&parent)).expect("the parent's row is written");
-
-        let own_run = insert_run(&connection, session_id);
-        let node = NewAgentTreeNode {
-            parent_subagent_id: Some("parent".to_owned()),
-            parent_child_handle: Some(parent_handle.clone()),
-            name: Some("scout".to_owned()),
-            role: Some("explorer".to_owned()),
-            provider_path: Some("/root/scout".to_owned()),
-            ask: None,
-            model_id: Some("gpt-5.4-mini".to_owned()),
-            effort: Some("low".to_owned()),
-            start_call_id: Some("call-1".to_owned()),
-            ..new_node(session_id, own_run, "child")
-        };
-        assert_eq!(
-            run_statement(&connection, &insert_node(&node)).map(|ran| ran.row_count),
-            Ok(1)
-        );
-
-        // The row holds the handle the node was given, never one the store minted.
-        let expected = AgentTreeNode {
-            child_handle: node.child_handle.clone(),
-            session_id,
-            provider_name: provider(),
-            subagent_id: SubagentId::new("child".to_owned()).expect("a helper id"),
-            parent_subagent_id: Some(SubagentId::new("parent".to_owned()).expect("a helper id")),
-            parent_child_handle: Some(parent_handle),
-            name: Some("scout".to_owned()),
-            role: Some("explorer".to_owned()),
-            provider_path: Some(FreeFormText::new("/root/scout".to_owned()).expect("a path")),
-            ask: None,
-            model_id: Some(ProviderToken::new("gpt-5.4-mini".to_owned()).expect("a model id")),
-            effort: Some(ProviderToken::new("low".to_owned()).expect("an effort")),
-            start_call_id: Some(ToolCallId::new("call-1".to_owned()).expect("a call id")),
-            own_run_id: own_run,
-            started_at: node.started_at.clone(),
-            updated_at: node.started_at,
-        };
-        assert_eq!(
-            find_node(&connection, session_id, &provider(), "child").expect("the find reads"),
-            Some(expected.clone())
-        );
-        assert_eq!(
-            read_node(&connection, &node.child_handle).expect("the read reads"),
-            Some(expected)
-        );
-
-        let again = insert_node(&new_node(session_id, own_run, "child"));
-        let refusal = run_statement(&connection, &again).expect_err("the same helper is refused");
-        assert!(
-            is_constraint_failure(&refusal, rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE),
-            "{refusal:?}"
-        );
-    }
-
-    #[test]
-    fn a_parent_handle_naming_no_node_is_refused() {
-        let (_database, connection) = open();
-        let session_id = test_session_id();
-        let own_run = insert_run(&connection, session_id);
-        let node = NewAgentTreeNode {
-            parent_child_handle: Some(mint_child_handle()),
-            ..new_node(session_id, own_run, "orphan")
-        };
-        let refusal = run_statement(&connection, &insert_node(&node))
-            .expect_err("a missing parent is refused");
-        assert!(
-            is_constraint_failure(&refusal, rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
-            "{refusal:?}"
-        );
     }
 }

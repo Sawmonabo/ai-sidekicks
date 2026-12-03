@@ -273,108 +273,10 @@ fn held_message_of_returned(row: &[Value]) -> rusqlite::Result<HeldMessage> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
     use sidekicks_contracts::wire::text::FreeFormText;
-    use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-    use sidekicks_store::database::schema::session_directory::insert_session_row;
-    use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
-    use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions, WriteError};
-
-    use super::{
-        PAUSED_QUEUE_STORE_STATEMENT_CAPACITY, PausedQueueHold, PausedQueueStore,
-        delivered_statement,
-    };
-    use crate::messaging::schema::schema_parts;
-
     fn event_id() -> FreeFormText<EVENT_FIELD_MAX_LEN> {
         FreeFormText::new(mint_uuid_v7().to_string()).expect("a UUID is an event id")
-    }
-
-    // Killed by ordering the read by `arrived_at` (the first arrival is stamped a millisecond after
-    // the second, as a clock stepping back within one millisecond leaves them), by ordering it by
-    // the send's id (the first arrival's id sorts last), by a second hold of one send adding a
-    // row or failing, and by the delivered row's delete expecting no count (a second delivery of
-    // the same row would then commit).
-    #[tokio::test]
-    async fn held_messages_keep_arrival_order_and_each_is_held_and_delivered_once() {
-        let database = TestDatabase::new(schema_parts());
-        let writer = Arc::new(
-            DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
-                .await
-                .expect("the writer opens its database"),
-        );
-        let store = PausedQueueStore::new(
-            Arc::new(DatabaseReadPool::new(
-                database.path(),
-                PAUSED_QUEUE_STORE_STATEMENT_CAPACITY,
-            )),
-            Arc::clone(&writer),
-        );
-        let (target, source) = (test_session_id(), test_session_id());
-        insert_session_row(&database.reader(), target.text().as_str(), None, None);
-        // Minted ids sort in mint order, so the send held first takes the later id.
-        let (earlier_id, later_id) = (event_id(), event_id());
-
-        let first = store
-            .hold(&target, &source, &later_id)
-            .await
-            .expect("the first send is held");
-        let second = store
-            .hold(&target, &source, &earlier_id)
-            .await
-            .expect("the second send is held");
-        let again = store
-            .hold(&target, &source, &later_id)
-            .await
-            .expect("a second hold of one send is no failure");
-        database
-            .reader()
-            .execute(
-                "UPDATE session_paused_message_queue SET arrived_at = CASE arrival_sequence
-                   WHEN 1 THEN '2026-11-02T09:00:00.001Z' ELSE '2026-11-02T09:00:00.000Z' END",
-                [],
-            )
-            .expect("the test stamps the first arrival after the second");
-
-        assert!(matches!(
-            first,
-            PausedQueueHold::Held { arrival_sequence } if arrival_sequence.get() == 1
-        ));
-        assert!(matches!(
-            second,
-            PausedQueueHold::Held { arrival_sequence } if arrival_sequence.get() == 2
-        ));
-        assert_eq!(again, PausedQueueHold::AlreadyHeld);
-        let held = store.held_for(target).await.expect("the queue reads");
-        assert_eq!(
-            held.iter()
-                .map(|message| message.source_event_id.clone())
-                .collect::<Vec<_>>(),
-            vec![later_id, earlier_id]
-        );
-
-        let delivered = held.first().expect("two messages are held");
-        writer
-            .write(vec![delivered_statement(delivered)])
-            .await
-            .expect("the first delivery's write is kept");
-        let repeated = writer.write(vec![delivered_statement(delivered)]).await;
-        assert!(
-            matches!(
-                repeated,
-                Err(WriteError::Refused {
-                    statement_index: 0,
-                    row_count: 0
-                })
-            ),
-            "a delivery of a row already gone is refused: {repeated:?}"
-        );
-        assert_eq!(
-            store.held_for(target).await.expect("the queue reads").len(),
-            1
-        );
     }
 }

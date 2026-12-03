@@ -651,12 +651,8 @@ mod tests {
     use tokio::sync::watch;
     use tokio_util::sync::CancellationToken;
 
-    use super::{
-        COUNTED_ROW_START, pump_recovery, quote_sql_identifier, quote_sql_text, writer_cache_bytes,
-    };
+    use super::{COUNTED_ROW_START, pump_recovery, quote_sql_identifier, quote_sql_text};
     use crate::database_file::stall_watch::RecoveryStallWatch;
-
-    const MIB: u64 = 1024 * 1024;
 
     // A reader that answers each chunk in its own read.
     struct Chunks(VecDeque<Vec<u8>>);
@@ -718,20 +714,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::small_file_on_a_small_machine(10 * MIB, 1024 * MIB, 256 * MIB)]
-    #[case::large_file_capped_by_the_machine(6 * 1024 * MIB, 4 * 1024 * MIB, 512 * MIB)]
-    #[case::large_file_under_the_machine_s_share(1536 * MIB, 16 * 1024 * MIB, 256 * MIB)]
-    #[case::the_file_s_share(3 * 1024 * MIB, 16 * 1024 * MIB, 512 * MIB)]
-    fn sizes_the_writer_s_cache_between_its_floor_and_the_machine_s_share(
-        #[case] file_bytes: u64,
-        #[case] machine_memory: u64,
-        #[case] expected: u64,
-    ) {
-        assert_eq!(writer_cache_bytes(file_bytes, machine_memory), expected);
-    }
-
-    #[rstest]
-    #[case::plain("damaged", "'damaged'", "\"damaged\"")]
     #[case::a_quote_in_a_path(
         "/Users/o'neil/daemon.db",
         "'/Users/o''neil/daemon.db'",

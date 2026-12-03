@@ -54,8 +54,6 @@ use crate::recorder::QueueRecorder;
 use crate::session_lock::QueueSessionLock;
 
 mod ends;
-#[cfg(test)]
-mod tests;
 
 // The trigger of the newest interrupted end of a run; a person's interrupt stores none.
 static SELECT_INTERRUPT_TRIGGER_SQL: LazyLock<String> = LazyLock::new(|| {

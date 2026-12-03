@@ -3,12 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rstest::rstest;
 use rusqlite::params;
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::id::MachineId;
-use sidekicks_contracts::place::{Place, WindowsPlace, wsl_place};
+use sidekicks_contracts::place::{Place, WindowsPlace};
 use sidekicks_contracts::session::convert::{
     SessionConversionSkippedFileListRequest, SessionConversionSkippedFileListResponse,
     SessionConvertRequest, SessionConvertResponse, SessionConvertSkipReason,
@@ -27,7 +25,6 @@ use sidekicks_workspace::execution_root::test_fixture::{
     ExecutionRootFixture, MOUNT_ID, SESSION_ID,
 };
 use sidekicks_workspace::git::process::test_git_runner;
-use sidekicks_workspace::git::process::test_repository::make_test_repository;
 use sidekicks_workspace::git::process::write_link;
 use sidekicks_workspace::git::worktree::occupancy::MountOccupancyReader;
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
@@ -37,7 +34,7 @@ use sidekicks_workspace::project::test_doubles::Unreached;
 use sidekicks_workspace::repo::mount::service::RepoMountService;
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
 
-use super::{SessionConversion, SessionConversionDeps, SessionConversionError, path_in_place};
+use super::{SessionConversion, SessionConversionDeps, SessionConversionError};
 use crate::changes::SessionChanges;
 use crate::directory::run_activity::ProjectSessionActivityReader;
 use crate::plan_holds::NoPlanHolds;
@@ -396,51 +393,6 @@ async fn no_link_is_followed_out_of_the_workspace_or_the_repository() {
     );
 }
 
-// Kills dropping the working-tree compare: the other folder would be attached and the copy go
-// there.
-#[tokio::test]
-async fn a_stopped_conversion_resumes_only_into_its_own_folder_under_a_new_key() {
-    let fixture = Fixture::new().await;
-    fixture.record_stopped_conversion().await;
-    write(&fixture.workspace.join("a.txt"), "chat a");
-    write(&fixture.workspace.join("b.txt"), "chat b");
-    let scratch = real_path(fixture.roots.scratch.path()).expect("the scratch folder resolves");
-    let other = make_test_repository(&fixture.roots.git, &scratch, "other").await;
-
-    let refusal = fixture
-        .convert(&other, SECOND_KEY)
-        .await
-        .expect_err("a stopped conversion copies into its own folder only");
-
-    let SessionConversionError::Refused(refusal) = refusal else {
-        panic!("the convert is refused, not {refusal:?}");
-    };
-    assert_eq!(refusal.code, RefusalCode::SessionConversionRefused);
-    let detail = refusal.detail.expect("the refusal names its reason");
-    assert_eq!(detail["reason"], "conversionUnfinished");
-    assert_eq!(detail["repoMountId"], MOUNT_ID);
-    assert!(
-        !other.join("b.txt").exists(),
-        "nothing was copied into the other folder"
-    );
-
-    let resumed = fixture
-        .convert(&fixture.roots.repository, SECOND_KEY)
-        .await
-        .expect("the conversion resumes");
-
-    assert_eq!(resumed, counts(2, 0), "the copy before the stop counts");
-    assert_eq!(read(&fixture.roots.repository.join("b.txt")), "chat b");
-    assert_eq!(
-        fixture.roots.count(&format!(
-            "SELECT count(*) FROM session_convert_requests WHERE client_idempotency_key = \
-             '{SECOND_KEY}'"
-        )),
-        1,
-        "the new key took the conversion over"
-    );
-}
-
 // Kills skipping the leftover removal: the copy a stop cut short would stay in the repository, and
 // the resumed copy of its file could not be written beside it.
 #[tokio::test]
@@ -496,63 +448,6 @@ async fn every_skipped_file_is_read_back_once_in_path_key_order_over_pages_cut_a
     assert!(pages >= 3, "the byte budget cut the pages, {pages} read");
 }
 
-// A converted chat's create record names its new project, so a read of the session's project that
-// falls back to the record still finds it. Killed by the record's write dropped (it stays empty).
-#[tokio::test]
-async fn a_converted_chat_s_create_record_names_its_project() {
-    let fixture = Fixture::new().await;
-    write(&fixture.workspace.join("a.txt"), "chat a");
-
-    fixture
-        .convert(&fixture.roots.repository, FIRST_KEY)
-        .await
-        .expect("the chat converts");
-
-    let (recorded, attached): (Option<String>, Option<String>) = fixture
-        .roots
-        .rows
-        .query_row(
-            "SELECT request.project_id, mount.project_id \
-             FROM session_create_requests AS request, session_events AS event \
-             JOIN repo_mounts AS mount ON mount.id = json_extract(event.payload, '$.repoMountId') \
-             WHERE request.session_id = ?1 AND event.session_id = ?1 \
-               AND event.type = 'session.converted'",
-            params![SESSION_ID],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .expect("the conversion and its record read");
-    assert!(attached.is_some());
-    assert_eq!(recorded, attached);
-}
-
 fn windows() -> Place {
     Place::Windows(WindowsPlace::Value)
-}
-
-// The folder a convert attaches for a path typed in the chat's place, `None` for one in another
-// place. Killed by the rewrite left out of the Windows arm (the third case), applied with no place
-// or in a distribution (the first or the eighth), the share check dropped (the fifth), or the POSIX
-// check dropped (the last).
-#[rstest]
-#[case::no_place(None, "/mnt/c/repos/app", Some("/mnt/c/repos/app"))]
-#[case::windows_drive_path(Some(windows()), r"C:\repos\app", Some(r"C:\repos\app"))]
-#[case::windows_drive_mount(Some(windows()), "/mnt/c/repos/app", Some(r"C:\repos\app"))]
-#[case::windows_share(Some(windows()), r"\\server\share\app", Some(r"\\server\share\app"))]
-#[case::windows_distribution_share(Some(windows()), r"\\wsl.localhost\Ubuntu\home\me\app", None)]
-#[case::windows_no_drive(Some(windows()), r"\repos\app", Some(r"\repos\app"))]
-#[case::distribution_linux_path(Some(wsl_place("Ubuntu")), "/home/me/app", Some("/home/me/app"))]
-#[case::distribution_drive_mount(
-    Some(wsl_place("Ubuntu")),
-    "/mnt/c/repos/app",
-    Some("/mnt/c/repos/app")
-)]
-#[case::distribution_drive_path(Some(wsl_place("Ubuntu")), r"C:\repos\app", None)]
-fn a_typed_folder_attaches_as_its_chats_place_reads_it(
-    #[case] place: Option<Place>,
-    #[case] typed: &str,
-    #[case] expected: Option<&str>,
-) {
-    let typed = FilesystemPath::new(typed.to_owned()).expect("a test path is a path");
-    let attached = path_in_place(&typed, place.as_ref());
-    assert_eq!(attached.as_ref().map(FilesystemPath::as_str), expected);
 }

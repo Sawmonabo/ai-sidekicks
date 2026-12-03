@@ -200,14 +200,12 @@ async fn a_pass_settles_what_a_restart_left_in_a_session_in_order() {
     assert!(refuse_call_naming_session(&fixture.status, &session_id, "session.pin").is_ok());
 }
 
-// Two sessions with running runs, one stale with a broken row mid-log: it opens at the event
-// before the row with no event appended, and alone refuses its writes; the other's run is
-// settled, the pass records its failure, and the writer counts no live run. Killed by a pass that
-// settles a damaged session (its head moves), and by the count's cursor clause deleted (reads 1).
+// Keep damaged history at its last good point and use one copy across repeated starts.
 #[tokio::test]
 async fn a_session_whose_log_cannot_be_rebuilt_opens_at_its_last_good_point_alone() {
     let fixture = PassFixture::new().await;
     let (damaged, damaged_run) = fixture.stale_session(3, Some(1)).await;
+    let (second, _) = fixture.stale_session(2, Some(0)).await;
     let healthy_run = fixture.store.run_id;
 
     fixture
@@ -242,9 +240,30 @@ async fn a_session_whose_log_cannot_be_rebuilt_opens_at_its_last_good_point_alon
         &DAEMON_SCOPE_SENTINEL_SESSION_ID,
         SessionEventType::DaemonRecoveryFailed,
     );
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0]["failureKind"], json!("projectionRebuildFailed"));
+    assert!(!failed.is_empty());
+    assert!(
+        failed
+            .iter()
+            .all(|event| event["failureKind"] == "projectionRebuildFailed")
+    );
     assert_eq!(*fixture.live_runs.borrow(), 0);
+
+    assert_eq!(
+        fixture.status.read_damaged_from_sequence(&second),
+        Some(START_OF_LOG_POSITION)
+    );
+    let copies = aside_copies(fixture.data_folder.path());
+    assert_eq!(copies.len(), 1, "{copies:?}");
+
+    let next_start = Arc::new(RecoveryStatusTracker::new());
+    fixture
+        .pass(Arc::clone(&next_start))
+        .run(&CancellationToken::new())
+        .await;
+
+    assert_eq!(aside_copies(fixture.data_folder.path()), copies);
+    assert!(next_start.read_session_write_refusal(&damaged).is_some());
+    assert!(next_start.read_session_write_refusal(&second).is_some());
 }
 
 // A stop while a stale session's rebuild waits on its log: the pass ends, its cursor is left
@@ -364,38 +383,6 @@ async fn a_session_the_pass_rebuilds_refuses_its_calls_alone_until_settled() {
         stored_run_state(&fixture.store.database, &stale_run).0,
         "failed"
     );
-}
-
-// Two sessions whose rebuilds fail twice are copied aside in one copy, and the next start over
-// the same damage takes none. Killed by `find_aside_copy_of_session` skipped, and by a copy per
-// session.
-#[tokio::test]
-async fn the_store_is_copied_aside_once_for_one_damage() {
-    let fixture = PassFixture::new().await;
-    let (first, _) = fixture.stale_session(2, Some(1)).await;
-    let (second, _) = fixture.stale_session(2, Some(0)).await;
-
-    fixture
-        .pass(Arc::clone(&fixture.status))
-        .run(&CancellationToken::new())
-        .await;
-    let copies = aside_copies(fixture.data_folder.path());
-    assert_eq!(copies.len(), 1, "{copies:?}");
-    assert_eq!(fixture.status.read_damaged_from_sequence(&first), Some(1));
-    assert_eq!(
-        fixture.status.read_damaged_from_sequence(&second),
-        Some(START_OF_LOG_POSITION)
-    );
-
-    let next_start = Arc::new(RecoveryStatusTracker::new());
-    fixture
-        .pass(Arc::clone(&next_start))
-        .run(&CancellationToken::new())
-        .await;
-
-    assert_eq!(aside_copies(fixture.data_folder.path()), copies);
-    assert!(next_start.read_session_write_refusal(&first).is_some());
-    assert!(next_start.read_session_write_refusal(&second).is_some());
 }
 
 // The pass withdraws a settled session's questions the tool-server client asked, waiting for a

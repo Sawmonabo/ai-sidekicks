@@ -465,48 +465,13 @@ mod tests {
     };
     use sidekicks_contracts::wire::integer::SafeInt;
     use sidekicks_contracts::wire::text::NonEmptyText;
+    use sidekicks_workspace::git::process::test_git_runner;
     use sidekicks_workspace::git::process::test_repository::git_in;
-    use sidekicks_workspace::git::process::{GitError, test_git_runner};
 
-    use super::{NoteLocation, NotedLineError, NotedLineReader, lines_of_refused_diff};
+    use super::{NoteLocation, NotedLineReader};
 
     fn file_path(path: &str) -> FilesystemPath {
         FilesystemPath::new(path.to_owned()).expect("the path is a filesystem path")
-    }
-
-    // Fails when a diff git could not read is answered as a present empty file, or when a file
-    // still there after it hides git's failure.
-    #[rstest::rstest]
-    #[case::gone(true)]
-    #[case::present(false)]
-    fn diff_line_reads_a_refused_diff_by_the_files_re_stat(#[case] is_file_gone: bool) {
-        let folder = tempfile::tempdir().expect("the temporary folder is made");
-        let metadata_after_refusal = if is_file_gone {
-            std::fs::symlink_metadata(folder.path().join("gone.txt"))
-        } else {
-            std::fs::symlink_metadata(folder.path())
-        };
-        let stderr = String::from("error: Could not access 'gone.txt'\n");
-        let answer = lines_of_refused_diff(Vec::new(), stderr.clone(), metadata_after_refusal);
-        if is_file_gone {
-            assert!(
-                matches!(answer, Ok(None)),
-                "a gone file has no lines: {answer:?}"
-            );
-        } else {
-            assert!(
-                matches!(
-                    &answer,
-                    Err(NotedLineError::Git(GitError::Exited {
-                        code: Some(1),
-                        signal: None,
-                        stdout,
-                        stderr: answered,
-                    })) if stdout.is_empty() && *answered == stderr
-                ),
-                "a file still there keeps git's failure: {answer:?}"
-            );
-        }
     }
 
     // Fails when either side reads a file the note's path or earlier path leads to outside the

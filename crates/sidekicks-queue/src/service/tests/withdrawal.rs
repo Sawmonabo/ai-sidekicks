@@ -44,6 +44,16 @@ async fn a_waiting_seed_is_canceled_and_the_message_beside_it_stays() {
     let fixture = fixture(recording_driver(&calls)).await;
     let run_id = fixture.insert_run("running").await;
     let plan_id = new_plan_id();
+    let build_id = fixture
+        .send_plan_message(plan_id, PlanMessageKind::Build, client_key())
+        .await;
+    let other_seed_id = fixture
+        .send_plan_message(new_plan_id(), PlanMessageKind::Seed, client_key())
+        .await;
+    let events = fixture.count_events(None, None);
+    assert_eq!(fixture.withdraw_seed(plan_id).await, None);
+    assert_eq!(fixture.count_events(None, None), events);
+
     let seed_id = fixture
         .send_plan_message(plan_id, PlanMessageKind::Seed, client_key())
         .await;
@@ -61,54 +71,12 @@ async fn a_waiting_seed_is_canceled_and_the_message_beside_it_stays() {
         fixture.count_events(Some("agent.queueItem.canceled"), Some(seed_id)),
         1
     );
-    assert_eq!(
-        fixture.stored_state(message_id),
-        RecordedQueueItemState::Queued
-    );
-}
-
-// A seed whose run failed to start reads not delivered and is canceled outright, so no retry sends
-// it again; the provider then reporting it taken leaves it canceled, with no admission recorded.
-// Killed by a not-delivered seed left for its retry, and by a late admission over the cancel.
-#[tokio::test]
-async fn a_seed_not_delivered_is_canceled_and_stays_so_when_taken_late() {
-    let calls = Arc::new(DriverCalls::default());
-    calls.start_failures_left.store(1, Ordering::SeqCst);
-    let fixture = fixture(recording_driver(&calls)).await;
-    let plan_id = new_plan_id();
-    let seed_id = fixture
-        .send_plan_message(plan_id, PlanMessageKind::Seed, client_key())
-        .await;
-    fixture.queue.stop().await;
-    assert_eq!(fixture.stored_state(seed_id), START_FAILED);
-
-    let withdrawn = fixture.withdraw_seed(plan_id).await;
-    let run_id = fixture
-        .stored_item(seed_id)
-        .target_run_id
-        .expect("the seed waited for its run");
-    fixture
-        .queue
-        .delivery
-        .message_taken(fixture.session_id, seed_id.text().as_str(), run_id);
-    timeout(WAIT, fixture.queue.delivery.settle(fixture.session_id))
-        .await
-        .expect("the late admission settles");
-    fixture.queue.stop().await;
-
-    assert_eq!(withdrawn, Some(CancelOutcome::Canceled));
-    assert_eq!(
-        fixture.stored_state(seed_id),
-        RecordedQueueItemState::Canceled
-    );
-    assert_eq!(
-        fixture.count_events(Some("agent.queueItem.canceled"), Some(seed_id)),
-        1
-    );
-    assert_eq!(
-        fixture.count_events(Some("agent.queueItem.admitted"), Some(seed_id)),
-        0
-    );
+    for item_id in [message_id, build_id, other_seed_id] {
+        assert_eq!(
+            fixture.stored_state(item_id),
+            RecordedQueueItemState::Queued
+        );
+    }
 }
 
 // A seed its retry sent again in its own words, under the retry's key, is found by its plan: the
@@ -136,6 +104,17 @@ async fn a_seed_sent_again_by_its_retry_is_found_by_its_plan() {
     assert_eq!(fixture.stored_state(retried_id), START_FAILED);
 
     let withdrawn = fixture.withdraw_seed(plan_id).await;
+    let run_id = fixture
+        .stored_item(retried_id)
+        .target_run_id
+        .expect("the seed waited for its run");
+    fixture
+        .queue
+        .delivery
+        .message_taken(fixture.session_id, retried_id.text().as_str(), run_id);
+    timeout(WAIT, fixture.queue.delivery.settle(fixture.session_id))
+        .await
+        .expect("the late admission settles");
     fixture.queue.stop().await;
 
     assert_eq!(withdrawn, Some(CancelOutcome::Canceled));
@@ -144,32 +123,17 @@ async fn a_seed_sent_again_by_its_retry_is_found_by_its_plan() {
         RecordedQueueItemState::Canceled
     );
     assert_eq!(
+        fixture.count_events(Some("agent.queueItem.canceled"), Some(retried_id)),
+        1
+    );
+    assert_eq!(
+        fixture.count_events(Some("agent.queueItem.admitted"), Some(retried_id)),
+        0
+    );
+    assert_eq!(
         fixture.stored_state(first_id),
         RecordedQueueItemState::Superseded
     );
-}
-
-// A seed a run took is answered as taken and stays admitted, nothing written. Killed by an
-// admitted seed canceled.
-#[tokio::test]
-async fn a_seed_a_run_took_is_answered_taken() {
-    let calls = Arc::new(DriverCalls::default());
-    let fixture = fixture(recording_driver(&calls)).await;
-    let plan_id = new_plan_id();
-    let seed_id = fixture
-        .send_plan_message(plan_id, PlanMessageKind::Seed, client_key())
-        .await;
-    fixture.queue.stop().await;
-    let events = fixture.count_events(None, None);
-
-    let withdrawn = fixture.withdraw_seed(plan_id).await;
-
-    assert_eq!(withdrawn, Some(CancelOutcome::Taken));
-    assert_eq!(
-        fixture.stored_state(seed_id),
-        RecordedQueueItemState::Admitted
-    );
-    assert_eq!(fixture.count_events(None, None), events);
 }
 
 // A seed its run is starting with is answered as taken while it still reads queued, and the run
@@ -199,36 +163,14 @@ async fn a_seed_a_starting_run_opens_with_is_answered_taken() {
         fixture.stored_state(seed_id),
         RecordedQueueItemState::Admitted
     );
-}
-
-// With no seed of the plan, the withdrawal answers none and writes nothing: the plan's build
-// message and another plan's seed keep waiting. Killed by a seed matched without its plan, and by
-// a plan message of the other kind withdrawn.
-#[tokio::test]
-async fn with_no_seed_of_the_plan_the_withdrawal_answers_none() {
-    let calls = Arc::new(DriverCalls::default());
-    let fixture = fixture(recording_driver(&calls)).await;
-    fixture.insert_run("running").await;
-    let plan_id = new_plan_id();
-    let build_id = fixture
-        .send_plan_message(plan_id, PlanMessageKind::Build, client_key())
-        .await;
-    let other_seed_id = fixture
-        .send_plan_message(new_plan_id(), PlanMessageKind::Seed, client_key())
-        .await;
     let events = fixture.count_events(None, None);
-
-    let withdrawn = fixture.withdraw_seed(plan_id).await;
-    fixture.queue.stop().await;
-
-    assert_eq!(withdrawn, None);
+    assert_eq!(
+        fixture.withdraw_seed(plan_id).await,
+        Some(CancelOutcome::Taken)
+    );
+    assert_eq!(
+        fixture.stored_state(seed_id),
+        RecordedQueueItemState::Admitted
+    );
     assert_eq!(fixture.count_events(None, None), events);
-    assert_eq!(
-        fixture.stored_state(build_id),
-        RecordedQueueItemState::Queued
-    );
-    assert_eq!(
-        fixture.stored_state(other_seed_id),
-        RecordedQueueItemState::Queued
-    );
 }

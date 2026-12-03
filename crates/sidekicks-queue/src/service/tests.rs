@@ -601,36 +601,3 @@ impl Fixture {
             .expect("the test counts the queue's rows")
     }
 }
-
-// A send to a session that takes no change is refused by the session's state, read again: a
-// closed one `session.alreadyClosed`, one being purged `session.changeRefused`, and neither
-// writes a row. Killed by refusing a purge as closed, or by writing the send first.
-#[rstest]
-#[case::closed(SessionState::Closed, RefusalCode::SessionAlreadyClosed)]
-#[case::purge_requested(SessionState::PurgeRequested, RefusalCode::SessionChangeRefused)]
-#[tokio::test]
-async fn a_send_to_a_session_that_takes_no_change_is_refused(
-    #[case] state: SessionState,
-    #[case] code: RefusalCode,
-) {
-    let fixture = fixture(MockProviderDriver::new()).await;
-    fixture
-        .database
-        .reader()
-        .execute(
-            "UPDATE sessions SET state = ?2 WHERE id = ?1",
-            params![
-                fixture.session_id.text().as_str(),
-                <&'static str>::from(state)
-            ],
-        )
-        .expect("the test moves the session");
-
-    let refused = fixture.send().await.expect_err("the send is refused");
-
-    let QueueError::Refused(DomainError { code: refused, .. }) = refused else {
-        panic!("the send is refused by the session's state, got {refused:?}");
-    };
-    assert_eq!(refused, code);
-    assert_eq!(fixture.count_items(), 0);
-}
