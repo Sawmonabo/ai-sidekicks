@@ -19,9 +19,9 @@ import { PaintedFrameReader } from "./painted-frames.js";
 import { unfilledHeightPx } from "./unfilled-box.js";
 
 /** The log: a call with a long colored output at every position but the last two messages. */
-const LOG_ROW_COUNT = 40;
-/** How long each call's colored output is: a quarter of a mebibyte of text. */
-const OUTPUT_LENGTH = 262_144;
+const LOG_ROW_COUNT = 18;
+/** Each output fills its preview, with enough lines for an offscreen parse to wait its turn. */
+const OUTPUT_LENGTH = 16_384;
 /** The write that moves the offset toward the head by half a screen. */
 const OFFSET_MOVE_PX = FEED_HEIGHT_PX / 2;
 /** The frames watched after the write, past the band's parses landing. */
@@ -95,5 +95,9 @@ describe("an output the band is still parsing, brought into the box by a write t
     expect(painted.filter((frame) => frame.unfilledPx > 0 || frame.sourceOutputCount > 0)).toEqual(
       [],
     );
+    const broughtIntoView = scroller.querySelector(
+      `${ROW_SELECTOR}[aria-posinset="${String(first.place - 1)}"] .meridian-ansi__body`,
+    );
+    expect(broughtIntoView?.textContent).toContain("ok line 0");
   });
 });
