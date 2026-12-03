@@ -6,8 +6,6 @@
 // view must not count as waiting.
 //
 // Approval beats carry the full registered payload of each variant.
-// `tests/helpers/scenario/contract-check/all-axes.ts` holds each beat to its category and to the
-// generated check of its whole event.
 //
 // Ids are UUIDs, as the contracts' branded ids require, and a short readable id would render
 // narrower than a real one in a fixture that is measured.
@@ -27,8 +25,7 @@ import { sessionReadReply } from "../data/session-record.js";
 import { PROVIDER_LIST_REPLY } from "../data/provider-list.js";
 
 // UUID v7 values whose leading bytes are this scenario's start instant, so a rendered id
-// identifies its fixture. The contract check holds each beat that names one to its generated
-// check, so a malformed id fails there.
+// identifies its fixture.
 const SESSION_ID = "019b7a33-3300-75e5-8510-ada11a5a55a5" as SessionId;
 const USER_YOU = "019b7a33-3300-79a4-8110-cca0117a0510" as UserId;
 const AGENT_IMPLEMENTER = "019b7a33-3300-7a6e-8110-d1a4c1150501" as AgentId;

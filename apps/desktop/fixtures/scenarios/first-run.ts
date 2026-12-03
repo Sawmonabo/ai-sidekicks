@@ -6,9 +6,7 @@
 // It scripts one beat and the reply the frame's opening read needs; every other call is
 // refused by name and the frame renders the refusal.
 //
-// `tests/helpers/scenario/contract-check/all-axes.ts` holds the beat and replies to the
-// wire contract: ids are UUIDs, and `session.created` carries the session's shape and its
-// lead, not a title, which its `.strict()` schema rejects.
+// The wire contract gives `session.created` the session's shape and lead.
 
 import { composeSessionCreatedPayload } from "../data/opening-entries.js";
 import { composeScenarioInstant, composeScriptBeats } from "../data/script-entries.js";

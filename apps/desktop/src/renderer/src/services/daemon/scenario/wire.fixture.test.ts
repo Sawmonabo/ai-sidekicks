@@ -3,7 +3,14 @@
 import { describe, expect, it } from "vitest";
 
 import { STREAM_FRAME_MAX_CHANGES } from "@ai-sidekicks/contracts/jsonrpc/streaming";
-import { validateSessionStreamFrame } from "@ai-sidekicks/contracts/session/methods";
+import {
+  SESSION_EVENT_CURSOR_UNRESOLVABLE_CODE,
+  type EventCursor,
+} from "@ai-sidekicks/contracts/session/id";
+import {
+  validateSessionStreamFrame,
+  type SessionStreamFrame,
+} from "@ai-sidekicks/contracts/session/methods";
 
 import {
   createFixture,
@@ -12,6 +19,12 @@ import {
 } from "#test/helpers/fixture/bridge.js";
 import type { Scenario, ScenarioBeat } from "#fixtures/scenario.js";
 import { CONCURRENT_STREAMING_SCENARIO } from "#fixtures/scenarios/concurrent-streaming.js";
+import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
+import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
+import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
+import { SESSION_EVENT_STREAM } from "#shared/daemon/streams.js";
+import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
+
 /** Past the concurrent-streaming script's last beat, read off the script so it cannot go stale. */
 const PAST_EVERY_BEAT_MS = lastScriptedBeatMs(CONCURRENT_STREAMING_SCENARIO) + 100;
 
@@ -77,4 +90,44 @@ describe("fixture bridge — the whole-session stream arrives in frames", () => 
       Array.from({ length: LONG_LOG_BEAT_COUNT }, (_, index) => index + 1),
     );
   });
+});
+
+it("replays from the cursor the fixture read carries and refuses an unknown position", async () => {
+  const fixture = createFixture();
+  const sessionId =
+    readSessionId(fixture.engine.scenario.sessionId) ?? expect.fail("no session id");
+  fixture.engine.advance(PAST_EVERY_BEAT_MS);
+  const { transcriptCursors } = unwrapDaemonReply(
+    await callDaemon(fixture.bridge, "session.read", { sessionId }),
+  );
+
+  async function after(afterCursor: EventCursor) {
+    const sequences: number[] = [];
+    const ends: DaemonSubscriptionEnd[] = [];
+    const release = fixture.bridge.daemon.subscribe(
+      SESSION_EVENT_STREAM,
+      { sessionId, afterCursor },
+      (payload: unknown) => {
+        const frame = payload as SessionStreamFrame;
+        if (frame.kind === "changes") {
+          sequences.push(...frame.changes.map((change) => change.event.sequence));
+        }
+      },
+      (end) => ends.push(end),
+    );
+    await crossMacrotaskBoundary();
+    release();
+    return { sequences, ends };
+  }
+
+  const fromStart = await after(transcriptCursors.earliest);
+  expect(fromStart.ends).toEqual([]);
+  expect(fromStart.sequences).toEqual(
+    fixture.engine.scenario.beats.map((beat) => beat.event.sequence),
+  );
+  const refused = await after("cursor-the-log-never-held" as EventCursor);
+  expect(refused.sequences).toEqual([]);
+  expect(refused.ends).toMatchObject([
+    { reason: "refused", refusal: { data: { type: SESSION_EVENT_CURSOR_UNRESOLVABLE_CODE } } },
+  ]);
 });

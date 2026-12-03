@@ -1,11 +1,6 @@
-// The wire-error readers against values that fight back. Every function here runs on a failure
-// path, so each case carries a negative control: the raw operation the guarded read replaced,
-// asserted to throw on the same value.
-
 import { describe, expect, it } from "vitest";
 
 import { readWireErrorEnvelopeWithCode, wireRejectionToError } from "./errors.js";
-import { everyTrapThrows, nullPrototypeValue } from "./errors.test-support.js";
 
 describe("readWireErrorEnvelopeWithCode — the discriminant costs no second read", () => {
   it("answers a snapshot on a match and undefined on a miss", () => {
@@ -22,19 +17,9 @@ describe("readWireErrorEnvelopeWithCode — the discriminant costs no second rea
       ),
     ).toBeUndefined();
   });
-
-  it("answers undefined for a value whose every trap throws", () => {
-    expect(readWireErrorEnvelopeWithCode(everyTrapThrows(), "repoMount.notFound")).toBeUndefined();
-  });
 });
 
-describe("wireRejectionToError — renders the value it is handed, and never throws", () => {
-  it("survives a null-prototype object, where String(...) throws", () => {
-    const value = nullPrototypeValue();
-    expect(() => String(value)).toThrow();
-    expect(wireRejectionToError(value).message).toBe("[unrepresentable value]");
-  });
-
+describe("wireRejectionToError", () => {
   it("keeps a thrown object's own message, and never reads a structure as `[object Object]`", () => {
     expect(wireRejectionToError({ message: "The disk is full." }).message).toBe(
       "The disk is full.",

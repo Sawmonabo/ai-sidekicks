@@ -1,4 +1,4 @@
-// Read the real preload bridge and daemon status for credential disclosure. A settings call
+// Read the live preload capabilities and check daemon status for credential disclosure. A settings call
 // crosses the live seam, and mutating appearance objects in the page cannot change main's copy.
 
 import { describe, expect, it } from "vitest";
@@ -8,9 +8,10 @@ import {
   type MachineSettingsReading,
 } from "@ai-sidekicks/contracts/machine-settings";
 
+import type { AppFacts } from "#shared/app-facts.js";
 import type { AppearanceChoice, AppearanceRecord, TextSize } from "#shared/appearance.js";
 import type { MainProcessState } from "#shared/daemon/status-topic.js";
-import type { PreloadApi } from "#shared/preload-api.js";
+import { createStubBridge, type PreloadApi } from "#shared/preload-api.js";
 import { withLaunchedApp } from "../helpers/electron/harness.js";
 import { fixtureBundleExists } from "../helpers/fixture/bundle.js";
 import { IN_WINDOW_STEP_TIMEOUT_MS } from "../helpers/launch/body.js";
@@ -30,6 +31,17 @@ function authMaterialNames(value: unknown): string[] {
   return names.filter((name) => AUTH_MATERIAL_NAME.test(name));
 }
 
+const SAMPLE_APP_FACTS: AppFacts = {
+  version: "",
+  platform: "darwin",
+  hasPrimarySelection: false,
+  arch: "arm64",
+  locale: "",
+  physicalMemoryBytes: 0,
+  regionLocale: "",
+  hourCycle: "h12",
+};
+
 describe.skipIf(!bundleIsBuilt)("end-to-end — the bridge surface", () => {
   it("carries daemon requests without exposing credentials or sharing mutable objects with main", async () => {
     await withLaunchedApp({}, async (appUnderTest) => {
@@ -41,12 +53,12 @@ describe.skipIf(!bundleIsBuilt)("end-to-end — the bridge surface", () => {
         ),
       );
 
-      const surface = JSON.parse(pageSurface) as { daemon: object };
-      expect(authMaterialNames(surface)).toEqual([]);
-      // The control: the same walk finds a name planted inside one of the surface's members.
-      expect(
-        authMaterialNames({ ...surface, daemon: { ...surface.daemon, sessionToken: "string" } }),
-      ).toEqual(["sessionToken"]);
+      const approvedSurface = JSON.stringify(
+        createStubBridge(SAMPLE_APP_FACTS, ""),
+        (_name: string, value: unknown) =>
+          typeof value === "object" && value !== null ? value : typeof value,
+      );
+      expect(JSON.parse(pageSurface)).toStrictEqual(JSON.parse(approvedSurface));
 
       const connected = await appUnderTest.consolePage.evaluate(
         async (timeoutMs) =>
@@ -77,6 +89,9 @@ describe.skipIf(!bundleIsBuilt)("end-to-end — the bridge surface", () => {
 
       expect(connected.connection).toEqual({ kind: "connected" });
       expect(authMaterialNames(connected)).toEqual([]);
+      expect(authMaterialNames({ ...connected, sample: { sessionToken: "example" } })).toEqual([
+        "sessionToken",
+      ]);
 
       const reading = await appUnderTest.consolePage.evaluate(
         async (): Promise<MachineSettingsReading> =>

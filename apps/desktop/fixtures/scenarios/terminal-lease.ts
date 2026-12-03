@@ -36,8 +36,7 @@ import { sessionReadReply } from "../data/session-record.js";
 import { PROVIDER_LIST_REPLY } from "../data/provider-list.js";
 
 // Who and what the scenario is about: the session, the owner, a second device and the agent's
-// run. Ids are UUIDs because the contract check presents each beat to the strict layer as a
-// whole envelope.
+// run. The wire carries these ids as UUIDs.
 const OWNER_ID = FIXTURE_DEVICE_ID;
 const OTHER_DEVICE_ID = "019b7b30-0280-79a4-8110-cca0117a0132";
 const AGENT_ID = "019b7b30-0280-7a6e-8100-d1a4c1150034";

@@ -63,8 +63,7 @@ export function findScenarioMember(cast: readonly ScenarioAgent[], agentId: stri
 /**
  * The `session.created` payload, its lead shaped as the live agent list shapes it. The lead's
  * binding names no account and no effort, and its ancestry is empty because a lead has no
- * parent. Typed against the generated payload; the scenario contract check holds the beat to
- * its generated check.
+ * parent. Typed against the generated payload.
  */
 export function composeSessionCreatedPayload(
   input: SessionCreatedInput,

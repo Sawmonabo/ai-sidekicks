@@ -5,8 +5,7 @@
 // blocked on.
 //
 // Every beat is a registered event with its registered payload, and every id is the UUID its
-// branded type declares. `tests/helpers/scenario/contract-check/all-axes.ts` holds each beat to
-// its category and to the generated check of its whole event. So:
+// branded type declares.
 //
 //   - `session.created` carries the lead, so the `agents` projection rebuilds from the log
 //     alone. The reviewer takes part only when a run names it.
@@ -47,8 +46,7 @@ import { sessionReadReply } from "../data/session-record.js";
 import { PROVIDER_LIST_REPLY } from "../data/provider-list.js";
 
 // The ids the beats and the scripted replies both name: UUID v7 values whose leading bytes are
-// this scenario's start instant. The contract check holds each beat that names one to its
-// generated check, so a malformed id fails there.
+// this scenario's start instant.
 const SESSION_ID = "019b7a11-1100-75e5-8510-ada11a5a33a5" as SessionId;
 const USER_YOU = "019b7a11-1100-79a4-8110-cca0117a0310" as UserId;
 const AGENT_IMPLEMENTER = "019b7a11-1100-7a6e-8110-d1a4c1150301" as AgentId;
