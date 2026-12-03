@@ -11,6 +11,7 @@ import { bridgeWrapper } from "../../helpers/app/frame-fixtures.js";
 import { renderSettled } from "../../helpers/app/harness.js";
 import { layoutPaneContext } from "../../helpers/pane-context.js";
 import { RealMouse } from "../real-mouse.js";
+import { quietTranscriptFixture } from "../transcript/long-tool-feed.js";
 
 import { installMeridianTokens } from "#renderer/app/token-installation.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
@@ -31,9 +32,7 @@ import {
   drawsTranscriptRowBody,
 } from "#renderer/features/transcript/rows/TranscriptRow.js";
 import { PaneRegistry } from "#renderer/registries/panes/registry.js";
-import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
-import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";
 
 /** The rows the log opens with: several screens of them. */
 const OPENING_ROW_COUNT = 80;
@@ -103,7 +102,7 @@ async function mountConversationBesidePreview(
   sessionStore: SessionStore,
 ): Promise<{ readonly scroller: HTMLElement; readonly edge: HTMLElement }> {
   installMeridianTokens(document);
-  const fixture = createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO });
+  const fixture = quietTranscriptFixture();
   const registry = new PaneRegistry();
   registry.register({
     kind: "browser",

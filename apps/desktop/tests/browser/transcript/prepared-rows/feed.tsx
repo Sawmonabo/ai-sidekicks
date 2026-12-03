@@ -9,7 +9,6 @@ import { vi } from "vitest";
 import type { TranscriptRowContent } from "@ai-sidekicks/contracts/transcript/row";
 import type { TranscriptReadRequest } from "@ai-sidekicks/contracts/transcript/operations";
 
-import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";
 import { installMeridianTokens } from "#renderer/app/token-installation.js";
 import {
   DiagramPictures,
@@ -33,9 +32,8 @@ import {
 } from "#renderer/features/transcript/rows/TranscriptRow.js";
 import { type TranscriptBodyRead } from "#renderer/services/daemon/transcript/body.js";
 import { type TranscriptPageRead } from "#renderer/services/daemon/transcript/page.js";
-import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
-import { ROW_SELECTOR } from "../long-tool-feed.js";
+import { ROW_SELECTOR, quietTranscriptFixture } from "../long-tool-feed.js";
 import { PaintedFrameReader } from "../painted-frames.js";
 import { bridgeWrapper } from "#test/helpers/app/frame-fixtures.js";
 import { renderSettled } from "#test/helpers/app/harness.js";
@@ -259,7 +257,7 @@ export async function mountFeed(
 ): Promise<HTMLElement> {
   installMeridianTokens(document);
   // The wall clock, not the scenario's frozen one, so the feed runs on real frames.
-  const Wrapper = bridgeWrapper(createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO }).bridge);
+  const Wrapper = bridgeWrapper(quietTranscriptFixture().bridge);
   const { container } = await renderSettled(
     <Wrapper>
       <LiveAnnouncerProvider>
