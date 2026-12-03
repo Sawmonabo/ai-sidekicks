@@ -341,14 +341,14 @@ async fn each_provider_lists_its_tools_as_it_loads_them_and_a_call_reaches_the_h
     assert_eq!(codex_info.instructions, None);
 
     let executed = &fixture.ports.executed;
-    for (arguments, field) in [
+    for (arguments, detail) in [
         (
             json!({ "group": "auth work", "delete": true, "group_id": "g-3" }),
-            Some("group_id"),
+            "group_id",
         ),
         (
             json!({ "group": "auth work", "delete": true, "add": ["builder"] }),
-            None,
+            "delete: true comes with nothing else",
         ),
     ] {
         let arguments: JsonObject = serde_json::from_value(arguments).expect("tool arguments");
@@ -359,9 +359,7 @@ async fn each_provider_lists_its_tools_as_it_loads_them_and_a_call_reaches_the_h
             .await
             .expect("the call is answered");
         assert_eq!(refused.is_error, Some(true));
-        if let Some(field) = field {
-            assert!(text_of(&refused).contains(field), "{}", text_of(&refused));
-        }
+        assert!(text_of(&refused).contains(detail), "{}", text_of(&refused));
     }
     assert_eq!(executed.load(Ordering::SeqCst), 0);
 
