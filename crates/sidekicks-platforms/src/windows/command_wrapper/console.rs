@@ -586,7 +586,7 @@ fn console_status_error(action: &str, status: i32) -> io::Error {
 }
 
 /// Reads the outer console's visible dimensions, or none when its output is redirected.
-pub fn read_standard_input_window_size() -> io::Result<Option<WindowSize>> {
+fn read_standard_input_window_size() -> io::Result<Option<WindowSize>> {
     let Some((handle, _)) = console_mode(STD_OUTPUT_HANDLE)? else {
         return Ok(None);
     };
@@ -613,12 +613,12 @@ pub fn read_standard_input_window_size() -> io::Result<Option<WindowSize>> {
 }
 
 /// The original standard-input mode, restored when the wrapper leaves raw input.
-pub struct RawStandardInput(ConsoleMode);
+struct RawStandardInput(ConsoleMode);
 
 impl RawStandardInput {
     /// Enter byte-oriented VT input with echo, line editing and Ctrl+C processing disabled.
     /// Returns none for a redirected stream and fails with a native error otherwise.
-    pub fn enter() -> io::Result<Option<Self>> {
+    fn enter() -> io::Result<Option<Self>> {
         ConsoleMode::enter(
             STD_INPUT_HANDLE,
             ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT,
@@ -628,7 +628,7 @@ impl RawStandardInput {
     }
 
     /// Restore the saved console mode. Fails with the system's error.
-    pub fn leave(self) -> io::Result<()> {
+    fn leave(self) -> io::Result<()> {
         self.0.restore()
     }
 }

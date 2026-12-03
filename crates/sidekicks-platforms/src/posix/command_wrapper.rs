@@ -286,7 +286,7 @@ pub(crate) struct RawStandardInput {
 impl RawStandardInput {
     /// Sets this process's standard input raw; `None` when it is no terminal. Fails with the
     /// system's error when its settings cannot be read or set.
-    pub fn enter() -> io::Result<Option<Self>> {
+    pub(crate) fn enter() -> io::Result<Option<Self>> {
         let input = io::stdin();
         if !isatty(&input).map_err(io::Error::from)? {
             return Ok(None);
@@ -299,7 +299,7 @@ impl RawStandardInput {
     }
 
     /// Puts back the settings the standard input had. Fails with the system's error.
-    pub fn leave(self) -> io::Result<()> {
+    pub(crate) fn leave(self) -> io::Result<()> {
         tcsetattr(io::stdin(), SetArg::TCSANOW, &self.settings).map_err(io::Error::from)
     }
 }
@@ -359,7 +359,7 @@ const MASTER_KEY: usize = 0;
 impl TerminalOutputWatch {
     /// Watches `master`, a terminal's master, through a handle of its own. Fails with the system's
     /// error.
-    pub fn new(master: &File) -> io::Result<Self> {
+    pub(crate) fn new(master: &File) -> io::Result<Self> {
         let master = master.try_clone()?;
         let poller = Poller::new()?;
         // SAFETY: the watch owns the master's handle and drops it after the poller, so the handle
@@ -375,7 +375,7 @@ impl TerminalOutputWatch {
     /// no timeout until [`TerminalOutputWatch::wake`] is called and with one until it passes. A
     /// terminal whose program side all closed reads as holding some, since a read of it then
     /// answers at once. Fails with the system's error.
-    pub fn wait(&self, timeout: Option<Duration>) -> io::Result<bool> {
+    pub(crate) fn wait(&self, timeout: Option<Duration>) -> io::Result<bool> {
         let give_up_at = timeout.map(|timeout| Instant::now() + timeout);
         let mut events = Events::with_capacity(NonZeroUsize::MIN);
         loop {
@@ -395,7 +395,7 @@ impl TerminalOutputWatch {
 
     /// Wakes the current wait, or the next one where none is under way. Fails with the system's
     /// error.
-    pub fn wake(&self) -> io::Result<()> {
+    pub(crate) fn wake(&self) -> io::Result<()> {
         self.poller.notify()
     }
 }
