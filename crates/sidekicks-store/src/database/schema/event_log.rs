@@ -386,25 +386,10 @@ mod tests {
     // from every other, and a re-key, a promote or a move out leaves no duplicate. So the refusal
     // must be the trigger's own.
     #[rstest]
-    #[case::insert_with_a_null_run_id(Write::InsertWithNullKey(KeyColumn::RunId), false)]
-    #[case::insert_with_a_null_paired_key(Write::InsertWithNullKey(KeyColumn::Paired), false)]
-    #[case::update_nulling_a_committed_run_id(Write::UpdateNullingKey(KeyColumn::RunId), false)]
-    #[case::update_nulling_a_committed_paired_key(
-        Write::UpdateNullingKey(KeyColumn::Paired),
-        false
-    )]
-    #[case::update_rekeying_a_committed_run_id(Write::UpdateRekeying(KeyColumn::RunId), false)]
-    #[case::update_rekeying_a_committed_paired_key(Write::UpdateRekeying(KeyColumn::Paired), false)]
-    #[case::promote_of_another_row(Write::PromoteAnotherRow, false)]
-    #[case::update_moving_a_committed_row_out(Write::UpdateMovingOut, false)]
-    #[case::update_moving_a_committed_row_out_by_category(Write::UpdateMovingOutByCategory, false)]
-    #[case::insert_with_its_key(Write::InsertWithKey, true)]
-    fn the_key_triggers_hold_each_unique_index_to_its_key(
-        #[values(KeyedIndex::RunTerminal, KeyedIndex::TurnStart, KeyedIndex::TurnEnd)]
-        index: KeyedIndex,
-        #[case] write: Write,
-        #[case] is_admitted: bool,
-    ) {
+    #[case::run_terminal(KeyedIndex::RunTerminal)]
+    #[case::turn_start(KeyedIndex::TurnStart)]
+    #[case::turn_end(KeyedIndex::TurnEnd)]
+    fn the_key_triggers_hold_each_unique_index_to_its_key(#[case] index: KeyedIndex) {
         let connection = Connection::open_in_memory().expect("an in-memory database opens");
         connection
             .execute_batch(&event_log_schema_sql())
@@ -421,14 +406,28 @@ mod tests {
                 RunStateEventType::Queued.session_event_type().as_str(),
             ))
             .expect("a run row outside the index is admitted");
-        // `None` is any failure other than a trigger's refusal, such as a unique index's.
-        let outcome = match connection.execute_batch(&write_sql(index, write)) {
-            Ok(()) => Some(true),
-            Err(error) => error
-                .sqlite_error()
-                .is_some_and(|failure| failure.extended_code == ffi::SQLITE_CONSTRAINT_TRIGGER)
-                .then_some(false),
-        };
-        assert_eq!(outcome, Some(is_admitted));
+        for write in [
+            Write::InsertWithNullKey(KeyColumn::RunId),
+            Write::InsertWithNullKey(KeyColumn::Paired),
+            Write::UpdateNullingKey(KeyColumn::RunId),
+            Write::UpdateNullingKey(KeyColumn::Paired),
+            Write::UpdateRekeying(KeyColumn::RunId),
+            Write::UpdateRekeying(KeyColumn::Paired),
+            Write::PromoteAnotherRow,
+            Write::UpdateMovingOut,
+            Write::UpdateMovingOutByCategory,
+        ] {
+            let refusal = connection
+                .execute_batch(&write_sql(index, write))
+                .expect_err("the trigger refuses the write");
+            assert_eq!(
+                refusal.sqlite_error().map(|error| error.extended_code),
+                Some(ffi::SQLITE_CONSTRAINT_TRIGGER),
+                "{write:?}"
+            );
+        }
+        connection
+            .execute_batch(&write_sql(index, Write::InsertWithKey))
+            .expect("a second keyed row is admitted");
     }
 }

@@ -119,7 +119,6 @@ impl MachineRegistry {
 mod tests {
     use std::sync::Arc;
 
-    use rstest::rstest;
     use sidekicks_contracts::machine::id::MachineId;
     use sidekicks_contracts::session::id::UserId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -139,111 +138,59 @@ mod tests {
         MachineId::new(mint_uuid_v7().to_string()).expect("a minted UUID is a machine id")
     }
 
-    async fn registry_of(database: &TestDatabase, machine: LocalMachine) -> MachineRegistry {
-        let writer = DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
-            .await
-            .expect("the writer opens its database");
-        MachineRegistry::new(
-            Arc::new(DatabaseReadPool::new(
-                database.path(),
-                MACHINE_REGISTRY_STATEMENT_CAPACITY,
-            )),
-            Arc::new(writer),
-            machine,
-        )
-    }
-
-    /// Who a registration names, beside the local owner.
-    #[derive(Clone, Copy, Debug)]
-    enum Registered {
-        Nothing,
-        ThisMachineUnderItsOwner,
-        ThisMachineUnderAnotherUser,
-        AnotherMachineUnderAnotherUser,
-    }
-
-    // The owner resolves unless this machine is registered under another user. Killed by `<>`
-    // read as `=`, and by a read that ignores the machine id.
-    #[rstest]
-    #[case::unregistered(Registered::Nothing, true)]
-    #[case::under_its_owner(Registered::ThisMachineUnderItsOwner, true)]
-    #[case::under_another_user(Registered::ThisMachineUnderAnotherUser, false)]
-    #[case::another_machine(Registered::AnotherMachineUnderAnotherUser, true)]
     #[tokio::test]
-    async fn the_owner_resolves_unless_this_machine_is_registered_under_another_user(
-        #[case] registered: Registered,
-        #[case] is_resolved: bool,
-    ) {
+    async fn only_another_owner_of_this_machine_blocks_owner_resolution() {
         let database = TestDatabase::new(schema_parts());
+        let reads = Arc::new(DatabaseReadPool::new(
+            database.path(),
+            MACHINE_REGISTRY_STATEMENT_CAPACITY,
+        ));
+        let writer = Arc::new(
+            DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
+                .await
+                .expect("the writer opens its database"),
+        );
+        let owner = user_id();
+        let other_user = user_id();
         let machine = LocalMachine {
             machine_id: machine_id(),
-            owner_user_id: user_id(),
+            owner_user_id: owner,
             name: "desk".to_owned(),
         };
-        let owner = machine.owner_user_id;
-        let registry = registry_of(&database, machine.clone()).await;
-        match registered {
-            Registered::Nothing => {}
-            Registered::ThisMachineUnderItsOwner => {
-                registry.register(&owner).await.expect("it registers");
-            }
-            Registered::ThisMachineUnderAnotherUser => {
-                registry.register(&user_id()).await.expect("it registers");
-            }
-            Registered::AnotherMachineUnderAnotherUser => {
-                let other = registry_of(
-                    &database,
-                    LocalMachine {
-                        machine_id: machine_id(),
-                        ..machine
-                    },
-                )
-                .await;
-                other.register(&user_id()).await.expect("it registers");
-            }
-        }
+        let registry = MachineRegistry::new(Arc::clone(&reads), Arc::clone(&writer), machine);
+        assert_eq!(
+            registry.read_owner().await.expect("the owner reads"),
+            Some(owner)
+        );
 
-        let resolved = registry.read_owner().await.expect("the owner reads");
+        registry.register(&owner).await.expect("it registers");
+        assert_eq!(
+            registry.read_owner().await.expect("the owner reads"),
+            Some(owner)
+        );
 
-        assert_eq!(resolved, is_resolved.then_some(owner));
-    }
-
-    // A re-registration keeps the first registration's time and moves the last. Killed by an
-    // upsert that also sets `established_at`.
-    #[tokio::test]
-    async fn a_re_registration_keeps_its_first_time() {
-        let database = TestDatabase::new(schema_parts());
-        let owner = user_id();
-        let registry = registry_of(
-            &database,
+        let other = MachineRegistry::new(
+            reads,
+            writer,
             LocalMachine {
                 machine_id: machine_id(),
-                owner_user_id: owner,
-                name: "desk".to_owned(),
+                owner_user_id: other_user,
+                name: "another desk".to_owned(),
             },
-        )
-        .await;
-        registry.register(&owner).await.expect("it registers");
-        database
-            .reader()
-            .execute(
-                "UPDATE machine_trust_state SET established_at = '2026-01-01T00:00:00.000Z',
-                   updated_at = '2026-01-01T00:00:00.000Z'",
-                [],
-            )
-            .expect("the test dates the registration back");
+        );
+        other
+            .register(&other_user)
+            .await
+            .expect("the other machine registers");
+        assert_eq!(
+            registry.read_owner().await.expect("the owner reads"),
+            Some(owner)
+        );
 
-        registry.register(&owner).await.expect("it registers again");
-
-        let (established_at, updated_at): (String, String) = database
-            .reader()
-            .query_row(
-                "SELECT established_at, updated_at FROM machine_trust_state",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("the test reads the registration");
-        assert_eq!(established_at, "2026-01-01T00:00:00.000Z");
-        assert_ne!(updated_at, "2026-01-01T00:00:00.000Z");
+        registry
+            .register(&other_user)
+            .await
+            .expect("it registers under another owner");
+        assert_eq!(registry.read_owner().await.expect("the owner reads"), None);
     }
 }

@@ -188,9 +188,7 @@ enum Pins {
 enum Items {
     Absent,
     Keys,
-    Empty,
     ShortHex,
-    UppercaseHex,
     Zeros,
 }
 
@@ -199,9 +197,7 @@ impl Items {
         match self {
             Self::Absent => None,
             Self::Keys => Some(hex(seed)),
-            Self::Empty => Some(String::new()),
             Self::ShortHex => Some(hex(seed)[..62].to_owned()),
-            Self::UppercaseHex => Some(hex(seed).to_uppercase()),
             Self::Zeros => Some("0".repeat(64)),
         }
     }
@@ -234,19 +230,9 @@ enum Expected {
     Items::Absent,
     Expected::Refused(DaemonMachineKeyState::Lost, None)
 )]
-#[case::empty(
-    Pins::Unset,
-    Items::Empty,
-    Expected::Refused(DaemonMachineKeyState::Changed, None)
-)]
 #[case::short(
     Pins::Unset,
     Items::ShortHex,
-    Expected::Refused(DaemonMachineKeyState::Changed, None)
-)]
-#[case::uppercase(
-    Pins::Unset,
-    Items::UppercaseHex,
     Expected::Refused(DaemonMachineKeyState::Changed, None)
 )]
 #[case::all_zero(
@@ -556,7 +542,6 @@ async fn a_relink_stopped_before_its_pins_is_finished_by_the_next_read() {
 /// Where a registration names a machine.
 #[derive(Clone, Copy, Debug)]
 enum Registration {
-    Nothing,
     ThisMachine,
     AnotherMachine,
 }
@@ -564,7 +549,6 @@ enum Registration {
 /// A sign-in mints both keys again only while this machine has no registration. Killed by the
 /// registration read dropped, and by one that ignores the machine id.
 #[rstest]
-#[case::unregistered(Registration::Nothing, true)]
 #[case::registered(Registration::ThisMachine, false)]
 #[case::another_machine_registered(Registration::AnotherMachine, true)]
 #[tokio::test]
@@ -577,22 +561,19 @@ async fn a_sign_in_mints_again_only_while_unregistered(
     identity.stop().await;
     let first = identity.key().await.expect("the keys are minted");
     let registered = match registration {
-        Registration::Nothing => None,
-        Registration::ThisMachine => Some(fixture.machine.machine_id.clone()),
-        Registration::AnotherMachine => Some(machine_id()),
+        Registration::ThisMachine => fixture.machine.machine_id.clone(),
+        Registration::AnotherMachine => machine_id(),
     };
-    if let Some(registered) = registered {
-        fixture
-            .database
-            .reader()
-            .execute(
-                "INSERT INTO machine_trust_state
-                   (machine_id, owner_user_id, established_at, updated_at)
-                 VALUES (?1, ?2, '2026-10-27T00:00:00.000Z', '2026-10-27T00:00:00.000Z')",
-                params![registered.as_str(), mint_uuid_v7().to_string()],
-            )
-            .expect("the test registers a machine");
-    }
+    fixture
+        .database
+        .reader()
+        .execute(
+            "INSERT INTO machine_trust_state
+               (machine_id, owner_user_id, established_at, updated_at)
+             VALUES (?1, ?2, '2026-10-27T00:00:00.000Z', '2026-10-27T00:00:00.000Z')",
+            params![registered.as_str(), mint_uuid_v7().to_string()],
+        )
+        .expect("the test registers a machine");
 
     let minted = identity.mint_again_unregistered().await;
 

@@ -3,12 +3,18 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use garde::Validate as _;
 use rusqlite::types::Value;
 use serde_json::json;
+use sidekicks_contracts::command::{AgentCommandEndedPayload, CommandEnding};
+use sidekicks_contracts::event::envelope::{
+    HydratedContentUnavailableReason, HydratedSessionEventContent,
+};
 use sidekicks_contracts::session::event_cursor::{START_OF_LOG_POSITION, encode_event_cursor};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::{WireInstant, instant};
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use tokio::sync::oneshot;
 
@@ -242,10 +248,11 @@ async fn an_append_under_a_hold_goes_without_the_lock_and_only_on_the_held_sessi
     assert_eq!(writer.close(None).await.expect("the writer closes"), 0);
 }
 
-// Killed by deleting the strict re-read of the described payload in `compose_rows`, which would
-// store a summary on a `finished` ending that every later strict read of the row refuses.
+// Adding the body must keep the stored payload valid so the event can be read back.
 #[tokio::test]
 async fn a_command_ending_is_stored_with_a_summary_only_when_it_failed() {
+    const SUMMARY: &str = "Command timed out after 2 minutes";
+
     let database = TestDatabase::new(crate::database::schema::schema_parts());
     let TestLog {
         writer, service, ..
@@ -267,32 +274,68 @@ async fn a_command_ending_is_stored_with_a_summary_only_when_it_failed() {
         .expect("the test writes an agent.command.ended event");
         SessionEventDraft::of_session(session_id, &event)
             .expect("the ending passes its checks without a body")
-            .with_content_body("Command timed out after 2 minutes".to_owned())
     };
 
-    let stored = appender
-        .append(ended("failed"), SessionEventLinkage::default())
+    appender
+        .append(
+            ended("failed").with_content_body(SUMMARY.to_owned()),
+            SessionEventLinkage::default(),
+        )
         .await
         .expect("a failed ending keeps the provider's summary");
-    assert_eq!(stored.sequence.get(), 0);
 
-    let refused = appender
-        .append(ended("finished"), SessionEventLinkage::default())
-        .await;
-    assert!(
-        matches!(
-            refused,
-            Err(SessionEventAppendError::Append(
-                EventAppendError::DescribedPayload(_)
-            ))
-        ),
-        "{refused:?}"
-    );
-    let rows: i64 = database
-        .reader()
-        .query_row("SELECT count(*) FROM session_events", [], |row| row.get(0))
-        .expect("the test counts the stored rows");
-    assert_eq!(rows, 1);
+    for ending in ["finished", "endedByPerson"] {
+        let refused = appender
+            .append(
+                ended(ending).with_content_body(SUMMARY.to_owned()),
+                SessionEventLinkage::default(),
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(SessionEventAppendError::Append(
+                    EventAppendError::DescribedPayload(_)
+                ))
+            ),
+            "{ending}: {refused:?}"
+        );
+        appender
+            .append(ended(ending), SessionEventLinkage::default())
+            .await
+            .expect("an ending without a summary commits");
+    }
+
+    let reader = database.reader();
+    let page = SessionEventReads::new(&reader, |_: &SessionId| None)
+        .read_page_hydrated(&session_id, -1)
+        .expect("the stored endings read");
+    assert_eq!(page.events.len(), 3);
+    let summary_length = SafeInt::new(SUMMARY.len() as u64);
+    for (stored, (ending, content_length)) in page.events.into_iter().zip([
+        (CommandEnding::Failed, summary_length),
+        (CommandEnding::Finished, None),
+        (CommandEnding::EndedByPerson, None),
+    ]) {
+        let payload: AgentCommandEndedPayload =
+            serde_json::from_value(serde_json::Value::Object(stored.event.payload))
+                .expect("the stored command payload deserializes");
+        payload
+            .validate()
+            .expect("the stored command payload validates");
+        assert_eq!(payload.ending, ending);
+        assert_eq!(payload.content_length, content_length);
+        let expected_content = match content_length {
+            Some(_) => HydratedSessionEventContent::Available {
+                content_length,
+                body: SUMMARY.to_owned(),
+            },
+            None => HydratedSessionEventContent::Unavailable {
+                reason: HydratedContentUnavailableReason::Absent,
+            },
+        };
+        assert_eq!(stored.content, expected_content);
+    }
     assert_eq!(writer.close(None).await.expect("the writer closes"), 0);
 }
 
