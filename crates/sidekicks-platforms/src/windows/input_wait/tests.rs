@@ -42,7 +42,7 @@ fn only_owned_console_reads_mark_a_wait() -> io::Result<()> {
             let wait = read_console_input_wait(pid);
             assert_detached();
             if mode.is_ok() {
-                let refusal = read_owned_console::<()>(pid, |_, _| {
+                let refusal = read_owned_console::<()>(pid, |_| {
                     Err(io::Error::new(io::ErrorKind::InvalidData, "sample refused"))
                 })
                 .expect_err("the forced sample error is returned");
@@ -51,9 +51,12 @@ fn only_owned_console_reads_mark_a_wait() -> io::Result<()> {
             }
             let result = match (mode, wait) {
                 (Ok(mode), Ok(wait)) => {
-                    assert!(mode.accepts_input && wait.accepts_input);
-                    assert_eq!(mode.is_echo_off, wait.is_echo_off);
-                    format!("{} {}", wait.is_waiting, mode.is_echo_off)
+                    assert!(mode.accepts_input);
+                    assert_eq!(mode, wait.mode);
+                    match wait.wait {
+                        Ok(is_waiting) => format!("{is_waiting} {}", mode.is_echo_off),
+                        Err(error) => format!("unknown {}: {error}", mode.is_echo_off),
+                    }
                 }
                 (Err(mode), Err(wait)) => format!("{:?} {:?}", mode.kind(), wait.kind()),
                 other => format!("{other:?}"),
@@ -75,6 +78,7 @@ fn only_owned_console_reads_mark_a_wait() -> io::Result<()> {
         ("read", "true true"),
         ("ready", "true true"),
         ("quiet", "false false"),
+        ("quiet-masked", "false true"),
         ("pipe", "false false"),
     ] {
         let ready = folder.path().join(format!("{fixture}-ready"));
@@ -137,7 +141,7 @@ fn observe(executable: &Path, result: &Path, pid: u32) -> io::Result<String> {
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
     let deadline = Instant::now() + DEADLINE;
     while observer.try_wait()?.is_none() {
@@ -150,6 +154,14 @@ fn observe(executable: &Path, result: &Path, pid: u32) -> io::Result<String> {
             ));
         }
         thread::sleep(Duration::from_millis(10));
+    }
+    let output = observer.wait_with_output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "the console observer exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )));
     }
     fs::read_to_string(result)
 }
@@ -176,6 +188,10 @@ fn run_fixture(ready: &Path, fixture: &OsStr) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     fs::write(ready, "reading")?;
+    if fixture == "quiet-masked" {
+        thread::sleep(DEADLINE * 2);
+        return Ok(());
+    }
     if fixture == "ready" {
         // SAFETY: the fixture owns this live input handle and the wait is bounded.
         let result = unsafe { WaitForSingleObject(input.as_raw_handle(), 8_000) };

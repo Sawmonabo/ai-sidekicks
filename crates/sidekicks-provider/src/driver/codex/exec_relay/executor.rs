@@ -530,6 +530,16 @@ impl CodexExecutor {
             .subscribe()
     }
 
+    /// Subscribes to a process already watched by its start, without reopening a closed watch.
+    pub(super) fn watch_started_exit(
+        &self,
+        process_id: &str,
+    ) -> Option<watch::Receiver<Option<ProcessEnd>>> {
+        lock(&self.exits)
+            .get(process_id)
+            .map(watch::Sender::subscribe)
+    }
+
     /// Stops watching `process_id`, whose start the executor refused, so it never ends.
     pub(super) fn forget_exit(&self, process_id: &str) {
         lock(&self.exits).remove(process_id);

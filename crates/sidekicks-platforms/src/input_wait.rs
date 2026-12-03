@@ -12,7 +12,7 @@ const CHEAP_CHECK_DELAYS: [Duration; 3] = [
 ];
 
 /// The gap between cheap checks past their delays.
-const CHEAP_CHECK_GAP: Duration = Duration::from_millis(500);
+pub(crate) const CHEAP_INPUT_WAIT_GAP: Duration = Duration::from_millis(500);
 
 /// When the cheap check numbered `checks_done` comes after the last output: 50, 100 and 200 ms,
 /// then every 500 ms.
@@ -21,7 +21,7 @@ pub fn cheap_input_check_delay(checks_done: usize) -> Duration {
         return *delay;
     }
     let past = u32::try_from(checks_done + 1 - CHEAP_CHECK_DELAYS.len()).unwrap_or(u32::MAX);
-    CHEAP_CHECK_DELAYS[CHEAP_CHECK_DELAYS.len() - 1] + CHEAP_CHECK_GAP * past
+    CHEAP_CHECK_DELAYS[CHEAP_CHECK_DELAYS.len() - 1] + CHEAP_INPUT_WAIT_GAP * past
 }
 
 /// The first gap after a positive cheap input check before reading threads in full.
