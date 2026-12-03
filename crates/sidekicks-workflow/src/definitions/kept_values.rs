@@ -495,7 +495,7 @@ mod tests {
     /// A workflow's kept values over a test database, written through its writer, with the
     /// payload store their artifacts are deleted through.
     struct KeptHarness {
-        database: TestDatabase,
+        _database: TestDatabase,
         writer: Arc<DatabaseWriter>,
         payloads: Arc<KeptPayloads>,
         store: WorkflowKeptValueStore,
@@ -520,28 +520,11 @@ mod tests {
                 Arc::clone(&payloads) as Arc<dyn StepPayloadArtifacts>,
             );
             Self {
-                database,
+                _database: database,
                 writer,
                 payloads,
                 store,
             }
-        }
-
-        /// Keeps a fresh artifact's reference under each of `names` in one write, as a step's
-        /// settlement keeps a value above the inline cap, then deletes the artifacts the write
-        /// left unnamed, and answers the artifacts kept, in the order of `names`.
-        async fn keep(&self, names: &[&str]) -> Vec<ArtifactId> {
-            let kept: Vec<(&str, Value, Option<ArtifactId>)> = names
-                .iter()
-                .map(|&name| {
-                    let artifact_id = ArtifactId::try_from(mint_uuid_v7()).expect("a minted UUID");
-                    (name, artifact_reference(artifact_id), Some(artifact_id))
-                })
-                .collect();
-            self.write(&kept).await;
-            kept.into_iter()
-                .filter_map(|(_, _, artifact_id)| artifact_id)
-                .collect()
         }
 
         /// Keeps each of `values` in one write, each beside the artifact it is kept in, if any,
@@ -564,19 +547,6 @@ mod tests {
             let left_behind =
                 remove_dropped(&*self.payloads, &write.reads.unnamed_artifact_ids(&results)).await;
             assert!(left_behind.is_empty());
-        }
-
-        /// The artifact each kept value is kept in, by name.
-        fn kept_artifacts(&self) -> Vec<(String, Option<String>)> {
-            let rows = self.database.reader();
-            let mut statement = rows
-                .prepare("SELECT key, artifact_id FROM workflow_node_state ORDER BY key")
-                .expect("the test reads the kept values");
-            statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-                .expect("the test reads the kept values")
-                .collect::<Result<_, _>>()
-                .expect("each kept value reads")
         }
     }
 
@@ -615,6 +585,17 @@ mod tests {
             [data]
         );
         harness.write(&[("body", Value::Null, None)]).await;
+        assert_eq!(harness.payloads.deletes(), []);
+        harness
+            .write(&[("body", artifact_reference(named), None)])
+            .await;
+
+        let cleared = harness
+            .store
+            .clear(definition_id())
+            .await
+            .expect("the inline value is cleared");
+        assert_eq!(cleared.cleared_count.get(), 1);
         assert_eq!(harness.payloads.deletes(), []);
     }
 }

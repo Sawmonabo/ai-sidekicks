@@ -14,9 +14,6 @@ use crate::engine::start::WorkflowStartArrival;
 use crate::runs::deletion::{WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY, WorkflowRunDeletion};
 use crate::test_rows::{TEST_SESSION_ID, rebuild_workflow_runs, session_run_rows};
 
-/// The session a chain's first run lives in when it is not the joining run's.
-const OTHER_SESSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e7f";
-
 /// A deleted run stays out of a rebuild, and a rebuild that reads the log only up to a point, as
 /// recovery's through a session's last good point does, leaves out a run started past it with the
 /// form draft that kept its row through the clear, so the tables read as the log did at that

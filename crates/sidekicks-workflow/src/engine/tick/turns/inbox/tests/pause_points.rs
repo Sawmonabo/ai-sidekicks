@@ -5,7 +5,6 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::json;
 use sidekicks_contracts::git::local::WorkflowRunSnapshotPoint;
-use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::run::snapshot::{WorkflowRunEpoch, WorkflowRunPauseNumber};
 
@@ -25,14 +24,6 @@ fn pause_point(harness: &Harness, pause_number: u64) -> OrderedCall {
             ),
         },
     })
-}
-
-/// The order log's line for the card raised for `wait_id`.
-fn card(wait_id: UuidTextForm) -> OrderedCall {
-    OrderedCall::Ask {
-        kind: "approval",
-        wait_id,
-    }
 }
 
 /// A pausing run's answer and its deadline both wait for its point, and the turn the point's end

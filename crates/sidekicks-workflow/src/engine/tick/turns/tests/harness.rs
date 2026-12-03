@@ -588,11 +588,6 @@ impl Harness {
         (input, replied)
     }
 
-    /// A connection of its own on the test database, for a read made off the test's task.
-    pub(in crate::engine::tick::turns) fn reader(&self) -> Connection {
-        self.database.reader()
-    }
-
     /// Waits until every turn whose write the test has seen has ended, its clock read included:
     /// an answer naming no wait lands in a later turn, which refuses it.
     pub(in crate::engine::tick::turns) async fn wait_for_earlier_turns(&self) {

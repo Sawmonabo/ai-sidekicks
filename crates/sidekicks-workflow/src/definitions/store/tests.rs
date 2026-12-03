@@ -3,7 +3,6 @@ use std::sync::Arc;
 use rstest::rstest;
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::builder::{
@@ -368,8 +367,4 @@ async fn a_save_refuses_a_tool_binding_carrying_a_policy(
         })
         .expect("the test counts the workflows");
     assert_eq!(definitions, 0, "a refused save writes no workflow");
-}
-
-fn provider(id: &str) -> ProviderId {
-    ProviderId::new(id.to_owned()).expect("the id is a provider id")
 }

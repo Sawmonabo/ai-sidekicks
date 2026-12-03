@@ -12,7 +12,6 @@ use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use sidekicks_contracts::workflow::run::control::WorkflowNodeExecuteScope;
 use sidekicks_contracts::workflow::run::events::WorkflowNodeRun;
-use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::step::record::WorkflowPayloadRef;
 use sidekicks_contracts::workflow::run::trigger::WorkflowRunChainPlace;
 
@@ -109,18 +108,6 @@ fn started_node_run(
         names(executed_node_ids),
         names(reused_node_ids),
     )
-}
-
-/// How many step rows run `run_id` holds.
-fn step_rows(fixture: &Fixture, run_id: WorkflowRunId) -> i64 {
-    fixture
-        .rows
-        .query_row(
-            "SELECT COUNT(*) FROM workflow_steps WHERE workflow_run_id = ?1",
-            [run_id.text().as_str()],
-            |row| row.get(0),
-        )
-        .expect("the test counts the run's steps")
 }
 
 /// `A`'s two outputs, kept together as an artifact, are read back and split by their counts; one

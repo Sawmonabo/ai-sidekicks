@@ -115,10 +115,7 @@ impl WorkflowDefinitionStore {
     }
 
     /// Sets the provider every run of the workflow starts with, minting no version.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the workflow builder's settings handlers")
-    )]
+    #[expect(dead_code, reason = "the workflow builder's settings handlers")]
     pub(crate) async fn update_provider(
         &self,
         request: &WorkflowProviderUpdateRequest,

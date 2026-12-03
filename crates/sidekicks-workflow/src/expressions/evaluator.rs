@@ -402,15 +402,8 @@ mod tests {
 
     use super::{ExpressionEvaluator, ParamTemplate};
     use crate::expressions::bindings::{ExpressionError, test_expression_bindings};
-    use crate::expressions::lineage::{StepKey, StepOutputs};
+    use crate::expressions::lineage::StepOutputs;
     use crate::test_rows::test_node_id;
-
-    fn step_key(id: &str) -> StepKey {
-        StepKey {
-            node_id: test_node_id(id),
-            execution_index: 0,
-        }
-    }
 
     /// An item whose `json` is `json`.
     fn item(json: Value) -> WorkflowItem {
@@ -434,26 +427,6 @@ mod tests {
             TemplateText::Expression(template) => ParamTemplate::from(&template),
             TemplateText::Literal(literal) => unreachable!("{literal} is no template"),
         }
-    }
-
-    /// What the template `text` answers for one input item whose `json` is `item_json`.
-    async fn evaluated(item_json: Value, text: &str) -> Value {
-        let evaluator = ExpressionEvaluator::start().expect("the thread starts");
-        let step = evaluator
-            .open_step(
-                test_expression_bindings(vec![item(item_json)], no_steps()),
-                vec![template(text)],
-                &CancellationToken::new(),
-            )
-            .await
-            .expect("the step opens");
-        let [value] = step
-            .evaluate_item(0)
-            .await
-            .expect("the item evaluates")
-            .try_into()
-            .expect("one template gives one value");
-        value
     }
 
     /// On a real clock: a step canceled 50 ms into a `$distinct` over fifty thousand distinct

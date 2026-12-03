@@ -131,13 +131,10 @@ mod tests {
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
     use super::super::tests::WAIT;
-    use super::super::{
-        test_dispatch, test_dispatch_recording, test_ready_step, test_run_snapshot,
-    };
+    use super::super::{test_dispatch_recording, test_ready_step, test_run_snapshot};
     use crate::engine::event_record::{EngineFault, EngineRecorder};
     use crate::engine::ports::{EngineRecordSink, KeptEngineRecords, refusing_engine_ports};
-    use crate::engine::tick::{RunScope, test_run_scope};
-    use crate::kinds::step_context::StepContext;
+    use crate::engine::tick::test_run_scope;
     use crate::kinds::{NodeKind, NodeKindTable, PassThroughExecutor, StepFailure, test_kind};
     use crate::schema::schema_parts;
     use crate::secrets::resolution::STEP_SECRET_STATEMENT_CAPACITY;
@@ -171,32 +168,6 @@ mod tests {
             "params": params,
         }))
         .expect("the test's node reads")
-    }
-
-    /// Launches the first execution of `node`, the run's one node, over `inputs` in a manual run,
-    /// returning the run's scope with the launch's answer.
-    async fn launch(
-        database: &TestDatabase,
-        node: WorkflowNode,
-        inputs: Vec<Vec<Value>>,
-    ) -> (RunScope, Result<StepContext, StepFailure>) {
-        let scope = test_run_scope(WorkflowRunMode::Manual, vec![node.clone()]);
-        let snapshot = test_run_snapshot(&node);
-        let ready = test_ready_step(&scope, &node, inputs);
-        let (dispatch, _reports) = test_dispatch(database, Vec::new());
-        let launched = timeout(
-            WAIT,
-            dispatch.launch(
-                &scope,
-                &snapshot,
-                &ready,
-                &tool_then_main_kind(),
-                CancellationToken::new(),
-            ),
-        )
-        .await
-        .expect("the launch answers in time");
-        (scope, launched)
     }
 
     /// A secret whose record cannot be read fails the step, and the failure goes to the engine's

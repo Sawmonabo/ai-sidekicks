@@ -20,10 +20,7 @@ const KEEP_SQL: &str = "UPDATE workflow_runs SET kept = @kept WHERE id = @workfl
 impl WorkflowRunDeletion {
     /// Sets or clears the run's Keep mark and appends its `workflow.run.keepChanged` in that write.
     /// Fails with [`WorkflowRunDeletionError::NotFound`] for a run there is none of.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the workflow.run.keep.update handler")
-    )]
+    #[expect(dead_code, reason = "the workflow.run.keep.update handler")]
     pub(crate) async fn set_keep(
         &self,
         keep_set: WorkflowRunKeepSet,
