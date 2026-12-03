@@ -20,7 +20,6 @@ use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_store::database::writer::DatabaseWriter;
-use sidekicks_workspace::clone::service::CloneAttachedListener;
 const TITLE: &str = "Add the export button";
 const MANAGED_MOUNTS: &str = "SELECT count(*) FROM repo_mounts WHERE origin = 'managed'";
 

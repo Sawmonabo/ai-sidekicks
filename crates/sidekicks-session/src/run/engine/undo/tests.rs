@@ -17,8 +17,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
-use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
-use sidekicks_store::events::projection::SessionProjection as _;
+use sidekicks_store::events::log_service::test_fixture::open_log;
 use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
 use sidekicks_store::events::session::appender::SessionEventDraft;
 use tempfile::TempDir;
@@ -42,7 +41,6 @@ struct Fixture {
     engine: Arc<RunEngine>,
     session_id: SessionId,
     run_id: RunId,
-    log: TestLog,
     _home: TempDir,
 }
 
@@ -68,7 +66,6 @@ impl Fixture {
             engine,
             session_id,
             run_id,
-            log,
             _home: home,
         }
     }

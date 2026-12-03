@@ -12,7 +12,6 @@ use sidekicks_contracts::session::restore::SessionRestoreTarget;
 use sidekicks_contracts::transcript::turn_attribution::EpochPosition;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
 use sidekicks_store::events::log_service::test_fixture::open_log;
 use sidekicks_store::events::session::appender::SessionEventAppender;
@@ -31,22 +30,6 @@ async fn start(engine: &RunEngine, run_id: RunId, opening: Option<QueueItemId>) 
         .await
         .expect("the turn's start is written")
         .map(|started| started.turn_number.get())
-}
-
-// Writes the completed end of turn `turn_number` of `run_id`, asserting it is no duplicate.
-async fn end(engine: &Arc<RunEngine>, run_id: RunId, turn_number: u64) {
-    let is_written = engine
-        .record_turn_end(
-            run_id,
-            ProviderTurnEnd {
-                turn_number: SafeInt::new(turn_number).expect("a small turn"),
-                outcome: TurnOutcome::Completed,
-            },
-        )
-        .await
-        .expect("the turn's end is written")
-        .log_resend_failure(run_id);
-    assert!(is_written, "turn {turn_number}'s end is no duplicate");
 }
 
 fn epoch_position(epoch: u64, position: u64) -> EpochPosition {

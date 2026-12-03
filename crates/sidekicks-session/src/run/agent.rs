@@ -501,9 +501,7 @@ mod tests {
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
     use sidekicks_provider::driver::PROVIDERS;
-    use sidekicks_store::database::writer::test_file::{
-        TestDatabase, test_run_id, test_session_id,
-    };
+    use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
     use sidekicks_store::events::session::read::session_read_bound;
 
     use super::{RunAgent, RunAgentReader, SessionLead, read_session_lead};
@@ -549,23 +547,6 @@ mod tests {
                 "2026-10-28T09:00:00.000Z",
             );
             self.sequence += 1;
-        }
-
-        // Queues a run for `agent_id`, naming it by id.
-        fn queue_run(&mut self, agent_id: &str) -> RunId {
-            let run_id = test_run_id();
-            self.write_of_run(
-                SessionEventType::AgentRunQueued,
-                &json!({ "agentId": agent_id }),
-                Some(&run_id),
-            );
-            run_id
-        }
-
-        fn run_agent(&self, run_id: &RunId) -> RunAgent {
-            RunAgentReader::new(&self.connection)
-                .read_agent_binding(&self.session_id, run_id)
-                .expect("the run's agent reads")
         }
 
         fn switch(&mut self, agent_id: &str, to: &Value, landed: &str) {

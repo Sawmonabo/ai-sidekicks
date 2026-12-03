@@ -226,26 +226,3 @@ fn entry_of(draft: EntryDraft) -> Result<ReasoningEntry, TranscriptReadError> {
 fn cursor_at(position: i64) -> EventCursor {
     encode_event_cursor(position).expect("a position read from the log is a cursor position")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::read_reasoning;
-    use crate::transcript::test_log::{TranscriptTestLog, wire_message};
-    use serde_json::{Value, json};
-    use sidekicks_contracts::run::id::RunId;
-    use sidekicks_contracts::session::event_cursor::encode_event_cursor;
-    use sidekicks_contracts::session::id::SessionId;
-
-    // The reasoning page of `run_id` after `after_cursor`, as JSON.
-    fn read(log: &TranscriptTestLog, run_id: RunId, after_cursor: Option<i64>) -> Value {
-        let mut request = json!({ "runId": run_id });
-        if let Some(position) = after_cursor {
-            request["afterCursor"] =
-                json!(encode_event_cursor(position).expect("a test position is a cursor"));
-        }
-        let request = serde_json::from_value(request).expect("the test's request reads");
-        let page = read_reasoning(&log.session_log.reader(), &|_: &SessionId| None, &request)
-            .expect("the reasoning reads");
-        wire_message(&page).0
-    }
-}

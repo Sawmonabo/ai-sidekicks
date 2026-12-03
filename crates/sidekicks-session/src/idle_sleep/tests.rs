@@ -6,12 +6,9 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use jiff::{SignedDuration, Timestamp};
-use rusqlite::params;
 use sidekicks_contracts::command::AgentCommandEndedPayload;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::WallClockTimer;
 use sidekicks_provider::command::running_set::{CommandEndingAppender, RunningCommandSets};
 use sidekicks_provider::driver::PROVIDERS;
@@ -74,7 +71,6 @@ struct Fixture {
     database: TestDatabase,
     idle_sleep: Arc<SessionIdleSleep>,
     _process_waker: Arc<DriverWake>,
-    transition_lock: Arc<KeyedLock<SessionId>>,
 }
 
 /// An idle sleep over a test database whose sessions run on the table's first provider, answered
@@ -102,7 +98,7 @@ async fn fixture(driver: MockProviderDriver) -> Fixture {
         writer,
         providers: Arc::new(registry_of_first_provider(Arc::clone(&driver))),
         read_damaged_from_sequence,
-        transition_lock: Arc::clone(&transition_lock),
+        transition_lock,
         running_commands,
         scheduler: Arc::new(Scheduler::start(
             Arc::new(WallClockTimer::new().expect("the wall-clock timer is made")),
@@ -118,7 +114,6 @@ async fn fixture(driver: MockProviderDriver) -> Fixture {
         database,
         idle_sleep,
         _process_waker: process_waker,
-        transition_lock,
     }
 }
 
@@ -134,23 +129,6 @@ impl Fixture {
         );
         insert_lead(&self.database, session_id, PROVIDERS[0].id);
         session_id
-    }
-
-    /// Queues a message on `session_id`'s lead queue, as a send does.
-    fn queue_message(&self, session_id: SessionId) {
-        let now = WireInstant::now();
-        self.database
-            .reader()
-            .execute(
-                "INSERT INTO queue_items (id, session_id, payload, position, created_at, updated_at)
-                 VALUES (?1, ?2, '{\"content\":\"Look again\"}', 0, ?3, ?3)",
-                params![
-                    mint_uuid_v7().to_string(),
-                    session_id.text().as_str(),
-                    now.as_str()
-                ],
-            )
-            .expect("the test queues a message");
     }
 
     /// Follows `session_id` awake as its opening does, then runs a check that starts its idle

@@ -201,13 +201,3 @@ impl SessionExchangeStore {
             .transpose()?)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::ExchangePeer;
-    use sidekicks_contracts::session::id::SessionId;
-    // A line as the other session's id and the count.
-    fn count(line: Option<ExchangePeer>) -> Option<(SessionId, u64)> {
-        line.map(|line| (line.peer_session_id, line.message_count.get()))
-    }
-}

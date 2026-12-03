@@ -19,7 +19,6 @@ use sidekicks_provider::driver::contract::params_and_results::{
     ProviderReportedLevel, SessionProcessState,
 };
 use sidekicks_provider::run::posture::compose_execution_posture;
-use sidekicks_session::console_state::read_session_mode;
 use sidekicks_session::permission_level::read_session_permission_level;
 use sidekicks_session::run::session_posture::SessionPostureSource as _;
 use sidekicks_std::mutex_lock::lock;

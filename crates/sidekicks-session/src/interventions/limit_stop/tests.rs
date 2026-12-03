@@ -9,12 +9,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 use futures::FutureExt as _;
 use rstest::rstest;
-use rusqlite::{Connection, params};
-use serde_json::Value;
-use sidekicks_contracts::run::events::{DaemonInterventionActor, InterventionActor};
-use sidekicks_contracts::run::intervention::{
-    InterventionId, InterventionType, LimitInterruptRecord, RunLimit,
-};
+use rusqlite::params;
+use sidekicks_contracts::run::intervention::{InterventionId, LimitInterruptRecord, RunLimit};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::contract::MockProviderDriver;
@@ -25,10 +21,9 @@ use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
 use sidekicks_store::database::statement::DATABASE_NOW_SQL;
 use tokio::sync::oneshot;
 
-use crate::interventions::service::InterventionTarget;
 use crate::interventions::service::tests::{Harness, applied, harness};
 use crate::run::engine::test_fixture::stored_run_state;
-use crate::run::engine::tests::{hold_cut, turn};
+use crate::run::engine::tests::hold_cut;
 use crate::run::limit_interrupter::{LimitInterruptFailure, LimitInterrupter};
 use crate::run::state_change::RunStateChange;
 

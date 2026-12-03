@@ -17,7 +17,6 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::{
     AgentRunInterveneRequest, AgentRunInterveneResponse, InterventionInterruptRequest,
 };
-use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::turn::ProviderTurnId;
@@ -25,7 +24,6 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::error_causes::unanswered;
 use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding};
@@ -35,9 +33,7 @@ use sidekicks_provider::driver::run_control::{
 use sidekicks_provider::driver::test_registry::{
     bind_run_to_first_provider, registry_of_first_provider,
 };
-use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::log_service::test_fixture::open_log;
@@ -49,11 +45,8 @@ use super::{
 use crate::interventions::interrupt_queue::InterruptQueue;
 use crate::interventions::service::test_fixture::EngineQueue;
 use crate::questions::schema::schema_parts;
-use crate::queue_store::QueueItemBody;
-use crate::queue_store::test_items::{test_queue_item, words, write_item};
 use crate::run::engine::RunEngine;
 use crate::run::engine::test_fixture::{insert_run, stored_run_state, test_engine};
-use crate::run::state_change::RunStateChange;
 
 /// A service over a test database holding one running run, at version 1, bound to the table's
 /// first provider, whose driver is `driver`.
@@ -72,10 +65,6 @@ pub(crate) struct Harness {
     pub(crate) run_id: RunId,
     /// How many interrupt holds the run queue has taken.
     pub(crate) holds_taken: Arc<AtomicUsize>,
-    /// How many `Send now`s the run queue was asked for.
-    sent_now: Arc<AtomicUsize>,
-    // The writer the test queues messages through.
-    writer: Arc<DatabaseWriter>,
     /// The choice of each hold the run queue let go, in order.
     releases: Arc<Mutex<Vec<InterruptPendingChoice>>>,
     // The engine's posture files.
@@ -120,9 +109,7 @@ async fn harness_reading_priority(
     );
     let holds_taken = Arc::clone(&queue.holds_taken);
     let releases = Arc::clone(&queue.releases);
-    let sent_now = Arc::clone(&queue.sent_now);
     let queue: Arc<dyn InterruptQueue> = Arc::new(queue);
-    let writer = Arc::clone(&log.writer);
     engine
         .set_interrupt_queue(Arc::downgrade(&queue) as Weak<dyn InterruptQueue>)
         .unwrap_or_else(|_| panic!("the engine is handed the queue once"));
@@ -143,8 +130,6 @@ async fn harness_reading_priority(
         session_id,
         run_id,
         holds_taken,
-        sent_now,
-        writer,
         releases,
         _home: home,
     }
@@ -208,31 +193,6 @@ impl Harness {
             .expect("each event reads")
     }
 
-    /// Reports the provider moved the run to `entry`, as its event delivery does.
-    async fn report(&self, entry: RunStateEntry) {
-        let written = self
-            .engine
-            .apply_provider_state_change(RunStateChange::new(self.run_id, entry), None)
-            .await
-            .expect("the provider's report is written");
-        assert!(
-            written.resend_failure.is_none(),
-            "{:?}",
-            written.resend_failure
-        );
-    }
-
-    /// Queues a message for the run and answers its id.
-    async fn queue_message(&self) -> QueueItemId {
-        let mut item = test_queue_item(
-            self.session_id,
-            self.run_id,
-            QueueItemBody::Message(words("Look again")),
-        );
-        item.client_idempotency_key = Some(key(OTHER_KEY));
-        write_item(&self.writer, &item).await
-    }
-
     /// Puts the run in `state` at `version`.
     pub(crate) fn set_run(&self, state: &str, version: i64) {
         self.database
@@ -268,16 +228,6 @@ fn interrupt(run_id: RunId, version: u64, reason: &str) -> AgentRunInterveneRequ
         client_idempotency_key: key(KEY),
         reason: Some(FreeFormText::new(reason.to_owned()).expect("a test reason")),
         deliver_first: None,
-    })
-}
-
-fn send_now(run_id: RunId, item_id: QueueItemId) -> AgentRunInterveneRequest {
-    AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::NextTurn {
-        target_run_id: run_id,
-        expected_run_version: SafeInt::new(1).expect("a test version"),
-        client_idempotency_key: key(KEY),
-        reason: None,
-        deliver_first: Some(item_id),
     })
 }
 

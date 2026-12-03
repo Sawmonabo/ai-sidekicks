@@ -10,7 +10,6 @@ use std::time::Duration;
 use rusqlite::ffi;
 use sidekicks_contracts::event::envelope::{SourceEpoch, SourcePosition};
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -153,10 +152,6 @@ fn uncaptured_window(
 
 fn test_path(path: &str) -> FilesystemPath {
     FilesystemPath::new(path.to_owned()).expect("a test path")
-}
-
-fn tool_call(id: &str) -> ToolCallId {
-    ToolCallId::new(id.to_owned()).expect("a test tool call id")
 }
 
 /// A current shadow of `path` in `session_id` holding `content` and `facts`.
