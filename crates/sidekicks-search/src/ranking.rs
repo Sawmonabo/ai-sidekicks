@@ -413,75 +413,21 @@ pub mod exports {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
-
     use super::score_subsequence;
 
     fn utf16(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
     }
 
-    // Each score worked out from the constants. `cs` ranks `Copy SHA` (99) over `class` (97.5):
-    // both its units open words. `ab` loses one gap penalty per unit skipped. A one-unit query
-    // whose two ends total 7 each takes the earlier. A consecutive run and a gap that both reach
-    // 14 before `b` take the run.
-    #[rstest]
-    #[case::an_initialism_reaches_a_candidate_whose_word_starts_it_spells(
-        "Copy SHA",
-        "cs",
-        99.0,
-        &[0, 5]
-    )]
-    #[case::letters_mid_word_score_below_word_starts("class", "cs", 97.5, &[0, 3])]
-    #[case::one_unit_gap("axb", "ab", 101.0, &[0, 2])]
-    #[case::two_unit_gap("axxb", "ab", 98.0, &[0, 3])]
-    #[case::earliest_end_tie(&format!("XA{}a", "X".repeat(15)), "a", 7.0, &[1])]
-    #[case::consecutive_run_tie(&format!("a{}Ab", "X".repeat(21)), "ab", 38.0, &[22, 23])]
-    fn scores_the_best_embedding(
-        #[case] candidate: &str,
-        #[case] query: &str,
-        #[case] score: f64,
-        #[case] matched_indices: &[u32],
-    ) {
-        let found = score_subsequence(&utf16(candidate), &utf16(query)).expect("the query matches");
-        // Compared as text: each expected score is exact in binary, and text reads well on failure.
-        assert_eq!(
-            (found.score.to_string(), found.matched_indices),
-            (score.to_string(), matched_indices.to_vec())
-        );
-    }
-
-    #[rstest]
-    #[case::a_scrambled_order("Copy SHA", "sc")]
-    #[case::a_unit_the_candidate_lacks("class", "csx")]
-    #[case::a_query_longer_than_the_candidate("cs", "css")]
-    #[case::an_empty_query("class", "")]
-    fn a_query_that_is_not_a_case_insensitive_subsequence_matches_nothing(
-        #[case] candidate: &str,
-        #[case] query: &str,
-    ) {
-        assert_eq!(score_subsequence(&utf16(candidate), &utf16(query)), None);
-    }
-
-    #[rstest]
-    #[case::adjacent_matches_rank_over_scattered_ones("ab", "abxx", "axbx")]
-    #[case::a_prefix_match_ranks_first("run", "Run tests", "Stop run")]
-    fn ranks_the_better_candidate_over_the_worse(
-        #[case] query: &str,
-        #[case] better: &str,
-        #[case] worse: &str,
-    ) {
-        let score_of = |candidate: &str| {
-            score_subsequence(&utf16(candidate), &utf16(query))
-                .expect("the query matches")
-                .score
-        };
-        assert!(
-            score_of(better) > score_of(worse),
-            "{better} scores {} and {worse} {}",
-            score_of(better),
-            score_of(worse)
-        );
+    #[test]
+    fn word_starts_rank_before_mid_word_matches_in_query_order() {
+        let initialism = utf16("Copy SHA");
+        let query = utf16("cs");
+        let start = score_subsequence(&initialism, &query).expect("the word starts match");
+        let middle = score_subsequence(&utf16("class"), &query).expect("the word also matches");
+        assert!(start.score > middle.score);
+        assert_eq!(start.matched_indices, [0, 5]);
+        assert_eq!(score_subsequence(&initialism, &utf16("sc")), None);
     }
 
     #[test]

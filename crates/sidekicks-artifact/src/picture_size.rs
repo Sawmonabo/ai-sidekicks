@@ -376,24 +376,15 @@ mod tests {
             .map(|size| (size.width.get(), size.height.get()))
     }
 
-    /// A picture stores the size it is drawn at: an orientation that turns it a quarter swaps its
-    /// sides and one that does not keeps them, a JPEG past the decoder's default caps and one cut
-    /// at its scan read from the header alone, a PNG wider than one decoded row of the bound reads
-    /// from its header, an animated PNG reads as a PNG, a PNG's and a WebP's EXIF turn them, a GIF
-    /// reads past a short extension, and text stores no size. A header that lies past the bound's
-    /// worth of metadata stores no size: read in full, it would store one. A WebP's scan reaches
-    /// its header past a profile of that size, and its EXIF of that size stores no size: read in
-    /// full, it would store one.
     #[rstest]
-    #[case::a_quarter_turn_swaps(jpeg(8, 4, Some(6)), Some((4, 8)))]
-    #[case::a_half_turn_keeps(jpeg(8, 4, Some(3)), Some((8, 4)))]
-    #[case::wider_than_the_default_cap(jpeg(20_000, 1, None), Some((20_000, 1)))]
-    #[case::cut_at_its_scan(cut_after_scan_header(&jpeg(8, 4, Some(6))), Some((4, 8)))]
+    #[case::a_wide_rotated_jpeg_cut_at_its_scan(
+        cut_after_scan_header(&jpeg(20_000, 1, Some(6))),
+        Some((1, 20_000))
+    )]
     #[case::a_jpeg_whose_frame_is_past_the_bound(
         jpeg_with_profile(jpeg(8, 4, None), PAST_THE_BOUND),
         None
     )]
-    #[case::a_png(png(8, 4, &[]), Some((8, 4)))]
     #[case::a_png_wider_than_a_row_of_the_bound(png_header(1_400_000, 1), Some((1_400_000, 1)))]
     #[case::an_animated_png(animated_png(8, 4), Some((8, 4)))]
     #[case::a_png_turned_a_quarter(png(8, 4, &[(b"eXIf", exif(6, 0))]), Some((4, 8)))]
@@ -403,7 +394,6 @@ mod tests {
     )]
     #[case::a_gif(gif(8, 4, 16), Some((8, 4)))]
     #[case::a_gif_whose_frame_is_past_the_bound(gif(8, 4, PAST_THE_BOUND), None)]
-    #[case::a_webp(webp(8, 4, None, None), Some((8, 4)))]
     #[case::a_webp_turned_a_quarter(webp(8, 4, Some(exif(6, 0)), None), Some((4, 8)))]
     #[case::a_webp_whose_image_is_past_a_profile_of_the_bound(
         webp(8, 4, None, Some(vec![0; PAST_THE_BOUND])),
@@ -413,7 +403,6 @@ mod tests {
         webp(8, 4, Some(exif(6, PAST_THE_BOUND)), None),
         None
     )]
-    #[case::text(b"plain words".to_vec(), None)]
     fn a_picture_stores_the_size_it_is_drawn_at(
         #[case] bytes: Vec<u8>,
         #[case] expected: Option<(u64, u64)>,

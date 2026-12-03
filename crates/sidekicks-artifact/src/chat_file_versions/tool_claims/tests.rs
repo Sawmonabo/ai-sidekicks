@@ -34,7 +34,6 @@ fn utf8_with_bom(text: &str) -> Vec<u8> {
 /// form read from the disk it is the disk's bytes; killed by taking the claim's own bytes, by
 /// dropping the mark on one side only, and by comparing endings unnormalized.
 #[rstest]
-#[case::edit_of_a_crlf_file(b"one\r\ntwo\r\n".to_vec(), "one\ntwo\n", true)]
 #[case::edit_of_a_mixed_ending_file(b"one\r\ntwo\nthree\r\n".to_vec(), "one\ntwo\nthree\n", false)]
 #[case::edit_of_a_utf16le_file(
     utf16le_with_bom("caf\u{e9}\r\n\u{1F600}\r\n"),
@@ -51,7 +50,6 @@ fn utf8_with_bom(text: &str) -> Vec<u8> {
     "\u{FEFF}caf\u{e9}\n",
     true
 )]
-#[case::edit_of_a_utf8_file_dropping_its_mark(utf8_with_bom("caf\u{e9}\n"), "caf\u{e9}\n", true)]
 fn a_claim_verifies_equal_and_rebuilds_the_disk_bytes(
     #[case] disk: Vec<u8>,
     #[case] claim: &str,

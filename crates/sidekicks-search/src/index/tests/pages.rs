@@ -3,8 +3,6 @@
 //! one document once its terminal document lands and not at all before, and its documents are
 //! replaced together; a page never ends inside a word.
 
-use rstest::rstest;
-
 use crate::index::collector::{PreparedQuery, row_scores};
 use crate::index::phrase::query_phrases;
 use crate::index::{
@@ -68,27 +66,15 @@ fn scores(index: &SearchIndex, words: &SearchQuery) -> Vec<(u64, u64)> {
     scores
 }
 
-// A row of two pages applied without its terminal document is found by nothing and leaves N, n, the
-// token total and every other row's score as they were without it, to the bit. Once its terminal
-// document lands in a later commit, it is found once by a phrase across its page edge, and by two
-// words on different pages; its count is its whole text's, a token two phrases cover counted once;
-// and N, n, the token total and every row's score equal the index holding the same text as one
-// document, to the bit. Killed by admitting a row whose terminal document is not live, by leaving
-// such a row's length or its matched pages in a total, by dropping the edge document (the phrase
-// misses the row), by counting an edge's matches that do not cross, by a long row's length summed
-// over its pages' lengths (each one too long), by counting each page or edge in N or n, and by a
-// page's own hit beside its row's.
-#[rstest]
-#[case::a_phrase_across_the_page_edge(
-    &["words before alpha ", "beta words after"],
-    &["alpha-beta", "beta", "words"]
-)]
-#[case::words_on_different_pages(&["deploy words ", "words rollback"], &["deploy", "rollback"])]
-fn a_long_row_is_found_counted_and_scored_as_its_whole_text(
-    #[case] pages: &[&str],
-    #[case] words: &[&str],
-) {
-    let mut documents = long_row(pages);
+// A row is visible only after its last document commits, and a replacement removes all its pages.
+#[test]
+fn a_paged_row_searches_as_one_row_then_leaves_no_old_pages() {
+    let pages = ["words before alpha ", "beta words after"];
+    let queries = [
+        query(&["alpha-beta", "beta", "words"], false),
+        query(&["before", "after"], false),
+    ];
+    let mut documents = long_row(&pages);
     let terminal = documents
         .pop()
         .expect("a row's documents end with its terminal document");
@@ -105,14 +91,15 @@ fn a_long_row_is_found_counted_and_scored_as_its_whole_text(
     whole
         .apply(&batch(1, other_rows()))
         .expect("the other rows apply");
-    let words = query(words, false);
 
-    assert_eq!(search(&paged, &words), search(&whole, &words));
-    assert_eq!(
-        live_counts(&paged.current_version(), &words),
-        live_counts(&whole.current_version(), &words)
-    );
-    assert_eq!(scores(&paged, &words), scores(&whole, &words));
+    for words in &queries {
+        assert_eq!(search(&paged, words), search(&whole, words));
+        assert_eq!(
+            live_counts(&paged.current_version(), words),
+            live_counts(&whole.current_version(), words)
+        );
+        assert_eq!(scores(&paged, words), scores(&whole, words));
+    }
 
     paged
         .apply(&IndexBatch {
@@ -126,55 +113,46 @@ fn a_long_row_is_found_counted_and_scored_as_its_whole_text(
         .apply(&batch(2, vec![event(ROW_KEY, SESSION, &text)]))
         .expect("the whole row applies");
 
-    assert_eq!(search(&paged, &words), (vec![SESSION], vec![vec![ROW_KEY]]));
-    let found = paged
-        .find_in_session(SESSION, &words)
-        .expect("the find reads");
-    assert_eq!(found.row_keys, [ROW_KEY]);
-    assert_eq!(
-        found.match_counts,
-        [u32::try_from(mark_matches(&text, &words).len()).expect("a short text's marks")]
-    );
-    assert_eq!(
-        live_counts(&paged.current_version(), &words),
-        live_counts(&whole.current_version(), &words)
-    );
-    assert_eq!(scores(&paged, &words), scores(&whole, &words));
-}
-
-// Killed by a replacement that keeps the row's earlier pages or its edges, deleting only where a
-// key repeats inside one batch.
-#[test]
-fn a_row_that_shrank_to_one_page_leaves_no_page_behind() {
-    let folder = ScratchFolder::new("shrunk-pages");
-    let index = open_index(folder.path());
-    index
-        .apply(&IndexBatch {
-            long_row_documents: long_row(&["alpha words ", "beta words ", "gamma quokka"]),
-            ..batch(1, Vec::new())
-        })
-        .expect("the pages apply");
-    let shrunk = vec![event(ROW_KEY, SESSION, "delta words")];
-    index
-        .apply(&batch(2, shrunk))
-        .expect("the shrunk row applies");
-
-    for word in ["alpha", "beta", "quokka", "words-beta"] {
+    for words in &queries {
+        assert_eq!(search(&paged, words), (vec![SESSION], vec![vec![ROW_KEY]]));
+        let found = paged
+            .find_in_session(SESSION, words)
+            .expect("the find reads");
+        assert_eq!(found.row_keys, [ROW_KEY]);
         assert_eq!(
-            search(&index, &query(&[word], false)),
-            (Vec::new(), Vec::new()),
-            "{word}"
+            found.match_counts,
+            [u32::try_from(mark_matches(&text, words).len()).expect("a short text's marks")]
+        );
+        assert_eq!(
+            live_counts(&paged.current_version(), words),
+            live_counts(&whole.current_version(), words)
+        );
+        assert_eq!(scores(&paged, words), scores(&whole, words));
+    }
+
+    let shrunk = vec![event(ROW_KEY, SESSION, "delta words")];
+    paged
+        .apply(&batch(3, shrunk.clone()))
+        .expect("the shrunk row applies");
+    whole
+        .apply(&batch(3, shrunk))
+        .expect("the whole row shrinks");
+
+    for word in ["alpha-beta", "alpha", "beta", "after", "words", "delta"] {
+        let words = query(&[word], false);
+        assert_eq!(search(&paged, &words), search(&whole, &words));
+        assert_eq!(
+            live_counts(&paged.current_version(), &words),
+            live_counts(&whole.current_version(), &words)
         );
     }
     assert_eq!(
-        search(&index, &query(&["delta"], false)),
-        (vec![SESSION], vec![vec![ROW_KEY]])
+        paged
+            .find_in_session(SESSION, &query(&["words"], false))
+            .expect("the find reads")
+            .match_counts,
+        [1]
     );
-    let found = index
-        .find_in_session(SESSION, &query(&["words"], false))
-        .expect("the find reads");
-    assert_eq!(found.match_counts, [1]);
-    assert_eq!(index.current_version().live_rows, 1);
 }
 
 // Killed by ending a page at the text's end whatever it ends inside, which cuts a word in two.
