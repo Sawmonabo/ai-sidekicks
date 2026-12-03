@@ -478,15 +478,6 @@ mod tests {
         RawValue::from_string(value.to_string()).expect("a JSON value is raw JSON")
     }
 
-    // The result with its reason text blanked, so two refusals compare by what they grant.
-    fn without_reason(result: &Value) -> Value {
-        let mut grant = result.clone();
-        if let Some(reason) = grant.pointer_mut("/contentItems/0/text") {
-            *reason = json!("");
-        }
-        grant
-    }
-
     #[test]
     fn an_answer_that_does_not_fit_its_ask_composes_nothing() {
         let answers = CodexServerRequestAnswer::Answered {

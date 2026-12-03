@@ -27,12 +27,9 @@ pub(crate) fn read_claude_process_auto_memory(
 }
 
 /// What a session's `Auto memory` value is read from, each `None` where it holds no value.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the Claude driver's memory read and switch call it"
-    )
+#[expect(
+    dead_code,
+    reason = "the Claude driver's memory read and switch call it"
 )]
 pub(crate) struct ClaudeAutoMemorySources<'a> {
     /// The value of the process serving the session, or of the one a restart brings back, as
@@ -53,12 +50,9 @@ pub(crate) struct ClaudeAutoMemorySources<'a> {
 /// the running process, the stored switch (a managed file's value outranks it), the kept value,
 /// the variable, the settings files, then on. A stored switch that differs from a running process
 /// waits for the session's next turn.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the Claude driver's memory read and switch call it"
-    )
+#[expect(
+    dead_code,
+    reason = "the Claude driver's memory read and switch call it"
 )]
 pub(crate) fn read_claude_auto_memory(sources: &ClaudeAutoMemorySources<'_>) -> SessionAutoMemory {
     let managed = match sources.setting {
@@ -84,12 +78,9 @@ pub(crate) fn read_claude_auto_memory(sources: &ClaudeAutoMemorySources<'_>) -> 
 /// When a press of the switch takes effect: from the session's next turn while a process serves
 /// the session or a restart brings one back, since Claude Code takes it between turns, and at once
 /// otherwise.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the press of the Claude driver's memory switch calls it"
-    )
+#[expect(
+    dead_code,
+    reason = "the press of the Claude driver's memory switch calls it"
 )]
 pub(crate) fn claude_auto_memory_applies_at(
     state: SessionProcessState,

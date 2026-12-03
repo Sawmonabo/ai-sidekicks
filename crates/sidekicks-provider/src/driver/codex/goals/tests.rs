@@ -5,10 +5,8 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rstest::rstest;
 use serde_json::{Value, json};
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_ipc::domain_error::DomainError;
 
 use super::{CodexSessionGoals, no_turn_words};
 use crate::driver::codex::run::routes::CodexGoalReplaceEnd;
@@ -61,36 +59,6 @@ impl DaemonTurnBindingResolver for OpeningBindings {
         session_id: SessionId,
     ) -> BoxFuture<'_, Result<DaemonTurnAdmission, DaemonTurnBindingError>> {
         self.bindings.admit_daemon_turn(session_id)
-    }
-}
-
-/// Refuses every daemon turn's admission for want of a current account.
-struct RefusingAdmission;
-
-impl DaemonTurnBindingResolver for RefusingAdmission {
-    fn open_daemon_turn_binding(
-        &self,
-        _run_id: RunId,
-        session_id: SessionId,
-        _process: DaemonTurnProcess,
-    ) -> BoxFuture<'_, Result<DaemonTurnBinding, DaemonTurnBindingError>> {
-        async move { Err(DaemonTurnBindingError::NoProviderSession { session_id }) }.boxed()
-    }
-
-    fn admit_daemon_turn(
-        &self,
-        session_id: SessionId,
-    ) -> BoxFuture<'_, Result<DaemonTurnAdmission, DaemonTurnBindingError>> {
-        async move {
-            Err(DaemonTurnBindingError::Refused {
-                session_id,
-                refusal: Box::new(DomainError::new(
-                    "no current account".to_owned(),
-                    RefusalCode::ProviderAccountCurrentNotSet,
-                )),
-            })
-        }
-        .boxed()
     }
 }
 

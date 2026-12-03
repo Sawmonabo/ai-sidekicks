@@ -1,12 +1,9 @@
 //! Whether the person keeps Claude Code from updating itself, and which release channel its
 //! updates follow, read from their own environment and settings files as Claude Code reads them,
 //! never from the daemon's own process environment.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the driver's update read, which the provider section's refresh calls"
-    )
+#![expect(
+    dead_code,
+    reason = "the driver's update read, which the provider section's refresh calls"
 )]
 
 use std::path::{Path, PathBuf};

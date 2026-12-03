@@ -115,12 +115,9 @@ pub(crate) enum ClaudeForkPoint {
 /// Claude Code's own rewind does: after the entry's parent, followed past any `progress` row, or at
 /// the start for the first entry. Fails with `InvalidInput` for a conversation id that is not one
 /// plain path component, and as the file cannot be listed or read.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the undo's fork before Claude Code's last compaction runs it"
-    )
+#[expect(
+    dead_code,
+    reason = "the undo's fork before Claude Code's last compaction runs it"
 )]
 pub(crate) async fn read_claude_fork_point(
     config_folder: &Path,

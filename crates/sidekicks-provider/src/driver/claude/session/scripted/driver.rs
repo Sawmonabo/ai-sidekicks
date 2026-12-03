@@ -211,11 +211,6 @@ impl RecordedRelaunches {
         lock(&self.opened).clone()
     }
 
-    /// The bindings the driver asked legs alone for, with no cursor, in the order it asked.
-    pub(crate) fn legs_opened(&self) -> Vec<(SessionId, RuntimeBindingId)> {
-        lock(&self.legs_opened).clone()
-    }
-
     /// The relaunches once `count` are reported, each after the process it started, which a start
     /// reader sees first.
     pub(crate) async fn reported(

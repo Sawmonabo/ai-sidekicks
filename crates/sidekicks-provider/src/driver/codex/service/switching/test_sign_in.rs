@@ -145,21 +145,17 @@ pub(crate) struct AnsweredHand {
     pub(crate) login: Value,
     /// The account the service carried when the login came, before its answer.
     pub(crate) carried_at_login: Option<ProviderAccountId>,
-    /// The answers the service wrote meanwhile to requests of Codex's, such as a refresh.
-    pub(crate) answers: Vec<Value>,
 }
 
 /// Answers each request the switching service sends up to its login: a sign-out at once, and the
 /// login, answered or refused where `is_login_refused`, once it noted the account the service
 /// carried when the login came. Any other request before the login fails the test, an account
-/// read under the hand among them. An answer the service writes to a request of Codex's is kept
-/// aside.
+/// read under the hand among them.
 pub(crate) async fn answer_through_login(
     scripted: &mut ScriptedCodexService,
     is_login_refused: bool,
 ) -> AnsweredHand {
     let mut methods = Vec::new();
-    let mut answers = Vec::new();
     loop {
         let message = scripted
             .script
@@ -167,7 +163,6 @@ pub(crate) async fn answer_through_login(
             .await
             .expect("the service sends its next message");
         let Some(method) = message["method"].as_str().map(str::to_owned) else {
-            answers.push(message);
             continue;
         };
         methods.push(method.clone());
@@ -192,7 +187,6 @@ pub(crate) async fn answer_through_login(
             methods,
             login: message,
             carried_at_login,
-            answers,
         };
     }
 }

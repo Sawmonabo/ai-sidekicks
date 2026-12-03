@@ -292,12 +292,6 @@ impl CodexExports {
         answer
     }
 
-    /// The scheduler the launches' export checks run on, which a test counts them on.
-    #[cfg(test)]
-    pub(crate) fn scheduler(&self) -> &Scheduler {
-        &self.scheduler
-    }
-
     /// The hand-off's drain, which the first call takes and every later one answers `None`.
     pub(crate) fn take_drain(self: &Arc<Self>) -> Option<CodexExportDrain> {
         let items = lock(&self.drain_items).take()?;
@@ -466,13 +460,6 @@ impl CodexExports {
         if made_request && is_stopped {
             self.offer(read_rollouts);
         }
-    }
-
-    /// Whether `service_id`'s service has an exporting launch; the read sweeps the launches whose
-    /// tag or service is gone, as every read does.
-    #[cfg(test)]
-    pub(crate) fn is_exporting(&self, service_id: CodexServiceId) -> bool {
-        self.with_live(|launches| launches.newest_of(service_id).is_some())
     }
 
     /// Opens or closes `window`, a review on a session of `service_id`'s newest launch, which

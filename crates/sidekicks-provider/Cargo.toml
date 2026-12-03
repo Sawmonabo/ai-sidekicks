@@ -107,7 +107,6 @@ sidekicks-workspace = { workspace = true, features = ["test-support"] }
 # The paused clock the drivers' and the command waits' tests drive.
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
-zstd.workspace = true
 
 [build-dependencies]
 # Codex's app-server protocol types, generated from the release's schema bundle after its hash is

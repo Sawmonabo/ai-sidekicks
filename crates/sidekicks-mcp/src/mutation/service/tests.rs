@@ -33,7 +33,7 @@ use sidekicks_provider::driver::test_registry::{first_provider, registry_of_firs
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::credential_store::service::KeychainService;
-use sidekicks_store::credential_store::test_keychain::{CountingKeychain, test_keychain};
+use sidekicks_store::credential_store::test_keychain::test_keychain;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use tempfile::TempDir;
@@ -321,7 +321,6 @@ fn code<Response>(answer: &Result<Response, DomainError>) -> Option<RefusalCode>
 /// feed reading the board its tracker and the service send on.
 pub(super) struct Fixture {
     database: TestDatabase,
-    keychain: Arc<CountingKeychain>,
     pub(super) service: McpMutationService,
     notices: Box<dyn Feed<Emission = McpSubscribeEmission>>,
     _data_folder: TempDir,
@@ -335,7 +334,6 @@ impl Fixture {
     ) -> Self {
         let (database, _receipts, writer, reads) = receipts_over_a_database().await;
         let (data_folder, platform_store, keychain) = test_keychain(KeychainService::McpReceiptKey);
-        let keychain = Arc::new(CountingKeychain::new(keychain));
         let providers = Arc::new(registry_of_first_providers(drivers));
         let board = Arc::new(McpNoticeBoard::default());
         let notices = board.follow().await.expect("the board's follow succeeds");
@@ -349,7 +347,7 @@ impl Fixture {
         let service = McpMutationService::new(McpMutationSources {
             providers,
             inventory: inventory.service,
-            keychain: Arc::clone(&keychain) as _,
+            keychain,
             writer,
             reads,
             removal_rows,
@@ -357,7 +355,6 @@ impl Fixture {
         });
         Self {
             database,
-            keychain,
             service,
             notices: Box::new(notices),
             _data_folder: data_folder,

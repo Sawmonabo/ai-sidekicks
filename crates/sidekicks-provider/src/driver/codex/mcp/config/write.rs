@@ -443,9 +443,7 @@ mod tests {
     use sidekicks_contracts::mcp::server::McpWritableBindingRef;
 
     use super::write_codex_mcp_server;
-    use crate::driver::codex::transport::connection::scripted_service::{
-        ScriptedService, scripted_connection,
-    };
+    use crate::driver::codex::transport::connection::scripted_service::scripted_connection;
     use crate::driver::mcp_server::write::{
         McpServerEntry, McpServerObserved, McpServerObservedEntry, McpServerWrite,
         McpServerWriteOutcome, McpServerWriteRefusal,
@@ -482,20 +480,6 @@ mod tests {
             "id": sent["id"],
             "error": { "code": code, "message": message, "data": data },
         })
-    }
-
-    // Reads the batch write sent next and answers that it landed.
-    async fn answer_landed_write(script: &mut ScriptedService) -> Value {
-        let sent = script.next_sent().await;
-        assert_eq!(sent["method"], "config/batchWrite", "{sent}");
-        script.answer(
-            &sent,
-            &json!({
-                "status": "ok", "version": "sha256:new",
-                "filePath": format!("{HOME}/.codex/config.toml"),
-            }),
-        );
-        sent
     }
 
     // The batch write's edits by key path, each checked to replace what its path holds.

@@ -365,17 +365,15 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use serde_json::{Value, json};
+    use serde_json::json;
     use sidekicks_contracts::session::controls::methods::PermissionLevel;
     use sidekicks_std::mutex_lock::lock;
     use sidekicks_std::port_registration::PortRegistration;
     use tokio_util::task::TaskTracker;
 
-    use super::CodexTerminalMessage;
     use crate::driver::codex::service::registry::CodexServiceRegistry;
     use crate::driver::codex::service::supervisor::test_service::start_scripted_terminal_service;
     use crate::driver::codex::terminal_session::TERMINAL_RECONNECT_WINDOW;
-    use crate::driver::codex::transport::connection::scripted_service::ScriptedService;
     use crate::driver::session_messages::{
         SessionMessageDelivery, SessionMessageKind, SessionMessageSent, SessionMessageTarget,
     };
@@ -392,20 +390,6 @@ mod tests {
 
     /// How long the test waits before it counts a step as stuck.
     const DEADLOCK_BOUND: Duration = Duration::from_secs(10);
-
-    fn message() -> CodexTerminalMessage {
-        CodexTerminalMessage {
-            message_id: new_message_id(),
-            sender_name: "planner".to_owned(),
-            sender_session_id: new_session_id(),
-            body: "Run the release checks.".to_owned(),
-        }
-    }
-
-    // Sends the seat the notification `method` with `params`, as the service does.
-    fn notify(script: &ScriptedService, method: &str, params: &Value) {
-        script.send(&json!({"jsonrpc": "2.0", "method": method, "params": params}));
-    }
 
     // Kills: a send to a service away within the window that blocks or reads nothing instead of
     // held, a held message whose terminal closed meanwhile left with no final reading or one

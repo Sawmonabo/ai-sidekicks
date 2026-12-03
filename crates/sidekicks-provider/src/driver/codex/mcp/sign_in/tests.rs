@@ -103,21 +103,9 @@ fn a_saved_sign_in_matches_by_name_and_address_and_its_expiry_reads_in_milliseco
     assert_eq!(read.client_id, "client-one");
 }
 
-/// How the stand-in answers a login on a throwaway service.
-#[derive(Clone, Copy)]
-enum StandInLogin {
-    /// It saves a sign-in in the service's home and reports the login done.
-    Completes,
-    /// It answers the login's address, then closes its connection before the login ends.
-    ClosesAfterItsAddress,
-}
-
-// The program each throwaway service resolves to, answering its logins as Codex would on its
-// home: a login saves a sign-in in the home's own credentials file and reports itself done, or
-// closes, as `login` says.
+// The program each throwaway service resolves to, saving its sign-ins in its own home.
 struct LoginAnsweringProgram {
     program: PathBuf,
-    login: StandInLogin,
 }
 
 impl CodexProgramResolver for LoginAnsweringProgram {
@@ -129,7 +117,7 @@ impl CodexProgramResolver for LoginAnsweringProgram {
         std::fs::create_dir_all(socket.parent().expect("the socket has a folder"))
             .expect("the socket's folder is made");
         let listener = bind_socket_listener(&socket).expect("the stand-in listens");
-        tokio::spawn(answer_logins(listener, home.codex_home.clone(), self.login));
+        tokio::spawn(answer_logins(listener, home.codex_home.clone()));
         let resolved = ResolvedProviderExecutable {
             requested_command: "codex".to_owned(),
             resolved_executable_path: self.program.clone(),
@@ -143,7 +131,7 @@ impl CodexProgramResolver for LoginAnsweringProgram {
     }
 }
 
-async fn answer_logins(listener: Listener, codex_home: PathBuf, login: StandInLogin) {
+async fn answer_logins(listener: Listener, codex_home: PathBuf) {
     while let Ok(stream) = listener.accept().await {
         let codex_home = codex_home.clone();
         tokio::spawn(async move {
@@ -159,31 +147,22 @@ async fn answer_logins(listener: Listener, codex_home: PathBuf, login: StandInLo
                     continue;
                 }
                 let mut messages = Vec::new();
-                let mut is_closing = false;
                 let result = match request["method"].as_str() {
                     Some("initialize") => {
                         json!({"userAgent": "ai-sidekicks-daemon/0.130.0 (test)"})
                     }
                     Some(OAUTH_LOGIN_METHOD) => {
-                        match login {
-                            StandInLogin::Completes => {
-                                let saved = json!({"docs|key": saved(
-                                    request["params"]["name"].as_str().expect("a name"),
-                                    SERVER_ADDRESS,
-                                    SIGNED_IN_ACCESS,
-                                )});
-                                std::fs::write(
-                                    codex_home.join(CODEX_CREDENTIALS_FILE),
-                                    saved.to_string(),
-                                )
-                                .expect("the stand-in saves its sign-in");
-                                messages.push(json!({"jsonrpc": "2.0",
-                                    "method": OAUTH_LOGIN_COMPLETED_METHOD,
-                                    "params": {"name": request["params"]["name"],
-                                        "loginId": "login-one", "success": true}}));
-                            }
-                            StandInLogin::ClosesAfterItsAddress => is_closing = true,
-                        }
+                        let saved = json!({"docs|key": saved(
+                            request["params"]["name"].as_str().expect("a name"),
+                            SERVER_ADDRESS,
+                            SIGNED_IN_ACCESS,
+                        )});
+                        std::fs::write(codex_home.join(CODEX_CREDENTIALS_FILE), saved.to_string())
+                            .expect("the stand-in saves its sign-in");
+                        messages.push(json!({"jsonrpc": "2.0",
+                            "method": OAUTH_LOGIN_COMPLETED_METHOD,
+                            "params": {"name": request["params"]["name"],
+                                "loginId": "login-one", "success": true}}));
                         json!({"authorizationUrl": "https://auth.example.test/authorize",
                             "loginId": "login-one"})
                     }
@@ -199,15 +178,12 @@ async fn answer_logins(listener: Listener, codex_home: PathBuf, login: StandInLo
                         return;
                     }
                 }
-                if is_closing {
-                    return;
-                }
             }
         });
     }
 }
 
-/// A registry whose throwaway services `login` answers, beside a person's Codex folder holding
+/// A registry whose throwaway services answer logins, beside a person's Codex folder holding
 /// their own saved sign-ins, the scripted service on that folder, and where those sign-ins are.
 struct CodexSignInFixture {
     folder: tempfile::TempDir,
@@ -216,7 +192,7 @@ struct CodexSignInFixture {
     person_sign_ins: PathBuf,
 }
 
-fn codex_sign_in_fixture(login: StandInLogin) -> CodexSignInFixture {
+fn codex_sign_in_fixture() -> CodexSignInFixture {
     let folder = short_socket_folder().expect("a scratch folder is made");
     let program = folder.path().join("codex");
     create_file_atomically(
@@ -228,7 +204,7 @@ fn codex_sign_in_fixture(login: StandInLogin) -> CodexSignInFixture {
     .expect("the stand-in is written");
     let dependencies = test_codex_service_dependencies(
         folder.path(),
-        Arc::new(LoginAnsweringProgram { program, login }),
+        Arc::new(LoginAnsweringProgram { program }),
         Arc::new(UnheardEvents),
         Arc::new(UnrecordedChildren),
     );
@@ -320,7 +296,7 @@ async fn a_codex_takeover_leaves_the_persons_saved_sign_ins_as_they_were() {
     if !CAN_BIND_A_SOCKET_LISTENER {
         return;
     }
-    let mut fixture = codex_sign_in_fixture(StandInLogin::Completes);
+    let mut fixture = codex_sign_in_fixture();
 
     let (opened, signed_in) = sign_in_with_servers(
         &mut fixture,

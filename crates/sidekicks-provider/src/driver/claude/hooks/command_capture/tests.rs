@@ -12,7 +12,7 @@ use crate::driver::claude::hooks::edit_checkpoint::tests::is_answered;
 use crate::driver::claude::session::scripted::channel::ScriptedChannel;
 use crate::driver::test_registry::{fixed_session_id, new_session_id};
 use crate::port::command_capture::{
-    CaptureCall, CommandWindowEnd, CommandWindowStart, held_capture, next_call, no_call,
+    CaptureCall, CommandWindowEnd, held_capture, next_call, no_call,
 };
 use crate::process_identity::{ProviderProcessIdentity, TEST_PROVIDER_PROCESS};
 
@@ -130,16 +130,6 @@ async fn take_pre_tool_hook(
         .open_then_answer(opening, &channel, &account(), "r-hook".to_owned())
         .await;
     assert_eq!(channel.answer_to("r-hook").await, json!({}));
-}
-
-// The record of the fixed session's call `tool_use_id`, which ran `command` uncovered.
-fn uncovered(tool_use_id: &str, command: &str) -> CaptureCall {
-    CaptureCall::Uncovered(CommandWindowStart {
-        session_id: fixed_session_id(),
-        apart_run: None,
-        command: command.to_owned(),
-        tool_call_id: Some(ToolCallId::new(tool_use_id.to_owned()).expect("a call id")),
-    })
 }
 
 // Killed by the newest note paired, by another session's note paired, by the raw command compared

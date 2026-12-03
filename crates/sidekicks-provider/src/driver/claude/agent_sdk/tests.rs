@@ -200,21 +200,6 @@ fn files_under(folder: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn names_in(folder: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(folder)
-        .expect("the folder reads")
-        .map(|entry| {
-            entry
-                .expect("an entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    names.sort();
-    names
-}
-
 fn version(text: &str) -> Version {
     Version::parse(text).expect("a version")
 }

@@ -248,12 +248,9 @@ pub(crate) fn background_statement(command_id: &str) -> WriteStatement {
 /// The statement that writes a backgrounded call's `outcome` and marks its result delivered. It
 /// joins the delivery's own write, so the end and the delivery commit together or not at all.
 /// Refused (`WriteError::Refused`) on a receipt never claimed, already ended or never backgrounded.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the result's delivery, which hands a backgrounded call's end over"
-    )
+#[expect(
+    dead_code,
+    reason = "the result's delivery, which hands a backgrounded call's end over"
 )]
 pub(crate) fn hand_off_statement(
     receipt_id: CommandReceiptId,
