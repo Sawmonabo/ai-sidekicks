@@ -593,17 +593,17 @@ mod tests {
     use super::{Dispatch as _, DispatchError, HandlerContext, MethodRegistryBuilder};
     use crate::call_fixtures::{Named, context, request};
 
-    /// The wire name the echo method registers under.
-    const ECHO_METHOD: &str = "test.echo";
+    /// The wire name the test method registers under.
+    const TEST_METHOD: &str = "test.checked";
 
-    /// A query that answers its params.
-    struct Echo;
+    /// A unary query with a checked result.
+    struct CheckedQuery;
 
-    impl Method for Echo {
+    impl Method for CheckedQuery {
         type Params = Named;
         type Result = Named;
         const DESCRIPTOR: MethodDescriptor = MethodDescriptor {
-            method: ECHO_METHOD,
+            method: TEST_METHOD,
             procedure_type: ProcedureType::Query,
             is_mutating: false,
             params: TypeName::of::<Named>(),
@@ -618,20 +618,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn params_breaking_shape_or_garde_never_run_the_handler() {
+    async fn dispatch_refuses_invalid_params_and_invalid_unary_results() {
         let runs = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&runs);
         let mut builder = MethodRegistryBuilder::new();
         builder
-            .register::<Echo, _>(move |named: Named, _context: HandlerContext| {
+            .register::<CheckedQuery, _>(move |named: Named, _context: HandlerContext| {
                 counted.fetch_add(1, Ordering::SeqCst);
-                async move { Ok(named) }.boxed()
+                async move {
+                    Ok(Named {
+                        name: format!("{} is too long", named.name),
+                    })
+                }
+                .boxed()
             })
             .expect("the name registers");
         let registry = builder.freeze();
         let answer = registry
             .dispatch(
-                request(ECHO_METHOD, Some(&json!({ "name": 7 }))),
+                request(TEST_METHOD, Some(&json!({ "name": 7 }))),
                 context(1),
             )
             .await;
@@ -641,7 +646,7 @@ mod tests {
         ));
         let answer = registry
             .dispatch(
-                request(ECHO_METHOD, Some(&json!({ "name": "too long" }))),
+                request(TEST_METHOD, Some(&json!({ "name": "too long" }))),
                 context(1),
             )
             .await;
@@ -650,5 +655,17 @@ mod tests {
             Err(DispatchError::ParamsInvalid(ReceivedError::Rule { .. }))
         ));
         assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+        let answer = registry
+            .dispatch(
+                request(TEST_METHOD, Some(&json!({ "name": "ok" }))),
+                context(1),
+            )
+            .await;
+        let Err(DispatchError::ResultInvalid { value, .. }) = answer else {
+            panic!("the unary result must be refused");
+        };
+        assert_eq!(value, json!({ "name": "ok is too long" }));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 }

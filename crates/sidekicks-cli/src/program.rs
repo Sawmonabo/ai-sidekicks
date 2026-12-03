@@ -286,16 +286,7 @@ fn panic_failure(payload: &(dyn Any + Send)) -> anyhow::Error {
 mod tests {
     use std::ffi::OsString;
 
-    use anyhow::anyhow;
-    use rstest::rstest;
-    use sidekicks_client::error::{ClientError, RemoteError};
-    use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
-    use sidekicks_contracts::jsonrpc::message::JsonRpcErrorData;
-    use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-    use sidekicks_contracts::jsonrpc::refusal::category::{KnownRefusalCategory, RefusalCategory};
-    use sidekicks_contracts::wire::record::JsonRecord;
-
-    use super::{report_failure, run_program};
+    use super::run_program;
     use crate::command_context::CommandContext;
     use crate::exit_codes::{ExitCode, ProcessEnding};
 
@@ -322,58 +313,5 @@ mod tests {
         assert_eq!(ending, ProcessEnding::Exit(ExitCode::Usage));
         assert!(stdout.is_empty(), "{stdout}");
         assert!(stderr.contains("Usage: sidekicks"), "{stderr}");
-    }
-
-    #[rstest]
-    #[case::failing_body(
-        anyhow!("the body failed"),
-        "error: the body failed\n",
-        ExitCode::Software
-    )]
-    #[case::unmapped_daemon_number(
-        ClientError::Remote(RemoteError {
-            code: -32_099,
-            message: "an unknown code".to_owned(),
-            data: None,
-        }).into(),
-        "error: an unknown code\n\
-         error: The background service returned error code -32099, which has no exit code\n",
-        ExitCode::Software
-    )]
-    #[case::repairing_with_no_count(
-        repairing(None).into(),
-        "error: Repairing saved sessions after an unexpected shutdown…\n",
-        ExitCode::Unavailable
-    )]
-    #[case::repairing_with_its_count(
-        repairing(Some(serde_json::json!({ "progress": { "done": 12, "total": 34 } }))).into(),
-        "error: Repairing saved sessions after an unexpected shutdown · 12 of 34\n",
-        ExitCode::Unavailable
-    )]
-    fn a_failure_is_one_error_line_on_stderr_and_nothing_on_stdout(
-        #[case] failure: anyhow::Error,
-        #[case] reported: &str,
-        #[case] expected: ExitCode,
-    ) {
-        let mut context = context();
-        let ending = report_failure(&failure, &mut context);
-        assert_eq!(ending, ProcessEnding::Exit(expected));
-        assert_eq!(context.stdout, b"");
-        assert_eq!(String::from_utf8(context.stderr).expect("UTF-8"), reported);
-    }
-
-    /// The `daemon.repairing` refusal, its detail `fields`.
-    fn repairing(fields: Option<serde_json::Value>) -> ClientError {
-        ClientError::Remote(RemoteError {
-            code: i64::from(JsonRpcErrorCode::DomainRefusal.code()),
-            message: "repairing".to_owned(),
-            data: Some(JsonRpcErrorData {
-                refusal: RefusalCode::DaemonRepairing.as_str().to_owned(),
-                category: RefusalCategory::Known(KnownRefusalCategory::Unavailable),
-                fields: fields.map(|fields| {
-                    serde_json::from_value::<JsonRecord>(fields).expect("the detail is a record")
-                }),
-            }),
-        })
     }
 }

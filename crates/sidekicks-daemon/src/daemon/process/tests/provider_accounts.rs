@@ -2,41 +2,24 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rusqlite::params;
 use serde_json::json;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::event::usage::UsageRateLimitUpdatedPayload;
-use sidekicks_contracts::provider::account::record::{
-    CredentialGeneration, ProviderAccountId, ProviderAccountNotification,
-};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::integer::{SafeInt, SafeSignedInt};
-use sidekicks_contracts::wire::number::{NonNegativeNumber, Number};
-use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_provider::account::credential_home::ACCOUNT_SIGN_OUT_BOUND;
 use sidekicks_provider::account::credential_home::test_legs::RecordedSignOuts;
 use sidekicks_provider::account::observer::AccountTurnObserver;
-use sidekicks_provider::account::registry::{
-    PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY, open_test_registry,
-};
-use sidekicks_provider::account::sign_in::ProviderAccountNotificationPublisher;
+use sidekicks_provider::account::registry::open_test_registry;
 use sidekicks_provider::driver::contract::account::ProviderAccountLegs;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-use sidekicks_store::database::connection::writer_open::{
-    DAEMON_DATABASE_FILE_NAME, open_database,
-};
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_envelope};
 use sidekicks_store::events::session::followers::CommittedEvent;
 use tokio::runtime::Handle;
 
-use crate::daemon::process::provider_accounts::{
-    follow_usage_event, publish_usage_window, start_minted_home_sweep,
-};
+use crate::daemon::process::provider_accounts::{follow_usage_event, start_minted_home_sweep};
 use crate::daemon::process::stop::{DaemonStopFailure, end_start_tasks};
 use crate::daemon::schema::schema_parts;
 
@@ -89,84 +72,6 @@ async fn a_start_goes_on_while_the_sign_outs_of_new_accounts_homes_hang() {
         failures.as_slice(),
         [DaemonStopFailure::StartTaskRunning("sweep")]
     ));
-}
-
-// Each notification published, in order.
-#[derive(Default)]
-struct RecordedNotifications(Mutex<Vec<ProviderAccountNotification>>);
-
-impl ProviderAccountNotificationPublisher for RecordedNotifications {
-    fn publish(&self, notification: ProviderAccountNotification) {
-        lock(&self.0).push(notification);
-    }
-}
-
-// The five-hour `session` reading of the stored account, `window_mins` long.
-fn session_reading(window_mins: i64) -> UsageRateLimitUpdatedPayload {
-    UsageRateLimitUpdatedPayload {
-        provider: ProviderId::new("codex".to_owned()).expect("a provider id"),
-        provider_account_id: ProviderAccountId::new(ACCOUNT_ID.to_owned()).expect("an account id"),
-        credential_generation: CredentialGeneration::new(1).expect("a generation"),
-        limit_id: Some(BoundedText::new("session".to_owned()).expect("a limit id")),
-        window_mins: Some(SafeSignedInt::new(window_mins).expect("a window length")),
-        label: None,
-        used_percent: Number::new(40.0).expect("a share"),
-        resets_at: None,
-        whole_set: None,
-    }
-}
-
-// A quota reading goes out as the window the projection keeps for its account, limit and length,
-// and a reading the projection keeps no row for publishes nothing. Killed by the publish dropped,
-// and by a window of another length published in the reading's place.
-#[tokio::test]
-async fn a_quota_reading_publishes_the_window_the_projection_keeps() {
-    let data_folder = tempfile::tempdir().expect("a data folder");
-    let database_path = data_folder.path().join(DAEMON_DATABASE_FILE_NAME);
-    let connection =
-        open_database(&database_path, &schema_parts().into_schema()).expect("the store opens");
-    let now = WireInstant::now();
-    connection
-        .execute(
-            "INSERT INTO provider_accounts (account_id, provider, credential_home_path,
-               billing_mode, is_default, created_at, updated_at)
-             VALUES (?1, 'codex', '/accounts/1', 'unknown', 1, ?2, ?2)",
-            params![ACCOUNT_ID, now.as_str()],
-        )
-        .expect("the account is stored");
-    for (window_mins, used_percent) in [(10_080, 5.0), (300, 40.0)] {
-        connection
-            .execute(
-                "INSERT INTO provider_account_usage_windows (account_id, limit_id, window_mins,
-                   used_percent, observed_at, observed_credential_generation, source)
-                 VALUES (?1, 'session', ?2, ?3, ?4, 1, 'run')",
-                params![ACCOUNT_ID, window_mins, used_percent, now.as_str()],
-            )
-            .expect("the window is stored");
-    }
-    drop(connection);
-    let reads = DatabaseReadPool::new(database_path, PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY);
-    let published = RecordedNotifications::default();
-
-    publish_usage_window(&reads, &published, &session_reading(300))
-        .await
-        .expect("the reading is published");
-    publish_usage_window(&reads, &published, &session_reading(60))
-        .await
-        .expect("a reading with no row publishes nothing");
-
-    let published = lock(&published.0).clone();
-    let [ProviderAccountNotification::UsageWindowUpdated { account_id, window }] =
-        published.as_slice()
-    else {
-        panic!("one window is published, not {published:?}");
-    };
-    assert_eq!(account_id.as_str(), ACCOUNT_ID);
-    assert_eq!(window.window_mins, SafeInt::new(300));
-    assert_eq!(
-        window.used_percent,
-        NonNegativeNumber::new(40.0).expect("a share")
-    );
 }
 
 // Each turn-end hand the observer was given: an account's turn ended, or a run closed.

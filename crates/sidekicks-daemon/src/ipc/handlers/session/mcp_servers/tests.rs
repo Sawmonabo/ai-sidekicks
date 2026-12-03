@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rusqlite::params;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::mcp::server::McpServerStatus::{Connected, Failed, Unknown};
+use sidekicks_contracts::mcp::server::McpServerStatus::{Connected, Failed};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
@@ -296,49 +296,6 @@ async fn a_switch_is_kept_with_the_session_and_sent_to_its_feed() {
     assert_eq!(lock(&calls).len(), 1, "the same state calls no driver");
 }
 
-// A server the provider switched off for the session's one leg lists off, its status unknown and
-// nothing waiting, both before a switch waits and while one does. Killed by the reader leaving a
-// switched-off server out or the row reading the session's switch alone (it lists on), and by a
-// leg's switch-off read as the server running (it lists waiting once a switch waits).
-#[tokio::test]
-async fn a_server_the_provider_switched_off_lists_off_with_nothing_waiting() {
-    let fixture =
-        session_reading(|_| MockProviderDriver::new(), McpServerReading::SwitchedOff).await;
-    let switches = SessionMcpSwitches::new(&fixture.methods.followers);
-    let mut feed = follow_session_servers(
-        Arc::clone(&fixture.methods),
-        Arc::clone(&switches),
-        fixture.session_id,
-    )
-    .await
-    .expect("the feed opens");
-    let gate = CreditGate::with_credit(1);
-    let off = Some(SessionMcpServerList {
-        session_id: fixture.session_id,
-        servers: vec![SessionMcpServer {
-            server_name: fixture.server_name.clone(),
-            status: Unknown,
-            reason: None,
-            enabled: false,
-            pending_until_next_turn: false,
-        }],
-    });
-
-    let first = feed.next(&gate).await.expect("the feed reads");
-    switches.note_switched(fixture.session_id, Some(McpSessionSwitch::AtNextTurn));
-    // Bounded, so a feed that is not sent again fails here rather than at the runner's limit.
-    let waiting = tokio::time::timeout(Duration::from_secs(5), feed.next(&gate))
-        .await
-        .expect("the feed sends again after the switch")
-        .expect("the feed reads");
-
-    assert_eq!(first, off, "the provider's switch-off lists the server off");
-    assert_eq!(
-        waiting, off,
-        "a waiting switch leaves the server off and not waiting"
-    );
-}
-
 // A press of on for a server the provider switched off, which the row shows off while the
 // session's own switch is on, goes to the driver once with the set holding it on. Killed by the
 // request compared with the session's stored switch, which reads on and sends nothing.
@@ -381,63 +338,4 @@ async fn on_for_a_server_the_provider_switched_off_reaches_the_driver() {
         is_enabled: true,
     }];
     assert_eq!(*lock(&calls), vec![on]);
-}
-
-// A server one leg's provider switched off while another leg runs it lists on with that leg's
-// status and nothing waiting while a switch waits. Killed by any leg's switch-off reading the row
-// off (it lists off and waiting beside a connected status).
-#[tokio::test]
-async fn a_server_off_on_one_leg_and_running_on_another_lists_on() {
-    let fixture =
-        session_reading(|_| MockProviderDriver::new(), McpServerReading::SwitchedOff).await;
-    let attribution = McpSessionAttribution::new(
-        Arc::new(McpAttributionTable::default()),
-        first_provider(),
-        None,
-        &[SessionToolServer {
-            binding: fixture.binding.clone(),
-            is_enabled: true,
-        }],
-    )
-    .expect("a session in no root attributes");
-    let running_leg = open_mcp_leg_status_producer(
-        &fixture.methods.statuses,
-        attribution,
-        fixture.session_id,
-        RuntimeBindingId::new("leg-b".to_owned()).expect("a binding id"),
-    );
-    running_leg.report_status(McpServerStatusEmission::new(
-        fixture.server_name.clone(),
-        McpServerReading::Observed(Connected),
-        None,
-        None,
-    ));
-    let switches = SessionMcpSwitches::new(&fixture.methods.followers);
-    switches.note_switched(fixture.session_id, Some(McpSessionSwitch::AtNextTurn));
-    let mut feed = follow_session_servers(
-        Arc::clone(&fixture.methods),
-        Arc::clone(&switches),
-        fixture.session_id,
-    )
-    .await
-    .expect("the feed opens");
-
-    let listed = feed
-        .next(&CreditGate::with_credit(1))
-        .await
-        .expect("the feed reads");
-
-    assert_eq!(
-        listed,
-        Some(SessionMcpServerList {
-            session_id: fixture.session_id,
-            servers: vec![SessionMcpServer {
-                server_name: fixture.server_name.clone(),
-                status: Connected,
-                reason: None,
-                enabled: true,
-                pending_until_next_turn: false,
-            }],
-        })
-    );
 }

@@ -477,15 +477,15 @@ fn release(built: Option<BuiltTokenizer>) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
     use rstest::rstest;
-    use serde::Deserialize;
     use sha2::{Digest as _, Sha256};
-    use sidekicks_contracts::highlight::HighlightLanguage;
+    use sidekicks_contracts::highlight::{
+        HIGHLIGHT_SPAN_WIDTH, HighlightLanguage, HighlightSpanClass,
+    };
     use sidekicks_ipc::registry::TransportId;
     use tokio::time::timeout;
 
@@ -494,21 +494,8 @@ mod tests {
     /// How long any one answer may take before the test fails instead of hanging.
     const WAIT: Duration = Duration::from_secs(60);
 
-    /// One language's fixture; only its source is read here.
-    #[derive(Deserialize)]
-    struct Fixture {
-        source: String,
-    }
-
-    fn fixture_source(language: HighlightLanguage) -> String {
-        let mut fixtures: HashMap<HighlightLanguage, Fixture> =
-            serde_json::from_str(include_str!("../../tests/fixtures/highlight/classes.json"))
-                .expect("the fixture parses");
-        fixtures
-            .remove(&language)
-            .expect("every language has a fixture")
-            .source
-    }
+    const TYPESCRIPT_SOURCE: &str = "/* opening comment\nstill a comment */\nlet value = 1;\n";
+    const HTML_SOURCE: &str = "<main><p>Example</p></main>\n";
 
     fn job(
         source: &Arc<String>,
@@ -543,8 +530,14 @@ mod tests {
             idle_drop: Duration::from_millis(20),
             ..TokenizerThreadOptions::default()
         });
-        let source = Arc::new(fixture_source(HighlightLanguage::Typescript));
+        let source = Arc::new("// \u{1F600}\r\nlet value = 1;\n".to_owned());
         let first = spans(&thread, job(&source, HighlightLanguage::Typescript, None)).await;
+        // The comment has five UTF-16 units, followed by two units for CRLF.
+        assert!(first.as_chunks::<HIGHLIGHT_SPAN_WIDTH>().0.contains(&[
+            7,
+            3,
+            HighlightSpanClass::Keyword as u32,
+        ]));
 
         tokio::time::sleep(Duration::from_millis(500)).await;
         let second = spans(&thread, job(&source, HighlightLanguage::Typescript, None)).await;
@@ -555,18 +548,19 @@ mod tests {
 
     // Mutation: never drop the tokenizer past its budget.
     #[rstest]
-    #[case::html_names_scopes_from_text(HighlightLanguage::Html, 2)]
-    #[case::typescript_does_not(HighlightLanguage::Typescript, 1)]
+    #[case::html_names_scopes_from_text(HighlightLanguage::Html, HTML_SOURCE, 2)]
+    #[case::typescript_does_not(HighlightLanguage::Typescript, TYPESCRIPT_SOURCE, 1)]
     #[tokio::test]
     async fn drops_the_tokenizer_past_its_scope_naming_budget(
         #[case] language: HighlightLanguage,
+        #[case] source: &str,
         #[case] build_count: usize,
     ) {
         let thread = start(TokenizerThreadOptions {
             scope_naming_bytes_budget: 0,
             ..TokenizerThreadOptions::default()
         });
-        let source = Arc::new(fixture_source(language));
+        let source = Arc::new(source.to_owned());
         let first = spans(&thread, job(&source, language, None)).await;
 
         let second = spans(&thread, job(&source, language, None)).await;
@@ -577,41 +571,31 @@ mod tests {
 
     // Mutation: skip the digest check.
     #[tokio::test]
-    async fn colors_a_streamed_block_as_from_scratch_at_every_version() {
+    async fn streamed_blocks_match_fresh_color_after_appends_and_edits() {
         let language = HighlightLanguage::Typescript;
         let thread = start(TokenizerThreadOptions::default());
         let block = BlockKey {
             transport: TransportId(1),
             block_id: Arc::from("block"),
         };
-        let source = fixture_source(language);
-        let mut cuts = Vec::new();
-        let mut line_start = 0;
-        for line in source.split_inclusive('\n') {
-            let line_end = line_start + line.len();
-            let middle = (line_start + line.len() / 2..line_end)
-                .find(|index| source.is_char_boundary(*index))
-                .unwrap_or(line_end);
-            cuts.extend([middle, line_end]);
-            line_start = line_end;
-        }
-        // The first line's opening comment marker becomes code, which colors differently.
-        assert!(source.is_char_boundary(2) && source.find('\n') > Some(2));
+        let source = TYPESCRIPT_SOURCE;
         let edited = format!("x {}", &source[2..]);
-        let (edited_source, whole_source) = (Arc::new(edited.clone()), Arc::new(source.clone()));
+        let first_line_end = source.find('\n').expect("the comment spans two lines") + 1;
+        let (edited_source, whole_source) = (Arc::new(edited.clone()), Arc::new(source.to_owned()));
         assert_ne!(
             *spans(&thread, job(&edited_source, language, None)).await,
             *spans(&thread, job(&whole_source, language, None)).await,
         );
-        let versions = cuts
-            .into_iter()
-            .map(|cut| source[..cut].to_owned())
-            // Longer than the last version but not its continuation: resumed, then colored again.
-            .chain([format!("{edited}\nlet appended = 1;\n")])
-            // Shorter than the last, so it is never resumed and resets the block.
-            .chain([source.clone()])
-            // The same settled length, so the job's own digest is compared.
-            .chain([edited]);
+        let versions = [
+            source[..first_line_end].to_owned(),
+            source.to_owned(),
+            // Longer than the last version, with a changed prefix the worker must discard.
+            format!("{edited}let appended = 1;\n"),
+            // Shorter than the last version, so any cached state is discarded up front.
+            source.to_owned(),
+            // The same settled length compares the digest before reusing any state.
+            edited,
+        ];
 
         for version in versions {
             let version = Arc::new(version);

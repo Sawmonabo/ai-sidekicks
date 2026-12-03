@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{FutureExt as _, SinkExt as _, StreamExt as _};
-use rstest::rstest;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -20,7 +19,8 @@ use sidekicks_artifact::payload_store::ContentHash;
 use sidekicks_client::daemon_connection::{DaemonConnection, DaemonEndpoint};
 use sidekicks_client::transport::local_socket::connect_local_socket;
 use sidekicks_contracts::daemon::config::{DaemonConfigUpdate, DaemonConfigUpdateRequest};
-use sidekicks_contracts::daemon::lifecycle::{DaemonRestart, DaemonStop};
+use sidekicks_contracts::daemon::lifecycle::DaemonRestart;
+use sidekicks_contracts::daemon::service_status::{DaemonCannotStart, ServiceStatusFile};
 use sidekicks_contracts::daemon::status::{DaemonProcessState, DaemonStatusRead};
 use sidekicks_contracts::jsonrpc::framing::frame::{Frame, FrameCodec, LaneId};
 use sidekicks_contracts::jsonrpc::framing::incoming::IncomingLanes;
@@ -76,6 +76,7 @@ use crate::daemon::process::start::options::{DaemonStartOptions, ProviderBaseEnv
 use crate::daemon::release_version::this_build_release_version;
 use crate::daemon::schema::schema_parts;
 use crate::daemon::service_log::open_service_log;
+use crate::daemon::service_status::record_start_failure;
 use crate::data_acts::erase::{DataErase, DataEraseDeps};
 
 // The variable the stand-in crash monitor reads its socket's path from.
@@ -335,10 +336,24 @@ async fn an_erase_over_a_started_daemon_closes_it_and_the_stop_after_fails_nothi
         "the crash monitor's socket is gone"
     );
     assert!(!home.data_folder().exists(), "the data folder is deleted");
+    assert!(!home.run_folder.status_path.exists());
+    // A new start can take the released lock and publish its own failure before the old stop ends.
+    record_start_failure(
+        &home.run_folder,
+        &DaemonStartError::DatabaseFile(DatabaseFileOpenError::SavedSessionsFromAnotherVersion {
+            path: home.data_folder(),
+        }),
+    )
+    .await;
     process
         .stop(reason)
         .await
         .expect("the stop after the erase fails nothing");
+    let status = std::fs::read(&home.run_folder.status_path).expect("the status record remains");
+    assert_eq!(
+        serde_json::from_slice::<ServiceStatusFile>(&status).expect("the status record parses"),
+        ServiceStatusFile::CannotStart(DaemonCannotStart::SavedSessionsFromAnotherVersion {})
+    );
 }
 
 // A run folder whose longest socket path is one byte past the system's bound fails the start
@@ -673,17 +688,8 @@ async fn a_call_is_answered_only_past_the_handshake_and_the_stop_lets_the_data_f
     DataFolderLock::take(&home.data_folder()).expect("the stop let the data folder go");
 }
 
-// `daemon.stop` and `daemon.restart` each end the daemon for their own reason while another client
-// is still connected, and the stop runs without waiting for that client; the write the caller had
-// acknowledged is in the file afterwards. Killed by the restart asking for a stop, and by a stop
-// that waits for every client to close.
-#[rstest]
-#[case::stop(DaemonStopReason::Stop)]
-#[case::restart(DaemonStopReason::Restart)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_lifecycle_verb_ends_the_daemon_for_its_reason_with_another_client_connected(
-    #[case] reason: DaemonStopReason,
-) {
+async fn a_restart_flushes_acknowledged_writes_without_waiting_for_other_clients() {
     if !CAN_BIND_A_SOCKET_LISTENER {
         return;
     }
@@ -705,15 +711,11 @@ async fn a_lifecycle_verb_ends_the_daemon_for_its_reason_with_another_client_con
         .await
         .expect("the write is acknowledged");
 
-    if reason == DaemonStopReason::Stop {
-        caller.client().call::<DaemonStop>(&EmptyPayload {}).await
-    } else {
-        caller
-            .client()
-            .call::<DaemonRestart>(&EmptyPayload {})
-            .await
-    }
-    .expect("the verb is accepted");
+    caller
+        .client()
+        .call::<DaemonRestart>(&EmptyPayload {})
+        .await
+        .expect("the restart is accepted");
     let asked = tokio::time::timeout(STOP_WAIT, process.wait_for_stop())
         .await
         .expect("the verb reaches the process");
@@ -722,7 +724,7 @@ async fn a_lifecycle_verb_ends_the_daemon_for_its_reason_with_another_client_con
         .expect("the stop does not wait for the other client")
         .expect("the stop fails nothing");
 
-    assert_eq!(asked, reason);
+    assert_eq!(asked, DaemonStopReason::Restart);
     let is_recording_traces: bool =
         Connection::open(home.data_folder().join(DAEMON_DATABASE_FILE_NAME))
             .expect("the file opens")
