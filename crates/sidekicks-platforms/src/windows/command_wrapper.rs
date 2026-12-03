@@ -81,16 +81,6 @@ pub fn end_as_child_ended(status: ExitStatus) -> (ExitCode, Option<io::Error>) {
     }
 }
 
-/// Signals no group. Always fails with `Unsupported`.
-pub fn signal_foreground_group(_pty: &Pty, _signal: TerminalSignal) -> io::Result<()> {
-    Err(unwrapped())
-}
-
-/// Ends no session. Always fails with `Unsupported`.
-pub fn end_terminal_session(_pty: &Pty) -> io::Result<()> {
-    Err(unwrapped())
-}
-
 /// Makes no second master. Always fails with `Unsupported`.
 pub fn blocking_terminal_master(_pty: &Pty) -> io::Result<File> {
     Err(unwrapped())
@@ -118,11 +108,6 @@ impl TerminalOutputWatch {
 
 /// Waits for no child. Always fails with `Unsupported`.
 pub fn wait_for_exit(_pid: u32, _bound: Option<Duration>) -> io::Result<bool> {
-    Err(unwrapped())
-}
-
-/// Waits for no command. Always fails with `Unsupported`.
-pub fn wait_for_terminal_command(_pty: &Pty) -> io::Result<ExitStatus> {
     Err(unwrapped())
 }
 
