@@ -1,11 +1,12 @@
-//! The service's keep-awake hold: one thread made for the hold owns `keepawake`'s guard, so the
-//! guard is created and dropped on the thread Windows binds it to, and the hold ends with the
-//! service's own process on every system. Neither purpose stops a sleep the person asks for.
+//! One dedicated thread applies and releases the service's keep-awake hold. The hold ends with
+//! the service's own process and allows the person to put the machine to sleep.
 
+use std::error::Error;
 use std::io;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
+#[cfg(not(windows))]
 use sidekicks_contracts::app_identity::{APP_BUNDLE_IDENTIFIER, APP_DISPLAY_NAME};
 use tokio::sync::oneshot;
 
@@ -37,8 +38,8 @@ enum HoldCommand {
         KeepAwakePurpose,
         oneshot::Sender<Result<(), KeepAwakeRefused>>,
     ),
-    // Let go of whatever is held.
-    Release,
+    // Let go of whatever is held and answer once the system has replied.
+    Release(oneshot::Sender<Result<(), keepawake::Error>>),
 }
 
 /// The service's one keep-awake hold, held by the thread made for it; dropping it lets go of the
@@ -52,7 +53,14 @@ pub struct KeepAwakeHold {
 impl KeepAwakeHold {
     /// Starts the hold's thread, holding nothing. Fails when the thread cannot be made.
     pub fn new() -> io::Result<Self> {
-        Self::start(take_keepawake_guard)
+        #[cfg(windows)]
+        {
+            Self::start(|| crate::windows::keep_awake::set_keep_awake)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::start_with_guard_taker(take_keepawake_guard)
+        }
     }
 
     /// Starts the hold's thread over `take_guard`, a test's stand-in for the system: it takes one
@@ -63,28 +71,49 @@ impl KeepAwakeHold {
     where
         TakeGuard: FnMut(KeepAwakePurpose) -> Result<Guard, KeepAwakeRefused> + Send + 'static,
     {
-        Self::start(take_guard)
+        Self::start_with_guard_taker(take_guard)
     }
 
-    // Starts the hold's thread over `take_guard`, which takes one guard the drop releases.
-    fn start<Guard, TakeGuard>(take_guard: TakeGuard) -> io::Result<Self>
+    /// Starts the worker and initializes the operation that updates its hold on that thread.
+    /// Fails when the thread cannot be made.
+    pub(crate) fn start<Update>(
+        make_update: impl FnOnce() -> Update + Send + 'static,
+    ) -> io::Result<Self>
     where
-        TakeGuard: FnMut(KeepAwakePurpose) -> Result<Guard, KeepAwakeRefused> + Send + 'static,
+        Update: FnMut(Option<KeepAwakePurpose>) -> Result<(), keepawake::Error>,
     {
         let (commands, receiver) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("keep-awake".to_owned())
-            .spawn(move || run_hold(&receiver, take_guard))?;
+            .spawn(move || run_hold(&receiver, make_update()))?;
         Ok(Self {
             commands: Some(commands),
             thread: Some(thread),
         })
     }
 
+    #[cfg(any(not(windows), test, feature = "test-support"))]
+    fn start_with_guard_taker<Guard, TakeGuard>(mut take_guard: TakeGuard) -> io::Result<Self>
+    where
+        TakeGuard: FnMut(KeepAwakePurpose) -> Result<Guard, KeepAwakeRefused> + Send + 'static,
+    {
+        Self::start(move || {
+            let mut guard = None;
+            move |purpose| {
+                let replacement = purpose
+                    .map(&mut take_guard)
+                    .transpose()
+                    .map_err(|refusal| refusal.source)?;
+                // Take the new guard before dropping the old one.
+                drop(std::mem::replace(&mut guard, replacement));
+                Ok(())
+            }
+        })
+    }
+
     /// Holds the machine awake for `purpose`, keeping what is held when it already holds that.
-    /// Moving to another purpose takes the new hold before letting go of the old, so no instant
-    /// holds nothing. Fails with [`KeepAwakeRefused`] when the system refuses, which the caller
-    /// logs once per change; the old hold stays and the next call tries again.
+    /// Changes purpose without an unheld interval. If the system refuses, the previous hold
+    /// stays in effect and the next call can try again.
     pub async fn take(&self, purpose: KeepAwakePurpose) -> Result<(), KeepAwakeRefused> {
         let (answer, answered) = oneshot::channel();
         self.send(HoldCommand::Take(purpose, answer));
@@ -93,9 +122,15 @@ impl KeepAwakeHold {
             .expect("the hold's thread answers every request while its handle lives")
     }
 
-    /// Lets go of the hold; holding nothing already, it does nothing.
-    pub fn release(&self) {
-        self.send(HoldCommand::Release);
+    /// Releases the hold and returns it for reuse. If the system refuses, retires the worker
+    /// and waits for its exit before returning the error.
+    pub async fn release(self) -> Result<Self, keepawake::Error> {
+        let (answer, answered) = oneshot::channel();
+        self.send(HoldCommand::Release(answer));
+        answered
+            .await
+            .expect("the hold's thread answers every request while its handle lives")?;
+        Ok(self)
     }
 
     fn send(&self, command: HoldCommand) {
@@ -108,8 +143,8 @@ impl KeepAwakeHold {
 }
 
 impl KeepAwakePurpose {
-    // Whether the screen is kept awake too.
-    fn keeps_display_awake(self) -> bool {
+    /// Whether this purpose keeps the display awake along with the machine.
+    pub(crate) fn keeps_display_awake(self) -> bool {
         match self {
             Self::AgentWorks => true,
             Self::OtherDevices => false,
@@ -131,7 +166,7 @@ impl KeepAwakeRefused {
 
 impl Drop for KeepAwakeHold {
     fn drop(&mut self) {
-        // Closing the channel ends the thread's loop, which drops the guard as it returns.
+        // Closing the channel lets the thread release the hold before it exits.
         self.commands = None;
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()
@@ -141,38 +176,53 @@ impl Drop for KeepAwakeHold {
     }
 }
 
-// The hold's thread: answers each request until the channel closes, then drops what it holds.
-fn run_hold<Guard>(
+// Let the thread's exit release its state if an explicit release fails.
+fn run_hold(
     commands: &mpsc::Receiver<HoldCommand>,
-    mut take_guard: impl FnMut(KeepAwakePurpose) -> Result<Guard, KeepAwakeRefused>,
+    mut update: impl FnMut(Option<KeepAwakePurpose>) -> Result<(), keepawake::Error>,
 ) {
-    let mut held: Option<(KeepAwakePurpose, Guard)> = None;
+    let mut held = None;
     for command in commands {
         match command {
             HoldCommand::Take(purpose, answer) => {
-                let result = if held
-                    .as_ref()
-                    .is_some_and(|(current, _)| *current == purpose)
-                {
+                let wanted = Some(purpose);
+                let result = if held == wanted {
                     Ok(())
                 } else {
-                    take_guard(purpose).map(|guard| {
-                        // The new guard is held before the old one drops.
-                        let previous = held.replace((purpose, guard));
-                        drop(previous);
-                    })
+                    update(wanted)
+                        .map(|()| held = wanted)
+                        .map_err(|source| KeepAwakeRefused { purpose, source })
                 };
                 if answer.send(result).is_err() {
                     tracing::debug!("a keep-awake request's caller stopped waiting for its answer");
                 }
             }
-            HoldCommand::Release => held = None,
+            HoldCommand::Release(answer) => {
+                let result = if held.is_some() { update(None) } else { Ok(()) };
+                let was_refused = result.is_err();
+                if answer.send(result).is_err() {
+                    tracing::debug!("a keep-awake release's caller stopped waiting for its answer");
+                }
+                if was_refused {
+                    return;
+                }
+                held = None;
+            }
         }
+    }
+    if held.is_some()
+        && let Err(error) = update(None)
+    {
+        tracing::warn!(
+            error = &error as &(dyn Error + 'static),
+            "the system refused to release the keep-awake hold as its thread exited"
+        );
     }
 }
 
 // Takes `keepawake`'s guard for `purpose`, named for the app; never `sleep`, which no macOS
 // supports and which on Linux would block a suspend the person asks for.
+#[cfg(not(windows))]
 fn take_keepawake_guard(
     purpose: KeepAwakePurpose,
 ) -> Result<keepawake::KeepAwake, KeepAwakeRefused> {
@@ -254,8 +304,7 @@ mod tests {
             ]
         );
 
-        hold.release();
-        // A take answers only after the release before it ran on the same thread.
+        let hold = hold.release().await.expect("released");
         hold.take(KeepAwakePurpose::AgentWorks).await.expect("held");
         assert_eq!(
             drain(&events),
