@@ -2,17 +2,14 @@
 //
 // Every switch the harness passes is decided here.
 //
-// The harness supplies the graphics stack, not the CI job: `_electron.launch` takes an executable
-// path, not a shell command, so no `xvfb-run`-style wrapper can inject switches, and the job's
-// Xvfb provides a DISPLAY, not a GL driver (a hosted runner has no GPU). A switch written into the
-// workflow would make CI and a developer's headless container two different applications.
-//
 // Both launching tiers get one command line: the endurance `terminal-instance-memory` row needs a
 // live WebGL2 context and refuses a fallback-renderer reading
 // (`endurance/terminal/pane-harness.ts`), and the end-to-end tier proves the application that row
 // is measured against.
 
 import process from "node:process";
+
+import { electronTestDisplayArgs } from "../display/launch.js";
 
 /** The platform a launch resolves its graphics stack for. */
 export type LaunchPlatform = typeof process.platform;
@@ -91,6 +88,7 @@ export function composeLaunchArgs(options: LaunchArgsOptions): string[] {
   return [
     `--user-data-dir=${options.profileDirectory}`,
     ...softwareGraphicsSwitchesFor(options.platform),
+    ...electronTestDisplayArgs(options.platform),
     ...(options.isPreciseHeapReadingRequired ? [PRECISE_MEMORY_INFO_FLAG] : []),
     options.mainEntryPath,
     // The application's own arguments follow the entry path, where the main process reads them.

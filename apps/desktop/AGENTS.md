@@ -146,7 +146,9 @@ Plain CSS on global design tokens in `styles/`. No `*.module.css`. The one Sass 
 - `tests/` holds only tests spanning modules or the app: `helpers/` and the tiers `browser/`, `e2e/`, `endurance/`, `accessibility/`, `budget/`, one Vitest project each, globs disjoint. A test reading one scenario's data sits beside that scenario.
 - Shared scaffolding lives once per role in `tests/helpers/`; a module one tier alone uses sits in that tier's folder; a tier hand-rolling a role another has is rejected. Node helper tests sit beside their helpers in `main-unit`.
 - A test never reimplements the rule it checks or drives a stand-in for the module under test. Every clean result has a negative control that fails.
-- A test launching Electron goes through `tests/helpers/electron/harness.ts`, `tests/helpers/smoke-probe/harness.ts` or `tests/lifecycle.gc.test-support.ts` (they set `SIDEKICKS_UNOBTRUSIVE_WINDOWS=1`, except a launch asking `isWindowOnScreen` for a test that presses the window with the system's own pointer). No `show()`, `showInactive()` or `focus()` outside `src/main/windows/reveal.ts`.
+- The smoke, bundle, end-to-end and endurance projects own their test display through `vitest/electron-display.ts`. On Linux, including WSL, install Xvfb and `xauth`. End-to-end and endurance also need Openbox. The project owns an authenticated X server on an abstract Unix socket with TCP disabled, discards inherited display settings and closes the display at teardown.
+- The dedicated GitHub-hosted macOS window job is the native Electron entry point. The renderer, browser and main-unit projects run without an Electron desktop on macOS and Windows.
+- A test launching Electron goes through `tests/helpers/electron/harness.ts`, `tests/helpers/smoke-probe/harness.ts` or `tests/lifecycle.gc.test-support.ts`. All pass the project display to the child and request unobtrusive windows unless the hosted macOS job grants a foreground window. No `show()`, `showInactive()` or `focus()` outside `src/main/windows/reveal.ts`.
 - A spawned child's lifetime belongs to the test (gate 5's module kills it on `onTestFinished`), and a spawner's deadline fires before its per-test budget.
 
 ## Executables and config
@@ -169,7 +171,7 @@ The mechanical gates; each one's file set and lifts are in [Desktop Structure §
 2. No `setInterval` in renderer source.
 3. No `export default` outside the package-root tool configs.
 4. No module-level `let` in shipped renderer source.
-5. `spawn` from `node:child_process` only in `tests/helpers/electron/child/spawner.ts`, which registers the kill on `onTestFinished`, and in `src/main/services/daemon/service/start.ts`, which starts the background service detached so it outlives the app.
+5. Within test workers, `tests/helpers/electron/child/spawner.ts` owns `spawn` and registers the kill on `onTestFinished`. The Vitest coordinator's `vitest/electron-display.ts` owns the display processes for the whole project. In the app, `src/main/services/daemon/service/start.ts` starts the background service detached so it outlives the app.
 6. No `toMatchScreenshot` matcher.
 7. A `.css` import follows [Styling](#styling).
 8. No directory `import.meta.glob` under `src/`.

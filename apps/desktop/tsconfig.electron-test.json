@@ -25,7 +25,7 @@
     "sourceMap": false,
     // DOM joins the Node lib rather than replacing it (see the header); kept in step with the
     // renderer project's lib set.
-    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
     // These tiers import renderer constants rather than retyping them, and the modules that
     // declare them type-import barrels that re-export `.tsx` components, so the renderer's React
     // modules are in this program. Without `jsx` they fail TS6142 at the barrel. Same option the

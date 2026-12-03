@@ -20,12 +20,7 @@ import {
 import { createLaunchProfile } from "../launch/profile.js";
 import { TERMINATION_GRACE_MS } from "../electron/child/managed.js";
 import { SPAWNED_TREE_HOST_QUERY_CEILING_MS } from "../process-tree/budget.js";
-import {
-  DISPLAY_READY_TIMEOUT_MS,
-  awaitDisplayReady,
-  needsXvfb,
-  resolvedDisplay,
-} from "../display-readiness.js";
+import { electronTestDisplayArgs, electronTestEnvironment } from "../display/launch.js";
 import {
   DIAGNOSTIC_BUDGET_MS,
   DIAGNOSTIC_COLLECTION_CEILING_MS,
@@ -55,7 +50,6 @@ export const SPAWN_TIMEOUT_MS = 30_000;
  * generic timeout win over the harness's own report.
  */
 export const BOOT_TEST_TIMEOUT_MS: number =
-  DISPLAY_READY_TIMEOUT_MS +
   ISOLATED_SERVICE_START_CEILING_MS +
   SPAWNED_TREE_HOST_QUERY_CEILING_MS +
   SPAWN_TIMEOUT_MS +
@@ -110,8 +104,7 @@ export interface SpawnResult {
   readonly malformedProbeLines: readonly string[];
   readonly stdout: string;
   readonly stderr: string;
-  // stdout and stderr in arrival order. `xvfb-run` merges the child's stderr into stdout, so
-  // diagnosis keys off this field to work under either stream topology.
+  // stdout and stderr in arrival order.
   readonly combinedOutput: string;
   readonly exitCode: number | null;
   readonly signal: NodeJS.Signals | null;
@@ -164,8 +157,7 @@ export async function spawnElectron(options: SpawnElectronOptions = {}): Promise
 
   const spawnBudgetMs = SPAWN_TIMEOUT_MS;
 
-  // Resolved once so the display the harness gated on is the one the child receives.
-  const childDisplay = resolvedDisplay();
+  let childDisplay: string | undefined;
 
   /** A spawn refused before Electron started, with the reason as its only output. */
   const refusedBeforeSpawn = (reason: string): SpawnResult => ({
@@ -186,16 +178,6 @@ export async function spawnElectron(options: SpawnElectronOptions = {}): Promise
     profileDirectory: undefined,
   });
 
-  // Refuse before spawning when the named display is not serving, instead of discovering it as a
-  // spawn-deadline silence.
-  const display = resolvedDisplay();
-  if (display !== undefined && !needsXvfb()) {
-    const displayFailure = awaitDisplayReady(display);
-    if (displayFailure !== null) {
-      return refusedBeforeSpawn(displayFailure);
-    }
-  }
-
   let workerScript: string;
   try {
     workerScript = readAlignmentWorkerScriptOrFailLoudly();
@@ -208,54 +190,44 @@ export async function spawnElectron(options: SpawnElectronOptions = {}): Promise
     return refusedBeforeSpawn(service.failure);
   }
 
+  let environment: Record<string, string>;
+  try {
+    environment = electronTestEnvironment(
+      {
+        SIDEKICKS_SMOKE_PROBE: "1",
+        [SMOKE_WORKER_SCRIPT_ENV]: workerScript,
+        SIDEKICKS_SMOKE_TRACE_READINESS: "1",
+        [UNOBTRUSIVE_WINDOWS_ENV]: "1",
+      },
+      { serviceEnvironment: service.environment },
+    );
+    childDisplay = environment["DISPLAY"];
+  } catch (error: unknown) {
+    return refusedBeforeSpawn(error instanceof Error ? error.message : String(error));
+  }
+
   // A private profile makes Electron's `SingletonLock` per-spawn. On the default profile a second
   // Electron on the machine holds the lock, and the loser quits before any window exists and exits
   // 0 with no output, which looks like a failed boot.
   const profile = createLaunchProfile("sidekicks-smoke-test-");
 
-  // `xvfb-run -a` picks an unused display number; it is the local fallback when no display is
-  // set. Chromium switches must precede the entry script so Electron routes them to the browser
-  // process.
   const electronArgs = [
     ...(process.platform === "linux" ? LINUX_HEADLESS_CHROMIUM_SWITCHES : []),
     `--user-data-dir=${profile.directory}`,
     ...(options.chromiumSwitches ?? []),
+    ...electronTestDisplayArgs(),
     MAIN_ENTRY_PATH,
     ...(options.appArguments ?? []),
   ];
-  const spawnCommand = needsXvfb() ? "xvfb-run" : ELECTRON_BIN;
-  const spawnArguments = needsXvfb() ? ["-a", ELECTRON_BIN, ...electronArgs] : electronArgs;
-
   return new Promise<SpawnResult>((resolve) => {
     // The shared owner binds the child's lifetime to this test, not to the timers below, so a
     // pass, an assertion failure and vitest's own timeout all kill it, then remove the profile.
     const managed = spawnChildCleanedUpAtSettleTime(
       {
-        command: spawnCommand,
-        args: spawnArguments,
+        command: ELECTRON_BIN,
+        args: electronArgs,
         cwd: PACKAGE_ROOT,
-        env: {
-          ...process.env,
-          ...service.environment,
-          // Pinned so a regressed readiness gate cannot let the child open on the developer's
-          // real display and pass.
-          ...(childDisplay === undefined ? {} : { DISPLAY: childDisplay }),
-          // Opt-in for the main-process smoke branch, which the compile-time smoke build flag
-          // removes from release bundles.
-          SIDEKICKS_SMOKE_PROBE: "1",
-          // The worker script the probe starts from the served bundle.
-          [SMOKE_WORKER_SCRIPT_ENV]: workerScript,
-          // Emit the `dom-ready` breadcrumb beside `did-finish-load`.
-          SIDEKICKS_SMOKE_TRACE_READINESS: "1",
-          // Reveal the window without activating the app (smoke build only; see
-          // `src/main/windows/reveal.ts`).
-          [UNOBTRUSIVE_WINDOWS_ENV]: "1",
-          // A session-bus address that fails fast: with it unset, libdbus tries an X11 autolaunch
-          // on a runner that has no bus. Pairs with `--password-store=basic`.
-          ...(process.platform === "linux"
-            ? { DBUS_SESSION_BUS_ADDRESS: "disabled:", NO_AT_BRIDGE: "1" }
-            : {}),
-        },
+        env: environment,
       },
       profile.remove,
     );
@@ -268,7 +240,7 @@ export async function spawnElectron(options: SpawnElectronOptions = {}): Promise
     let combinedOutput = "";
     const probeLines = new TaggedJsonReadingScanner<SmokeProbe>(SMOKE_PROBE_TAG);
     const readinessBreadcrumbs: string[] = [];
-    const diagnostics: string[] = captureDiagnostics("at-spawn", child, null);
+    const diagnostics: string[] = captureDiagnostics("at-spawn", child, null, environment);
     let deadlineFired = false;
     let collectionMs: number | null = null;
 
@@ -286,6 +258,7 @@ export async function spawnElectron(options: SpawnElectronOptions = {}): Promise
         child,
         // Same instant the measurement starts from, so the bound and its measurement share a clock.
         collectionStartedAt + DIAGNOSTIC_BUDGET_MS,
+        environment,
       );
       collectionMs = Date.now() - collectionStartedAt;
       diagnostics.push(
@@ -307,7 +280,7 @@ export async function spawnElectron(options: SpawnElectronOptions = {}): Promise
       resolve(result);
     };
 
-    // Breadcrumbs go to stderr, which the `xvfb-run` fallback merges into stdout, so scan both.
+    // Probe and readiness lines can arrive on either stream.
     const stdoutReadiness = new TaggedLineScanner(READINESS_BREADCRUMB_TAG);
     const stderrReadiness = new TaggedLineScanner(READINESS_BREADCRUMB_TAG);
 
@@ -329,7 +302,7 @@ export async function spawnElectron(options: SpawnElectronOptions = {}): Promise
       readinessBreadcrumbs.push(...stderrReadiness.push(text));
     });
 
-    // A failed launch (for example `xvfb-run` missing from PATH) arrives as an `error` event, not
+    // A failed launch arrives as an `error` event, not
     // a throw. Settle it so the null-probe path reports the reason instead of crashing vitest.
     child.on("error", (err: Error) => {
       settle({
