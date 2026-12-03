@@ -62,10 +62,10 @@ describe("artifact payload — fetching is an act", () => {
     fireEvent.click(getByRole("button", { name: "Fetch payload" }));
     await settleAct();
 
-    expect(container.querySelector(".meridian-artifact-payload")?.textContent).toContain(
-      "not text",
-    );
-    expect(container.querySelector(".meridian-artifact-payload__preview")).toBeNull();
+    const payload = container.querySelector(".meridian-artifact-payload");
+    expect(payload?.textContent).toContain("No preview for this file");
+    expect(payload?.textContent).not.toContain("\uFFFD");
+    expect(payload?.querySelector(".meridian-artifact-payload__preview")).toBeNull();
   });
 });
 

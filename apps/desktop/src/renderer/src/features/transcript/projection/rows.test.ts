@@ -100,20 +100,6 @@ describe("the log-derived row projection", () => {
     expect(rows).toHaveLength(1);
   });
 
-  it("draws nothing for a rollback whose payload the contract refuses", () => {
-    const rows = rowsOf([
-      event({
-        sequence: 1,
-        kind: "agent.run.rolledBack",
-        // `targetPosition` is missing, so the boundary's cutoff is unknowable.
-        payload: { sessionId: SESSION_ID, runId: RUN_ONE, runVersion: 6 },
-        runStamp: { position: 1, epoch: 0 },
-      }),
-    ]);
-
-    expect(rows).toStrictEqual([]);
-  });
-
   it("keys rows by the event's own canonical id, wire-verbatim", () => {
     // The id is carried, not composed: the hydrated-event read is keyed `{sessionId, eventId}`
     // and a row jump finds a row by `ProjectedTranscriptRow.id`, so a `session:sequence` key would

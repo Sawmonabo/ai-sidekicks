@@ -3,7 +3,7 @@
 // when it reaches what the stream has delivered, so no row the stream sent is skipped or doubled.
 
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
-import type { EventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
+import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 import { describe, expect, it } from "vitest";
 
 import { SessionStore } from "./store.js";

@@ -4,7 +4,7 @@
 
 import type { TranscriptReadRow } from "@ai-sidekicks/contracts/transcript/row";
 import { transcriptOwnRunIdOf } from "@ai-sidekicks/contracts/transcript/run-attribution";
-import type { TranscriptRunFacts } from "@ai-sidekicks/contracts/transcript/run-facts";
+import type { TranscriptRunFacts } from "@ai-sidekicks/contracts/transcript/operations";
 
 import type { RunEntitiesByRunId } from "#renderer/features/transcript/runs/groups.js";
 import {

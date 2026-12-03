@@ -1,8 +1,8 @@
 // The arrangement the session screen restores and the session it is filed under, through the
-// mounted screen. Sessions are opened and never closed, so moving between two re-renders this
-// component and a queued arrangement can flush after the screen shows the other session.
+// mounted screen. When navigation replaces the active screen, a queued write can still flush.
 
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { createElement, Fragment } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { collectSentDiagnostics, type SentDiagnostics } from "#test/helpers/sent-diagnostics.js";
@@ -71,16 +71,17 @@ describe("SessionScreen — navigating between two sessions the window already h
   }
 
   it("files a queued arrangement under the session that made it, not the one shown", async () => {
-    // Navigating straight between sessions re-renders rather than remounts, so the writer must
-    // take the partition with the request, not read it at write time, or the first session's
-    // queued arrangement would land in the second's partition over its saved pane layout.
+    // The route keys each session screen by subject. The queued arrangement can outlive the
+    // first screen, so its write still needs to carry the first session's partition.
     const adapter = new GatedPersistenceAdapter();
     const store = new UiStateStore({ adapter });
     await saveLayout(store, SESSION_ID, ["browser", "terminal"]);
     await saveLayout(store, SESSION_B_ID, ["browser"]);
 
     const first: SessionWithStore = { sessionId: SESSION_ID, store: sessionStore() };
-    const { container, rerender } = render(workspaceFor(first, store));
+    const subject = (session: SessionWithStore): React.ReactElement =>
+      createElement(Fragment, { key: session.sessionId }, workspaceFor(session, store));
+    const { container, rerender } = render(subject(first));
     await waitFor(() => {
       expect(container.querySelectorAll(".meridian-pane-layout__pane")).toHaveLength(2);
     });
@@ -95,7 +96,7 @@ describe("SessionScreen — navigating between two sessions the window already h
     await crossMacrotaskBoundary();
     const askedBeforeNavigation = adapter.asked.length;
 
-    rerender(workspaceFor(otherSession(), store));
+    rerender(subject(otherSession()));
     // The arriving session's restore is held open, so the queued arrangement flushes while the
     // screen shows the second session; the ordering is decided here.
     adapter.releaseWrites();
@@ -107,9 +108,10 @@ describe("SessionScreen — navigating between two sessions the window already h
       expect(container.querySelectorAll(".meridian-pane-layout__pane")).toHaveLength(1);
     });
 
-    const filedUnderSecond = adapter.asked.filter((write) => write.partition === SESSION_B_ID);
-    expect(filedUnderSecond.length).toBeGreaterThan(0);
-    expect(filedUnderSecond.map((write) => panesInRecord(write.value))).not.toContain(2);
+    const flushed = adapter.asked.slice(askedBeforeNavigation);
+    expect(flushed.map((write) => [write.partition, panesInRecord(write.value)])).toStrictEqual([
+      [SESSION_ID, 2],
+    ]);
   });
 });
 

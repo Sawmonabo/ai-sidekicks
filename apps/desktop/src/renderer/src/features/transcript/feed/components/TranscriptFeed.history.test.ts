@@ -210,7 +210,11 @@ describe("the transcript feed — reading earlier history", () => {
       expect(feed.textContent).toContain("Couldn't load earlier messages · Try again");
     });
 
-    fireEvent.click(within(feed).getByRole("button", { name: "Try again" }));
+    const earlier = feed.querySelector(".meridian-transcript-viewport__load-earlier-failed");
+    if (!(earlier instanceof HTMLElement)) {
+      throw new Error("Earlier history offered no retry");
+    }
+    fireEvent.click(within(earlier).getByRole("button", { name: "Try again" }));
     expect(log.requests).toHaveLength(2);
     expect(log.requests[1]).toEqual(log.requests[0]);
     await waitFor(() => {

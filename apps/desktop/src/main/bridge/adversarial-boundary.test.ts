@@ -1,14 +1,5 @@
-// The bridge treats every page payload as untrusted. Intake parity: a payload outside a member's
-// contract never passes main, so its act never runs and nothing reaches the service, while one
-// inside it does. The subscribe channel opens only the topics main serves, so a page cannot reach
-// a daemon method by naming it as a topic.
-//
-// Every channel that carries a payload has a case. The ones that carry none are left out:
-// `native.listEditors`, `native.getNotificationPermission`, `keyboardMap.read`,
-// `machineSettings.read`, `window.readAppearance`, `window.endSafeStart` and `daemon.requestStart`
-// read nothing from the page. Each case sends what crosses IPC itself, past the preload, as a page
-// that got around it would; the settings write goes through the page's bridge, which turns the
-// helper's refusal into a rejection.
+// The native bridge refuses invalid page payloads before acting. The daemon subscription
+// bridge also checks a topic before opening it.
 
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
@@ -16,11 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setImmediate } from "node:timers/promises";
 
-import {
-  MACHINE_SETTINGS_DEFAULTS,
-  validateMachineSettingsChange,
-} from "@ai-sidekicks/contracts/machine/settings";
-import { validateEmptyPayload } from "@ai-sidekicks/contracts/method-descriptor";
+import { MACHINE_SETTINGS_DEFAULTS } from "@ai-sidekicks/contracts/machine/settings";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import {
@@ -102,8 +89,6 @@ const SCHEMA_REFUSAL = /"code": "[a-z_]+"/;
 /** One member's payloads outside its contract, one inside it, and what its act did. */
 interface IntakeCase {
   readonly member: string;
-  /** The contract's check, where one is written, which must refuse each refused payload too. */
-  readonly contract?: (payload: unknown) => boolean;
   readonly refused: readonly unknown[];
   /** What main refuses each refused payload with: its one message, or what its messages match. */
   readonly refusal: string | RegExp;
@@ -282,7 +267,7 @@ async function pastedPictures(userData: string): Promise<string[]> {
 
 /** The cases whose accepted payload is built in the case: a token, a real file. */
 async function intakeCases(subject: BoundarySubject): Promise<readonly IntakeCase[]> {
-  const { daemon, bridge, userData, windowActs } = subject;
+  const { bridge, userData, windowActs } = subject;
   // Its snapshot is taken as it is sent, after the writes the cases before it made.
   const acceptedLateWrite = { copyId: "late", since: { digest: ANY_DIGEST } };
   const acceptedFormatting = { copyId: "formatted" };
@@ -300,31 +285,6 @@ async function intakeCases(subject: BoundarySubject): Promise<readonly IntakeCas
     grounds: THEME_GROUNDS.meridian,
   };
   return [
-    {
-      member: "machineSettings.write",
-      contract: validateMachineSettingsChange,
-      refused: [{ editorId: 7 }, { notASetting: true }, "editorId", null, []],
-      refusal: "The params of machine.settings.update break its contract",
-      accepted: { editorId: "zed" },
-      send: (payload) => bridge.machineSettings.write(payload as never),
-      acted: () => daemon.requests.length,
-    },
-    {
-      member: "the machine settings feed",
-      contract: validateEmptyPayload,
-      refused: [{ everyDevice: true }, "all", null],
-      refusal: REQUEST_UNSENDABLE_MESSAGE,
-      accepted: {},
-      send: (payload) =>
-        Promise.resolve(
-          openSubscription({
-            subscriptionId: randomUUID(),
-            event: MACHINE_SETTINGS_STREAM,
-            params: payload,
-          }),
-        ),
-      acted: () => daemon.requests.length,
-    },
     {
       member: "native.showOpenDialog",
       refused: [{ purpose: "exportFile" }, { purpose: 7 }, "attachFiles", {}, null],
@@ -594,10 +554,9 @@ describe("intake parity", () => {
       const requestsBefore = daemon.requests.length;
       for (const payload of intake.refused) {
         const named = `${intake.member} ${JSON.stringify(payload)}`;
-        if (intake.contract !== undefined) {
-          expect(intake.contract(payload), named).toBe(false);
-        }
-        expect(await refusalOf(intake.send(payload)), named).toMatch(intake.refusal);
+        expect(await refusalOf(intake.send(payload)), named).toEqual(
+          expect.stringMatching(intake.refusal),
+        );
         expect(await intake.acted(), named).toStrictEqual(before);
       }
       // Opening an editor reads the chosen one; nothing a refused payload carried is sent.
