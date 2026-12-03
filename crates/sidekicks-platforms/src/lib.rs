@@ -207,8 +207,8 @@ pub use hidden_entry::is_hidden_entry;
 #[cfg(any(test, feature = "test-support"))]
 pub use input_wait::SELECT_READER_SCRIPT;
 pub use input_wait::{
-    CommandConsoleInput, FIRST_FULL_INPUT_WAIT_GAP, FULL_INPUT_WAIT_WINDOW,
-    FULL_INPUT_WAITS_PER_WINDOW, InputTerminal, InputWaitReading, cheap_input_check_delay,
+    FIRST_FULL_INPUT_WAIT_GAP, FULL_INPUT_WAIT_WINDOW, FULL_INPUT_WAITS_PER_WINDOW, InputTerminal,
+    InputWaitReading, cheap_input_check_delay,
 };
 pub use keep_awake::{KeepAwakeHold, KeepAwakePurpose, KeepAwakeRefused};
 pub use lasting_child::{LastingChild, LastingCommand};
@@ -440,8 +440,8 @@ pub use posix::terminal::pty::run_terminal_taking_stand_in;
 #[cfg(unix)]
 pub use posix::terminal::pty::{Pty, start_terminal};
 pub use relayed_terminal::{
-    RelayedTerminalCommand, RelayedTerminalObserver, RelayedTerminalReading, RelayedTerminalStop,
-    TerminalWrapperRestart,
+    RelayedInputWait, RelayedTerminalCommand, RelayedTerminalObserver, RelayedTerminalReading,
+    RelayedTerminalStop, TerminalWrapperRestart,
 };
 // The daemon's own socket on macOS and Linux is AF_UNIX too, so one dial serves both.
 #[cfg(unix)]

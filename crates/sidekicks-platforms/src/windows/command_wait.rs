@@ -15,11 +15,11 @@ use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, WaitForSingleObject};
 
 use crate::input_wait::{
-    CHEAP_INPUT_WAIT_GAP, CommandConsoleInput, FIRST_FULL_INPUT_WAIT_GAP, FULL_INPUT_WAIT_WINDOW,
+    CHEAP_INPUT_WAIT_GAP, FIRST_FULL_INPUT_WAIT_GAP, FULL_INPUT_WAIT_WINDOW,
     FULL_INPUT_WAITS_PER_WINDOW, cheap_input_check_delay,
 };
 use crate::relayed_terminal::{
-    RelayedTerminalCommand, RelayedTerminalObserver, RelayedTerminalReading,
+    RelayedInputWait, RelayedTerminalCommand, RelayedTerminalObserver, RelayedTerminalReading,
 };
 use crate::terminal::HELPER_PROGRAM_TIME_LIMIT;
 use crate::windows::caller_process::pin_process_for_inspection;
@@ -35,7 +35,7 @@ const HAS_MODE: u8 = 2;
 const IS_ECHO_OFF: u8 = 4;
 const HAS_ERROR: u8 = 8;
 const READING_FLAGS: u8 = IS_WAITING | HAS_MODE | IS_ECHO_OFF | HAS_ERROR;
-const UNKNOWN_INPUT: CommandConsoleInput = CommandConsoleInput {
+const UNKNOWN_INPUT: RelayedInputWait = RelayedInputWait {
     is_waiting: false,
     should_mask_input: true,
 };
@@ -109,8 +109,8 @@ impl Observation {
     fn report(
         &self,
         observer: &dyn RelayedTerminalObserver,
-        last: &mut CommandConsoleInput,
-        mut reading: CommandConsoleInput,
+        last: &mut RelayedInputWait,
+        mut reading: RelayedInputWait,
         inspected_at: Instant,
     ) {
         let _publication = self
@@ -170,9 +170,7 @@ pub fn run_relayed_terminal(
             if let Some(observed) = &observed {
                 observed.printed();
                 let pinned = pin_process_for_inspection(process_id).and_then(|pinned| {
-                    pinned.ok_or_else(|| {
-                        io::Error::new(ErrorKind::NotFound, "the console child exited")
-                    })
+                    pinned.ok_or_else(|| io::Error::other("cannot pin the console child"))
                 });
                 match pinned {
                     Ok(process) => {
@@ -264,7 +262,7 @@ fn inspect_console(
             checks = 0;
             if last_reading.is_waiting {
                 drop(activity);
-                let reading = CommandConsoleInput {
+                let reading = RelayedInputWait {
                     is_waiting: false,
                     ..last_reading
                 };
@@ -332,7 +330,7 @@ fn inspect_console(
             observed.warn(observer, error);
         }
         *reported_error = next.error.is_some();
-        let reading = CommandConsoleInput {
+        let reading = RelayedInputWait {
             is_waiting: if reads_wait {
                 next.is_waiting
             } else {
