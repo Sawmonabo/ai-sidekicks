@@ -59,8 +59,8 @@ pub const fn wraps_relayed_command(has_terminal: bool) -> bool {
 }
 
 struct ConsoleActivity {
-    last_output: Instant,
-    has_reported_wait: bool,
+    last_activity: Instant,
+    reading: RelayedInputWait,
     has_ended: bool,
     response: Option<io::Result<ReadingFrame>>,
 }
@@ -75,8 +75,8 @@ impl Observation {
     fn new() -> Self {
         Self {
             activity: Mutex::new(ConsoleActivity {
-                last_output: Instant::now(),
-                has_reported_wait: false,
+                last_activity: Instant::now(),
+                reading: UNKNOWN_INPUT,
                 has_ended: false,
                 response: None,
             }),
@@ -85,12 +85,20 @@ impl Observation {
         }
     }
 
-    fn printed(&self) {
+    fn note_activity(&self, observer: &dyn RelayedTerminalObserver) {
         let mut activity = self.activity.lock().unwrap_or_else(PoisonError::into_inner);
-        activity.last_output = Instant::now();
-        if activity.has_reported_wait {
-            activity.has_reported_wait = false;
+        if activity.reading.is_waiting {
+            drop(activity);
+            self.report(observer, |activity| {
+                activity.last_activity = Instant::now();
+                RelayedInputWait {
+                    is_waiting: false,
+                    ..activity.reading
+                }
+            });
             self.changed.notify_one();
+        } else {
+            activity.last_activity = Instant::now();
         }
     }
 
@@ -109,9 +117,7 @@ impl Observation {
     fn report(
         &self,
         observer: &dyn RelayedTerminalObserver,
-        last: &mut RelayedInputWait,
-        mut reading: RelayedInputWait,
-        inspected_at: Instant,
+        reading: impl FnOnce(&mut ConsoleActivity) -> RelayedInputWait,
     ) {
         let _publication = self
             .publication
@@ -121,12 +127,12 @@ impl Observation {
         if activity.has_ended {
             return;
         }
-        reading.is_waiting &= activity.last_output == inspected_at;
-        activity.has_reported_wait = reading.is_waiting;
+        let reading = reading(&mut activity);
+        let changed = activity.reading != reading;
+        activity.reading = reading;
         drop(activity);
-        if *last != reading {
+        if changed {
             observer.input_read(RelayedTerminalReading::InputWait(reading));
-            *last = reading;
         }
     }
 
@@ -161,14 +167,15 @@ pub fn run_relayed_terminal(
     }
     let observed = observes_input.then(|| Arc::new(Observation::new()));
     let mut observing = None;
-    let output = observed.clone();
+    let active = observed.clone();
+    let activity_observer = Arc::clone(&observer);
     let status = run_command_console(
         command.command,
         command.argument_zero,
         |process_id| {
             observer.started();
             if let Some(observed) = &observed {
-                observed.printed();
+                observed.note_activity(observer.as_ref());
                 let pinned = pin_process_for_inspection(process_id).and_then(|pinned| {
                     pinned.ok_or_else(|| io::Error::other("cannot pin the console child"))
                 });
@@ -192,9 +199,9 @@ pub fn run_relayed_terminal(
             }
             observer.exited(status);
         },
-        move |_| {
-            if let Some(observed) = &output {
-                observed.printed();
+        move || {
+            if let Some(observed) = &active {
+                observed.note_activity(activity_observer.as_ref());
             }
         },
     );
@@ -242,8 +249,7 @@ fn inspect_console(
     let mut next_full = now + gap;
     let mut next_mode_limit = now + CHEAP_INPUT_WAIT_GAP;
     let mut checks = 0_usize;
-    let mut last_output = now;
-    let mut last_reading = UNKNOWN_INPUT;
+    let mut last_activity = now;
     let mut last_mode_error = false;
     let mut last_wait_error = false;
     loop {
@@ -254,21 +260,12 @@ fn inspect_console(
         if activity.has_ended {
             return Ok(());
         }
-        let output_at = activity.last_output;
-        if last_output != output_at {
-            last_output = output_at;
+        let active_at = activity.last_activity;
+        if last_activity != active_at {
+            last_activity = active_at;
             gap = FIRST_FULL_INPUT_WAIT_GAP;
-            next_full = output_at + gap;
+            next_full = active_at + gap;
             checks = 0;
-            if last_reading.is_waiting {
-                drop(activity);
-                let reading = RelayedInputWait {
-                    is_waiting: false,
-                    ..last_reading
-                };
-                observed.report(observer, &mut last_reading, reading, output_at);
-                continue;
-            }
         }
         now = Instant::now();
         while reads
@@ -283,7 +280,7 @@ fn inspect_console(
             next_full
         };
         // Mode remains observable during flowing output. Only a confirmed wait needs quiet.
-        let mode_due = (output_at + cheap_input_check_delay(checks)).min(next_mode_limit);
+        let mode_due = (active_at + cheap_input_check_delay(checks)).min(next_mode_limit);
         let due = mode_due.min(full_due);
         if due > now {
             drop(
@@ -315,7 +312,7 @@ fn inspect_console(
             Ok(Some(reading)) => reading,
             Ok(None) => return Ok(()),
             Err(error) => {
-                observed.report(observer, &mut last_reading, UNKNOWN_INPUT, output_at);
+                observed.report(observer, |_| UNKNOWN_INPUT);
                 return Err(error);
             }
         };
@@ -330,17 +327,19 @@ fn inspect_console(
             observed.warn(observer, error);
         }
         *reported_error = next.error.is_some();
-        let reading = RelayedInputWait {
-            is_waiting: if reads_wait {
+        observed.report(observer, |activity| {
+            let is_waiting = if reads_wait {
                 next.is_waiting
             } else {
-                last_reading.is_waiting
-            },
-            should_mask_input: next
-                .should_mask_input
-                .unwrap_or(!reads_wait || last_reading.should_mask_input),
-        };
-        observed.report(observer, &mut last_reading, reading, output_at);
+                next.should_mask_input.is_some() && activity.reading.is_waiting
+            };
+            RelayedInputWait {
+                is_waiting: is_waiting && activity.last_activity == active_at,
+                should_mask_input: next
+                    .should_mask_input
+                    .unwrap_or(!reads_wait || activity.reading.should_mask_input),
+            }
+        });
     }
 }
 

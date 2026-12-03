@@ -17,6 +17,7 @@ pub(super) fn copy_console_input(
     handle: RawHandle,
     destination: &mut PipeWriter,
     stop: &AtomicBool,
+    on_activity: &impl Fn(),
 ) -> io::Result<()> {
     let mut units = [0_u16; READ_UNITS];
     let mut text = String::with_capacity(READ_UNITS * 3);
@@ -55,7 +56,10 @@ pub(super) fn copy_console_input(
             char::decode_utf16(units[..total - carried].iter().copied())
                 .map(|character| character.unwrap_or(REPLACEMENT_CHARACTER)),
         );
-        destination.write_all(text.as_bytes())?;
+        if !text.is_empty() {
+            destination.write_all(text.as_bytes())?;
+            on_activity();
+        }
         units[0] = last;
     }
     Ok(())
