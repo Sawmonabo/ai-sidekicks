@@ -270,13 +270,3 @@ fn held_message_of_returned(row: &[Value]) -> rusqlite::Result<HeldMessage> {
         arrived_at: returned_parsed(row, 4, |text| WireInstant::try_from(text.to_owned()))?,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
-    use sidekicks_contracts::wire::id::mint_uuid_v7;
-    use sidekicks_contracts::wire::text::FreeFormText;
-    fn event_id() -> FreeFormText<EVENT_FIELD_MAX_LEN> {
-        FreeFormText::new(mint_uuid_v7().to_string()).expect("a UUID is an event id")
-    }
-}

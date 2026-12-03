@@ -29,15 +29,15 @@ pub(crate) fn run_test_on_scratch_volume(
     test_name: &str,
     mount_at: &Path,
 ) -> Option<ScratchVolume> {
-    run_test_with_scratch_volumes(test_name, mount_at, &[], &[])
+    run_test_with_scratch_volumes(test_name, mount_at, &[], None)
 }
 
-// Runs the test with other tmpfs mounts and bind aliases of the first mount when requested.
+// Runs the test with other tmpfs mounts and an optional bind of a subdirectory of the first mount.
 fn run_test_with_scratch_volumes(
     test_name: &str,
     mount_at: &Path,
     additional_mounts: &[&Path],
-    bind_aliases: &[&Path],
+    bind_subdirectory_at: Option<&Path>,
 ) -> Option<ScratchVolume> {
     if let Some(root) = std::env::var_os(ROOT_VARIABLE) {
         let root = PathBuf::from(root);
@@ -61,17 +61,18 @@ fn run_test_with_scratch_volumes(
         .iter()
         .map(|path| make_mount_point(path))
         .collect();
-    let aliases: Vec<_> = bind_aliases
-        .iter()
-        .map(|path| make_mount_point(path))
-        .collect();
+    let alias = bind_subdirectory_at.map(|target| {
+        let source = root.path().join(mount_at).join("subdirectory");
+        let source = CString::new(source.as_os_str().as_bytes()).expect("the path holds no NUL");
+        (source, make_mount_point(target))
+    });
     let (user_map, group_map) = own_id_maps();
     let mut command = Command::new(std::env::current_exe().expect("the test program names itself"));
     command
         .args(this_test_arguments(test_name))
         .env(ROOT_VARIABLE, root.path());
     // SAFETY: the closure runs in the forked child before any exec and makes only `unshare`,
-    // `open`, `write`, `close` and `mount`, on bytes made before the fork, so it allocates nothing.
+    // `open`, `write`, `close`, `mkdir` and `mount`, on bytes made before the fork.
     unsafe {
         command.pre_exec(move || {
             enter_own_user_namespace(&user_map, &group_map)?;
@@ -85,10 +86,11 @@ fn run_test_with_scratch_volumes(
                     std::ptr::null(),
                 ))?;
             }
-            for alias in &aliases {
+            if let Some((source, target)) = &alias {
+                check_step(libc::mkdir(source.as_ptr(), 0o700))?;
                 check_step(libc::mount(
-                    first.as_ptr(),
-                    alias.as_ptr(),
+                    source.as_ptr(),
+                    target.as_ptr(),
                     std::ptr::null(),
                     libc::MS_BIND,
                     std::ptr::null(),
@@ -126,7 +128,7 @@ mod tests {
         let second = Path::new("second");
         let alias = Path::new("alias");
         let Some(volume) =
-            run_test_with_scratch_volumes(&name, Path::new("first"), &[second], &[alias])
+            run_test_with_scratch_volumes(&name, Path::new("first"), &[second], Some(alias))
         else {
             return;
         };

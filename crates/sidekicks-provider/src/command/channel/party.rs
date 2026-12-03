@@ -9,16 +9,18 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use hpke::{Deserializable, Kem as _, Serializable};
+use secrecy::{ExposeSecret as _, SecretBox};
 use sidekicks_platforms::{
-    FolderArrivalWait, exec_with_secret, name_program, take_inherited_secret,
+    FolderArrivalWait, protect_command_party, restart_with_secret, take_inherited_secret,
 };
 use zeroize::Zeroizing;
 
 use super::{
-    COMMAND_CHANNEL_KEY_VARIABLE, COMMAND_CHANNEL_VARIABLE, ChannelKem, ChannelPrivateKey,
-    ChannelPublicKey, DaemonRequest, Direction, PARTY_KEY_ARGUMENT_PREFIX, PARTY_SECRET_VARIABLE,
-    PartyId, PartyRecord, REQUESTS_FOLDER, open, parse_public_key, parse_record_name, party_key_of,
-    public_key_hex, record_context, record_name, seal, write_record,
+    COMMAND_CHANNEL_KEY_VARIABLE, COMMAND_CHANNEL_MONITOR_VARIABLE, COMMAND_CHANNEL_VARIABLE,
+    ChannelKem, ChannelPrivateKey, ChannelPublicKey, DaemonRequest, Direction,
+    PARTY_KEY_ARGUMENT_PREFIX, PARTY_SECRET_VARIABLE, PartyId, PartyRecord, REQUESTS_FOLDER, open,
+    parse_public_key, parse_record_name, party_key_of, public_key_hex, record_context, record_name,
+    seal, write_record,
 };
 
 /// A channel as a party holds it: what it writes to the daemon and what it reads back, each usable
@@ -67,7 +69,10 @@ impl ChannelParty {
     /// and its other `process_arguments` kept. Answers [`PartyStart::Unchanneled`] when no channel
     /// is named; returns only once joined after the restart. Fails when the restart, the key's
     /// read or the requests' watch fails.
-    pub(crate) fn join(process_arguments: &[OsString]) -> io::Result<PartyStart> {
+    pub(crate) fn join(
+        process_arguments: &[OsString],
+        report_exit_early: bool,
+    ) -> io::Result<PartyStart> {
         let (Some(folder), Some(daemon_key)) = (
             std::env::var_os(COMMAND_CHANNEL_VARIABLE),
             std::env::var_os(COMMAND_CHANNEL_KEY_VARIABLE),
@@ -79,14 +84,15 @@ impl ChannelParty {
             .and_then(parse_public_key)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no channel key named"))?;
         let Some(own_key) = party_key_argument(process_arguments) else {
-            return Err(restart_with_key(process_arguments));
+            return Err(restart_with_key(process_arguments, report_exit_early));
         };
         let public_key = parse_public_key(own_key)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no party key named"))?;
         let descriptor = std::env::var_os(PARTY_SECRET_VARIABLE)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no party secret named"))?;
-        let secret = Zeroizing::new(take_inherited_secret(&descriptor)?);
-        let private_key = ChannelPrivateKey::from_bytes(&secret).map_err(io::Error::other)?;
+        let secret = take_inherited_secret(&descriptor)?;
+        let private_key =
+            ChannelPrivateKey::from_bytes(secret.expose_secret()).map_err(io::Error::other)?;
         let folder = PathBuf::from(folder);
         let party = std::process::id();
         let watch = FolderArrivalWait::watch(&folder.join(REQUESTS_FOLDER))?;
@@ -213,26 +219,34 @@ impl PartyRequests {
 
 /// Restarts this program with a new key pair, its public half before its other arguments and its
 /// private half on a pipe; returns only on failure.
-fn restart_with_key(process_arguments: &[OsString]) -> io::Error {
-    let (private_key, public_key) = ChannelKem::gen_keypair();
+fn restart_with_key(process_arguments: &[OsString], report_exit_early: bool) -> io::Error {
+    let monitor = std::env::var_os(COMMAND_CHANNEL_MONITOR_VARIABLE);
+    if let Err(error) = protect_command_party(monitor.as_deref()) {
+        return error;
+    }
     let program = match std::env::current_exe() {
         Ok(program) => program,
         Err(error) => return error,
     };
-    let mut command = std::process::Command::new(program);
-    if let Some(name) = process_arguments.first()
-        && let Err(error) = name_program(&mut command, name)
-    {
-        return error;
+    let (private_key, public_key) = ChannelKem::gen_keypair();
+    let mut arguments = process_arguments.to_vec();
+    if arguments.is_empty() {
+        arguments.push(program.as_os_str().to_owned());
     }
-    command
-        .arg(format!(
-            "{PARTY_KEY_ARGUMENT_PREFIX}{}",
-            public_key_hex(&public_key)
-        ))
-        .args(process_arguments.iter().skip(1));
-    let secret = Zeroizing::new(private_key.to_bytes().to_vec());
-    exec_with_secret(&mut command, PARTY_SECRET_VARIABLE, &secret)
+    arguments.insert(
+        1,
+        format!("{PARTY_KEY_ARGUMENT_PREFIX}{}", public_key_hex(&public_key)).into(),
+    );
+    let secret = SecretBox::new(private_key.to_bytes().to_vec().into_boxed_slice());
+    drop(private_key);
+    restart_with_secret(
+        &program,
+        &arguments,
+        PARTY_SECRET_VARIABLE,
+        secret,
+        monitor.as_deref(),
+        report_exit_early,
+    )
 }
 
 #[cfg(test)]

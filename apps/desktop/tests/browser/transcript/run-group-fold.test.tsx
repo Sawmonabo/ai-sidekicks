@@ -13,8 +13,8 @@ import { readerScrollsTo } from "../../helpers/transcript/reader-scroll.js";
 import { settleFrames } from "./windowed/reply.js";
 import { FixtureBridgeProvider } from "../../helpers/app/frame-fixtures.js";
 import { renderSettled } from "../../helpers/app/harness.js";
+import { quietTranscriptFixture } from "./long-tool-feed.js";
 
-import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";
 import { installMeridianTokens } from "#renderer/app/token-installation.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 // Imported deeply, not through the feature's `index.ts`: widening the public entry for one test
@@ -29,7 +29,6 @@ import {
   openSessionStoreWithRunsAmongMessages,
 } from "#renderer/features/transcript/runs/groups.logs.test-support.js";
 import { ManualClock } from "#renderer/lib/clock.js";
-import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 
 /** The pane's box: shorter than the log's rows, so the transcript scrolls. */
@@ -52,7 +51,7 @@ interface MountedPane {
 
 /** Mounts the transcript pane in a fixed box over one store's log, opened at its tail. */
 async function mountPane(sessionStore: SessionStore): Promise<MountedPane> {
-  const fixture = createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO });
+  const fixture = quietTranscriptFixture();
   const { container } = await renderSettled(
     <FixtureBridgeProvider fixture={fixture}>
       <LiveAnnouncerProvider clock={new ManualClock()}>

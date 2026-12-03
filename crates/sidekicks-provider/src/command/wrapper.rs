@@ -277,8 +277,11 @@ fn exec_failed(error: &io::Error) -> ExitCode {
 
 /// Joins the conversation's channel: its records and its requests, both `None`, the command then
 /// run uncovered, when no channel is named or joining fails, which is said on standard error.
-fn join_channel(process_arguments: &[OsString]) -> (SharedRecords, Option<PartyRequests>) {
-    let (records, requests) = match ChannelParty::join(process_arguments) {
+fn join_channel(
+    process_arguments: &[OsString],
+    report_exit_early: bool,
+) -> (SharedRecords, Option<PartyRequests>) {
+    let (records, requests) = match ChannelParty::join(process_arguments, report_exit_early) {
         Ok(PartyStart::Joined(party)) => (Some(party.records), Some(party.requests)),
         Ok(PartyStart::Unchanneled) => (None, None),
         Err(error) => {
@@ -405,7 +408,7 @@ fn run_line_command(
     line: &OsStr,
     command: String,
 ) -> ExitCode {
-    let (records, mut requests) = join_channel(process_arguments);
+    let (records, mut requests) = join_channel(process_arguments, false);
     let state = Arc::new(Mutex::new(CommandState::NotStarted));
     pass_signals_to_group(&state, &records);
     let stdout_path = read_descriptor_path(io::stdout()).ok();
@@ -546,7 +549,7 @@ fn run_relayed_command(
     is_tty: bool,
     words: &[OsString],
 ) -> ExitCode {
-    let (records, requests) = join_channel(process_arguments);
+    let (records, requests) = join_channel(process_arguments, is_tty);
     let state = (!is_tty).then(|| {
         let state = Arc::new(Mutex::new(CommandState::NotStarted));
         pass_signals_to_group(&state, &records);

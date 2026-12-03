@@ -1,5 +1,9 @@
-//! What a command's wrapper asks of the system, which Windows does not give here: the wrapper runs
-//! only where a provider starts commands through a POSIX shell, on macOS and Linux.
+//! Windows command-wrapper console, process exits and platform-specific operations.
+
+mod console;
+mod launch;
+
+pub(crate) use console::run_command_console;
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -13,20 +17,6 @@ use crate::terminal::TerminalSignal;
 /// Replaces no process. Always answers `Unsupported`.
 pub fn exec_command(_command: &mut Command) -> io::Error {
     unwrapped()
-}
-
-/// Replaces no process. Always answers `Unsupported`.
-pub fn exec_with_secret(
-    _command: &mut Command,
-    _secret_variable: &str,
-    _secret: &[u8],
-) -> io::Error {
-    unwrapped()
-}
-
-/// Takes no inherited secret. Always fails with `Unsupported`.
-pub fn take_inherited_secret(_descriptor: &OsStr) -> io::Result<Vec<u8>> {
-    Err(unwrapped())
 }
 
 /// Names no program. Always fails with `Unsupported`.
@@ -64,14 +54,15 @@ pub fn end_by_stop_signal(_signal: TerminalSignal) -> io::Error {
     unwrapped()
 }
 
-/// The code to exit with as the child whose exit is `status` did, with no failure; a code past what
-/// `ExitCode` holds exits as a failure.
+/// Ends as the child did, preserving the full Windows exit code after the wrapper has cleaned up.
 pub fn end_as_child_ended(status: ExitStatus) -> (ExitCode, Option<io::Error>) {
-    let code = status
-        .code()
-        .and_then(|code| u8::try_from(code).ok())
-        .map_or(ExitCode::FAILURE, ExitCode::from);
-    (code, None)
+    let Some(code) = status.code() else {
+        return (ExitCode::FAILURE, None);
+    };
+    match u8::try_from(code) {
+        Ok(code) => (ExitCode::from(code), None),
+        Err(_) => crate::windows::child_command::exit_with_child_status(status),
+    }
 }
 
 /// Makes no second master. Always fails with `Unsupported`.

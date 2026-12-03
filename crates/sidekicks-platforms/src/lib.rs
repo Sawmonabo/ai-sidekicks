@@ -196,8 +196,10 @@ pub use credential_store::{
 pub use entry_identity::{EntryIdentity, IdentifiedEntry, NotAnEntryIdentity};
 pub use environment_value_limits::EnvironmentValueLimits;
 pub use executable_search::{find_executables, is_path_command, user_programs_folder};
-pub use file_facts::{FILE_CHANGE_TIME_CAN_BE_COARSE, FileFacts};
-pub use file_watch::{DOES_WATCH_OUTLIVE_TREE_MOVE, WATCHES_TREES, inotify_watch_ceiling};
+pub use file_facts::{FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts};
+pub use file_watch::{
+    DOES_WATCH_OUTLIVE_TREE_MOVE, WATCHES_TREES, file_change_clock_now, inotify_watch_ceiling,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use footprint::ProcessFootprint;
 pub use held_file::{create_held_file, is_held, remove_unless_held};
@@ -352,10 +354,11 @@ pub use posix::clone_refusal::read_clone_refusal;
 #[cfg(unix)]
 pub use posix::command_wrapper::{
     COMMAND_TERMINAL_END_OF_INPUT, EXECUTOR_STOPS_RELAYED_COMMAND_TREE, RUNS_COMMAND_WRAPPER,
-    WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN, blocking_terminal_master, end_as_child_ended,
-    end_by_stop_signal, exec_command, exec_with_secret, name_program, pass_on_stop_signals,
-    run_command_console_helper, run_foreground_job, signal_command_group, start_in_own_group,
-    stop_signal_number, take_inherited_secret, wraps_relayed_command,
+    WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN, blocking_terminal_master, command_party_monitor,
+    end_as_child_ended, end_by_stop_signal, exec_command, name_program, pass_on_stop_signals,
+    protect_command_party, restart_with_secret, run_command_console_helper, run_foreground_job,
+    signal_command_group, start_in_own_group, stop_signal_number, take_inherited_secret,
+    wraps_relayed_command,
 };
 #[cfg(unix)]
 pub use posix::ctrl_c::{CtrlCListener, ctrl_c, end_as_ctrl_c, wait_through_ctrl_c};
@@ -442,6 +445,8 @@ pub use relayed_terminal::{
 };
 // The daemon's own socket on macOS and Linux is AF_UNIX too, so one dial serves both.
 #[cfg(unix)]
+pub use posix::process::inspection::pin_process_for_inspection;
+#[cfg(unix)]
 pub use posix::socket::connection::{
     UnixDomainStream, connect_unix_domain_socket, connect_unix_domain_socket as connect_socket,
 };
@@ -492,7 +497,7 @@ pub use process_containment::{
     stable_working_folder, take_in_orphans,
 };
 pub use process_identity::{pin_identified_process, process_identity};
-pub use process_start::ProcessStart;
+pub use process_start::{ProcessStart, read_verified_helper_arguments};
 pub use process_tree::{end_processes, process_table, tree_under};
 pub use program_install_folders::{ProgramFolder, program_install_folders};
 pub use program_link::{ProgramLinkError, link_program};
@@ -528,6 +533,7 @@ pub use sign_in_move::{CopyLeftCause, KeychainItemRefusal, KeychainSignIn, SignI
 pub use sign_in_move::{SignInMove, sign_in_move};
 pub use socket::connection::found_no_listener;
 pub use socket::path::{SocketPathEntry, SocketPathRefused};
+pub use socket::{LocalSocketListener, LocalSocketListenerExt, LocalSocketStream};
 pub use spawner::Spawner;
 #[cfg(any(test, feature = "test-support"))]
 pub use stand_in_keychain::{StandInKeychain, run_keychain_tool_stand_in};
@@ -580,8 +586,8 @@ pub use windows::allocator::{
 pub use windows::askpass::askpass_listener;
 #[cfg(target_os = "windows")]
 pub use windows::caller_process::{
-    read_parent_process, read_peer_process, read_program_path, unix_domain_listener_process,
-    unix_domain_peer_process,
+    pin_process_for_inspection, read_parent_process, read_peer_process, read_program_path,
+    unix_domain_listener_process, unix_domain_peer_process,
 };
 #[cfg(target_os = "windows")]
 pub use windows::child_command::{
@@ -594,6 +600,10 @@ pub use windows::clone_refusal::{CloneVolumeReadFailure, read_clone_refusal};
 #[cfg(target_os = "windows")]
 pub use windows::command_argument_limit::read_command_argument_limit;
 #[cfg(target_os = "windows")]
+pub use windows::command_party::{
+    command_party_monitor, protect_command_party, restart_with_secret, take_inherited_secret,
+};
+#[cfg(target_os = "windows")]
 pub use windows::command_wait::{
     COMMAND_TERMINAL_END_OF_INPUT, EXECUTOR_STOPS_RELAYED_COMMAND_TREE, RUNS_COMMAND_WRAPPER,
     WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN, run_command_console_helper, run_relayed_terminal,
@@ -601,9 +611,9 @@ pub use windows::command_wait::{
 };
 #[cfg(target_os = "windows")]
 pub use windows::command_wrapper::{
-    blocking_terminal_master, end_as_child_ended, end_by_stop_signal, exec_command,
-    exec_with_secret, name_program, pass_on_stop_signals, run_foreground_job, signal_command_group,
-    start_in_own_group, stop_signal_number, take_inherited_secret, wait_for_exit,
+    blocking_terminal_master, end_as_child_ended, end_by_stop_signal, exec_command, name_program,
+    pass_on_stop_signals, run_foreground_job, signal_command_group, start_in_own_group,
+    stop_signal_number, wait_for_exit,
 };
 #[cfg(target_os = "windows")]
 pub use windows::ctrl_c::{CtrlCListener, ctrl_c, end_as_ctrl_c, wait_through_ctrl_c};
@@ -643,7 +653,10 @@ pub use windows::file_system::{
     open_regular_file, remove_tree, rename_replacing,
 };
 #[cfg(target_os = "windows")]
-pub use windows::input_wait::{may_wait_for_input, read_input_wait};
+pub use windows::input_wait::{
+    ConsoleInputMode, may_wait_for_input, read_console_input_mode, read_console_input_wait,
+    read_input_wait,
+};
 #[cfg(target_os = "windows")]
 pub use windows::lasting_child::spawn_lasting_child;
 #[cfg(target_os = "windows")]

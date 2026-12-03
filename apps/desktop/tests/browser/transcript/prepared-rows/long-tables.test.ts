@@ -44,9 +44,9 @@ const LONG_TABLE_INDEX = 33;
 const LARGE_BODY_INDEX = 34;
 const LONG_TABLE_ROW_COUNT = 300;
 /**
- * A cell only the table's last rows hold: drawn in a sample of its widest rows, never on screen.
+ * The widest first-column cell, placed at the end so the opening window does not draw it.
  */
-const SAMPLE_ONLY_TEXT = "読者位置表";
+const SAMPLE_ONLY_TEXT = "measurement-only-marker-".repeat(5);
 
 /**
  * Selects the whole page at each change that leaves a sample frame holding `SAMPLE_ONLY_TEXT` in
@@ -54,16 +54,23 @@ const SAMPLE_ONLY_TEXT = "読者位置表";
  */
 class SampleSelectionRecorder {
   readonly leaks: string[] = [];
-  sampledCount = 0;
+  readonly sampledLocations = new Set<string>();
   readonly #observer: MutationObserver;
 
   public constructor() {
     this.#observer = new MutationObserver(() => {
-      const frames = document.querySelectorAll(SAMPLE_FRAME_SELECTOR);
-      if (![...frames].some((frame) => frame.textContent.includes(SAMPLE_ONLY_TEXT))) {
+      const frames = [...document.querySelectorAll(SAMPLE_FRAME_SELECTOR)].filter((frame) =>
+        frame.textContent.includes(SAMPLE_ONLY_TEXT),
+      );
+      if (frames.length === 0) {
         return;
       }
-      this.sampledCount += 1;
+      const locations = frames.map((frame) =>
+        frame.closest(".meridian-measuring-frames") === null ? "on screen" : "off the list",
+      );
+      for (const location of locations) {
+        this.sampledLocations.add(location);
+      }
       const selection = document.getSelection() ?? expect.fail("a selection");
       selection.selectAllChildren(document.body);
       const selectedCount = selection.toString().split(SAMPLE_ONLY_TEXT).length - 1;
@@ -75,12 +82,7 @@ class SampleSelectionRecorder {
           cell.textContent.includes(SAMPLE_ONLY_TEXT),
       ).length;
       if (selectedCount > drawnCount) {
-        const where = [...frames]
-          .map((frame) =>
-            frame.closest(".meridian-measuring-frames") === null ? "on screen" : "off the list",
-          )
-          .join(", ");
-        this.leaks.push(`a selection of the page took a sample row drawn ${where}`);
+        this.leaks.push(`a selection of the page took a sample row drawn ${locations.join(", ")}`);
       }
     });
     this.#observer.observe(document.body, { subtree: true, childList: true });
@@ -96,18 +98,14 @@ describe("a reply read back holding a long table", () => {
     "joins the list drawing its window from the first frame, laid out as measured on screen",
     { timeout: CASE_TIMEOUT_MS },
     async () => {
+      const tableSource = `${benchTable(LONG_TABLE_ROW_COUNT)}\n| ${SAMPLE_ONLY_TEXT} | running | 1 | 0.01 | short |`;
       const pictures = new DiagramPictures(
         PICTURE_CACHE_BYTE_CAP,
         endWorkersWithTest(startDiagramWorker),
         () => undefined,
       );
       const history = heldHistoryRead(
-        new Map([
-          [
-            LONG_TABLE_INDEX,
-            `${replyWith(benchTable(LONG_TABLE_ROW_COUNT))}\n\n${SETTLING_PARAGRAPHS}`,
-          ],
-        ]),
+        new Map([[LONG_TABLE_INDEX, `${replyWith(tableSource)}\n\n${SETTLING_PARAGRAPHS}`]]),
       );
       const container = await mountFeed(history.read, pictures);
       await document.fonts.ready;
@@ -169,7 +167,7 @@ describe("a reply read back holding a long table", () => {
         ).toBeLessThanOrEqual(SAME_LENGTH_TOLERANCE_PX);
       }
       // Both the frame off the list and the one on screen were drawn, and neither was selected.
-      expect(selections.sampledCount).toBeGreaterThan(1);
+      expect(selections.sampledLocations).toEqual(new Set(["off the list", "on screen"]));
       expect(selections.leaks).toEqual([]);
     },
   );

@@ -218,33 +218,3 @@ pub fn read_sessions_holding_tool_calls(
         })?
         .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
-    use sidekicks_contracts::event::envelope::EventOccurredAt;
-    use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-    use sidekicks_contracts::provider::tool_call::ToolCallId;
-    use sidekicks_contracts::run::id::RunId;
-    use sidekicks_contracts::wire::text::FreeFormText;
-    use sidekicks_provider::port::held_tool_calls::HeldToolCall;
-    // The held call `tool_call_id` of `run_id` on `binding_id` as the read answers it.
-    fn held(
-        (run_id, binding_id): (RunId, &str),
-        tool_call_id: &str,
-        invoked_at: Option<&str>,
-        end_cause: Option<ToolCallEndCause>,
-    ) -> HeldToolCall {
-        HeldToolCall {
-            run_id,
-            binding_id: RuntimeBindingId::new(binding_id.to_owned()).expect("a binding id"),
-            tool_call_id: ToolCallId::new(tool_call_id.to_owned()).expect("a call id"),
-            tool_name: FreeFormText::new("Bash".to_owned()).expect("a tool name"),
-            task_id: FreeFormText::new(format!("task-of-{tool_call_id}")).expect("a task id"),
-            survives_restart: true,
-            invoked_at: invoked_at
-                .map(|at| EventOccurredAt::new(at.to_owned()).expect("a stored instant")),
-            end_cause,
-        }
-    }
-}

@@ -10,15 +10,12 @@ use crate::driver::claude::session::transport::user_message::ClaudeWriteDelivery
 use crate::driver::session_control::held_run_continue::{
     ContinueAnswer, ContinueEntry, HeldRunContinue,
 };
-use crate::driver::session_control::{
-    LiveRunResume, OpenTurnResume, ProviderTurnAnswer, ResumeSessionParams, ResumedRunAnswer,
-};
+use crate::driver::session_control::{LiveRunResume, OpenTurnResume, ResumeSessionParams};
 use crate::driver::test_registry::new_run_id;
 use rstest::rstest;
 use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -36,19 +33,6 @@ fn lead_run(run_id: RunId, open_turns: Vec<OpenTurnResume>) -> LiveRunResume {
     }
 }
 
-// A helper's run started beneath `parent_run_id`, its turn 1 open.
-fn helper_run(run_id: RunId, parent_run_id: RunId) -> LiveRunResume {
-    LiveRunResume {
-        run_id,
-        parent_run_id: Some(parent_run_id),
-        open_turns: vec![open_turn(1)],
-        subagent_id: Some(SubagentId::new("helper-1".to_owned()).expect("a helper id fits")),
-        model_id: None,
-        is_stopping: false,
-        run_state: RunState::Running,
-    }
-}
-
 // Turn `turn_number`, started and not ended.
 fn open_turn(turn_number: u64) -> OpenTurnResume {
     OpenTurnResume {
@@ -58,10 +42,6 @@ fn open_turn(turn_number: u64) -> OpenTurnResume {
         ),
         started_event_id: FreeFormText::new(mint_uuid_v7().to_string()).expect("an event id fits"),
     }
-}
-
-fn answer(run_id: RunId, turn: ProviderTurnAnswer) -> ResumedRunAnswer {
-    ResumedRunAnswer { run_id, turn }
 }
 
 // A held lead's continue whose message the live process never took leaves the stream reading the

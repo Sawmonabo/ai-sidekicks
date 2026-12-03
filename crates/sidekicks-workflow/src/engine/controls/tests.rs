@@ -5,19 +5,19 @@ use std::sync::Arc;
 
 use rusqlite::Connection;
 use serde_json::Value;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::events::log_service::EVENT_LOG_STATEMENT_CAPACITY;
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
-use sidekicks_workspace::run_setup_gates::execution_root::context::SessionRunBinder;
 use tokio::sync::mpsc;
 
-use super::WorkflowRunControls;
+use super::{WorkflowRunControlError, WorkflowRunControls};
 use crate::engine::event_record::EngineRecorder;
+use crate::engine::ports::KeptEngineRecords;
 use crate::engine::ports::noticed_sessions::NoticedSessions;
 use crate::engine::ports::withdrawn_cards::WithdrawnCards;
-use crate::engine::ports::{ApprovalCardRaiser, KeptEngineRecords};
 use crate::engine::tick::{EngineTickInput, RunCancelRefusal, RunResumeRefusal};
 use crate::schema::schema_parts;
 use crate::test_rows::{TEST_SESSION_ID, insert_chain_run, insert_workflow_version};
@@ -36,8 +36,6 @@ const ENDED: &str = "2026-10-02T00:05:00.000Z";
 struct ControlsTest {
     run_controls: WorkflowRunControls,
     rows: Connection,
-    notices: Arc<NoticedSessions>,
-    cards: Arc<WithdrawnCards>,
     _database: TestDatabase,
 }
 
@@ -51,22 +49,17 @@ impl ControlsTest {
         ));
         let rows = database.reader();
         insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Nightly");
-        let notices = Arc::new(NoticedSessions::default());
-        let binder = Arc::clone(&notices) as Arc<dyn SessionRunBinder>;
-        let cards = Arc::new(WithdrawnCards::default());
         let run_controls = WorkflowRunControls::new(
             refusing_tick(cancel, resume),
             pool,
             service,
-            binder,
-            Arc::clone(&cards) as Arc<dyn ApprovalCardRaiser>,
+            Arc::new(NoticedSessions::default()),
+            Arc::new(WithdrawnCards),
             Arc::new(EngineRecorder::new(Arc::new(KeptEngineRecords::default()))),
         );
         Self {
             run_controls,
             rows,
-            notices,
-            cards,
             _database: database,
         }
     }
@@ -197,6 +190,17 @@ async fn stop_them_all_cancels_every_going_run_of_the_chain() {
     assert_eq!(status_of(LATER_RUN_ID), "canceled");
     assert_eq!(status_of(ENDED_RUN_ID), "succeeded");
     assert_eq!(status_of(OTHER_CHAIN_RUN_ID), "waiting");
+
+    let refusal = test
+        .run_controls
+        .resume(run_id(RUN_ID), None)
+        .await
+        .expect_err("the canceled run cannot resume");
+    assert!(matches!(
+        refusal,
+        WorkflowRunControlError::Refused(error)
+            if error.code == RefusalCode::WorkflowRunResumeNotParked
+    ));
     assert!(
         events(&test.rows)
             .iter()

@@ -33,10 +33,7 @@ pub(crate) struct ClaudeKeptMemory {
 }
 
 /// The hooks a session's last process listed.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the driver interface's hooks read calls it")
-)]
+#[expect(dead_code, reason = "the driver interface's hooks read calls it")]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ClaudeKeptHookListing {
     /// No process since the daemon started.
@@ -185,10 +182,7 @@ impl ClaudeInspectorReads {
 
     /// The memory `session_id`'s last process and context read showed; `None` with no process
     /// since the daemon started.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the driver interface's memory read calls it")
-    )]
+    #[expect(dead_code, reason = "the driver interface's memory read calls it")]
     pub(crate) fn kept_memory(&self, session_id: SessionId) -> Option<ClaudeKeptMemory> {
         lock(&self.sessions)
             .get(&session_id)
@@ -197,10 +191,7 @@ impl ClaudeInspectorReads {
 
     /// The hooks `session_id`'s last process listed. It waits only while that listing is under
     /// way, which the control request's deadline bounds; it never sends a listing.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the driver interface's hooks read calls it")
-    )]
+    #[expect(dead_code, reason = "the driver interface's hooks read calls it")]
     pub(crate) async fn kept_hook_listing(&self, session_id: SessionId) -> ClaudeKeptHookListing {
         loop {
             let Some(mut listing) = lock(&self.sessions)

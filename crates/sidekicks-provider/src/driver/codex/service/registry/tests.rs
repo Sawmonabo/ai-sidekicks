@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use rstest::rstest;
 use serde_json::json;
@@ -14,9 +13,6 @@ use crate::driver::test_registry::new_session_id;
 use crate::runtime_binding::test_store::test_provider_account_id;
 
 const THREAD: &str = "thread-1";
-
-/// How long the test watches for a read that must not come yet.
-const QUIET_WAIT: Duration = Duration::from_millis(300);
 
 // Holds `THREAD` on the scripted service for a session, answering the first list read with one
 // running command.

@@ -454,12 +454,6 @@ impl McpLegs {
             .collect()
     }
 
-    /// How many legs are remembered, retired ones included.
-    #[cfg(test)]
-    pub(super) fn leg_count(&self) -> usize {
-        self.legs.len()
-    }
-
     /// Folds `key`'s status again and stores it as the binding's aggregate, answering the
     /// aggregate before and after; a binding left with no leg and no probe reading is forgotten,
     /// its aggregate `unknown`.

@@ -85,27 +85,12 @@ impl ExportingSession {
             .send(&token_usage_frame(TEST_THREAD, &wire, &wire));
     }
 
-    // An export of one completed response of `counts` on the session's thread.
-    async fn export(&mut self, counts: &UsageAxisCounts) {
-        let record = codex_record(completed_response_attributes(TEST_THREAD, counts));
-        self.export_records(vec![record]).await;
-    }
-
     // An export of `records` under the launch's tag, the launch's region read answered.
     pub(super) async fn export_records(&mut self, records: Vec<LogRecord>) {
         self.exports
             .read_telemetry_export(self.tag.holder(), export_tagged(&self.tag, records))
             .await;
         self.answer_launch_region_read().await;
-    }
-
-    // Relaunches the session's service, its old tag let go, and sweeps the register, which ends
-    // the old launch.
-    pub(super) fn relaunch(&mut self) {
-        let relaunch = self.exports.launched(&self.live.scripted.service);
-        drop(std::mem::replace(&mut self.tag, relaunch));
-        self.is_launch_region_answered = false;
-        self.exports.is_exporting(self.live.scripted.service.id());
     }
 
     pub(super) fn complete_turn(&self) {

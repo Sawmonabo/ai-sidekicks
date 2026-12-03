@@ -603,23 +603,6 @@ impl CodexPeerDelivery {
             .inspect_err(|_| put_back_reply_chain(&self.reply_chains, kept))
     }
 
-    /// The chain a send `run_id` makes in `session_id` carries on: the one the latest chained
-    /// message that landed in that run arrived with, and none for any other run of the session.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the send of another session's message reads the chain its run carries on"
-        )
-    )]
-    pub(crate) fn reply_chain(&self, session_id: SessionId, run_id: RunId) -> Vec<String> {
-        lock(&self.reply_chains)
-            .get(&session_id)
-            .filter(|kept| kept.run_id == run_id)
-            .map(|kept| kept.chain.clone())
-            .unwrap_or_default()
-    }
-
     /// Drops what is kept for a session that closed: its chain, the messages it was handed, and
     /// the messages held for it, each of which reads not delivered.
     pub(crate) fn forget_session(&self, session_id: SessionId) {

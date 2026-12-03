@@ -87,6 +87,7 @@ windows-sys.workspace = true
 windows-sys.features = [
   "Wdk_Storage_FileSystem",
   "Wdk_System_SystemServices",
+  "Wdk_System_Threading",
   "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Graphics_Gdi",
@@ -96,8 +97,10 @@ windows-sys.features = [
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_Console",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_IO",
   "Win32_System_JobObjects",
+  "Win32_System_Kernel",
   "Win32_System_LibraryLoader",
   "Win32_System_Pipes",
   "Win32_System_Power",

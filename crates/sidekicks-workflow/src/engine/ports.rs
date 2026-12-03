@@ -22,8 +22,6 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
 use secrecy::SecretString;
@@ -594,70 +592,38 @@ impl EngineRecordSink for KeptEngineRecords {
     }
 }
 
-/// A memory gate for a test: it records each work enqueued and wakes the test, and every ticket it
-/// answers reads one outcome the test sets, starting at the outcome it was built with.
+/// A memory gate whose test tickets stay waiting until their steps are canceled.
 #[cfg(test)]
 pub(crate) struct ScriptedGate {
-    /// The outcome every ticket reads.
     outcome: watch::Sender<Option<StepAdmissionOutcome>>,
-    /// The work each enqueue was given, in order.
-    enqueued: std::sync::Mutex<Vec<StepAdmissionWork>>,
-    /// Woken at each enqueue; a wake with no waiter is kept for the next.
-    entered: tokio::sync::Notify,
-    /// How many of its tickets were dropped.
-    dropped_tickets: Arc<AtomicUsize>,
 }
 
 #[cfg(test)]
 impl ScriptedGate {
-    /// A gate whose tickets start at `initial`: `None` holds, `Some(Admitted)` admits at once.
-    pub(crate) fn new(initial: Option<StepAdmissionOutcome>) -> Self {
+    /// A gate whose tickets stay waiting.
+    pub(crate) fn new() -> Self {
         Self {
-            outcome: watch::Sender::new(initial),
-            enqueued: std::sync::Mutex::new(Vec::new()),
-            entered: tokio::sync::Notify::new(),
-            dropped_tickets: Arc::default(),
+            outcome: watch::Sender::new(None),
         }
-    }
-
-    /// Admits every ticket.
-    pub(crate) fn admit(&self) {
-        self.outcome
-            .send_replace(Some(StepAdmissionOutcome::Admitted));
-    }
-
-    /// The work enqueued so far, in order.
-    pub(crate) fn enqueued(&self) -> Vec<StepAdmissionWork> {
-        sidekicks_std::mutex_lock::lock(&self.enqueued).clone()
-    }
-
-    /// How many of its tickets were dropped.
-    pub(crate) fn dropped_tickets(&self) -> usize {
-        self.dropped_tickets.load(Ordering::SeqCst)
     }
 }
 
 #[cfg(test)]
 impl StepAdmission for ScriptedGate {
-    fn enqueue(&self, work: StepAdmissionWork) -> Box<dyn StepAdmissionTicket> {
-        sidekicks_std::mutex_lock::lock(&self.enqueued).push(work);
-        self.entered.notify_one();
+    fn enqueue(&self, _work: StepAdmissionWork) -> Box<dyn StepAdmissionTicket> {
         Box::new(ScriptedTicket {
             outcome: self.outcome.subscribe(),
-            dropped_tickets: Arc::clone(&self.dropped_tickets),
         })
     }
 
     fn weigh(&self) {}
 }
 
-/// A ticket of a [`ScriptedGate`], which counts its own drop.
+/// A ticket of a [`ScriptedGate`].
 #[cfg(test)]
 struct ScriptedTicket {
     /// The gate's outcome.
     outcome: watch::Receiver<Option<StepAdmissionOutcome>>,
-    /// The gate's count of dropped tickets.
-    dropped_tickets: Arc<AtomicUsize>,
 }
 
 #[cfg(test)]
@@ -680,13 +646,6 @@ impl StepAdmissionTicket for ScriptedTicket {
 
     fn observe_interpreter_peak(&self, _bytes: u64) -> Result<(), PortError> {
         Err(REFUSED_PORT_CALL.into())
-    }
-}
-
-#[cfg(test)]
-impl Drop for ScriptedTicket {
-    fn drop(&mut self) {
-        self.dropped_tickets.fetch_add(1, Ordering::SeqCst);
     }
 }
 

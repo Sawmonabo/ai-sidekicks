@@ -20,8 +20,6 @@ use crate::status::notices::McpNoticeBoard;
 pub(crate) struct McpTestInventory {
     /// The inventory service.
     pub(crate) service: Arc<McpInventoryService>,
-    /// The status tracker, sending on the board the inventory was opened with.
-    pub(crate) tracker: Arc<McpServerStatusTracker>,
     /// The attribution table the inventory replaces at each read.
     pub(crate) attribution: Arc<McpAttributionTable>,
     /// The gate the machine probes run through.
@@ -48,13 +46,12 @@ pub(crate) async fn open_test_inventory(
         reads: Arc::clone(&reads),
         projects: Arc::new(ProjectRecords::new(reads, Arc::new(NoSessions))),
         store,
-        tracker: Arc::clone(&tracker),
+        tracker,
         attribution: Arc::clone(&attribution),
         probe_gate: Arc::clone(&probe_gate),
     }));
     McpTestInventory {
         service,
-        tracker,
         attribution,
         probe_gate,
     }

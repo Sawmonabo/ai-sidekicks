@@ -40,7 +40,7 @@ use crate::sign_in::test_service::{FakeAuthorizationServer, Harness, harness};
 struct Removal {
     owed: Arc<OwedSignOuts>,
     mutations: McpMutationService,
-    sources: TestSources,
+    _sources: TestSources,
     _receipt_keychain: (TempDir, PlatformCredentialStore),
 }
 
@@ -68,7 +68,7 @@ async fn removal_over(drivers: Vec<Arc<dyn ProviderDriver>>, harness: &Harness) 
     Removal {
         owed,
         mutations,
-        sources,
+        _sources: sources,
         _receipt_keychain: (data_folder, platform_store),
     }
 }

@@ -1,22 +1,14 @@
-//! The port's opening's tool servers and helper policy, its relaunch record, its run folder, its
-//! git folder and a spawn context's memory switch.
-
-use futures::FutureExt;
 use rstest::rstest;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use sidekicks_contracts::machine::settings::{MachineSettings, ProviderKnobs};
-use sidekicks_contracts::mcp::server::McpServerBindingRef;
+use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceState};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
-use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_mcp::binding::resolver::McpAttributionTable;
 use sidekicks_mcp::binding::session_tool_servers::McpSessionToolServers;
 use sidekicks_mcp::binding::store::{MCP_BINDING_STORE_STATEMENT_CAPACITY, McpBindingStore};
@@ -24,7 +16,6 @@ use sidekicks_mcp::status::open_test_tracker;
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::ports::SessionRelaunchListener;
 use sidekicks_provider::driver::session_control::DriverResumeResult;
-use sidekicks_provider::driver::{ProviderAccountReader, SessionSpawnContextResolver};
 use sidekicks_provider::left_conversations::read_left_conversations;
 use sidekicks_provider::runtime_binding::store::{
     CreateRuntimeBindingInput, RUNTIME_BINDING_STORE_STATEMENT_CAPACITY, RuntimeBindingSpawnConfig,
@@ -45,7 +36,6 @@ use sidekicks_workspace::project::records::{
     PROJECT_RECORDS_STATEMENT_CAPACITY, ProjectRecords, ProjectSessionActivity, ProjectSessionFacts,
 };
 use sidekicks_workspace::test_rows::project_and_mount_rows;
-use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
@@ -53,7 +43,6 @@ use super::{
     GitFolderUnavailable, SESSION_DIRECTORY_PROVIDER_PORT_STATEMENT_CAPACITY,
     SessionDirectoryProviderPort, SessionDirectoryProviderPortDeps, SessionGitFolder,
 };
-use crate::agents::projection::test_fixture::binding;
 use crate::run::binding_cursors::{RUN_BINDING_CURSORS_STATEMENT_CAPACITY, RunBindingCursors};
 use crate::run::engine::test_fixture::insert_run;
 use crate::run::epochs::ExecutionEpochs;
@@ -73,30 +62,12 @@ impl ProjectSessionActivity for Unread {
     }
 }
 
-// A settings file whose one knob set is `Helpers at once` at `limit`, on `provider`.
-fn helpers_at_once(provider: ProviderId, limit: SafeInt<0>) -> FixedMachineSettings {
-    let knobs = ProviderKnobs {
-        helpers_at_once: Some(Some(limit)),
-        ..ProviderKnobs::default()
-    };
-    let provider_knobs = Record::new(BTreeMap::from([(provider, knobs)]))
-        .expect("a provider id is never `__proto__`");
-    FixedMachineSettings(MachineSettings {
-        provider_knobs,
-        ..MachineSettings::default()
-    })
-}
-
-// A port over a session whose leg runs on `conversation-1`, with the tracker's stream of the
-// bindings it first observes and its accounts port registered by the test that reads an account.
-struct PortOverLeg<FirstObservations> {
+// A port over a session whose leg runs on `conversation-1`.
+struct PortOverLeg {
     port: SessionDirectoryProviderPort,
     pool: Arc<DatabaseReadPool>,
     epochs: Arc<Mutex<ExecutionEpochs>>,
     leg_id: RuntimeBindingId,
-    first_observations: FirstObservations,
-    mcp_attribution: Arc<McpAttributionTable>,
-    provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
 }
 
 // A port over a session whose leg was stored with `spawn_config`.
@@ -106,7 +77,7 @@ async fn port_over_a_leg(
     git: GitRunner,
     spawn_config: RuntimeBindingSpawnConfig,
     settings: Arc<dyn MachineSettingsReader>,
-) -> PortOverLeg<impl Feed<Emission = McpServerBindingRef>> {
+) -> PortOverLeg {
     // One writer for the file, as the daemon keeps one.
     let writer = Arc::new(
         DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
@@ -143,7 +114,7 @@ async fn port_over_a_leg(
         .await
         .expect("the leg is recorded");
     // The session is in no project, so its relaunch's leg attributes at no root.
-    let (mcp_status, _subscriber, first_observations) = open_test_tracker().await;
+    let (mcp_status, _subscriber, _first_observations) = open_test_tracker().await;
     let mcp_attribution = Arc::new(McpAttributionTable::default());
     let mcp_store = McpBindingStore::new(writer, Arc::clone(&pool));
     let provider_accounts = Arc::new(PortRegistration::new("provider accounts"));
@@ -154,22 +125,16 @@ async fn port_over_a_leg(
         git,
         settings,
         project_records: Arc::new(ProjectRecords::new(Arc::clone(&pool), Arc::new(Unread))),
-        provider_accounts: Arc::clone(&provider_accounts),
         mcp_status,
+        provider_accounts,
         mcp_attribution: Arc::clone(&mcp_attribution),
-        mcp_tool_servers: Arc::new(McpSessionToolServers::new(
-            Arc::clone(&mcp_attribution),
-            mcp_store,
-        )),
+        mcp_tool_servers: Arc::new(McpSessionToolServers::new(mcp_attribution, mcp_store)),
     });
     PortOverLeg {
         port,
         pool,
         epochs,
         leg_id,
-        first_observations,
-        mcp_attribution,
-        provider_accounts,
     }
 }
 

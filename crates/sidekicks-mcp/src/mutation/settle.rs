@@ -446,7 +446,7 @@ pub(super) mod tests {
     };
     use sidekicks_std::keyed_lock::KeyedLock;
     use sidekicks_store::credential_store::service::KeychainService;
-    use sidekicks_store::credential_store::test_keychain::{CountingKeychain, test_keychain};
+    use sidekicks_store::credential_store::test_keychain::test_keychain;
     use sidekicks_store::database::writer::test_file::TestDatabase;
     use tempfile::TempDir;
 
@@ -471,7 +471,6 @@ pub(super) mod tests {
     struct Fixture {
         database: TestDatabase,
         receipts: McpMutationReceipts,
-        keychain: Arc<CountingKeychain>,
         receipt_keys: Arc<McpReceiptKeys>,
         key_locks: Arc<KeyedLock<ClientUuid>>,
         _data_folder: TempDir,
@@ -483,11 +482,10 @@ pub(super) mod tests {
             let (database, receipts, writer, reads) = receipts_over_a_database().await;
             let (data_folder, platform_store, keychain) =
                 test_keychain(KeychainService::McpReceiptKey);
-            let keychain = Arc::new(CountingKeychain::new(keychain));
             let key_locks = Arc::new(KeyedLock::new());
             let keys = || {
                 McpReceiptKeys::new(
-                    Arc::clone(&keychain) as _,
+                    Arc::clone(&keychain),
                     receipts.clone(),
                     Arc::clone(&reads),
                     Arc::clone(&writer),
@@ -501,7 +499,6 @@ pub(super) mod tests {
             Self {
                 database,
                 receipts,
-                keychain,
                 receipt_keys,
                 key_locks,
                 _data_folder: data_folder,
@@ -619,11 +616,6 @@ pub(super) mod tests {
     pub(in crate::mutation) async fn settled(pass: &McpPendingSettle) {
         pass.stop().await;
         pass.tracker.reopen();
-    }
-
-    /// Whether `pass` owes the next mutation a pass.
-    pub(in crate::mutation) fn is_owed(pass: &McpPendingSettle) -> bool {
-        pass.pass.is_owed.load(Ordering::Acquire)
     }
 
     /// A receipt a same-key retry commits after the pass listed it and before the pass holds its

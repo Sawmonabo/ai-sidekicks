@@ -47,11 +47,10 @@ const WAIT: Duration = Duration::from_secs(10);
 const STORED_RENAMES_SQL: &str = "SELECT payload FROM session_events
   WHERE session_id = ?1 AND type = ?2 ORDER BY sequence";
 
-/// The self-naming, the changes a test renames through, and the followers of the log they share.
+/// The self-naming service and the followers of its log.
 struct Harness {
     database: TestDatabase,
     followers: Arc<SessionEventFollowers>,
-    changes: Arc<SessionChanges>,
     auto_title: Arc<SessionAutoTitle>,
 }
 
@@ -99,13 +98,12 @@ async fn harness(build: fn(&DriverServices) -> Arc<dyn ProviderDriver>) -> Harne
             database.path(),
             SESSION_AUTO_TITLE_STATEMENT_CAPACITY,
         )),
-        Arc::clone(&changes),
+        changes,
         providers,
     ));
     Harness {
         database,
         followers,
-        changes,
         auto_title,
     }
 }

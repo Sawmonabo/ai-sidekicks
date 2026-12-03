@@ -87,31 +87,3 @@ impl SessionInboxAddresses {
         UniqueList::new(addresses).expect("each place is listed once")
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use sidekicks_contracts::free_form_string::FilesystemPath;
-    use sidekicks_contracts::place::Place;
-    use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_provider::port::session_inbox_address::SessionInboxAddresser;
-    /// Answers each inbox as the place's wire form, then the session id, so a composed list shows
-    /// which place each address was asked for.
-    struct PlaceNamingAddresser;
-
-    impl SessionInboxAddresser for PlaceNamingAddresser {
-        fn session_inbox_address(
-            &self,
-            session_id: &SessionId,
-            place: Option<&Place>,
-        ) -> FilesystemPath {
-            let place_key = serde_json::to_string(&place).expect("a place serializes");
-            FilesystemPath::new(format!("{place_key}/{}", session_id.text().as_str()))
-                .expect("the address holds no NUL")
-        }
-
-        fn daemon_inbox_address(&self, place: Option<&Place>) -> FilesystemPath {
-            let place_key = serde_json::to_string(&place).expect("a place serializes");
-            FilesystemPath::new(format!("{place_key}/daemon")).expect("the address holds no NUL")
-        }
-    }
-}

@@ -126,26 +126,6 @@ impl Harness {
         }
     }
 
-    // The provider's interrupt of the run, on the binding.
-    fn terminal(
-        &self,
-        operation: Option<DeliveryOperation<'static>>,
-        is_daemon_interrupt_end: bool,
-    ) -> InboundDelivery<'static> {
-        InboundDelivery::RunLifecycle {
-            binding: self.on_binding(operation),
-            change: RunStateReport::new(
-                self.run_id,
-                RunStateEntry::Interrupted {
-                    intended_close: None,
-                    trigger: None,
-                },
-            ),
-            turn_end: None,
-            is_daemon_interrupt_end,
-        }
-    }
-
     async fn dispatched(&self, delivery: InboundDelivery<'_>) -> InboundOutcome {
         tokio::time::timeout(SETTLE_WAIT, self.dispatch.dispatch(delivery))
             .await

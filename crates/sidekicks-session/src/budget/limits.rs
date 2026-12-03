@@ -88,35 +88,3 @@ pub fn effective_tokens_per_run(
     Ok(read_session_limits(connection, session_id)?
         .map_or(configuration_default, |limits| limits.tokens_per_run))
 }
-
-#[cfg(test)]
-mod tests {
-    use sidekicks_contracts::session::cost::{TokensPerRun, UsdMicros};
-    use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_contracts::wire::instant::WireInstant;
-    use sidekicks_contracts::wire::integer::SafeInt;
-    use sidekicks_store::database::writer::DatabaseWriter;
-
-    use super::{SessionLimits, write_session_limits};
-    async fn write(writer: &DatabaseWriter, session_id: SessionId, limits: SessionLimits) {
-        writer
-            .write(vec![write_session_limits(
-                session_id,
-                limits,
-                &WireInstant::now(),
-            )])
-            .await
-            .expect("the limits are written");
-    }
-
-    fn tokens(count: u64) -> TokensPerRun {
-        TokensPerRun(SafeInt::new(count).expect("the test's limit is a safe integer"))
-    }
-
-    fn limits(spend: Option<u64>, tokens_per_run: Option<u64>) -> SessionLimits {
-        SessionLimits {
-            spend_limit: spend.map(|spend| UsdMicros(SafeInt::new(spend).expect("a safe integer"))),
-            tokens_per_run: tokens_per_run.map(tokens),
-        }
-    }
-}

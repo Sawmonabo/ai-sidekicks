@@ -21,7 +21,7 @@ use sidekicks_store::events::session::read::session_read_bound;
 use super::{AgentTreeReadError, ResolvedChild, read_agent_tree, resolve_child};
 use crate::agent_tree::store::{NewAgentTreeNode, bind_newest_run, insert_node, mint_child_handle};
 use crate::agents::projection::test_fixture::{
-    binding, project, resolved_run_queued, run_statements, session_created, write_log_row,
+    binding, project, run_statements, session_created, write_log_row,
 };
 
 /// The provider that names every helper of these tests, in its started rows and its nodes alike.
@@ -246,23 +246,6 @@ impl SessionLog {
         );
     }
 
-    // A usage row on `run_id`: 10 in, 5 out, and cache and reasoning figures no count takes.
-    fn usage(&mut self, run_id: RunId, model_id: &str, occurred_at: &str) {
-        self.event(
-            SessionEventType::UsageTokenCountRecorded,
-            &json!({
-                "runId": run_id,
-                "inputTokens": 10,
-                "outputTokens": 5,
-                "cacheReadTokens": 100,
-                "reasoningTokens": 7,
-                "modelId": model_id,
-            }),
-            Some(run_id),
-            occurred_at,
-        );
-    }
-
     fn read_before(
         &self,
         before_sequence: Option<i64>,
@@ -312,72 +295,6 @@ pub(crate) fn run_link(tree: &AgentChildRunLinkListResponse, run_id: RunId) -> &
             matches!(link, ChildRunLink::Run { child_run_id, .. } if *child_run_id == run_id)
         })
         .expect("the run is listed")
-}
-
-// A lead run L; a bridged run B under it for the agent X, whose `agents` row names it `reviewer`
-// on `model-b` at effort `high`; a workflow run W under L for the lead; the helper H1, its first
-// own run R1 under L and its newest R1b under L; and H2 under H1, its own run R2 under R1.
-struct Fixture {
-    session: SessionLog,
-    lead_run: RunId,
-    bridged: RunId,
-    bridged_agent: AgentId,
-    workflow: RunId,
-    first_helper: ChildHandle,
-    first_helper_first_run: RunId,
-    nested_helper: ChildHandle,
-    nested_helper_run: RunId,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        let mut session = SessionLog::new();
-        let lead = session.lead;
-        let lead_run = session.run(None, RunState::Running, lead, &at(0));
-        let bridged_agent = agent_id();
-        let bridged = session.run(
-            Some((lead_run, ChildRunProvenance::BridgeRun)),
-            RunState::Running,
-            bridged_agent,
-            &at(1),
-        );
-        let mut bridged_binding = binding(PROVIDERS[0].id, "model-b");
-        bridged_binding["effort"] = json!("high");
-        project(
-            &session.connection,
-            session.session_id,
-            &resolved_run_queued(
-                session.session_id,
-                bridged.text().as_str(),
-                bridged_agent.text().as_str(),
-                &bridged_binding,
-            ),
-        );
-        let workflow = session.run(
-            Some((lead_run, ChildRunProvenance::WorkflowStep)),
-            RunState::Running,
-            lead,
-            &at(2),
-        );
-        let first_helper_first_run = session.own_run(lead_run, "h1", RunState::Completed, &at(3));
-        let first_helper = session.node(first_helper_first_run, "h1", None, &at(3));
-        let nested_helper_run =
-            session.own_run(first_helper_first_run, "h2", RunState::Running, &at(4));
-        let nested_helper = session.node(nested_helper_run, "h2", Some(&first_helper), &at(4));
-        let first_helper_newest_run = session.own_run(lead_run, "h1", RunState::Running, &at(5));
-        session.bind(&first_helper, first_helper_newest_run, &at(5));
-        Self {
-            session,
-            lead_run,
-            bridged,
-            bridged_agent,
-            workflow,
-            first_helper,
-            first_helper_first_run,
-            nested_helper,
-            nested_helper_run,
-        }
-    }
 }
 
 // T starts P, P starts N, then P's message resumes T under P's run, and a bridged run B2 hangs

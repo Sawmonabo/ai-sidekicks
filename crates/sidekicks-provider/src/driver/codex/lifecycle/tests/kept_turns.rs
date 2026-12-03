@@ -6,9 +6,7 @@
 
 use std::path::Path;
 use std::pin::pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use futures::future::BoxFuture;
 use interprocess::local_socket::traits::tokio::Listener as _;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::turn::ProviderTurnId;
@@ -17,31 +15,20 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio_util::sync::CancellationToken;
 
 use super::driver_holding;
-use crate::driver::codex::service::home::CodexServiceHome;
-use crate::driver::codex::service::supervisor::CodexProgramResolver;
 use crate::driver::codex::service::supervisor::test_service::{
     StandInReplies, answer_as_codex_service, bind_test_listener, keep_former_service,
     start_scripted_codex_service,
 };
 use crate::driver::codex::transport::connection::scripted_service::ScriptedService;
-use crate::driver::contract::error::DriverError;
 use crate::driver::session_control::{EndKeptTurnsParams, KeptRunTurns};
 use crate::driver::test_registry::{new_run_id, new_session_id};
 use crate::runtime_binding::test_store::test_provider_account_id;
-use crate::spawned_version::ResolvedProviderExecutable;
 
 /// The conversation the kept turn runs on.
 const THREAD: &str = "conversation-1";
 
 /// The turn the restart kept, under the id its start recorded.
 const KEPT_TURN: &str = "turn-kept";
-
-// Answers the request `sent` with `answer`, a JSON-RPC `result` or `error` member.
-fn reply(script: &ScriptedService, sent: &Value, answer: Value) {
-    let mut reply = answer;
-    reply["id"] = sent["id"].clone();
-    script.send(&reply);
-}
 
 // Reads the interrupt the connection sent next and checks it names `turn_id` on the conversation.
 async fn next_interrupt(script: &mut ScriptedService, turn_id: &str) -> Value {
@@ -111,20 +98,6 @@ async fn the_session_is_held_until_its_kept_turns_are_ended() {
         ended.await,
         "the ending reads ended once the interrupt answered"
     );
-}
-
-// A program resolver that counts each start that asks for Codex's command and fails it.
-#[derive(Default)]
-struct CountedStarts(AtomicUsize);
-
-impl CodexProgramResolver for CountedStarts {
-    fn resolve<'call>(
-        &'call self,
-        _home: &'call CodexServiceHome,
-    ) -> BoxFuture<'call, Result<ResolvedProviderExecutable, DriverError>> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Err(DriverError::Internal("no codex runs here".into())) })
-    }
 }
 
 // A service the daemon started on the home beside a draining one leaves the home's record naming

@@ -366,12 +366,6 @@ impl CodexExecRelay {
         (self.on_executor_ended)();
     }
 
-    /// How many process starts Codex sent through the relay.
-    #[cfg(test)]
-    pub(crate) fn process_starts(&self) -> u64 {
-        self.process_starts.load(Ordering::Relaxed)
-    }
-
     // The start of the service now, which a command started now is stamped with.
     fn current_service_start(&self) -> u64 {
         self.service_start.load(Ordering::Acquire)

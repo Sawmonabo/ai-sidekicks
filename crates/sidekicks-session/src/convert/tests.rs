@@ -6,7 +6,6 @@ use std::sync::Arc;
 use rusqlite::params;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::machine::id::MachineId;
-use sidekicks_contracts::place::{Place, WindowsPlace};
 use sidekicks_contracts::session::convert::{
     SessionConversionSkippedFileListRequest, SessionConversionSkippedFileListResponse,
     SessionConvertRequest, SessionConvertResponse, SessionConvertSkipReason,
@@ -446,8 +445,4 @@ async fn every_skipped_file_is_read_back_once_in_path_key_order_over_pages_cut_a
 
     assert_eq!(files, expected);
     assert!(pages >= 3, "the byte budget cut the pages, {pages} read");
-}
-
-fn windows() -> Place {
-    Place::Windows(WindowsPlace::Value)
 }

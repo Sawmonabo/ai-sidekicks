@@ -17,6 +17,7 @@ use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
 use nix::sys::termios::{SetArg, Termios, cfmakeraw, tcgetattr, tcgetsid, tcsetattr};
 use nix::unistd::{Pid, isatty, tcgetpgrp, tcsetpgrp};
 use polling::{Event, Events, PollMode, Poller};
+use secrecy::{ExposeSecret as _, SecretBox};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
@@ -57,25 +58,46 @@ pub fn exec_command(command: &mut Command) -> io::Error {
     command.exec()
 }
 
-/// Replaces this process with the program `command` starts as [`exec_command`] does, `secret`
+/// No monitor SID is required for command parties on POSIX.
+pub fn command_party_monitor() -> io::Result<Option<OsString>> {
+    Ok(None)
+}
+
+/// No process access list has to be set on POSIX before generating the party key.
+pub fn protect_command_party(_monitor: Option<&OsStr>) -> io::Result<()> {
+    Ok(())
+}
+
+/// Replaces this process with `program`, passing `arguments` including its argument zero, `secret`
 /// waiting for it on a pipe whose descriptor `secret_variable` names in its environment, so the
 /// secret shows in no argument and no environment another process reads. Returns only on failure,
 /// with the pipe's or the exec's error.
-pub fn exec_with_secret(command: &mut Command, secret_variable: &str, secret: &[u8]) -> io::Error {
-    match make_secret_pipe(secret) {
-        Ok(reader) => {
-            command.env(secret_variable, reader.as_raw_fd().to_string());
-            command.exec()
-        }
-        Err(error) => error,
+pub fn restart_with_secret(
+    program: &Path,
+    arguments: &[OsString],
+    secret_variable: &str,
+    secret: SecretBox<[u8]>,
+    _monitor: Option<&OsStr>,
+    _report_exit_early: bool,
+) -> io::Error {
+    let mut command = Command::new(program);
+    if let Some((name, words)) = arguments.split_first() {
+        command.arg0(name).args(words);
     }
+    let reader = match make_secret_pipe(secret.expose_secret()) {
+        Ok(reader) => reader,
+        Err(error) => return error,
+    };
+    drop(secret);
+    command.env(secret_variable, reader.as_raw_fd().to_string());
+    command.exec()
 }
 
-/// Reads to its end and closes the descriptor a start through [`exec_with_secret`] or
+/// Reads to its end and closes the descriptor a start through [`restart_with_secret`] or
 /// [`SecretPipe::spawn_with_secret`](crate::SecretPipe::spawn_with_secret) left open, named by
 /// `descriptor` as its variable holds it. Fails with `InvalidInput` for a value that names no
 /// descriptor, else with the read's error.
-pub fn take_inherited_secret(descriptor: &OsStr) -> io::Result<Vec<u8>> {
+pub fn take_inherited_secret(descriptor: &OsStr) -> io::Result<SecretBox<[u8]>> {
     let number: i32 = descriptor
         .to_str()
         .and_then(|text| text.parse().ok())
@@ -86,7 +108,7 @@ pub fn take_inherited_secret(descriptor: &OsStr) -> io::Result<Vec<u8>> {
     let mut secret = Vec::new();
     File::open(format!("/dev/fd/{number}"))?.read_to_end(&mut secret)?;
     nix::unistd::close(number).map_err(io::Error::from)?;
-    Ok(secret)
+    Ok(SecretBox::new(secret.into_boxed_slice()))
 }
 
 /// Starts `command` under `name` as the name its program reads as its own. Never fails on macOS

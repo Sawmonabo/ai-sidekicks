@@ -5,9 +5,9 @@
 
 use crate::entry_identity::EntryIdentity;
 
-/// Whether automatic inode updates can share a coarse timestamp even where a file can store
-/// nanosecond times. Linux filesystems can use the kernel's coarse clock for these updates.
-pub const FILE_CHANGE_TIME_CAN_BE_COARSE: bool = cfg!(target_os = "linux");
+/// Whether file times may fail to record writes. Linux inode updates can share a coarse time,
+/// and another write through a dirty shared mapping can leave both times unchanged.
+pub const FILE_CHANGE_TIMES_MAY_MISS_WRITES: bool = cfg!(target_os = "linux");
 
 /// A file's facts from one read: which entry it is, its size, how many names it has, and when its
 /// contents and its metadata last changed, each time in nanoseconds since the Unix epoch.

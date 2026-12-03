@@ -21,7 +21,7 @@ use super::WITHDRAWN_RUN_COMPLETED;
 use crate::engine::ports::scripted_agent_runs::ScriptedAgentRunner;
 use crate::engine::ports::{AgentStepOutcome, AgentStepRunner, StepAdmissionOutcome};
 use crate::engine::tick::{StepReport, test_run_scope};
-use crate::kinds::{NodeKind, StepAdmissionNeed, StepAdmissionShape, uncoded_step_error};
+use crate::kinds::{StepAdmissionNeed, uncoded_step_error};
 use crate::schema::schema_parts;
 use crate::secrets::redaction::RunRedaction;
 
@@ -269,17 +269,4 @@ async fn a_canceled_agent_step_stops_its_run_and_settles_once_the_run_has_ended(
     let request_count = usize::from(point != CancelPoint::InLine);
     assert_eq!(runner.requests().len(), request_count);
     drop(earlier_turn);
-}
-
-/// A quick Code kind, `test.quick`, whose steps the memory gate weighs.
-fn quick_kind(probe: &Arc<ExecutorProbe>) -> NodeKind {
-    let need = StepAdmissionNeed::Gate(StepAdmissionShape::QuickCode {
-        budget_bytes: 1024,
-        output_max_bytes: 2048,
-    });
-    let mut quick_kind = scripted_kind(Script::Progress, need, probe, false);
-    let mut spec = serde_json::to_value(&quick_kind.spec).expect("a kind's spec writes");
-    spec["kind"] = json!("test.quick");
-    quick_kind.spec = serde_json::from_value(spec).expect("the renamed spec reads");
-    quick_kind
 }

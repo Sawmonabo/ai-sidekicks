@@ -215,9 +215,6 @@ mod tests {
     /// The helper's own conversation, which is its id.
     const HELPER_THREAD: &str = "helper-thread";
 
-    /// The helper's running turn.
-    const HELPER_TURN: &str = "helper-turn";
-
     /// The lead's own conversation.
     const LEAD_THREAD: &str = "lead-thread";
 

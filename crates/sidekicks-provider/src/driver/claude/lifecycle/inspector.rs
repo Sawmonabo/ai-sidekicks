@@ -27,10 +27,7 @@ impl ClaudeDriver {
     /// folders its last process declared, in its account's own config folder, with its `Auto
     /// memory` switch. A live process's context is read again first, joining a read under way.
     /// Fails as the account's folders, a settings file or the config folder's path cannot be read.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the driver interface's memory read calls it")
-    )]
+    #[expect(dead_code, reason = "the driver interface's memory read calls it")]
     pub(crate) async fn read_session_memory(
         &self,
         session: &InspectedSession,
@@ -116,10 +113,7 @@ impl ClaudeDriver {
     /// The session's Hooks section: the listing its last process gave after its start, waiting
     /// only while that listing is under way; never a listing of its own. Fails when that process
     /// listed nothing the daemon could read.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the driver interface's hooks read calls it")
-    )]
+    #[expect(dead_code, reason = "the driver interface's hooks read calls it")]
     pub(crate) async fn list_session_hooks(
         &self,
         session: &InspectedSession,

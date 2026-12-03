@@ -13,8 +13,8 @@ use super::test_support::{
 };
 use super::{
     AdmittedParty, ChannelKem, CommandChannel, DaemonRequest, Direction, PartyId, PartyRecord,
-    REQUESTS_FOLDER, command_channel_root, record_context, record_name, remove_channel_folders,
-    seal, write_record,
+    REQUESTS_FOLDER, command_channel_root, program_identity, record_context, record_name,
+    remove_channel_folders, seal, write_record,
 };
 
 fn exited() -> PartyRecord {
@@ -54,6 +54,8 @@ fn a_record_opens_only_under_its_own_context_key_and_a_rising_number() {
     };
     let mut admitted = AdmittedParty {
         public_key: party_keys.1.clone(),
+        can_wrap_command: true,
+        can_ask: false,
         last_sequence: 0,
         next_request: 0,
         is_wrapper: false,
@@ -84,10 +86,10 @@ fn a_record_opens_only_under_its_own_context_key_and_a_rising_number() {
 // Fails when a party's place under the provider's process goes unchecked, so a process outside
 // it that holds a key is admitted, when a channel no provider's process is bound to yet admits
 // one, or when a refused askpass is left waiting with no answer. Mutations: admit without
-// `parent.id() == provider_process_id`; walk an unbound channel with the daemon's own process
+// comparing the pinned parent identity; walk an unbound channel with the daemon's own process
 // read as the provider's; drop the `answer_refused_askpass` call.
 #[tokio::test]
-async fn a_party_outside_the_providers_process_or_before_the_bind_is_refused_and_answered_empty() {
+async fn only_an_owned_helper_under_the_bound_provider_is_admitted() {
     let folder = tempfile::tempdir().expect("a folder");
     let keys = ChannelKem::gen_keypair();
     let mut party = party_command(&keys, None)
@@ -119,6 +121,21 @@ async fn a_party_outside_the_providers_process_or_before_the_bind_is_refused_and
         };
         assert_eq!(answered, expected, "provider {provider:?}");
     }
+    let foreign_folder = tempfile::tempdir().expect("a folder for the foreign image");
+    let foreign_image = foreign_folder.path().join("foreign");
+    std::fs::write(&foreign_image, b"another file").expect("the foreign identity exists");
+    let mut channel = open_channel(foreign_folder.path(), std::process::id());
+    channel.wrapper_program = program_identity(&foreign_image).expect("its identity is readable");
+    channel.askpass_program = channel.wrapper_program;
+    let asking = sealed(&channel, &keys, party_id, 1, &PartyRecord::Asking {});
+    assert!(
+        channel
+            .open_record(party_id, 1, &asking)
+            .await
+            .expect("the party is refused")
+            .is_none()
+    );
+    assert!(names_in(&channel.requests_folder()).is_empty());
     end_party(party);
     outsider.kill().expect("the test's own child ends");
     outsider.wait().expect("it is reaped");

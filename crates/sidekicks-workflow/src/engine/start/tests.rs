@@ -15,7 +15,7 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::daemon::config::WorkflowChainAskAfterRuns;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::id::MachineId;
-use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, WorkspaceId, WorkspaceState};
+use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, WorkspaceId};
 use sidekicks_contracts::repo::workspace::WorkspaceBindRequest;
 use sidekicks_contracts::session::id::{SessionId, UserId};
 use sidekicks_contracts::session::methods::SessionShape;
@@ -46,7 +46,6 @@ use sidekicks_workspace::execution_root::test_fixture::{
 use sidekicks_workspace::git::process::test_git_runner;
 use sidekicks_workspace::project::test_doubles::NoSessions;
 use sidekicks_workspace::run_setup_gates::execution_root::context::SessionRunBinder;
-use sidekicks_workspace::test_rows::project_and_mount_rows;
 
 use self::binding::TestBinder;
 use super::{
@@ -59,7 +58,7 @@ use crate::definitions::kept_values::{
 use crate::engine::event_record::EngineRecorder;
 use crate::engine::ports::kept_payloads::KeptPayloads;
 use crate::engine::ports::run_limits::ScriptedRunLimits;
-use crate::engine::ports::{EngineRecordSink, KeptEngineRecords, StepPayloadArtifacts};
+use crate::engine::ports::{KeptEngineRecords, StepPayloadArtifacts};
 use crate::engine::under_way::RunsUnderWay;
 use crate::kinds::{
     NodeKindTable, PassThroughExecutor, command_test_kind, git_test_kind, main_test_kind, test_kind,
@@ -73,7 +72,6 @@ const UNKNOWN_VERSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e72";
 const ROOT_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e73";
 const ROOT_STARTED_AT: &str = "2026-10-02T00:00:00.000Z";
 const ROWS_AT: &str = "2026-10-14T09:30:00.000Z";
-const MOUNT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e74";
 
 /// The session a start names: none stored; a chat with no working folder, or one working on a
 /// project's mount in a folder of its own; or a project session on the fixture's real repository,
@@ -83,7 +81,6 @@ const MOUNT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e74";
 enum TestSession {
     Unknown,
     WithoutFolder,
-    WithFolder,
     Project,
     PreparingProject(ExecutionMode),
     DetachedProject,
@@ -101,7 +98,6 @@ struct Fixture {
     binder: Arc<TestBinder>,
     starter: WorkflowRunStarter,
     payloads: Arc<KeptPayloads>,
-    records: Arc<KeptEngineRecords>,
     machine_id: MachineId,
 }
 
@@ -138,7 +134,6 @@ impl Fixture {
                 name: "desk".to_owned(),
             },
         ));
-        let records = Arc::new(KeptEngineRecords::default());
         let binder = Arc::new(TestBinder::new(
             roots.setup_gate(roots.stand_in_moves(), Arc::new(NoSessions)),
             Arc::clone(&roots.log.writer),
@@ -190,9 +185,7 @@ impl Fixture {
             ),
             binder: Arc::clone(&binder) as Arc<dyn SessionRunBinder>,
             data_folder: test_folder(database).join("data"),
-            recorder: Arc::new(EngineRecorder::new(
-                Arc::clone(&records) as Arc<dyn EngineRecordSink>
-            )),
+            recorder: Arc::new(EngineRecorder::new(Arc::new(KeptEngineRecords::default()))),
             runs_under_way: Arc::new(RunsUnderWay::default()),
         });
         let rows = database.reader();
@@ -203,7 +196,6 @@ impl Fixture {
             binder,
             starter,
             payloads,
-            records,
             machine_id,
         };
         fixture.store_session(session).await;
@@ -220,10 +212,6 @@ impl Fixture {
             TestSession::Unknown => {}
             TestSession::WithoutFolder => {
                 insert_session_row(&self.rows, TEST_SESSION_ID, None, None);
-            }
-            TestSession::WithFolder => {
-                insert_session_row(&self.rows, TEST_SESSION_ID, None, None);
-                store_chat_folder(&self.rows, &session_folder(&self.roots.database));
             }
             TestSession::PreparingProject(execution_mode) => {
                 self.store_project_session();
@@ -350,36 +338,12 @@ fn test_folder(database: &TestDatabase) -> PathBuf {
         .to_path_buf()
 }
 
-fn session_folder(database: &TestDatabase) -> PathBuf {
-    test_folder(database).join("session-folder")
-}
-
 fn user_id() -> UserId {
     UserId::try_from(mint_uuid_v7()).expect("a minted UUID is a user id")
 }
 
 fn session_id() -> SessionId {
     SessionId::new(TEST_SESSION_ID).expect("the test's session")
-}
-
-// Stores a ready workspace of the chat session working in `folder`, on a project's mount.
-fn store_chat_folder(rows: &Connection, folder: &Path) {
-    for row in project_and_mount_rows(MOUNT_ID, None) {
-        rows.execute_batch(&row).expect("a project row is stored");
-    }
-    rows.execute(
-        "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, fs_root, \
-         state, created_at, updated_at) VALUES ('workspace', ?1, ?6, ?2, ?3, ?4, ?5, ?5)",
-        params![
-            TEST_SESSION_ID,
-            <&'static str>::from(ExecutionMode::BoundRoot),
-            folder.to_string_lossy(),
-            <&'static str>::from(WorkspaceState::Ready),
-            ROWS_AT,
-            MOUNT_ID
-        ],
-    )
-    .expect("the session's workspace is stored");
 }
 
 // A version body whose trigger declares `inputs`, or none, holding `nodes`.

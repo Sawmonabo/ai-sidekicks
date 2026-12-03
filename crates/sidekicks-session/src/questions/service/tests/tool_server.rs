@@ -1,44 +1,19 @@
 //! A tool server's question: its answer kept for the server's next ask and settled once that ask
 //! takes it, and the restart's withdrawal of the questions the tool-server client asked.
 
-use std::error::Error;
 use std::sync::Arc;
 
-use futures::FutureExt as _;
-use futures::future::BoxFuture;
 use serde_json::{Value, json};
-use sidekicks_contracts::question::{QuestionAnswer, QuestionResolveRequest, QuestionResolveState};
+use sidekicks_contracts::question::{QuestionResolveRequest, QuestionResolveState};
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_provider::port::question::{
-    QuestionPort, ToolServerAnswerDelivery, ToolServerQuestionAnswer, mint_tool_server_request_id,
+    QuestionPort, ToolServerAnswerDelivery, mint_tool_server_request_id,
 };
-use tokio::sync::Notify;
 
 use super::RecordingTaskAnswer;
 use crate::questions::service::HeldRequestAnswerer;
 use crate::questions::service::test_fixture::{Fixture, HandedAnswers, choice_page};
-/// A stand-in tool-server task that keeps each answer once `release` is notified, notifying
-/// `entered` as it takes the answer.
-#[derive(Default)]
-struct GatedTaskAnswer {
-    entered: Arc<Notify>,
-    release: Arc<Notify>,
-}
-
-impl ToolServerQuestionAnswer for GatedTaskAnswer {
-    fn answer(
-        &self,
-        _answers: Vec<QuestionAnswer>,
-    ) -> BoxFuture<'_, Result<ToolServerAnswerDelivery, Box<dyn Error + Send + Sync>>> {
-        async {
-            self.entered.notify_one();
-            self.release.notified().await;
-            Ok(ToolServerAnswerDelivery::Kept)
-        }
-        .boxed()
-    }
-}
 
 // An answer the tool server keeps leaves the question open, its run waiting and no turn written;
 // a later answer replaces the kept one, and the settle writes the kept turn, its device and the

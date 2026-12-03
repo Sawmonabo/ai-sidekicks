@@ -15,14 +15,13 @@ use std::time::Duration;
 
 #[cfg(test)]
 use futures::future::BoxFuture;
-use interprocess::local_socket::traits::tokio::Listener as _;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use sidekicks_platforms::ProgramStart;
 use sidekicks_platforms::{
-    CAN_BIND_A_SOCKET_LISTENER, CAN_LINK_A_SOCKET, LeftoverSweep, ProcessRecord,
-    bind_socket_listener, pin_running_process, replace_file_atomically, replace_socket_link,
-    short_socket_folder,
+    CAN_BIND_A_SOCKET_LISTENER, CAN_LINK_A_SOCKET, LeftoverSweep, LocalSocketListenerExt as _,
+    ProcessRecord, bind_socket_listener, pin_running_process, replace_file_atomically,
+    replace_socket_link, short_socket_folder,
 };
 use tempfile::TempDir;
 

@@ -79,10 +79,7 @@ pub(crate) trait NodeExecutor: Send + Sync {
 
 /// What a step the memory gate weighs runs, as its kind declares it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tick's dispatch of each kind")
-)]
+#[expect(dead_code, reason = "the tick's dispatch of each kind")]
 pub(crate) enum StepAdmissionShape {
     /// A script step, reserved at its node's learned peak, else its runtime's estimate.
     Script {
@@ -101,10 +98,7 @@ pub(crate) enum StepAdmissionShape {
 /// How a kind's step is admitted: at once, after a wait at the memory gate, or with the agent run
 /// it creates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tick's dispatch of each kind")
-)]
+#[expect(dead_code, reason = "the tick's dispatch of each kind")]
 pub(crate) enum StepAdmissionNeed {
     /// The gate does not weigh the step, so it is admitted in the turn that readies it.
     Unweighed,
@@ -179,12 +173,9 @@ pub(crate) enum PersonAsk {
 }
 
 /// Why a step's run failed.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tick's dispatch, which routes a failed step by its onError"
-    )
+#[expect(
+    dead_code,
+    reason = "the tick's dispatch, which routes a failed step by its onError"
 )]
 #[derive(Debug)]
 pub(crate) enum StepFailure {

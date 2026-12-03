@@ -4,4 +4,5 @@
 pub(crate) mod exit;
 pub(crate) mod group;
 pub(crate) mod id;
+pub(crate) mod inspection;
 pub(crate) mod stop;

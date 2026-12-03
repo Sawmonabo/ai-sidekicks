@@ -20,8 +20,8 @@ use crate::macos::watch::{BlockingChangeWake, ChangeWake};
 #[cfg(target_os = "windows")]
 use crate::windows::watch::{BlockingChangeWake, ChangeWake};
 
-/// Whether this system has the folder arrival watch and the file append watch: macOS and Linux
-/// do, and on Windows each answers `Unsupported`.
+/// Whether this system has both the folder arrival watch and the file append watch. Windows
+/// supplies the folder watch only.
 pub const WATCHES_ARRIVALS_AND_APPENDS: bool = !cfg!(target_os = "windows");
 
 // The most bytes one read of an appended file hands back, so a burst of output is read in bounded
@@ -39,8 +39,7 @@ pub struct FolderArrivalWatch {
 
 impl FolderArrivalWatch {
     /// Watches `folder`; the records it already holds are not arrivals. Fails with the system's
-    /// error when the folder cannot be opened, watched or listed, and with `Unsupported` on
-    /// Windows.
+    /// error when the folder cannot be opened, watched or listed.
     pub async fn watch(folder: &Path) -> io::Result<Self> {
         let wake = ChangeWake::on_folder_renames(folder)?;
         let known = list_names_off_runtime(folder).await?;
@@ -86,8 +85,7 @@ pub struct FolderArrivalWait {
 
 impl FolderArrivalWait {
     /// Watches `folder`; the records it already holds are not arrivals. Fails with the system's
-    /// error when the folder cannot be opened, watched or listed, and with `Unsupported` on
-    /// Windows.
+    /// error when the folder cannot be opened, watched or listed.
     pub fn watch(folder: &Path) -> io::Result<Self> {
         let wake = BlockingChangeWake::on_folder_renames(folder)?;
         let known = list_names(folder)?;

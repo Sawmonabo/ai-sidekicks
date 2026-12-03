@@ -3,7 +3,6 @@
 //! is settled, its provider's record read only once no live process holds it.
 
 use super::{HANDS_AT_ONCE, continued_ids, driver_handing, fixture, insert_item, set_run_state};
-use futures::FutureExt as _;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_provider::port::run_pause::ContinuedMessages;
 use sidekicks_provider::process_identity::TEST_PROVIDER_PROCESS;

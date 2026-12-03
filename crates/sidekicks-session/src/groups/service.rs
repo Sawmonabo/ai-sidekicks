@@ -244,21 +244,3 @@ fn group_name_taken(name: &str) -> DomainError {
         RefusalCode::SessionGroupNameTaken,
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::SessionGroupError;
-    use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-    use sidekicks_ipc::stream::feed::Feed as _;
-    // Bounds the wait for a list change.
-    const WAIT: Duration = Duration::from_secs(5);
-
-    fn refusal_code(answer: Result<impl std::fmt::Debug, SessionGroupError>) -> RefusalCode {
-        match answer {
-            Err(SessionGroupError::Refused(refusal)) => refusal.code,
-            other => panic!("the verb is refused, got {other:?}"),
-        }
-    }
-}

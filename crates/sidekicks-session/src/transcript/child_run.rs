@@ -532,28 +532,6 @@ mod tests {
         )
     }
 
-    // The summary on the creation row of `run_id` in the session's first page.
-    fn summary_of(log: &TranscriptTestLog, run_id: RunId) -> Value {
-        let request = serde_json::from_value(json!({ "sessionId": log.session_log.session_id }))
-            .expect("the test's request reads");
-        let page = read_transcript_window(
-            &log.session_log.reader(),
-            &|_: &SessionId| None,
-            &|_| None,
-            &request,
-            MARKDOWN_PARSE,
-        )
-        .expect("the window reads");
-        let page = wire_message(&page).0;
-        page["entries"]
-            .as_array()
-            .expect("a page holds entries")
-            .iter()
-            .find(|row| row["type"] == "agent.run.queued" && row["runId"] == json!(run_id))
-            .expect("the child's creation row is on the page")["childRunSummary"]
-            .clone()
-    }
-
     // Killed by a failed count failing the page, by the child's row dropped or left with no
     // summary, by a failed count read as complete, and by a page served when the child's state
     // cannot be read either.
