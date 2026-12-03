@@ -40,10 +40,26 @@ import {
 import { type Clock } from "#renderer/lib/clock.js";
 import { type TranscriptBodyRead } from "#renderer/services/daemon/transcript/body.js";
 import { type TranscriptPageRead } from "#renderer/services/daemon/transcript/page.js";
-import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
+import {
+  createFixtureBridge,
+  type FixtureBridge,
+} from "#renderer/services/platform/bridge.fixture.js";
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
 import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";
+
+/** Serves the empty queue so transcript-only cases open without a queue refusal at the tail. */
+export function quietTranscriptFixture(): FixtureBridge {
+  return createFixtureBridge({
+    scenario: {
+      ...EMPTY_SESSION_SCENARIO,
+      replies: [
+        ...EMPTY_SESSION_SCENARIO.replies,
+        { call: "agent.queueItem.list", result: { items: [] } },
+      ],
+    },
+  });
+}
 
 /** A log many times longer than the window keeps around the reader. */
 export const TOOL_ROW_COUNT = 900;
@@ -160,7 +176,7 @@ export async function mountTranscriptFeed(
   readTranscriptBody?: TranscriptBodyRead,
 ): Promise<MountedFeed> {
   installMeridianTokens(document);
-  const fixture = createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO });
+  const fixture = quietTranscriptFixture();
   const copied: TextClipboardContent[] = [];
   vi.spyOn(fixture.bridge.native, "copyToClipboard").mockImplementation(async (content) => {
     copied.push(content);
@@ -207,12 +223,15 @@ export async function mountTranscriptFeed(
     container.querySelector(".meridian-transcript-viewport") ??
     expect.fail("the feed draws its viewport");
   await expect
-    .poll(async () => {
-      await act(async () => {
-        await document.fonts.ready;
-      });
-      return getComputedStyle(viewport).visibility;
-    })
+    .poll(
+      async () => {
+        await act(async () => {
+          await document.fonts.ready;
+        });
+        return getComputedStyle(viewport).visibility;
+      },
+      { timeout: 5_000 },
+    )
     .toBe("visible");
   await settleFrames();
   const scroller =
