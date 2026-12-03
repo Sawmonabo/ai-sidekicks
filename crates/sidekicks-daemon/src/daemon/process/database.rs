@@ -137,12 +137,6 @@ pub(crate) enum DatabaseFileOpenError {
         #[source]
         failure: DatabaseFileRepairFailure,
     },
-    /// The file holds another build's schema, which this build never migrates.
-    #[error("the database at {} holds the schema of another build", path.display())]
-    SavedSessionsFromAnotherVersion {
-        /// The database file.
-        path: PathBuf,
-    },
     /// A stop came while the file was repaired, for the reason it gives.
     #[error("a stop came while the database file was repaired")]
     Stopped(DaemonStopReason),
@@ -255,8 +249,7 @@ struct CheckAnswerDeps {
 
 /// Repairs the file when a run recorded damage to it, opens it and starts its check. Fails with
 /// [`DatabaseFileOpenError::SavedSessionsUnrepaired`] when the file is damaged and its repair
-/// could not heal it, with [`DatabaseFileOpenError::SavedSessionsFromAnotherVersion`] when it holds
-/// another build's schema, with [`DatabaseFileOpenError::Damaged`] when it is too damaged to open,
+/// could not heal it, with [`DatabaseFileOpenError::Damaged`] when it is too damaged to open,
 /// which is recorded so the next start repairs it, and with [`DatabaseFileOpenError::Stopped`]
 /// when a stop ended the repair.
 pub(crate) async fn open_database_file(
@@ -517,9 +510,8 @@ async fn record_damage(
     }
 }
 
-// Opens the writer on the file at `database_path` with `schema`. A file holding another build's
-// schema fails as that; one too damaged to open has its damage recorded, so the next start repairs
-// it.
+// Opens the writer on the file at `database_path` with `schema`. A file too damaged to open has
+// its damage recorded so the next start repairs it.
 async fn open_writer(
     database_path: &Path,
     schema: DatabaseSchema,
@@ -531,12 +523,6 @@ async fn open_writer(
         Ok(writer) => return Ok(Arc::new(writer)),
         Err(failure) => failure,
     };
-    if let DatabaseWriterOpenError::Open(open_failure) = &failure
-        && let DatabaseOpenError::SchemaFromAnotherBuild { path } =
-            open_failure.original().original()
-    {
-        return Err(DatabaseFileOpenError::SavedSessionsFromAnotherVersion { path: path.clone() });
-    }
     if !is_database_damage_error(&failure) {
         return Err(DatabaseFileOpenError::Writer(Box::new(failure)));
     }

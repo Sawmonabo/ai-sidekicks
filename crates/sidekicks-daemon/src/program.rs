@@ -34,7 +34,6 @@ use sidekicks_workspace::clone::askpass::program::{GIT_ASKPASS_PROGRAM_NAME, run
 
 use crate::daemon::crash::monitor::{CRASH_MONITOR_MODE, run_crash_monitor};
 use crate::daemon::login_shell_environment::printing::{ENVIRONMENT_MODE, run_environment_mode};
-use crate::daemon::release_version::this_build_release_version;
 use crate::daemon::schema::schema_parts;
 use crate::daemon::start::{ServiceStart, run_service};
 use crate::data_acts::erase::mode::run_data_erase_mode;
@@ -81,11 +80,9 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
         [SEARCH_INDEX_BUILD_MODE, ..] => run_search_index_build(),
         [CRASH_MONITOR_MODE, ..] => run_crash_monitor(&arguments[1..]),
         [first, second, ..] if [*first, *second] == DATABASE_COPY_MODE => run_database_copy(),
-        [first, second, ..] if [*first, *second] == DATABASE_RESTORE_MODE => run_database_restore(
-            &arguments[2..],
-            &schema_parts().into_schema(),
-            &this_build_release_version(),
-        ),
+        [first, second, ..] if [*first, *second] == DATABASE_RESTORE_MODE => {
+            run_database_restore(&arguments[2..], &schema_parts().into_schema())
+        }
         [first, second] if [*first, *second] == DATA_ERASE_MODE => run_data_erase_mode(),
         [first, second, destination] if [*first, *second] == SECRETS_MOVE_MODE => {
             run_secrets_move_mode(destination)

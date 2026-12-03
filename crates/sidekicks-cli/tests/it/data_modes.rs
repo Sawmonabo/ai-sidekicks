@@ -58,7 +58,6 @@ fn a_restore_puts_the_backup_s_store_back_and_exits_0() {
     let folders = PrivateFolders::new();
     let daemon = folders.write_isolated_daemon_launcher();
     let _ending = DaemonEnding::new(&folders);
-    // The built daemon writes a store of this build's schema, which is all a restore accepts.
     let started = folders.run_sidekicks(&[
         "daemon",
         "start",

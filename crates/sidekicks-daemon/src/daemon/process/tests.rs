@@ -15,6 +15,7 @@ use sidekicks_contracts::daemon::config::{DaemonConfigUpdate, DaemonConfigUpdate
 use sidekicks_contracts::daemon::lifecycle::DaemonRestart;
 use sidekicks_contracts::daemon::service_status::{DaemonCannotStart, ServiceStatusFile};
 use sidekicks_contracts::daemon::status::{DaemonProcessState, DaemonStatusRead};
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::framing::frame::{Frame, FrameCodec, LaneId};
 use sidekicks_contracts::jsonrpc::framing::incoming::IncomingLanes;
 use sidekicks_contracts::jsonrpc::framing::{MAX_CHUNK_BYTES, MessageBody};
@@ -42,14 +43,13 @@ use sidekicks_provider::driver::{PROVIDER_REGISTRATIONS, PROVIDERS};
 use sidekicks_provider::port::file_tool_write::{
     FileToolWriteClaim, FileToolWriteOpened, FileToolWriteOutcome, FileToolWriteSettled,
 };
+use sidekicks_recovery::database_file::repair::DatabaseFileRepairFailure;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::credential_store::items::{SecretItems, SecretItemsStart};
 use sidekicks_store::credential_store::os::TestStoreAccess;
 use sidekicks_store::data_folder::data_folder;
 use sidekicks_store::data_folder::lock::DataFolderLock;
-use sidekicks_store::database::connection::writer_open::{
-    DAEMON_DATABASE_FILE_NAME, open_database,
-};
+use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::test_session_id;
 use sidekicks_workspace::managed::service::managed_workspaces_folder;
@@ -67,7 +67,6 @@ use crate::daemon::crash::monitor::{
 };
 use crate::daemon::process::start::options::{DaemonStartOptions, ProviderBaseEnvironment};
 use crate::daemon::release_version::this_build_release_version;
-use crate::daemon::schema::schema_parts;
 use crate::daemon::service_log::open_service_log;
 use crate::daemon::service_status::record_start_failure;
 use crate::data_acts::erase::{DataErase, DataEraseDeps};
@@ -313,10 +312,12 @@ async fn an_erase_over_a_started_daemon_closes_it_and_the_stop_after_fails_nothi
     assert!(!home.data_folder().exists(), "the data folder is deleted");
     assert!(!home.run_folder.status_path.exists());
     // A new start can take the released lock and publish its own failure before the old stop ends.
+    let aside_folder = home.data_folder().join("damaged-copy");
     record_start_failure(
         &home.run_folder,
-        &DaemonStartError::DatabaseFile(DatabaseFileOpenError::SavedSessionsFromAnotherVersion {
-            path: home.data_folder(),
+        &DaemonStartError::DatabaseFile(DatabaseFileOpenError::SavedSessionsUnrepaired {
+            aside_folder: aside_folder.clone(),
+            failure: DatabaseFileRepairFailure::Flush(io::Error::other("the flush failed")),
         }),
     )
     .await;
@@ -327,7 +328,10 @@ async fn an_erase_over_a_started_daemon_closes_it_and_the_stop_after_fails_nothi
     let status = std::fs::read(&home.run_folder.status_path).expect("the status record remains");
     assert_eq!(
         serde_json::from_slice::<ServiceStatusFile>(&status).expect("the status record parses"),
-        ServiceStatusFile::CannotStart(DaemonCannotStart::SavedSessionsFromAnotherVersion {})
+        ServiceStatusFile::CannotStart(DaemonCannotStart::SavedSessionsUnrepaired {
+            aside_folder: FilesystemPath::new(aside_folder.to_string_lossy().into_owned())
+                .expect("the copy's folder is a valid filesystem path"),
+        })
     );
 }
 
@@ -720,47 +724,6 @@ async fn a_system_stop_restarts_the_drivers() {
     assert_eq!(
         *lock(&told),
         vec![DaemonStopIntent::Restart; PROVIDERS.len()]
-    );
-}
-
-// A store another build made fails the start as another version's saved sessions, and the start
-// leaves its file byte for byte as it found it. Killed by the open taking that refusal for any
-// other failure of the writer's open.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_store_of_another_build_fails_the_start_and_is_left_as_it_was() {
-    if !CAN_BIND_A_SOCKET_LISTENER {
-        return;
-    }
-    let home = TestHome::new();
-    create_missing_private_folders(&home.data_folder()).expect("the data folder is made");
-    let database_path = home.data_folder().join(DAEMON_DATABASE_FILE_NAME);
-    let schema = schema_parts().into_schema();
-    open_database(&database_path, &schema)
-        .expect("the store opens")
-        .pragma_update(None, "user_version", schema.fingerprint() ^ 1)
-        .expect("the store takes another build's fingerprint");
-    let before = std::fs::read(&database_path).expect("the store reads");
-
-    let failure = home
-        .start(CancellationToken::new())
-        .await
-        .err()
-        .expect("the start fails");
-
-    assert!(
-        matches!(
-            failure.failures.original(),
-            DaemonStartError::DatabaseFile(DatabaseFileOpenError::SavedSessionsFromAnotherVersion {
-                path,
-            }) if *path == database_path
-        ),
-        "{:?}",
-        failure.failures
-    );
-    assert_eq!(
-        std::fs::read(&database_path).expect("the store reads"),
-        before,
-        "the store is as it was"
     );
 }
 

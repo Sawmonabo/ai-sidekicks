@@ -156,11 +156,9 @@ pub(crate) async fn remove_service_status(run_folder: &DaemonRunFolder) -> io::R
     .unwrap_or_else(|ended| Err(io::Error::other(ended)))
 }
 
-/// Records why the start failed with `error` where a client reads it: a damaged or another
-/// version's saved sessions write the status file, and any other failure removes an older one, so
-/// no client refuses a restart over a reason that no longer holds. The write or removal runs on the
-/// blocking pool, whole before this answers. A failed write or removal is logged beside the start's
-/// own error, which it never replaces.
+/// Records that repair could not heal the saved sessions, or clears an earlier status for other
+/// start failures. The write or removal finishes on the blocking pool before this answers, and
+/// any failure is logged beside the start's own error.
 pub(crate) async fn record_start_failure(run_folder: &DaemonRunFolder, error: &DaemonStartError) {
     let cannot_start =
         if let DaemonStartError::DatabaseFile(DatabaseFileOpenError::SavedSessionsUnrepaired {
@@ -171,11 +169,6 @@ pub(crate) async fn record_start_failure(run_folder: &DaemonRunFolder, error: &D
             let aside_folder = FilesystemPath::new(aside_folder.to_string_lossy().into_owned())
                 .expect("a folder's path is not empty, holds no NUL and fits the file path cap");
             Some(DaemonCannotStart::SavedSessionsUnrepaired { aside_folder })
-        } else if let DaemonStartError::DatabaseFile(
-            DatabaseFileOpenError::SavedSessionsFromAnotherVersion { .. },
-        ) = error
-        {
-            Some(DaemonCannotStart::SavedSessionsFromAnotherVersion {})
         } else {
             None
         };

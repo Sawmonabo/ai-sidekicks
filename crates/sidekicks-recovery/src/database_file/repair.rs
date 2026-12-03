@@ -3,10 +3,10 @@
 //! rows are recovered into a fresh file with SQLite's own recovery, and where the person keeps a
 //! backup that reads, each session whose events the newest backup holds more of takes them from it.
 //! While the recovery runs, the repair reports how many of the damaged file's session events it has
-//! recovered. The fresh file must hold exactly this build's schema and pass the full integrity
-//! check, each step in the daemon's own SQLite shell, before it is flushed to disk and replaces the
-//! damaged one; every session's projections are then rebuilt from its events, and the search
-//! index, built from the damaged file's rows, is dropped to be built again from the fresh file's.
+//! recovered. The fresh file's catalog must match the daemon's schema, and its integrity and
+//! foreign keys must check out before it is flushed and replaces the damaged file. Every session's
+//! projections are then rebuilt from its events. The search index is dropped so it can be rebuilt
+//! from the fresh file.
 //! A marker written once the fresh file is ready lets a start that a crash cut short finish the
 //! replacement rather than recover again from a file whose log is gone. A stop before that marker
 //! ends the repair at once and leaves the damaged file, its record and its copy aside as they were,
@@ -51,7 +51,7 @@ use crate::database_file::fresh::{
 use crate::database_file::last_run::{LastRunError, record_clean_stop};
 use crate::database_file::newest_backup::find_newest_backup_database;
 use crate::database_file::sqlite_shell::{SqliteRecoveryError, SqliteShell};
-use crate::database_file::store_folder;
+use crate::database_file::{ROLLBACK_JOURNAL_SUFFIX, store_folder};
 
 // The fresh file a repair recovers into, beside the database file.
 const FRESH_FILE_SUFFIX: &str = ".recovered";
@@ -141,7 +141,7 @@ pub enum DatabaseFileRepairFailure {
     /// SQLite's recovery failed.
     #[error(transparent)]
     Recovery(SqliteRecoveryError),
-    /// The fresh file could not be readied, or is not this build's or not sound.
+    /// The recovered database could not be prepared or failed its checks.
     #[error(transparent)]
     FreshFile(FreshFileError),
     /// The fresh file could not be flushed to disk.
@@ -209,8 +209,8 @@ pub async fn prepare_database_file_repair(
         .await
         .map_err(DatabaseFileRepairError::File)?
     {
-        info!("a repaired database file was ready; its replacement is finished now");
-        replace_database_file(options).await?;
+        info!("a database file was ready; its replacement is finished now");
+        replace_database_file(database_path, options.index_folder_path).await?;
     }
     let Some(damage) = read_database_damage(database_path)
         .await
@@ -302,14 +302,8 @@ pub async fn repair_damaged_file(
     };
     // From the marker on, a failure is the caller's rather than a failed repair: the fresh file
     // stays, and the next start finishes the replacement.
-    write_file_atomically(
-        &sibling_path(database_path, READY_MARKER_SUFFIX),
-        "",
-        READY_MARKER_MODE,
-    )
-    .await
-    .map_err(DatabaseFileRepairError::Marker)?;
-    replace_database_file(options).await?;
+    mark_replacement_ready(database_path).await?;
+    replace_database_file(database_path, options.index_folder_path).await?;
     info!(
         sessions_from_backup,
         "the database file was recovered; sessions took their events from the newest backup"
@@ -320,6 +314,72 @@ pub async fn repair_damaged_file(
         sessions_from_backup,
         leftovers: remove_repair_files(database_path).await,
     })
+}
+
+/// Places the closed, validated database at the ready path and durably marks it for publication.
+/// Under the data-folder lock, it supersedes an earlier replacement a crash left ready.
+pub(crate) async fn mark_staged_database_ready(
+    staged: PathBuf,
+    database_path: &Path,
+) -> Result<(), DatabaseFileRepairError> {
+    let fresh_path = sibling_path(database_path, FRESH_FILE_SUFFIX);
+    run_file_call(move || {
+        flush_file(&staged)?;
+        rename_replacing(&staged, &fresh_path)
+    })
+    .await?;
+    mark_replacement_ready(database_path).await
+}
+
+/// Finishes a ready database replacement while the data-folder lock excludes SQLite opens.
+/// The next start retries if publication or cleanup fails.
+pub(crate) async fn replace_database_file(
+    database_path: &Path,
+    index_folder_path: &Path,
+) -> Result<(), DatabaseFileRepairError> {
+    let fresh_path = sibling_path(database_path, FRESH_FILE_SUFFIX);
+    if tokio::fs::try_exists(&fresh_path)
+        .await
+        .map_err(DatabaseFileRepairError::File)?
+    {
+        let replaced = database_path.to_path_buf();
+        run_file_call(move || rename_replacing(&fresh_path, &replaced)).await?;
+    }
+    // Keep the original WAL until the new file's rename is durable. The ready marker prevents
+    // startup from opening the new file until its predecessor's journals and search index are gone.
+    flush_store_folder(database_path).await?;
+    for suffix in DATABASE_COMPANION_FILE_SUFFIXES
+        .into_iter()
+        .chain([ROLLBACK_JOURNAL_SUFFIX])
+    {
+        tokio::fs::remove_file(sibling_path(database_path, suffix))
+            .await
+            .none_if_missing()
+            .map_err(DatabaseFileRepairError::File)?;
+    }
+    let index_folder = index_folder_path.to_path_buf();
+    run_file_call(move || remove_tree(&index_folder)).await?;
+    flush_store_folder(database_path).await?;
+    record_clean_stop(database_path)
+        .await
+        .map_err(DatabaseFileRepairError::LastRun)?;
+    remove_database_damage(database_path)
+        .await
+        .map_err(DatabaseFileRepairError::Damage)?;
+    tokio::fs::remove_file(sibling_path(database_path, READY_MARKER_SUFFIX))
+        .await
+        .map_err(DatabaseFileRepairError::File)?;
+    flush_store_folder(database_path).await
+}
+
+async fn mark_replacement_ready(database_path: &Path) -> Result<(), DatabaseFileRepairError> {
+    write_file_atomically(
+        &sibling_path(database_path, READY_MARKER_SUFFIX),
+        "",
+        READY_MARKER_MODE,
+    )
+    .await
+    .map_err(DatabaseFileRepairError::Marker)
 }
 
 // Recovers the damaged file into the fresh one, readies it with the newest backup and flushes it
@@ -529,46 +589,6 @@ fn require_all_removed(leftovers: Vec<LeftoverFile>) -> Result<(), DatabaseFileR
             LEFTOVER_REMOVAL,
         ))),
     }
-}
-
-// The damaged file's log and index go first, so SQLite never replays them into the fresh file;
-// both are in the aside copy. The search index goes too, before the rename, so no start opens an
-// index of rows the fresh file lost or took from a backup. A start a crash cut short after the
-// rename finds the fresh file already in place. The folder is flushed so the rename survives a
-// power loss, and the file, checked whole, is recorded as a clean stop leaves one, so the start
-// takes writes at once; the damage record then goes, and the marker last. Nothing here answers a
-// stop.
-async fn replace_database_file(
-    options: &DatabaseFileRepairOptions<'_>,
-) -> Result<(), DatabaseFileRepairError> {
-    let database_path = options.database_path;
-    let fresh_path = sibling_path(database_path, FRESH_FILE_SUFFIX);
-    for suffix in DATABASE_COMPANION_FILE_SUFFIXES {
-        tokio::fs::remove_file(sibling_path(database_path, suffix))
-            .await
-            .none_if_missing()
-            .map_err(DatabaseFileRepairError::File)?;
-    }
-    let index_folder = options.index_folder_path.to_path_buf();
-    run_file_call(move || remove_tree(&index_folder)).await?;
-    if tokio::fs::try_exists(&fresh_path)
-        .await
-        .map_err(DatabaseFileRepairError::File)?
-    {
-        let replaced = database_path.to_path_buf();
-        run_file_call(move || rename_replacing(&fresh_path, &replaced)).await?;
-    }
-    flush_store_folder(database_path).await?;
-    record_clean_stop(database_path)
-        .await
-        .map_err(DatabaseFileRepairError::LastRun)?;
-    remove_database_damage(database_path)
-        .await
-        .map_err(DatabaseFileRepairError::Damage)?;
-    tokio::fs::remove_file(sibling_path(database_path, READY_MARKER_SUFFIX))
-        .await
-        .map_err(DatabaseFileRepairError::File)?;
-    flush_store_folder(database_path).await
 }
 
 async fn flush_store_folder(database_path: &Path) -> Result<(), DatabaseFileRepairError> {

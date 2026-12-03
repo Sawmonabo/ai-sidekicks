@@ -1,7 +1,7 @@
 //! The writer's connection: the daemon's database opened or created with the pragmas that make a
 //! commit durable, and its schema created once on a file that has none.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
@@ -23,9 +23,10 @@ const WAL_SWITCH_RETRY_WAIT: Duration = Duration::from_millis(10);
 /// scans a whole table while the writer waits on it.
 pub(crate) const OPTIMIZE_SQL: &str = "PRAGMA optimize = 0x10012";
 
-// Whether the file holds the schema; it is created whole, so its event log stands for every table.
-const HAS_SCHEMA_SQL: &str =
-    "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)";
+// The event log marks an initialized store. Skip SQLite's own objects when checking for a schema.
+const SCHEMA_PRESENCE_SQL: &str = "
+    SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1),
+           EXISTS (SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*')";
 
 /// The service's store's file name in its data folder.
 pub const DAEMON_DATABASE_FILE_NAME: &str = "daemon.db";
@@ -45,20 +46,14 @@ pub enum DatabaseOpenError {
         /// The pragma.
         pragma: &'static str,
     },
-    /// The file holds a schema another build made, which this build never migrates.
-    #[error("the database at {} holds the schema of another build", .path.display())]
-    SchemaFromAnotherBuild {
-        /// The database file.
-        path: PathBuf,
-    },
+    /// The file contains user schema objects but has no Sidekicks event log.
+    #[error("the database contains schema objects but has no Sidekicks session event log")]
+    UnrelatedSchema,
 }
 
 /// Opens the database at `database_path` for its one writer, creating the file and `schema` when
-/// they are missing. Fails as SQLite does, with [`DatabaseOpenError::PragmaNotTaken`] for a
-/// durability pragma that reads back other than it was set, or with
-/// [`DatabaseOpenError::SchemaFromAnotherBuild`] for a file whose fingerprint is not `schema`'s;
-/// the connection is closed first, with the close's own failure beside the original when that
-/// fails.
+/// the user schema is empty. Refuses a nonempty schema with no session event log. A failed open
+/// closes the connection and reports any close failure beside the original error.
 pub fn open_database(
     database_path: &Path,
     schema: &DatabaseSchema,
@@ -67,8 +62,14 @@ pub fn open_database(
         CleanupFailures::new(open_failure.into(), Vec::new(), "opening the database")
     })?;
     prepare_or_close(connection, |connection| {
+        connection.busy_timeout(BUSY_WAIT)?;
+        apply_connection_pragmas(connection)?;
+        // Check existing files before switching their journal mode.
+        let initialized = has_schema(connection)?;
         apply_writer_pragmas(connection)?;
-        create_schema_once(connection, database_path, schema)?;
+        if !initialized {
+            create_schema_once(connection, schema)?;
+        }
         // Once at open, as SQLite advises for a long-lived connection; the daily run is the
         // scheduler's.
         connection.execute_batch(OPTIMIZE_SQL)?;
@@ -76,10 +77,9 @@ pub fn open_database(
     })
 }
 
-// The writer's pragmas, set before any transaction, since the journal mode and foreign keys do not
-// change inside one. The busy wait comes first, so a second daemon opening the same fresh file
-// waits out the first one's switch to WAL rather than failing busy. A commit syncs the log, and a
-// checkpoint syncs with the drive's full flush on macOS, so a power loss cannot damage the file.
+// The writer's pragmas, set before schema creation since journal mode and foreign keys do not
+// change inside a transaction. A commit syncs the log, and a checkpoint syncs with the drive's
+// full flush on macOS, so a power loss cannot damage the file.
 // Foreign keys hold at every write, and a deleted row is overwritten with zeros, so a purge leaves
 // nothing readable. Each is read back, since SQLite keeps its mode when it cannot take one and a
 // build flag can change a default.
@@ -107,17 +107,11 @@ fn switch_to_wal(connection: &Connection) -> Result<(), DatabaseOpenError> {
 }
 
 fn set_writer_pragmas(connection: &Connection) -> Result<(), DatabaseOpenError> {
-    connection.pragma_update(
-        None,
-        "busy_timeout",
-        i64::try_from(BUSY_WAIT.as_millis()).expect("the busy wait fits SQLite's integer"),
-    )?;
     switch_to_wal(connection)?;
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.pragma_update(None, "checkpoint_fullfsync", "ON")?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.pragma_update(None, "secure_delete", "ON")?;
-    apply_connection_pragmas(connection)?;
     Ok(())
 }
 
@@ -147,47 +141,29 @@ fn read_writer_pragmas_back(connection: &Connection) -> Result<(), DatabaseOpenE
     Ok(())
 }
 
-// Creates the schema on a file that has none, with its fingerprint, and on a file that has one
-// checks the fingerprint. The check runs again inside a `BEGIN IMMEDIATE` transaction, which takes
-// the write lock up front: two daemons racing on one file serialize there, and the second sees the
-// first's schema and commits nothing. A deferred transaction would let both read, then both try to
-// write, and WAL answers that with a busy snapshot the busy wait cannot resolve. The whole schema
-// commits at once, so the event log exists exactly when every table does.
+// Creates the schema in one transaction, so the event log and the rest of the schema appear
+// together. `BEGIN IMMEDIATE` locks out other writers before checking again, so only the first
+// open creates it and only an empty user schema receives it.
 fn create_schema_once(
     connection: &Connection,
-    database_path: &Path,
     schema: &DatabaseSchema,
 ) -> Result<(), DatabaseOpenError> {
-    if has_schema(connection)? {
-        return check_fingerprint(connection, database_path, schema);
-    }
     let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
-    if has_schema(&transaction)? {
-        check_fingerprint(&transaction, database_path, schema)?;
-    } else {
+    if !has_schema(&transaction)? {
         transaction.execute_batch(schema.sql())?;
-        transaction.pragma_update(None, "user_version", schema.fingerprint())?;
     }
     Ok(transaction.commit()?)
 }
 
-fn has_schema(connection: &Connection) -> rusqlite::Result<bool> {
-    connection.query_row(HAS_SCHEMA_SQL, [SESSION_EVENTS_TABLE], |row| row.get(0))
-}
-
-// Refuses a file whose schema another build made: this build never migrates it.
-fn check_fingerprint(
-    connection: &Connection,
-    database_path: &Path,
-    schema: &DatabaseSchema,
-) -> Result<(), DatabaseOpenError> {
-    let fingerprint: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if fingerprint == schema.fingerprint() {
-        return Ok(());
+fn has_schema(connection: &Connection) -> Result<bool, DatabaseOpenError> {
+    let (has_event_log, has_user_objects): (bool, bool) =
+        connection.query_row(SCHEMA_PRESENCE_SQL, [SESSION_EVENTS_TABLE], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    if !has_event_log && has_user_objects {
+        return Err(DatabaseOpenError::UnrelatedSchema);
     }
-    Err(DatabaseOpenError::SchemaFromAnotherBuild {
-        path: database_path.to_owned(),
-    })
+    Ok(has_event_log)
 }
 
 #[cfg(test)]
@@ -198,7 +174,9 @@ mod tests {
     use rusqlite::types::Value;
 
     use super::{DatabaseOpenError, open_database};
-    use crate::database::schema::{DatabaseSchema, SESSION_EVENTS_TABLE, schema_parts};
+    use crate::database::schema::{
+        DatabaseSchema, SESSION_EVENTS_TABLE, SchemaPart, SchemaParts, schema_parts,
+    };
 
     fn store_schema() -> DatabaseSchema {
         schema_parts().into_schema()
@@ -252,38 +230,63 @@ mod tests {
                 [],
             )
             .expect("a row is written");
-        let schema_version = pragma_value(&connection, "schema_version");
         drop(connection);
 
-        let connection = open_database(&database_path, &schema).expect("the file opens again");
+        let reformatted = SchemaParts::default()
+            .with_part(SchemaPart::new("store", format!("\n{}", schema.sql())))
+            .into_schema();
+        let connection =
+            open_database(&database_path, &reformatted).expect("the existing file opens again");
 
-        assert_eq!(pragma_value(&connection, "schema_version"), schema_version);
         let text: String = connection
             .query_row("SELECT text FROM session_drafts", [], |row| row.get(0))
             .expect("the row is kept");
         assert_eq!(text, "half typed");
     }
 
-    /// A schema that fails partway creates nothing: the whole script runs in one transaction. A
-    /// table the schema creates late is made first, so its statement fails after the event log's.
-    /// Mutation: run the script outside the transaction.
+    // Creating the same table twice fails after its first creation, which must roll back. An
+    // unrelated view added to the resulting empty file then blocks initialization.
     #[test]
     fn a_failed_schema_leaves_no_table_behind() {
         let folder = tempfile::tempdir().expect("the test makes a temporary folder");
         let database_path = folder.path().join("daemon.db");
-        Connection::open(&database_path)
-            .expect("the test opens the file")
-            .execute_batch("CREATE TABLE provider_account_usage_windows (id TEXT)")
-            .expect("the conflicting table is made");
+        let schema = SchemaParts::default()
+            .with_part(SchemaPart::new(
+                "duplicate_table",
+                "CREATE TABLE example (id TEXT); CREATE TABLE example (id TEXT);",
+            ))
+            .into_schema();
 
-        open_database(&database_path, &store_schema())
-            .expect_err("the schema's own table is already there");
+        let failure =
+            open_database(&database_path, &schema).expect_err("the second creation fails");
+        assert!(matches!(failure.original(), DatabaseOpenError::Sqlite(_)));
 
         let connection = Connection::open(&database_path).expect("the test opens the file");
-        assert_eq!(
-            table_names(&connection),
-            BTreeSet::from(["provider_account_usage_windows".to_owned()])
-        );
+        assert!(table_names(&connection).is_empty());
+        connection
+            .pragma_update(None, "journal_mode", "DELETE")
+            .expect("the test resets the journal mode");
+        connection
+            .execute_batch("CREATE VIEW notes AS SELECT 'keep me' AS message")
+            .expect("the unrelated view is created");
+        let journal_mode = Value::Text("delete".to_owned());
+        assert_eq!(pragma_value(&connection, "journal_mode"), journal_mode);
+        drop(connection);
+
+        let failure = open_database(&database_path, &store_schema())
+            .expect_err("a file with a user schema is refused");
+        assert!(matches!(
+            failure.original(),
+            DatabaseOpenError::UnrelatedSchema
+        ));
+
+        let connection = Connection::open(&database_path).expect("the file still opens");
+        assert_eq!(pragma_value(&connection, "journal_mode"), journal_mode);
+        assert!(table_names(&connection).is_empty());
+        let message: String = connection
+            .query_row("SELECT message FROM notes", [], |row| row.get(0))
+            .expect("the view still reads");
+        assert_eq!(message, "keep me");
     }
 
     /// Two daemons opening one fresh file at once both open it, over one schema. Mutations: open
@@ -322,29 +325,5 @@ mod tests {
             )
             .expect("the schema reads");
         assert_eq!(event_logs, 1);
-    }
-
-    /// A file whose schema another build made is refused by name, never migrated or started on.
-    /// Mutation: drop the fingerprint check on a file that holds a schema.
-    #[test]
-    fn a_file_from_another_build_is_refused() {
-        let folder = tempfile::tempdir().expect("the test makes a temporary folder");
-        let database_path = folder.path().join("daemon.db");
-        let schema = store_schema();
-        open_database(&database_path, &schema)
-            .expect("the fresh file opens")
-            .pragma_update(None, "user_version", schema.fingerprint() ^ 1)
-            .expect("the file takes another build's fingerprint");
-
-        let refusal =
-            open_database(&database_path, &schema).expect_err("the other build's file is refused");
-
-        assert!(
-            matches!(
-                refusal.original(),
-                DatabaseOpenError::SchemaFromAnotherBuild { path } if *path == database_path
-            ),
-            "{refusal}"
-        );
     }
 }

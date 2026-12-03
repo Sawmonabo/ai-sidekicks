@@ -80,8 +80,7 @@ pub(crate) enum DaemonStartError {
     /// A stop came before the daemon was ready.
     #[error(transparent)]
     Stopped(#[from] DaemonStartStoppedError),
-    /// The database file could not be opened, damaged past repair or from another build among
-    /// the reasons.
+    /// The database file could not be opened, including when its repair could not heal damage.
     #[error(transparent)]
     DatabaseFile(#[from] DatabaseFileOpenError),
     /// This machine's row could not be read or minted.

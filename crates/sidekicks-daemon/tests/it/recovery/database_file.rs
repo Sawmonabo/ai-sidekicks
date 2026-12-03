@@ -52,6 +52,8 @@ const RAW_VALUE: &str = "before\u{1a}after\r\nnext line";
 // How many session events the fixture writes, and how many of the marks that point at them.
 const WRITTEN_EVENTS: i64 = 2_000;
 
+const DROP_EVENT_CONTENT_COLUMN: &str = "ALTER TABLE session_events DROP COLUMN content_payload";
+
 // Each event's sequence, run columns, three join columns, tool call and patch part place.
 type StoredStamps = (
     i64,
@@ -66,21 +68,13 @@ type StoredStamps = (
     i64,
 );
 
-// The newest backup's copy beside the fresh file: this build's, another build's, or no database.
+// The catalog or file condition the repair meets in a recovered database.
 #[derive(Clone, Copy, Debug)]
-enum BackupCopy {
-    ThisBuild,
-    AnotherBuild,
-    Unreadable,
-}
-
-// What breaks a fresh file: an object of the schema it lacks, one the schema does not hold, or an
-// index whose entries do not match its rows.
-#[derive(Clone, Copy, Debug)]
-enum FreshFileFault {
+enum FreshFileCase {
     MissingIndex,
-    ExtraTable,
+    ExtraTrigger,
     SwappedIndexes,
+    OrphanedSnapshot,
 }
 
 // What an earlier repair left where the newest backup's copy goes: the copy, or a folder no
@@ -246,15 +240,14 @@ async fn a_damaged_file_is_found_and_recovered_through_the_shell_mode() {
 
 // A session the backup holds more readable events of takes its events with their run and join
 // columns, its snapshots and its recovery checkpoints from it, and one the fresh file holds more of
-// keeps its own; a backup another build made, or one that does not read, is passed over and heals
-// nothing.
+// keeps its own. A missing unrelated index does not keep readable events from being taken. If
+// the required data cannot be read, the original sessions stay intact.
 #[rstest]
-#[case::of_this_build(BackupCopy::ThisBuild, 1)]
-#[case::of_another_build(BackupCopy::AnotherBuild, 0)]
-#[case::unreadable(BackupCopy::Unreadable, 0)]
+#[case::lacking_an_unrelated_index("DROP INDEX idx_session_tags_tag", 1)]
+#[case::lacking_an_event_column(DROP_EVENT_CONTENT_COLUMN, 0)]
 #[tokio::test]
 async fn sessions_the_newest_backup_holds_more_of_come_from_it(
-    #[case] backup: BackupCopy,
+    #[case] backup_changes: &str,
     #[case] sessions_from_backup: u64,
 ) {
     let data_folder = tempfile::tempdir().expect("a data folder");
@@ -265,9 +258,7 @@ async fn sessions_the_newest_backup_holds_more_of_come_from_it(
     write_events(&fresh, "richer-in-backup", 1);
     write_events(&fresh, "richer-in-fresh", 2);
     drop(fresh);
-    if let BackupCopy::Unreadable = backup {
-        fs::write(&backup_copy_path, b"no database").expect("the copy is written");
-    } else {
+    {
         let copy = schema_file(&backup_copy_path, &schema);
         write_events(&copy, "richer-in-backup", 3);
         write_events(&copy, "richer-in-fresh", 1);
@@ -280,10 +271,8 @@ async fn sessions_the_newest_backup_holds_more_of_come_from_it(
                        '2026-10-19T09:00:00.000Z');",
         )
         .expect("the snapshot and the checkpoint are written");
-        if let BackupCopy::AnotherBuild = backup {
-            copy.pragma_update(None, "user_version", schema.fingerprint() ^ 1)
-                .expect("another build's fingerprint is written");
-        }
+        copy.execute_batch(backup_changes)
+            .expect("the backup's catalog changes");
     }
     let shell = SqliteShell::new(daemon_program(), spawner());
 
@@ -330,18 +319,18 @@ async fn sessions_the_newest_backup_holds_more_of_come_from_it(
     );
 }
 
-// The fresh file's readying drops the recovery's tables of lost rows, marks every session with
-// events for a rebuild, a session whose cursor the recovery lost included, and writes this build's
-// fingerprint over the one the recovery carried, so the next open takes the file.
+// Reflow and an extra index leave the recovered store usable. Readying drops SQLite's tables of
+// lost rows, keeps other tables and marks every session with events for a rebuild.
 #[tokio::test]
-async fn a_readied_fresh_file_rebuilds_every_session_and_carries_the_fingerprint() {
+async fn a_readied_fresh_file_rebuilds_every_session_with_events() {
     let data_folder = tempfile::tempdir().expect("a data folder");
     let schema = schema_parts().into_schema();
     let fresh_path = data_folder.path().join("daemon.db.recovered");
     let fresh = schema_file(&fresh_path, &schema);
+    reflow_event_index(&fresh);
     fresh
-        .pragma_update(None, "user_version", 0)
-        .expect("a damaged header's fingerprint is lost");
+        .execute_batch("CREATE INDEX extra_event_sequence ON session_events(sequence)")
+        .expect("an extra index is made");
     write_events(&fresh, "with-cursor", 1);
     write_events(&fresh, "without-cursor", 1);
     fresh
@@ -350,7 +339,10 @@ async fn a_readied_fresh_file_rebuilds_every_session_and_carries_the_fingerprint
                VALUES ('cursor-1', 'with-cursor', 0, 'current', '2026-10-19T09:00:00.000Z');
              CREATE TABLE lost_and_found (rootpgno INTEGER, pgno INTEGER, nfield INTEGER,
                                           id INTEGER, c0);
-             INSERT INTO lost_and_found VALUES (7, 7, 1, 1, 'a lost row');",
+             INSERT INTO lost_and_found VALUES (7, 7, 1, 1, 'a lost row');
+             CREATE TABLE lost_and_found_1 AS SELECT * FROM lost_and_found;
+             CREATE TABLE lost_and_found_notes (note TEXT NOT NULL);
+             INSERT INTO lost_and_found_notes VALUES ('a note to keep');",
         )
         .expect("the recovery's rows are written");
     drop(fresh);
@@ -372,12 +364,19 @@ async fn a_readied_fresh_file_rebuilds_every_session_and_carries_the_fingerprint
     let fresh = Connection::open(&fresh_path).expect("the fresh file opens");
     let lost_tables: i64 = fresh
         .query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name = 'lost_and_found'",
+            "SELECT count(*) FROM sqlite_schema
+               WHERE name IN ('lost_and_found', 'lost_and_found_1')",
             [],
             |row| row.get(0),
         )
         .expect("the schema reads");
     assert_eq!(lost_tables, 0);
+    let note: String = fresh
+        .query_row("SELECT note FROM lost_and_found_notes", [], |row| {
+            row.get(0)
+        })
+        .expect("the note survives");
+    assert_eq!(note, "a note to keep");
     let mut cursors = fresh
         .prepare("SELECT session_id, last_sequence, state FROM projection_cursors ORDER BY 1")
         .expect("the read prepares");
@@ -393,31 +392,30 @@ async fn a_readied_fresh_file_rebuilds_every_session_and_carries_the_fingerprint
             ("without-cursor".to_owned(), -1, "stale".to_owned()),
         ]
     );
-    let fingerprint: i32 = fresh
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .expect("the fingerprint reads");
-    assert_eq!(fingerprint, schema.fingerprint());
 }
 
-// A fresh file that is not this build's or not sound is refused, naming why.
 #[rstest]
-#[case::lacking_an_index(FreshFileFault::MissingIndex)]
-#[case::holding_another_table(FreshFileFault::ExtraTable)]
-#[case::failing_its_integrity_check(FreshFileFault::SwappedIndexes)]
+#[case::lacking_a_unique_index(FreshFileCase::MissingIndex)]
+#[case::unexpected_trigger(FreshFileCase::ExtraTrigger)]
+#[case::failing_its_integrity_check(FreshFileCase::SwappedIndexes)]
+#[case::failing_its_foreign_key_check(FreshFileCase::OrphanedSnapshot)]
 #[tokio::test]
-async fn a_fresh_file_not_of_this_build_or_not_sound_is_refused(#[case] fault: FreshFileFault) {
+async fn a_fresh_file_with_broken_structure_is_refused(#[case] case: FreshFileCase) {
     let data_folder = tempfile::tempdir().expect("a data folder");
     let schema = schema_parts().into_schema();
     let fresh_path = data_folder.path().join("daemon.db.recovered");
     let fresh = schema_file(&fresh_path, &schema);
-    match fault {
-        FreshFileFault::MissingIndex => fresh
-            .execute_batch("DROP INDEX idx_session_events_type")
+    match case {
+        FreshFileCase::MissingIndex => fresh
+            .execute_batch("DROP INDEX idx_session_groups_name_folded")
             .expect("the index is dropped"),
-        FreshFileFault::ExtraTable => fresh
-            .execute_batch("CREATE TABLE stray (id INTEGER)")
-            .expect("the table is made"),
-        FreshFileFault::SwappedIndexes => {
+        FreshFileCase::ExtraTrigger => fresh
+            .execute_batch(
+                "CREATE TRIGGER stray BEFORE UPDATE ON projection_cursors
+                 BEGIN SELECT RAISE(ABORT, 'unexpected trigger'); END",
+            )
+            .expect("the trigger is made"),
+        FreshFileCase::SwappedIndexes => {
             write_events(&fresh, "session-1", 50);
             // An index of the same shape with no entries takes the event index's name, and the
             // index holding the entries is dropped, so the event index matches no row.
@@ -460,9 +458,17 @@ async fn a_fresh_file_not_of_this_build_or_not_sound_is_refused(#[case] fault: F
                 .pragma_update(None, "writable_schema", false)
                 .expect("the schema is read-only again");
         }
+        FreshFileCase::OrphanedSnapshot => fresh
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO session_snapshots (id, session_id, as_of_sequence, state_blob,
+                                                created_at)
+                   VALUES ('snapshot-1', 'session-1', 1, x'01', '2026-10-19T09:00:00.000Z');",
+            )
+            .expect("the snapshot points to an absent event"),
     }
     drop(fresh);
-    if let FreshFileFault::SwappedIndexes = fault {
+    if let FreshFileCase::SwappedIndexes = case {
         // A connection opened after the swap reads the schema as it now stands.
         Connection::open(&fresh_path)
             .expect("the fresh file opens again")
@@ -482,17 +488,23 @@ async fn a_fresh_file_not_of_this_build_or_not_sound_is_refused(#[case] fault: F
     )
     .await;
 
-    match (fault, refused) {
-        (FreshFileFault::MissingIndex, Err(FreshFileError::SchemaDiffers { missing, extra })) => {
-            assert_eq!(missing, vec!["index idx_session_events_type".to_owned()]);
-            assert_eq!(extra, Vec::<String>::new());
+    match (case, refused) {
+        (FreshFileCase::MissingIndex, Err(FreshFileError::SchemaDiffers { missing, extra })) => {
+            assert_eq!(
+                missing,
+                vec!["index idx_session_groups_name_folded".to_owned()]
+            );
+            assert!(extra.is_empty());
         }
-        (FreshFileFault::ExtraTable, Err(FreshFileError::SchemaDiffers { missing, extra })) => {
-            assert_eq!(missing, Vec::<String>::new());
-            assert_eq!(extra, vec!["table stray".to_owned()]);
+        (FreshFileCase::ExtraTrigger, Err(FreshFileError::SchemaDiffers { missing, extra })) => {
+            assert!(missing.is_empty());
+            assert_eq!(extra, vec!["trigger stray".to_owned()]);
         }
-        (FreshFileFault::SwappedIndexes, Err(FreshFileError::Integrity(_))) => {}
-        (fault, refused) => panic!("{fault:?} was answered {refused:?}"),
+        (FreshFileCase::SwappedIndexes, Err(FreshFileError::Integrity(_))) => {}
+        (FreshFileCase::OrphanedSnapshot, Err(FreshFileError::Integrity(why))) => {
+            assert!(why.contains("session_snapshots"), "{why}");
+        }
+        (case, refused) => panic!("{case:?} was answered {refused:?}"),
     }
 }
 
@@ -602,10 +614,8 @@ async fn a_backup_copy_an_earlier_repair_left_is_removed_before_any_work(
     }
 }
 
-// A start on a damaged file its repair cannot heal, here a table this build does not have, which
-// the recovery carries into the fresh file, fails naming the damaged file's copy aside, writes the
-// status file a client reads that from, and leaves the file byte for byte as it was. Killed by the
-// start going on past a file its repair left damaged.
+// A start on a damaged file missing a required trigger fails, reports the copy aside through the
+// status file, and leaves the damaged file byte for byte as it was.
 #[tokio::test]
 async fn a_start_on_a_file_its_repair_cannot_heal_fails_naming_the_copy_aside() {
     let home = short_home();
@@ -613,8 +623,8 @@ async fn a_start_on_a_file_its_repair_cannot_heal_fails_naming_the_copy_aside() 
     create_missing_private_folders(&data_folder).expect("the data folder is made");
     let database_path = data_folder.join(DAEMON_DATABASE_FILE_NAME);
     schema_file(&database_path, &schema_parts().into_schema())
-        .execute_batch("CREATE TABLE stray (id INTEGER)")
-        .expect("the table is made");
+        .execute_batch("DROP TRIGGER trg_run_terminal_key_insert")
+        .expect("the trigger is dropped");
     record_database_damage(&database_path, "a page failed the integrity check")
         .await
         .expect("the damage is recorded");
@@ -671,8 +681,7 @@ async fn a_start_on_a_file_its_repair_heals_serves_the_fresh_file_beside_the_cop
         .expect("the damage is recorded");
     let run_folder = service_run_folder(home.path());
     create_missing_private_folders(&run_folder.folder_path).expect("the run folder is made");
-    let earlier_status =
-        ServiceStatusFile::CannotStart(DaemonCannotStart::SavedSessionsFromAnotherVersion {});
+    let earlier_status = ServiceStatusFile::CannotStart(DaemonCannotStart::TokenFileMissing {});
     fs::write(
         &run_folder.status_path,
         serde_json::to_vec(&earlier_status).expect("the status serializes"),
@@ -791,15 +800,12 @@ fn write_damaged_database(database_path: &Path) {
     file.sync_all().expect("the damage is on disk");
 }
 
-// A database file with `schema` and its fingerprint, as the daemon creates one.
+// A database file with `schema`, as the daemon creates one.
 fn schema_file(path: &Path, schema: &DatabaseSchema) -> Connection {
     let connection = Connection::open(path).expect("the database opens");
     connection
         .execute_batch(schema.sql())
         .expect("the schema is made");
-    connection
-        .pragma_update(None, "user_version", schema.fingerprint())
-        .expect("the fingerprint is written");
     connection
 }
 
@@ -862,4 +868,18 @@ fn session_ids(database: &Path) -> Vec<String> {
         .expect("the sessions read")
         .collect::<rusqlite::Result<Vec<String>>>()
         .expect("every session reads")
+}
+
+// Recreates an event index with different line wrapping and the same indexed columns.
+fn reflow_event_index(connection: &Connection) {
+    connection
+        .execute_batch(
+            "DROP INDEX idx_session_events_type;
+             CREATE INDEX idx_session_events_type
+               ON session_events (
+                 session_id, type,
+                 sequence
+               );",
+        )
+        .expect("the event index is reflowed");
 }

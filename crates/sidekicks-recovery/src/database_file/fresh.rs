@@ -1,21 +1,15 @@
 //! Readies a repair's fresh file in the daemon's own SQLite shell, each step a child process a
 //! stop ends at once, while the daemon goes on answering that it is repairing; on a file of several
-//! gigabytes the full integrity check alone takes minutes. Where a copy of the newest backup's
-//! database sits beside the file and holds this build's schema, each session whose readable events
-//! that backup holds more of takes its events, snapshots and recovery checkpoints from it; a backup
-//! that cannot be read, or that another build made, heals nothing, and the log says why it was
-//! passed over. The fresh file must then hold exactly this build's tables, indexes, triggers and
-//! views, each with this build's text; the rows the recovery could place in no table leave it,
-//! every session is marked for a rebuild from its events, the file takes this build's schema
-//! fingerprint so the next open takes it, and it must pass the full integrity check. Each step that
-//! writes runs with foreign keys on, as the daemon's connections run.
+//! gigabytes the full integrity check alone takes minutes. The recovered file must hold the
+//! daemon's schema objects. Readying takes sessions with more readable events in the newest
+//! backup when available, drops tables of lost rows, and marks sessions for a rebuild from their
+//! events. SQLite checks integrity and foreign keys before the file can be published.
 
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::num::ParseIntError;
 use std::path::Path;
-use std::sync::LazyLock;
 
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -36,9 +30,8 @@ use crate::database_file::sqlite_shell::{
 };
 use crate::database_file::store_folder;
 
-// The tables `.recover` puts rows in that it found no table for, matched with `ESCAPE '\'`; the
-// aside copy keeps their bytes.
-const LOST_AND_FOUND_TABLE_PATTERN: &str = r"lost\_and\_found%";
+// The default name SQLite's recovery uses for its table of unplaced rows.
+const LOST_AND_FOUND_NAME: &str = "lost_and_found";
 
 // The stored columns of an event, every one but none SQLite computes, in the append's order.
 const STORED_EVENT_COLUMNS: &str = "id, session_id, sequence, occurred_at, monotonic_ns, category,
@@ -55,30 +48,15 @@ const CHECKPOINT_COLUMNS: &str =
 // them.
 const WRITING_STEP_PREAMBLE: &str = "PRAGMA foreign_keys = ON;\n";
 
-// What a read of a file's schema fingerprint answers.
-const READ_FINGERPRINT_SQL: &str = "PRAGMA user_version;\n";
-
-// Every table, index, trigger and view but SQLite's own and the recovery's tables of lost rows,
-// by type, name and stored text.
-const SELECT_SCHEMA_OBJECTS_SQL: &str = r"SELECT type, name, sql FROM main.sqlite_schema
-  WHERE name NOT LIKE 'sqlite\_%' ESCAPE '\' AND name NOT LIKE 'lost\_and\_found%' ESCAPE '\'";
-
-// The fresh file's schema objects, then the recovery's tables of lost rows, each row saying which.
-static SELECT_SCHEMA_AND_LOST_TABLES_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        r"SELECT 'object' AS kind, type, name, sql FROM ({SELECT_SCHEMA_OBJECTS_SQL})
-UNION ALL
-SELECT 'lost', type, name, NULL FROM main.sqlite_schema
-  WHERE type = 'table' AND name LIKE '{LOST_AND_FOUND_TABLE_PATTERN}' ESCAPE '\';
-"
-    )
-});
+// SQLite's catalog of objects a recovery can preserve.
+const SELECT_SCHEMA_OBJECTS_SQL: &str = r"SELECT type AS object_type, name, tbl_name AS owner
+  FROM main.sqlite_schema WHERE name NOT LIKE 'sqlite\_%' ESCAPE '\';
+";
 
 // The most new cursors one statement writes.
 const CURSOR_ROWS_PER_STATEMENT: usize = 500;
 
 // What each step is doing, as a failure names it.
-const READING_BACKUP_FINGERPRINT_STEP: &str = "reading the newest backup's schema fingerprint";
 const TAKING_BACKUP_SESSIONS_STEP: &str = "taking sessions from the newest backup";
 const READING_SCHEMA_STEP: &str = "reading the fresh file's schema";
 const LISTING_CURSORLESS_STEP: &str = "listing the sessions the recovery left without a cursor";
@@ -90,7 +68,7 @@ const CHECKING_INTEGRITY_STEP: &str = "checking the fresh file's integrity";
 pub struct FreshFilePreparation<'a> {
     /// The daemon's SQLite shell.
     pub shell: &'a SqliteShell,
-    /// The schema the fresh file must hold, whose fingerprint it takes.
+    /// The schema the fresh file must hold.
     pub schema: &'a DatabaseSchema,
     /// The fresh file the recovery wrote.
     pub fresh_path: &'a Path,
@@ -127,45 +105,30 @@ pub enum FreshFileError {
         #[source]
         source: ParseIntError,
     },
-    /// This build's schema could not be built in memory to compare the fresh file with.
-    #[error("this build's schema could not be built to compare the recovered file with")]
+    /// The expected schema could not be built or read.
+    #[error("the expected schema could not be built or read")]
     Schema(#[source] rusqlite::Error),
-    /// The blocking task that built this build's schema ended before it finished.
-    #[error("the task building this build's schema ended before it finished")]
+    /// The blocking task building the expected schema ended before it finished.
+    #[error("the task building the expected schema ended before it finished")]
     Interrupted(#[source] JoinError),
-    /// The fresh file lacks an object of this build's schema, or holds one the schema does not,
-    /// each named by its type and name.
-    #[error("the recovered file {}", describe_schema_difference(.missing, .extra))]
+    /// A required schema object is missing or an unexpected trigger can act on a daemon table.
+    #[error("the database {}", describe_schema_difference(.missing, .extra))]
     SchemaDiffers {
-        /// The objects this build's schema holds that the fresh file lacks or holds otherwise.
+        /// Required objects that are missing or assigned to the wrong owner.
         missing: Vec<String>,
-        /// The objects the fresh file holds that this build's schema does not, or holds otherwise.
+        /// Unexpected triggers on the daemon's tables or views.
         extra: Vec<String>,
     },
-    /// The full integrity check found the fresh file damaged.
+    /// SQLite found corruption or a broken foreign key in the fresh file.
     #[error("the recovered file fails its integrity check: {0}")]
     Integrity(String),
 }
 
-// One object of a file's schema: its type, name and stored text.
-type SchemaObject = (String, String, Option<String>);
-
-// A row of the fresh file's schema as the shell writes it: an object of the schema, or a table of
-// rows the recovery placed nowhere.
-#[derive(Deserialize)]
-struct SchemaRow {
-    kind: SchemaRowKind,
-    #[serde(rename = "type")]
+#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+struct SchemaObject {
     object_type: String,
     name: String,
-    sql: Option<String>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum SchemaRowKind {
-    Object,
-    Lost,
+    owner: String,
 }
 
 #[derive(Deserialize)]
@@ -175,47 +138,63 @@ struct CursorlessSessionRow {
 
 /// Takes each session the backup copy holds more readable events of from it, then readies the
 /// fresh file, and answers how many sessions came from the backup. Fails with
-/// [`FreshFileError::SchemaDiffers`] or [`FreshFileError::Integrity`] when the file is not this
-/// build's or is damaged, with the step's failure when a step fails, and with
-/// [`FreshFileError::Stopped`] once `stop` fires and the step's shell has exited.
+/// [`FreshFileError::SchemaDiffers`] when required objects are missing or an unexpected trigger
+/// is present, and [`FreshFileError::Integrity`] when SQLite reports damage. A stop ends the
+/// current shell and returns [`FreshFileError::Stopped`].
 pub async fn prepare_fresh_file(
     preparation: &FreshFilePreparation<'_>,
     stop: &CancellationToken,
 ) -> Result<u64, FreshFileError> {
+    let schema = preparation.schema.clone();
+    let expected = tokio::task::spawn_blocking(move || build_schema_objects(&schema))
+        .await
+        .map_err(FreshFileError::Interrupted)?
+        .map_err(FreshFileError::Schema)?;
+    let schema_rows = run_step(
+        preparation,
+        SELECT_SCHEMA_OBJECTS_SQL,
+        read_only_json(READING_SCHEMA_STEP),
+        stop,
+    )
+    .await?;
+    let mut fresh: BTreeSet<_> = json_rows::<SchemaObject>(&schema_rows, READING_SCHEMA_STEP)?
+        .into_iter()
+        .collect();
+    let mut lost_tables = Vec::new();
+    fresh.retain(|object| {
+        if object.object_type == "table" && is_lost_and_found_table(&object.name) {
+            lost_tables.push(object.name.clone());
+            false
+        } else {
+            true
+        }
+    });
+    require_schema_objects(&expected, &fresh)?;
     let sessions_from_backup = match preparation.backup_copy_path {
         Some(backup_copy_path) => {
             take_richer_sessions_from_backup(preparation, backup_copy_path, stop).await?
         }
         None => 0,
     };
-    let lost_tables = refuse_schema_difference(preparation, stop).await?;
     drop_lost_tables_and_mark_stale(preparation, &lost_tables, stop).await?;
     refuse_failed_integrity(preparation, stop).await?;
     Ok(sessions_from_backup)
 }
 
-// Answers how many sessions came from the backup. A backup another build made, or one that cannot
-// be read, is passed over with a line in the log, and its step's transaction rolls back whole.
+/// Logs why the newest backup could not be read and was passed over.
+pub(crate) fn log_passed_over_backup(error: &(dyn Error + 'static)) {
+    warn!(
+        error,
+        "the newest backup could not be read and was passed over"
+    );
+}
+
+// A backup whose required rows cannot be read is passed over. Its writes roll back on failure.
 async fn take_richer_sessions_from_backup(
     preparation: &FreshFilePreparation<'_>,
     backup_copy_path: &Path,
     stop: &CancellationToken,
 ) -> Result<u64, FreshFileError> {
-    match read_backup_fingerprint(preparation, backup_copy_path, stop).await {
-        Ok(fingerprint) if fingerprint == i64::from(preparation.schema.fingerprint()) => {}
-        Ok(fingerprint) => {
-            warn!(
-                fingerprint,
-                "the newest backup was made by another build and was passed over"
-            );
-            return Ok(0);
-        }
-        Err(FreshFileError::Stopped) => return Err(FreshFileError::Stopped),
-        Err(error) => {
-            log_passed_over_backup(&error);
-            return Ok(0);
-        }
-    }
     let copy_name = match database_file_name(backup_copy_path) {
         Ok(copy_name) => copy_name,
         Err(error) => {
@@ -252,43 +231,6 @@ async fn take_richer_sessions_from_backup(
             Ok(0)
         }
     }
-}
-
-// The backup copy's schema fingerprint, read read-only through the shell.
-async fn read_backup_fingerprint(
-    preparation: &FreshFilePreparation<'_>,
-    backup_copy_path: &Path,
-    stop: &CancellationToken,
-) -> Result<i64, FreshFileError> {
-    let output = preparation
-        .shell
-        .run_script(
-            backup_copy_path,
-            READ_FINGERPRINT_SQL,
-            SqliteShellScript {
-                step: READING_BACKUP_FINGERPRINT_STEP,
-                is_read_only: true,
-                is_json: false,
-                working_folder: None,
-            },
-            stop,
-        )
-        .await
-        .map_err(|error| step_failure(error, stop))?;
-    let answer = output.trim();
-    answer.parse().map_err(|source| FreshFileError::Answer {
-        step: READING_BACKUP_FINGERPRINT_STEP,
-        answer: answer.to_owned(),
-        source,
-    })
-}
-
-/// Logs why the newest backup could not be read and was passed over.
-pub(crate) fn log_passed_over_backup(error: &(dyn Error + 'static)) {
-    warn!(
-        error,
-        "the newest backup could not be read and was passed over"
-    );
 }
 
 // Each session whose readable events the backup holds more of than the fresh file, kept for the
@@ -330,65 +272,61 @@ SELECT COUNT(*) FROM temp.richer_sessions;
     )
 }
 
-// The fresh file's tables, indexes, triggers and views must be this build's, each with this
-// build's text: both sides are SQLite's stored text, since SQLite stores a statement's text
-// normalized, and the shell and the daemon link one SQLite release. Answers the recovery's tables
-// of lost rows.
-async fn refuse_schema_difference(
-    preparation: &FreshFilePreparation<'_>,
-    stop: &CancellationToken,
-) -> Result<Vec<String>, FreshFileError> {
-    let output = run_step(
-        preparation,
-        &SELECT_SCHEMA_AND_LOST_TABLES_SQL,
-        read_only_json(READING_SCHEMA_STEP),
-        stop,
-    )
-    .await?;
-    let mut fresh: BTreeSet<SchemaObject> = BTreeSet::new();
-    let mut lost_tables = Vec::new();
-    for row in json_rows::<SchemaRow>(&output, READING_SCHEMA_STEP)? {
-        match row.kind {
-            SchemaRowKind::Object => {
-                fresh.insert((row.object_type, row.name, row.sql));
-            }
-            SchemaRowKind::Lost => lost_tables.push(row.name),
-        }
-    }
-    let schema = preparation.schema.clone();
-    let built = tokio::task::spawn_blocking(move || build_schema_objects(&schema))
-        .await
-        .map_err(FreshFileError::Interrupted)?
-        .map_err(FreshFileError::Schema)?;
-    let named = |objects: BTreeSet<&SchemaObject>| -> Vec<String> {
-        objects
-            .into_iter()
-            .map(|(object_type, name, _)| format!("{object_type} {name}"))
-            .collect()
+// To avoid collisions, SQLite tries suffixes from `_0` to `_999` after the default name.
+fn is_lost_and_found_table(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix(LOST_AND_FOUND_NAME) else {
+        return false;
     };
-    let missing = named(built.difference(&fresh).collect());
-    let extra = named(fresh.difference(&built).collect());
+    matches!(
+        suffix.as_bytes(),
+        [] | [b'_', b'0'..=b'9']
+            | [b'_', b'1'..=b'9', b'0'..=b'9']
+            | [b'_', b'1'..=b'9', b'0'..=b'9', b'0'..=b'9']
+    )
+}
+
+fn require_schema_objects(
+    expected: &BTreeSet<SchemaObject>,
+    found: &BTreeSet<SchemaObject>,
+) -> Result<(), FreshFileError> {
+    let named = |object: &SchemaObject| format!("{} {}", object.object_type, object.name);
+    let missing: Vec<_> = expected.difference(found).map(named).collect();
+    let daemon_relations: BTreeSet<_> = expected
+        .iter()
+        .filter(|object| matches!(object.object_type.as_str(), "table" | "view"))
+        .map(|object| object.name.as_str())
+        .collect();
+    let extra: Vec<_> = found
+        .difference(expected)
+        .filter(|object| {
+            object.object_type == "trigger" && daemon_relations.contains(object.owner.as_str())
+        })
+        .map(named)
+        .collect();
     if missing.is_empty() && extra.is_empty() {
-        Ok(lost_tables)
+        Ok(())
     } else {
         Err(FreshFileError::SchemaDiffers { missing, extra })
     }
 }
 
-// The objects of `schema`, built in a database in memory.
 fn build_schema_objects(schema: &DatabaseSchema) -> rusqlite::Result<BTreeSet<SchemaObject>> {
     let built = Connection::open_in_memory()?;
     built.execute_batch(schema.sql())?;
     let mut statement = built.prepare(SELECT_SCHEMA_OBJECTS_SQL)?;
     statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .query_map([], |row| {
+            Ok(SchemaObject {
+                object_type: row.get(0)?,
+                name: row.get(1)?,
+                owner: row.get(2)?,
+            })
+        })?
         .collect()
 }
 
-// The rows of the recovery's tables of lost rows stay in the aside copy, so the live file keeps
-// no table the schema does not name. Every session with events is marked for a rebuild: its cursor
-// goes stale, and one the recovery lost is written stale. The file then takes this build's schema
-// fingerprint, all in one transaction.
+// Drops the recovery's tables of unplaced rows and marks every session with events for a rebuild.
+// A retained cursor goes stale, and a missing cursor is written stale, in the same transaction.
 async fn drop_lost_tables_and_mark_stale(
     preparation: &FreshFilePreparation<'_>,
     lost_tables: &[String],
@@ -451,12 +389,7 @@ async fn drop_lost_tables_and_mark_stale(
         )
         .expect("a String takes every write");
     }
-    writeln!(
-        script,
-        "PRAGMA user_version = {};\nCOMMIT;",
-        preparation.schema.fingerprint()
-    )
-    .expect("a String takes every write");
+    script.push_str("COMMIT;\n");
     let output = run_step(
         preparation,
         &script,
@@ -492,7 +425,11 @@ async fn refuse_failed_integrity(
 ) -> Result<(), FreshFileError> {
     let output = run_step(
         preparation,
-        "PRAGMA integrity_check;\n",
+        r#"PRAGMA integrity_check;
+SELECT printf('foreign key %d on %s (rowid %s) has no parent in %s',
+              fkid, "table", quote(rowid), parent)
+  FROM pragma_foreign_key_check LIMIT 1;
+"#,
         SqliteShellScript {
             step: CHECKING_INTEGRITY_STEP,
             is_read_only: true,
@@ -563,11 +500,10 @@ fn last_line_count(output: &str, step: &'static str) -> Result<u64, FreshFileErr
     })
 }
 
-// What the fresh file lacks and holds against this build's schema, in words.
+// Names missing required objects and unexpected triggers.
 fn describe_schema_difference(missing: &[String], extra: &[String]) -> String {
     let lacks = (!missing.is_empty()).then(|| format!("lacks {}", missing.join(", ")));
-    let holds = (!extra.is_empty())
-        .then(|| format!("holds {} as this build's schema does not", extra.join(", ")));
+    let holds = (!extra.is_empty()).then(|| format!("has unexpected {}", extra.join(", ")));
     [lacks, holds]
         .into_iter()
         .flatten()
