@@ -5,9 +5,10 @@ pub(crate) mod environment;
 pub(crate) mod handles;
 pub(crate) mod launch;
 
-use std::ffi::c_void;
+use std::ffi::{OsStr, c_void};
 use std::io::{self, ErrorKind};
 use std::os::windows::io::AsRawHandle as _;
+use std::path::Path;
 use std::ptr;
 use std::time::Duration;
 
@@ -24,6 +25,12 @@ use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 use crate::path::rules::windows::command_line::COMMAND_LINE_UNITS;
 use crate::process_start::ProcessStart;
 use crate::windows::pinned_process::PinnedProcess;
+
+/// Whether the kernel-reported program was opened under the helper mode declared by its arguments.
+pub(crate) fn matches_helper_image_alias(path: &Path, invocation_stem: &OsStr) -> bool {
+    path.file_stem()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case(invocation_stem))
+}
 
 /// Reads no process environment. Always fails with `Unsupported`.
 pub fn read_process_start(_process_id: u32) -> io::Result<Option<ProcessStart>> {
