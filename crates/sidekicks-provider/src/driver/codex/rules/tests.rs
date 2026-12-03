@@ -18,6 +18,7 @@ use super::{
     read_codex_project_rules, remove_codex_project_rule, resolve_lock_key,
     write_codex_project_rule,
 };
+use crate::driver::codex::delivery::asks::CodexProjectRules as _;
 use crate::project_rule_folders::write_into_project_folders;
 
 fn rule(sense: RememberedRuleSense, action: ToolCallActionKind, subject: &str) -> ProviderAskRule {

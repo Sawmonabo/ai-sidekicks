@@ -174,9 +174,6 @@ mod tests {
     use sidekicks_contracts::provider::account::record::ProviderAccountId;
 
     use super::CodexRateLimitReadings;
-    use crate::driver::codex::usage_limit_signal::{
-        CodexRateLimitObservation, observe_codex_rate_limit_read, observe_codex_rate_limit_update,
-    };
 
     // A whole set of the `codex` limit whose five-hour window stands at `used`.
     fn whole_set(used: u32) -> Value {

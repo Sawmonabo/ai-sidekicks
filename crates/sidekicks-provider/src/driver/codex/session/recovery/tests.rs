@@ -2,18 +2,15 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 
 use super::CodexServiceRecovery;
-use super::build_move::CodexServiceRestart;
 use crate::driver::codex::service::supervisor::events::CodexServiceRecoveryCause;
-use crate::driver::codex::service::supervisor::test_service::{
-    start_scripted_codex_service, start_scripted_codex_service_whose_start_waits,
-};
+use crate::driver::codex::service::supervisor::test_service::start_scripted_codex_service;
 use crate::driver::codex::session::errors::CodexSessionSlotState;
 use crate::driver::codex::session::slots::CodexSessionSlots;
 use crate::driver::codex::session::test_fixture::relaunches::{

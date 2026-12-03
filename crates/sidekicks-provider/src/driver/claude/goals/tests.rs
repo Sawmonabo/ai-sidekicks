@@ -4,7 +4,6 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
-use futures::FutureExt;
 use rstest::rstest;
 
 use super::degraded;

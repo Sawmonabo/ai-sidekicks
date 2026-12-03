@@ -6,7 +6,6 @@ use std::sync::Arc;
 use super::start_params;
 use crate::driver::claude::session::scripted::channel::ScriptedChannel;
 use crate::driver::claude::session::scripted::driver::{ScriptedDriver, create_params};
-use crate::driver::claude::session::scripted::held_calls::init;
 use crate::driver::claude::session::scripted::{
     SCRIPTED_PROVIDER_SESSION_ID, hand_scripted_frame, settle,
 };

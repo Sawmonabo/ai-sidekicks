@@ -259,10 +259,9 @@ mod tests {
     use serde_json::json;
     use serde_json::value::RawValue;
 
-    use super::{CodexSessionControls, move_codex_permission_level};
+    use super::CodexSessionControls;
     use crate::driver::codex::session::test_fixture::{TEST_THREAD, TestCodexSession};
     use crate::driver::run_control::OverrideDenialParams;
-    use crate::driver::session_control::UpdatePermissionLevelParams;
     use crate::driver::test_registry::new_run_id;
 
     // Kills: the resume dropped, which Codex answers with "thread not found"; the resume sent with

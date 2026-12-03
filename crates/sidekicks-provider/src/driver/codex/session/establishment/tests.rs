@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;

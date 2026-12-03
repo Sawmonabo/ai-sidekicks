@@ -8,11 +8,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use sidekicks_contracts::provider::driver::capabilities::ProviderMode;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_workspace::git::GIT_ENTRY_NAME;
+use strum::VariantArray;
 
 use crate::command::channel::REQUESTS_FOLDER;
 
@@ -419,7 +420,8 @@ mod tests {
                 );
             }
         }
-        let without_denies = folders(Path::new("/work/worktrees/feature"), Vec::new());
+        let worktree_directory = Path::new("/work/worktrees/feature");
+        let without_denies = folders(worktree_directory, Vec::new());
         let config = compose_codex_permission_config(PermissionLevel::Readonly, &without_denies);
         for level in DAEMON_PROFILE_LEVELS {
             let filesystem =
@@ -428,6 +430,25 @@ mod tests {
                 filesystem[&key(&requests_folder)],
                 CodexFilesystemAccess::Read,
                 "{level:?} lets commands write the daemon's requests"
+            );
+        }
+
+        let name = compose_codex_profile_name(PermissionLevel::Sandboxed, &without_denies);
+        let filesystem = &config.permissions[&name].filesystem;
+        assert_eq!(
+            filesystem[&key(&git_common_folder)],
+            CodexFilesystemAccess::Write
+        );
+        for protected in [
+            git_common_folder.join("hooks"),
+            git_common_folder.join("config"),
+            worktree_directory.join(".git"),
+        ] {
+            assert_eq!(
+                filesystem[&key(&protected)],
+                CodexFilesystemAccess::Read,
+                "sandboxed commands can modify {}",
+                protected.display()
             );
         }
     }

@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use rstest::rstest;
 use serde_json::json;
-use sidekicks_platforms::CAN_LINK_A_SOCKET;
 use tokio::task::JoinHandle;
 
 use super::CodexServiceRegistry;

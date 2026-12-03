@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use sidekicks_contracts::wire::number::Number;
 use sidekicks_contracts::wire::text::NonEmptyText;
 
 use super::ClaudeRequestSession;

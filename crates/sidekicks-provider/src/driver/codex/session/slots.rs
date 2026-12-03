@@ -448,7 +448,7 @@ pub(crate) async fn unsubscribe_codex_thread(
 mod tests {
     use std::sync::Arc;
 
-    use super::{CodexRecoveryGeneration, CodexSessionSlots};
+    use super::CodexSessionSlots;
     use crate::driver::codex::session::errors::{CodexError, CodexSessionSlotState};
     use crate::driver::codex::session::inbound::codex_session_inbound;
     use crate::driver::test_registry::new_session_id;

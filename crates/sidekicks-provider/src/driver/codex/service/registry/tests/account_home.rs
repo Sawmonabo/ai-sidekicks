@@ -19,7 +19,6 @@ use super::stand_in::{
 };
 use crate::driver::ProviderAccountReader;
 use crate::driver::codex::service::home::CodexHomeKind;
-use crate::driver::codex::service::registry::CodexHomeResolver;
 use crate::driver::codex::service::supervisor::test_service::{
     CONVERSATION_WRITERS_NAME, HANG_UP_GRACE_NAME, RESUMED_TURN_NAME, WRITER_LET_GO_NAME,
 };

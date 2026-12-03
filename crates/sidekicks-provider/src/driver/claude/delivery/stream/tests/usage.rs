@@ -3,8 +3,9 @@ use sidekicks_contracts::event::usage::UsageCostSource;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use tokio_util::sync::CancellationToken;
 
-use super::{helper_started, init, result};
+use super::result;
 use crate::bounded_poll::poll_until;
+use crate::driver::claude::session::scripted::held_calls::{helper_started, init};
 use crate::driver::claude::session::scripted::{
     SCRIPTED_PROVIDER_SESSION_ID, ScriptedSession, binding_id, register_claude_price_list, settle,
 };

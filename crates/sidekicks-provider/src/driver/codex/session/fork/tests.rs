@@ -4,7 +4,6 @@ use crate::driver::codex::session::fork::establish_codex_fork;
 use crate::driver::codex::session::test_fixture::{
     TEST_THREAD, TestCodexSession, fork_reply, no_turns,
 };
-use crate::runtime_binding::resume::ResumeFunctionLegs;
 
 // Kills: pointing the binding at the fork after the conversation the session leaves is let go.
 #[tokio::test(start_paused = true)]

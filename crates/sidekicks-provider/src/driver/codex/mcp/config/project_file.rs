@@ -7,6 +7,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use serde_json::Value;
 use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_platforms::{LeftoverSweep, create_file_atomically, flush_folder, real_path};
@@ -365,9 +366,7 @@ mod tests {
     use sidekicks_platforms::{create_new_file, has_file_mode};
     use toml_edit::DocumentMut;
 
-    use super::{
-        CodexProjectFile, CodexProjectFileEdit, CodexProjectFileError, CodexProjectServerEdit,
-    };
+    use super::{CodexProjectFile, CodexProjectFileEdit, CodexProjectServerEdit};
 
     // A hand-written project config: a top comment, a table before the servers, a server with
     // comments after its values, and a table after them behind its own comment.

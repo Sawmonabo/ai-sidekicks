@@ -2,8 +2,8 @@ use sidekicks_platforms::Spawner;
 use sidekicks_store::credential_store::os::{KEYCHAIN_CALL_TIMEOUT, KeychainTurn};
 
 use super::{
-    ClaudeSignInReader, ClaudeSignInReading, SECURE_STORAGE_FOLDER_VARIABLE,
-    claude_keychain_account, claude_keychain_service,
+    CONFIG_FOLDER_VARIABLE, ClaudeSignInReader, ClaudeSignInReading,
+    SECURE_STORAGE_FOLDER_VARIABLE, claude_keychain_account, claude_keychain_service,
 };
 use crate::captured_logs::CapturedLogs;
 use crate::driver::claude::session::scripted::starts::stand_in_keychain;
@@ -70,6 +70,23 @@ async fn the_read_leaves_the_file_as_it_was_and_logs_no_token() {
     assert!(
         !logged.contains(PLANTED_TOKEN),
         "a log line holds the token: {logged}"
+    );
+}
+
+#[test]
+fn the_keychain_item_name_uses_the_secure_storage_folder() {
+    assert_eq!(
+        claude_keychain_service(&[
+            (
+                CONFIG_FOLDER_VARIABLE.to_owned(),
+                "/accounts/work/.claude".to_owned()
+            ),
+            (
+                SECURE_STORAGE_FOLDER_VARIABLE.to_owned(),
+                "/accounts/work/secure".to_owned()
+            ),
+        ]),
+        "Claude Code-credentials-c8d32363"
     );
 }
 

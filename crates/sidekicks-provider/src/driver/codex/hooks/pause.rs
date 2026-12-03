@@ -358,7 +358,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use rstest::rstest;
     use serde_json::{Map, Value};
     use sidekicks_contracts::run::id::RunId;
     use sidekicks_std::port_registration::PortRegistration;

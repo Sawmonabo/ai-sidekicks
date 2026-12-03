@@ -8,7 +8,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{ChildRunLookup, CodexHelperStart};
 use crate::driver::codex::delivery::rows::{CodexRowRun, test_row_run};
-use crate::driver::codex::hooks::server::{CodexHookAnswer, CodexHookEvent, CodexHookInput};
+use crate::driver::codex::hooks::server::{
+    CodexHookAnswer, CodexHookAnswerer as _, CodexHookEvent, CodexHookInput,
+};
 use crate::driver::codex::run::routes::CodexRunBinding;
 use crate::driver::codex::session::inbound::CodexSessionInbound;
 use crate::driver::codex::session::test_fixture::{TEST_THREAD, TestCodexSession};

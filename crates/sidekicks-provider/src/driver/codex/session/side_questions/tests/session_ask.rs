@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::mpsc;
 use tokio_util::task::TaskTracker;
@@ -23,8 +24,10 @@ use crate::driver::codex::service::supervisor::{CodexService, CodexServiceSocket
 use crate::driver::codex::session::detached_conversation::{
     CodexDetachedFrame, CodexDetachedFrames,
 };
+use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::session::side_questions::test_copies::{
     ANSWER, CopyTurnEnding, read_only_profile, resting_session_ask, serve_copy,
+    serve_unprofiled_copy,
 };
 use crate::driver::codex::session::side_questions::{
     CodexSideQuestions, THREAD_FORK_METHOD, request_copy_fork, start_turn,
@@ -111,6 +114,46 @@ async fn a_session_ask_copy_runs_untrusted_with_no_daemon_entry_and_answers_only
             .any(|delivery| delivery.kind == "sessionEvent"),
         "the answer reached the asked session's stream"
     );
+}
+
+// Killed by dropping the profile check on the copy's fork: the copy would start its turn under
+// whatever Codex runs it with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_fork_whose_reply_names_no_permission_profile_is_refused_and_dropped() {
+    let session = TestCodexSession::start().await;
+    let Some(listener) = bind_test_listener(session.scripted.service.socket_path()) else {
+        return;
+    };
+    let folder = tempfile::tempdir().expect("the test makes a folder");
+    let establishment = session.establishment(folder.path());
+    let side_questions =
+        CodexSideQuestions::new(Arc::clone(&session.engine) as _, TaskTracker::new());
+    let params = resting_session_ask(session.task.record.session_id, Path::new("/"));
+    let served = tokio::spawn(serve_unprofiled_copy(listener));
+
+    let refused = tokio::time::timeout(
+        SERVE_WAIT,
+        side_questions.ask_at_rest(
+            &establishment,
+            params
+                .resume
+                .as_ref()
+                .expect("the question is asked at rest"),
+            &params,
+            Arc::new(PortRegistration::new("usage")),
+            Arc::clone(&session.task.pricing),
+        ),
+    )
+    .await
+    .expect("the ask answers once the fork replied");
+    let later = tokio::time::timeout(SERVE_WAIT, served)
+        .await
+        .expect("the daemon lets the copy's connection go")
+        .expect("the service served the copy");
+
+    assert!(matches!(refused, Err(CodexError::Transport { .. })));
+    assert!(later.is_empty(), "the copy asked for more: {later:?}");
+    assert!(lock(&side_questions.copy_stops).copies.is_empty());
 }
 
 /// How long each turn of the live copy test may take on a real account.

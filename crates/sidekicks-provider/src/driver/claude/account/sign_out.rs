@@ -114,7 +114,7 @@ mod tests {
 
     use crate::driver::claude::account::test_account_legs;
     use crate::driver::claude::spawn::settings::compose_claude_export_off_settings;
-    use crate::driver::contract::account::{HelperModeAccountLegs, ProviderAccountLegs};
+    use crate::driver::contract::account::ProviderAccountLegs;
     use crate::driver::test_registry::test_driver_services;
     use crate::driver::{DriverServices, ProviderAccountFolders};
     use crate::runtime_binding::test_store::test_provider_account_id;

@@ -65,7 +65,6 @@ use crate::driver::{
 use crate::port::inbound_dispatch::InboundDispatch;
 use crate::port::run_host::RunHost;
 use crate::port::run_host::test_host::RecordingRunEngine;
-use crate::port::session_advisor_store::SessionAdvisorStore;
 use crate::run::posture::ExecutionPostureService;
 use crate::runtime_binding::resume::ResumeFunctionLegs;
 use crate::runtime_binding::store::{RuntimeBinding, mint_runtime_binding_id};
@@ -94,8 +93,7 @@ impl ScriptedAccounts {
 }
 
 // Every session runs in one folder, and every account on its registered folders, else on the
-// folders given, and is the current one, with the advisor the session store recorded as its own
-// and the step bound set last.
+// folders given, and is the current one.
 struct FolderContexts {
     work: PathBuf,
     account_folders: ProviderAccountFolders,
@@ -117,7 +115,8 @@ impl SessionSpawnContextResolver for FolderContexts {
                 every_project_rows: Vec::new(),
                 project_rows: Vec::new(),
                 account_folders,
-                advisor_model,
+                step_bound: None,
+                advisor_model: None,
                 auto_memory: None,
             })
         }
@@ -469,7 +468,6 @@ impl ScriptedDriver {
             relaunches,
             accounts,
             bindings,
-            step_bound,
             services: base,
             wall_clock,
             home,

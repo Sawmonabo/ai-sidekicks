@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use rstest::rstest;
-use serde_json::{Map, json};
+use serde_json::json;
 use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;

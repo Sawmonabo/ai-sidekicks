@@ -467,13 +467,11 @@ pub(crate) enum CodexRoutedAskAttribution {
 mod tests {
     use serde_json::value::RawValue;
     use serde_json::{Value, json};
-    use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
     use sidekicks_contracts::question::QuestionAnswer;
     use sidekicks_contracts::wire::text::NonEmptyText;
 
     use super::{
-        CodexRoutedAskTurnId, CodexRoutedMethod, CodexServerRequestAnswer, CodexUnadjudicatedAsk,
-        compose_unrouted_request_error, read_routed_ask_turn_id,
+        CodexRoutedAskTurnId, CodexRoutedMethod, CodexServerRequestAnswer, read_routed_ask_turn_id,
     };
 
     fn raw(value: &Value) -> Box<RawValue> {

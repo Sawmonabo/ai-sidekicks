@@ -449,7 +449,6 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use serde_json::Value;
     use sidekicks_contracts::session::controls::methods::PermissionLevel;
     use sidekicks_platforms::PathRules;
 

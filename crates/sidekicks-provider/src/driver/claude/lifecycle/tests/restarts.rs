@@ -2,8 +2,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use sidekicks_contracts::wire::record::Record;
-
 use super::RESTART_WAITS_PASSED;
 use crate::driver::claude::session::scripted::channel::ScriptedChannel;
 use crate::driver::claude::session::scripted::daemon_services::PortCall;

@@ -48,13 +48,12 @@ use tokio_util::task::TaskTracker;
 #[cfg(test)]
 pub(crate) use self::answers::STAND_IN_CODEX;
 #[cfg(test)]
-pub(crate) use self::answers::{PROBE_THREAD_ID, PROBE_TOOL_NAME};
 pub(crate) use self::answers::{StandInReplies, answer_as_codex_service};
 #[cfg(test)]
 pub(crate) use self::stand_in::{
-    CODEX_HOME_NAME, CONFIG_READ_REPLY_NAME, CONVERSATION_WRITERS_NAME, HANG_UP_GRACE_NAME,
-    HANG_UP_IGNORED_NAME, LAUNCH_ARGUMENTS_FILE, ProgramPerHome, REQUEST_RECORD_NAME,
-    STOP_IGNORED_NAME, StandInLaunches, WRITER_LET_GO_NAME, read_tree, request_record,
+    CODEX_HOME_NAME, CONVERSATION_WRITERS_NAME, HANG_UP_GRACE_NAME, LAUNCH_ARGUMENTS_FILE,
+    ProgramPerHome, STOP_IGNORED_NAME, StandInLaunches, WRITER_LET_GO_NAME, read_tree,
+    request_record,
 };
 pub use self::stand_in::{
     CodexServiceScript, CodexServiceStandIn, CodexServicesBeside, RESUMED_TURN_NAME,
