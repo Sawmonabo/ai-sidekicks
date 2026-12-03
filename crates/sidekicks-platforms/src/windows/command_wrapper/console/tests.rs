@@ -3,6 +3,9 @@
 use std::ffi::OsStr;
 use std::io::{self, BufRead as _, PipeWriter, Read as _, Write as _};
 use std::os::windows::io::{AsHandle as _, AsRawHandle as _, OwnedHandle};
+use std::os::windows::process::CommandExt as _;
+use std::path::Path;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
@@ -12,7 +15,8 @@ use windows_sys::Win32::Foundation::{FALSE, TRUE};
 use windows_sys::Win32::System::Console::{CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::JobObjects::TerminateJobObject;
 use windows_sys::Win32::System::Threading::{
-    ExitProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread,
+    CREATE_NO_WINDOW, ExitProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    ResumeThread,
 };
 
 use super::{
@@ -124,19 +128,7 @@ fn a_nested_command_has_the_outer_size_and_receives_terminal_input_once() {
     );
     if release_pseudo_console().is_some() {
         read_through(&chunks, &mut transcript, "descendant-ready>", deadline);
-        let status = loop {
-            match std::fs::read_to_string(directory.path().join("command-exit")) {
-                Ok(status) if !status.is_empty() => break status,
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => panic!("reading the command status: {error}"),
-            }
-            assert!(
-                Instant::now() < deadline,
-                "exit status must precede the descendant's input"
-            );
-            thread::sleep(Duration::from_millis(5));
-        };
+        let status = read_fixture_file(&directory.path().join("command-exit"), deadline);
         assert_eq!(status, CHILD_EXIT.to_string());
         write!(input, "{FOLLOWUP_LINE}\r").expect("input reaches the surviving descendant");
         read_through(&chunks, &mut transcript, "descendant-read", deadline);
@@ -158,6 +150,113 @@ fn a_nested_command_has_the_outer_size_and_receives_terminal_input_once() {
     drop(chunks);
     drop(console);
     reader.join().expect("join outer output");
+}
+
+#[test]
+fn a_stalled_output_pipe_does_not_hold_the_console_open_after_leader_exit() {
+    if release_pseudo_console().is_none() {
+        return;
+    }
+    let directory = tempfile::tempdir().expect("isolated command directory");
+    let mut wrapper = stand_in("the_wrapper_with_stalled_output")
+        .env("SIDEKICKS_TEST_CONSOLE_CWD", directory.path())
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("wrapper with an unread outer output pipe");
+    let deadline = Instant::now() + BOUND;
+    let id = read_fixture_file(&directory.path().join("descendant-pid"), deadline)
+        .parse()
+        .expect("native descendant id");
+    let descendant = open_process(id, PROCESS_SYNCHRONIZE).expect("pin the output producer");
+    let status = read_fixture_file(&directory.path().join("command-exit"), deadline);
+    assert_eq!(status, CHILD_EXIT.to_string());
+    std::fs::write(directory.path().join("emit-output"), b"ready")
+        .expect("start descendant's output");
+    let exited = wait_handle(wrapper.as_raw_handle(), 8_000).expect("wait for the wrapper");
+    if !exited {
+        wrapper.kill().expect("clean up the blocked wrapper");
+    }
+    let status = wrapper.wait().expect("reap the wrapper");
+    assert!(
+        exited,
+        "the wrapper waited for EOF behind its blocked output"
+    );
+    assert!(status.success(), "{status}");
+    assert!(wait_handle(descendant.as_raw_handle(), 3_000).expect("reap the output producer"));
+}
+
+fn read_fixture_file(path: &Path, deadline: Instant) -> String {
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(value) if !value.is_empty() => return value,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => panic!("reading {path:?}: {error}"),
+        }
+        assert!(Instant::now() < deadline, "waiting for {path:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+#[ignore = "run only as the wrapper with a deliberately unread output pipe"]
+fn the_wrapper_with_stalled_output() {
+    let folder = std::env::var_os("SIDEKICKS_TEST_CONSOLE_CWD").expect("fixture directory");
+    let error = run_command_console(
+        &stand_in("the_stalled_output_leader"),
+        None,
+        |_| {},
+        |status| {
+            let status = status.code().expect("command status");
+            std::fs::write(Path::new(&folder).join("command-exit"), status.to_string())
+                .expect("publish the fixture command status");
+        },
+        |_| {},
+    )
+    .expect_err("the unread output should time out");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    // SAFETY: the fixture is done and its unread pipe cannot carry the test harness summary.
+    unsafe { ExitProcess(0) };
+}
+
+#[test]
+#[ignore = "run only as the leader that leaves an output producer in its console"]
+fn the_stalled_output_leader() {
+    let folder = std::env::var_os("SIDEKICKS_TEST_CONSOLE_CWD").expect("fixture directory");
+    #[expect(
+        clippy::zombie_processes,
+        reason = "the main test waits for this client"
+    )]
+    let child = stand_in("the_stalled_output_producer")
+        .spawn()
+        .expect("start a second console client");
+    std::fs::write(
+        Path::new(&folder).join("descendant-pid"),
+        child.id().to_string(),
+    )
+    .expect("publish the fixture descendant id");
+    // SAFETY: the fixture deliberately reports its exit while its descendant remains alive.
+    unsafe { ExitProcess(CHILD_EXIT as u32) };
+}
+
+#[test]
+#[ignore = "run only as the output producer of a terminal with a stalled outer sink"]
+fn the_stalled_output_producer() {
+    let folder = std::env::var_os("SIDEKICKS_TEST_CONSOLE_CWD").expect("fixture directory");
+    read_fixture_file(
+        &Path::new(&folder).join("emit-output"),
+        Instant::now() + BOUND,
+    );
+    let mut output = io::stdout().lock();
+    let bytes = [b'x'; 4096];
+    for _ in 0..2048 {
+        output
+            .write_all(&bytes)
+            .expect("write to the inner console");
+        output.flush().expect("flush the inner console");
+    }
 }
 
 #[test]
