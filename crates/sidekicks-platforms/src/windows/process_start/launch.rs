@@ -6,7 +6,7 @@ use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{FALSE, TRUE};
+use windows_sys::Win32::Foundation::{FALSE, INVALID_HANDLE_VALUE, TRUE};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT,
@@ -106,6 +106,12 @@ pub(crate) unsafe fn launch_extended_process(
         startup.StartupInfo.hStdInput = input.as_raw_handle();
         startup.StartupInfo.hStdOutput = output.as_raw_handle();
         startup.StartupInfo.hStdError = error.as_raw_handle();
+    } else if attributes.has_pseudo_console() {
+        // A caller with redirected streams must let the console host supply all three.
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+        startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+        startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
     }
     let mut information = PROCESS_INFORMATION::default();
     // SAFETY: the caller supplies the terminated strings and writable command line. The

@@ -1,5 +1,10 @@
-//! What a command's wrapper asks of the system, which Windows does not give here: the wrapper runs
-//! only where a provider starts commands through a POSIX shell, on macOS and Linux.
+//! Windows command-wrapper console, process exits and platform-specific operations.
+
+mod console;
+mod launch;
+
+pub(crate) use console::run_command_console;
+pub use console::{RawStandardInput, read_standard_input_window_size};
 
 use std::convert::Infallible;
 use std::ffi::OsStr;
@@ -7,8 +12,6 @@ use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::process::{Command, ExitCode, ExitStatus};
 use std::time::Duration;
-
-use alacritty_terminal::event::WindowSize;
 
 use crate::Pty;
 use crate::terminal::TerminalSignal;
@@ -67,33 +70,14 @@ pub fn end_by_stop_signal(_signal: TerminalSignal) -> io::Error {
     unwrapped()
 }
 
-/// The code to exit with as the child whose exit is `status` did, with no failure; a code past what
-/// `ExitCode` holds exits as a failure.
+/// Ends as the child did, preserving the full Windows exit code after the wrapper has cleaned up.
 pub fn end_as_child_ended(status: ExitStatus) -> (ExitCode, Option<io::Error>) {
-    let code = status
-        .code()
-        .and_then(|code| u8::try_from(code).ok())
-        .map_or(ExitCode::FAILURE, ExitCode::from);
-    (code, None)
-}
-
-/// Reads no window size. Always fails with `Unsupported`.
-pub fn read_standard_input_window_size() -> io::Result<Option<WindowSize>> {
-    Err(unwrapped())
-}
-
-/// A raw standard input no Windows wrapper sets.
-pub struct RawStandardInput(Infallible);
-
-impl RawStandardInput {
-    /// Sets nothing raw. Always fails with `Unsupported`.
-    pub fn enter() -> io::Result<Option<Self>> {
-        Err(unwrapped())
-    }
-
-    /// Puts back nothing, as none is ever set.
-    pub fn leave(self) -> io::Result<()> {
-        match self.0 {}
+    let Some(code) = status.code() else {
+        return (ExitCode::FAILURE, None);
+    };
+    match u8::try_from(code) {
+        Ok(code) => (ExitCode::from(code), None),
+        Err(_) => crate::windows::child_command::exit_with_child_status(status),
     }
 }
 

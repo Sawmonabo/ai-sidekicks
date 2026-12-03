@@ -16,8 +16,9 @@ use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, FALSE};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectExtendedLimitInformation, SetInformationJobObject,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
@@ -101,8 +102,28 @@ fn hold_in_own_job(pid: u32) -> io::Result<ShellJob> {
     Ok(ShellJob { _job: job })
 }
 
-// Makes a nameless job with `limit_flags`, which name its kill on close.
-fn create_kill_on_close_job(limit_flags: JOB_OBJECT_LIMIT) -> io::Result<OwnedHandle> {
+/// Whether the job still has a running member. Fails with the system's error.
+pub(crate) fn job_has_active_processes(job: BorrowedHandle<'_>) -> io::Result<bool> {
+    let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    let size = u32::try_from(size_of_val(&accounting)).expect("the job record fits a u32");
+    // SAFETY: The handle is live and the query writes only the specified record.
+    if unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicAccountingInformation,
+            (&raw mut accounting).cast(),
+            size,
+            std::ptr::null_mut(),
+        )
+    } == FALSE
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(accounting.ActiveProcesses != 0)
+}
+
+/// Makes a nameless job with `limit_flags`, which name its kill on close. Fails with the system's error.
+pub(crate) fn create_kill_on_close_job(limit_flags: JOB_OBJECT_LIMIT) -> io::Result<OwnedHandle> {
     // SAFETY: both arguments may be null, for default security and no name; the call answers a new
     // handle or null.
     let raw_job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };

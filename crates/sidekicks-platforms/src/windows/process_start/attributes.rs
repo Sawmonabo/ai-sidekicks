@@ -21,6 +21,7 @@ pub(crate) struct AttributeList<'handles> {
     _storage: Vec<u64>,
     handles: PhantomData<&'handles [BorrowedHandle<'handles>]>,
     has_handle_list: bool,
+    has_pseudo_console: bool,
 }
 
 impl<'handles> AttributeList<'handles> {
@@ -41,6 +42,7 @@ impl<'handles> AttributeList<'handles> {
             _storage: storage,
             handles: PhantomData,
             has_handle_list: false,
+            has_pseudo_console: false,
         })
     }
 
@@ -90,12 +92,18 @@ impl<'handles> AttributeList<'handles> {
         {
             return Err(io::Error::last_os_error());
         }
+        self.has_pseudo_console = true;
         Ok(())
     }
 
     /// Whether the child has an explicit whitelist for inheriting handles.
     pub(super) fn has_handle_list(&self) -> bool {
         self.has_handle_list
+    }
+
+    /// Whether the console host supplies the child's standard streams.
+    pub(super) fn has_pseudo_console(&self) -> bool {
+        self.has_pseudo_console
     }
 
     /// The live attribute list for a process startup record.
