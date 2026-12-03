@@ -1,5 +1,4 @@
-// The two devices, the shell, the run and its command, and the transition builder every lease
-// suite shares, so the suites do not spell the same identities differently.
+// The devices, shells, and transition builder the lease suites share.
 
 import type { CommandId } from "@ai-sidekicks/contracts/command";
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
@@ -25,11 +24,6 @@ export const OTHER_DEVICE_ID = TERMINAL_SCENARIO_ROLES.otherDevice as DeviceId;
 export const SHELL_ID = "shell-1" as TerminalId;
 /** A second shell of the same session, for the cases about which shell a move names. */
 export const OTHER_SHELL_ID = "shell-2" as TerminalId;
-/** An agent's run, for the cases where a run holds the shell. */
-export const RUN_ID = "019b7b30-0280-7bd1-8110-cca0117a0199" as RunId;
-/** The run's command that holds the shell; a run's hold names both. */
-export const COMMAND_ID = "command-1" as CommandId;
-
 /**
  * A `terminal.control.changed` from the members a caller means to vary, attributed to its holder.
  */

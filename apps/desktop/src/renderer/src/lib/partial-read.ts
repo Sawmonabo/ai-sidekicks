@@ -47,6 +47,8 @@ export function unreadableDeliveryReading(unreadableCount: number): ReadingState
 /**
  * Every notice a view's readings owe, in the order the view holds them. An empty answer means
  * every reading is served or still in flight, the only way this module says a view owes no notice.
+ *
+ * @consumedBy the Notifications list's settlement announcement
  */
 export function partialReadNotices(states: readonly ReadingState[]): readonly PartialReadNotice[] {
   return states.flatMap((state) => {
