@@ -68,6 +68,11 @@ pub fn read_process_start(process_id: u32) -> io::Result<Option<ProcessStart>> {
     })
 }
 
+/// The process's arguments from its one system call, with the full start's refusal semantics.
+pub(crate) fn read_arguments(process_id: u32) -> io::Result<Option<Vec<String>>> {
+    Ok(read_process_start(process_id)?.map(|start| start.arguments))
+}
+
 // A `KERN_PROCARGS2` answer is the argument count, then the executable's path, zero bytes that
 // pad the strings to the next pointer boundary from their start, each argument and each environment
 // entry, each ended by a zero byte, and the environment by an empty entry; `None` when the answer

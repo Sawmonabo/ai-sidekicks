@@ -440,6 +440,8 @@ pub use posix::terminal::pty::run_terminal_taking_stand_in;
 pub use posix::terminal::pty::{Pty, start_terminal};
 // The daemon's own socket on macOS and Linux is AF_UNIX too, so one dial serves both.
 #[cfg(unix)]
+pub use posix::process::inspection::pin_process_for_inspection;
+#[cfg(unix)]
 pub use posix::socket::connection::{
     UnixDomainStream, connect_unix_domain_socket, connect_unix_domain_socket as connect_socket,
 };
@@ -490,7 +492,7 @@ pub use process_containment::{
     stable_working_folder, take_in_orphans,
 };
 pub use process_identity::{pin_identified_process, process_identity};
-pub use process_start::ProcessStart;
+pub use process_start::{ProcessStart, read_verified_helper_arguments};
 pub use process_tree::{end_processes, process_table, tree_under};
 pub use program_install_folders::{ProgramFolder, program_install_folders};
 pub use program_link::{ProgramLinkError, link_program};
@@ -578,8 +580,8 @@ pub use windows::allocator::{
 pub use windows::askpass::askpass_listener;
 #[cfg(target_os = "windows")]
 pub use windows::caller_process::{
-    read_parent_process, read_peer_process, read_program_path, unix_domain_listener_process,
-    unix_domain_peer_process,
+    pin_process_for_inspection, read_parent_process, read_peer_process, read_program_path,
+    unix_domain_listener_process, unix_domain_peer_process,
 };
 #[cfg(target_os = "windows")]
 pub use windows::child_command::{
