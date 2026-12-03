@@ -1,10 +1,28 @@
 //! What a process started with, its arguments and its environment, as Linux shows them under
 //! `/proc`.
 
+use std::fs::OpenOptions;
 use std::io;
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 
+use crate::linux::pinned_process::{PinnedProcess, descriptor_process_id};
 use crate::linux::read_process_file;
-use crate::process_start::ProcessStart;
+use crate::process_start::{ProcessImage, ProcessStart};
+
+/// Gets a metadata handle to the executable mapped in the pinned process, even after unlink.
+/// Returns `None` when the process was reaped and the native error when the link cannot be opened.
+pub(crate) fn open_process_image(process: &PinnedProcess) -> io::Result<Option<ProcessImage>> {
+    let executable = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(format!("/proc/{}/exe", process.id()))?;
+    let pinned = descriptor_process_id(process.descriptor.as_raw_fd())?;
+    Ok((pinned == Some(process.id())).then_some(ProcessImage {
+        executable,
+        path: None,
+    }))
+}
 
 /// The arguments and environment process `process_id` started with, bytes that are not UTF-8 read
 /// lossily; `None` when the system refuses the read because the process ended or another user runs

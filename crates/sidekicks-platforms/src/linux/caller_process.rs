@@ -126,12 +126,29 @@ fn read_parent_id(process: &PinnedProcess) -> io::Result<Option<u32>> {
 mod tests {
     use interprocess::local_socket::tokio::Stream;
     use interprocess::os::unix::uds_local_socket::tokio::Stream as UnixSocketStream;
+    use std::fs::{self, File};
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::process::{Command, Stdio};
 
     use std::sync::Arc;
+    use std::time::Duration;
 
     use super::{read_parent_process, read_peer_process};
     use crate::caller_process::ParentProcess;
     use crate::linux::pinned_process::{PinnedProcess, open_process_descriptor};
+    use crate::test_program::{harness_test_name, this_test_arguments};
+    use crate::{open_file_identity, read_verified_helper_arguments};
+
+    #[test]
+    #[ignore = "run only as the child whose executable is checked"]
+    fn waits_for_the_executable_check() {
+        let mut output = std::io::stdout().lock();
+        writeln!(output, "ready for the executable check").expect("the child announces readiness");
+        output.flush().expect("the readiness line is sent");
+        std::io::stdin()
+            .read_line(&mut String::new())
+            .expect("the child waits until its input closes");
+    }
 
     #[test]
     fn pins_this_process_as_its_own_peer_and_its_parent_until_each_ends() {
@@ -163,15 +180,61 @@ mod tests {
             }
         }
 
-        // A descriptor whose process was reaped pins nothing, though the id beside it still runs.
-        let mut child = std::process::Command::new("/bin/true")
+        let test_program = std::env::current_exe().expect("the test's own executable");
+        let folder = tempfile::tempdir_in(test_program.parent().expect("the build output folder"))
+            .expect("a folder on the executable's filesystem");
+        let helper_program = folder.path().join("command-helper");
+        fs::hard_link(&test_program, &helper_program).expect("the helper executable is linked");
+        let image = open_file_identity(&File::open(&helper_program).expect("the image opens"))
+            .expect("the image has an identity");
+        let helper_test = harness_test_name(module_path!(), "waits_for_the_executable_check");
+        let mut child = Command::new(&helper_program)
+            .args(this_test_arguments(&helper_test))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .expect("the child starts");
-        let descriptor = open_process_descriptor(child.id()).expect("the child's descriptor opens");
-        child.wait().expect("the child is reaped");
+        let mut output =
+            BufReader::new(child.stdout.take().expect("the child's output is piped")).lines();
+        assert!(output.any(|line| {
+            line.expect("the child's output reads")
+                .ends_with("ready for the executable check")
+        }));
+        let pinned = PinnedProcess {
+            id: child.id(),
+            descriptor: Arc::new(
+                open_process_descriptor(child.id()).expect("the child's descriptor opens"),
+            ),
+        };
+        fs::remove_file(&helper_program).expect("the running image's alias is unlinked");
+        fs::write(&helper_program, b"replacement").expect("the alias now names another file");
+        let inspected = read_verified_helper_arguments(&pinned, &[image]);
+        drop(child.stdin.take());
+        assert!(
+            pinned
+                .wait_for_exit(Duration::from_secs(5))
+                .expect("wait for the child to exit")
+        );
+        let exited = read_verified_helper_arguments(&pinned, &[image]);
+        assert!(child.wait().expect("the child is reaped").success());
+        assert_eq!(
+            inspected.expect("the running image reads"),
+            Some((
+                image,
+                "command-helper".into(),
+                [Some("--exact".into()), Some(helper_test)]
+            ))
+        );
+        assert!(
+            exited
+                .expect("an exited helper's image is absent")
+                .is_none()
+        );
+
+        // A descriptor whose process was reaped pins nothing, though the id beside it still runs.
         let reaped = PinnedProcess {
             id: std::process::id(),
-            descriptor: Arc::new(descriptor),
+            descriptor: pinned.descriptor,
         };
         assert!(matches!(
             read_parent_process(&reaped).expect("a reaped process reads"),

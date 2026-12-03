@@ -4,13 +4,21 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", windows))]
+use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use crate::linux::process_start::open_process_image;
+#[cfg(target_os = "macos")]
+use crate::macos::pinned_process::is_running as process_is_live;
 #[cfg(unix)]
 use crate::posix::process::inspection::read_process_arguments;
+#[cfg(not(target_os = "linux"))]
+use crate::read_program_path;
 #[cfg(windows)]
 use crate::windows::process_start::{matches_helper_image_alias, read_process_arguments};
-use crate::{EntryIdentity, PinnedProcess, open_file_identity, read_program_path};
+use crate::{EntryIdentity, PinnedProcess, open_file_identity};
 
 /// The arguments and environment a process started with, as the system shows them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,40 +29,38 @@ pub struct ProcessStart {
     pub environment: Vec<String>,
 }
 
+/// A process's executable held open while its identity and invocation are checked.
+pub(crate) struct ProcessImage {
+    /// The executable file whose identity is checked.
+    pub(crate) executable: File,
+    /// The system's reported executable path where the executable is opened by name.
+    pub(crate) path: Option<PathBuf>,
+}
+
 /// Reads the image identity, the verified invocation stem, and the first two arguments from a
 /// pinned process running one of the expected files. It reads no arguments of a different image.
-/// Returns `None` for an exited process or an invocation that does not match. A live matching
-/// image whose arguments are unavailable fails with `PermissionDenied`. Other read errors are
-/// returned.
+/// Returns `None` for an exited process or an invocation that does not match. Unavailable or
+/// inconsistent evidence about a live process fails with `PermissionDenied`. Other read errors
+/// are returned.
 pub fn read_verified_helper_arguments(
     process: &PinnedProcess,
     expected_images: &[EntryIdentity],
 ) -> io::Result<Option<(EntryIdentity, OsString, [Option<String>; 2])>> {
-    let Some(path) = read_program_path(process)? else {
+    let Some(image) = read_process_image(process)? else {
         return Ok(None);
     };
-    let executable = match File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound && process.record()?.is_none() => {
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
-    };
-    let identity = open_file_identity(&executable)?;
+    let identity = open_file_identity(&image.executable)?;
     if !expected_images.contains(&identity) {
         return Ok(None);
     }
     let Some(arguments) = read_process_arguments(process)? else {
-        if process.record()?.is_some() {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "the live helper's arguments are unavailable",
-            ));
-        }
+        return unavailable_if_live(process, "the helper's arguments are unavailable");
+    };
+    let Some(current) = read_process_image(process)? else {
         return Ok(None);
     };
-    if read_program_path(process)?.as_ref() != Some(&path) {
-        return Ok(None);
+    if open_file_identity(&current.executable)? != identity || current.path != image.path {
+        return unavailable_if_live(process, "the helper's image changed during inspection");
     }
     let mut arguments = arguments.into_iter();
     let Some(invocation) = arguments.next() else {
@@ -64,7 +70,11 @@ pub fn read_verified_helper_arguments(
         return Ok(None);
     };
     #[cfg(windows)]
-    if !matches_helper_image_alias(&path, stem) {
+    if !image
+        .path
+        .as_deref()
+        .is_some_and(|path| matches_helper_image_alias(path, stem))
+    {
         return Ok(None);
     }
     Ok(Some((
@@ -72,4 +82,39 @@ pub fn read_verified_helper_arguments(
         stem.to_owned(),
         std::array::from_fn(|_| arguments.next()),
     )))
+}
+
+fn read_process_image(process: &PinnedProcess) -> io::Result<Option<ProcessImage>> {
+    match open_process_image(process) {
+        Ok(Some(image)) => Ok(Some(image)),
+        Ok(None) => unavailable_if_live(process, "the process's image is unavailable"),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            unavailable_if_live(process, "the process's image is unavailable")
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_process_image(process: &PinnedProcess) -> io::Result<Option<ProcessImage>> {
+    let Some(path) = read_program_path(process)? else {
+        return Ok(None);
+    };
+    let executable = File::open(&path)?;
+    Ok(Some(ProcessImage {
+        executable,
+        path: Some(path),
+    }))
+}
+
+fn unavailable_if_live<T>(process: &PinnedProcess, message: &'static str) -> io::Result<Option<T>> {
+    if process_is_live(process)? {
+        return Err(io::Error::new(ErrorKind::PermissionDenied, message));
+    }
+    Ok(None)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn process_is_live(process: &PinnedProcess) -> io::Result<bool> {
+    Ok(!process.wait_for_exit(Duration::ZERO)?)
 }
