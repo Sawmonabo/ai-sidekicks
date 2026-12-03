@@ -454,14 +454,14 @@ async fn a_purge_keeps_rows_and_stop_intent_until_its_provider_steps_succeed() {
     store_session(&reader, session_id, SessionState::Active);
     append_event(&fixture.log, session_id, "Read").await;
     let run_id = mint_uuid_v7().to_string();
-    connection
+    reader
         .execute(
             "INSERT INTO runs (run_id, session_id, state, run_version)
              VALUES (?1, ?2, 'completed', 1)",
             params![run_id, session_id.text().as_str()],
         )
         .expect("the test writes the run");
-    connection
+    reader
         .execute(
             "INSERT INTO runtime_bindings
                (id, run_id, provider_name, contract_version, cli_version_raw, resume_handle,

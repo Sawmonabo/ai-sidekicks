@@ -263,11 +263,9 @@ pub(crate) mod tests {
     use axum::routing::post;
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use jwt_simple::prelude::{ECDSAP256PublicKeyLike as _, ES256PublicKey};
-    use p256::ecdsa::signature::Verifier as _;
+    use jwt_simple::prelude::ES256PublicKey;
     use reqwest::{Method, Url};
     use serde_json::{Value, json};
-    use sha2::Digest as _;
     use sidekicks_std::mutex_lock::lock;
 
     use super::{DpopKey, send_signed};

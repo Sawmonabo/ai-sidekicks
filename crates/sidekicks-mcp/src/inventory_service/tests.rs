@@ -14,7 +14,6 @@ use sidekicks_contracts::mcp::server::{
     McpApprovalMode, McpServerBindingRef, McpServerName, McpServerStatus, McpToolName,
 };
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
 use sidekicks_provider::driver::mcp_server::read::{

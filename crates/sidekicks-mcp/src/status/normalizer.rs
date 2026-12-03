@@ -229,7 +229,6 @@ pub(crate) fn read_under_sign_in_state(
 mod tests {
     use std::sync::Arc;
 
-    use futures::FutureExt as _;
     use sidekicks_contracts::free_form_string::FilesystemPath;
     use sidekicks_contracts::mcp::server::McpServerStatus::{self, Connected, Failed};
     use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};

@@ -1,5 +1,4 @@
 use serde_json::json;
-use sidekicks_provider::port::question::QuestionPort as _;
 use tokio::time::{Duration, timeout};
 
 use crate::client::tasks::McpToolCallEnd;

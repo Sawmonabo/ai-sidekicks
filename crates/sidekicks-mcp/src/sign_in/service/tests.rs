@@ -5,7 +5,6 @@ use reqwest::{Client, StatusCode, Url};
 use rstest::rstest;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_provider::captured_logs::CapturedLogs;
-use sidekicks_std::mutex_lock::lock;
 
 use super::{AddressedServer, ProviderAccounts, SignInServer, SignInTarget};
 use crate::errors::{McpRefusal, SignInLaunchError};
