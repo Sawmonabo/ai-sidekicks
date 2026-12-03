@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use sidekicks_platforms::RUNS_COMMAND_WRAPPER;
+use sidekicks_platforms::{WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN, wraps_relayed_command};
 use sidekicks_policy::shell_commands::PROVIDER_LINE_SHELLS;
 use sidekicks_workspace::git::process::environment::{
     GIT_TERMINAL_PROMPT_OFF, NO_PROMPT_ENVIRONMENT,
@@ -115,7 +115,9 @@ pub(super) fn wrap_start(params: &mut Map<String, Value>, wrapped: &WrappedStart
                 .collect()
         })
         .unwrap_or_default();
-    run_login_line_without_login(&mut words);
+    if WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN {
+        run_login_line_without_login(&mut words);
+    }
     let mut rewritten = vec![
         wrapped.wrapper_program.to_string_lossy().into_owned(),
         CONVERSATION_FLAG.to_owned(),
@@ -180,7 +182,7 @@ impl CodexExecRelay {
         let started = self.relayed_start(&read, &own_process_id);
         if let Some(Value::Object(params)) = message.get_mut("params") {
             let is_wrapped = match &started {
-                Some((command, false)) if RUNS_COMMAND_WRAPPER => {
+                Some((command, false)) if wraps_relayed_command(read.tty) => {
                     self.wrap_relayed_start(params, &executor, command).await
                 }
                 _ => false,
@@ -266,6 +268,7 @@ impl CodexExecRelay {
                 executor_process_id: read.process_id.clone(),
                 terminal_process_id: terminal_process_id(own_process_id).to_owned(),
                 accepts_input: read.tty || read.pipe_stdin,
+                has_terminal: read.tty,
                 service_start: self.current_service_start(),
             },
             thread.is_side_question,

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sidekicks_contracts::command::CommandId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
-use sidekicks_platforms::Spawner;
+use sidekicks_platforms::{Spawner, this_process};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream, Lines};
@@ -97,7 +97,7 @@ impl FakeExecutor {
 async fn initialized_executor() -> (Arc<CodexExecutor>, FakeExecutor) {
     let (input, sent) = tokio::io::duplex(1 << 16);
     let (output, read) = tokio::io::duplex(1 << 16);
-    let executor = CodexExecutor::over(read, input, Some(std::process::id()));
+    let executor = CodexExecutor::over(read, input, Some(this_process()));
     let mut fake = FakeExecutor {
         sent: BufReader::new(sent).lines(),
         output,
@@ -153,8 +153,12 @@ fn relay_reporting_to(
         input_waits: Arc::new(SystemInputWaitReader { spawner }),
         command_output,
         command_capture: Arc::new(PortRegistration::new("command capture")),
-        wrapper_program: folder.join("wrapper"),
-        askpass_program: folder.join("askpass"),
+        wrapper_program: std::env::current_exe().expect("the wrapper stand-in's path"),
+        askpass_program: {
+            let askpass = folder.join("askpass");
+            std::fs::write(&askpass, []).expect("a path for the unused askpass");
+            askpass
+        },
         tasks: TaskTracker::new(),
     });
     CodexExecRelay::new(dependencies, thread_sessions, Arc::new(|| {}))

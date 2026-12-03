@@ -44,7 +44,7 @@ pub fn pass_on_stop_signals(
     Err(unwrapped())
 }
 
-/// Changes nothing: Windows runs no command through the wrapper.
+/// Starts no process group; the native console uses its executor's job instead.
 pub fn start_in_own_group(_command: &mut Command) {}
 
 /// Runs no job. Always fails with `Unsupported`.
@@ -97,16 +97,6 @@ impl RawStandardInput {
     }
 }
 
-/// Signals no group. Always fails with `Unsupported`.
-pub fn signal_foreground_group(_pty: &Pty, _signal: TerminalSignal) -> io::Result<()> {
-    Err(unwrapped())
-}
-
-/// Ends no session. Always fails with `Unsupported`.
-pub fn end_terminal_session(_pty: &Pty) -> io::Result<()> {
-    Err(unwrapped())
-}
-
 /// Makes no second master. Always fails with `Unsupported`.
 pub fn blocking_terminal_master(_pty: &Pty) -> io::Result<File> {
     Err(unwrapped())
@@ -137,14 +127,9 @@ pub fn wait_for_exit(_pid: u32, _bound: Option<Duration>) -> io::Result<bool> {
     Err(unwrapped())
 }
 
-/// Waits for no command. Always fails with `Unsupported`.
-pub fn wait_for_terminal_command(_pty: &Pty) -> io::Result<ExitStatus> {
-    Err(unwrapped())
-}
-
 fn unwrapped() -> io::Error {
     io::Error::new(
         ErrorKind::Unsupported,
-        "Windows runs no command through the command wrapper",
+        "this command-wrapper operation requires POSIX",
     )
 }

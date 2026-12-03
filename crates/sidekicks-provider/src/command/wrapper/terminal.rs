@@ -12,9 +12,8 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::WindowSize;
 use sidekicks_platforms::{
-    Pty, RawStandardInput, TerminalOutputWatch, blocking_terminal_master, end_terminal_session,
-    pass_on_stop_signals, read_standard_input_window_size, read_terminal_master,
-    signal_foreground_group, start_inner_terminal, wait_for_exit, wait_for_terminal_command,
+    CommandPseudoterminal, RawStandardInput, TerminalOutputWatch, pass_on_stop_signals,
+    read_standard_input_window_size, wait_for_exit,
 };
 use sidekicks_std::mutex_lock::{lock, wait_timeout};
 use sidekicks_std::standard_error::write_error_line;
@@ -101,22 +100,20 @@ pub(super) fn run_in_terminal(
     }
     inner_arguments.push(WORDS_SEPARATOR.to_owned());
     inner_arguments.extend(words.iter().map(|word| word.to_string_lossy().into_owned()));
-    let terminal = match start_inner_terminal(&program, argument_zero, &inner_arguments, window) {
-        Ok(terminal) => terminal,
-        Err(error) => return exec_failed(&error),
-    };
-    let group = terminal.process_id;
+    let terminal =
+        match CommandPseudoterminal::start(&program, argument_zero, &inner_arguments, window) {
+            Ok(terminal) => Arc::new(terminal),
+            Err(error) => return exec_failed(&error),
+        };
+    let group = terminal.process_id();
     *lock(state) = CommandState::Running { group };
-    // The rest of `terminal`, its own handle on the program side among it, lives until the
-    // wrapper returns, so the master never reads as closed while the command runs.
-    let pty = Arc::new(terminal.pty);
-    let master = match blocking_terminal_master(&pty) {
+    let master = match terminal.open_master() {
         Ok(master) => master,
-        Err(error) => return abandon_terminal(&pty, &error),
+        Err(error) => return abandon_terminal(&terminal, &error),
     };
     let output_watch = match TerminalOutputWatch::new(&master) {
         Ok(output_watch) => Arc::new(output_watch),
-        Err(error) => return abandon_terminal(&pty, &error),
+        Err(error) => return abandon_terminal(&terminal, &error),
     };
     // Nothing returns before the input is left as it was, below.
     let raw_input = RawStandardInput::enter().unwrap_or_else(|error| {
@@ -133,9 +130,9 @@ pub(super) fn run_in_terminal(
     ));
     copy_input(&master);
     let output_ended = copy_output(master, Arc::clone(&output_watch), Arc::clone(&tail));
-    let (signaled, signaled_records) = (Arc::clone(&pty), Arc::clone(records));
+    let (signaled, signaled_records) = (Arc::clone(&terminal), Arc::clone(records));
     let started = pass_on_stop_signals(move |signal| {
-        if let Err(error) = signal_foreground_group(&signaled, signal) {
+        if let Err(error) = signaled.signal_foreground(signal) {
             note(
                 &signaled_records,
                 &format!("could not pass a signal on: {error}"),
@@ -148,12 +145,16 @@ pub(super) fn run_in_terminal(
         ));
     }
     if let Some(requests) = requests {
-        let (stopped, records, state) = (Arc::clone(&pty), Arc::clone(records), Arc::clone(state));
+        let (stopped, records, state) = (
+            Arc::clone(&terminal),
+            Arc::clone(records),
+            Arc::clone(state),
+        );
         follow_stops(requests, Arc::clone(&records), move || {
             // Held until `Stopped` is sent, so the wait's `Exited` comes after it.
             let state = lock(&state);
             if matches!(*state, CommandState::Running { .. }) {
-                end_terminal_session(&stopped)?;
+                stopped.stop()?;
                 send_record(&records, &PartyRecord::Stopped {});
             }
             Ok(())
@@ -161,8 +162,7 @@ pub(super) fn run_in_terminal(
     }
     if lock(records).is_some() {
         report_terminal(
-            Arc::clone(&pty),
-            terminal.device,
+            Arc::clone(&terminal),
             Arc::clone(records),
             Arc::clone(&tail),
         );
@@ -179,7 +179,7 @@ pub(super) fn run_in_terminal(
     }
     let mut state = lock(state);
     *state = CommandState::Reaped;
-    let status = exited.and_then(|_| wait_for_terminal_command(&pty));
+    let status = exited.and_then(|_| terminal.wait());
     // The output a command printed just before it exited is still on its way to the provider.
     // The cap passing, or a copier that never started, leaves nothing more to wait for.
     if let Ok(Err(error)) = output_ended.recv_timeout(OUTPUT_DRAIN_CAP) {
@@ -211,8 +211,8 @@ pub(super) fn run_in_terminal(
 
 /// Ends the session of a terminal whose command already started, which the wrapper cannot relay
 /// for `failure`, and answers that failure's exit.
-fn abandon_terminal(pty: &Pty, failure: &io::Error) -> ExitCode {
-    if let Err(error) = end_terminal_session(pty) {
+fn abandon_terminal(terminal: &CommandPseudoterminal, failure: &io::Error) -> ExitCode {
+    if let Err(error) = terminal.stop() {
         write_error_line(&format!(
             "sidekicks-command-wrapper could not end its command's terminal: {error}"
         ));
@@ -324,12 +324,7 @@ fn copy_output(
 /// Reports what the command's terminal master shows and the output's tail on a thread of its own,
 /// at the cheap checks' delays after the last output, each output re-arming them so nothing is
 /// read while output flows, and only when it changed since the last report.
-fn report_terminal(
-    pty: Arc<Pty>,
-    device: sidekicks_platforms::TerminalDevice,
-    records: SharedRecords,
-    tail: SharedTail,
-) {
+fn report_terminal(terminal: Arc<CommandPseudoterminal>, records: SharedRecords, tail: SharedTail) {
     let records_for_failure = Arc::clone(&records);
     let reported = thread::Builder::new()
         .name("command terminal".to_owned())
@@ -355,7 +350,7 @@ fn report_terminal(
                     String::from_utf8_lossy(&tail.bytes).into_owned()
                 };
                 checks_done += 1;
-                let master = match read_terminal_master(&pty, &peer_failure_noted) {
+                let master = match terminal.read_master(&peer_failure_noted) {
                     Ok(master) => master,
                     // The terminal's session ends with its leader's exit, which ends the reports.
                     Err(_ended) => return,
@@ -365,7 +360,7 @@ fn report_terminal(
                     send_record(
                         &records,
                         &PartyRecord::Terminal {
-                            device,
+                            device: terminal.device(),
                             master: report.0,
                             output_tail: report.1.clone(),
                         },
@@ -379,5 +374,71 @@ fn report_terminal(
             &records_for_failure,
             &format!("cannot report its terminal: {error}"),
         );
+    }
+}
+/// Runs a relayed command in the platform's own console, reporting its independent input wait.
+pub(super) fn run_in_console(
+    argument_zero: Option<&OsStr>,
+    words: &[OsString],
+    records: &SharedRecords,
+    requests: Option<PartyRequests>,
+) -> ExitCode {
+    // Until a real reading arrives, the input field must hide anything typed into it.
+    send_record(
+        records,
+        &PartyRecord::InputWait {
+            is_waiting: false,
+            should_mask_input: true,
+        },
+    );
+    let is_covered = if let Some(mut requests) = requests {
+        match super::wait_for_go(&mut requests, records) {
+            super::GoWait::Go { is_covered } => is_covered,
+            super::GoWait::Stopped => {
+                send_record(records, &PartyRecord::Stopped {});
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        false
+    };
+    let on_read = lock(records).is_some().then(|| {
+        let records = Arc::clone(records);
+        move |reading: io::Result<sidekicks_platforms::CommandConsoleInput>| match reading {
+            Ok(reading) => send_record(
+                &records,
+                &PartyRecord::InputWait {
+                    is_waiting: reading.is_waiting,
+                    should_mask_input: reading.should_mask_input,
+                },
+            ),
+            Err(error) => note(
+                &records,
+                &format!("could not read its console input: {error}"),
+            ),
+        }
+    });
+    let mut has_started = false;
+    let status = sidekicks_platforms::run_observed_command_console(
+        &super::word_command(None, words),
+        argument_zero,
+        || {
+            has_started = true;
+            send_record(records, &PartyRecord::Began { is_covered });
+        },
+        on_read,
+    );
+    match status {
+        Ok(status) => {
+            send_record(records, &super::exited_record(status));
+            super::end_as_command_ended(status)
+        }
+        Err(error) if !has_started => super::exec_failed(&error),
+        Err(error) => {
+            write_error_line(&format!(
+                "sidekicks-command-wrapper lost its console: {error}"
+            ));
+            ExitCode::FAILURE
+        }
     }
 }

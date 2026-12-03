@@ -17,6 +17,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_platforms::COMMAND_TERMINAL_END_OF_INPUT;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::command::channel::stop::{COMMAND_STOP_WAIT, StoppedCommandParties};
@@ -39,8 +40,8 @@ use crate::port::running_command_publisher::{
 /// How long one write waits for the executor's answer before it is sent again.
 const WRITE_WAIT: Duration = Duration::from_secs(5);
 
-/// The byte a terminal reads as the end of input.
-const END_OF_INPUT: &str = "\u{4}";
+/// The existing end-of-input act sent on a command's streamed input.
+const STREAM_END_OF_INPUT: &str = "\u{4}";
 
 // The executor's answer to a write.
 #[derive(Deserialize)]
@@ -101,7 +102,7 @@ impl CodexDriver {
                     )
                     .await
             }
-            None => (WrapperStop::NoWrapper, StoppedCommandParties::default()),
+            None => (WrapperStop::UseExecutor, StoppedCommandParties::default()),
         };
         // A command still running after its wrapper was asked is refused before Codex's terminate,
         // which would kill the wrapper while it ends its command's group.
@@ -169,7 +170,11 @@ impl CodexDriver {
         };
         let mut text = params.text.unwrap_or_default();
         if params.is_end_of_input {
-            text.push_str(END_OF_INPUT);
+            text.push_str(if command.has_terminal {
+                COMMAND_TERMINAL_END_OF_INPUT
+            } else {
+                STREAM_END_OF_INPUT
+            });
         }
         write_input(&executor, &command, &text, command_id).await
     }

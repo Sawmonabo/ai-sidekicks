@@ -176,7 +176,7 @@ pub use caller_process::unix_domain_listener_process;
 pub use caller_process::{ParentProcess, ResponsibleProcess};
 #[cfg(not(target_os = "linux"))]
 pub use child_command::leave_daemon_scope;
-pub use child_command::{ChildEnd, ChildExit, read_child_exit};
+pub use child_command::{ChildEnd, ChildExit, exit_code_from_status, read_child_exit};
 pub use child_tree::{
     ChildTree, ChildTreeOutput, ChildTreeOutputError, read_bounded_to_end,
     read_stderr_left_at_exit, start_child_tree,
@@ -205,7 +205,10 @@ pub use held_file::{create_held_file, is_held, remove_unless_held};
 pub use hidden_entry::is_hidden_entry;
 #[cfg(any(test, feature = "test-support"))]
 pub use input_wait::SELECT_READER_SCRIPT;
-pub use input_wait::{InputTerminal, InputWaitReading};
+pub use input_wait::{
+    CommandConsoleInput, FIRST_FULL_INPUT_WAIT_GAP, FULL_INPUT_WAIT_WINDOW,
+    FULL_INPUT_WAITS_PER_WINDOW, InputTerminal, InputWaitReading,
+};
 pub use keep_awake::{KeepAwakeHold, KeepAwakePurpose, KeepAwakeRefused};
 pub use lasting_child::{LastingChild, LastingCommand};
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
@@ -349,11 +352,13 @@ pub use posix::child_command::{
 pub use posix::clone_refusal::read_clone_refusal;
 #[cfg(unix)]
 pub use posix::command_wrapper::{
-    RawStandardInput, TerminalOutputWatch, blocking_terminal_master, end_as_child_ended,
-    end_by_stop_signal, end_terminal_session, exec_command, exec_with_secret, name_program,
-    pass_on_stop_signals, read_standard_input_window_size, run_foreground_job,
-    signal_command_group, signal_foreground_group, start_in_own_group, stop_signal_number,
-    take_inherited_secret, wait_for_terminal_command,
+    COMMAND_TERMINAL_END_OF_INPUT, CommandPseudoterminal, EXECUTOR_STOPS_RELAYED_COMMAND_TREE,
+    RUNS_COMMAND_CONSOLE, RawStandardInput, TerminalOutputWatch,
+    WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN, blocking_terminal_master, end_as_child_ended,
+    end_by_stop_signal, exec_command, exec_with_secret, name_program, pass_on_stop_signals,
+    read_standard_input_window_size, run_command_console_helper, run_foreground_job,
+    run_observed_command_console, signal_command_group, start_in_own_group, stop_signal_number,
+    take_inherited_secret, wraps_relayed_command,
 };
 /// Whether an agent's shell commands run under the command wrapper and its askpass here, so a
 /// driver sets the wrapper's prefix and askpass variables only where they run.
@@ -596,12 +601,17 @@ pub use windows::clone_refusal::{CloneVolumeReadFailure, read_clone_refusal};
 #[cfg(target_os = "windows")]
 pub use windows::command_argument_limit::read_command_argument_limit;
 #[cfg(target_os = "windows")]
+pub use windows::command_wait::{
+    COMMAND_TERMINAL_END_OF_INPUT, CommandPseudoterminal, EXECUTOR_STOPS_RELAYED_COMMAND_TREE,
+    RUNS_COMMAND_CONSOLE, WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN, run_command_console_helper,
+    run_observed_command_console, wraps_relayed_command,
+};
+#[cfg(target_os = "windows")]
 pub use windows::command_wrapper::{
     RawStandardInput, TerminalOutputWatch, blocking_terminal_master, end_as_child_ended,
-    end_by_stop_signal, end_terminal_session, exec_command, exec_with_secret, name_program,
-    pass_on_stop_signals, read_standard_input_window_size, run_foreground_job,
-    signal_command_group, signal_foreground_group, start_in_own_group, stop_signal_number,
-    take_inherited_secret, wait_for_exit, wait_for_terminal_command,
+    end_by_stop_signal, exec_command, exec_with_secret, name_program, pass_on_stop_signals,
+    read_standard_input_window_size, run_foreground_job, signal_command_group, start_in_own_group,
+    stop_signal_number, take_inherited_secret, wait_for_exit,
 };
 #[cfg(target_os = "windows")]
 pub use windows::ctrl_c::{CtrlCListener, ctrl_c, end_as_ctrl_c, wait_through_ctrl_c};

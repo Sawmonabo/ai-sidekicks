@@ -2,13 +2,15 @@
 //! secret across that start, passing its stop signals on and its child's end on as its own, and
 //! driving the terminal of its own it starts a command in from its standard input.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read as _};
 use std::num::NonZeroUsize;
 use std::os::fd::{AsRawFd as _, BorrowedFd};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus};
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::WindowSize;
@@ -20,13 +22,101 @@ use polling::{Event, Events, PollMode, Poller};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
+use crate::CommandConsoleInput;
 use crate::posix::ctrl_c::end_by_default_action;
 use crate::posix::process::group::{signal_group, signal_group_once};
 use crate::posix::secret_pipe::make_secret_pipe;
 use crate::posix::shell_start::take_controlling_terminal;
+use crate::posix::terminal::inner::start_inner_terminal;
 use crate::posix::terminal::posix_signal;
 use crate::posix::terminal::pty::Pty;
-use crate::terminal::TerminalSignal;
+use crate::posix::terminal::read_terminal_master;
+use crate::terminal::{InnerTerminal, TerminalDevice, TerminalMasterReading, TerminalSignal};
+
+/// Whether relayed commands use the native console runner. POSIX uses a pseudoterminal.
+pub const RUNS_COMMAND_CONSOLE: bool = false;
+
+/// Whether the executor's stop reaches a relayed wrapper's separate command session.
+pub const EXECUTOR_STOPS_RELAYED_COMMAND_TREE: bool = false;
+
+/// Whether the wrapper runs provider login-shell lines in an ordinary non-login shell instead.
+pub const WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN: bool = true;
+
+/// The terminal's explicit end-of-input control character.
+pub const COMMAND_TERMINAL_END_OF_INPUT: &str = "\u{4}";
+
+/// Whether the command wrapper supports a start with the given terminal setting.
+pub const fn wraps_relayed_command(_has_terminal: bool) -> bool {
+    true
+}
+
+/// The pseudoterminal controller shared by the wrapper's input, stop and observation threads.
+pub struct CommandPseudoterminal(InnerTerminal);
+
+impl CommandPseudoterminal {
+    /// Starts a command's wrapper in its own pseudoterminal with the given terminal size.
+    pub fn start(
+        program: &Path,
+        argument_zero: &OsStr,
+        arguments: &[String],
+        size: WindowSize,
+    ) -> io::Result<Self> {
+        start_inner_terminal(program, argument_zero, arguments, size).map(Self)
+    }
+
+    /// The process leading the terminal session.
+    pub fn process_id(&self) -> u32 {
+        self.0.process_id
+    }
+
+    /// The device for the command's program side of the pseudoterminal.
+    pub fn device(&self) -> TerminalDevice {
+        self.0.device
+    }
+
+    /// Opens the blocking input and output stream of the pseudoterminal.
+    pub fn open_master(&self) -> io::Result<File> {
+        blocking_terminal_master(&self.0.pty)
+    }
+
+    /// Passes a stop signal to the terminal's foreground group.
+    pub fn signal_foreground(&self, signal: TerminalSignal) -> io::Result<()> {
+        signal_foreground_group(&self.0.pty, signal)
+    }
+
+    /// Ends the whole terminal session.
+    pub fn stop(&self) -> io::Result<()> {
+        end_terminal_session(&self.0.pty)
+    }
+
+    /// Reaps the command and returns its wait status.
+    pub fn wait(&self) -> io::Result<ExitStatus> {
+        wait_for_terminal_command(&self.0.pty)
+    }
+
+    /// Reads the master's echo and whether command output or input is pending.
+    pub fn read_master(&self, peer_failure: &Once) -> io::Result<TerminalMasterReading> {
+        read_terminal_master(&self.0.pty, peer_failure)
+    }
+}
+
+/// A nested native console is unavailable on this system; fails with `Unsupported`.
+pub fn run_observed_command_console(
+    _command: &Command,
+    _argument_zero: Option<&OsStr>,
+    _on_started: impl FnOnce(),
+    _on_read: Option<impl FnMut(io::Result<CommandConsoleInput>) + Send + 'static>,
+) -> io::Result<ExitStatus> {
+    Err(io::Error::new(
+        ErrorKind::Unsupported,
+        "a nested console is unavailable",
+    ))
+}
+
+/// No command console helper runs on this system; always returns `None`.
+pub fn run_command_console_helper(_arguments: &[OsString]) -> Option<ExitCode> {
+    None
+}
 
 /// Replaces this process with the program `command` starts, which takes the signal actions a
 /// started program takes (`SIGPIPE` back at its default); returns only on failure, with the exec's
@@ -262,7 +352,7 @@ impl RawStandardInput {
 /// after a hangup or a terminate `SIGCONT` too, stopped or not, so a stopped job takes it. Fails
 /// with the system's error when the group cannot be read or a signal is refused; a group that has
 /// ended takes nothing and is no failure.
-pub fn signal_foreground_group(pty: &Pty, signal: TerminalSignal) -> io::Result<()> {
+fn signal_foreground_group(pty: &Pty, signal: TerminalSignal) -> io::Result<()> {
     let group = tcgetpgrp(pty.file()).map_err(io::Error::from)?;
     let group = u32::try_from(group.as_raw()).map_err(io::Error::other)?;
     if signal_group_once(group, posix_signal(signal))? {
@@ -274,7 +364,7 @@ pub fn signal_foreground_group(pty: &Pty, signal: TerminalSignal) -> io::Result<
 /// Kills every process of the session the terminal `pty` is the master of started, its foreground
 /// group and its leader's group, whatever signal they ignore. Fails with the system's error when
 /// the terminal's groups cannot be read or a kill is refused.
-pub fn end_terminal_session(pty: &Pty) -> io::Result<()> {
+fn end_terminal_session(pty: &Pty) -> io::Result<()> {
     let master = pty.file();
     let foreground = tcgetpgrp(master).map_err(io::Error::from)?;
     let session = tcgetsid(master).map_err(io::Error::from)?;
@@ -356,6 +446,6 @@ impl TerminalOutputWatch {
 
 /// Waits for the command `pty` started to exit, past a stop or a continue, reaps it and answers
 /// its status; the PTY's drop then sends it nothing. Blocks; fails with the system's error.
-pub fn wait_for_terminal_command(pty: &Pty) -> io::Result<ExitStatus> {
+fn wait_for_terminal_command(pty: &Pty) -> io::Result<ExitStatus> {
     pty.reap()
 }

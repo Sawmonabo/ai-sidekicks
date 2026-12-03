@@ -180,8 +180,11 @@ pub(crate) async fn bring_up_claude_process(
             request.turn_holds,
         )
         .await?;
-    if binds_command_channel && let Some(channel) = &legs.command_channel {
-        channel.follow(process.identity().process_id);
+    if binds_command_channel
+        && let Some(channel) = &legs.command_channel
+        && let Some(pinned) = process.pinned_process()
+    {
+        channel.follow(pinned);
     }
     match configure(&process, legs.subagent_policy.as_ref(), in_process_servers).await {
         Ok((initialize_response, settings_readback)) => Ok(ClaudeBroughtUp {

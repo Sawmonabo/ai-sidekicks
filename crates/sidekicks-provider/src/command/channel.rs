@@ -103,6 +103,13 @@ pub(crate) enum PartyRecord {
         /// The output's last bytes, read lossily, whose last line the waiting check reads.
         output_tail: String,
     },
+    /// An observation of the wrapper's console input and echo.
+    InputWait {
+        /// Whether a console reader is blocked on input.
+        is_waiting: bool,
+        /// Whether input should be masked.
+        should_mask_input: bool,
+    },
     /// The command exited with `exit_code`, or ended by signal number `signal`.
     Exited {
         /// Its exit code, absent for a signal's end.

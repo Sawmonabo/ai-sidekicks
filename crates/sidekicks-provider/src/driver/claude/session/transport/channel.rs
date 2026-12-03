@@ -5,6 +5,7 @@
 
 use futures::future::BoxFuture;
 use serde_json::value::RawValue;
+use sidekicks_platforms::PinnedProcess;
 
 use crate::driver::claude::session::errors::ClaudeSessionError;
 use crate::driver::claude::session::transport::control::ClaudeControlRequest;
@@ -16,6 +17,11 @@ use crate::driver::claude::session::transport::user_message::{
 /// One live Claude Code process, past its `initialize` exchange, as a session writes to it.
 #[cfg_attr(test, mockall::automock)]
 pub(crate) trait ClaudeProcessChannel: Send + Sync {
+    /// The process held for the command channel, where a live child owns one.
+    fn pinned_process(&self) -> Option<PinnedProcess> {
+        None
+    }
+
     /// Sends one control request and settles on its answer. A request that passes its deadline,
     /// or whose caller stops waiting, is also withdrawn with `control_cancel_request`, queued on
     /// the input writer without waiting. Fails with `Unavailable` when the process had already

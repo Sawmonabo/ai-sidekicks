@@ -21,7 +21,9 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeSignedInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_platforms::{FileAppendWatch, FolderArrivalWatch, InputTerminal};
+use sidekicks_platforms::{
+    FileAppendWatch, FolderArrivalWatch, InputTerminal, exit_code_from_status,
+};
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::utf8_stream::Utf8StreamDecoder;
 use sidekicks_workspace::askpass_prompt::is_masked_prompt;
@@ -32,7 +34,7 @@ use crate::command::channel::{
     CommandChannel, DaemonRequest, PartyId, PartyRecord, ReceivedRecord,
 };
 use crate::command::running_set::{PromptAnswer, RunningCommandSets, WrapperCommand};
-use crate::command::waiting_checks::{InputWaitReader, WaitingChecks};
+use crate::command::waiting_checks::{InputWaitReader, WaitingChecks, WaitingState};
 use crate::port::command_capture::{
     CommandCapture, CommandWindowEnd, CommandWindowOpenError, CommandWindowStart,
 };
@@ -259,9 +261,24 @@ impl RecordFollower {
                 }
                 checks.terminal_read(InputTerminal { device, master }, output_tail);
             }
+            PartyRecord::InputWait {
+                is_waiting,
+                should_mask_input,
+            } => {
+                if self.wrappers.contains_key(&party) {
+                    self.set.waiting_read(
+                        session_id,
+                        party,
+                        WaitingState {
+                            is_waiting,
+                            is_echo_off: should_mask_input,
+                        },
+                    );
+                }
+            }
             PartyRecord::Exited { exit_code, signal } => {
                 let row_exit_code: Option<ExitCode> =
-                    exit_code.and_then(|code| SafeSignedInt::new(i64::from(code)));
+                    exit_code.and_then(|code| SafeSignedInt::new(exit_code_from_status(code)));
                 self.set.wrapper_exited(session_id, party, row_exit_code);
                 // A wrapper ended before it began, killed while it waited for its `go`, ran
                 // nothing, and its release closes its window unrun.

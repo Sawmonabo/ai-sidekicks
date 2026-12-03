@@ -793,8 +793,10 @@ impl ClaudeSessionEstablishment {
     ) {
         let session_id = live.session_id;
         // A fork's bring-up left the channel on its predecessor's process until now.
-        if let Some(channel) = &live.spawn_bound_legs.command_channel {
-            channel.follow(live.process_identity.process_id);
+        if let Some(channel) = &live.spawn_bound_legs.command_channel
+            && let Some(pinned) = live.channel.pinned_process()
+        {
+            channel.follow(pinned);
         }
         self.task_services.idle_sleep.note_awake(session_id);
         self.inspector_reads.keep_spawn(
