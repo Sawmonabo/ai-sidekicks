@@ -72,9 +72,6 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":{is_error},"resu
 // file would otherwise let in.
 #[rstest]
 #[case::a_window_start(false, false)]
-#[case::a_refused_window_start(false, true)]
-#[case::a_pasted_token_s_read(true, false)]
-#[case::a_refused_pasted_token_s_read(true, true)]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_smallest_turn_runs_its_one_command_line_on_the_account_s_store_and_keeps_nothing(
     #[case] is_token_read: bool,

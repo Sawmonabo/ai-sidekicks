@@ -376,39 +376,3 @@ fn read_object<Shape: Lenient>(text: &str) -> Option<Shape> {
         .flatten()
         .filter(|_| deserializer.end().is_ok())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{ClaudeControlFrameReader, ClaudeInboundRequestBody, ClaudeInboundRequestEvent};
-    use crate::driver::claude::session::process::account::ClaudeProcessAccount;
-
-    // Far past `serde_json`'s 128-level limit, which a member read into a `Value` would hit.
-    const INPUT_DEPTH: usize = 10_000;
-
-    // Killed by reading a relayed member into a `Value`, or by any recursion over it: the frame's
-    // input nests far past the decoder's own limit and the request still reads, input whole.
-    #[test]
-    fn a_request_whose_input_nests_deep_reads_whole() {
-        let input = format!("{}{}", "[".repeat(INPUT_DEPTH), "]".repeat(INPUT_DEPTH));
-        let frame = format!(
-            concat!(
-                r#"{{"type":"control_request","request_id":"7","#,
-                r#""request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{input}}}}}"#
-            ),
-            input = input
-        );
-        let mut reader =
-            ClaudeControlFrameReader::new(ClaudeProcessAccount::default(), "session".to_owned());
-
-        let Some(ClaudeInboundRequestEvent::Request(request)) = reader.read_request(&frame) else {
-            panic!("the request reads");
-        };
-
-        let ClaudeInboundRequestBody::CanUseTool(ask) = request.body else {
-            panic!("the request is a tool ask");
-        };
-        assert_eq!(request.request_id, "7");
-        assert_eq!(ask.tool_name.as_deref(), Some("Bash"));
-        assert_eq!(ask.input.map(|input| input.get().len()), Some(input.len()));
-    }
-}

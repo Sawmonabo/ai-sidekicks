@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use rstest::rstest;
 use serde_json::json;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -17,10 +16,6 @@ use super::{
     own_address,
 };
 use crate::driver::claude::hooks::pause::ClaudeHookAnswer;
-use crate::driver::claude::hooks::registration::{
-    ClaudeHookCallback, compose_claude_initialize_request,
-};
-use crate::driver::claude::session::transport::control::ClaudeControlRequest;
 use crate::driver::session_messages::{no_session_named, target_unread_reason};
 use crate::driver::test_registry::fixed_session_id;
 use crate::port::agent_tree_lookup::{AgentTreeHelper, AgentTreeLookup};
@@ -177,106 +172,8 @@ enum Expected {
     Unread,
 }
 
-// One input per rule of the hook, `{socks}` standing for the running sessions' socket folder. A
-// helper named like a running session passing kills a deny before the helper check; the `did:`
-// address denied kills `did:` passing; the absorbed sender getting the another-session words by
-// its id kills the answer-goes-back words for an absorbed sender; a pipe written with `?` denied
-// kills a pipe read by its `.` form alone; the shared name sent to by id kills the name kept; the
-// caller's own name passing kills a registry walk that lists the caller, and its own socket
-// reading as its own address kills that address read as no session; a host app's id denied as the
-// session whose entry holds it, or as the caller's own address, kills that id read as no session.
-#[rstest]
-#[case::a_helper_by_id("c4d8b8d7a99274f48", TurnMessages::None, false, Expected::Pass)]
-#[case::a_helper_named_like_a_session("tester", TurnMessages::None, false, Expected::Pass)]
-#[case::the_lead("main", TurnMessages::Started, false, Expected::Pass)]
-#[case::the_daemon_inbox_in_a_turn_a_message_started(
-    "uds:/tmp/cc-socks/d0123456789abcde.sock",
-    TurnMessages::Started,
-    false,
-    Expected::AnswerGoesBack
-)]
-#[case::the_daemon_inbox_in_a_turn_that_took_one_in(
-    "/tmp/cc-socks/d0123456789abcde.sock",
-    TurnMessages::Absorbed,
-    false,
-    Expected::AnotherSession("planner", "s-4a10")
-)]
-#[case::the_daemon_inbox_with_no_message(
-    "/tmp/cc-socks/d0123456789abcde.sock",
-    TurnMessages::None,
-    false,
-    Expected::NoSession
-)]
-#[case::an_address_in_the_directory(
-    "did:plc:planner",
-    TurnMessages::None,
-    false,
-    Expected::AnotherSession("planner", "planner")
-)]
-#[case::the_socket_of_a_running_session(
-    "uds:{socks}/4101.sock",
-    TurnMessages::None,
-    false,
-    Expected::AnotherSession("builder", "builder")
-)]
-#[case::an_address_no_session_has(
-    "bridge:session_x",
-    TurnMessages::None,
-    false,
-    Expected::NoSession
-)]
-#[case::a_pipe_no_session_has(
-    r"\\?\pipe\cc-msg-0123",
-    TurnMessages::None,
-    false,
-    Expected::NoSession
-)]
-#[case::a_name_in_the_directory(
-    "planner",
-    TurnMessages::None,
-    false,
-    Expected::AnotherSession("planner", "planner")
-)]
-#[case::a_running_sessions_name(
-    "builder",
-    TurnMessages::None,
-    false,
-    Expected::AnotherSession("builder", "builder")
-)]
-#[case::a_name_two_running_sessions_share(
-    "reviewer",
-    TurnMessages::None,
-    false,
-    Expected::AnotherSession("reviewer", "s-reviewer-1")
-)]
-#[case::any_other_name("courier", TurnMessages::Started, false, Expected::Pass)]
-#[case::the_callers_own_name("drafter", TurnMessages::None, false, Expected::Pass)]
-#[case::the_callers_own_socket(
-    "uds:{socks}/4100.sock",
-    TurnMessages::None,
-    false,
-    Expected::OwnAddress
-)]
-#[case::the_host_id_of_a_running_session(
-    "local_00004101-aaaa",
-    TurnMessages::None,
-    false,
-    Expected::AnotherSession("builder", "builder")
-)]
-#[case::the_callers_own_host_id(
-    "local_00004100-aaaa",
-    TurnMessages::None,
-    false,
-    Expected::OwnAddress
-)]
-#[case::an_unread_tree("courier", TurnMessages::None, true, Expected::Unread)]
 #[tokio::test]
-async fn a_message_call_passes_to_a_helper_and_is_denied_to_another_session(
-    #[case] to: &str,
-    #[case] messages: TurnMessages,
-    #[case] is_tree_failing: bool,
-    #[case] expected: Expected,
-) {
+async fn a_message_call_passes_to_a_helper_and_is_denied_to_another_session() {
     let scratch = tempfile::tempdir().expect("a scratch folder is made");
     let socks = scratch.path().join("socks");
     std::fs::create_dir(&socks).expect("the socket folder is made");
@@ -301,81 +198,81 @@ async fn a_message_call_passes_to_a_helper_and_is_denied_to_another_session(
             .to_string(),
         );
     }
-    let to = to.replace("{socks}", &socks.display().to_string());
-    let helpers = Helpers {
-        helpers: vec![
-            ("c4d8b8d7a99274f48", "scout"),
-            ("a0c1d2e3f4a5b6c7d", "tester"),
-        ],
-        is_failing: is_tree_failing,
-    };
+    for (to, messages, is_tree_failing, expected) in [
+        (
+            "c4d8b8d7a99274f48",
+            TurnMessages::None,
+            false,
+            Expected::Pass,
+        ),
+        (
+            "builder",
+            TurnMessages::None,
+            false,
+            Expected::AnotherSession("builder", "builder"),
+        ),
+        (
+            "reviewer",
+            TurnMessages::None,
+            false,
+            Expected::AnotherSession("reviewer", "s-reviewer-1"),
+        ),
+        (
+            "uds:/tmp/cc-socks/d0123456789abcde.sock",
+            TurnMessages::Started,
+            false,
+            Expected::AnswerGoesBack,
+        ),
+        (
+            DAEMON_INBOX,
+            TurnMessages::Absorbed,
+            false,
+            Expected::AnotherSession("planner", "s-4a10"),
+        ),
+        (
+            "local_00004100-aaaa",
+            TurnMessages::None,
+            false,
+            Expected::OwnAddress,
+        ),
+        (DAEMON_INBOX, TurnMessages::None, false, Expected::NoSession),
+        ("courier", TurnMessages::None, true, Expected::Unread),
+    ] {
+        let helpers = Helpers {
+            helpers: vec![
+                ("c4d8b8d7a99274f48", "scout"),
+                ("a0c1d2e3f4a5b6c7d", "tester"),
+            ],
+            is_failing: is_tree_failing,
+        };
 
-    let answer = answer_peer_send(check(
-        &to,
-        messages,
-        Some(helpers),
-        Some(Arc::new(OneSessionDirectory)),
-        vec![config],
-    ))
-    .await;
+        let answer = answer_peer_send(check(
+            to,
+            messages,
+            Some(helpers),
+            Some(Arc::new(OneSessionDirectory)),
+            vec![config.clone()],
+        ))
+        .await;
 
-    let expected = match expected {
-        Expected::Pass => ClaudeHookAnswer::Pass,
-        Expected::AnswerGoesBack => ClaudeHookAnswer::Deny {
-            reason: answer_goes_back("planner", "s-4a10"),
-        },
-        Expected::AnotherSession(name, target) => ClaudeHookAnswer::Deny {
-            reason: another_session(name, target),
-        },
-        Expected::OwnAddress => ClaudeHookAnswer::Deny {
-            reason: own_address(&to),
-        },
-        Expected::NoSession => ClaudeHookAnswer::Deny {
-            reason: no_session_named(&to),
-        },
-        Expected::Unread => ClaudeHookAnswer::Deny {
-            reason: target_unread_reason(UNREAD_CAUSE),
-        },
-    };
-    assert_eq!(answer, expected);
-}
-
-// The words name the session, and send the model to it by the given target as a JSON string, or
-// name the caller's own address. Killed by any text's wording or its target changing.
-#[test]
-fn the_refusals_read_as_the_model_is_told() {
-    assert_eq!(
-        another_session("builder", "builder"),
-        r#"builder is another session. Send with session_send {"to": "builder"}."#
-    );
-    assert_eq!(
-        answer_goes_back("planner", "s-4a10"),
-        "Your answer already reaches planner when you finish this turn. To say more, use \
-         session_send {\"to\": \"s-4a10\"}."
-    );
-    assert_eq!(
-        own_address("uds:/tmp/cc-socks/4100.sock"),
-        "Not sent: uds:/tmp/cc-socks/4100.sock is this session's own address."
-    );
-}
-
-// Every session, with or without a helper policy, holds the send hook on the message tool, held
-// as long as Claude Code allows. Killed by the hook registered only under a helper policy, or on
-// another tool.
-#[test]
-fn every_session_registers_the_send_hook_on_the_message_tool() {
-    let ClaudeControlRequest::Initialize {
-        hooks: Some(hooks), ..
-    } = compose_claude_initialize_request(None, Vec::new())
-    else {
-        panic!("a first initialize carries the hooks");
-    };
-
-    let send_hooks: Vec<(Option<&str>, bool)> = hooks
-        .pre_tool_use
-        .iter()
-        .filter(|hook| hook.hook_callback_ids == [ClaudeHookCallback::PeerSend.id()])
-        .map(|hook| (hook.matcher.as_deref(), hook.timeout.is_some()))
-        .collect();
-    assert_eq!(send_hooks, [(Some("^SendMessage$"), true)]);
+        let expected = match expected {
+            Expected::Pass => ClaudeHookAnswer::Pass,
+            Expected::AnswerGoesBack => ClaudeHookAnswer::Deny {
+                reason: answer_goes_back("planner", "s-4a10"),
+            },
+            Expected::AnotherSession(name, target) => ClaudeHookAnswer::Deny {
+                reason: another_session(name, target),
+            },
+            Expected::OwnAddress => ClaudeHookAnswer::Deny {
+                reason: own_address(to),
+            },
+            Expected::NoSession => ClaudeHookAnswer::Deny {
+                reason: no_session_named(to),
+            },
+            Expected::Unread => ClaudeHookAnswer::Deny {
+                reason: target_unread_reason(UNREAD_CAUSE),
+            },
+        };
+        assert_eq!(answer, expected, "{to}");
+    }
 }

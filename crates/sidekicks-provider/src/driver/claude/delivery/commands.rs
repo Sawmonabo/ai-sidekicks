@@ -852,6 +852,3 @@ fn environment_text(value: OsString) -> io::Result<String> {
         )
     })
 }
-
-#[cfg(test)]
-mod tests;

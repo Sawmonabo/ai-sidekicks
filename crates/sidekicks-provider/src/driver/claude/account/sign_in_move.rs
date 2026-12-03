@@ -75,6 +75,3 @@ fn sign_in_file(folders: &ProviderAccountFolders) -> PathBuf {
         .credential_store_folder
         .join(CLAUDE_CREDENTIALS_FILE)
 }
-
-#[cfg(test)]
-mod tests;

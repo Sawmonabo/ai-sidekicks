@@ -310,6 +310,4 @@ pub(super) fn filesystem_path(file: &Path) -> Result<FilesystemPath, ClaudeRules
 }
 
 #[cfg(test)]
-pub(super) mod test_tree;
-#[cfg(test)]
 mod tests;

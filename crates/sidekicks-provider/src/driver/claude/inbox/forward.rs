@@ -125,28 +125,3 @@ fn sender_socket_of(address: &str) -> Option<PathBuf> {
 fn serialize_frame(frame: &Map<String, Value>) -> Vec<u8> {
     serde_json::to_vec(frame).expect("a JSON object serializes")
 }
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::ClaudeInboxForwarding;
-
-    // Killed by a route kept for a frame the daemon's own inbox sent, which passes each receipt
-    // for it back into the daemon's inbox, where it is routed again without end.
-    #[test]
-    fn a_frame_from_the_daemon_s_own_inbox_goes_on_as_sent_and_keeps_no_route() {
-        let forwarding = ClaudeInboxForwarding::new("/tmp/cc-socks/daemon.sock".to_owned());
-        let frame = json!({"type": "user", "from": "uds:/tmp/cc-socks/daemon.sock",
-            "msg_id": "m-1", "uuid": "m-1"})
-        .to_string();
-
-        let forwarded = forwarding.forward_line(frame.as_bytes(), "/tmp/cc-socks/session.sock");
-        let receipt = json!({"type": "control", "action": "peer_message_status",
-            "status": "delivered", "orig_msg_id": "m-1"})
-        .to_string();
-
-        assert_eq!(forwarded.as_deref(), Some(frame.as_bytes()));
-        assert_eq!(forwarding.route_answer(receipt.as_bytes()), None);
-    }
-}

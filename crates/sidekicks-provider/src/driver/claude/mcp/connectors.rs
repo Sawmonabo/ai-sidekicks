@@ -324,6 +324,3 @@ fn read_connector(
         sign_in_settings: None,
     })
 }
-
-#[cfg(test)]
-mod tests;

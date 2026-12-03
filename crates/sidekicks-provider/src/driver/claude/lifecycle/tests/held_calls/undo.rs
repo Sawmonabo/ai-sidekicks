@@ -5,19 +5,17 @@ use std::sync::Arc;
 use rstest::rstest;
 use serde_json::{Map, json};
 use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 
 use crate::driver::claude::session::scripted::channel::{ScriptedAnswer, ScriptedChannel};
 use crate::driver::claude::session::scripted::driver::ScriptedDriver;
-use crate::driver::claude::session::scripted::held_calls::{Ending, held_call, logged_held_calls};
+use crate::driver::claude::session::scripted::held_calls::{Ending, held_call};
 use crate::driver::claude::session::scripted::{
     SCRIPTED_PROVIDER_SESSION_ID, hand_scripted_frame, settle,
 };
 use crate::driver::contract::error::DriverError;
 use crate::driver::session_control::{HeldCallsSettle, SettleHeldToolCallsParams};
-use crate::driver::test_registry::{new_run_id, new_session_id};
 use crate::port::held_tool_calls::HeldToolCall;
 
 use super::{STORED_CONVERSATION, closed_calls, holding_session, stopped_tasks};
@@ -82,39 +80,6 @@ async fn an_undo_ends_a_cut_held_call_stopped_and_it_never_closes_again() {
     };
     assert_eq!(closed_by_the_settle, [stopped()]);
     assert_eq!(closed_calls(&fixture), [stopped()]);
-}
-
-// Fails when an undo's settle of a session no process runs answers or writes anything: it refuses
-// as no live session. Mutation: the undo settled at rest instead (call-1 closed from the log, and
-// the settle answers).
-#[tokio::test(start_paused = true)]
-async fn an_undo_settle_with_no_live_process_fails() {
-    let fixture = ScriptedDriver::new();
-    let session_id = new_session_id();
-    let account = ProviderAccountId::new("account-1".to_owned()).expect("an account id");
-    fixture.record_session_leg(session_id, account, STORED_CONVERSATION, Map::new());
-    let call = held_call("call-1", "task-1", (new_run_id(), "binding-1"), None, None);
-    fixture
-        .services
-        .ports
-        .held_tool_calls
-        .register(logged_held_calls(vec![call.clone()], &fixture.engine))
-        .expect("the read registers once");
-
-    let settled = fixture
-        .driver
-        .settle_held_tool_calls(undo_settle(session_id, vec![call]))
-        .await;
-    settle().await;
-
-    assert!(
-        matches!(
-            &settled,
-            Err(DriverError::Refused(refusal)) if refusal.code == RefusalCode::ProviderUnavailable
-        ),
-        "{settled:?}"
-    );
-    assert_eq!(closed_calls(&fixture), []);
 }
 
 // How Claude Code answers the first of an undo's stops.

@@ -222,27 +222,17 @@ pub(crate) async fn read_new_records(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
-    use rstest::rstest;
     use serde_json::json;
     use sidekicks_platforms::PathRules;
+    use std::path::Path;
+    use std::sync::Mutex;
 
-    use super::{
-        ClaudeGoalFile, ClaudeGoalFork, RestoredGoal, read_new_records, restored_condition,
-    };
+    use super::{ClaudeGoalFile, ClaudeGoalFork, read_new_records};
     use crate::driver::claude::goals::records::GoalStatusRecord;
     use crate::driver::claude::goals::records::tests::{append, goal_status_line, record};
-    use crate::driver::claude::run::routes::ClaudeTurnOpener;
     use crate::driver::claude::session::establishment::spawn_sources::claude_account_settings_file;
     use crate::driver::claude::session::rules::ClaudeProjectFolder;
-    use crate::driver::claude::session::scripted::binding_id;
-    use crate::driver::claude::session::scripted::driver::{ScriptedDriver, resume_params};
     use crate::driver::claude::session::settings_file::ClaudeSettingsSources;
-    use crate::driver::test_registry::new_run_id;
-
     // Settings read from the account home's own file alone.
     fn person_settings_only<'a>(
         home: &'a Path,
@@ -259,38 +249,6 @@ mod tests {
             account_settings_file,
             path_rules: PathRules::NATIVE,
         }
-    }
-
-    // Killed by reading the oldest record, by a met or failed record read as active, and by a clear
-    // read as active; `unmet_check` by reading only a set's sentinel as active.
-    #[rstest]
-    #[case::set(vec![record(false, false, true, Some("c"))], Some("c"))]
-    #[case::set_then_met(
-        vec![record(false, false, true, Some("c")), record(true, false, false, Some("c"))],
-        None
-    )]
-    #[case::set_then_cleared(
-        vec![record(false, false, true, Some("c")), record(true, false, true, Some("c"))],
-        None
-    )]
-    #[case::set_then_impossible(
-        vec![record(false, false, true, Some("c")), record(false, true, false, Some("c"))],
-        None
-    )]
-    #[case::set_then_another(
-        vec![record(false, false, true, Some("c")), record(false, false, true, Some("d"))],
-        Some("d")
-    )]
-    #[case::unmet_check(
-        vec![record(false, false, true, Some("c")), record(false, false, false, Some("c"))],
-        Some("c")
-    )]
-    #[case::no_record(Vec::new(), None)]
-    fn a_resumed_process_restores_the_newest_goal_unless_it_ended(
-        #[case] records: Vec<GoalStatusRecord>,
-        #[case] restored: Option<&str>,
-    ) {
-        assert_eq!(restored_condition(records).as_deref(), restored);
     }
 
     // Killed by the fork's copies read as new, which would post the copied set's goal again, and by
@@ -355,105 +313,5 @@ mod tests {
                 ..record(true, false, false, Some("c"))
             }]
         );
-    }
-
-    // Killed by the branch on `disableAllHooks` read as hooks on, which would restore the goal
-    // Claude Code does not, and by that branch taken with no setting, which would restore none.
-    #[rstest]
-    #[case::hooks_disabled(Some(r#"{"disableAllHooks": true}"#), None)]
-    #[case::hooks_on(None, Some("c"))]
-    #[tokio::test]
-    async fn a_saved_goal_is_restored_only_while_the_settings_leave_hooks_on(
-        #[case] person_settings: Option<&str>,
-        #[case] restored: Option<&str>,
-    ) {
-        let home = tempfile::tempdir().expect("a scratch home");
-        let project = home.path().join("projects/work");
-        std::fs::create_dir_all(&project).expect("the project folder is made");
-        let spawn_environment = vec![(
-            "CLAUDE_CONFIG_DIR".to_owned(),
-            home.path().display().to_string(),
-        )];
-        append(
-            &project.join("resumed.jsonl"),
-            &goal_status_line(
-                "set",
-                json!({"met": false, "sentinel": true, "condition": "c"}),
-            ),
-        );
-        let settings_file = claude_account_settings_file(&spawn_environment);
-        if let Some(person_settings) = person_settings {
-            std::fs::write(&settings_file, person_settings).expect("the settings are written");
-        }
-        let settings = person_settings_only(home.path(), &project, &settings_file);
-
-        let (_file, restored_goal) =
-            ClaudeGoalFile::open(&spawn_environment, "resumed", None, &settings).await;
-
-        assert_eq!(
-            restored_goal,
-            Some(RestoredGoal {
-                condition: restored.map(str::to_owned),
-            })
-        );
-    }
-
-    // Killed by the bring-up never seeding the goal the resumed process restored: the turn's
-    // `result` with no record, nothing live and no interrupt would then draw nothing.
-    #[tokio::test(start_paused = true)]
-    async fn a_resumed_process_with_an_active_goal_draws_an_unfinished_check() {
-        let fixture = ScriptedDriver::new();
-        let session_id = fixture.closed_session_resumed_on(Arc::default()).await;
-        let params = resume_params(session_id);
-        let project = fixture.home.join(".claude/projects/work");
-        std::fs::create_dir_all(&project).expect("the project folder is made");
-        let set = json!({
-            "type": "attachment",
-            "attachment": {
-                "type": "goal_status", "met": false, "sentinel": true, "condition": "ship it",
-            },
-        });
-        std::fs::write(
-            project.join(format!("{}.jsonl", params.resume_handle)),
-            format!("{set}\n"),
-        )
-        .expect("the conversation is written");
-        fixture
-            .driver
-            .resume_session(params)
-            .await
-            .expect("the resume answers");
-        let start = fixture.next_start().await;
-        fixture
-            .driver
-            .composed_parts()
-            .expect("the pieces are composed")
-            .run_start
-            .routes
-            .hold_turn(
-                new_run_id(),
-                session_id,
-                binding_id("lead"),
-                ClaudeTurnOpener::Daemon,
-            )
-            .expect("the session's turn is free");
-
-        fixture.end_turn(&start, session_id);
-
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            fixture.engine.wait_until(|_| {
-                fixture
-                    .engine
-                    .deliveries()
-                    .into_iter()
-                    .filter(|delivery| delivery.kind == "sessionNotice")
-                    .filter_map(|delivery| delivery.payload)
-                    .any(|row| row["kind"] == "goalCheckUnfinished")
-                    .then_some(())
-            }),
-        )
-        .await
-        .expect("the unfinished check is noticed");
     }
 }

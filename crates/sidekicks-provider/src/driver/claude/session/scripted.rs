@@ -11,7 +11,7 @@ pub(crate) mod starts;
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -30,7 +30,7 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_workspace::git::process::test_git_runner;
 use sidekicks_workspace::git::worktree::staged_changes::StagedChangesWorktrees;
 use tempfile::TempDir;
-use tokio::sync::{Notify, SetOnce, watch};
+use tokio::sync::{Notify, SetOnce};
 use tokio_util::sync::CancellationToken;
 
 use self::channel::ScriptedChannel;
@@ -40,7 +40,6 @@ use self::daemon_services::{
 use self::driver::{ScriptedDriver, create_params};
 use self::starts::SCRIPTED_BUILD_VERSION;
 use crate::background_work::BackgroundWorkForms;
-use crate::bounded_poll::poll_until;
 use crate::command::running_set::RunningCommandSets;
 use crate::driver::claude::delivery::requests::ClaudeInboundRequests;
 use crate::driver::claude::delivery::stream::ClaudeSessionStream;
@@ -53,14 +52,11 @@ use crate::driver::claude::run::start::ClaudeRunStart;
 use crate::driver::claude::session::answered_commands::{
     ClaudeAttachedAdvisor, unreadable_claude_command_choices,
 };
-use crate::driver::claude::session::control_requests::ClaudeControlRequests;
 use crate::driver::claude::session::frame_observation::ClaudeStreamFrameRead;
 use crate::driver::claude::session::permission_level::claude_permission_mode_for;
 use crate::driver::claude::session::permission_mode::ClaudePermissionModeRecord;
 use crate::driver::claude::session::process::account::ClaudeProcessAccount;
-use crate::driver::claude::session::process::{
-    ClaudeOutputReader, ClaudeProcessListener, ClaudeStreamFrame,
-};
+use crate::driver::claude::session::process::{ClaudeProcessListener, ClaudeStreamFrame};
 use crate::driver::claude::session::state::{
     ClaudeLiveSettings, ClaudeRequestedSpawn, ClaudeSpawnBinding, LiveClaudeSession,
 };
@@ -243,12 +239,6 @@ impl ScriptedSession {
         Self::create(params, None).await
     }
 
-    /// A live session as [`Self::new`] makes it whose commands are rows of `sets`, so its process
-    /// opens a command channel where the system runs the command wrapper.
-    pub(crate) async fn with_running_commands(sets: Arc<RunningCommandSets>) -> Self {
-        Self::create(create_params, Some(sets)).await
-    }
-
     // A live session created with the params `params` builds, its commands reaching `sets` where
     // given.
     async fn create(
@@ -346,42 +336,9 @@ impl ScriptedSession {
             .split_off(self.start_requests)
     }
 
-    /// Waits until the start's first settings reading has posted its `settingsLoaded` notice, which
-    /// a session's first start since the daemon began always posts, so a test reads what comes
-    /// after the start apart from it.
-    pub(crate) async fn wait_for_start_settings_reading(&self) {
-        poll_until(
-            || self.engine.deliveries(),
-            |deliveries| {
-                deliveries.iter().any(|delivery| {
-                    delivery.session_id == Some(self.session_id)
-                        && delivery
-                            .payload
-                            .as_ref()
-                            .is_some_and(|payload| payload["kind"] == "settingsLoaded")
-                })
-            },
-        )
-        .await;
-    }
-
     /// Hands the reader's next stream frame over, as the process wrote it.
     pub(crate) fn frame(&self, frame: &Value) {
         hand_scripted_frame(&*self.listener, &self.start.routes, self.session_id, frame);
-    }
-
-    /// A reader of the session's process output, handing each line's frame to the session as the
-    /// process's own reader does; no control request of the session waits on it.
-    pub(crate) fn output_reader(&self) -> ClaudeOutputReader {
-        ClaudeOutputReader::new(
-            ClaudeControlRequests::new(Arc::new(|_request_id: &str| {})),
-            Arc::clone(&self.listener),
-            None,
-            watch::channel(0).0,
-            Weak::new(),
-            self.live.provider_session_id.clone(),
-            ClaudeProcessAccount::default(),
-        )
     }
 
     /// Ends the session's process, as its reader would on an exit nothing asked for.
@@ -494,25 +451,6 @@ pub(crate) fn exit_scripted_process(listener: &dyn ClaudeProcessListener) {
 /// nothing can run, so a short sleep returns after the session's task drained its queue.
 pub(crate) async fn settle() {
     tokio::time::sleep(Duration::from_millis(1)).await;
-}
-
-/// Awaits `wait` for at most `bound` of real time, `None` once that passes first. A paused clock
-/// is no bound on work outside the runtime: it stands still while a blocking call runs and jumps
-/// to its next timer while a thread outside the runtime works, the spawner's among them.
-pub(crate) async fn await_within_wall_clock<Answer>(
-    bound: Duration,
-    wait: impl Future<Output = Answer>,
-) -> Option<Answer> {
-    let expired = Arc::new(Notify::new());
-    let notifier = Arc::clone(&expired);
-    std::thread::spawn(move || {
-        std::thread::sleep(bound);
-        notifier.notify_one();
-    });
-    tokio::select! {
-        answer = wait => Some(answer),
-        () = expired.notified() => None,
-    }
 }
 
 // Opus 5.5's rates and `us` multiplier, beside the two models the list fixture keeps.

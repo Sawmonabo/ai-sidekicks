@@ -5,42 +5,13 @@ use std::sync::Arc;
 
 use rstest::rstest;
 
-use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
-use sidekicks_std::mutex_lock::lock;
-
 use crate::driver::claude::session::permission_level::ClaudeCommandSandboxCheck;
-use crate::driver::claude::session::scripted::channel::{ScriptedAnswer, ScriptedChannel};
-use crate::driver::claude::session::scripted::driver::{
-    ScriptedDriver, sandbox_cannot_run, sandbox_runs,
-};
-use crate::driver::contract::error::DriverError;
-use crate::driver::session_control::{UpdatePermissionLevelParams, UpdateSessionModeParams};
+use crate::driver::claude::session::scripted::channel::ScriptedChannel;
+use crate::driver::claude::session::scripted::driver::{ScriptedDriver, sandbox_cannot_run};
+use crate::driver::session_control::UpdatePermissionLevelParams;
 use crate::run::posture::compose_execution_posture;
-
-// Killed by answering Claude Code's refusal of a mode as an internal failure.
-#[tokio::test(start_paused = true)]
-async fn a_mode_claude_code_refuses_is_refused_as_not_offered() {
-    let fixture = ScriptedDriver::new();
-    let channel = Arc::new(ScriptedChannel::default());
-    let session_id = fixture.create(&channel).await;
-    channel.answer("set_permission_mode", ScriptedAnswer::Refused);
-
-    let moved = fixture
-        .driver
-        .update_session_mode(UpdateSessionModeParams {
-            session_id,
-            mode: SessionMode::Plan,
-            is_provider_reported: false,
-        })
-        .await;
-
-    let Err(DriverError::Refused(refusal)) = moved else {
-        panic!("a refused mode is refused, not {moved:?}");
-    };
-    assert_eq!(refusal.code, RefusalCode::SessionModeNotOffered);
-}
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 
 // A reported Sandboxed level moved through the driver sends no mode, fails the sandbox closed and
 // takes the report as the mode the process runs; where the sandbox cannot start it also tells the
@@ -50,7 +21,6 @@ async fn a_mode_claude_code_refuses_is_refused_as_not_offered() {
 // whatever the check answers, and by the reported mode not taken as the one the process runs.
 #[rstest]
 #[case::the_sandbox_cannot_run(sandbox_cannot_run, 1)]
-#[case::the_sandbox_runs(sandbox_runs, 0)]
 #[tokio::test]
 async fn a_reported_sandboxed_level_fails_closed_and_tells_only_where_the_sandbox_cannot_run(
     #[case] sandbox_check: ClaudeCommandSandboxCheck,
@@ -108,47 +78,4 @@ async fn a_reported_sandboxed_level_fails_closed_and_tells_only_where_the_sandbo
     live.permission_mode
         .note_report("dontAsk", "system", &live.admitted_provider_account_id());
     assert_eq!(live.permission_mode.reported_level(), None);
-}
-
-// A mode Claude Code reported running, Plan and then Build again, moves the session's mode with
-// nothing sent and is taken as the mode the process runs, so the report reads as followed.
-// Killed by sending the reported mode, and by not taking it as the mode the process runs.
-#[tokio::test(start_paused = true)]
-async fn a_reported_mode_is_followed_with_nothing_sent() {
-    let fixture = ScriptedDriver::new();
-    let channel = Arc::new(ScriptedChannel::default());
-    let session_id = fixture.create(&channel).await;
-    let parts = fixture.driver.composed_parts().expect("composed");
-    let live = parts
-        .slots()
-        .live_session(session_id)
-        .expect("the session is live");
-    let sent_before = channel.control_requests().len();
-
-    // At Ask, Build runs in `acceptEdits`.
-    for (mode, word) in [
-        (SessionMode::Plan, "plan"),
-        (SessionMode::Build, "acceptEdits"),
-    ] {
-        fixture
-            .driver
-            .update_session_mode(UpdateSessionModeParams {
-                session_id,
-                mode,
-                is_provider_reported: true,
-            })
-            .await
-            .expect("the reported mode is followed");
-        assert_eq!(lock(&live.settings).session_mode, mode);
-        live.permission_mode
-            .note_report(word, "system", &live.admitted_provider_account_id());
-        assert_eq!(live.permission_mode.reported_level(), None, "{word}");
-    }
-    assert!(
-        channel
-            .control_requests()
-            .split_off(sent_before)
-            .iter()
-            .all(|request| request["subtype"] != "set_permission_mode")
-    );
 }

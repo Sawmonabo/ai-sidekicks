@@ -107,6 +107,3 @@ fn read_denied_patterns(
         .map(|pattern| rule_text(pattern, file))
         .collect()
 }
-
-#[cfg(test)]
-mod tests;

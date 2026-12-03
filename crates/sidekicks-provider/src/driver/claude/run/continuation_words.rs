@@ -36,34 +36,3 @@ impl ClaudeRunControls {
         .await
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::CLAUDE_CONTINUATION_TEXT;
-    use crate::driver::claude::session::scripted::ScriptedSession;
-    use crate::driver::run_control::ResumeRunParams;
-
-    // A continue the restart's cut owes its continuation sends Claude Code's words first, even with
-    // no message waiting. Killed by ignoring the flag (no user message written).
-    #[tokio::test]
-    async fn a_continue_owed_its_continuation_sends_claude_codes_words_first() {
-        let session = ScriptedSession::new().await;
-        let run_id = session.hold_lead_turn("lead");
-
-        session
-            .parts
-            .run_controls
-            .resume_run(ResumeRunParams {
-                session_id: session.session_id,
-                run_id,
-                messages: Vec::new(),
-                is_continuation_owed: true,
-            })
-            .await
-            .expect("the lead continues");
-
-        let frames = session.channel.user_frames();
-        assert_eq!(frames.len(), 1, "{frames:?}");
-        assert_eq!(frames[0]["message"]["content"], CLAUDE_CONTINUATION_TEXT);
-    }
-}

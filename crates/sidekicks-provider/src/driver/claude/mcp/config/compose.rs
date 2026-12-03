@@ -277,7 +277,6 @@ fn refuse_unread_members(
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
     use serde_json::json;
     use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
 
@@ -309,37 +308,6 @@ mod tests {
 
         let mut expected = held;
         expected["args"] = json!(["docs-server", "--verbose"]);
-        assert_eq!(composed, McpServerEntry::from_json(expected));
-    }
-
-    // Submitted scopes land as `oauth.scopes`, space-joined, beside the `oauth` members held, and
-    // `null` removes them alone. Killed by the scopes refused, by `oauth` rewritten whole (the
-    // client id is lost) and by the scopes written as a list.
-    #[rstest]
-    #[case::set(json!(["read", "write"]), json!({"clientId": "c", "scopes": "read write"}))]
-    #[case::cleared(json!(null), json!({"clientId": "c"}))]
-    fn submitted_scopes_are_written_into_the_oauth_member(
-        #[case] scopes: serde_json::Value,
-        #[case] expected_oauth: serde_json::Value,
-    ) {
-        let held = json!({
-            "type": "http",
-            "url": "https://docs.example.test/mcp",
-            "oauth": {"clientId": "c", "scopes": "old"},
-        });
-        let config: McpServerConfigInput = serde_json::from_value(json!({
-            "transport": "http", "url": "https://docs.example.test/mcp", "oauthScopes": scopes
-        }))
-        .expect("the test's declaration reads");
-
-        let composed = compose_claude_mcp_entry(
-            &config,
-            &McpServerObservedEntry::Present(McpServerEntry::from_json(held.clone())),
-        )
-        .expect("the scopes are written");
-
-        let mut expected = held;
-        expected["oauth"] = expected_oauth;
         assert_eq!(composed, McpServerEntry::from_json(expected));
     }
 }

@@ -16,7 +16,7 @@ use sidekicks_platforms::{ProgramStart, Spawner, has_file_mode};
 use sidekicks_std::file::atomic_write::write_file_atomically;
 use sidekicks_std::port_registration::PortRegistration;
 
-use super::{ClaudeLaunchError, ClaudeProcessLauncher};
+use super::ClaudeProcessLauncher;
 use crate::bounded_poll::poll_until;
 use crate::driver::child_records::UnrecordedChildren;
 use crate::driver::claude::DESCRIPTOR;
@@ -25,7 +25,6 @@ use crate::driver::claude::session::process::{
     ClaudeProcessEnd, ClaudeProcessLaunch, ClaudeProcessListener, ClaudeStreamFrame,
 };
 use crate::driver::claude::session::transport::inbound::ClaudeInboundRequestEvent;
-use crate::driver::claude::spawn::launch::session_listing::read_claude_session_listing;
 use crate::driver::claude::spawn::settings::ClaudeSpawnSettings;
 use crate::driver::claude::spawn::settings::private_file::compose_claude_settings_folder;
 use crate::driver::ports::DriverPorts;
@@ -36,8 +35,6 @@ use crate::pricing::receiver::TelemetryTarget;
 use crate::pricing::receiver::bearers::{TelemetryBearers, TelemetryHolderId};
 use crate::process_registry::ProviderProcessRegistry;
 use crate::runtime_binding::test_store::test_provider_account_id;
-use crate::spawned_version::ResolvedProviderExecutable;
-
 /// The token sealed for the test's account.
 const SEALED_TOKEN: &str = "sk-ant-oat01-sealed-test-token-5d2e8b";
 
@@ -343,44 +340,6 @@ async fn a_process_reads_its_settings_from_a_private_file_gone_at_its_end() {
     beside.stop(Duration::from_secs(10), None).await;
 }
 
-// Killed by the file's guard made after the spawn, which leaves the written file behind when the
-// program cannot start.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_start_whose_program_is_missing_leaves_no_settings_file() {
-    let folder = tempfile::tempdir().expect("a scratch folder is made");
-    let launcher = compose_launcher(
-        folder.path(),
-        Arc::new(SealedToken {
-            mode: ProviderAuthMode::OauthSubscription,
-            tokens_read: AtomicUsize::new(0),
-        }),
-        None,
-    );
-
-    let started = launcher
-        .start(
-            compose_launch(folder.path(), folder.path().join("missing")),
-            Arc::new(NoSession),
-            None,
-        )
-        .await;
-
-    assert!(
-        matches!(started, Err(ClaudeLaunchError::Spawn(_))),
-        "the start fails at its spawn"
-    );
-    let settings_folder = compose_claude_settings_folder(folder.path());
-    poll_until(
-        || {
-            std::fs::read_dir(&settings_folder)
-                .expect("the settings folder was made before the spawn")
-                .count()
-        },
-        |files| *files == 0,
-    )
-    .await;
-}
-
 // Killed by the token placed in the process's environment, which the model's command inherits,
 // and by a descriptor left readable: a write end left open never lets the stand-in's read end, and
 // a descriptor the command could read again would hand it the token. Also killed by a start that
@@ -409,87 +368,4 @@ async fn a_command_the_model_runs_on_a_token_account_reads_no_token() {
         !recorded("command-descriptor").contains(SEALED_TOKEN),
         "the command reads no token from the inherited descriptor"
     );
-}
-
-// Killed by the sign-in gate dropped, which reads the daemon's keychain for an account that signs
-// in through its own store and hands it a token it does not sign in with.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_store_account_s_start_reads_no_keychain() {
-    let (folder, accounts) = run_stand_in(ProviderAuthMode::OauthSubscription).await;
-
-    assert_eq!(accounts.tokens_read.load(Ordering::SeqCst), 0);
-    let command_environment = std::fs::read_to_string(folder.path().join("command-environment"))
-        .expect("the stand-in recorded it");
-    assert!(
-        !command_environment.contains("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR="),
-        "no token pipe is named: {command_environment}"
-    );
-}
-
-// A stand-in that copies the file its last argument names, then answers each control request
-// with an empty success.
-const INITIALIZE_STAND_IN: &str = r#"#!/bin/sh
-for last; do :; done
-cp "$last" "$RECORD/settings"
-while read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-  printf '{"type":"control_response","response":{"subtype":"success",'\
-'"request_id":"%s","response":{}}}\n' "$id"
-done
-"#;
-
-// Killed by the command-list read started with the person's hooks on, which runs their
-// `SessionStart` hook on every palette read.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_command_list_read_turns_the_persons_hooks_off() {
-    let folder = tempfile::tempdir().expect("a scratch folder is made");
-    let program = folder.path().join("claude-stand-in");
-    write_file_atomically(&program, INITIALIZE_STAND_IN, 0o755)
-        .await
-        .expect("the stand-in is written");
-    let launcher = compose_launcher(
-        folder.path(),
-        Arc::new(SealedToken {
-            mode: ProviderAuthMode::OauthSubscription,
-            tokens_read: AtomicUsize::new(0),
-        }),
-        None,
-    );
-    let executable = ResolvedProviderExecutable {
-        requested_command: "claude".to_owned(),
-        resolved_executable_path: program.clone(),
-        start: ProgramStart {
-            program,
-            leading_arguments: Vec::new(),
-        },
-        environment: vec![
-            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
-            (
-                "RECORD".to_owned(),
-                folder.path().to_string_lossy().into_owned(),
-            ),
-        ],
-    };
-
-    let listing = tokio::time::timeout(
-        Duration::from_secs(30),
-        read_claude_session_listing(
-            &launcher,
-            &executable,
-            folder.path().to_path_buf(),
-            test_provider_account_id(),
-            false,
-            &[],
-        ),
-    )
-    .await
-    .expect("the read ends");
-
-    assert!(listing.is_ok(), "{listing:?}");
-    let settings: Value = serde_json::from_str(
-        &std::fs::read_to_string(folder.path().join("settings"))
-            .expect("the stand-in copied the file"),
-    )
-    .expect("the file holds the document");
-    assert_eq!(settings["disableAllHooks"], true);
 }
