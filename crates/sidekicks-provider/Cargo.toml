@@ -27,8 +27,6 @@ flate2.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 hpke.workspace = true
-# The local socket each session's inbox listens on.
-interprocess.workspace = true
 jiff.workspace = true
 jsonc-parser.workspace = true
 lru.workspace = true
@@ -87,6 +85,8 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# The sockets served by Codex test fixtures.
+interprocess.workspace = true
 mockall.workspace = true
 proptest.workspace = true
 rstest.workspace = true

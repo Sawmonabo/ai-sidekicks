@@ -3,11 +3,12 @@
 //! pipe is busy, and checked to be served by a process of this account before the caller writes a
 //! byte, so a process of another account holding the name cannot pose as the daemon.
 
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
-use std::path::Path;
+use std::path::{Component, Path, Prefix};
 use std::time::Duration;
 
 use interprocess::local_socket::tokio::Stream;
@@ -28,8 +29,8 @@ const PIPE_BUSY_ATTEMPTS: u32 = 40;
 /// Connects to the named pipe at `socket_path`: opened for overlapped reads and writes at
 /// identification level, opened up to 40 times, 50 ms apart, while every instance is busy, and
 /// refused unless a process of this account serves it. Fails with the system's error,
-/// `NotFound` when no server holds the name, and `PermissionDenied` when another account's process
-/// serves it.
+/// `InvalidInput` for a path outside the local pipe namespace, `NotFound` when no server holds
+/// the name, and `PermissionDenied` when another account's process serves it.
 pub async fn connect_socket(socket_path: &Path) -> io::Result<Stream> {
     connect_pipe_served_by(socket_path, &ProcessUser::of_this_process()?).await
 }
@@ -37,11 +38,33 @@ pub async fn connect_socket(socket_path: &Path) -> io::Result<Stream> {
 // Connects to the pipe at `socket_path`, refused before the stream exists unless a process
 // running as `user` serves it.
 async fn connect_pipe_served_by(socket_path: &Path, user: &ProcessUser) -> io::Result<Stream> {
+    if !is_local_pipe_path(socket_path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the socket path must name a local named pipe",
+        ));
+    }
     let pipe = OwnedHandle::from(open_pipe(socket_path).await?);
     check_pipe_server(&pipe, user)?;
     Ok(NamedPipeStream::try_from(pipe)
         .map_err(io::Error::from)?
         .into())
+}
+
+// Refuses remote hosts and ordinary files before opening the name under the process's account.
+fn is_local_pipe_path(path: &Path) -> bool {
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return false;
+    };
+    let namespace = match prefix.kind() {
+        Prefix::DeviceNS(namespace) | Prefix::Verbatim(namespace) => namespace,
+        _ => return false,
+    };
+    namespace.eq_ignore_ascii_case(OsStr::new("pipe"))
+        && matches!(components.next(), Some(Component::RootDir))
+        && matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none()
 }
 
 // Opens the pipe, again after each wait while every instance is busy.

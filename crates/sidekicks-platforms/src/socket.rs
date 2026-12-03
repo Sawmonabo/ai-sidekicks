@@ -1,6 +1,17 @@
 //! What a local socket's connect and path check share on every system: what a failed connect says
 //! and why a path cannot name a socket.
 
+use interprocess::local_socket::tokio::{Listener, Stream};
+
+/// The native local listener, bound to a Unix socket or a Windows named pipe.
+pub type LocalSocketListener = Listener;
+
+/// A stream accepted by the native local listener or opened by `connect_socket`.
+pub type LocalSocketStream = Stream;
+
+/// Operations on the native local listener, including its asynchronous accept.
+pub use interprocess::local_socket::traits::tokio::Listener as LocalSocketListenerExt;
+
 pub(crate) mod connection;
 pub(crate) mod path;
 
