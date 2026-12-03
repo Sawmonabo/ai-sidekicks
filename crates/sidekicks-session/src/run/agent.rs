@@ -504,7 +504,7 @@ mod tests {
     use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
     use sidekicks_store::events::session::read::session_read_bound;
 
-    use super::{RunAgent, RunAgentReader, SessionLead, read_session_lead};
+    use super::{SessionLead, read_session_lead};
     use crate::agents::projection::test_fixture::{binding, write_log_row};
     use crate::agents::schema::schema_parts;
 
