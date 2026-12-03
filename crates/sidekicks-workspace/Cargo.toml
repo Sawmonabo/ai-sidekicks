@@ -44,7 +44,6 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-insta.workspace = true
 rstest.workspace = true
 # The WSL places a probe test compares.
 sidekicks-contracts = { workspace = true, features = ["test-support"] }

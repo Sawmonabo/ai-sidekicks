@@ -34,8 +34,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true
-# The folder links the tests make.
-sidekicks-platforms = { workspace = true, features = ["test-support"] }
 # The rules a test decides workflow starts by in place of the built-in ones.
 sidekicks-policy = { workspace = true, features = ["test-support"] }
 # The test driver registry, the mock driver and the unanswered driver error the tests build on.
