@@ -33,9 +33,14 @@ export function resolveServiceProgram(location: InstallLocation): ServiceProgram
       args: [],
     };
   }
+  return resolveDevelopmentServiceProgram(location.mainBundleFolder);
+}
+
+/** The workspace daemon built in Cargo's development profile. */
+export function resolveDevelopmentServiceProgram(mainBundleFolder: string): ServiceProgram {
   return {
     command: path.resolve(
-      location.mainBundleFolder,
+      mainBundleFolder,
       REPOSITORY_ROOT_FROM_MAIN_BUNDLE,
       CARGO_DEVELOPMENT_BUILD_FOLDER,
       DAEMON_PROGRAM_NAME,
