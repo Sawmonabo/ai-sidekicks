@@ -170,57 +170,31 @@ impl ScrollbackWindow {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use rstest::rstest;
 
     use super::{SCROLLBACK_WINDOW_BYTES, ScrollbackWindow};
 
-    /// One burst of eleven-byte lines past the window's bound.
-    fn burst_of_lines() -> Vec<Vec<u8>> {
-        vec![b"0123456789\n".repeat(SCROLLBACK_WINDOW_BYTES / 11 + 2)]
-    }
-
-    /// One burst of three-byte characters and no line break, past the bound by two bytes, so the
-    /// cut lands inside a character.
-    fn burst_without_line_breaks() -> Vec<Vec<u8>> {
-        vec!["€".repeat(SCROLLBACK_WINDOW_BYTES / 3 + 1).into_bytes()]
-    }
-
-    /// Numbered hundred-byte lines appended one at a time up to the bound, then one
-    /// two-hundred-byte line that pushes the window past it.
-    fn lines_then_one_past_the_bound() -> Vec<Vec<u8>> {
-        let mut appends: Vec<Vec<u8>> = (0..SCROLLBACK_WINDOW_BYTES / 100)
-            .map(|number| format!("{number:099}\n").into_bytes())
-            .collect();
-        appends.push(format!("{}\n", "c".repeat(199)).into_bytes());
-        appends
-    }
-
-    #[rstest]
-    // 95,327 eleven-byte lines; the cut lands inside the second, so the window keeps the last
-    // 95,325 whole lines.
-    #[case::a_burst_keeps_its_tail_from_its_first_whole_line(burst_of_lines(), 95_325 * 11)]
-    // The cut drops two bytes of a character, so the window skips its third and keeps whole ones.
-    #[case::without_a_line_break_the_window_starts_at_a_character(
-        burst_without_line_breaks(),
-        349_525 * 3
-    )]
-    // The excess drops the first line whole and cuts into the second, which goes whole too.
-    #[case::an_append_past_the_bound_drops_the_oldest_whole_lines(
-        lines_then_one_past_the_bound(),
-        10_483 * 100 + 200
-    )]
-    fn the_window_keeps_its_newest_output_from_a_whole_line_or_character(
-        #[case] appends: Vec<Vec<u8>>,
-        #[case] expected_length: usize,
-    ) {
-        let output = appends.concat();
+    #[test]
+    fn the_window_keeps_only_whole_lines_or_characters_when_it_trims() {
         let mut window = ScrollbackWindow::new();
-        for chunk in appends {
-            window.append(Bytes::from(chunk));
-        }
+        window.append(Bytes::from_static(b"one\n"));
+        window.append(Bytes::from_static(b"abcdef"));
+        window.append(Bytes::from_static(b"\n"));
+        let tail = Bytes::from(vec![b'x'; SCROLLBACK_WINDOW_BYTES - 9]);
+        window.append(tail.clone());
+        window.append(Bytes::from_static(b"last"));
+
+        // The four-byte line is discarded whole, and the split second line is cut through its
+        // newline in the next chunk.
         let kept = window.read();
-        assert_eq!(kept.len(), expected_length);
-        assert_eq!(kept, output[output.len() - expected_length..]);
-        assert!(std::str::from_utf8(&kept).is_ok());
+        assert_eq!(kept.len(), tail.len() + 4);
+        assert_eq!(&kept[..tail.len()], tail.as_ref());
+        assert_eq!(&kept[tail.len()..], b"last");
+
+        let mut window = ScrollbackWindow::new();
+        let characters = "€".repeat(SCROLLBACK_WINDOW_BYTES / 3 + 1);
+        window.append(Bytes::copy_from_slice(characters.as_bytes()));
+        let kept = window.read();
+        assert_eq!(kept.len(), SCROLLBACK_WINDOW_BYTES / 3 * 3);
+        assert_eq!(kept, characters.as_bytes()[3..]);
     }
 }

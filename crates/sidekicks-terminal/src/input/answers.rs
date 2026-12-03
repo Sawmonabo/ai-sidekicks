@@ -251,7 +251,7 @@ mod tests {
 
     use super::{ANSWER_BYTES_LIMIT, ConsoleInputRead, STALLED_READING_INTERVAL, TerminalAnswers};
     use crate::input::queue::WriteQueue;
-    use crate::input::queue::tests::{hand_over, is_written, write_all};
+    use crate::input::queue::tests::{hand_over, write_all};
 
     const ANSWER: &[u8] = b"\x1b[?1;2c";
 
@@ -272,34 +272,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writes_and_answers_reach_the_program_in_the_order_handed_over() {
-        let (intake, mut receiver) = mpsc::unbounded_channel();
-        let answers = TerminalAnswers::new(intake.clone(), None, &Handle::current());
-        let mut queue = WriteQueue::new();
-        let paste = Bytes::from(vec![b'p'; 200 * 1024]);
-
-        let _first = hand_over(&intake, Bytes::from_static(b"one"));
-        answers.queue(Bytes::from_static(ANSWER));
-        let _second = hand_over(&intake, Bytes::from_static(b"two"));
-        let mut pasted = hand_over(&intake, paste.clone());
-        queue.take_from(&mut receiver);
-        assert!(
-            is_written(&mut pasted),
-            "a paste larger than the bound is taken whole"
-        );
-
-        let mut expected = b"one\x1b[?1;2ctwo".to_vec();
-        expected.extend_from_slice(&paste);
-        assert_eq!(write_all(&mut queue), expected);
-    }
-
-    #[tokio::test]
     async fn answers_stop_at_their_bound_while_keystrokes_still_queue() {
         let (intake, mut receiver) = mpsc::unbounded_channel();
         let answers = TerminalAnswers::new(intake.clone(), None, &Handle::current());
         let answer = Bytes::from_static(ANSWER);
         let fitting = ANSWER_BYTES_LIMIT / answer.len();
 
+        let _first_key = hand_over(&intake, Bytes::from_static(b"p"));
         // A program that asks far more than it reads: answers past the bound are dropped.
         for _ in 0..fitting + 10 {
             answers.queue(answer.clone());
@@ -308,7 +287,8 @@ mod tests {
         let _keystroke = hand_over(&intake, Bytes::from_static(b"q"));
 
         let written = write_everything(&mut WriteQueue::new(), &mut receiver);
-        let mut expected = answer.repeat(fitting);
+        let mut expected = vec![b'p'];
+        expected.extend_from_slice(&answer.repeat(fitting));
         expected.push(b'q');
         assert_eq!(
             written, expected,

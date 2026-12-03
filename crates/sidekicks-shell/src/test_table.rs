@@ -34,9 +34,6 @@ pub struct TableFixture {
     pub table: Arc<ShellTable>,
     /// The folder its session works in.
     pub working_folder: PathBuf,
-    /// The terminals its shells start in.
-    #[cfg(test)]
-    pub(crate) terminals: Arc<Terminals>,
     /// Each change of a shell's holder, in the order the table told them.
     #[cfg(test)]
     pub(crate) changes: Arc<Mutex<Vec<TerminalControlChangedPayload>>>,
@@ -90,7 +87,7 @@ pub async fn table_fixture(gate: watch::Receiver<bool>) -> TableFixture {
         .expect("the orphan guard opens");
     let changes: Arc<Mutex<Vec<TerminalControlChangedPayload>>> = Arc::default();
     let table = ShellTable::new(ShellTableDeps {
-        terminals: Arc::clone(&terminals),
+        terminals,
         machine_device_id: DeviceId::new("device-machine".to_owned()).expect("a device id"),
         release_version: "0.0.0-test".to_owned(),
         append_control_change: {
@@ -133,8 +130,6 @@ pub async fn table_fixture(gate: watch::Receiver<bool>) -> TableFixture {
     TableFixture {
         table: Arc::new(table),
         working_folder,
-        #[cfg(test)]
-        terminals,
         #[cfg(test)]
         changes,
         _scratch: scratch,

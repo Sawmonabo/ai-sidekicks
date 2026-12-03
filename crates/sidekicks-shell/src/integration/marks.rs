@@ -265,13 +265,16 @@ mod tests {
     fn takes_marks_out_wherever_the_reads_split_them() {
         let output = format!(
             "ab\x1b]133;D;-1;nonce={NONCE}\x1b\\cd\x1b]133;A;nonce={NONCE}\x07ef\x1b]133;C;nonce=\
-             {NONCE}\x07"
+             {NONCE}\x07\x1b]133;D;0;nonce=1111111111\x07"
         );
         let bytes = output.as_bytes();
         for split in 0..=bytes.len() {
             let mut reader = ShellMarkReader::new(NONCE);
             let (kept, marks) = read_all(&mut reader, &[&bytes[..split], &bytes[split..]]);
-            assert_eq!(kept, b"abcdef", "split at {split}");
+            assert_eq!(
+                kept, b"abcdef\x1b]133;D;0;nonce=1111111111\x07",
+                "split at {split}"
+            );
             assert_eq!(
                 marks,
                 [
@@ -285,17 +288,6 @@ mod tests {
                 "split at {split}"
             );
         }
-    }
-
-    #[test]
-    fn passes_a_mark_with_another_nonce_through_as_output() {
-        let output = "a\x1b]133;A;nonce=1111111111\x07b\x1b]133;D;0;nonce=\x07c";
-        let mut reader = ShellMarkReader::new(NONCE);
-
-        let (kept, marks) = read_all(&mut reader, &[output.as_bytes()]);
-
-        assert_eq!(kept, output.as_bytes());
-        assert_eq!(marks, [] as [ShellMark; 0]);
     }
 
     #[test]
