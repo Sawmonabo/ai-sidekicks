@@ -350,7 +350,7 @@ fn run_row_statement(creation: &WorkflowRunCreation, sql: &'static str) -> Write
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use rusqlite::{Connection, params};
+    use rusqlite::{Connection, OptionalExtension, params};
     use sidekicks_contracts::daemon::config::WorkflowChainAskAfterRuns;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::instant::WireInstant;

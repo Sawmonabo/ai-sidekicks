@@ -395,14 +395,6 @@ impl McpAttributionTable {
             .unwrap_or_default()
     }
 
-    /// Replaces what the table holds of `provider` with `reading`, as an inventory read that
-    /// asked the accounts does, for another crate's tests.
-    #[cfg(feature = "test-support")]
-    pub fn replace_with_reading(&self, provider: &ProviderId, reading: &ProviderMcpServersReading) {
-        let stamp = self.stamp_read();
-        self.replace_provider_loaded(provider, reading, McpAccountsAsked::Asked, stamp);
-    }
-
     // Hands every leg waiting on the table the replacement, each resolving its held reports again.
     fn resolve_waiting_legs(&self) {
         let waiting = std::mem::take(&mut *lock(&self.waiting_legs.0));

@@ -1,19 +1,16 @@
 //! The authorizer against an axum token endpoint on a loopback port: one renewal however many
 //! requests find the token run out, no renewal for a token another request already replaced, a
-//! renewal as the client a sign-in kept since names, a sign-out that overtakes a renewal under way
-//! and the refresh token that renewal received revoked, a `DPoP` sign-in's renewal signed with its
-//! key, its request presenting the token with a proof of that request, which refused renewals
-//! forget the sign-in, which expired sign-ins mark the server signed out, and which issuers keep
-//! it.
+//! sign-out that overtakes a renewal and revokes its refresh token, a request with a `DPoP` proof,
+//! and a changed issuer that clears the saved sign-in.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{StatusCode, header};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::post;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oauth2::TokenResponse as _;
@@ -40,34 +37,20 @@ use crate::sign_in::oauth_http_client::OAuthHttpPools;
 use crate::sign_in::sign_out::revocation::tests::signed_in;
 use crate::sign_in::test_service::NoOwnerClientSecrets;
 
-/// How the fake token endpoint answers a renewal.
-#[derive(Clone, Copy)]
-enum TokenAnswer {
-    /// New tokens, numbered after the requests so far: the second request's are `-3`.
-    Rotate,
-    /// A 400 naming this `error`.
-    Refuse(&'static str),
-}
-
-/// What the fake token endpoint received: each renewal's refresh token, the client id its form
-/// named and the `DPoP` proof it carried, and each token its revocation endpoint was sent; it
-/// tells `arrived` of each renewal and `revoked` of each revocation, and answers only while
-/// `answers` is free.
+/// The refresh tokens sent for renewal and revocation. The endpoints signal when a request
+/// arrives, and the renewal endpoint answers only while `answers` is free.
 #[derive(Clone, Default)]
 struct Renewals {
     refresh_tokens: Arc<Mutex<Vec<String>>>,
-    client_ids: Arc<Mutex<Vec<Option<String>>>>,
-    proofs: Arc<Mutex<Vec<Option<String>>>>,
     revoked_tokens: Arc<Mutex<Vec<String>>>,
     arrived: Arc<Notify>,
     revoked: Arc<Notify>,
     answers: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// A token endpoint on a loopback port answering every renewal with `answer`, beside the metadata
-/// naming it and a revocation endpoint; it keeps what each renewal and revocation sent. Returns the
-/// endpoint's base address, which the server's own address extends too.
-async fn serve_token_endpoint(answer: TokenAnswer) -> (String, Renewals) {
+/// A loopback endpoint that grants a fresh token pair for each renewal, with a revocation
+/// endpoint beside it. Returns their base address and the requests they record.
+async fn serve_token_endpoint() -> (String, Renewals) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a local port");
@@ -75,27 +58,13 @@ async fn serve_token_endpoint(answer: TokenAnswer) -> (String, Renewals) {
         "http://{}",
         listener.local_addr().expect("the port's address")
     );
-    let metadata = json!({
-        "issuer": base,
-        "authorization_endpoint": format!("{base}/authorize"),
-        "token_endpoint": format!("{base}/token"),
-        "revocation_endpoint": format!("{base}/revoke"),
-        "response_types_supported": ["code"],
-    })
-    .to_string();
     let renewals = Renewals::default();
     let received = renewals.refresh_tokens.clone();
-    let client_ids = renewals.client_ids.clone();
-    let proofs = renewals.proofs.clone();
     let revoked_tokens = renewals.revoked_tokens.clone();
     let revoked = renewals.revoked.clone();
     let arrived = renewals.arrived.clone();
     let answers = renewals.answers.clone();
     let router = Router::new()
-        .route(
-            "/.well-known/oauth-authorization-server",
-            get(move || async move { ([(header::CONTENT_TYPE, "application/json")], metadata) }),
-        )
         .route(
             "/revoke",
             post(move |body: String| async move {
@@ -110,19 +79,9 @@ async fn serve_token_endpoint(answer: TokenAnswer) -> (String, Renewals) {
         )
         .route(
             "/token",
-            post(move |headers: HeaderMap, body: String| async move {
+            post(move |body: String| async move {
                 arrived.notify_one();
                 let _answer = answers.lock().await;
-                client_ids.lock().expect("never poisoned").push(
-                    url::form_urlencoded::parse(body.as_bytes())
-                        .find(|(name, _)| name == "client_id")
-                        .map(|(_, value)| value.into_owned()),
-                );
-                proofs.lock().expect("never poisoned").push(
-                    headers
-                        .get(DPOP_PROOF_HEADER_NAME)
-                        .map(|value| value.to_str().expect("a text header").to_owned()),
-                );
                 let refresh_token = url::form_urlencoded::parse(body.as_bytes())
                     .find(|(name, _)| name == "refresh_token")
                     .map(|(_, value)| value.into_owned())
@@ -132,22 +91,13 @@ async fn serve_token_endpoint(answer: TokenAnswer) -> (String, Renewals) {
                     received.push(refresh_token);
                     received.len()
                 };
-                let (status, answer) = match answer {
-                    TokenAnswer::Rotate => (
-                        StatusCode::OK,
-                        json!({
-                            "access_token": format!("test-access-token-{}", count + 1),
-                            "token_type": "Bearer",
-                            "refresh_token": format!("test-refresh-token-{}", count + 1),
-                            "expires_in": 3600,
-                        }),
-                    ),
-                    TokenAnswer::Refuse(error) => {
-                        (StatusCode::BAD_REQUEST, json!({ "error": error }))
-                    }
-                };
+                let answer = json!({
+                    "access_token": format!("test-access-token-{}", count + 1),
+                    "token_type": "Bearer",
+                    "refresh_token": format!("test-refresh-token-{}", count + 1),
+                    "expires_in": 3600,
+                });
                 Response::builder()
-                    .status(status)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(answer.to_string()))
                     .expect("a token answer")
@@ -254,7 +204,7 @@ async fn presented_authorization(authorizer: &SignInAuthorizer, base: &str) -> H
 // in `SignInAuthorizer::renew_refused` without comparing the refused token with the held one.
 #[tokio::test]
 async fn one_renewal_serves_every_request_that_found_the_token_run_out() {
-    let (base, renewals) = serve_token_endpoint(TokenAnswer::Rotate).await;
+    let (base, renewals) = serve_token_endpoint().await;
     let refresh_tokens = renewals.refresh_tokens;
     let (_data_folder, custody, authorizer) = expired_sign_in(&base).await;
 
@@ -343,13 +293,50 @@ async fn a_dpop_sign_in_presents_its_token_with_a_proof_of_the_request() {
     assert_eq!(claims["nonce"], "server-nonce-1");
 }
 
+#[tokio::test]
+async fn a_changed_issuer_clears_the_sign_in_without_sending_its_refresh_token() {
+    let (base, renewals) = serve_token_endpoint().await;
+    let (_data_folder, custody, authorizer) = expired_sign_in_issued_by(
+        &base,
+        Some("https://previous.example.com"),
+        Some(&base),
+        None,
+    )
+    .await;
+    let address = McpServerAddress::new(&format!("{base}/mcp")).expect("a server address");
+
+    assert!(matches!(
+        authorizer,
+        Err(SignInAuthorizationError::SignInRequired)
+    ));
+    assert!(
+        custody
+            .test_held_store(&address)
+            .await
+            .held()
+            .await
+            .expect("the keychain answers")
+            .is_none()
+    );
+    let digest = custody.test_digest(&address).await;
+    assert!(!custody.signed_in_servers().borrow().contains(&digest));
+    assert!(
+        renewals
+            .refresh_tokens
+            .lock()
+            .expect("never poisoned")
+            .is_empty(),
+        "the new issuer received no renewal"
+    );
+}
+
 /// A sign-out asked while a renewal waits on the token endpoint removes the sign-in at once; the
 /// renewal's save is then refused and the refresh token it received is revoked, so the newest
 /// token is revoked with no wait, and nothing is held after. Killed by a sign-out that waits for
 /// the renewal's hold, and by a refused renewal whose received token is not revoked.
 #[tokio::test]
 async fn a_sign_out_during_a_renewal_lands_at_once_and_its_rotated_token_is_revoked() {
-    let (base, renewals) = serve_token_endpoint(TokenAnswer::Rotate).await;
+    let (base, renewals) = serve_token_endpoint().await;
     let (_data_folder, custody, authorizer) = expired_sign_in(&base).await;
     let address = McpServerAddress::new(&format!("{base}/mcp")).expect("a server address");
     let held_answers = Arc::clone(&renewals.answers).lock_owned().await;

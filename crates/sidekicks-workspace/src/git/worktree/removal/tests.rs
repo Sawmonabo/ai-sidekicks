@@ -29,7 +29,8 @@ use crate::git::process::{
 };
 use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::kept_copy::{
-    KEPT_RECORD_ENTRY, KEPT_TREE_ENTRY, KeptCopyTools, WorktreeAside, move_worktree_aside,
+    KEPT_RECORD_ENTRY, KEPT_TREE_ENTRY, KeptCopyRowWrites, KeptCopyTools, WorktreeAside,
+    move_worktree_aside,
 };
 use crate::git::worktree::occupancy::{MOUNT_OCCUPANCY_STATEMENT_CAPACITY, MountOccupancyReader};
 use crate::git::worktree::reads::tree_name_of;

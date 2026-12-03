@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use rstest::rstest;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::definition::document::{

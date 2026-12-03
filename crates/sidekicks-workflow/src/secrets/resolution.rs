@@ -358,12 +358,19 @@ mod tests {
 
     use rusqlite::{Connection, params};
     use secrecy::ExposeSecret as _;
+    use serde_json::json;
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
     use sidekicks_contracts::project::ProjectId;
+    use sidekicks_contracts::wire::record::JsonRecord;
+    use sidekicks_contracts::workflow::kind::WorkflowNodeKindSpec;
     use sidekicks_ipc::registry::HandlerError;
+    use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::writer::test_file::TestDatabase;
 
-    use super::{StepSecretRefusal, find_step_secrets, resolve_step_secrets};
+    use super::{
+        STEP_SECRET_STATEMENT_CAPACITY, StepSecretRefusal, find_step_secrets, resolve_node_secrets,
+        resolve_step_secrets,
+    };
     use crate::schema::schema_parts;
     use crate::secrets::store::{ScriptedKeychain, WorkflowSecretStore};
 
@@ -456,6 +463,51 @@ mod tests {
             }
             other => panic!("expected {reference} not found, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_declared_sensitive_leaf_resolves_under_its_path() {
+        let database = TestDatabase::new(schema_parts());
+        drop(database_with_secrets(&database));
+        let pool = DatabaseReadPool::new(database.path(), STEP_SECRET_STATEMENT_CAPACITY);
+        let keychain = scripted_keychain(false);
+        let store = WorkflowSecretStore::new(keychain.clone());
+        let kind: WorkflowNodeKindSpec = serde_json::from_value(json!({
+            "kind": "test.request", "version": 1, "category": "developer",
+            "displayName": "Request", "description": "A request with headers.",
+            "icon": "globe", "inputs": [], "outputs": [], "outputsDeriveFromParams": false,
+            "params": [
+                {
+                    "id": "headers", "label": "Headers", "type": "collection", "multiple": true,
+                    "fields": [
+                        { "id": "name", "label": "Name", "type": "string" },
+                        { "id": "value", "label": "Value", "type": "string", "sensitive": true },
+                    ],
+                },
+                { "id": "url", "label": "URL", "type": "string" },
+            ],
+        }))
+        .expect("the test kind reads");
+        let reference = "secret://shared/deploy-key";
+        let params: JsonRecord = serde_json::from_value(json!({
+            "headers": [
+                { "name": "note", "value": "plain text" },
+                { "name": reference, "value": reference },
+            ],
+            "url": reference,
+        }))
+        .expect("the test params read");
+
+        let resolved = resolve_node_secrets(&pool, &store, None, &kind, &params)
+            .await
+            .expect("the nested secret resolves");
+
+        let [only] = resolved.as_slice() else {
+            panic!("one parameter resolves to a secret");
+        };
+        assert_eq!(only.parameter, "headers[1].value");
+        assert_eq!(only.value.expose_secret(), SHARED_VALUE);
+        assert_eq!(keychain.reads(), [SHARED_ID]);
     }
 
     /// A `project` reference resolves only in the project the run works in: in a run with no

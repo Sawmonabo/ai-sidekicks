@@ -26,7 +26,7 @@ use crate::engine::chain::{
 use crate::engine::ports::StepPayloadArtifacts;
 use crate::engine::tick::commit::RunTurnCommit;
 use crate::engine::tick::commit::tests::{
-    DEFINITION_ID, TurnHarness, VERSION_ID, report, run_id, sequence, step_key,
+    DEFINITION_ID, TurnHarness, VERSION_ID, run_id, sequence, step_key,
 };
 use crate::engine::tick::run_status::{RunPersonWait, RunStepCounts};
 use crate::engine::tick::{StepReportKind, StepSettlement};
