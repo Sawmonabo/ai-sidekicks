@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{DETACHED_PROCESS, WaitForSingleObject};
 
 use crate::input_wait::{
     CHEAP_INPUT_WAIT_GAP, FIRST_FULL_INPUT_WAIT_GAP, FULL_INPUT_WAIT_WINDOW,
@@ -362,7 +362,7 @@ impl ConsoleObserver {
             .arg(COMMAND_CONSOLE_WAIT_ARGUMENT)
             .arg(process_id.to_string())
             .env_clear()
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(DETACHED_PROCESS)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

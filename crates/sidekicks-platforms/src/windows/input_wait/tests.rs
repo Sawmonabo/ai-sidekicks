@@ -15,7 +15,7 @@ use windows_sys::Win32::Foundation::{FALSE, GENERIC_READ, GENERIC_WRITE, WAIT_TI
 use windows_sys::Win32::System::Console::{
     ENABLE_ECHO_INPUT, GetConsoleMode, GetConsoleProcessList, ReadConsoleW, SetConsoleMode,
 };
-use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{DETACHED_PROCESS, WaitForSingleObject};
 
 use super::{read_console_input_mode, read_console_input_wait, read_owned_console};
 use crate::windows::known_folder::system_folder;
@@ -33,6 +33,7 @@ fn only_owned_console_reads_mark_a_wait() -> io::Result<()> {
         let path = std::env::var_os(FILE).expect("fixture has a file");
         let path = Path::new(&path);
         if fixture == "observe" {
+            assert_detached();
             let pid = std::env::var(COMMAND_PID)
                 .expect("fixture has a command id")
                 .parse()
@@ -105,7 +106,8 @@ fn only_owned_console_reads_mark_a_wait() -> io::Result<()> {
                 cell_height: 0,
             },
             0,
-        )?;
+        )
+        .unwrap_or_else(|error| panic!("start the {fixture} console: {error}"));
         let pid = terminal
             .child_watcher()
             .pid()
@@ -129,16 +131,16 @@ fn assert_detached() {
     let mut process_id = 0;
     // SAFETY: Windows can write up to one process id into this live buffer.
     let count = unsafe { GetConsoleProcessList(&raw mut process_id, 1) };
-    assert_eq!(count, 0, "the observer still owns an attachment");
+    assert_eq!(count, 0, "the observer has a console attachment");
 }
 
 fn observe(executable: &Path, result: &Path, pid: u32) -> io::Result<String> {
     let mut observer = Command::new(executable)
-        .args(["--exact", TEST_NAME])
+        .args(["--exact", TEST_NAME, "--nocapture"])
         .env(FIXTURE, "observe")
         .env(FILE, result)
         .env(COMMAND_PID, pid.to_string())
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(DETACHED_PROCESS)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -163,7 +165,12 @@ fn observe(executable: &Path, result: &Path, pid: u32) -> io::Result<String> {
             String::from_utf8_lossy(&output.stderr)
         )));
     }
-    fs::read_to_string(result)
+    fs::read_to_string(result).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("read the observer's sample at {result:?}: {error}"),
+        )
+    })
 }
 
 fn run_fixture(ready: &Path, fixture: &OsStr) -> io::Result<()> {
