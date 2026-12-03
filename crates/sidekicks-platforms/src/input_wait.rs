@@ -20,7 +20,8 @@ pub fn cheap_input_check_delay(checks_done: usize) -> Duration {
     if let Some(delay) = CHEAP_CHECK_DELAYS.get(checks_done) {
         return *delay;
     }
-    let past = u32::try_from(checks_done + 1 - CHEAP_CHECK_DELAYS.len()).unwrap_or(u32::MAX);
+    let past =
+        u32::try_from(checks_done.saturating_add(1) - CHEAP_CHECK_DELAYS.len()).unwrap_or(u32::MAX);
     CHEAP_CHECK_DELAYS[CHEAP_CHECK_DELAYS.len() - 1] + CHEAP_INPUT_WAIT_GAP * past
 }
 
@@ -32,15 +33,6 @@ pub const FULL_INPUT_WAIT_WINDOW: Duration = Duration::from_secs(60);
 
 /// The maximum full input-wait reads per command in the rolling window.
 pub const FULL_INPUT_WAITS_PER_WINDOW: usize = 6;
-
-/// The command's confirmed wait and whether its input must be masked while echo is off or unknown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CommandConsoleInput {
-    /// Whether a console reader is confirmed blocked on input.
-    pub is_waiting: bool,
-    /// Whether the application must mask the person's input.
-    pub should_mask_input: bool,
-}
 
 /// The terminal a command's wait is read on: the device of its program side and what its master
 /// shows, read by whoever holds the master.

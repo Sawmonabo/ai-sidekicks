@@ -5,7 +5,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
 
-use crate::{CommandConsoleInput, InputTerminal};
+use crate::InputTerminal;
 
 /// Starts the wrapper again when the terminal needs a session leader to launch the command.
 pub struct TerminalWrapperRestart {
@@ -37,7 +37,16 @@ pub enum RelayedTerminalReading {
         output_tail: String,
     },
     /// A confirmed input wait and how the caller should display input.
-    InputWait(CommandConsoleInput),
+    InputWait(RelayedInputWait),
+}
+
+/// A relayed command's confirmed wait and whether its input must be masked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelayedInputWait {
+    /// Whether the command is confirmed blocked on input.
+    pub is_waiting: bool,
+    /// Whether the application must mask the person's input.
+    pub should_mask_input: bool,
 }
 
 /// Stops the terminal session and calls the wrapper's acknowledgment before letting its exit go.
