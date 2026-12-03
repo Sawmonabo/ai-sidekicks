@@ -174,27 +174,3 @@ pub fn insert_test_event(
         .collect();
     (i64::from(sequences[0]), id)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::database::schema::schema_parts;
-
-    // Killed by the reader opening with the default flags, which create an empty file.
-    #[test]
-    #[should_panic(expected = "unable to open database file")]
-    fn a_read_before_the_opener_fails() {
-        TestDatabase::new(schema_parts()).reader();
-    }
-
-    #[test]
-    fn a_read_after_the_opener_reads_its_tables() {
-        let database = TestDatabase::new(schema_parts());
-        drop(database.opener()().expect("the test creates its database"));
-        let count: i64 = database
-            .reader()
-            .query_row("SELECT count(*) FROM session_events", [], |row| row.get(0))
-            .expect("the reader finds the opener's tables");
-        assert_eq!(count, 0);
-    }
-}

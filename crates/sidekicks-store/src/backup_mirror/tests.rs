@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use rstest::rstest;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -93,18 +92,22 @@ fn a_run_copies_what_changed_and_deletes_what_is_gone() {
     );
 }
 
-// A list read from the backups folder that names a place outside the home folder, or a copy
-// outside the mirror, is refused, so a restore never writes there; a plain one reads and is
-// put under the home it is given. Killed by the read's check dropped.
-#[rstest]
-#[case::parent(json!({ "name": "notes", "source": "../outside" }))]
-#[case::absolute(json!({ "name": "notes", "source": "/etc/hosts" }))]
-#[case::inner_parent(json!({ "name": "notes", "source": "notes/../../outside" }))]
-#[case::empty_source(json!({ "name": "notes", "source": "" }))]
-#[case::name_path(json!({ "name": "../notes", "source": "notes" }))]
-#[case::name_parent(json!({ "name": "..", "source": "notes" }))]
-fn a_listed_root_outside_the_home_is_refused(#[case] listed: serde_json::Value) {
-    assert!(serde_json::from_value::<MirrorRoot>(listed).is_err());
+// A backup's root list cannot direct the restore outside the home or the mirror.
+#[test]
+fn a_listed_root_outside_the_home_or_mirror_is_refused() {
+    for listed in [
+        json!({ "name": "notes", "source": "../outside" }),
+        json!({ "name": "notes", "source": "/etc/hosts" }),
+        json!({ "name": "notes", "source": "notes/../../outside" }),
+        json!({ "name": "notes", "source": "" }),
+        json!({ "name": "../notes", "source": "notes" }),
+        json!({ "name": "..", "source": "notes" }),
+    ] {
+        assert!(
+            serde_json::from_value::<MirrorRoot>(listed.clone()).is_err(),
+            "{listed}"
+        );
+    }
     let root: MirrorRoot =
         serde_json::from_value(json!({ "name": "notes", "source": ".agent/notes.md" }))
             .expect("a plain root reads");
@@ -137,9 +140,8 @@ fn a_copy_that_fails_partway_leaves_no_file_beside_the_copy() {
 }
 
 // A root copied from a folder outside the home folder is copied under its name, listed by its
-// place alone, and restored there as plain files; a file gone from the folder leaves the copy
-// at the next run. Killed by the copy taken from the place, by the run-only source written
-// into the list, and by a gone source's file kept.
+// place alone, and restored there as plain files. The mirror drops a missing file only
+// while its source folder is present.
 #[test]
 fn a_root_copied_from_another_folder_is_restored_to_its_own_place() {
     let scratch = tempfile::tempdir().expect("a scratch folder");
@@ -192,58 +194,25 @@ fn a_root_copied_from_another_folder_is_restored_to_its_own_place() {
     assert_eq!(second.removed_entries, 1);
     assert!(copy.join("first").exists());
     assert!(!copy.join("second").exists());
-}
 
-// A root kept as it is while its folder is away keeps its copy, and is not swept as no longer
-// listed; one still copied from that folder, as a listing that found it just before the folder went
-// would give it, keeps its copy too and names the folder skipped. Killed by a kept root leveled
-// against its missing source, by a kept root swept, by the folder's check at the leveling's start
-// dropped (the copy is emptied), and by the skip not named.
-#[test]
-fn a_root_whose_other_folder_is_away_keeps_its_copy() {
-    let scratch = tempfile::tempdir().expect("a scratch folder");
-    let home = scratch.path().join("home");
-    let place = home.join("data/restored-clones/s/v");
-    let volume_folder = scratch.path().join("volume/s");
-    fs::create_dir_all(&volume_folder).expect("the volume folder is made");
-    fs::write(volume_folder.join("clone"), b"the clone").expect("written");
-    let mirror = scratch.path().join("backups/mirror");
-    let root =
-        MirrorRoot::under_home("restored-clones-s-v".to_owned(), &home, &place).expect("a root");
-    let stop = CancellationToken::new();
-    mirror_roots(
-        &mirror,
-        &home,
-        &[root.clone().copied_from(volume_folder.clone())],
-        &UnwrittenGitFolders,
-        &stop,
-    )
-    .expect("the first run copies");
     fs::remove_dir_all(&volume_folder).expect("the volume folder is gone");
-
     let kept = mirror_roots(
         &mirror,
         &home,
-        &[root.clone().kept_as_is()],
+        &[roots[0].clone().kept_as_is()],
         &UnwrittenGitFolders,
         &stop,
     )
-    .expect("the second run reads");
-    let away = mirror_roots(
-        &mirror,
-        &home,
-        &[root.copied_from(volume_folder.clone())],
-        &UnwrittenGitFolders,
-        &stop,
-    )
-    .expect("the third run reads");
+    .expect("a root marked as kept is skipped");
+    let away = mirror_roots(&mirror, &home, &roots, &UnwrittenGitFolders, &stop)
+        .expect("a root whose source is away is skipped");
 
     assert_eq!(kept, MirrorReport::default());
     assert_eq!(away.skipped_folders, [volume_folder]);
     assert_eq!(away.removed_entries, 0);
     assert_eq!(
-        fs::read(mirror.join("restored-clones-s-v/clone")).expect("the copy is kept"),
-        b"the clone"
+        fs::read(copy.join("first")).expect("the copy is kept"),
+        b"first clone"
     );
 }
 

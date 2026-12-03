@@ -850,3 +850,6 @@ fn send_answer<Answer>(reply: oneshot::Sender<Answer>, answer: Answer) {
         tracing::trace!("a database writer's caller stopped waiting before its answer");
     }
 }
+
+#[cfg(test)]
+mod tests;

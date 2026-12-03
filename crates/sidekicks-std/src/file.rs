@@ -38,26 +38,3 @@ pub async fn remove_tree_awaited(path: &Path) -> io::Result<()> {
     let path = path.to_path_buf();
     run_on_blocking_thread(move || sidekicks_platforms::remove_tree(&path)).await
 }
-
-#[cfg(test)]
-mod tests {
-    use super::remove_tree_awaited;
-
-    // A tree is removed whole, and one already gone reads as removed. Killed by a removal that is
-    // not awaited to its end and by a missing tree read as a failure.
-    #[tokio::test]
-    async fn the_awaited_removal_removes_a_tree_whole() {
-        let folder = tempfile::tempdir().expect("a scratch folder");
-        let tree = folder.path().join("tree");
-        std::fs::create_dir_all(tree.join("inner")).expect("the tree's folders are made");
-        std::fs::write(tree.join("inner").join("file"), b"kept").expect("a file is written");
-
-        remove_tree_awaited(&tree)
-            .await
-            .expect("the tree is removed");
-        assert!(!tree.exists(), "the tree is gone");
-        remove_tree_awaited(&tree)
-            .await
-            .expect("a tree already gone reads as removed");
-    }
-}

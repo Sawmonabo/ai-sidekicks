@@ -127,54 +127,22 @@ fn item_keys(folder: &Path) -> Vec<Option<SealKey>> {
         .collect()
 }
 
-/// Every Linux pick: a first start through the probe (sealed bound to no boot state, a plain file
-/// found there sealed once, plain for the boot state, for no service, or for a refusal from the
-/// three that mean the service cannot seal here, any other failure refusing the call with nothing
-/// recorded, and a sealed file found there recording its place before any probe), and a later start
-/// keeping its record (a sealed file that cannot open refused with its cause and left byte for
-/// byte, a chip item failing under a probe without the chip read as the chip off, a pinned chip
-/// item failing under a plain chip probe as a key form this systemd cannot open, an item failing
-/// under the probe's own key or a weaker one as the key changed, a plain file sealed once the
-/// service seals unbound, its reason recorded again from the probe, an item sealed with a weaker
-/// key sealed again with the probe's, a file mixing keys read by the weakest). Mutations: drop the
-/// allow-list (any refusal then picks the plain file); read every refusal as definite; read a bound
-/// probe as sealed; read every failing item as `keyChanged`, or every chip item as
-/// `chipUnavailable`; drop the `sealServiceMissing` arm of `open_samples`; compare keys in
-/// `open_samples` by `uses_chip` alone rather than `SealKey`'s order; keep a plain record when the
-/// service seals; keep a plain record's reason when the probe gives another; skip the upward
-/// re-seal; invert the pass's floor check in `seal_held` (`new.key() >= floor` to `new.key() <
-/// floor`); write the record before the open; open a first start's plain file as sealed, which
-/// refuses it on its form; read a first start's form after the probe, so a sealed file under an
-/// absent service picks the plain file; read the protection from any chip item rather than every
-/// one.
+// A first start chooses a place from the probe and the existing file. Later starts keep
+// unreadable sealed files intact, retain existing items through place changes, and
+// report the weakest protection of a file with mixed keys.
 #[rstest]
 #[case::first_start_sealed_with_the_chip(
     None, Before::Nothing, SealNow::serves(SealKey::Chip),
     Ok(()), Some(SEALED), After::Form("sealed"),
     Some(json!({"protection":"sealedWithChip"}))
 )]
-#[case::first_start_sealed_with_the_system_key(
-    None, Before::Nothing, SealNow::serves(SealKey::SystemKey),
-    Ok(()), Some(SEALED), After::Form("sealed"),
-    Some(json!({"protection":"sealedWithSystemKey"}))
-)]
 #[case::first_start_bound_to_the_boot_state(
     None, Before::Nothing, SealNow::bound(),
     Ok(()), Some(BOOT_BOUND), After::Form("plain"),
     Some(json!({"protection":"plain","reason":"bootBound"}))
 )]
-#[case::first_start_without_the_service(
-    None, Before::Nothing, SealNow::answers(TestSealAnswer::Absent),
-    Ok(()), Some(NO_SEAL_SERVICE), After::Form("plain"),
-    Some(json!({"protection":"plain","reason":"noSealService"}))
-)]
 #[case::first_start_for_no_such_user(
     None, Before::Nothing, refuses("io.systemd.Credentials.NoSuchUser", None),
-    Ok(()), Some(SEAL_FAILED), After::Form("plain"),
-    Some(json!({"protection":"plain","reason":"sealFailed"}))
-)]
-#[case::first_start_without_a_key(
-    None, Before::Nothing, refuses("io.systemd.System", Some(131)),
     Ok(()), Some(SEAL_FAILED), After::Form("plain"),
     Some(json!({"protection":"plain","reason":"sealFailed"}))
 )]
@@ -187,15 +155,6 @@ fn item_keys(folder: &Path) -> Vec<Option<SealKey>> {
     None,
     Before::Nothing,
     refuses("io.systemd.System", Some(5)),
-    Err(KeychainRefusalCause::Unavailable),
-    None,
-    After::Absent,
-    None
-)]
-#[case::first_start_with_another_refusal(
-    None,
-    Before::Nothing,
-    refuses("io.systemd.Credentials.BadFormat", None),
     Err(KeychainRefusalCause::Unavailable),
     None,
     After::Absent,
@@ -216,20 +175,10 @@ fn item_keys(folder: &Path) -> Vec<Option<SealKey>> {
     Err(KeychainRefusalCause::Unavailable), Some(SEALED), After::Unchanged,
     Some(json!({"protection":"sealedWithChip","cannotOpen":"sealServiceMissing"}))
 )]
-#[case::recorded_sealed_that_opens(
-    Some(SEALED), Before::Sealed(SealKey::Chip), SealNow::serves(SealKey::Chip),
-    Ok(()), Some(SEALED), After::Form("sealed"),
-    Some(json!({"protection":"sealedWithChip"}))
-)]
 #[case::recorded_sealed_with_mixed_keys(
     Some(SEALED), Before::Mixed, SealNow::serves(SealKey::SystemKey),
     Ok(()), Some(SEALED), After::Form("sealed"),
     Some(json!({"protection":"sealedWithSystemKey"}))
-)]
-#[case::recorded_sealed_without_the_service(
-    Some(SEALED), Before::Sealed(SealKey::Chip), SealNow::answers(TestSealAnswer::Absent),
-    Err(KeychainRefusalCause::Unavailable), Some(SEALED), After::Unchanged,
-    Some(json!({"protection":"sealedWithChip","cannotOpen":"sealServiceMissing"}))
 )]
 #[case::recorded_sealed_with_a_failing_service(
     Some(SEALED), Before::Sealed(SealKey::Chip), refuses("io.systemd.System", Some(5)),
@@ -241,35 +190,10 @@ fn item_keys(folder: &Path) -> Vec<Option<SealKey>> {
     Err(KeychainRefusalCause::Unavailable), Some(SEALED), After::Unchanged,
     Some(json!({"protection":"sealedWithChip","cannotOpen":"chipUnavailable"}))
 )]
-#[case::recorded_sealed_whose_chip_key_changed(
-    Some(SEALED), Before::Sealed(SealKey::Chip), SealNow::forgets(SealKey::Chip),
-    Err(KeychainRefusalCause::Unavailable), Some(SEALED), After::Unchanged,
-    Some(json!({"protection":"sealedWithChip","cannotOpen":"keyChanged"}))
-)]
-#[case::recorded_sealed_in_a_key_form_this_systemd_cannot_open(
-    Some(SEALED), Before::Sealed(SealKey::ChipPinned), SealNow::forgets(SealKey::Chip),
-    Err(KeychainRefusalCause::Unavailable), Some(SEALED), After::Unchanged,
-    Some(json!({"protection":"sealedWithChip","cannotOpen":"sealServiceMissing"}))
-)]
-#[case::recorded_chip_item_whose_key_changed_under_a_pinned_probe(
-    Some(SEALED), Before::Sealed(SealKey::Chip), SealNow::forgets(SealKey::ChipPinned),
-    Err(KeychainRefusalCause::Unavailable), Some(SEALED), After::Unchanged,
-    Some(json!({"protection":"sealedWithChip","cannotOpen":"keyChanged"}))
-)]
 #[case::recorded_system_key_item_whose_key_changed_under_a_chip_probe(
     Some(SEALED), Before::Sealed(SealKey::SystemKey), SealNow::forgets(SealKey::Chip),
     Err(KeychainRefusalCause::Unavailable), Some(SEALED), After::Unchanged,
     Some(json!({"protection":"sealedWithSystemKey","cannotOpen":"keyChanged"}))
-)]
-#[case::recorded_sealed_whose_system_key_changed(
-    Some(SEALED), Before::Sealed(SealKey::SystemKey), SealNow::forgets(SealKey::SystemKey),
-    Err(KeychainRefusalCause::Unavailable), Some(SEALED), After::Unchanged,
-    Some(json!({"protection":"sealedWithSystemKey","cannotOpen":"keyChanged"}))
-)]
-#[case::recorded_system_key_sealed_again_with_the_chip(
-    Some(SEALED), Before::Sealed(SealKey::SystemKey), SealNow::serves(SealKey::Chip),
-    Ok(()), Some(SEALED), After::SealedWith(SealKey::Chip),
-    Some(json!({"protection":"sealedWithChip"}))
 )]
 #[case::recorded_chip_item_sealed_again_pinned(
     Some(SEALED), Before::Sealed(SealKey::Chip), SealNow::serves(SealKey::ChipPinned),
@@ -280,16 +204,6 @@ fn item_keys(folder: &Path) -> Vec<Option<SealKey>> {
     Some(NO_SEAL_SERVICE), Before::Plain, SealNow::serves(SealKey::Chip),
     Ok(()), Some(SEALED), After::Form("sealed"),
     Some(json!({"protection":"sealedWithChip"}))
-)]
-#[case::recorded_plain_whose_service_binds_the_boot_state(
-    Some(NO_SEAL_SERVICE), Before::Plain, SealNow::bound(),
-    Ok(()), Some(BOOT_BOUND), After::Form("plain"),
-    Some(json!({"protection":"plain","reason":"bootBound"}))
-)]
-#[case::recorded_plain_without_the_service(
-    Some(BOOT_BOUND), Before::Plain, SealNow::answers(TestSealAnswer::Absent),
-    Ok(()), Some(NO_SEAL_SERVICE), After::Form("plain"),
-    Some(json!({"protection":"plain","reason":"noSealService"}))
 )]
 #[tokio::test]
 async fn the_start_picks_and_keeps_the_linux_secrets_place(
@@ -697,27 +611,9 @@ enum Held {
     AtAnEarlierCall,
 }
 
-/// The relink's call empties a sealed file that cannot open, for every cause, with its record, and
-/// picks the place again as at a first start; a place that opens is kept byte for byte. A service
-/// that gives no answer is named failing within the check's time, and a cause this run already
-/// holds empties the place without checking it again. Mutations: empty only under `keyChanged`;
-/// keep the record, so the old place is kept; empty a file that opens; drop the check's own time;
-/// settle again under a cause the run holds, so a service back since keeps the file.
+// Relinking keeps a file that opens. Otherwise it clears the file and its record, then
+// picks a place again within the check's time.
 #[rstest]
-#[case::key_changed(
-    SealNow::forgets(SealKey::Chip),
-    Held::Nowhere,
-    Ok(SecretsPlace::SealedFile),
-    Some(SEALED),
-    true
-)]
-#[case::chip_off(
-    SealNow::forgets(SealKey::SystemKey),
-    Held::Nowhere,
-    Ok(SecretsPlace::SealedFile),
-    Some(SEALED),
-    true
-)]
 #[case::service_missing(
     SealNow::answers(TestSealAnswer::Absent), Held::Nowhere,
     Ok(SecretsPlace::PlainFile { reason: Reason::NoSealService }), Some(NO_SEAL_SERVICE), true

@@ -264,32 +264,18 @@ mod tests {
 
     use super::{rewrite_file_in_place, write_file_atomically, write_file_atomically_if_changed};
 
-    // Fails when only the bytes are compared, so a file holding the app's contents under a wider
-    // mode keeps it.
     #[tokio::test]
-    async fn a_file_with_the_same_bytes_and_another_mode_is_rewritten_with_the_mode() {
-        let folder = tempfile::tempdir().expect("a scratch folder");
-        let file = folder.path().join("script");
-        write_file_atomically(&file, b"contents", 0o644)
-            .await
-            .expect("the open file is written");
-
-        write_file_atomically_if_changed(&file, b"contents", 0o600)
-            .await
-            .expect("the file is checked");
-
-        assert!(has_file_mode(&file, 0o600).expect("the file's mode reads"));
-    }
-
-    // Fails when the rewrite takes the new-file mode over the file's own, so a file the person
-    // keeps private is left readable to others.
-    #[tokio::test]
-    async fn a_rewrite_keeps_the_files_own_mode_and_a_new_file_takes_the_given_one() {
+    async fn a_write_can_tighten_a_files_mode_and_a_rewrite_keeps_it() {
         let folder = tempfile::tempdir().expect("a scratch folder");
         let kept = folder.path().join("kept.json");
-        write_file_atomically(&kept, b"{}", 0o600)
+        write_file_atomically(&kept, b"{}", 0o644)
             .await
-            .expect("the private file is written");
+            .expect("the file is written");
+
+        write_file_atomically_if_changed(&kept, b"{}", 0o600)
+            .await
+            .expect("the file is checked");
+        assert!(has_file_mode(&kept, 0o600).expect("the file's mode reads"));
 
         rewrite_file_in_place(&kept, b"{\"a\":1}", 0o644)
             .await

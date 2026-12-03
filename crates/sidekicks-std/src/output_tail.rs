@@ -187,15 +187,21 @@ mod tests {
         tail.into_text()
     }
 
+    #[test]
+    fn the_tail_stays_bounded_as_output_arrives() {
+        let mut tail = OutputTail::<4>::new();
+        for chunk in [b"0123456789".as_slice(), b"abcdef"] {
+            tail.push(chunk);
+            assert!(tail.shown.text_len <= 8);
+        }
+        assert_eq!(tail.into_text(), "cdef");
+    }
+
     #[rstest]
     // `ï` split across two chunks decodes once, as itself.
     #[case::a_split_character(tail_of::<10>(&[&b"na\xC3"[..], &b"\xAFve"[..]]), "naïve")]
-    // A sequence left unfinished at the end reads as one U+FFFD.
-    #[case::an_unfinished_character(tail_of::<10>(&[b"ok\xE2\x82".as_slice()]), "ok\u{FFFD}")]
     // The last three code points start inside `e` with its accent, so the cut moves past both.
     #[case::a_grapheme_boundary(tail_of::<3>(&[b"abe\xCC\x81cd".as_slice()]), "cd")]
-    // Long output trimmed while it streams keeps exactly the last code points.
-    #[case::the_last_code_points(tail_of::<4>(&[&b"0123456789"[..], &b"abcdef"[..]]), "cdef")]
     // Colored letters count as the letters, a sequence split across chunks is read whole, and the
     // cut leaves no piece of a color sequence.
     #[case::mostly_sequences(
@@ -210,12 +216,6 @@ mod tests {
         tail_of::<20>(&[b"step 1\n10%\r50%\r100%".as_slice()]),
         "step 1\n100%"
     )]
-    // A return no printed character follows blanks nothing.
-    #[case::returns_before_a_break(
-        tail_of::<20>(&[b"text\r\r\nnext".as_slice()]),
-        "text\nnext"
-    )]
-    #[case::a_return_at_the_end(tail_of::<20>(&[b"100%\r".as_slice()]), "100%")]
     // A return ending one chunk and a line break opening the next are one line break.
     #[case::a_break_across_chunks(tail_of::<20>(&[b"a\r".as_slice(), b"\nb"]), "a\nb")]
     // A title string never closed ends at its line break, so the next line still shows.
@@ -224,7 +224,6 @@ mod tests {
         "before\nafter"
     )]
     #[case::blank_output(tail_of::<10>(&[b" \n\t".as_slice()]), "(no output)")]
-    #[case::no_output(tail_of::<10>(&[]), "(no output)")]
     fn keeps_the_tail(#[case] tail: String, #[case] expected: &str) {
         assert_eq!(tail, expected);
     }

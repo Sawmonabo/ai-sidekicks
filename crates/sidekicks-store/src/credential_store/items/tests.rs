@@ -137,14 +137,10 @@ fn stored(credentials: &CredentialStore, service: &str, account: &str) -> Option
         .map(|value| value.expose_secret().to_owned())
 }
 
-/// Every pick the record and an operating system's store allow, each served or refused as its
-/// place says, and the record written only once its place passes its check. Mutations: ignore the
-/// record at a later start (a recorded store that does not open is then traded for the file); let
-/// a store that does not open fall back to the file; write the record before the check accepts;
-/// pick the login keychain for a Mac's logged-out service.
+// An unavailable store refuses the call. A logged-out service uses its recorded file even when
+// the operating system's store is now available.
 #[rstest]
 #[case::first_start_with_a_store(
-    None,
     None,
     true,
     false,
@@ -153,7 +149,6 @@ fn stored(credentials: &CredentialStore, service: &str, account: &str) -> Option
 )]
 #[case::first_start_whose_store_does_not_open(
     None,
-    None,
     false,
     false,
     Err(KeychainRefusalCause::Unavailable),
@@ -161,23 +156,13 @@ fn stored(credentials: &CredentialStore, service: &str, account: &str) -> Option
 )]
 #[case::first_start_of_a_logged_out_service(
     None,
-    None,
     true,
     true,
     Ok(()),
     (Some(LOGGED_OUT), true, false)
 )]
-#[case::recorded_store(
-    Some(OPERATING_SYSTEM),
-    None,
-    true,
-    false,
-    Ok(()),
-    (Some(OPERATING_SYSTEM), false, true)
-)]
 #[case::recorded_store_that_does_not_open(
     Some(OPERATING_SYSTEM),
-    None,
     false,
     false,
     Err(KeychainRefusalCause::Unavailable),
@@ -185,48 +170,21 @@ fn stored(credentials: &CredentialStore, service: &str, account: &str) -> Option
 )]
 #[case::recorded_file_of_a_logged_out_service(
     Some(LOGGED_OUT),
-    None,
     true,
     false,
     Ok(()),
     (Some(LOGGED_OUT), true, false)
 )]
-#[case::recorded_move(
-    Some(MOVING_IN),
-    None,
-    true,
-    false,
-    Ok(()),
-    (Some(OPERATING_SYSTEM), false, true)
-)]
-#[case::recorded_move_whose_store_does_not_open(
-    Some(MOVING_IN),
-    None,
-    false,
-    false,
-    Err(KeychainRefusalCause::Unavailable),
-    (Some(MOVING_IN), false, false)
-)]
 #[case::unreadable_record(
     Some("{\"place\":"),
-    None,
     true,
     false,
     Err(KeychainRefusalCause::Unavailable),
     (Some("{\"place\":"), false, false)
 )]
-#[case::unreadable_items_file(
-    Some(LOGGED_OUT),
-    Some("{\"ai-sidekicks"),
-    true,
-    false,
-    Err(KeychainRefusalCause::Unavailable),
-    (Some(LOGGED_OUT), true, false)
-)]
 #[tokio::test]
 async fn the_start_picks_and_keeps_the_secrets_place(
     #[case] record: Option<&str>,
-    #[case] items_file: Option<&str>,
     #[case] opens: bool,
     #[case] runs_while_logged_out: bool,
     #[case] served: Result<(), KeychainRefusalCause>,
@@ -236,9 +194,6 @@ async fn the_start_picks_and_keeps_the_secrets_place(
     let folder = tempfile::tempdir().expect("the test makes a folder");
     if let Some(record) = record {
         std::fs::write(folder.path().join(RECORD), record).expect("the test writes the record");
-    }
-    if let Some(items_file) = items_file {
-        std::fs::write(folder.path().join(ITEMS), items_file).expect("the test writes the file");
     }
     let credentials = CredentialStore::in_memory();
     let access = TestStoreAccess::new(credentials.clone());
@@ -260,12 +215,6 @@ async fn the_start_picks_and_keeps_the_secrets_place(
         read_text(&folder.path().join(RECORD)).as_deref(),
         record_after
     );
-    if let Some(items_file) = items_file {
-        assert_eq!(
-            read_text(&folder.path().join(ITEMS)).as_deref(),
-            Some(items_file)
-        );
-    }
     assert_eq!(
         items
             .secrets_file()

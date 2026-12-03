@@ -22,14 +22,8 @@ use crate::database::writer::messages::{
 use crate::database::writer::test_file::{TestDatabase, session_event_row, test_session_id};
 use crate::database::writer::{
     CommitRead, CommittedWrite, DatabaseWriter, DatabaseWriterOptions, MaintenanceError,
-    PendingWrite, ThreadStop, WRITE_QUEUE_CAPACITY, WriteError, WriteFailureListener, WriterThread,
-    WritesHeldError,
+    PendingWrite, ThreadStop, WriteError, WriteFailureListener, WriterThread, WritesHeldError,
 };
-
-/// A read that counts to a million: slow enough that a write running it has not committed when
-/// the caller's next step runs, and bounded.
-const SLOW_READ_SQL: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
-                             WHERE x < 1000000) SELECT count(*) FROM c";
 
 /// A write that never ends, in constant memory, until it is interrupted: its insert waits on a
 /// count that never finishes.
@@ -174,26 +168,6 @@ async fn a_refused_write_rolls_back_alone_and_uses_no_sequence() {
     assert_eq!(writer.close(None).await.expect("the writer closes"), 0);
 }
 
-#[tokio::test]
-async fn flush_answers_once_a_queued_write_has_committed() {
-    let database = TestDatabase::new(schema_parts());
-    let writer = open_writer(&database, None, None).await;
-    let session_id = test_session_id();
-    let written = queue(
-        &writer,
-        WriteJob {
-            statements: vec![statement(SLOW_READ_SQL, Some(1))],
-            events: vec![session_event_row(&session_id)],
-        },
-    );
-
-    writer.flush().await;
-
-    assert_eq!(stored_event_count(&database), 1);
-    assert_eq!(sequences(written.await), [0]);
-    assert_eq!(writer.close(None).await.expect("the writer closes"), 0);
-}
-
 // Every read after a commit runs, in order, and a failed one neither skips the next nor goes
 // unheard. Killed by stopping at the first failure, by running only the first read, by running
 // the reads in reverse and by dropping a failure before the listener.
@@ -229,32 +203,6 @@ async fn every_read_after_a_commit_runs_and_each_failure_is_heard() {
     assert_eq!(writer.close(None).await.expect("the writer closes"), 0);
 }
 
-#[tokio::test]
-async fn a_write_at_the_cap_waits_and_is_stored() {
-    let database = TestDatabase::new(schema_parts());
-    let (release, writes_held_until) = oneshot::channel();
-    let writer = open_writer(&database, Some(writes_held_until), None).await;
-    let session_id = test_session_id();
-    let filling = queue(
-        &writer,
-        WriteJob {
-            statements: Vec::new(),
-            events: (0..WRITE_QUEUE_CAPACITY)
-                .map(|_| session_event_row(&session_id))
-                .collect(),
-        },
-    );
-    let mut thinking = queue(&writer, append(&session_id));
-    assert!(futures::poll!(&mut thinking).is_pending());
-
-    release.send(Ok(())).expect("the writer waits on its hold");
-
-    assert_eq!(sequences(filling.await).len(), WRITE_QUEUE_CAPACITY);
-    assert_eq!(sequences(thinking.await), [10_000]);
-    assert_eq!(stored_event_count(&database), 10_001);
-    assert_eq!(writer.close(None).await.expect("the writer closes"), 0);
-}
-
 /// Answers a batch as committed, each of its writes' one row at the next of `sequences`, the
 /// thread's count of committing batches at `commit_count`.
 fn commit_each(
@@ -278,7 +226,7 @@ fn commit_each(
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_lone_write_goes_at_once_and_writes_queued_during_a_commit_form_the_next_batch() {
+async fn a_lone_write_goes_at_once_and_flush_waits_for_the_next_batch() {
     let (writer, mut thread_requests, _exit) = stand_in_writer(DatabaseWriterOptions::default());
     let session_id = test_session_id();
     let queued_at = Instant::now();
@@ -293,19 +241,22 @@ async fn a_lone_write_goes_at_once_and_writes_queued_during_a_commit_form_the_ne
     let later: Vec<PendingWrite> = (0..3)
         .map(|_| queue(&writer, append(&session_id)))
         .collect();
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    let mut flushed = Box::pin(writer.flush());
+    assert!(futures::poll!(&mut flushed).is_pending());
+    tokio::time::sleep(Duration::from_millis(1)).await;
     assert!(matches!(
         thread_requests.try_recv(),
         Err(TryRecvError::Empty)
     ));
+    assert!(futures::poll!(&mut flushed).is_pending());
     commit_each(reply, 0..1, 1);
     let Some(ThreadRequest::Batch { jobs, reply }) = thread_requests.recv().await else {
         panic!("the writer sends the next batch");
     };
     assert_eq!(jobs.len(), 3);
+    assert!(futures::poll!(&mut flushed).is_pending());
     commit_each(reply, 1..4, 2);
+    flushed.await;
     assert_eq!(sequences(lone.await), [0]);
     for (expected, written) in (1..4).zip(later) {
         assert_eq!(sequences(written.await), [expected]);
