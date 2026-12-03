@@ -26,10 +26,6 @@ function operationsRecording(calls: WorkflowCalls): WorkflowStartOperations {
   return fixtureWorkflowStartOperations({ calls, definitions: [{ name: "nightly-review" }] });
 }
 
-function startedSessionIds(calls: WorkflowCalls): string[] {
-  return calls.started.map((request) => request.sessionId);
-}
-
 function ComposerCommandZoneHarness(props: {
   readonly sessionId: string | undefined;
   readonly operations: WorkflowStartOperations;
@@ -91,6 +87,8 @@ describe("the composer command zone reads the committed render's handlers", () =
 
     await executor.current?.(START_LINE);
 
-    expect(startedSessionIds(calls)).toStrictEqual([WORKFLOW_TEST_SESSION_ID]);
+    expect(calls.started.map((request) => request.sessionId)).toStrictEqual([
+      WORKFLOW_TEST_SESSION_ID,
+    ]);
   });
 });

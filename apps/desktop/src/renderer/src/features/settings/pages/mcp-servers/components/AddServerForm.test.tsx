@@ -106,7 +106,7 @@ describe("AddServerForm", () => {
       expect(container.textContent).toContain(
         answer === "taken"
           ? "The server was sent to the background service."
-          : "the MCP server configuration is invalid",
+          : "MCP server config invalid",
       );
       const fieldValues = [...container.querySelectorAll("input, textarea")].map(
         (field) => (field as HTMLInputElement | HTMLTextAreaElement).value,

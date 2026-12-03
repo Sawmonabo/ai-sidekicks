@@ -12,7 +12,8 @@ import { WindowStore } from "#renderer/store/window/store.js";
 import { readComposerCommands } from "./command-list/registry-view.js";
 import { WORKFLOW_COMMAND_ROOT } from "./command-list/workflow/grammar.js";
 import { MessageComposer } from "./Composer.js";
-import { inertBridge } from "./Composer.test-support.js";
+import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";
+import { createFixture } from "#test/helpers/fixture/bridge.js";
 import { openSessionStore } from "./draft-line/components/DraftLine.test-support.js";
 import { bridgeWrapper, withAnnouncer } from "#test/helpers/app/frame-fixtures.js";
 
@@ -22,7 +23,7 @@ afterEach(() => {
 
 function mountComposerLine(): HTMLTextAreaElement {
   const draftStore = new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT });
-  const bridge = inertBridge();
+  const { bridge } = createFixture(EMPTY_SESSION_SCENARIO);
   const { container } = render(
     <MessageComposer
       sessionStore={openSessionStore()}
