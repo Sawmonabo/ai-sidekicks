@@ -5,6 +5,7 @@ import type { Page } from "playwright";
 import { describe, expect, it } from "vitest";
 
 import { FIRST_RUN_SCENARIO } from "#fixtures/scenarios/first-run.js";
+import { mayShowNativeTestWindows } from "../helpers/display/launch.js";
 import { withLaunchedApp, type AppUnderTest } from "../helpers/electron/harness.js";
 import { fixtureBundleExists } from "../helpers/fixture/bundle.js";
 import { IN_WINDOW_STEP_TIMEOUT_MS } from "../helpers/launch/body.js";
@@ -28,15 +29,8 @@ interface RailReading {
   readonly paddingBottom: string;
 }
 
-/**
- * Whether this run may put windows on screen, which the macOS end-to-end leg in CI sets: macOS
- * takes no window into fullscreen while the app keeps the unobtrusive activation policy every
- * other launch asks for. A person's Mac leaves it unset, so its windows stay out of the way.
- */
-const mayShowWindows = process.env["SIDEKICKS_SHOWN_WINDOWS"] === "1";
-
 describe.skipIf(!bundleIsBuilt)("end-to-end — the title bar", () => {
-  it.skipIf(process.platform !== "darwin" || !mayShowWindows)(
+  it.skipIf(process.platform !== "darwin" || !mayShowNativeTestWindows())(
     "drops the traffic lights' room in fullscreen, and brings it back on leaving (macOS, shown windows)",
     async () => {
       await withLaunchedApp(

@@ -88,6 +88,10 @@ features/<feature>/
 - **`fixtures/`** holds `scenarios/<scenario>.ts`, one file per named scenario; shared `data/`; and `index.ts`, the scenario catalog.
 - **Fixture implementations** are `services/<service>/<module>.fixture.ts` beside the module they replace, or the store's owner where the store boundary itself is replaced.
 
+## Test Displays
+
+The smoke, bundle, end-to-end and endurance projects use `vitest/electron-display.ts` as their global setup. On Linux, including WSL, each project owns an authenticated Xvfb display on an abstract Unix socket with TCP disabled. The abstract socket works with WSLg's read-only X11 socket directory. End-to-end and endurance start Openbox to exercise native window transitions. Workers receive the display through Vitest, discard inherited desktop settings and verify the server before launching Electron. The dedicated GitHub-hosted macOS window job runs native foreground cases.
+
 ## Mechanical Gates
 
 The numbers match `apps/desktop/AGENTS.md` and the ESLint messages that cite them. Each gate's scope:

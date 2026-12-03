@@ -5,12 +5,7 @@
 // opens it, a double click on the session's title reaches the page, and neither moves, resizes
 // or zooms the window. The negative control drags the rail's empty space, which moves it.
 //
-// It runs only on macOS and only when `SIDEKICKS_RUN_REAL_CLICKS=1` is set: it takes the pointer
-// and focus from the person at the machine, and it needs the app running the test granted
-// Accessibility to post events. CI never sets it. A run of this file alone:
-//
-//   SIDEKICKS_RUN_REAL_CLICKS=1 pnpm turbo run test:e2e --filter=@ai-sidekicks/desktop \
-//     --concurrency=1 -- tests/e2e/drag-region/real-clicks.test.ts
+// The hosted macOS window job may opt into this case when its runner can post Accessibility events.
 
 import { spawnSync } from "node:child_process";
 import path from "node:path";
@@ -21,6 +16,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { FIRST_RUN_SCENARIO } from "#fixtures/scenarios/first-run.js";
 import { formatRoute } from "#renderer/routing/routes.js";
+import { mayShowNativeTestWindows } from "../../helpers/display/launch.js";
 import { withLaunchedApp, type AppUnderTest } from "../../helpers/electron/harness.js";
 import { fixtureBundleExists } from "../../helpers/fixture/bundle.js";
 import { IN_WINDOW_STEP_TIMEOUT_MS } from "../../helpers/launch/body.js";
@@ -31,7 +27,7 @@ const MOUSE_EVENTS_SOURCE = fileURLToPath(new URL("./mouse-events.swift", import
 /** How far the negative control drags the rail, in screen points. */
 const DRAG_OFFSET = { x: 60, y: 40 } as const;
 
-const isOptedIn = process.platform === "darwin" && process.env["SIDEKICKS_RUN_REAL_CLICKS"] === "1";
+const isOptedIn = mayShowNativeTestWindows() && process.env["SIDEKICKS_RUN_REAL_CLICKS"] === "1";
 
 /** A window's frame on the screen, in points. */
 interface WindowFrame {
