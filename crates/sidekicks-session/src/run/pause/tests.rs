@@ -209,11 +209,8 @@ fn hold_resume(driver: &mut MockProviderDriver) -> HeldCall {
 /// How a refused resume answers.
 #[derive(Clone, Copy, Debug)]
 enum Refusal {
-    NotFound,
     InvalidTransition,
     VersionStale,
-    ProviderNotFound,
-    Unbound,
 }
 
 /// How the driver fails a resume.
@@ -341,10 +338,7 @@ async fn a_run_ended_under_the_resume_is_not_moved(
     assert_eq!(messages.releases.load(Ordering::SeqCst), 0);
     let delivered = match expected {
         Refusal::VersionStale => messages.admissions.load(Ordering::SeqCst),
-        Refusal::NotFound
-        | Refusal::InvalidTransition
-        | Refusal::ProviderNotFound
-        | Refusal::Unbound => messages
+        Refusal::InvalidTransition => messages
             .settled_taken
             .lock()
             .expect("the settled messages read")

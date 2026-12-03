@@ -14,6 +14,10 @@ use windows_sys::Win32::Networking::WinSock::{
 /// How many connections the listener queues before it accepts them, as Tokio's own bind does.
 const LISTEN_BACKLOG: u32 = 1024;
 
+/// Whether the kept port is probed before retrying a bind. On Windows, the retry cannot pass
+/// closing connections, so the probe avoids another bind when a listener answers.
+pub const NEEDS_LOOPBACK_HOLDER_PROBE: bool = true;
+
 /// A listener on `127.0.0.1:<port>`, `0` for a port the system picks, bound for its address alone.
 /// A kept port is first bound alone on the wildcard address and let go, since a bind on loopback
 /// alone shares the port of the same user's wildcard holder. The port's own closing connections

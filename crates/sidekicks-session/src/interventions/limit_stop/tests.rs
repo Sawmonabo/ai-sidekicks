@@ -64,20 +64,6 @@ pub(crate) fn hand_service_to_engine(harness: &Harness) {
     assert!(harness.engine.set_limit_interrupter(interrupter).is_ok());
 }
 
-/// What the driver does with the limit's interrupt.
-#[derive(Clone, Copy, Debug)]
-enum DriverAnswer {
-    /// It cuts the turn.
-    Applies,
-    /// It throws.
-    Throws,
-    /// It throws after the row was moved back to `requested`, so the move to `failed` is
-    /// refused.
-    ThrowsWithRowMoved,
-    /// It is never called: the run has ended.
-    NeverCalled,
-}
-
 /// What the driver answers a hand past its bound.
 #[derive(Clone, Copy, Debug)]
 enum LateAnswer {

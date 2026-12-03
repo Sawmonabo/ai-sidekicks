@@ -5,7 +5,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
-use futures::FutureExt as _;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_session::idle_sleep::openings::SessionProcessWaker;

@@ -10,7 +10,6 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use futures::FutureExt as _;
 use rstest::rstest;
 use serde_json::json;
 use sidekicks_contracts::daemon::recovery::DaemonRecoveryHaltedRun;

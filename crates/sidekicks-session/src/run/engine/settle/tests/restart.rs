@@ -156,20 +156,6 @@ async fn a_restart_stops_a_run_at_the_token_limit_its_log_still_owes() {
     );
 }
 
-// One record of a run's log before a restart.
-#[derive(Clone, Copy, Debug)]
-enum Logged {
-    TurnStarted(u64),
-    TurnCompleted(u64),
-    StepReached,
-    TokenReached,
-    RunInterrupted,
-    // The daemon's own interrupt row at a limit, naming the turn its stop cut, in a state.
-    LimitRow(&'static str, u64, &'static str),
-    // A faster-model retry still pending.
-    RetryPending,
-}
-
 // Killed by the waiting-item guard's refusal read at any other position, which answers a run
 // its queue still starts with an error, or by dropping the guard, which fails that run.
 #[tokio::test]
