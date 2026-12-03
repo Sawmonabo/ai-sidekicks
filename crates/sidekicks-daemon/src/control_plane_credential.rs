@@ -233,6 +233,12 @@ mod tests {
         Some(DpopCredentialRefusal::NotDpopScheme),
         &[TOKEN, FOREIGN_SCHEME],
     )]
+    #[case::no_separator(
+        Some("sekrit-7f3a"),
+        Some("proof-7f3a"),
+        Some(DpopCredentialRefusal::NoSchemeSeparator),
+        &[TOKEN, "proof-7f3a"],
+    )]
     #[case::no_proof(
         Some("DPoP sekrit-7f3a"),
         None,

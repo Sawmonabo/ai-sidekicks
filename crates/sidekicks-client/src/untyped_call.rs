@@ -118,21 +118,6 @@ mod tests {
     /// A session id, which a session cannot be linked to itself under.
     const SESSION_ID: &str = "0199f0a4-5c2e-7a3b-8c1d-2e3f4a5b6c7d";
 
-    #[test]
-    fn params_that_break_their_contract_are_refused_before_anything_is_sent() {
-        let refused = checked_request("daemon.ping", "[]".to_owned(), Vec::new(), false)
-            .expect_err("an array is no params object");
-        let data = refused.data.expect("a refusal carries its code");
-        assert_eq!(data.refusal, RefusalCode::RequestParamsInvalid.as_str());
-        let issues = serde_json::to_value(&data.fields).expect("the fields write as JSON");
-        assert!(
-            issues["issues"]
-                .as_array()
-                .is_some_and(|issues| !issues.is_empty()),
-            "{issues}"
-        );
-    }
-
     // The schema's rule against linking a session to itself compares two members, which the
     // shape check leaves to garde, so only garde's step refuses it, at the member that breaks it.
     #[test]

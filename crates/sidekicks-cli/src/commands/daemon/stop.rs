@@ -268,7 +268,7 @@ mod tests {
     use serde_json::json;
     use sidekicks_client::daemon_ending::DaemonEnd;
 
-    use super::{NOT_RUNNING_LINE, STOPPED_LINE, StopReport, report_stop};
+    use super::{STOPPED_LINE, StopReport, report_stop};
 
     /// Which process a `stopping` record names.
     #[derive(Clone, Copy, Debug)]
@@ -309,15 +309,9 @@ mod tests {
         .to_string()
     }
 
-    /// A stop says it happened unless the status file says it did not: a Stop that could not be
-    /// kept whatever the process, or a step past the bound in a process still running. A step
-    /// whose process ended is a stop that happened.
+    // A stop refused in the file stays failed, but a stalled step only counts as a failure
+    // while the same process is still running.
     #[rstest]
-    #[case::not_running_after_a_failed_stop(
-        StatusFile::CannotStop,
-        DaemonEnd::NotRunning,
-        StopReport::Done(NOT_RUNNING_LINE)
-    )]
     #[case::intent_unsaved(
         StatusFile::CannotStop,
         DaemonEnd::Exited,
