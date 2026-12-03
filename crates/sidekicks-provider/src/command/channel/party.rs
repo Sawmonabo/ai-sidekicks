@@ -69,7 +69,10 @@ impl ChannelParty {
     /// and its other `process_arguments` kept. Answers [`PartyStart::Unchanneled`] when no channel
     /// is named; returns only once joined after the restart. Fails when the restart, the key's
     /// read or the requests' watch fails.
-    pub(crate) fn join(process_arguments: &[OsString]) -> io::Result<PartyStart> {
+    pub(crate) fn join(
+        process_arguments: &[OsString],
+        report_exit_early: bool,
+    ) -> io::Result<PartyStart> {
         let (Some(folder), Some(daemon_key)) = (
             std::env::var_os(COMMAND_CHANNEL_VARIABLE),
             std::env::var_os(COMMAND_CHANNEL_KEY_VARIABLE),
@@ -81,7 +84,7 @@ impl ChannelParty {
             .and_then(parse_public_key)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no channel key named"))?;
         let Some(own_key) = party_key_argument(process_arguments) else {
-            return Err(restart_with_key(process_arguments));
+            return Err(restart_with_key(process_arguments, report_exit_early));
         };
         let public_key = parse_public_key(own_key)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no party key named"))?;
@@ -216,7 +219,7 @@ impl PartyRequests {
 
 /// Restarts this program with a new key pair, its public half before its other arguments and its
 /// private half on a pipe; returns only on failure.
-fn restart_with_key(process_arguments: &[OsString]) -> io::Error {
+fn restart_with_key(process_arguments: &[OsString], report_exit_early: bool) -> io::Error {
     let monitor = std::env::var_os(COMMAND_CHANNEL_MONITOR_VARIABLE);
     if let Err(error) = protect_command_party(monitor.as_deref()) {
         return error;
@@ -242,6 +245,7 @@ fn restart_with_key(process_arguments: &[OsString]) -> io::Error {
         PARTY_SECRET_VARIABLE,
         secret,
         monitor.as_deref(),
+        report_exit_early,
     )
 }
 

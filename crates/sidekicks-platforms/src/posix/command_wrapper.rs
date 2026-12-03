@@ -146,6 +146,7 @@ pub fn restart_with_secret(
     secret_variable: &str,
     secret: SecretBox<[u8]>,
     _monitor: Option<&OsStr>,
+    _report_exit_early: bool,
 ) -> io::Error {
     let mut command = Command::new(program);
     if let Some((name, words)) = arguments.split_first() {

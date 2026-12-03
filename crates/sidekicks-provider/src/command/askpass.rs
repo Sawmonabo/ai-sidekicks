@@ -66,7 +66,7 @@ pub fn run_command_askpass() -> ExitCode {
 /// Joins the channel, tells the daemon the prompt is open, and waits for its answer; `None` for
 /// no channel or the end of input. Fails with the channel's error.
 fn ask_daemon(process_arguments: &[OsString]) -> io::Result<Option<String>> {
-    let party = match ChannelParty::join(process_arguments)? {
+    let party = match ChannelParty::join(process_arguments, false)? {
         PartyStart::Joined(party) => party,
         PartyStart::Unchanneled => return Ok(None),
     };
