@@ -37,6 +37,7 @@ pub(crate) async fn keep_machine_awake(deps: KeepAwakeDeps) {
         mut is_on_power,
         stop,
     } = deps;
+    let mut hold = Some(hold);
     let mut held = None;
     loop {
         let wanted = wanted_hold(
@@ -46,17 +47,34 @@ pub(crate) async fn keep_machine_awake(deps: KeepAwakeDeps) {
         );
         if wanted != held {
             if let Some(purpose) = wanted {
-                match hold.take(purpose).await {
-                    Ok(()) => held = wanted,
-                    Err(refusal) => tracing::warn!(
-                        ?purpose,
-                        error = &refusal as &(dyn Error + 'static),
-                        "the system refused to keep the machine awake; the hold is tried again \
-                         at the next change"
+                if hold.is_none() {
+                    match KeepAwakeHold::new() {
+                        Ok(replacement) => hold = Some(replacement),
+                        Err(error) => tracing::warn!(
+                            error = &error as &(dyn Error + 'static),
+                            "the keep-awake thread could not be restarted"
+                        ),
+                    }
+                }
+                if let Some(hold) = &hold {
+                    match hold.take(purpose).await {
+                        Ok(()) => held = wanted,
+                        Err(refusal) => tracing::warn!(
+                            ?purpose,
+                            error = &refusal as &(dyn Error + 'static),
+                            "the system refused to keep the machine awake; the hold is tried again \
+                             at the next change"
+                        ),
+                    }
+                }
+            } else if let Some(releasing) = hold.take() {
+                match releasing.release().await {
+                    Ok(released) => hold = Some(released),
+                    Err(error) => tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "the system refused to release the keep-awake hold and its thread exited"
                     ),
                 }
-            } else {
-                hold.release();
                 held = None;
             }
         }

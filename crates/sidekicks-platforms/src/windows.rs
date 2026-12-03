@@ -26,6 +26,7 @@ pub(crate) mod file_system;
 pub(crate) mod folder_security;
 pub(crate) mod handle_wait;
 pub(crate) mod input_wait;
+pub(crate) mod keep_awake;
 pub(crate) mod known_folder;
 pub(crate) mod lasting_child;
 pub(crate) mod login_shell;
