@@ -1,33 +1,25 @@
-// A background service of the test's own, for a launch that plays no scenario.
-//
-// Such a launch runs main's supervisor, which connects to the service on this account's run
-// folder and starts one detached when none answers. A detached service outlives the test and,
-// on the person's real home and run folder, would be their own service. So every such launch
-// gets a home and a run folder under one short temporary directory, and a service started there
-// first through the one spawn chokepoint, which kills it when the test settles. The app finds it
-// running and starts nothing. The run folder stays short because a socket path is bounded (104
-// bytes on macOS).
+// The Rust background service runs on a private home and endpoint before Electron starts.
+// Its isolated mode uses file-backed credentials and skips the account's login shell.
 
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { DAEMON_READY_LINE } from "@ai-sidekicks/contracts/daemon/lifecycle";
 import { onTestFinished } from "vitest";
 
+import { resolveDevelopmentServiceProgram } from "#main/services/daemon/service/program.js";
 import { describeFailure } from "#shared/failure-message.js";
 import { spawnManagedChild } from "./electron/child/spawner.js";
-import { PACKAGE_ROOT } from "./fixture/bundle.js";
+import { MAIN_ENTRY_PATH } from "./fixture/bundle.js";
 import { SPAWNED_TREE_HOST_QUERY_CEILING_MS } from "./process-tree/budget.js";
 
-/** The service's built entry, the program a development build of the app starts. */
-const SERVICE_ENTRY_PATH = path.join(PACKAGE_ROOT, "../../packages/runtime-daemon/dist/main.js");
+/** The daemon's mode for a temporary home and file-backed credentials. */
+const ISOLATED_SERVICE_MODE = "isolated-service";
 
-/**
- * How long a spawn harness waits for its service to answer, in milliseconds. Measured at about
- * 0.2 s on an unloaded macOS M1 Pro; the hosted runners boot Electron up to 25 times slower than
- * that machine, so the ceiling is 10 s.
- */
+/** Bound startup diagnostics in case the daemon logs continuously before becoming ready. */
+const STARTUP_LOG_TAIL_LENGTH = 16_384;
+
+/** How long the smoke harness waits for the daemon before launching Electron, in milliseconds. */
 const ISOLATED_SERVICE_READY_TIMEOUT_MS = 10_000;
 
 /**
@@ -52,60 +44,90 @@ export type SpawnHarnessService = IsolatedService | { readonly failure: string }
  * the test when the service exits before the test settles.
  */
 export async function startIsolatedService(readyWithinMs: number): Promise<IsolatedService> {
-  if (!existsSync(SERVICE_ENTRY_PATH)) {
+  if (process.platform === "win32") {
     throw new Error(
-      `The background service is not built (${SERVICE_ENTRY_PATH}); run ` +
-        "pnpm --filter @ai-sidekicks/runtime-daemon build",
+      "The isolated service needs a private run folder. Windows uses the account's known folder and named pipe.",
     );
   }
-  const root = mkdtempSync(path.join(tmpdir(), "aisk-"));
+
+  const { command, args } = resolveDevelopmentServiceProgram(path.dirname(MAIN_ENTRY_PATH));
+  if (!existsSync(command)) {
+    throw new Error(
+      `The background service is not built (${command}). Run ` +
+        "pnpm turbo run build --filter=sidekicks-daemon.",
+    );
+  }
+
+  // Darwin places its sockets under HOME and limits the full path to 104 bytes.
+  const root = mkdtempSync("/tmp/aisk-");
   const homeDirectory = path.join(root, "home");
   const runtimeDirectory = path.join(root, "run");
-  mkdirSync(homeDirectory);
-  mkdirSync(runtimeDirectory, { mode: 0o700 });
   const environment = { HOME: homeDirectory, XDG_RUNTIME_DIR: runtimeDirectory };
+  const removeRoot = (): void => rmSync(root, { recursive: true, force: true });
+  try {
+    mkdirSync(homeDirectory, { mode: 0o700 });
+    mkdirSync(runtimeDirectory, { mode: 0o700 });
+  } catch (failure) {
+    removeRoot();
+    throw failure;
+  }
 
   const managed = spawnManagedChild({
-    command: process.execPath,
-    args: [SERVICE_ENTRY_PATH],
+    command,
+    args: [...args, ISOLATED_SERVICE_MODE],
     cwd: root,
-    env: { ...process.env, ...environment },
-    releaseAfterTermination: () => {
-      rmSync(root, { recursive: true, force: true });
-    },
+    // The daemon passes its environment to providers. Keep account credentials and tool
+    // configuration out while leaving system tools such as Git available.
+    env: { ...environment, PATH: "/usr/bin:/bin", TMPDIR: root },
+    releaseAfterTermination: removeRoot,
   });
 
-  // Before ready, stderr is read for the ready line and an exit fails the start. After it, the
-  // reader goes, and an exit before the test settles fails the test: main's supervisor would
-  // otherwise start a detached service of its own under this home.
+  const ready = Promise.withResolvers<void>();
+  let startupOutput = "";
+  let isReady = false;
   let exitAfterReady: string | undefined;
-  await new Promise<void>((resolve, reject) => {
-    let output = "";
-    let isReady = false;
-    const readReadyLine = (chunk: Buffer): void => {
-      output += chunk.toString("utf8");
-      if (output.includes(DAEMON_READY_LINE)) {
-        isReady = true;
-        clearTimeout(timer);
-        managed.child.stderr.off("data", readReadyLine);
-        resolve();
-      }
-    };
-    const timer = setTimeout(() => {
-      managed.child.stderr.off("data", readReadyLine);
-      reject(new Error(`The isolated service was not ready within ${String(readyWithinMs)} ms`));
-    }, readyWithinMs);
-    managed.child.stderr.on("data", readReadyLine);
-    managed.child.once("exit", (code, signal) => {
-      const exit = `code ${String(code)}, signal ${String(signal)}`;
-      if (isReady) {
-        exitAfterReady = exit;
-        return;
-      }
-      clearTimeout(timer);
-      reject(new Error(`The isolated service exited before it was ready (${exit}): ${output}`));
-    });
+  const timer = setTimeout(() => {
+    ready.reject(
+      new Error(
+        `The isolated service was not ready within ${String(readyWithinMs)} ms: ${startupOutput}`,
+      ),
+    );
+  }, readyWithinMs);
+  managed.child.stdout.resume();
+  managed.child.stderr.on("data", (chunk: Buffer) => {
+    if (isReady) {
+      return;
+    }
+    const output = startupOutput + chunk.toString("utf8");
+    startupOutput = output.slice(-STARTUP_LOG_TAIL_LENGTH);
+    if (output.includes(DAEMON_READY_LINE)) {
+      isReady = true;
+      ready.resolve();
+    }
   });
+  managed.child.once("error", (failure) => {
+    if (isReady) {
+      exitAfterReady = describeFailure(failure);
+      return;
+    }
+    ready.reject(failure);
+  });
+  managed.child.once("close", (code, signal) => {
+    const exit = `code ${String(code)}, signal ${String(signal)}`;
+    if (isReady) {
+      exitAfterReady = exit;
+      return;
+    }
+    ready.reject(
+      new Error(`The isolated service exited before it was ready (${exit}): ${startupOutput}`),
+    );
+  });
+  try {
+    await ready.promise;
+  } finally {
+    clearTimeout(timer);
+  }
+
   // Registered after the spawner's teardown, so it runs first and the teardown's own kill is
   // never read as the service dying.
   onTestFinished(() => {
