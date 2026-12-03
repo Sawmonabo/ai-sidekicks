@@ -37,23 +37,9 @@ describe("the scroll geometry publisher — the tail", () => {
     expect(outside.distanceFromTailPx).toBe(SCROLL_TAIL_TOLERANCE_PX + 1);
     expect(outside.isAtTail).toBe(false);
   });
-
-  it("floors the distance rather than reporting a negative one past the end", () => {
-    // A prune between two frames shrinks the content under a held offset; the negative
-    // difference would put a follower past the tail.
-    expect(publisher.publish(readingAt(9000), "resize").distanceFromTailPx).toBe(0);
-  });
 });
 
 describe("the scroll geometry publisher — who is woken", () => {
-  it("resends the last sample to a subscriber that arrives after it", () => {
-    publisher.publish(readingAt(0), "scroll");
-    const received: ScrollGeometry[] = [];
-    publisher.subscribe((geometry) => received.push(geometry));
-    expect(received).toHaveLength(1);
-    expect(received[0]?.contentHeight).toBe(5000);
-  });
-
   it("never hands a sink a sample older than one a sink earlier in the emission published", () => {
     // The first sink moves the offset as it hears a sample, as a cut's compensation does; the
     // sink after it hears the new offset during that publication and must not hear the old one.

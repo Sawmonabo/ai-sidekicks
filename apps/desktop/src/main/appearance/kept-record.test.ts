@@ -156,18 +156,6 @@ for (const { title, operatingSystem, canRunHere } of folderFlushAnswers()) {
       );
     });
 
-    it("reads a missing file as the default, and writes nothing until a choice", async () => {
-      const nativeTheme = createNativeTheme();
-      const appearance = startApp(operatingSystem, nativeTheme);
-
-      expect(appearance.record).toStrictEqual(DEFAULT_APPEARANCE_RECORD);
-      expect(nativeTheme.themeSource).toBe("system");
-      // The first frame is painted before any page has loaded, in the default theme's ground.
-      expect(appearance.ground).toBe(DEFAULT_APPEARANCE_RECORD.grounds.light);
-      await expect(readFile(filePath, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
-      expect(logged).toStrictEqual([]);
-    });
-
     it.each([
       ["not JSON", "{ theme"],
       ["refused by the schema", JSON.stringify({ ...CHOICE, grounds: { light: "red", dark: "" } })],

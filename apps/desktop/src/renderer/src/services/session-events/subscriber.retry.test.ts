@@ -1,8 +1,5 @@
-// A window whose open threw, and the returning edge that recovers it. These cases drive a
-// transport scripted to refuse, while `subscriber.test.ts` asks what a delivery does.
-// The second is the sharper: the subscriber must not be both the only producer and the only
-// consumer of the transport signal, or a window with one failed session could never emit the edge
-// its retry waits for. There the recovery arrives on a machine-scoped tail belonging to no session.
+// A failing stream open recovers on an unrelated stream's returning edge. An initial read that
+// failed recovers on its timer while the wire is reachable, or waits for the wire to return.
 
 import { beforeEach, describe, expect, it } from "vitest";
 
@@ -77,7 +74,7 @@ function createOutageHarness(refusalCount: number): OutageHarness {
   });
   return {
     registry,
-    subscriber: new SessionEventSubscriber({ registry, bridge }),
+    subscriber: new SessionEventSubscriber({ registry, bridge, clock: engine.clock }),
     engine,
     bridge,
     reasonsSeen,
@@ -91,31 +88,6 @@ beforeEach(() => {
 });
 
 describe("SessionEventSubscriber: failed opens, and what one returning edge is worth", () => {
-  it("retries the retained session on the transport's returning edge, read included", async () => {
-    const { registry, subscriber, engine, bridge, reasonsSeen } = createOutageHarness(1);
-    subscriber.attach();
-    registry.open(SESSION_ID);
-    await landReads(engine);
-    expect(subscriber.unboundSessionIds).toEqual([SESSION_ID]);
-
-    // The wire comes back, driven straight into the signal so this case states what a returning
-    // edge is worth without depending on who observed it; the case below drives that path.
-    bridge.transportReconnect.observe("reachable");
-
-    expect(subscriber.retriedBindCount).toBe(1);
-    expect(subscriber.boundSessionIds).toEqual([SESSION_ID]);
-    expect(subscriber.unboundSessionIds).toEqual([]);
-
-    // The first read placed the window; the retry owes the one that clears the failed open's mark.
-    await landReads(engine);
-    expect(reasonsSeen).toEqual(["subscribe", "subscribe"]);
-
-    engine.advance(PAST_EVERY_BEAT_MS);
-    expect(subscriber.appliedEventCountFor(SESSION_ID)).toBeGreaterThan(0);
-
-    subscriber.dispose();
-  });
-
   it("re-binds the one retained session when an unrelated stream open sees the wire", async () => {
     // The cycle this closes: the retry wanted a returning edge and the edge wanted a successful
     // bind. Nothing here opens a second session or reopens this one; the recovery is a
@@ -138,6 +110,9 @@ describe("SessionEventSubscriber: failed opens, and what one returning edge is w
     // The retry owes a read, so the recovered session is re-pulled, not merely re-subscribed.
     await landReads(engine);
     expect(reasonsSeen).toEqual(["subscribe", "subscribe"]);
+
+    engine.advance(PAST_EVERY_BEAT_MS);
+    expect(subscriber.appliedEventCountFor(SESSION_ID)).toBeGreaterThan(0);
 
     releaseMachineTail();
     subscriber.dispose();

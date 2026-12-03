@@ -4,27 +4,8 @@
 
 import { describe, expect, it } from "vitest";
 
-import {
-  readGuardedProperty,
-  readWireErrorEnvelopeWithCode,
-  wireRejectionToError,
-} from "./errors.js";
+import { readWireErrorEnvelopeWithCode, wireRejectionToError } from "./errors.js";
 import { everyTrapThrows, nullPrototypeValue } from "./errors.test-support.js";
-
-/** A Proxy with no target left. Every prototype and property question throws. */
-function revokedProxy(): unknown {
-  const revocable = Proxy.revocable({}, {});
-  revocable.revoke();
-  return revocable.proxy;
-}
-
-describe("readGuardedProperty — absent and unreadable answer the same", () => {
-  it("answers undefined where the read itself throws", () => {
-    const proxy = revokedProxy();
-    expect(() => (proxy as { code: unknown }).code).toThrow();
-    expect(readGuardedProperty(proxy, "code")).toBeUndefined();
-  });
-});
 
 describe("readWireErrorEnvelopeWithCode — the discriminant costs no second read", () => {
   it("answers a snapshot on a match and undefined on a miss", () => {

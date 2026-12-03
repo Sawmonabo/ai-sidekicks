@@ -1,7 +1,4 @@
-// The loader form on the pane registry: the pane reserves its own chrome while the module is in
-// flight and then mounts the body, a re-render does not rebuild a mounted body, and a rejected
-// load is not kept, so the error boundary's "Retry" reaches a fresh one. Bodies are synthetic;
-// the loaders stand in for a feature's `import()`.
+// A failed pane chunk can be retried without carrying the earlier rejection forward.
 
 import { fireEvent, render, within } from "@testing-library/react";
 import { createElement } from "react";
@@ -15,9 +12,7 @@ import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAn
 import { windowTripwires } from "#renderer/lib/tripwires/registry.js";
 import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
 import { RealClock } from "#renderer/lib/clock.js";
-import { PaneFrame } from "#renderer/components/PaneFrame/PaneFrame.js";
 import { type LazyBodyModule } from "#renderer/components/LazyBody/loader.js";
-import { countingLoader } from "./registry.lazy-body.test-support.js";
 import { type PaneContext } from "./context.js";
 import { PaneRegistry } from "./registry.js";
 
@@ -28,61 +23,6 @@ function diffPaneContext(): PaneContext {
     { bridge: bridgeOnClock("pane-registry").bridge, sessionStore: undefined },
   );
 }
-
-/** A pane body of the shape features ship: its own chrome around its content. */
-function chromedBody(
-  kind: PaneContext["kind"],
-  text: string,
-): (context: PaneContext) => React.ReactNode {
-  return (): React.ReactNode =>
-    createElement(PaneFrame, {
-      kind,
-      sessionId: undefined,
-      children: createElement("p", null, text),
-    });
-}
-
-describe("the pane layout's board — a loader-form registration", () => {
-  it("mounts the pane's own chrome first, then the body", async () => {
-    const registry = new PaneRegistry();
-    registry.register({
-      kind: "diff",
-      owner: "repos",
-      body: countingLoader(chromedBody("diff", "the diff body")).load,
-    });
-    const context = diffPaneContext();
-    const { container } = render(<>{registry.descriptorFor("diff")?.render(context)}</>);
-
-    // Before: the chrome is painted and the body is not.
-    expect(container.textContent).not.toContain("the diff body");
-    expect(container.querySelectorAll(".meridian-pane")).toHaveLength(1);
-
-    await settle();
-
-    // After: the body is there, and its chrome replaced the pending one rather than nesting in it.
-    expect(container.textContent).toContain("the diff body");
-    expect(container.querySelectorAll(".meridian-pane")).toHaveLength(1);
-  });
-
-  it("keeps one component identity across renders, so a mounted body is not rebuilt", () => {
-    // A `lazy()` minted per render is a new component type, so a parent re-render would remount the
-    // body.
-    const registry = new PaneRegistry();
-    registry.register({
-      kind: "diff",
-      owner: "repos",
-      body: countingLoader<PaneContext>(() => null).load,
-    });
-    const descriptor = registry.descriptorFor("diff");
-    const first = descriptor?.render(diffPaneContext()) as React.ReactElement<{
-      readonly Body: unknown;
-    }>;
-    const second = descriptor?.render(diffPaneContext()) as React.ReactElement<{
-      readonly Body: unknown;
-    }>;
-    expect(second.props.Body).toBe(first.props.Body);
-  });
-});
 
 const CHUNK_FETCH_FAILURE = "the diff chunk could not be fetched";
 

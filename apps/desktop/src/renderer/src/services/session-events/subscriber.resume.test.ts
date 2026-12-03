@@ -157,48 +157,34 @@ beforeEach(() => {
 });
 
 describe("SessionEventSubscriber: a stream that ends while its session is open", () => {
-  it.each<DaemonSubscriptionEnd>([{ reason: "completed" }, LINK_FAILED])(
-    "opens it again after its last cursor, losing and repeating nothing, when it ends $reason",
-    async (end) => {
-      const { subscriber, engine, opens, sequencesDelivered, lastCursorDelivered } =
-        await createResumeHarness();
-      engine.advance(HALFWAY_MS);
-      const cursorAtEnd = lastCursorDelivered();
-      expect(cursorAtEnd).toBeDefined();
-
-      opens[0]?.end(end);
-      engine.advance(PAST_EVERY_BEAT_MS);
-
-      expect(opens.map((open) => open.request)).toEqual([
-        { sessionId: SESSION_ID },
-        { sessionId: SESSION_ID, afterCursor: cursorAtEnd },
-      ]);
-      expect(sequencesDelivered).toEqual(engine.deliveredEvents().map((event) => event.sequence));
-      expect(subscriber.appliedEventCountFor(SESSION_ID)).toBe(
-        CONCURRENT_STREAMING_SCENARIO.beats.length,
-      );
-      expect(subscriber.boundSessionIds).toEqual([SESSION_ID]);
-
-      subscriber.dispose();
-    },
-  );
-
-  it("opens a stream that delivers and ends every time again only after growing waits", async () => {
-    const { subscriber, engine, opens, sequencesDelivered } = await createResumeHarness();
+  it("resumes after the last cursor and backs off when the replacement stream also fails", async () => {
+    const { subscriber, engine, opens, sequencesDelivered, lastCursorDelivered } =
+      await createResumeHarness();
     const beats = CONCURRENT_STREAMING_SCENARIO.beats;
     engine.advance(beats[0]!.atMs);
+    const firstCursor = lastCursorDelivered();
+    expect(firstCursor).toBeDefined();
     opens[0]?.end(LINK_FAILED);
     expect(opens).toHaveLength(2);
 
-    // The re-opened stream delivers and ends at once: the next open waits.
     engine.advance(beats[1]!.atMs - beats[0]!.atMs);
-    const deliveredBeforeSecondEnd = sequencesDelivered.length;
-    expect(deliveredBeforeSecondEnd).toBeGreaterThan(0);
+    const secondCursor = lastCursorDelivered();
+    expect(secondCursor).toBeDefined();
+    expect(secondCursor).not.toBe(firstCursor);
     opens[1]?.end(LINK_FAILED);
     engine.advance(REOPEN_WAITS_MS[1]! - 1);
     expect(opens).toHaveLength(2);
     engine.advance(1);
-    expect(opens).toHaveLength(3);
+
+    expect(opens.map((open) => open.request)).toEqual([
+      { sessionId: SESSION_ID },
+      { sessionId: SESSION_ID, afterCursor: firstCursor },
+      { sessionId: SESSION_ID, afterCursor: secondCursor },
+    ]);
+    engine.advance(PAST_EVERY_BEAT_MS);
+    expect(sequencesDelivered).toEqual(engine.deliveredEvents().map((event) => event.sequence));
+    expect(subscriber.appliedEventCountFor(SESSION_ID)).toBe(beats.length);
+    expect(subscriber.boundSessionIds).toEqual([SESSION_ID]);
 
     subscriber.dispose();
   });

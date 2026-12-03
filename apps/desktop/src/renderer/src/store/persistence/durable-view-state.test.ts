@@ -55,48 +55,27 @@ async function storeHoldingRecord(): Promise<UiStateStore> {
 }
 
 describe("hydrating a durable view state", () => {
-  it("keeps a value committed while the read was still in flight", async () => {
-    // `commit` installs and persists at once; the older record arriving after it must not
-    // overwrite it.
-    const state = stateOver(await storeHoldingRecord());
-    const hydration = state.hydrate();
-    await state.commit([...COMMITTED_IDS]);
-    await hydration;
-    expect(state.value).toStrictEqual(COMMITTED_IDS);
-  });
-
-  it("never signals a change back to the older record", async () => {
-    // Records every value a subscribed row would have rendered, from the first subscription
-    // onward. Counting emissions after the commit would miss it: the read can settle before
-    // the commit's write does.
-    const state = stateOver(await storeHoldingRecord());
-    const observedValues: (readonly string[])[] = [];
-    state.subscribe(() => {
-      observedValues.push(state.value);
-    });
-    const hydration = state.hydrate();
-    await state.commit([...COMMITTED_IDS]);
-    await hydration;
-    expect(observedValues).toStrictEqual([COMMITTED_IDS]);
-  });
-
-  it("still counts as hydrated, so a remount does not re-read over the newer value", async () => {
-    // The commit's write is still held at the store, which still answers the older record, so
-    // a remount's second `hydrate` that read again would put that record back.
+  it("keeps the new value through a late read and a remount before the write lands", async () => {
     const store = heldWriteStore();
     const seeded = store.writeGlobal(VIEW_STATE_KEY, "expansion", [...STORED_IDS]);
     await store.admitOneWrite();
     await seeded;
+
     const state = stateOver(store);
+    const observedValues: (readonly string[])[] = [];
+    state.subscribe(() => observedValues.push(state.value));
     const hydration = state.hydrate();
     const committing = state.commit([...COMMITTED_IDS]);
     await hydration;
+    expect((await store.readGlobal(VIEW_STATE_KEY))?.value).toStrictEqual(STORED_IDS);
 
     await state.hydrate();
-
     expect(state.value).toStrictEqual(COMMITTED_IDS);
+    expect(observedValues).toStrictEqual([COMMITTED_IDS]);
+
     await store.admitOneWrite();
     await committing;
+    expect((await store.readGlobal(VIEW_STATE_KEY))?.value).toStrictEqual(COMMITTED_IDS);
   });
 
   it("negative control: a commit AFTER the read settles is not treated as a race", async () => {
@@ -110,31 +89,21 @@ describe("hydrating a durable view state", () => {
 });
 
 describe("a durable view state whose store was replaced", () => {
-  it("drops its subscribers, so a late write notifies nobody", async () => {
-    const state = stateOver(openStore());
-    let notifications = 0;
-    state.subscribe(() => {
-      notifications += 1;
-    });
-    state.dispose();
-    await state.commit([...COMMITTED_IDS]);
-    expect(notifications).toBe(0);
-  });
+  it("never publishes a read that settles after the state was disposed", async () => {
+    const store = await storeHoldingRecord();
+    const disposed = stateOver(store);
+    const active = stateOver(store);
+    const observedValues: (readonly string[])[] = [];
+    disposed.subscribe(() => observedValues.push(disposed.value));
 
-  it("discards a hydration that was already in flight", async () => {
-    // Installing a record from the closed store would show the previous scenario's value.
-    const state = stateOver(await storeHoldingRecord());
-    const hydration = state.hydrate();
-    state.dispose();
-    await hydration;
-    expect(state.value).toStrictEqual([]);
-  });
+    const firstRead = disposed.hydrate();
+    const secondRead = active.hydrate();
+    disposed.dispose();
+    await Promise.all([firstRead, secondRead]);
 
-  it("negative control: the same hydration installs when nothing disposed it", async () => {
-    // Without this, the case above could pass over a state that discarded every record.
-    const state = stateOver(await storeHoldingRecord());
-    await state.hydrate();
-    expect(state.value).toStrictEqual(STORED_IDS);
+    expect(disposed.value).toStrictEqual([]);
+    expect(observedValues).toStrictEqual([]);
+    expect(active.value).toStrictEqual(STORED_IDS);
   });
 });
 
@@ -150,28 +119,16 @@ describe("a refusal this state has recovered from", () => {
     return { seen };
   }
 
-  it("tells its subscribers the failure has cleared", async () => {
-    // A recovery that cleared `lastRefusal` without emitting would leave a fixed failure on
-    // screen until an unrelated re-render.
-    const state = stateOver(openStore({ capacityBytes: CEILING_ADMITTING_A_SHORT_LIST }));
-    await state.commit([...STORED_IDS]);
-    const observed = recordRefusalsSeenBy(state);
-    await state.commit([...COMMITTED_IDS]);
-
-    expect(state.lastRefusal).toBeUndefined();
-    // The last emission must be the cleared value; the unguarded class only emits before the
-    // write, while the stale refusal stands.
-    expect(observed.seen.at(-1)).toBeUndefined();
-  });
-
-  it("negative control: a refusal is still published when the write fails", async () => {
-    // Without this, the case above could pass over a class that stopped emitting on settlement.
+  it("publishes a refusal and clears it once a subsequent write succeeds", async () => {
     const state = stateOver(openStore({ capacityBytes: CEILING_ADMITTING_A_SHORT_LIST }));
     const observed = recordRefusalsSeenBy(state);
     await state.commit([...STORED_IDS]);
-
     expect(state.lastRefusal?.code).toBe("quota-exceeded");
     expect(observed.seen.at(-1)).toBe("quota-exceeded");
+
+    await state.commit([...COMMITTED_IDS]);
+    expect(state.lastRefusal).toBeUndefined();
+    expect(observed.seen.at(-1)).toBeUndefined();
   });
 });
 
@@ -226,33 +183,14 @@ function heldWriteStore(options: { readonly capacityBytes?: number } = {}): Held
 }
 
 describe("a durable view state whose writes overlap", () => {
-  it("writes one snapshot per issued commit, in order, and leaves the newest durable", async () => {
-    // Both writes reaching the store at once would each carry a complete record, and the last
-    // to finish would win; the first assertion fails on an unserialized class.
-    const store = heldWriteStore();
-    const state = stateOver(store);
-
-    const pinnedFirst = state.commit([...STORED_IDS]);
-    const pinnedSecond = state.commit([...COMMITTED_IDS]);
-    expect(store.valuesWritten).toStrictEqual([STORED_IDS]);
-
-    await store.admitOneWrite();
-    await pinnedFirst;
-
-    await store.admitOneWrite();
-    await pinnedSecond;
-    expect(store.valuesWritten).toStrictEqual([STORED_IDS, COMMITTED_IDS]);
-    expect((await store.readGlobal(VIEW_STATE_KEY))?.value).toStrictEqual(COMMITTED_IDS);
-  });
-
-  it("spends no write on a snapshot a later act replaced before it was sent", async () => {
-    // Three acts, two writes: the middle snapshot never reached the store.
+  it("serializes overlapping writes and sends only the newest queued snapshot", async () => {
     const store = heldWriteStore();
     const state = stateOver(store);
 
     const pinnedFirst = state.commit([...STORED_IDS]);
     const pinnedSecond = state.commit([]);
     const pinnedThird = state.commit([...COMMITTED_IDS]);
+    expect(store.valuesWritten).toStrictEqual([STORED_IDS]);
 
     await store.admitOneWrite();
     await pinnedFirst;
@@ -261,7 +199,8 @@ describe("a durable view state whose writes overlap", () => {
 
     expect(store.valuesWritten).toStrictEqual([STORED_IDS, COMMITTED_IDS]);
     expect(state.value).toStrictEqual(COMMITTED_IDS);
-    // Both callers settle on the one write that carried the newest state.
+    expect((await store.readGlobal(VIEW_STATE_KEY))?.value).toStrictEqual(COMMITTED_IDS);
+    expect(replacing.outcome).toBe("written");
     expect(replaced).toStrictEqual(replacing);
   });
 

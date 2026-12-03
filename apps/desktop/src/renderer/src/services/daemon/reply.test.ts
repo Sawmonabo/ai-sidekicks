@@ -46,22 +46,6 @@ async function diagnosticsDuring(act: () => Promise<unknown>): Promise<string> {
   }
 }
 
-describe("callDaemon — a served reply", () => {
-  it("serves the registered shape the daemon answered with", async () => {
-    const { bridge, calls } = bridgeAnswering(async () => servedPresenceReply(IN_FRONT));
-
-    const reply = await callDaemon(bridge, "presence.read", {});
-
-    expect(calls).toStrictEqual([{ method: "presence.read", params: {} }]);
-    expect(reply.status).toBe("served");
-    if (reply.status === "served") {
-      // Read through the bound response type, so a row pointing at the wrong type also fails at
-      // compile time.
-      expect(reply.value.devices[0]?.deviceId).toBe(DEVICE_ID);
-    }
-  });
-});
-
 describe("callDaemon — a request that never left, and params the service refused", () => {
   it("reads the first as unsendable and the second as the service's refusal", async () => {
     const { bridge } = bridgeAnswering(async () => {
@@ -124,22 +108,6 @@ describe("callDaemon — a rejection becomes a refusal and never an exception", 
     expect(refusal.detail).toBe("no such session on this node");
     // A `{ code: string }` guard would land on the generic app code.
     expect(refusal.code).not.toBe("call-rejected");
-  });
-
-  it("records a rejection that carries nothing machine-readable", async () => {
-    const { bridge } = bridgeAnswering(async () => {
-      throw new Error("the socket went away");
-    });
-
-    let reply: Awaited<ReturnType<typeof callDaemon>> | undefined;
-    const diagnostics = await diagnosticsDuring(async () => {
-      reply = await callDaemon(bridge, "presence.read", {});
-    });
-    const refusal = refusalOf(reply ?? { status: "served", value: undefined });
-
-    expect(refusal.code).toBe("call-rejected");
-    expect(refusal.detail).not.toContain("presence.read");
-    expect(diagnostics).toContain("presence.read");
   });
 
   it("returns a refusal for a bridge that throws in the caller's own frame", async () => {

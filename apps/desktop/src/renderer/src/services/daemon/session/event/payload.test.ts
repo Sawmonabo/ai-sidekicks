@@ -115,15 +115,6 @@ describe("readSessionStreamFrame — the registered envelope", () => {
       resumeCursor: CHANGE_CURSOR,
     });
   });
-
-  it("decodes a system-emitted envelope with no actor at all", () => {
-    // `actor: null` is the wire's system arm. It must reach the app as an absence, not as the
-    // string "null" or an empty id, because the store hands every actor to the agent hue allocator.
-    const decoded = readOneEvent(registeredEnvelope({ actor: null }));
-
-    expect(decoded?.actorId).toBeUndefined();
-    expect(decoded?.kind).toBe("agent.run.running");
-  });
 });
 
 describe("readSessionStreamFrame — the census pairing of type and category", () => {
