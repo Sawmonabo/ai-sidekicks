@@ -10,6 +10,7 @@ use crate::driver::claude::session::scripted::settle;
 use crate::driver::contract::params_and_results::SessionProcessState;
 use crate::driver::session_control::DriverResumeResult;
 use crate::port::run_host::test_host::RecordedDelivery;
+
 // Killed by restarting past a full crash window: the fifth exit inside it reports the loop and
 // starts nothing.
 #[tokio::test(start_paused = true)]
@@ -24,12 +25,14 @@ async fn a_full_crash_window_reports_the_loop_and_restarts_nothing() {
         ScriptedDriver::exit(&current);
         current = fixture.next_start().await;
     }
+    let reported = fixture.relaunches.reported(4).await;
     fixture
         .starts
         .script_session(Arc::new(ScriptedChannel::default()));
 
+    // The exit cleans up a real socket before reporting the loop.
+    tokio::time::resume();
     ScriptedDriver::exit(&current);
-    // The loop's notice comes from the session's task, which load can delay past any fixed sleep.
     tokio::time::timeout(
         Duration::from_secs(10),
         fixture.engine.wait_until(|_| {
@@ -43,10 +46,10 @@ async fn a_full_crash_window_reports_the_loop_and_restarts_nothing() {
     )
     .await
     .expect("the crash loop is reported");
+    tokio::time::pause();
     tokio::time::sleep(RESTART_WAITS_PASSED).await;
 
     assert!(fixture.starts.take_started().is_empty());
-    let reported = fixture.relaunches.reported(4).await;
     assert_eq!(reported.len(), 4);
     assert!(
         reported.iter().all(
