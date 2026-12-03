@@ -27,6 +27,7 @@ use sidekicks_std::mutex_lock::lock;
 use zeroize::Zeroizing;
 
 mod files;
+pub(crate) mod follower;
 pub(crate) mod party;
 pub(crate) mod records;
 pub mod stop;
@@ -568,9 +569,8 @@ impl CommandChannel {
             .map(|admitted| admitted.process.clone())
     }
 
-    /// Closes the channel once its conversation ended, removing its folder and everything in it,
-    /// while its follower and its open prompts still hold it. Fails with the system's error when
-    /// the folder cannot be removed.
+    /// Removes the channel folder after the conversation ended and the folder watch has stopped.
+    /// Fails with the system's error when the folder cannot be removed.
     pub(crate) async fn close(&self) -> io::Result<()> {
         tokio::fs::remove_dir_all(&self.folder).await
     }

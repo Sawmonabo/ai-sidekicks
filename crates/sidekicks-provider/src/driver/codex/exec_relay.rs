@@ -42,7 +42,6 @@ use sidekicks_platforms::{PinnedProcess, Spawner};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::{OnceCell, mpsc};
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -55,6 +54,7 @@ use self::message::{MessageHead, RoutedMessage, text_of};
 use self::methods::{ClientMethod, INITIALIZED_METHOD};
 use crate::bearer_token::BearerToken;
 use crate::command::channel::CommandChannel;
+use crate::command::channel::follower::CommandChannelFollower;
 use crate::command::channel::records::LineCapture;
 use crate::command::running_set::RunningCommandSets;
 use crate::command::waiting_checks::InputWaitReader;
@@ -156,13 +156,7 @@ struct CommandRecord {
 struct SessionChannel {
     channel: Arc<CommandChannel>,
     environment: Vec<(String, String)>,
-    follower: JoinHandle<()>,
-}
-
-impl Drop for SessionChannel {
-    fn drop(&mut self) {
-        self.follower.abort();
-    }
+    follower: CommandChannelFollower,
 }
 
 /// One service's relay.
@@ -324,8 +318,7 @@ impl CodexExecRelay {
         let Some(channel) = channel.and_then(|cell| cell.get().cloned()) else {
             return Ok(());
         };
-        self.close_session_channel(session_id, &channel.channel)
-            .await
+        self.close_session_channel(session_id, &channel).await
     }
 
     // Closes `session_id`'s `channel`, which a session's close and an open that found its session
@@ -334,9 +327,9 @@ impl CodexExecRelay {
     async fn close_session_channel(
         &self,
         session_id: SessionId,
-        channel: &CommandChannel,
+        channel: &SessionChannel,
     ) -> std::io::Result<()> {
-        match channel.close().await {
+        match channel.follower.close_channel().await {
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
             Err(_) | Ok(()) => {}
         }
@@ -691,8 +684,7 @@ impl CodexExecRelay {
         if is_kept {
             return Ok(Some(channel));
         }
-        self.close_session_channel(session_id, &channel.channel)
-            .await?;
+        self.close_session_channel(session_id, &channel).await?;
         Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "the session closed while its command channel opened",
@@ -789,7 +781,7 @@ impl CodexExecRelay {
         Ok(Arc::new(SessionChannel {
             channel: Arc::clone(channel),
             environment,
-            follower,
+            follower: CommandChannelFollower::new(Arc::clone(channel), Some(follower)),
         }))
     }
 }

@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -26,11 +26,11 @@ use sidekicks_ipc::caller_process::contract::CallerProcessReader;
 use sidekicks_platforms::{FolderArrivalWatch, PinnedProcess, RUNS_COMMAND_WRAPPER};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
-use tokio::task::JoinHandle;
 
 pub(crate) use self::apart_run::ClaudeApartCommand;
 use self::apart_run::ClaudeApartRunCommands;
 use crate::command::askpass::command_prompt_environment;
+use crate::command::channel::follower::CommandChannelFollower;
 use crate::command::channel::records::{LineCapture, follow_channel_records};
 use crate::command::channel::{CommandChannel, command_channel_root};
 use crate::command::running_set::RunningCommandSets;
@@ -698,7 +698,7 @@ impl ClaudeCommandChannels {
             input_waits: Arc::clone(&self.input_waits),
             line_capture: self.line_capture.clone(),
             watch: Mutex::new(Some(watch)),
-            follower: Mutex::new(None),
+            follower: OnceLock::new(),
         }))
     }
 
@@ -726,7 +726,7 @@ pub(crate) struct ClaudeCommandChannel {
     input_waits: Arc<dyn InputWaitReader>,
     line_capture: LineCapture,
     watch: Mutex<Option<FolderArrivalWatch>>,
-    follower: Mutex<Option<JoinHandle<()>>>,
+    follower: OnceLock<CommandChannelFollower>,
 }
 
 impl ClaudeCommandChannel {
@@ -763,7 +763,8 @@ impl ClaudeCommandChannel {
     /// the session's running commands; a later call, for a restarted process, only binds it.
     pub(crate) fn follow(&self, process: PinnedProcess) {
         self.channel.bind(process);
-        let Some(watch) = lock(&self.watch).take() else {
+        let mut ready_watch = lock(&self.watch);
+        let Some(watch) = ready_watch.take() else {
             return;
         };
         let session_id = self.session_id;
@@ -776,27 +777,32 @@ impl ClaudeCommandChannel {
             Arc::clone(&self.input_waits),
             self.line_capture.clone(),
         );
-        *lock(&self.follower) = Some(tokio::spawn(async move {
-            // The watch failing ends the following; the commands' rows keep what the provider
-            // reports, without their output, input waits or prompts.
-            if let Err(error) = followed.await {
-                tracing::error!(
-                    %session_id,
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "a Claude Code process's command channel stopped being followed"
-                );
-            }
-        }));
+        self.follower.get_or_init(|| {
+            let task = tokio::spawn(async move {
+                // The watch failing ends the following; the commands' rows keep what the provider
+                // reports, without their output, input waits or prompts.
+                if let Err(error) = followed.await {
+                    tracing::error!(
+                        %session_id,
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "a Claude Code process's command channel stopped being followed"
+                    );
+                }
+            });
+            CommandChannelFollower::new(Arc::clone(&self.channel), Some(task))
+        });
+        drop(ready_watch);
     }
 
     /// Stops following and removes the channel, once every process it served ended; a restarted
     /// process of the session follows the same channel instead. Fails with the system's error
     /// when the folder cannot be removed.
     pub(crate) async fn close(&self) -> io::Result<()> {
-        if let Some(follower) = lock(&self.follower).take() {
-            follower.abort();
-        }
-        self.channel.close().await
+        drop(lock(&self.watch).take());
+        self.follower
+            .get_or_init(|| CommandChannelFollower::new(Arc::clone(&self.channel), None))
+            .close_channel()
+            .await
     }
 }
 
