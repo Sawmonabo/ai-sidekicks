@@ -253,11 +253,6 @@ pub(crate) struct RecordingUsage {
 }
 
 impl RecordingUsage {
-    /// Every set of quota windows taken so far, a push or a whole set, with its account, in order.
-    pub(crate) fn quota_windows(&self) -> Vec<(ProviderAccountId, Vec<ProviderQuotaWindow>)> {
-        lock(&self.quota_windows).clone()
-    }
-
     /// Every delta metered so far, with where it came from, in order.
     pub(crate) fn metered(&self) -> Vec<MeteredUsage> {
         lock(&self.metered).clone()
@@ -370,13 +365,6 @@ impl ScriptedAttachments {
     pub(crate) fn slow_file(&self, delay: Duration) -> ArtifactId {
         let artifact_id = ArtifactId::try_from(mint_uuid_v7()).expect("a minted UUID is an id");
         lock(&self.delays).insert(artifact_id, delay);
-        artifact_id
-    }
-
-    /// A PNG picture stored at `path`, named by its file name.
-    pub(crate) fn picture(&self, path: PathBuf) -> ArtifactId {
-        let artifact_id = ArtifactId::try_from(mint_uuid_v7()).expect("a minted UUID is an id");
-        lock(&self.pictures).insert(artifact_id, path);
         artifact_id
     }
 }

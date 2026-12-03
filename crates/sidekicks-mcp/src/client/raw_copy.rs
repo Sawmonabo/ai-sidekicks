@@ -108,13 +108,6 @@ impl RawReplyCopy {
             .map(|(id, _)| id.clone())?;
         replies.kept.remove(&id).map(|(_, message)| message)
     }
-
-    /// Whether the copy holds no reply and awaits none.
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
-        let replies = lock(&self.replies);
-        replies.awaited.is_empty() && replies.kept.is_empty()
-    }
 }
 
 /// The ids of the server's requests detached from a closing connection, each until the client's

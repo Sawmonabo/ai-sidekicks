@@ -12,8 +12,8 @@ use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id
 use sidekicks_store::events::log_service::test_fixture::open_log;
 
 use super::{
-    LIMIT_INTERRUPT_ID, PERSON_INTERRUPT_ID, STEP_INTERRUPT_ID, limit_record, record_interrupt,
-    running_at, step_limit_reached, token_limit_reached,
+    LIMIT_INTERRUPT_ID, PERSON_INTERRUPT_ID, STEP_INTERRUPT_ID, limit_record, running_at,
+    step_limit_reached, token_limit_reached,
 };
 use crate::questions::schema::schema_parts;
 use crate::run::engine::errors::RunEngineError;

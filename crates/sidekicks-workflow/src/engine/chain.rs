@@ -199,12 +199,9 @@ static CHAIN_HELD_STEPS_SQL: LazyLock<String> = LazyLock::new(|| {
 
 /// The wait a chain's question is asked under: its first run's own id, so a card raised again
 /// after a restart is the same card.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start's handlers and the tick, which ask and answer a chain's question"
-    )
+#[expect(
+    dead_code,
+    reason = "the start's handlers and the tick, which ask and answer a chain's question"
 )]
 pub(crate) fn chain_wait_id(root: &WorkflowRunId) -> UuidTextForm {
     UuidTextForm::new(root.text().as_str()).expect("a run id is a UUID in its text form")
@@ -257,12 +254,9 @@ struct StoredNameOutOfBounds;
 
 /// The question's words: the workflow's name, the runs counted with thousands separators and the
 /// first run's start in `time_zone`, its hour written as `hour_field` says, both the machine's.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start's handlers and the tick, which ask and answer a chain's question"
-    )
+#[expect(
+    dead_code,
+    reason = "the start's handlers and the tick, which ask and answer a chain's question"
 )]
 pub(crate) fn chain_question_prompt(
     question: &ChainQuestion,
@@ -280,12 +274,9 @@ pub(crate) fn chain_question_prompt(
 }
 
 // `count` with a comma between each group of three digits: 2,000.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start's handlers and the tick, which ask and answer a chain's question"
-    )
+#[expect(
+    dead_code,
+    reason = "the start's handlers and the tick, which ask and answer a chain's question"
 )]
 fn grouped_thousands(count: u64) -> String {
     let digits = count.to_string();
@@ -302,12 +293,9 @@ fn grouped_thousands(count: u64) -> String {
 /// The card that asks `question` as `prompt`, raised on the chain's first run, in its session,
 /// under [`chain_wait_id`] and the workflow's name; it names no step, since the question belongs to
 /// the run.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start's handlers and the tick, which ask and answer a chain's question"
-    )
+#[expect(
+    dead_code,
+    reason = "the start's handlers and the tick, which ask and answer a chain's question"
 )]
 pub(crate) fn chain_card_request(
     question: &ChainQuestion,
@@ -419,74 +407,17 @@ pub(crate) fn keep_going_write(
 
 #[cfg(test)]
 mod tests {
-    use super::{ChainHeldStep, KeepGoingAnswer, KeepGoingRefusal};
+    use super::{KeepGoingAnswer, KeepGoingRefusal};
     use crate::runs::gate_resolution::tests::gate_answer;
-    use crate::test_rows::{TEST_NODE_ID, TEST_SESSION_ID};
     use rstest::rstest;
-    use rusqlite::Connection;
     use sidekicks_contracts::approval::ApprovalDecision;
-    use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_contracts::wire::integer::SafeInt;
-    use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
     use sidekicks_contracts::workflow::run::gate_resolution::WorkflowGateKind;
     use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-    use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 
-    const DEFINITION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e80";
-    const VERSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e81";
     const ROOT_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e82";
     const FIRST_JOINED_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e83";
     fn run_id(text: &str) -> WorkflowRunId {
         WorkflowRunId::new(text).expect("the test's run id")
-    }
-
-    fn held_step(run: &str, execution_index: u64) -> ChainHeldStep {
-        ChainHeldStep {
-            session_id: SessionId::new(TEST_SESSION_ID).expect("the test's session"),
-            step: WorkflowStepKey {
-                workflow_run_id: run_id(run),
-                node_id: WorkflowNodeId::new(TEST_NODE_ID.to_owned()).expect("the test's node"),
-                attempt: SafeInt::new(1).expect("a first attempt"),
-                execution_index: SafeInt::new(execution_index).expect("an execution index"),
-            },
-        }
-    }
-
-    // Each stored answer's sequence, node, gate kind, category and outcome.
-    type GateRow = (i64, Option<String>, String, Option<String>, String);
-
-    fn gate_rows(rows: &Connection) -> Vec<GateRow> {
-        rows.prepare(
-            "SELECT sequence, node_id, gate_kind, approval_category, outcome \
-             FROM workflow_gate_resolutions ORDER BY rowid",
-        )
-        .expect("the test reads the answers")
-        .query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
-        })
-        .expect("the test reads the answers")
-        .collect::<rusqlite::Result<_>>()
-        .expect("the answers read")
-    }
-
-    // The `Keep going` of the test chain's first run, its answer id ending in `id_suffix`.
-    fn keep_going(id_suffix: u8) -> KeepGoingAnswer {
-        KeepGoingAnswer::new(
-            &run_id(ROOT_RUN_ID),
-            gate_answer(
-                ROOT_RUN_ID,
-                id_suffix,
-                WorkflowGateKind::Chain,
-                ApprovalDecision::Approved,
-            ),
-        )
-        .expect("the first run's approval keeps its chain going")
     }
 
     /// Mutation: drop the outcome check, so `Stop them all` marks the chain kept going; or drop

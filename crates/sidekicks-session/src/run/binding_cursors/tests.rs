@@ -22,7 +22,6 @@ use sidekicks_contracts::transcript::turn_attribution::{EpochPosition, RUN_START
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_provider::account::observer::AccountLiveTurns as _;
 use sidekicks_provider::driver::test_registry::first_provider;
 use sidekicks_provider::run::delivery::DeliveryOperation;
 use sidekicks_provider::runtime_binding::store::{

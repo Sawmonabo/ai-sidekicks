@@ -26,8 +26,7 @@ use crate::driver::codex::session::detached_conversation::{
 };
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::session::side_questions::test_copies::{
-    ANSWER, CopyTurnEnding, read_only_profile, resting_session_ask, serve_copy,
-    serve_unprofiled_copy,
+    ANSWER, read_only_profile, resting_session_ask, serve_copy, serve_unprofiled_copy,
 };
 use crate::driver::codex::session::side_questions::{
     CodexSideQuestions, THREAD_FORK_METHOD, request_copy_fork, start_turn,
@@ -58,11 +57,7 @@ async fn a_session_ask_copy_runs_untrusted_with_no_daemon_entry_and_answers_only
     let side_questions = CodexSideQuestions::new(Arc::clone(&session.engine) as _, tasks.clone());
     let params = resting_session_ask(session.task.record.session_id, Path::new("/"));
     let profile = read_only_profile(folder.path());
-    let served = tokio::spawn(serve_copy(
-        listener,
-        profile.clone(),
-        CopyTurnEnding::Answered,
-    ));
+    let served = tokio::spawn(serve_copy(listener, profile.clone()));
 
     let answer = side_questions
         .ask_at_rest(

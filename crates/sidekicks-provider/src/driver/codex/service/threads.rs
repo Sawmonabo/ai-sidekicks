@@ -392,11 +392,6 @@ mod tests {
         (threads, reports)
     }
 
-    // An index holding at most `max_held_frames` of any size for `TIMEOUT`.
-    fn index(max_held_frames: usize) -> (Arc<Mutex<CodexServiceThreads>>, Reports) {
-        index_within(max_held_frames, usize::MAX)
-    }
-
     // A frame whose params pass the byte bound pushes out as many of the oldest as it takes, and
     // one larger than the bound alone pushes out itself. Killed by a bound on the count alone
     // (nothing pushed out) and by the bytes of a frame let go left counted (the third frame pushes

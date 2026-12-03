@@ -1,7 +1,6 @@
 use std::time::SystemTime;
 
 use jiff::{SignedDuration, Timestamp};
-use rusqlite::params;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::wire::instant::WireInstant;
 use tokio::time::timeout;
@@ -214,19 +213,6 @@ fn resume_lines(harness: &Harness, record: &str) -> Vec<Map<String, Value>> {
         .into_iter()
         .filter(|line| line.get("deadline") == Some(&json!("resumeAt")))
         .collect()
-}
-
-/// When the scope's run started, as its row stores it.
-fn run_started_at(harness: &Harness) -> Timestamp {
-    let started_at: String = harness
-        .rows
-        .query_row(
-            "SELECT started_at FROM workflow_runs WHERE id = ?1",
-            params![harness.scope.run_id.text().as_str()],
-            |row| row.get(0),
-        )
-        .expect("the run's row reads");
-    started_at.parse().expect("a stored instant reads")
 }
 
 /// `at` on the wall clock.

@@ -1,94 +1,15 @@
 use std::sync::Arc;
 
-use futures::FutureExt as _;
-use futures::future::BoxFuture;
-use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_contracts::session::id::SessionId;
-use tokio::sync::oneshot;
-use tokio::time::Instant;
 
-use crate::driver::codex::server_requests::{
-    CodexInboundServerRequest, CodexServerRequestDecision,
-};
 use crate::driver::codex::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_codex_service,
 };
-use crate::driver::codex::session::inbound::{
-    CodexAccountMove, CodexSessionCall, CodexSessionInboundHandler, CodexSessionInboundReceiver,
-    codex_session_inbound,
-};
-use crate::driver::codex::session::lifecycle_call::CodexLifecycleCall;
-use crate::driver::codex::telemetry::exported_response::CodexExportedResponse;
-use crate::driver::codex::transport::connection::CodexForgottenRequest;
-use crate::driver::contract::error::DriverError;
+use crate::driver::codex::session::inbound::{CodexSessionInboundReceiver, codex_session_inbound};
 use crate::driver::test_registry::new_session_id;
 
 const THREAD: &str = "thread-1";
-
-// The frames that reached the session, by method, and its held markers, in order.
-#[derive(Default)]
-struct SessionFrames {
-    methods: Vec<String>,
-}
-
-/// How a held marker reads among the session's frames.
-fn held_marker(is_held: bool) -> String {
-    format!("held: {is_held}")
-}
-
-impl CodexSessionInboundHandler for SessionFrames {
-    fn frame(&mut self, method: String, _params: Box<RawValue>) -> BoxFuture<'_, ()> {
-        self.methods.push(method);
-        async {}.boxed()
-    }
-
-    fn ask(
-        &mut self,
-        _request: CodexInboundServerRequest,
-        _decision: oneshot::Sender<Result<CodexServerRequestDecision, DriverError>>,
-    ) -> BoxFuture<'_, ()> {
-        unreachable!("the service asks nothing")
-    }
-
-    fn asks_withdrawn(&mut self, _dropped: Vec<CodexForgottenRequest>) -> BoxFuture<'_, ()> {
-        unreachable!("the connection stays open")
-    }
-
-    fn held_thread(&mut self, _thread_id: String, is_held: bool) {
-        self.methods.push(held_marker(is_held));
-    }
-
-    fn side_question_released(&mut self, _thread_id: String) {}
-
-    fn next_deadline(&self) -> Option<Instant> {
-        None
-    }
-
-    fn deadline_reached(&mut self, _now: Instant) -> BoxFuture<'_, ()> {
-        unreachable!("no deadline waits")
-    }
-
-    fn call(&mut self, _call: CodexSessionCall) -> BoxFuture<'_, ()> {
-        unreachable!("the driver makes no call")
-    }
-
-    fn lifecycle(&mut self, _call: CodexLifecycleCall) -> BoxFuture<'_, ()> {
-        unreachable!("the driver makes no call")
-    }
-
-    fn account_moved(&mut self, _account_move: CodexAccountMove) -> BoxFuture<'_, ()> {
-        unreachable!("no account moves")
-    }
-
-    fn exported_responses(&mut self, _responses: Vec<CodexExportedResponse>) -> BoxFuture<'_, ()> {
-        async {}.boxed()
-    }
-
-    fn settings_reading_began(&mut self) -> BoxFuture<'_, ()> {
-        async {}.boxed()
-    }
-}
 
 // Holds `THREAD` for a session with a queue attached, answering the first list read with one
 // running command.
@@ -118,10 +39,6 @@ async fn next_thread_request(scripted: &mut ScriptedCodexService, method: &str) 
     let request = scripted.next_request(method).await;
     assert_eq!(request["params"]["threadId"], THREAD, "{request}");
     request
-}
-
-fn frame(method: &str, params: &Value) -> Value {
-    json!({"jsonrpc": "2.0", "method": method, "params": params})
 }
 
 // Fails when a session's close leaves a command of a conversation it moved off running, skips a

@@ -213,28 +213,14 @@ fn log_failed_start(in_flight: &InFlightStart, error: &io::Error) {
 #[cfg(test)]
 mod tests {
     use std::future;
-    use std::process::ExitStatus;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use tokio::sync::oneshot;
     use tokio::time::sleep;
 
     use super::*;
 
-    // What the recording starter hands back from each start.
-    #[derive(Clone, Copy)]
-    enum Answer {
-        Unwatched,
-        Watched,
-        Stuck,
-    }
-
-    // Counts each start and hands back `answer`, a watched start's exit held until `exit_all` and a
-    // stuck start never answering.
     struct RecordingStarter {
-        answer: Answer,
         launches: AtomicUsize,
-        exits: Mutex<Vec<oneshot::Sender<()>>>,
     }
 
     impl RecordingStarter {
@@ -246,29 +232,13 @@ mod tests {
     impl WindowlessAppStarter for RecordingStarter {
         fn launch_app(&self) -> BoxFuture<'static, io::Result<WindowlessLaunch>> {
             self.launches.fetch_add(1, Ordering::SeqCst);
-            let launch = match self.answer {
-                Answer::Stuck => return Box::pin(future::pending()),
-                Answer::Unwatched => WindowlessLaunch::Unwatched,
-                Answer::Watched => {
-                    let (exited, exit) = oneshot::channel();
-                    lock(&self.exits).push(exited);
-                    WindowlessLaunch::Watched {
-                        exit: Box::pin(async move {
-                            exit.await.map_err(io::Error::other)?;
-                            Ok(ExitStatus::default())
-                        }),
-                    }
-                }
-            };
-            Box::pin(future::ready(Ok(launch)))
+            Box::pin(future::ready(Ok(WindowlessLaunch::Unwatched)))
         }
     }
 
-    fn launcher_over(answer: Answer) -> (Arc<RecordingStarter>, BannerLauncher) {
+    fn launcher_over() -> (Arc<RecordingStarter>, BannerLauncher) {
         let starter = Arc::new(RecordingStarter {
-            answer,
             launches: AtomicUsize::new(0),
-            exits: Mutex::new(Vec::new()),
         });
         let launcher = BannerLauncher::new(Arc::clone(&starter) as Arc<dyn WindowlessAppStarter>);
         (starter, launcher)
@@ -277,7 +247,7 @@ mod tests {
     // Killed by a launcher that drops the in-flight guard.
     #[tokio::test(start_paused = true)]
     async fn two_requests_with_none_open_start_once() {
-        let (starter, launcher) = launcher_over(Answer::Unwatched);
+        let (starter, launcher) = launcher_over();
 
         launcher.request_start();
         sleep(Duration::from_millis(1)).await;

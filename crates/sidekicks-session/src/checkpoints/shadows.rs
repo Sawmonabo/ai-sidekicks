@@ -7,14 +7,14 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
-    CloneRefusal, FILE_CHANGE_TIME_CAN_BE_COARSE, FileFacts, RegularFileOpen, Volume, VolumeId,
+    CloneRefusal, FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts, RegularFileOpen, Volume, VolumeId,
     create_missing_private_folders, create_private_folder, create_volume_folder, file_facts,
     file_facts_of, open_regular_file, read_volume, real_path,
 };
@@ -69,8 +69,10 @@ pub enum ShadowTaken {
 pub enum ShadowComparison {
     /// Every fact is the shadow's, and no time is too close to the shadow's capture to trust.
     Unchanged,
-    /// A fact differs or could not be read, or a time is too close to the capture to trust.
+    /// A fact differs or could not be read.
     Changed,
+    /// The facts agree, but do not prove whether the bytes changed.
+    Unverified,
 }
 
 impl ShadowPlaces {
@@ -364,30 +366,86 @@ pub fn large_folder(owner_folder: &Path) -> PathBuf {
     owner_folder.join(CAPTURES_SEGMENT).join(LARGE_SEGMENT)
 }
 
-/// Whether the file whose facts read `now`, `None` when it is gone or did not read, changed since
-/// `shadow` was taken. A shadow with no facts, a gone file and any differing fact are changes, and
-/// so is a modified or changed time within the shadow folder's time precision of the capture's
-/// clock, which a write in that same tick would not move.
+/// Compares the live facts with `shadow`'s. Missing or different facts are changes. Matching
+/// facts within the capture's time precision may conceal writes in the same filesystem tick.
 pub fn compare_shadow(shadow: &Shadow, now: Option<FileFacts>) -> ShadowComparison {
     let (Some(then), Some(now)) = (shadow.facts, now) else {
         return ShadowComparison::Changed;
     };
+    if then != now {
+        return ShadowComparison::Changed;
+    }
     // Measuring settable mtime precision does not measure the kernel's automatic inode updates.
-    let precision = if FILE_CHANGE_TIME_CAN_BE_COARSE {
+    let precision = if FILE_CHANGE_TIMES_MAY_MISS_WRITES {
         shadow.time_precision.max(COARSEST_TIME_PRECISION)
     } else {
         shadow.time_precision
     };
     let precision = i128::try_from(precision.as_nanos()).unwrap_or(i128::MAX);
     let is_racy = |time: i128| shadow.taken_at.as_nanosecond().saturating_sub(time) < precision;
-    if then != now || is_racy(then.modified) || is_racy(then.changed) {
-        ShadowComparison::Changed
-    } else {
+    if !is_racy(then.modified) && !is_racy(then.changed) {
         ShadowComparison::Unchanged
+    } else if FILE_CHANGE_TIMES_MAY_MISS_WRITES {
+        ShadowComparison::Unverified
+    } else {
+        ShadowComparison::Changed
     }
 }
 
-/// The file-system calls a shadow's placement makes, apart so each placement can be shown with
+const SHADOW_PREFIX_BYTES: usize = 4096;
+
+/// Looks for a proven change when metadata is inconclusive. Reads at most one prefix from each
+/// file, charging both against `remaining_bytes`. A matching prefix only proves equality when
+/// both files ended there. Read errors leave the comparison unverified.
+pub(super) fn compare_shadow_prefix(
+    shadow: &Shadow,
+    checkout: &Path,
+    remaining_bytes: &mut usize,
+) -> io::Result<ShadowComparison> {
+    let (ShadowContent::Cloned { clone_path, .. }, Some(facts)) = (&shadow.content, shadow.facts)
+    else {
+        return Ok(ShadowComparison::Unverified);
+    };
+    let bytes = SHADOW_PREFIX_BYTES.min(*remaining_bytes / 2);
+    let bytes = bytes.min(usize::try_from(facts.size).unwrap_or(usize::MAX));
+    if bytes == 0 {
+        return Ok(ShadowComparison::Unverified);
+    }
+    *remaining_bytes -= bytes * 2;
+    let path = Path::new(shadow.path.as_str());
+    let Ok(relative) = path.strip_prefix(checkout) else {
+        return Ok(ShadowComparison::Unverified);
+    };
+    let clone = Path::new(clone_path.as_str());
+    let (Some(parent), Some(name)) = (clone.parent(), clone.file_name()) else {
+        return Ok(ShadowComparison::Unverified);
+    };
+    let (RegularFileOpen::Opened(mut before), RegularFileOpen::Opened(mut after)) = (
+        open_regular_file(parent, Path::new(name))?,
+        open_regular_file(checkout, relative)?,
+    ) else {
+        return Ok(ShadowComparison::Unverified);
+    };
+    if file_facts_of(&before)?.size != facts.size || file_facts_of(&after)? != facts {
+        return Ok(ShadowComparison::Unverified);
+    }
+    let mut previous = [0; SHADOW_PREFIX_BYTES];
+    let mut current = [0; SHADOW_PREFIX_BYTES];
+    before.read_exact(&mut previous[..bytes])?;
+    after.read_exact(&mut current[..bytes])?;
+    if file_facts_of(&after)? != facts {
+        return Ok(ShadowComparison::Unverified);
+    }
+    if previous[..bytes] != current[..bytes] {
+        Ok(ShadowComparison::Changed)
+    } else if u64::try_from(bytes).is_ok_and(|bytes| bytes == facts.size) {
+        Ok(ShadowComparison::Unchanged)
+    } else {
+        Ok(ShadowComparison::Unverified)
+    }
+}
+
+// The file-system calls a shadow's placement makes, apart so each placement can be shown with
 /// answers a test chooses.
 trait ShadowFiles {
     /// Opens `relative` under `checkout` through no link, as `open_regular_file` does.

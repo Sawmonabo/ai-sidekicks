@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::http::header::LOCATION;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse as _, Response};
 use tokio::sync::Notify;
@@ -26,10 +25,6 @@ pub(crate) struct Received {
 pub(crate) enum Answer {
     /// This status with no body.
     Status(StatusCode),
-    /// A `302` to another path on the double.
-    Redirect,
-    /// No answer, ever.
-    Hang,
     /// This status once the test releases it with `notify_one`.
     Released(Arc<Notify>, StatusCode),
 }
@@ -96,8 +91,6 @@ pub(crate) async fn closed_port() -> u16 {
 async fn answer_with(answer: Answer) -> Response {
     match answer {
         Answer::Status(status) => status.into_response(),
-        Answer::Redirect => (StatusCode::FOUND, [(LOCATION, "/elsewhere")]).into_response(),
-        Answer::Hang => std::future::pending().await,
         Answer::Released(release, status) => {
             release.notified().await;
             status.into_response()

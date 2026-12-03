@@ -8,7 +8,7 @@ use rstest::rstest;
 use serde_json::json;
 use sidekicks_contracts::artifacts::operations::ArtifactListEntry;
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::plan::{PlanHandedOffPayload, PlanHoldEndedReason, PlanId, PlanState};
+use sidekicks_contracts::plan::{PlanHandedOffPayload, PlanHoldEndedReason, PlanState};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -151,8 +151,8 @@ async fn a_lost_hold_reopens_a_holding_plan_once_and_leaves_a_codex_plan(
     let codex_fixture = Fixture::new().await;
     let codex = codex_fixture.take(false).await;
 
-    for (fixture, plan_id) in [(&holding_fixture, holding), (&codex_fixture, codex)] {
-        end_hold(fixture, plan_id, end).await;
+    for fixture in [&holding_fixture, &codex_fixture] {
+        end_hold(fixture, end).await;
     }
 
     let ended = holding_fixture.payloads("plan.hold.ended");
@@ -167,8 +167,7 @@ async fn a_lost_hold_reopens_a_holding_plan_once_and_leaves_a_codex_plan(
     assert_eq!(codex_fixture.state(codex), "waiting");
 }
 
-/// Ends the hold of `plan_id`, the fixture's one plan, as `end` does.
-async fn end_hold(fixture: &Fixture, plan_id: PlanId, end: HoldEnd) {
+async fn end_hold(fixture: &Fixture, end: HoldEnd) {
     match end {
         HoldEnd::Restart => {
             for _ in 0..2 {

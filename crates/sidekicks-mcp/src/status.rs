@@ -167,12 +167,6 @@ impl McpServerStatusTracker {
         lock(&self.legs).session_server_readings(session_id)
     }
 
-    /// How many legs are remembered, retired ones included.
-    #[cfg(test)]
-    fn leg_count(&self) -> usize {
-        lock(&self.legs).leg_count()
-    }
-
     /// Hands the reading's binding to the drain and sends its changes; called under the state
     /// lock, so notices leave in the order their changes were applied.
     fn apply(&self, outcome: ObservationOutcome) {

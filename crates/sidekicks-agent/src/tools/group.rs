@@ -2,11 +2,14 @@
 //! loads them up front or defers them, and which of their calls a cancel can stop. Each tool list
 //! the server answers a spawn is built from the groups its provider gets.
 
+use garde::Validate;
+use rmcp::model::JsonObject;
 use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
-use sidekicks_contracts::schema::{
-    ListedSchemaError, ReceivedCheckError, listed_schema_for, received_check,
-};
+use sidekicks_contracts::jsonrpc::issue::{IssuePathSegment, received_issues};
+use sidekicks_contracts::schema::{ListedSchemaError, ReceivedCheckError, listed_schema_for};
+use sidekicks_contracts::wire::attachment::check_received;
 
 use crate::tools::gate::CallbackToolGate;
 use crate::tools::session::{self, ToolDescription, ask, remind, send, start, wait};
@@ -23,12 +26,12 @@ pub struct AgentTool {
     pub listed_schema: fn() -> Result<Value, ListedSchemaError>,
     /// The first fault the received check finds in a call's arguments, `None` when it takes them;
     /// fails where the check cannot be built.
-    pub received_fault: fn(&Value) -> Result<Option<String>, ReceivedCheckError>,
+    pub received_fault: fn(&JsonObject) -> Result<Option<String>, ReceivedCheckError>,
 }
 
 impl AgentTool {
     /// The tool described by `description` and gated by `gate`, whose arguments are a `T`.
-    pub const fn of<T: JsonSchema + 'static>(
+    pub const fn of<T: JsonSchema + DeserializeOwned + Validate<Context = ()> + 'static>(
         description: ToolDescription,
         gate: CallbackToolGate,
     ) -> Self {
@@ -42,16 +45,28 @@ impl AgentTool {
 }
 
 // The first fault `T`'s received check finds in `arguments`, led by the field it is in.
-fn received_fault<T: JsonSchema + 'static>(
-    arguments: &Value,
-) -> Result<Option<String>, ReceivedCheckError> {
-    let check = received_check::<T>()?;
-    Ok(check.validate(arguments).err().map(|fault| {
-        let field = fault.instance_path().to_string();
+fn received_fault<T>(arguments: &JsonObject) -> Result<Option<String>, ReceivedCheckError>
+where
+    T: JsonSchema + DeserializeOwned + Validate<Context = ()> + 'static,
+{
+    let json = serde_json::to_vec(arguments).expect("MCP arguments are JSON values");
+    let Err(refused) = check_received::<T>(&json, Vec::new()) else {
+        return Ok(None);
+    };
+    Ok(received_issues(refused)?.into_iter().next().map(|issue| {
+        let field = issue
+            .path
+            .into_iter()
+            .map(|segment| match segment {
+                IssuePathSegment::Member(name) => name,
+                IssuePathSegment::Index(index) => index.get().to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(".");
         if field.is_empty() {
-            fault.to_string()
+            issue.message
         } else {
-            format!("{field}: {fault}")
+            format!("{field}: {}", issue.message)
         }
     }))
 }

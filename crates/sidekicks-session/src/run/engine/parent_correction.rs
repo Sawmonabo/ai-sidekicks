@@ -102,11 +102,9 @@ mod tests {
         log: TestLog,
         engine: Arc<RunEngine>,
         session_id: SessionId,
-        lead: RunId,
         child: RunId,
         caller: RunId,
         grandchild: RunId,
-        other_session_lead: RunId,
         _home: TempDir,
     }
 
@@ -121,38 +119,16 @@ mod tests {
             let child = queue_run(&engine, session_id, Some(lead)).await;
             let caller = queue_run(&engine, session_id, Some(lead)).await;
             let grandchild = queue_run(&engine, session_id, Some(child)).await;
-            let other_session_lead = queue_run(&engine, test_session_id(), None).await;
             Self {
                 database,
                 log,
                 engine,
                 session_id,
-                lead,
                 child,
                 caller,
                 grandchild,
-                other_session_lead,
                 _home: home,
             }
-        }
-
-        /// How many events the log holds, every session's.
-        fn event_count(&self) -> i64 {
-            self.database
-                .reader()
-                .query_row("SELECT COUNT(*) FROM session_events", [], |row| row.get(0))
-                .expect("the test counts the log")
-        }
-
-        /// Ends the run `completed`.
-        fn end(&self, run_id: &RunId) {
-            self.database
-                .reader()
-                .execute(
-                    "UPDATE runs SET state = 'completed' WHERE run_id = ?1",
-                    [run_id.text().as_str()],
-                )
-                .expect("the test ends the run");
         }
     }
 

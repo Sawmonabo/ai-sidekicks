@@ -9,7 +9,6 @@ use std::sync::Arc;
 use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::json;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::{CAN_BIND_A_SOCKET_LISTENER, short_socket_folder};
 use sidekicks_std::port_registration::PortRegistration;
 
@@ -37,11 +36,6 @@ const UNMOVED_THREAD: &str = "thread-unmoved";
 
 /// The API key sealed for the test's account, which its service is handed at each start.
 const TEST_KEY: &str = "sk-the-key-each-start-hands-the-service";
-
-// The account named `name`.
-fn account(name: &str) -> ProviderAccountId {
-    ProviderAccountId::new(name.to_owned()).expect("the test's account id is valid")
-}
 
 // Fails when an account's start after a daemon restarted in the middle of a build move reads only
 // the home socket's record: it joins the first service, which the move replaced, and leaves the

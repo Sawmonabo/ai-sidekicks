@@ -22,7 +22,6 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use interprocess::local_socket::traits::tokio::Listener as _;
-use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -84,12 +83,6 @@ pub(super) struct LiveCodexSession {
     pub(super) questions: Arc<PortRegistration<Arc<dyn QuestionPort>>>,
     /// The run engine and its dispatch, which record each call the driver makes.
     pub(super) engine: Arc<RecordingRunEngine>,
-    /// The database the binding store writes, which the driver's binding writer holds too, so no
-    /// test that leaves this field unbound drops the file under the driver.
-    pub(super) database: Arc<TestDatabase>,
-    /// What each turn the daemon starts on the session opens on, which opens none until a test
-    /// names a binding.
-    pub(super) daemon_turn_bindings: Arc<TestDaemonTurnBindings>,
 }
 
 /// The binding store the driver writes, holding the database its file is in for as long as the
@@ -135,46 +128,38 @@ impl RuntimeBindingWriter for DatabaseHeldBindings {
 impl LiveCodexSession {
     /// The session with `steers` sent into its turn and not yet echoed.
     pub(super) async fn start(steers: &[QueueItemId]) -> Self {
-        Self::open(None, &[TEST_TURN], steers, &[], false).await
+        Self::open(None, &[TEST_TURN], steers, false).await
     }
 
     /// The session with `steers` sent into its turn and not yet echoed, and the turn's input
     /// kept, so a faster-model retry can stop the turn and send that input again.
     pub(super) async fn retriable(steers: &[QueueItemId]) -> Self {
-        Self::open(None, &[TEST_TURN], steers, &[], true).await
+        Self::open(None, &[TEST_TURN], steers, true).await
     }
 
     /// The session with its run open on each of `turns`, none of them started yet.
     pub(super) async fn on_turns(turns: &[&str]) -> Self {
-        Self::open(None, turns, &[], &[], false).await
+        Self::open(None, turns, &[], false).await
     }
 
     /// The session with no turn running, its run bound but not started.
     pub(super) async fn idle() -> Self {
-        Self::open(None, &[], &[], &[], false).await
-    }
-
-    /// The session running on [`TEST_TURN`] with `released`, notifications Codex sent before its
-    /// task ran, routed as one batch its task applies first.
-    pub(super) async fn with_released(released: &[Value]) -> Self {
-        Self::open(None, &[TEST_TURN], &[], released, false).await
+        Self::open(None, &[], &[], false).await
     }
 
     /// The session on `scripted`'s service, which the driver's registry holds as the daemon's
     /// stop finds it, its run open on each of `turns`.
     pub(super) async fn on_held_service(scripted: ScriptedCodexService, turns: &[&str]) -> Self {
-        Self::open(Some(scripted), turns, &[], &[], false).await
+        Self::open(Some(scripted), turns, &[], false).await
     }
 
     // The session on `held`'s service, which the driver's registry holds, or else on a scripted
     // service of its own; its run open on each of `turns` with `steers` unechoed in [`TEST_TURN`],
-    // that turn's input kept for a retry where `is_retriable`, and `released` routed for its task
-    // to apply first.
+    // that turn's input kept for a retry where `is_retriable`.
     async fn open(
         held: Option<ScriptedCodexService>,
         turns: &[&str],
         steers: &[QueueItemId],
-        released: &[Value],
         is_retriable: bool,
     ) -> Self {
         let is_held = held.is_some();
@@ -199,11 +184,10 @@ impl LiveCodexSession {
                 .register(Arc::clone(&engine) as _)
                 .is_ok()
         );
-        let daemon_turn_bindings = Arc::new(TestDaemonTurnBindings::new(agent_id));
         assert!(
             ports
                 .daemon_turn_bindings
-                .register(Arc::clone(&daemon_turn_bindings) as _)
+                .register(Arc::new(TestDaemonTurnBindings::new(agent_id)))
                 .is_ok()
         );
         assert!(ports.message_taken.register(queue.clone()).is_ok());
@@ -254,7 +238,7 @@ impl LiveCodexSession {
             .await
             .expect("the session's slot is free")
             .install(inbound.clone());
-        let (mut record, mut routing) = open_test_record(
+        let (mut record, routing) = open_test_record(
             &scripted,
             session_id,
             agent_id,
@@ -298,26 +282,15 @@ impl LiveCodexSession {
                 },
             );
         }
-        let mut routed = CodexRoutedFrames::default();
-        for frame in released {
-            let method = frame["method"]
-                .as_str()
-                .expect("a notification names its method");
-            let params = RawValue::from_string(frame["params"].to_string())
-                .expect("a notification's params are JSON");
-            routed.extend(
-                routing
-                    .route_notification(&parts.delivery, &mut record, method.to_owned(), params)
-                    .await,
-            );
-        }
         let intake = CodexSessionIntake::new(
             record,
             routing,
             Arc::clone(&parts),
             CodexFixedStart::FirstRequest,
         );
-        driver.tasks.spawn(intake.run(receiver, routed));
+        driver
+            .tasks
+            .spawn(intake.run(receiver, CodexRoutedFrames::default()));
         Self {
             driver,
             session_id,
@@ -327,8 +300,6 @@ impl LiveCodexSession {
             queue,
             questions,
             engine,
-            database,
-            daemon_turn_bindings,
         }
     }
 }

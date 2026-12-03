@@ -102,7 +102,6 @@ pub(super) struct Fixture {
     event_log: Arc<EventLogService>,
     _scratch: TempDir,
     _writes: mpsc::Receiver<sidekicks_workspace::managed::write_watcher::ManagedWorkspaceReport>,
-    settings: Arc<StoredSettings>,
     managed_workspaces: Arc<ManagedWorkspaceService>,
     pub(super) creation: Arc<SessionCreation>,
 }
@@ -232,7 +231,6 @@ impl Fixture {
             event_log,
             _scratch: scratch,
             _writes: writes,
-            settings,
             managed_workspaces,
             creation,
         }

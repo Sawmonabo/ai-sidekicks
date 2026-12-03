@@ -31,7 +31,6 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::controls::events::SessionNotice;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -120,17 +119,12 @@ struct Opening {
     earlier_run_id: RunId,
     run_id: RunId,
     predecessor_id: RuntimeBindingId,
-    epochs: Arc<Mutex<ExecutionEpochs>>,
     handed_ids: Arc<Mutex<Vec<RuntimeBindingId>>>,
     stored_sets: Arc<Mutex<Vec<StoredSet>>>,
     came_up_on: Arc<Mutex<Option<RuntimeBindingId>>>,
     is_row_taken: Arc<AtomicBool>,
-    is_deferred: Arc<AtomicBool>,
     is_refused: Arc<AtomicBool>,
-    is_continue_dropped: Arc<AtomicBool>,
     git_folder: Arc<Mutex<Option<FilesystemPath>>>,
-    provider: Arc<Mutex<Option<ProviderId>>>,
-    is_provider_missing: Arc<AtomicBool>,
     closes: Arc<AtomicUsize>,
     sessions: Arc<ProviderSessions>,
     execution_postures: Arc<ExecutionPostureService>,
@@ -324,7 +318,6 @@ impl Opening {
         expect(
             &mut driver,
             &OpeningWatch {
-                epochs: Arc::clone(&epochs),
                 handed_ids: Arc::clone(&handed_ids),
                 store: Arc::clone(&store),
             },
@@ -387,17 +380,12 @@ impl Opening {
             earlier_run_id,
             run_id,
             predecessor_id,
-            epochs,
             handed_ids,
             stored_sets,
             came_up_on,
             is_row_taken,
-            is_deferred,
             is_refused,
-            is_continue_dropped,
             git_folder,
-            provider,
-            is_provider_missing,
             closes,
             sessions,
             execution_postures,
@@ -464,7 +452,6 @@ fn queue_on_test_account(database: &TestDatabase, session_id: SessionId, run_id:
 // What a test's own driver expectations watch: the cursors, and each binding an opening handed its
 // process.
 struct OpeningWatch {
-    epochs: Arc<Mutex<ExecutionEpochs>>,
     handed_ids: Arc<Mutex<Vec<RuntimeBindingId>>>,
     store: Arc<RuntimeBindingStore>,
 }

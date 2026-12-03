@@ -40,11 +40,6 @@ impl CountingStatusSink {
     pub(crate) fn reported(&self) -> Vec<McpServerStatusEmission> {
         lock(&self.reported).clone()
     }
-
-    /// How many times the leg was ended.
-    pub(crate) fn ends(&self) -> usize {
-        self.ends.load(Ordering::SeqCst)
-    }
 }
 
 impl McpServerStatusSink for CountingStatusSink {

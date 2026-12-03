@@ -23,7 +23,6 @@ use sidekicks_provider::driver::session_control::SessionCloseCause;
 use sidekicks_provider::port::run_host::{RunHost, RunHostError};
 use sidekicks_provider::run::turn_end::StartedTurn;
 use sidekicks_provider::runtime_binding::store::{mint_runtime_binding_id, read_binding};
-use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_session::checkpoints::restore_cuts::read_recorded_cut;
 use sidekicks_session::checkpoints::store::kept::list_checkpoints;
 use sidekicks_session::run::engine::RunEngine;

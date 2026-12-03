@@ -14,8 +14,6 @@ use crate::attention::seen::write_seen;
 use crate::attention::test_log::AttentionTestLog;
 
 const SESSION_NAME: &str = "Release notes";
-const PLAN: &str = "018f0000-0000-7000-8000-000000000003";
-const ARTIFACT: &str = "018f0000-0000-7000-8000-000000000008";
 
 /// A test log whose session has its directory row, named [`SESSION_NAME`].
 async fn named_session_log() -> AttentionTestLog {

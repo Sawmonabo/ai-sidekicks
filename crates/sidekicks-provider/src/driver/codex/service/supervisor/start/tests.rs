@@ -232,10 +232,3 @@ async fn every_launch_carries_the_person_s_privacy_choices_last() {
         );
     }
 }
-
-/// Every exporter off, as a command line carries them.
-const EXPORTERS_OFF: [&str; 3] = [
-    "otel.exporter=\"none\"",
-    "otel.trace_exporter=\"none\"",
-    "otel.metrics_exporter=\"none\"",
-];

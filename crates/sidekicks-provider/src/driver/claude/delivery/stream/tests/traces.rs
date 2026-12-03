@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 
 use crate::driver::claude::session::scripted::held_calls::{helper_started, init};
 use crate::driver::claude::session::scripted::{SCRIPTED_PROVIDER_SESSION_ID, ScriptedSession};
-use crate::port::tool_traces::ToolTrace;
 use crate::run::delivery::LateAppendableRow;
 use crate::tool_call_arguments::{TOOL_CALL_ARGUMENT_BOUNDS, tool_call_arguments_folder};
 
@@ -37,24 +36,6 @@ fn helper_result(helper_id: &str, call_id: &str, content: &Value) -> Value {
             "content": [{"type": "tool_result", "tool_use_id": call_id, "content": content}],
         },
     })
-}
-
-// Each trace as its call, tool, arguments and result, all as JSON values.
-fn read(traces: &[ToolTrace]) -> Vec<(String, String, Value, Value)> {
-    traces
-        .iter()
-        .map(|trace| {
-            let json = |raw: &serde_json::value::RawValue| {
-                serde_json::from_str::<Value>(raw.get()).expect("a trace body is JSON")
-            };
-            (
-                trace.tool_call_id.clone(),
-                trace.tool_name.clone(),
-                json(&trace.arguments),
-                json(&trace.result),
-            )
-        })
-        .collect()
 }
 
 // Past the bound on calls kept in memory the oldest helper call's arguments go to the process's

@@ -44,7 +44,6 @@ use crate::command::running_set::RunningCommandSets;
 use crate::driver::claude::delivery::requests::ClaudeInboundRequests;
 use crate::driver::claude::delivery::stream::ClaudeSessionStream;
 use crate::driver::claude::event_normalizer::is_claude_result_frame_kind;
-use crate::driver::claude::hooks::helper_steers::ClaudeHelperSteers;
 use crate::driver::claude::intervention::ClaudeInterventions;
 use crate::driver::claude::lifecycle::{ClaudeDriver, ClaudeSessionParts};
 use crate::driver::claude::run::routes::{ClaudeChildRunRoute, ClaudeRunRoutes, ClaudeTurnOpener};
@@ -207,8 +206,6 @@ pub(crate) struct ScriptedSession {
     pub(crate) requests: Arc<ClaudeInboundRequests>,
     /// The interventions.
     pub(crate) interventions: Arc<ClaudeInterventions>,
-    /// The words waiting for each helper.
-    pub(crate) helper_steers: Arc<Mutex<ClaudeHelperSteers>>,
     /// The wall clock the driver's scheduler runs on, which a test moves.
     pub(crate) wall_clock: Arc<TestWallClock>,
     /// Where a test registers the price list the driver's pricing reads.
@@ -316,7 +313,6 @@ impl ScriptedSession {
             start: parts.run_start.clone(),
             requests: Arc::clone(&services.requests),
             interventions: Arc::clone(&parts.interventions),
-            helper_steers: Arc::clone(&services.helper_steers),
             wall_clock,
             price_list: Arc::clone(&driver_ports.price_list),
             data_folder,

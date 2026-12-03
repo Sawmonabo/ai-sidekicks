@@ -62,14 +62,13 @@ pub(super) fn lead_run(run_id: RunId, run_state: RunState) -> LiveRunResume {
     }
 }
 
-// What a resume by handle did: its result, the session it established, and each `thread/resume`,
-// `turn/start` and `turn/interrupt` it sent.
+// What a resume by handle did: its result, the session it established, and each `thread/resume`
+// and `turn/start` it sent.
 pub(super) struct Adoption {
     pub(super) result: DriverResumeResult,
     pub(super) established: Option<CodexEstablishedSession>,
     pub(super) resumes: Vec<Value>,
     pub(super) turn_starts: Vec<Value>,
-    pub(super) interrupts: Vec<Value>,
 }
 
 impl Adoption {
@@ -82,17 +81,6 @@ impl Adoption {
             .find(|answer| answer.run_id == run_id)
             .map(|answer| answer.turn)
             .expect("the run is answered")
-    }
-
-    // The conversation's turn count the result gives.
-    pub(super) fn session_position(&self) -> u64 {
-        let DriverResumeResult::Resumed {
-            session_position, ..
-        } = &self.result
-        else {
-            panic!("the conversation is adopted: {:?}", self.result);
-        };
-        session_position.get()
     }
 }
 
@@ -205,7 +193,6 @@ pub(super) async fn adopt_continuing(
     let script = &mut session.scripted.script;
     let mut resumes = Vec::new();
     let mut turn_starts = Vec::new();
-    let mut interrupts = Vec::new();
     let resuming = establishment.resume_by_handle(&params);
     tokio::pin!(resuming);
     let resumed = loop {
@@ -253,7 +240,6 @@ pub(super) async fn adopt_continuing(
                 }
                 (Some("thread/settings/update"), _) => script.answer(&sent, &json!({})),
                 (Some("turn/interrupt"), _) => {
-                    interrupts.push(sent.clone());
                     script.answer(&sent, &json!({}));
                 }
                 (Some("turn/start"), _) => {
@@ -276,7 +262,6 @@ pub(super) async fn adopt_continuing(
         established: resumed.established,
         resumes,
         turn_starts,
-        interrupts,
     }
 }
 
