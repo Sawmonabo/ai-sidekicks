@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest";
 
 import { withLaunchedApp } from "../helpers/electron/harness.js";
 import { fixtureBundleExists } from "../helpers/fixture/bundle.js";
+import { IN_WINDOW_STEP_TIMEOUT_MS } from "../helpers/launch/body.js";
 
 const bundleIsBuilt = fixtureBundleExists();
 
@@ -27,7 +28,7 @@ describe.skipIf(!bundleIsBuilt)("end-to-end — launch", () => {
   // A `BrowserWindow` owns a never-navigated document of its own, a mute target in the debugger's
   // list that a client attaching to the app blocks on; every document in a view of a `BaseWindow`
   // leaves no such target.
-  it("hosts every document in a view of a BaseWindow, leaving no mute debugger target", async () => {
+  it("paints the app, leaves no orphan debugger target and gives opened documents no bridge", async () => {
     await withLaunchedApp({}, async (appUnderTest) => {
       const reading: MainWindowReading = await appUnderTest.application.evaluate(
         ({ BaseWindow, BrowserWindow, WebContentsView, webContents }) => {
@@ -69,11 +70,14 @@ describe.skipIf(!bundleIsBuilt)("end-to-end — launch", () => {
       // The pages Playwright drives are those two documents.
       expect(appUnderTest.consolePage.url()).toMatch(/^sidekicks-renderer:\/\/app\//);
       expect(appUnderTest.window.url()).toMatch(/^about:blank/);
-    });
-  });
+      await appUnderTest.window
+        .locator(".meridian-rail__button")
+        .first()
+        .waitFor({
+          state: "visible",
+          timeout: appUnderTest.bodyAllowance.boundedMs(IN_WINDOW_STEP_TIMEOUT_MS),
+        });
 
-  it("builds the console document's window.open child as a window whose document has no bridge", async () => {
-    await withLaunchedApp({}, async (appUnderTest) => {
       const fromThePage = await appUnderTest.consolePage.evaluate(() => {
         const child = window.open("about:blank", "window/end-to-end-child");
         const reading = {

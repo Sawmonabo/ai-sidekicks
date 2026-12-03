@@ -432,26 +432,36 @@ describe("browser — a long table drawn as a window over its rows", () => {
     expect(table.getAttribute("aria-rowcount")).toBe("81");
   });
 
-  it("places and tells a table at once when its body was laid out before the table listened", async () => {
-    // A row and its table mount in one commit whose effects wait out a frame: the table asks the
-    // body's type while the body is unattached, the body is laid out with no table listening, and
-    // the table listens only after. Its next scroll sample asks the body's top, and the body tells
-    // it of that layout before the next paint, though the body is not laid out again.
+  it("catches each late table up to the most recent body layout", async () => {
     const { body, placement } = flowBodyOnPage();
-    const heard: { readonly widthPx: number | undefined; readonly topPx: number | undefined }[] =
-      [];
+    const heardByFirst: {
+      readonly widthPx: number | undefined;
+      readonly topPx: number | undefined;
+    }[] = [];
 
     expect(placement.bodyType).toBeUndefined();
     const seenLayoutCount = placement.layoutCount;
     placement.attachBody(body);
     await settleFrames();
     placement.subscribeToPlacement(() => {
-      heard.push({ widthPx: placement.bodyType?.widthPx, topPx: placement.anchorTopPx() });
+      heardByFirst.push({ widthPx: placement.bodyType?.widthPx, topPx: placement.anchorTopPx() });
     }, seenLayoutCount);
 
     expect(placement.anchorTopPx()).toBe(LEAD_HEIGHT_PX);
     await settleFrames();
-    expect(heard).toStrictEqual([{ widthPx: LEAD_BODY_WIDTH_PX, topPx: LEAD_HEIGHT_PX }]);
+    expect(heardByFirst).toStrictEqual([{ widthPx: LEAD_BODY_WIDTH_PX, topPx: LEAD_HEIGHT_PX }]);
+
+    const seenBySecond = placement.layoutCount;
+    body.style.width = `${String(NARROWED_BODY_WIDTH_PX)}px`;
+    await settleFrames();
+    expect(heardByFirst.at(-1)?.widthPx).toBe(NARROWED_BODY_WIDTH_PX);
+    const heardBySecond: (number | undefined)[] = [];
+    placement.subscribeToPlacement(() => {
+      heardBySecond.push(placement.bodyType?.widthPx);
+    }, seenBySecond);
+    await settleFrames();
+
+    expect(heardBySecond).toStrictEqual([NARROWED_BODY_WIDTH_PX]);
   });
 
   it("tells a table in a windowed body of a layout the body made before the table listened", async () => {
@@ -497,26 +507,6 @@ describe("browser — a long table drawn as a window over its rows", () => {
     expect(heard).toStrictEqual([{ change: "laid-out", widthPx: LEAD_BODY_WIDTH_PX }]);
   });
 
-  it("tells a second table of a layout it missed while the first table heard it", async () => {
-    // The second table reads the body, the body is laid out at a new width while only the first
-    // listens, and the second listens only after.
-    const { body, placement } = flowBodyOnPage();
-    const heardBySecond: (number | undefined)[] = [];
-    placement.attachBody(body);
-    placement.subscribeToPlacement(() => {}, placement.layoutCount);
-    await settleFrames();
-
-    expect(placement.bodyType?.widthPx).toBe(LEAD_BODY_WIDTH_PX);
-    const seenBySecond = placement.layoutCount;
-    body.style.width = `${String(NARROWED_BODY_WIDTH_PX)}px`;
-    await settleFrames();
-    placement.subscribeToPlacement(() => {
-      heardBySecond.push(placement.bodyType?.widthPx);
-    }, seenBySecond);
-    await settleFrames();
-
-    expect(heardBySecond).toStrictEqual([NARROWED_BODY_WIDTH_PX]);
-  });
   it("reads a reply's long table in the conversation at its middle and its head with no resize loop", async () => {
     const reply = replyWith(benchTable(LISTED_TABLE_ROW_COUNT));
     // A row the window lets go of, or a table that changes height, inside the conversation's

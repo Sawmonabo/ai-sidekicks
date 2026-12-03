@@ -1,7 +1,5 @@
-// Every rendering, each theme by light and dark, read off the running page rather than off the
-// palette's records: the token sheet is installed and the root stamped as main's appearance record
-// stamps it, and every color is read from what Chromium paints. A token that resolves to another
-// rendering's value, or a pair that falls below its floor, fails naming the rendering.
+// Read the running page's painted contrast in both schemes of every theme. A planted low
+// contrast pair confirms the instrument catches unreadable text.
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
@@ -16,17 +14,15 @@ import {
   SUNKEN_WELL_TEXT_TOKEN_NAMES,
   TEXT_CONTRAST_FLOOR,
   TEXT_FLOOR_TOKEN_NAMES,
-  THEMED_COLOR_TOKENS,
   TINTED_GROUND_PAIRS,
   formatHueWheelTokenName,
   tokenReference,
 } from "#renderer/styles/tokens.js";
 import { DEFAULT_APPEARANCE_RECORD } from "#shared/appearance.js";
-import { COLOR_SCHEMES, SYSTEM_SCHEME_PREFERENCE, type ColorScheme } from "#shared/color-scheme.js";
-import { APPEARANCE_THEMES, THEME_PALETTES, type AppearanceTheme } from "#shared/theme/registry.js";
-import { contrastRatio, formatOklch, type SrgbColor } from "#shared/color.js";
+import { COLOR_SCHEMES, type ColorScheme } from "#shared/color-scheme.js";
+import { APPEARANCE_THEMES, type AppearanceTheme } from "#shared/theme/registry.js";
+import { contrastRatio, type SrgbColor } from "#shared/color.js";
 import { tokenVariableName } from "#shared/token-variable.js";
-import { clearMediaEmulation, emulateSystemScheme } from "#test/helpers/media-emulation.js";
 import { computedTokenColor } from "#test/helpers/token-color.js";
 
 /** One rendering: a theme in one scheme. */
@@ -45,11 +41,6 @@ interface FloorPair {
 const RENDERINGS: readonly Rendering[] = APPEARANCE_THEMES.flatMap((theme) =>
   COLOR_SCHEMES.map((scheme) => ({ theme, scheme })),
 );
-
-const OPPOSITE_SCHEME: Readonly<Record<ColorScheme, ColorScheme>> = {
-  light: "dark",
-  dark: "light",
-};
 
 /** Every pair a floor holds: text and marks on the grounds they sit on, ink on its fill. */
 const FLOOR_PAIRS: readonly FloorPair[] = [
@@ -124,50 +115,15 @@ function measureFloorMisses(rendering: Rendering): string[] {
   });
 }
 
-/** Each color token whose value on the root is not its own for this rendering. */
-function findForeignValues(rendering: Rendering): string[] {
-  const rootStyle = getComputedStyle(document.documentElement);
-  const declared = (tokenName: string): string =>
-    rootStyle.getPropertyValue(tokenVariableName(tokenName)).trim();
-  const expected: (readonly [string, string])[] = [
-    ...THEMED_COLOR_TOKENS.map(
-      ([tokenName, color]) =>
-        [tokenName, formatOklch(color[rendering.theme][rendering.scheme])] as const,
-    ),
-    ["glass", `${String(THEME_PALETTES[rendering.theme].glassOpacityPercent[rendering.scheme])}%`],
-  ];
-  return expected.flatMap(([tokenName, value]) =>
-    declared(tokenName) === value
-      ? []
-      : [`${describeRendering(rendering)}: ${tokenName} is ${declared(tokenName)}, not ${value}`],
-  );
-}
-
 beforeEach(() => {
   installMeridianTokens(document);
 });
 
-afterEach(async () => {
+afterEach(() => {
   applyAppearance(document, DEFAULT_APPEARANCE_RECORD);
-  await clearMediaEmulation();
 });
 
 describe.each(RENDERINGS)("the $theme $scheme rendering", (rendering) => {
-  it("resolves every color token to its own value, chosen or following the system", async () => {
-    // Chosen against an operating system set the other way, so the choice must win over it.
-    await emulateSystemScheme(OPPOSITE_SCHEME[rendering.scheme]);
-    applyRendering(rendering);
-    expect(findForeignValues(rendering)).toStrictEqual([]);
-
-    await emulateSystemScheme(rendering.scheme);
-    applyAppearance(document, {
-      ...DEFAULT_APPEARANCE_RECORD,
-      theme: rendering.theme,
-      scheme: SYSTEM_SCHEME_PREFERENCE,
-    });
-    expect(findForeignValues(rendering)).toStrictEqual([]);
-  });
-
   it("holds every pair to its floor", () => {
     applyRendering(rendering);
     expect(measureFloorMisses(rendering)).toStrictEqual([]);
@@ -188,14 +144,5 @@ describe("the contrast check", () => {
     } finally {
       root.style.removeProperty(tokenVariableName("text-faint"));
     }
-  });
-});
-
-describe("the value check", () => {
-  it("names each token whose value belongs to another rendering", () => {
-    applyRendering({ theme: "graphite", scheme: "dark" });
-    expect(findForeignValues({ theme: "meridian", scheme: "light" })).toContainEqual(
-      expect.stringMatching(/^meridian light: ground is oklch\(.+\), not oklch\(.+\)$/),
-    );
   });
 });

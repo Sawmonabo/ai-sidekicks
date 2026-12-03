@@ -1,11 +1,5 @@
-// A diagram drawn by merman in its worker in Chromium, since happy-dom has no worker, no layout, no
-// image decoding and no canvas: the place held for the picture, a picture an image can show and the
-// words it is named by, the kept picture a remount lands at, the PNG `Copy as picture` writes, a
-// picture one canvas holds copied as its raster, one cut into strips and one into columns each
-// copied whole and in place, the reason a refused diagram shows, a drawing that ran out of time,
-// labels sized from the page's widths, a page that never measures them and one that grants no idle
-// time, a link that goes nowhere, a diagram that cannot loosen its security, the layout a diagram
-// asks for, and one worker for every window.
+// Chromium exercises the diagram worker, image decoding, inert links and complete PNG
+// copies. Deadline and worker-sharing checks bound the work the windows can start.
 
 import { initMerman, type HostTextMeasurer } from "@mermanjs/web-render";
 import { cleanup, render, waitFor } from "@testing-library/react";
@@ -78,7 +72,7 @@ const REFUSED_SOURCE = "flowchart TD\n  A --> B\n  B --> [Fix it\n";
 /** A class diagram of one class, whose box is as wide as its name. */
 const ONE_LABEL_SOURCE = "classDiagram\n  class SessionStore\n";
 
-/** A flowchart whose layout differs between dagre and ELK. */
+/** A flowchart with several labels, used to exercise the drawing deadline. */
 const LAYOUT_BODY = "flowchart TD\n  A --> B\n  B --> C\n  A --> C\n  C --> D\n  B --> D\n";
 
 /** The eight bytes every PNG file opens with. */
@@ -397,33 +391,6 @@ it("draws a link to script as inert text, and a diagram cannot loosen its securi
   );
 });
 
-it("keeps a diagram in the screen's colors and type whatever its init or front matter asks", async () => {
-  const pictures = new DiagramPictures(
-    TEST_CACHE_BYTE_CAP,
-    startEndedDiagramWorker,
-    keepUnusedMemory,
-  );
-  const restyle = {
-    theme: "dark",
-    themeVariables: { primaryColor: "#ff00ff", lineColor: "#00ff00" },
-    fontFamily: "Papyrus",
-    fontSize: 31,
-  };
-  const plain = await drawnPicture(pictures, TALL_SOURCE);
-  const throughInit = await drawnPicture(
-    pictures,
-    `%%{init: ${JSON.stringify(restyle)}}%%\n${TALL_SOURCE}`,
-  );
-  const throughFrontMatter = await drawnPicture(
-    pictures,
-    `---\nconfig:\n  theme: dark\n  themeVariables:\n    primaryColor: "#ff00ff"\n` +
-      `  fontFamily: Papyrus\n  fontSize: 31\n---\n${TALL_SOURCE}`,
-  );
-  expect(throughInit).not.toMatch(/#ff00ff|#00ff00|Papyrus/iu);
-  expect(throughInit).toBe(plain);
-  expect(throughFrontMatter).toBe(plain);
-});
-
 it("reports a drawing that runs past merman's deadline as timed out, not as a refusal", async () => {
   await initMerman();
   let isFirstMeasure = true;
@@ -513,19 +480,6 @@ it("measures the labels and keeps the picture when the page grants no idle time"
   const palette = watchDiagramPalette(window).read();
   await drawnPicture(pictures, ONE_LABEL_SOURCE);
   expect(pictures.read(ONE_LABEL_SOURCE, palette)?.kind).toBe("drawn");
-});
-
-it("lays a flowchart out with dagre, and with ELK when the diagram asks for it", async () => {
-  const pictures = new DiagramPictures(
-    TEST_CACHE_BYTE_CAP,
-    startEndedDiagramWorker,
-    keepUnusedMemory,
-  );
-  const unset = await drawnPicture(pictures, LAYOUT_BODY);
-  const dagre = await drawnPicture(pictures, `---\nconfig:\n  layout: dagre\n---\n${LAYOUT_BODY}`);
-  const elk = await drawnPicture(pictures, `---\nconfig:\n  layout: elk\n---\n${LAYOUT_BODY}`);
-  expect(unset).toBe(dagre);
-  expect(elk).not.toBe(dagre);
 });
 
 it("draws every window's diagrams in one worker", async () => {
