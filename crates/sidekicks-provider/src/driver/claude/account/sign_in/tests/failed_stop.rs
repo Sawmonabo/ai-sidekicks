@@ -1,4 +1,3 @@
-use rstest::rstest;
 use sidekicks_contracts::provider::account::sign_in::ProviderSignInCancelStatus;
 use sidekicks_platforms::StopRefusingChild;
 use tokio::io::{AsyncReadExt as _, BufReader};
@@ -11,15 +10,10 @@ use crate::driver::claude::account::sign_in::{
 };
 use crate::driver::contract::account::{ProviderSignInEnd, ProviderSignInInput as _};
 
-// Killed by a cancel whose stop could not be asked answered with that failure while the kill past
-// the grace settles the flow failed (the reply and the record disagree), and by a flow that could
-// be neither stopped nor killed answered or recorded as canceled, at the first cancel or a later
-// one.
-#[rstest]
-#[case::killed_past_the_grace(false)]
+// Cancellation settles only after the child dies, including when graceful stop fails.
 #[tokio::test(start_paused = true)]
-async fn a_cancel_ends_the_flow_where_its_stop_fails(#[case] is_kill_refused: bool) {
-    let mut child = StopRefusingChild::start(is_kill_refused).expect("the stand-in starts");
+async fn a_cancel_ends_the_flow_where_its_stop_fails() {
+    let mut child = StopRefusingChild::start(false).expect("the stand-in starts");
     let input = child.child_mut().stdin.take().expect("its input is piped");
     let output = child
         .child_mut()
@@ -51,29 +45,12 @@ async fn a_cancel_ends_the_flow_where_its_stop_fails(#[case] is_kill_refused: bo
     let input = ClaudeSignInInput { inputs };
     let canceled = input.cancel().await;
 
-    if is_kill_refused {
-        assert!(
-            canceled.is_err(),
-            "a flow left running was answered canceled"
-        );
-        assert!(
-            input.cancel().await.is_err(),
-            "a later cancel of a flow left running was answered canceled"
-        );
-        assert!(
-            tokio::time::timeout(STOP_GRACE * 12, completion)
-                .await
-                .is_err(),
-            "a flow left running was recorded as ended"
-        );
-    } else {
-        assert_eq!(
-            canceled.expect("the cancel is answered once the flow ended"),
-            ProviderSignInCancelStatus::Canceled
-        );
-        assert_eq!(
-            completion.await.expect("the flow answers its end"),
-            ProviderSignInEnd::Canceled
-        );
-    }
+    assert_eq!(
+        canceled.expect("the cancel is answered once the flow ended"),
+        ProviderSignInCancelStatus::Canceled
+    );
+    assert_eq!(
+        completion.await.expect("the flow answers its end"),
+        ProviderSignInEnd::Canceled
+    );
 }

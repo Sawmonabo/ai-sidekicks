@@ -1,16 +1,12 @@
-use std::collections::HashMap;
-
 use rstest::rstest;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use super::{
-    WorkflowConnectionCheckInput, WorkflowGraphCheckInput, WorkflowNodeHandles,
-    check_workflow_connection, check_workflow_graph,
+use super::{WorkflowConnectionCheckInput, WorkflowGraphCheckInput};
+use crate::workflow::definition::check::{
+    check_workflow_connection_json, check_workflow_graph_json,
 };
-use crate::workflow::definition::document::{
-    WorkflowDraftDocument, WorkflowNode, WorkflowNodeId, node,
-};
-use crate::workflow::kind::{WorkflowNodeKindCategory, WorkflowParamId};
+use crate::workflow::definition::document::node;
+use crate::workflow::kind::WorkflowNodeKindCategory;
 
 fn edge(source: &str, source_handle: &str, target: &str, target_handle: &str) -> Value {
     json!({
@@ -36,12 +32,12 @@ fn repeated_main_edge(source: &str, target: &str) -> Value {
 // The handles of the kinds the cases place; any other kind is one the catalog does not list. The
 // manual trigger's `Repository` is its `repository` param, the chat trigger has none, and only
 // `developer.git` needs a repository.
-fn handles_of(node: &WorkflowNode) -> Option<WorkflowNodeHandles> {
+fn handles_of(kind: &str) -> Option<Value> {
     let main_in = json!({ "type": "main", "id": "inputs/main/0", "label": "In" });
     let limited_in =
         json!({ "type": "main", "id": "inputs/main/0", "label": "In", "maxConnections": 1 });
     let main_out = json!({ "type": "main", "id": "outputs/main/0", "label": "Out" });
-    let (category, inputs, outputs) = match node.kind.0.as_str() {
+    let (category, inputs, outputs) = match kind {
         "trigger.manual" | "trigger.chat" => (
             WorkflowNodeKindCategory::Trigger,
             json!([]),
@@ -77,16 +73,16 @@ fn handles_of(node: &WorkflowNode) -> Option<WorkflowNodeHandles> {
         ),
         _ => return None,
     };
-    let kind = node.kind.0.as_str();
-    Some(WorkflowNodeHandles {
-        category,
-        inputs: serde_json::from_value(inputs).expect("the inputs read"),
-        outputs: serde_json::from_value(outputs).expect("the outputs read"),
-        needs_repository: kind == "developer.git",
-        repository_param: (kind == "trigger.manual").then(|| {
-            serde_json::from_value::<WorkflowParamId>(json!("repository")).expect("a param id")
-        }),
-    })
+    let mut handles = json!({
+        "category": category,
+        "inputs": inputs,
+        "outputs": outputs,
+        "needsRepository": kind == "developer.git",
+    });
+    if kind == "trigger.manual" {
+        handles["repositoryParam"] = json!("repository");
+    }
+    Some(handles)
 }
 
 #[rstest]
@@ -132,17 +128,8 @@ fn the_graph_check_finds_what_the_save_refuses(
     #[case] edges: Value,
     #[case] findings: Value,
 ) {
-    let (document, trigger, node_handles) = graph(&nodes, &edges);
-    let found = check_workflow_graph(
-        trigger.as_ref(),
-        &document.nodes,
-        &document.edges,
-        &node_handles,
-    );
-    assert_eq!(
-        serde_json::to_value(found).expect("the findings write"),
-        findings
-    );
+    let input = graph(&node("t", "trigger.manual"), &nodes, &edges);
+    assert_eq!(graph_findings(&input), findings);
 }
 
 // The connection check answers only what the dragged edge adds: its own rules, the cycle it
@@ -219,58 +206,29 @@ fn the_connection_check_refuses_what_the_edge_adds(
     #[case] connection: Value,
     #[case] findings: Value,
 ) {
-    let (document, trigger, node_handles) = graph(&nodes, &edges);
-    let connection = serde_json::from_value(connection).expect("the connection reads");
-    let found = check_workflow_connection(
-        trigger.as_ref(),
-        &document.nodes,
-        &document.edges,
-        &connection,
-        &node_handles,
-    );
-    assert_eq!(
-        serde_json::to_value(found).expect("the findings write"),
-        findings
-    );
+    let mut input = graph(&node("t", "trigger.manual"), &nodes, &edges);
+    input["edge"] = connection;
+    let found = check_workflow_connection_json(&input.to_string()).expect("the input reads");
+    let found: Value = serde_json::from_str(&found).expect("the findings are JSON");
+    assert_eq!(found, findings);
 }
 
-// The document under a manual trigger `t`, its trigger as a node, and each node's handles.
-fn graph(
-    nodes: &Value,
-    edges: &Value,
-) -> (
-    WorkflowDraftDocument,
-    Option<WorkflowNode>,
-    HashMap<WorkflowNodeId, WorkflowNodeHandles>,
-) {
-    graph_under(&node("t", "trigger.manual"), nodes, edges)
-}
-
-// The document under `trigger`, its trigger as a node, and each node's handles.
-fn graph_under(
-    trigger: &Value,
-    nodes: &Value,
-    edges: &Value,
-) -> (
-    WorkflowDraftDocument,
-    Option<WorkflowNode>,
-    HashMap<WorkflowNodeId, WorkflowNodeHandles>,
-) {
-    let document: WorkflowDraftDocument = serde_json::from_value(json!({
-        "schemaVersion": "2",
-        "name": "Graph",
-        "trigger": trigger,
-        "nodes": nodes,
-        "edges": edges,
-    }))
-    .expect("the document reads");
-    let trigger = document.trigger.as_ref().map(WorkflowNode::from);
-    let node_handles = trigger
-        .iter()
-        .chain(&document.nodes)
-        .filter_map(|node| Some((node.id.clone(), handles_of(node)?)))
+fn graph(trigger: &Value, nodes: &Value, edges: &Value) -> Value {
+    let nodes = nodes.as_array().expect("the nodes are a list");
+    let node_handles: Map<String, Value> = std::iter::once(trigger)
+        .chain(nodes)
+        .filter_map(|node| {
+            let id = node["id"].as_str().expect("a node has an id");
+            let kind = node["kind"].as_str().expect("a node has a kind");
+            handles_of(kind).map(|handles| (id.to_owned(), handles))
+        })
         .collect();
-    (document, trigger, node_handles)
+    json!({ "trigger": trigger, "nodes": nodes, "edges": edges, "nodeHandles": node_handles })
+}
+
+fn graph_findings(input: &Value) -> Value {
+    let found = check_workflow_graph_json(&input.to_string()).expect("the input reads");
+    serde_json::from_str(&found).expect("the findings are JSON")
 }
 
 /// Under a trigger whose `Repository` is `None`, the steps that need a repository are marked in
@@ -307,7 +265,7 @@ fn the_repository_rule_marks_the_steps_that_need_one(
         }
     }
     let [b, a] = needing;
-    let (document, trigger, node_handles) = graph_under(
+    let input = graph(
         &trigger,
         &json!([b, a, node("c", "agent.run")]),
         &json!([
@@ -316,16 +274,7 @@ fn the_repository_rule_marks_the_steps_that_need_one(
             main_edge("t", "c")
         ]),
     );
-    let found = check_workflow_graph(
-        trigger.as_ref(),
-        &document.nodes,
-        &document.edges,
-        &node_handles,
-    );
-    assert_eq!(
-        serde_json::to_value(found).expect("the findings write"),
-        findings
-    );
+    assert_eq!(graph_findings(&input), findings);
 }
 
 // Killed by `node_handles` typed as a plain map: the member `__proto__` would then read and its
@@ -341,27 +290,13 @@ fn the_repository_rule_marks_the_steps_that_need_one(
 fn a_prototype_member_among_the_node_handles_does_not_read(
     #[case] does_not_read: fn(Value) -> bool,
 ) {
-    let handles = json!({
-        "category": "agent",
-        "inputs": [{ "type": "main", "id": "inputs/main/0", "label": "In" }],
-        "outputs": [{ "type": "main", "id": "outputs/main/0", "label": "Out" }],
-        "needsRepository": false,
-    });
-    let input = json!({
-        "trigger": node("t", "trigger.manual"),
-        "nodes": [node("a", "agent.run")],
-        "edges": [],
-        "edge": main_edge("t", "a"),
-        "nodeHandles": { "a": handles, "__proto__": handles },
-    });
-    let mut accepted = input.clone();
-    accepted["nodeHandles"]
-        .as_object_mut()
-        .expect("an object")
-        .remove("__proto__");
-    assert!(
-        !does_not_read(accepted),
-        "the input without the member reads"
+    let mut input = graph(
+        &node("t", "trigger.manual"),
+        &json!([node("a", "agent.run")]),
+        &json!([]),
     );
+    input["edge"] = main_edge("t", "a");
+    assert!(!does_not_read(input.clone()), "the legitimate graph reads");
+    input["nodeHandles"]["__proto__"] = input["nodeHandles"]["a"].clone();
     assert!(does_not_read(input));
 }

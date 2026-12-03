@@ -223,7 +223,6 @@ fn server_variable_names(declared: &[String]) -> BTreeSet<&str> {
 mod tests {
     use std::path::PathBuf;
 
-    use rstest::rstest;
     use serde_json::{Map, Value, json};
     use sidekicks_contracts::session::controls::methods::PermissionLevel;
 
@@ -283,43 +282,36 @@ mod tests {
         read.remove("value").expect("the value was read")
     }
 
-    // The wrap at `Sandboxed` and its absence at every other level. Killed by writing a declared
-    // value on the command line, by keeping Codex's own or the person's excludes, which drop a
-    // declared `GITHUB_TOKEN`, by leaving a declared name or a CA bundle variable out of the
-    // include list, by dropping the native command's leading arguments, by a Codex home left to
-    // the person's own folder, by a profile that reads back as another, by touching a member beside
-    // the three, by a wrap below or above `Sandboxed`, and by a server started unsandboxed where
-    // the service knows no native command.
-    #[rstest]
-    #[case::read_only(PermissionLevel::Readonly)]
-    #[case::ask(PermissionLevel::Ask)]
-    #[case::reviewed(PermissionLevel::Reviewed)]
-    #[case::sandboxed(PermissionLevel::Sandboxed)]
-    #[case::yolo(PermissionLevel::Yolo)]
-    fn the_wrap_runs_the_server_in_the_sandbox_with_no_value_on_its_command_line(
-        #[case] level: PermissionLevel,
-    ) {
-        let settings = settings_at(level);
-        let without_program =
-            compose_codex_sandbox_wrap(&settings, None, PathBuf::from(SERVICE_HOME));
-        assert_eq!(
-            without_program.is_err(),
-            level == PermissionLevel::Sandboxed
-        );
+    #[test]
+    fn the_wrap_runs_the_server_in_the_sandbox_with_no_value_on_its_command_line() {
+        let native_command = CodexNativeCommand {
+            program: PathBuf::from("/opt/codex/bin/codex"),
+            leading_arguments: vec!["--launched-by".to_owned()],
+        };
+        for level in [
+            PermissionLevel::Readonly,
+            PermissionLevel::Ask,
+            PermissionLevel::Reviewed,
+            PermissionLevel::Yolo,
+        ] {
+            let wrap = compose_codex_sandbox_wrap(
+                &settings_at(level),
+                Some(native_command.clone()),
+                PathBuf::from(SERVICE_HOME),
+            )
+            .expect("a level that does not sandbox its servers requires no wrap");
+            assert!(wrap.is_none(), "{level:?}");
+        }
+
+        let settings = settings_at(PermissionLevel::Sandboxed);
+        assert!(compose_codex_sandbox_wrap(&settings, None, PathBuf::from(SERVICE_HOME)).is_err());
         let wrap = compose_codex_sandbox_wrap(
             &settings,
-            Some(CodexNativeCommand {
-                program: PathBuf::from("/opt/codex/bin/codex"),
-                leading_arguments: vec!["--launched-by".to_owned()],
-            }),
+            Some(native_command),
             PathBuf::from(SERVICE_HOME),
         )
-        .expect("a service with a native command wraps its servers");
-        let Some(wrap) = wrap else {
-            assert_ne!(level, PermissionLevel::Sandboxed);
-            return;
-        };
-        assert_eq!(level, PermissionLevel::Sandboxed);
+        .expect("the service has a native command")
+        .expect("the level requires the wrap");
 
         let entry = github_entry();
         let wrapped = wrap_codex_stdio_server(&wrap, &entry);
@@ -364,7 +356,7 @@ mod tests {
                 "{name} is included"
             );
         }
-        let config = compose_codex_permission_config(level, &settings.profile_folders);
+        let config = compose_codex_permission_config(settings.level, &settings.profile_folders);
         let profile_name = config.default_permissions.clone();
         assert_eq!(
             override_value(&arguments, &format!("permissions.{profile_name}")),

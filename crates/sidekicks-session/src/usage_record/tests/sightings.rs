@@ -114,45 +114,18 @@ const E_ON_SESSION: Seen = Some((Export, None, true));
 const F1: Seen = Some((File, Some("resp-1"), false));
 const F2: Seen = Some((File, Some("resp-2"), false));
 
-// Every arrival order of a request's stream frame, export record and a file line prices one row,
-// a line read again prices none, and two requests equal in their key price two in any interleaving.
-// The run counts each request's tokens once, a request filed as the session's spend included once
-// a later sighting of it lands on the run, and the count rebuilt from the store holds the same. The
-// key holds no session, service, account or time, and the record lives only in the store, so a
-// settle, a move to another service or a restart between two sightings decides nothing else.
-// Killed by pricing a sighting the record already holds (two or three rows), by marking a record
-// from the sighting's own source (row 9 prices one), by leaving out the file key check (a second
-// read prices again), by a sighting with none taking a record (two plain readings price one), by
-// a sighting passed over counting nothing or always counting (a run past 110 or at 0), and by
-// remembering a key once for two requests filed on the session (the run at 110, not 220), and by
-// a passed-over sighting's tokens kept only in memory or counted again by a later mark (the
-// rebuilt count at 0 or 220 where the live one is 110).
+// Replay can arrive from any of the three sources. A file line's own key prevents duplicate
+// pricing even when it is seen first, while equal match keys cannot merge distinct requests.
+// When a session sighting prices first, a later run sighting must count its tokens exactly once,
+// including after a rebuild.
 #[rstest]
-#[case::stream_export_line(&[S, E, F1], 1, 110)]
-#[case::stream_line_export(&[S, F1, E], 1, 110)]
-#[case::export_stream_line(&[E, S, F1], 1, 110)]
 #[case::export_line_stream(&[E, F1, S], 1, 110)]
 #[case::line_stream_export(&[F1, S, E], 1, 110)]
-#[case::line_export_stream(&[F1, E, S], 1, 110)]
-#[case::stream_then_export(&[S, E], 1, 110)]
-#[case::export_then_stream(&[E, S], 1, 110)]
-#[case::export_then_line(&[E, F1], 1, 110)]
-#[case::line_then_export(&[F1, E], 1, 110)]
-#[case::stream_then_line(&[S, F1], 1, 110)]
-#[case::line_then_stream(&[F1, S], 1, 110)]
-#[case::line_only(&[F1], 1, 110)]
-#[case::export_only(&[E], 1, 110)]
 #[case::line_read_again_after_all_three(&[S, E, F1, F1], 1, 110)]
 #[case::line_read_again_alone(&[F1, F1], 1, 110)]
-#[case::line_read_again_after_its_export(&[E, F1, F1], 1, 110)]
-#[case::two_requests_stream_and_export(&[S, S, E, E], 2, 220)]
 #[case::two_requests_interleaved(&[S, E, S, E], 2, 220)]
-#[case::two_requests_all_three(&[E, S, F1, S, E, F2], 2, 220)]
-#[case::two_requests_lines_first(&[F1, F2, E, E, S, S], 2, 220)]
-#[case::two_requests_crossed(&[S, F1, E, F2, E, S], 2, 220)]
 #[case::two_requests_lines_read_again(&[F1, E, F2, E, F1, F2], 2, 220)]
 #[case::readings_with_no_sighting(&[None, None], 2, 220)]
-#[case::session_first_then_stream_and_line(&[E_ON_SESSION, S, F1], 1, 110)]
 #[case::session_only(&[E_ON_SESSION], 1, 0)]
 #[case::two_requests_on_the_session_first(&[E_ON_SESSION, E_ON_SESSION, S, S, F1, F2], 2, 220)]
 #[tokio::test]

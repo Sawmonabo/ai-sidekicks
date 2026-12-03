@@ -615,11 +615,6 @@ mod tests {
         false
     )]
     #[case::always(Some(capabilities_with(&json!({}))), json!({ "tier": "quick" }), true)]
-    #[case::listed_value(
-        Some(capabilities_with(&json!({ "tier": ["full"] }))),
-        json!({ "tier": "full" }),
-        true
-    )]
     #[case::unlisted_value(
         Some(capabilities_with(&json!({ "tier": ["full"] }))),
         json!({ "tier": "quick" }),

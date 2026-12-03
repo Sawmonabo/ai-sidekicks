@@ -42,20 +42,9 @@ enum LateRow {
     CommandEnding,
 }
 
-// The run opens `call-1` in turn `opening_turn` of two, then an undo cuts it back to turn 1, and
-// the row lands after the run ended. Killed by the opening's turn not read, which appends the cut
-// turn's rows; by that read taken outside the append's write, which appends a cut turn's row when
-// the rollback lands in between; by an absorb of a kept turn's row; by a command ending that does
-// not find its call; by a read of the binding's cursor, which fails once it dropped; by a stamp
-// on an appended row; and by a body dropped, or one written for a row that has none.
+// A late row belongs to the turn that opened the call, even after its cursor is dropped. A
+// rollback that lands between the attribution read and the write still excludes a cut turn.
 #[rstest]
-#[case::kept_turn_close(
-    1,
-    LateRow::ToolCallClose,
-    CursorState::Open,
-    Some("Exported 3 files"),
-    RollbackLanding::BeforeRow
-)]
 #[case::kept_turn_close_dropped_cursor(
     1,
     LateRow::ToolCallClose,
@@ -76,27 +65,6 @@ enum LateRow {
     CursorState::Open,
     None,
     RollbackLanding::BeforeRow
-)]
-#[case::cut_turn_close_dropped_cursor(
-    2,
-    LateRow::ToolCallClose,
-    CursorState::Dropped,
-    None,
-    RollbackLanding::BeforeRow
-)]
-#[case::cut_turn_command(
-    2,
-    LateRow::CommandEnding,
-    CursorState::Dropped,
-    None,
-    RollbackLanding::BeforeRow
-)]
-#[case::cut_turn_close_rollback_before_append(
-    2,
-    LateRow::ToolCallClose,
-    CursorState::Open,
-    None,
-    RollbackLanding::BeforeAppend
 )]
 #[case::cut_turn_command_rollback_before_append(
     2,

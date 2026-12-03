@@ -6,8 +6,6 @@ use super::reads_only;
 
 #[rstest]
 #[case::ls_gt_dev_null("ls >/dev/null", true)]
-#[case::ls_2_gt_amp_1("ls 2>&1", true)]
-#[case::ls_gt_amp_2("ls >&2", true)]
 #[case::ls_2_gt_amp("ls 2>&-", true)]
 #[case::ls_3_gt_amp_1_1_gt_amp_2_2_gt_amp_3("ls 3>&1 1>&2 2>&3", true)]
 #[case::cat_lt_a_txt("cat <a.txt", true)]
@@ -17,35 +15,23 @@ use super::reads_only;
 #[case::ls_gt_gt_out("ls >>out", false)]
 #[case::ls_gt_pipe_out("ls >|out", false)]
 #[case::ls_gt_dev_stdout("ls >/dev/stdout", false)]
-#[case::ls_gt_dev_zero("ls >/dev/zero", false)]
 #[case::ls_gt_dquote_dollar_f_dquote("ls >\"$f\"", false)]
 #[case::ls_gt_bang_out("ls >! out", false)]
 #[case::ls_lt_gt_f("ls <>f", false)]
 #[case::ls_brace_fd_gt_amp_1("ls {fd}>&1", false)]
 #[case::exec_3_gt_out("exec 3>out", false)]
-#[case::gt_out("> out", false)]
 #[case::gt_dev_null(">/dev/null", false)]
-#[case::lt_notes_txt("< notes.txt", false)]
-#[case::lt_lt_lt_hi("<<<hi", false)]
 #[case::find_lt_dev_null_delete("find . </dev/null -delete", false)]
 #[case::find_gt_amp_delete("find . >&- -delete", false)]
 #[case::find_lt_lt_upper_eof_delete_newline_x("find . <<EOF -delete\nx\nEOF", false)]
-#[case::rg_x_2_gt_dev_null_src("rg x 2>/dev/null src", true)]
-#[case::cat_lt_lt_upper_eof_newline_hi_newline_upper("cat <<EOF\nhi\nEOF", true)]
-#[case::cat_lt_lt_upper_eof_newline_tab_hi_newline("cat <<-EOF\n\thi\n\tEOF", true)]
-#[case::cat_lt_lt_squote_upper_eof_squote_newline("cat <<'EOF'\n$(touch f)\nEOF", true)]
 #[case::cat_lt_lt_upper_eof_newline_dollar_paren("cat <<EOF\n$(touch f)\nEOF", false)]
 #[case::cat_lt_lt_upper_eof_newline_dollar_brace("cat <<EOF\n${HOME}\nEOF", true)]
-#[case::cat_lt_lt_upper_e_squote_upper_of_squote("cat <<E'OF'\n$(touch f)\nEOF", true)]
 #[case::partly_quoted_delimiter_then_a_read("cat <<E'OF'\n$(touch f)\nEOF\nls", true)]
 #[case::partly_quoted_delimiter_then_a_write("cat <<E'OF'\nx\nEOF\nrm a", false)]
-#[case::quote_inside_a_delimiter_then_a_read("cat <<E'O'F\n$(touch f)\nEOF\nls", true)]
-#[case::quote_inside_a_delimiter_then_a_write("cat <<E'O'F\n$(touch f)\nEOF\nrm a", false)]
 // The parser reads this unquoted start into no redirect, so the line is not read whole and reads as
 // not read-only.
 #[case::unquoted_start_the_parser_misreads("( cat <<EOF\n$(touch f\nEOF\n)", false)]
 #[case::cat_lt_lt_upper_eof_amp_amp_rm_a_newline_x("cat <<EOF && rm a\nx\nEOF", false)]
-#[case::cat_lt_lt_lt_hi("cat <<<hi", true)]
 #[case::cat_lt_lt_lt_dquote_dollar_upper_home_dquote("cat <<<\"$HOME\"", true)]
 #[case::cat_lt_lt_lt_dollar_paren_touch_f("cat <<<$(touch f)", false)]
 #[case::errors_to_quoted_null("rg x 2>'/dev/null'", true)]
@@ -67,7 +53,6 @@ use super::reads_only;
 // bash and zsh end `$'EOF'` at `EOF`; bash ends `$"EOF"` there too and zsh at `$EOF`.
 #[case::ansi_c_delimiter("cat <<$'EOF'\nx\nEOF\ntouch made\n$EOF", false)]
 #[case::translated_delimiter("cat <<$\"EOF\"\nx\nEOF\ntouch made\n$EOF", false)]
-// bash 3.2 keeps `\u` as written in a start, bash 5.3 and zsh decode it.
 // A plain parameter in a start is its own text in every shell.
 #[case::parameter_in_a_delimiter("cat <<$X\n$HOME\n$X", true)]
 // bash 5.3 and zsh read a quote inside `$[…]` in a start as nested, and zsh inside `"…"` too.

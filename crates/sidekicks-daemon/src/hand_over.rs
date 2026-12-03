@@ -576,40 +576,6 @@ mod tests {
 
     use super::{PLANNING_TRANSCRIPT_FILE_NAME, TranscriptFileWriter};
 
-    fn run_queued(log: &SessionTestLog, run_id: RunId, parent_run_id: Option<RunId>) {
-        let mut payload = json!({
-            "sessionId": log.session_id,
-            "runId": run_id,
-            "runVersion": 0,
-            "newState": "queued",
-            "agentId": mint_uuid_v7().to_string(),
-            "admittedProviderAccountId": "account-1",
-        });
-        if let Some(parent_run_id) = parent_run_id {
-            payload["parentRunId"] = json!(parent_run_id);
-            payload["reachedBy"] = json!("providerSubagent");
-        }
-        log.write(
-            json!({ "type": "agent.run.queued", "payload": payload }),
-            None,
-        );
-    }
-
-    fn tool_row(log: &SessionTestLog, event_type: &str, body: Option<&str>) {
-        log.write(
-            json!({
-                "type": event_type,
-                "payload": {
-                    "sessionId": log.session_id,
-                    "runId": log.run_id,
-                    "toolName": "read",
-                    "toolCallId": "call-1",
-                },
-            }),
-            body,
-        );
-    }
-
     // The planning session's log: the lead's run with the person's message carrying two files,
     // one whose manifest is gone, the agent's reasoning, a call, a result whose body is gone and
     // a reply; a run with no row; and a helper's run whose one reply is longer than a page.
@@ -649,7 +615,7 @@ mod tests {
                 ],
             )
             .expect("the queue item is written");
-        run_queued(log, log.run_id, None);
+        log.run_queued(log.run_id, None);
         log.write(
             json!({
                 "type": "user.message.sent",
@@ -672,13 +638,19 @@ mod tests {
             "Reading the code.",
             AT,
         );
-        tool_row(log, "agent.toolCall.invoked", Some(r#"{"path":"a.rs"}"#));
-        tool_row(log, "agent.toolCall.completed", None);
+        let tool = json!({ "toolName": "read" });
+        log.tool_row(
+            "agent.toolCall.invoked",
+            "call-1",
+            &tool,
+            Some(r#"{"path":"a.rs"}"#),
+        );
+        log.tool_row("agent.toolCall.completed", "call-1", &tool, None);
         log.reply("m1", None, "Here is the plan.");
         let empty = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-        run_queued(log, empty, None);
+        log.run_queued(empty, None);
         let helper = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-        run_queued(log, helper, Some(log.run_id));
+        log.run_queued(helper, Some(log.run_id));
         let long_reply = "0123456789abcdef".repeat(
             usize::try_from(HYDRATED_PAGE_TEXT_BYTES).expect("a page's text fits") / 16 + 1024,
         );

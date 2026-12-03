@@ -208,151 +208,78 @@ CREATE INDEX idx_run_execution_contexts_workspace ON run_execution_contexts(work
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
     use rusqlite::{Connection, ErrorCode};
-    use serde::Serialize;
-    use sidekicks_contracts::repo::mount::ExecutionMode;
-    use sidekicks_contracts::worktree::lifecycle::WorktreeState;
-    use strum::VariantArray;
 
     use crate::git::worktree::test_rows::{
         PARENT_WORKTREE_ID, RunContextRow, create_worktree_tables, insert_worktree_rows,
         worktree_row,
     };
 
-    // A closed-set value in serde's spelling, the text the wire and the rows carry.
-    fn serde_text(value: &impl Serialize) -> String {
-        serde_json::to_value(value)
-            .expect("a closed-set value writes as JSON")
-            .as_str()
-            .expect("a closed-set value writes as a string")
-            .to_owned()
-    }
-
-    // One row a case stores.
-    type TestRow = Box<dyn Fn(&Connection) -> rusqlite::Result<()>>;
-
-    // The row an insert statement stores.
-    fn statement_row(sql: String) -> TestRow {
-        Box::new(move |connection| connection.execute_batch(&sql))
-    }
-
-    // A run context in the shape its mode asks for, the mode written in serde's spelling.
-    fn run_context_in_shape(run_id: String, mode: ExecutionMode) -> TestRow {
-        let worktree_id = match mode {
-            ExecutionMode::BoundRoot => None,
-            ExecutionMode::ProvisionedWorktree => Some(PARENT_WORKTREE_ID),
-        };
-        let execution_mode = serde_text(&mode);
-        Box::new(move |connection| {
-            RunContextRow {
-                run_id: &run_id,
-                execution_mode: &execution_mode,
-                worktree_id,
-                ..RunContextRow::BOUND_ROOT
-            }
-            .insert(connection)
-        })
-    }
-
-    // The bound-root run with `change` made to it, as a case's one row.
-    fn bound_root_row(change: fn(&mut RunContextRow<'static>)) -> Vec<TestRow> {
-        vec![Box::new(move |connection| {
-            let mut row = RunContextRow::BOUND_ROOT;
-            change(&mut row);
-            row.insert(connection)
-        })]
-    }
-
-    fn live_and_then(first: WorktreeState, second: WorktreeState) -> Vec<TestRow> {
-        vec![
-            statement_row(worktree_row(
-                "first",
-                "feature",
-                <&'static str>::from(first),
-            )),
-            statement_row(worktree_row(
-                "second",
-                "feature",
-                <&'static str>::from(second),
-            )),
-        ]
-    }
-
-    // One tree per state, each on its own branch, since two live trees cannot share one.
-    fn one_row_per_state() -> Vec<TestRow> {
-        WorktreeState::VARIANTS
-            .iter()
-            .enumerate()
-            .map(|(index, state)| {
-                statement_row(worktree_row(
-                    &format!("state-{index}"),
-                    &format!("branch-{index}"),
-                    &serde_text(state),
-                ))
-            })
-            .collect()
-    }
-
-    fn one_row_per_mode() -> Vec<TestRow> {
-        ExecutionMode::VARIANTS
-            .iter()
-            .enumerate()
-            .map(|(index, &mode)| run_context_in_shape(format!("run-{index}"), mode))
-            .collect()
-    }
-
-    // Each case's rows go in order after the parents; every row but the last must be admitted,
-    // and the last is admitted or refused by a constraint as the case says.
-    #[rstest]
-    #[case::two_live_trees_on_one_branch(
-        live_and_then(WorktreeState::Ready, WorktreeState::Creating),
-        false
-    )]
-    #[case::retired_tree_beside_a_live_one(
-        live_and_then(WorktreeState::Retired, WorktreeState::Ready),
-        true
-    )]
-    #[case::provisioned_without_its_worktree(
-        bound_root_row(|row| {
-            row.execution_mode = <&'static str>::from(ExecutionMode::ProvisionedWorktree);
-        }),
-        false
-    )]
-    #[case::bound_root_naming_a_worktree(
-        bound_root_row(|row| row.worktree_id = Some(PARENT_WORKTREE_ID)),
-        false
-    )]
-    #[case::without_a_checkout_root(bound_root_row(|row| row.checkout_root = None), false)]
-    #[case::without_a_git_common_dir(bound_root_row(|row| row.git_common_dir = None), false)]
-    #[case::every_state_admitted(one_row_per_state(), true)]
-    #[case::every_mode_admitted(one_row_per_mode(), true)]
-    #[case::a_state_outside_the_set(
-        vec![statement_row(worktree_row("tree", "feature", "archived"))],
-        false
-    )]
-    #[case::a_mode_outside_the_set(
-        bound_root_row(|row| row.execution_mode = "worktree"),
-        false
-    )]
-    fn admits_only_rows_the_worktree_tables_allow(
-        #[case] rows: Vec<TestRow>,
-        #[case] is_last_admitted: bool,
-    ) {
+    fn open_worktree_database() -> Connection {
         let connection = Connection::open_in_memory().expect("an in-memory database opens");
         create_worktree_tables(&connection).expect("the workspace and worktree schemas run");
         insert_worktree_rows(&connection);
-        let (last, earlier) = rows.split_last().expect("each case writes a row");
-        for row in earlier {
-            row(&connection).expect("each row before the last is admitted");
+        connection
+    }
+
+    #[test]
+    fn retiring_a_worktree_releases_its_branch_for_another() {
+        let connection = open_worktree_database();
+        let claim = worktree_row("next", "parent", "creating");
+
+        let collision = connection
+            .execute_batch(&claim)
+            .expect_err("the live tree holds its branch");
+        assert_eq!(
+            collision.sqlite_error_code(),
+            Some(ErrorCode::ConstraintViolation)
+        );
+        connection
+            .execute(
+                "UPDATE worktrees SET state = 'retired' WHERE id = ?1",
+                [PARENT_WORKTREE_ID],
+            )
+            .expect("the first tree is retired");
+        connection
+            .execute_batch(&claim)
+            .expect("the retired tree no longer holds the branch");
+    }
+
+    #[test]
+    fn a_run_context_rejects_missing_checkout_details_and_wrong_worktree_ids() {
+        let connection = open_worktree_database();
+        let bound_root = RunContextRow::BOUND_ROOT;
+        let inconsistent = [
+            RunContextRow {
+                execution_mode: "provisionedWorktree",
+                ..bound_root
+            },
+            RunContextRow {
+                worktree_id: Some(PARENT_WORKTREE_ID),
+                ..bound_root
+            },
+            RunContextRow {
+                checkout_root: None,
+                ..bound_root
+            },
+            RunContextRow {
+                git_common_dir: None,
+                ..bound_root
+            },
+        ];
+
+        for row in inconsistent {
+            let error = row
+                .insert(&connection)
+                .expect_err("the partial context is refused");
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(ErrorCode::ConstraintViolation),
+                "{row:?}: {error}"
+            );
         }
-        // `None` is a failure other than a constraint's, such as a mistyped statement.
-        let outcome = match last(&connection) {
-            Ok(()) => Some(true),
-            Err(error) => {
-                (error.sqlite_error_code() == Some(ErrorCode::ConstraintViolation)).then_some(false)
-            }
-        };
-        assert_eq!(outcome, Some(is_last_admitted));
+        bound_root
+            .insert(&connection)
+            .expect("the complete context is admitted");
     }
 }

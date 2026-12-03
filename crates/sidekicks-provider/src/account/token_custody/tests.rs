@@ -16,13 +16,15 @@ use sidekicks_contracts::provider::account::sign_in::ProviderAccountCredentialSe
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
+use sidekicks_store::credential_store::SecretKeychain;
+use sidekicks_store::credential_store::service::KeychainService;
+use sidekicks_store::credential_store::test_keychain::{CountingKeychain, test_keychain};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use tokio::sync::Notify;
 
-use super::{ProviderTokenCustody, TokenAccountRegistration, TokenCustodyError};
+use super::{ProviderTokenCustody, TokenAccountRegistration, TokenCustodyError, read_sealed_token};
 use crate::account::registry::{
     AccountAdmission, MintedAccount, ProviderAccountRegistry, open_test_registry,
 };
@@ -32,60 +34,6 @@ use crate::driver::contract::error::DriverError;
 use crate::driver::schema::schema_parts;
 
 const PROVIDER: &str = "claude";
-
-// An in-memory keychain service that answers a write with the refusal a test sets.
-#[derive(Default)]
-pub(crate) struct ScriptedKeychain {
-    items: Mutex<BTreeMap<String, String>>,
-    write_refusal: Mutex<Option<KeychainRefusalCause>>,
-}
-
-impl ScriptedKeychain {
-    fn held(&self) -> BTreeMap<String, String> {
-        lock(&self.items).clone()
-    }
-}
-
-impl SecretKeychain for ScriptedKeychain {
-    fn write<'call>(
-        &'call self,
-        account: &'call str,
-        value: &'call SecretString,
-    ) -> BoxFuture<'call, Result<(), KeychainRefusal>> {
-        let refusal = *lock(&self.write_refusal);
-        let answer = if let Some(cause) = refusal {
-            Err(KeychainRefusal::of_test_keychain(cause))
-        } else {
-            lock(&self.items).insert(account.to_owned(), value.expose_secret().to_owned());
-            Ok(())
-        };
-        async move { answer }.boxed()
-    }
-
-    fn read<'call>(
-        &'call self,
-        account: &'call str,
-    ) -> BoxFuture<'call, Result<Option<SecretString>, KeychainRefusal>> {
-        let held = lock(&self.items)
-            .get(account)
-            .cloned()
-            .map(SecretString::from);
-        async move { Ok(held) }.boxed()
-    }
-
-    fn remove<'call>(
-        &'call self,
-        account: &'call str,
-    ) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
-        let removed = lock(&self.items).remove(account).is_some();
-        async move { Ok(removed) }.boxed()
-    }
-
-    fn accounts(&self) -> BoxFuture<'_, Result<Vec<String>, KeychainRefusal>> {
-        let accounts = lock(&self.items).keys().cloned().collect();
-        async move { Ok(accounts) }.boxed()
-    }
-}
 
 // What the scripted status read answers.
 #[derive(Clone, Copy)]
@@ -113,7 +61,7 @@ struct ScriptedStatusLegs {
     calls: Mutex<usize>,
     // Woken by a read that never answers, once it is reached.
     stalled: Notify,
-    keychain: Arc<ScriptedKeychain>,
+    keychain: Arc<CountingKeychain>,
     registry: Arc<ProviderAccountRegistry>,
     hands: Mutex<Vec<SeenHand>>,
     is_hand_failing: Mutex<bool>,
@@ -150,14 +98,11 @@ impl ProviderTokenStatusLegs for ScriptedStatusLegs {
                 .read(provider_account_id.clone())
                 .await
                 .expect("the account is registered");
+            let sealed = sealed_value(self.keychain.inner(), provider_account_id).await;
             lock(&self.hands).push(SeenHand {
                 account_id: provider_account_id.clone(),
                 token: token.expose_secret().to_owned(),
-                sealed: self
-                    .keychain
-                    .held()
-                    .get(provider_account_id.as_str())
-                    .cloned(),
+                sealed,
                 generation: account.credential_generation.get(),
             });
             if *lock(&self.is_hand_failing) {
@@ -174,9 +119,10 @@ struct Fixture {
     data_folder: tempfile::TempDir,
     registry: Arc<ProviderAccountRegistry>,
     writer: Arc<DatabaseWriter>,
-    keychain: Arc<ScriptedKeychain>,
+    keychain: Arc<CountingKeychain>,
     status_legs: Arc<ScriptedStatusLegs>,
     custody: Arc<ProviderTokenCustody>,
+    _keychain_folder: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -185,7 +131,8 @@ impl Fixture {
         let data_folder = tempfile::tempdir().expect("a data folder");
         let (registry, writer) = open_test_registry(&database, data_folder.path()).await;
         let registry = Arc::new(registry);
-        let keychain = Arc::new(ScriptedKeychain::default());
+        let (keychain_folder, _, keychain) = test_keychain(KeychainService::ProviderTokens);
+        let keychain = Arc::new(CountingKeychain::new(keychain));
         let status_legs = Arc::new(ScriptedStatusLegs {
             answer: Mutex::new(StatusAnswer::Accepts(ProviderAuthMode::OauthToken)),
             calls: Mutex::new(0),
@@ -211,6 +158,7 @@ impl Fixture {
             keychain,
             status_legs,
             custody,
+            _keychain_folder: keychain_folder,
         }
     }
 
@@ -267,6 +215,16 @@ impl Fixture {
     }
 }
 
+async fn sealed_value(
+    keychain: &dyn SecretKeychain,
+    account_id: &ProviderAccountId,
+) -> Option<String> {
+    read_sealed_token(keychain, account_id)
+        .await
+        .expect("the sealed token reads")
+        .map(|value| value.expose_secret().to_owned())
+}
+
 fn provider() -> ProviderId {
     ProviderId::new(PROVIDER.to_owned()).expect("a test provider id")
 }
@@ -313,94 +271,95 @@ pub(crate) fn snapshot(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
     entries
 }
 
-// Where a stop between the store's steps leaves a crash: an item sealed before its row was
-// written, a row marked for removal with its item, and a marked row whose item is already gone.
-#[derive(Clone, Copy)]
-enum CrashPoint {
-    SealedBeforeTheRow,
-    MarkedWithItsItem,
-    MarkedAfterItsItemWent,
-}
-
-/// Each crash point is finished by the start's sweep: the stranded item destroyed and the marked
-/// row deleted, the account's home left on disk, and a registered account's item and row kept. A
-/// registration stopped inside its status read has sealed its item and written no row. Fails when
-/// the row is written before the seal (a row stands at the stop) and when the sweep skips marked
-/// rows (their item or row survives it).
-#[rstest]
-#[case::sealed_before_the_row(CrashPoint::SealedBeforeTheRow)]
-#[case::marked_with_its_item(CrashPoint::MarkedWithItsItem)]
-#[case::marked_after_its_item_went(CrashPoint::MarkedAfterItsItemWent)]
+// A registration interrupted after its seal leaves an unregistered item. The sweep removes
+// that item and finishes marked removals on either side of item destruction.
 #[tokio::test]
-async fn the_start_sweep_finishes_every_crash_point(#[case] crash_point: CrashPoint) {
+async fn the_start_sweep_finishes_every_crash_point() {
     let fixture = Fixture::new().await;
     let kept = fixture.register("Kept", "kept-token").await;
+    let mut abandoned = Vec::new();
+
+    for (label, has_item) in [("Pending removal", true), ("Token removed", false)] {
+        let minted = fixture.mint();
+        let account_id = minted.account_id().clone();
+        fixture
+            .custody
+            .register(
+                &minted,
+                &folders(&minted),
+                registration(label),
+                &secret("t"),
+            )
+            .await
+            .expect("the token is registered");
+        fixture.mark_removal_intent(&account_id).await;
+        if !has_item {
+            assert!(
+                fixture
+                    .keychain
+                    .remove(account_id.as_str())
+                    .await
+                    .expect("the stranded token is removed")
+            );
+        }
+        abandoned.push((account_id, minted.home().path().to_owned()));
+    }
 
     let minted = fixture.mint();
     let account_id = minted.account_id().clone();
-    let home = minted.home().path().to_owned();
-    match crash_point {
-        CrashPoint::SealedBeforeTheRow => {
-            fixture.answer(StatusAnswer::NeverAnswers);
-            let custody = Arc::clone(&fixture.custody);
-            let registration_task = tokio::spawn(async move {
-                custody
-                    .register(
-                        &minted,
-                        &folders(&minted),
-                        registration("Stopped"),
-                        &secret("t"),
-                    )
-                    .await
-                    .map(drop)
-            });
-            fixture.status_legs.stalled.notified().await;
-            registration_task.abort();
-            assert!(
-                registration_task
-                    .await
-                    .is_err_and(|ended| ended.is_cancelled())
-            );
-            assert!(
-                !fixture.has_row(&account_id).await,
-                "no row before the status read ends"
-            );
-            assert!(fixture.keychain.held().contains_key(account_id.as_str()));
-        }
-        CrashPoint::MarkedWithItsItem | CrashPoint::MarkedAfterItsItemWent => {
-            fixture
-                .custody
-                .register(
-                    &minted,
-                    &folders(&minted),
-                    registration("Removed"),
-                    &secret("t"),
-                )
-                .await
-                .expect("the token is registered");
-            fixture.mark_removal_intent(&account_id).await;
-            if matches!(crash_point, CrashPoint::MarkedAfterItsItemWent) {
-                lock(&fixture.keychain.items).remove(account_id.as_str());
-            }
-        }
-    }
-    let home_before = snapshot(&home);
-
-    fixture.custody.sweep().await.expect("the sweep runs");
-
-    assert!(!fixture.keychain.held().contains_key(account_id.as_str()));
+    abandoned.push((account_id.clone(), minted.home().path().to_owned()));
+    fixture.answer(StatusAnswer::NeverAnswers);
+    let custody = Arc::clone(&fixture.custody);
+    let registration_task = tokio::spawn(async move {
+        custody
+            .register(
+                &minted,
+                &folders(&minted),
+                registration("Stopped"),
+                &secret("t"),
+            )
+            .await
+    });
+    fixture.status_legs.stalled.notified().await;
+    registration_task.abort();
+    assert!(
+        registration_task
+            .await
+            .is_err_and(|ended| ended.is_cancelled())
+    );
     assert!(!fixture.has_row(&account_id).await);
     assert_eq!(
-        snapshot(&home),
-        home_before,
-        "the home stays on disk as it was"
+        sealed_value(fixture.keychain.inner(), &account_id)
+            .await
+            .as_deref(),
+        Some("t")
     );
+
+    let abandoned: Vec<_> = abandoned
+        .into_iter()
+        .map(|(account, home)| {
+            let before = snapshot(&home);
+            (account, home, before)
+        })
+        .collect();
+    fixture.custody.sweep().await.expect("the sweep runs");
+
+    for (account, home, before) in abandoned {
+        assert!(!fixture.has_row(&account).await);
+        assert_eq!(snapshot(&home), before, "the home stays on disk as it was");
+    }
     assert_eq!(
         fixture
             .keychain
-            .held()
-            .get(kept.as_str())
-            .map(String::as_str),
+            .accounts()
+            .await
+            .expect("the keychain lists its accounts"),
+        [kept.as_str()]
+    );
+    assert_eq!(
+        sealed_value(fixture.keychain.inner(), &kept)
+            .await
+            .as_deref(),
         Some("kept-token")
     );
     fixture
@@ -422,7 +381,7 @@ async fn a_refused_seal_answers_its_cause_and_writes_nothing(#[case] cause: Keyc
     let fixture = Fixture::new().await;
     let minted = fixture.mint();
     let before = snapshot(fixture.data_folder.path());
-    *lock(&fixture.keychain.write_refusal) = Some(cause);
+    fixture.keychain.set_write_refusal(Some(cause));
 
     let refused = fixture
         .custody
@@ -453,66 +412,16 @@ async fn a_refused_seal_answers_its_cause_and_writes_nothing(#[case] cause: Keyc
         )
     );
     assert_eq!(snapshot(fixture.data_folder.path()), before);
-    assert!(fixture.keychain.held().is_empty());
+    assert!(
+        fixture
+            .keychain
+            .accounts()
+            .await
+            .expect("the keychain lists its accounts")
+            .is_empty()
+    );
     assert!(!fixture.has_row(minted.account_id()).await);
     assert_eq!(*lock(&fixture.status_legs.calls), 0);
-}
-
-/// A token is registered with the mode its status read observed, and a re-supply the provider
-/// refuses changes nothing, while one it accepts replaces the sealed token, destroying the prior
-/// one, and raises the generation; no file in the account's home changes throughout. Fails when a
-/// re-supply leaves the prior token sealed, when a refused one replaces it, and when the token is
-/// written into the home.
-#[tokio::test]
-async fn a_resupply_replaces_the_sealed_token_and_never_touches_the_home() {
-    let fixture = Fixture::new().await;
-    let minted = fixture.mint();
-    let home_before = snapshot(minted.home().path());
-    let account = fixture
-        .custody
-        .register(
-            &minted,
-            &folders(&minted),
-            registration("Pasted"),
-            &secret("first"),
-        )
-        .await
-        .expect("the token is registered");
-    assert_eq!(
-        account.observed_auth_mode,
-        Some(ProviderAuthMode::OauthToken)
-    );
-    assert_eq!(
-        account.health.map(|health| health.state),
-        Some(ProviderAccountHealthState::Authenticated)
-    );
-    let account_id = account.account_id;
-
-    fixture.answer(StatusAnswer::Refuses);
-    let refused = fixture
-        .custody
-        .replace(account_id.clone(), &folders(&minted), &secret("second"))
-        .await
-        .expect_err("a token the provider refuses replaces nothing");
-    assert!(matches!(refused, TokenCustodyError::NotAccepted));
-    assert_eq!(
-        fixture.keychain.held(),
-        BTreeMap::from([(account_id.as_str().to_owned(), "first".to_owned())])
-    );
-
-    fixture.answer(StatusAnswer::Accepts(ProviderAuthMode::OauthToken));
-    let replaced = fixture
-        .custody
-        .replace(account_id.clone(), &folders(&minted), &secret("second"))
-        .await
-        .expect("the token is replaced");
-
-    assert_eq!(
-        fixture.keychain.held(),
-        BTreeMap::from([(account_id.as_str().to_owned(), "second".to_owned())])
-    );
-    assert_eq!(replaced.credential_generation.get(), 2);
-    assert_eq!(snapshot(minted.home().path()), home_before);
 }
 
 /// A re-supply naming an account that signs in another way is refused `provider.account.notFound`
@@ -551,7 +460,14 @@ async fn a_resupply_of_an_account_that_signs_in_another_way_is_refused() {
         panic!("the re-supply answers a refusal");
     };
     assert_eq!(refusal.code, RefusalCode::ProviderAccountNotFound);
-    assert!(fixture.keychain.held().is_empty());
+    assert!(
+        fixture
+            .keychain
+            .accounts()
+            .await
+            .expect("the keychain lists its accounts")
+            .is_empty()
+    );
     assert_eq!(*lock(&fixture.status_legs.calls), 0);
     let after = fixture
         .registry
@@ -601,23 +517,24 @@ async fn a_token_account_with_no_sealed_token_takes_a_resupply(#[case] mode: Pro
         .expect("the lost token is replaced");
 
     assert_eq!(
-        fixture.keychain.held(),
-        BTreeMap::from([(account.account_id.as_str().to_owned(), "again".to_owned())])
+        sealed_value(fixture.keychain.inner(), &account.account_id)
+            .await
+            .as_deref(),
+        Some("again")
     );
     assert_eq!(replaced.credential_generation.get(), 2);
     assert_eq!(replaced.observed_auth_mode, Some(mode));
 }
 
-/// A re-supply the provider accepts hands the new token to the account's running processes once it
-/// is sealed and the generation raised, and one it refuses hands nothing; a hand that fails answers
-/// the daemon's own error, the new token still sealed and the generation raised. Killed by the hand
-/// called before the seal or the write (it sees the earlier token or generation), by the hand
-/// called on a refused re-supply, and by the hand's failure dropped (the re-supply answers).
+// A refused re-supply leaves the old token sealed and never hands a token to the running
+// process. An accepted one is handed over after the seal and generation commit, even when the
+// handover reports a failure. The account home stays byte-for-byte unchanged.
 #[tokio::test]
 async fn replace_hands_the_new_token_once_it_is_sealed() {
     let fixture = Fixture::new().await;
     let minted = fixture.mint();
-    let account_id = fixture
+    let home_before = snapshot(minted.home().path());
+    let account = fixture
         .custody
         .register(
             &minted,
@@ -626,16 +543,31 @@ async fn replace_hands_the_new_token_once_it_is_sealed() {
             &secret("first"),
         )
         .await
-        .expect("the token is registered")
-        .account_id;
+        .expect("the token is registered");
+    assert_eq!(
+        account.observed_auth_mode,
+        Some(ProviderAuthMode::OauthToken)
+    );
+    assert_eq!(
+        account.health.map(|health| health.state),
+        Some(ProviderAccountHealthState::Authenticated)
+    );
+    let account_id = account.account_id;
 
     fixture.answer(StatusAnswer::Refuses);
-    fixture
+    let refused = fixture
         .custody
         .replace(account_id.clone(), &folders(&minted), &secret("refused"))
         .await
         .expect_err("a token the provider refuses replaces nothing");
+    assert!(matches!(refused, TokenCustodyError::NotAccepted));
     assert_eq!(*lock(&fixture.status_legs.hands), []);
+    assert_eq!(
+        sealed_value(fixture.keychain.inner(), &account_id)
+            .await
+            .as_deref(),
+        Some("first")
+    );
 
     fixture.answer(StatusAnswer::Accepts(ProviderAuthMode::OauthToken));
     fixture
@@ -666,13 +598,20 @@ async fn replace_hands_the_new_token_once_it_is_sealed() {
         HandlerError::Internal(_)
     ));
     assert_eq!(
-        fixture
-            .keychain
-            .held()
-            .get(account_id.as_str())
-            .map(String::as_str),
+        sealed_value(fixture.keychain.inner(), &account_id)
+            .await
+            .as_deref(),
         Some("third")
     );
+    assert_eq!(
+        fixture
+            .keychain
+            .accounts()
+            .await
+            .expect("the keychain lists its accounts"),
+        [account_id.as_str()]
+    );
+    assert_eq!(snapshot(minted.home().path()), home_before);
     let account = fixture
         .registry
         .read(account_id)

@@ -155,7 +155,7 @@ fn record(calls: Arc<Mutex<RecordedCalls>>) -> RecordedCall {
 mod tests {
     use std::collections::VecDeque;
     use std::pin::pin;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
     use std::time::Duration;
 
     use futures::FutureExt as _;
@@ -212,15 +212,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_mutation_taken_after_the_wait_began_does_not_extend_it() {
-        // Each call runs until the test releases it, in the order the calls start.
-        let releases: Arc<Mutex<VecDeque<CancellationToken>>> = Arc::default();
+    async fn waits_hold_for_prior_mutations_and_do_not_follow_later_calls() {
+        let first_release = CancellationToken::new();
+        let later_release = CancellationToken::new();
+        let releases = Mutex::new(VecDeque::from([
+            first_release.clone(),
+            later_release.clone(),
+        ]));
         let (started, mut has_started) = mpsc::unbounded_channel();
-        let handler_releases = Arc::clone(&releases);
+        let gate: Arc<OnceLock<Weak<InFlightMutations>>> = Arc::default();
+        let handler_gate = Arc::clone(&gate);
         let mut builder = MethodRegistryBuilder::new();
         builder
             .register::<Write, _>(move |nothing, _context| {
-                let release = handler_releases
+                let release = releases
                     .lock()
                     .expect("no test thread panics holding it")
                     .pop_front()
@@ -233,69 +238,12 @@ mod tests {
                 .boxed()
             })
             .expect("the write registers");
-        let registry = Arc::new(builder.freeze());
-        let in_flight = Arc::new(InFlightMutations::new(
-            Arc::clone(&registry) as Arc<dyn Dispatch>,
-            registry,
-        ));
-        let (first_release, later_release) = (CancellationToken::new(), CancellationToken::new());
-        releases
-            .lock()
-            .expect("no test thread panics holding it")
-            .extend([first_release.clone(), later_release.clone()]);
-
-        let first = tokio::spawn(in_flight.dispatch(write(), context(1)));
-        has_started.recv().await.expect("the first call starts");
-        let mut wait = pin!(in_flight.wait_for_pending(None));
-        assert!(futures::poll!(wait.as_mut()).is_pending(), "the wait began");
-        let later = tokio::spawn(in_flight.dispatch(write(), context(1)));
-        has_started.recv().await.expect("the later call starts");
-        assert!(
-            tokio::time::timeout(Duration::from_secs(1), wait.as_mut())
-                .await
-                .is_err(),
-            "the wait holds while the first call runs"
-        );
-
-        first_release.cancel();
-        first
-            .await
-            .expect("the first call ran")
-            .expect("the first call answers");
-        tokio::time::timeout(Duration::from_secs(1), wait)
-            .await
-            .expect("the wait ends while the later call runs");
-        assert!(!later.is_finished());
-        assert_eq!(
-            in_flight
-                .wait_for_pending_within(None, Duration::from_millis(10))
-                .await,
-            1,
-            "the later call is still running at the bound"
-        );
-        later_release.cancel();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_flush_waits_for_the_write_before_it_and_never_for_itself_or_a_later_flush() {
-        let release = CancellationToken::new();
-        let handler_release = release.clone();
-        let gate: Arc<OnceLock<Arc<InFlightMutations>>> = Arc::default();
-        let handler_gate = Arc::clone(&gate);
-        let mut builder = MethodRegistryBuilder::new();
-        builder
-            .register::<Write, _>(move |nothing, _context| {
-                let release = handler_release.clone();
-                async move {
-                    release.cancelled().await;
-                    Ok(nothing)
-                }
-                .boxed()
-            })
-            .expect("the write registers");
         builder
             .register::<Flush, _>(move |nothing, context: HandlerContext| {
-                let in_flight = Arc::clone(handler_gate.get().expect("the gate is built"));
+                let in_flight = handler_gate
+                    .get()
+                    .and_then(Weak::upgrade)
+                    .expect("the gate is built");
                 async move {
                     in_flight.wait_for_pending(context.recorded_call).await;
                     Ok(nothing)
@@ -309,33 +257,51 @@ mod tests {
             registry,
         ));
         assert!(
-            gate.set(Arc::clone(&in_flight)).is_ok(),
+            gate.set(Arc::downgrade(&in_flight)).is_ok(),
             "the gate is set once"
         );
 
-        // Every call is dispatched before any runs, as the gateway reads one connection's calls.
-        let write = in_flight.dispatch(write(), context(1));
+        let first = in_flight.dispatch(write(), context(1));
         let mut flush = pin!(in_flight.dispatch(call("test.flush"), context(1)));
         let later_flush = in_flight.dispatch(call("test.flush"), context(2));
-        let write = tokio::spawn(write);
+        let first = tokio::spawn(first);
+        has_started.recv().await.expect("the first call starts");
+        let mut wait = pin!(in_flight.wait_for_pending(None));
+        assert!(futures::poll!(wait.as_mut()).is_pending(), "the wait began");
         assert!(
             tokio::time::timeout(Duration::from_secs(1), flush.as_mut())
                 .await
                 .is_err(),
             "the flush waits for the write dispatched before it"
         );
-        release.cancel();
-        write
+
+        let later = tokio::spawn(in_flight.dispatch(write(), context(1)));
+        has_started.recv().await.expect("the later call starts");
+        first_release.cancel();
+        first
             .await
-            .expect("the write ran")
-            .expect("the write answers");
-        let (flushed, later_flushed) = tokio::time::timeout(
+            .expect("the first call ran")
+            .expect("the first call answers");
+        let ((), flushed, later_flushed) = tokio::time::timeout(
             Duration::from_secs(1),
-            futures::future::join(flush, later_flush),
+            futures::future::join3(wait, flush, later_flush),
         )
         .await
-        .expect("neither flush waits for itself or for a flush after it");
+        .expect("the waits end before the later write and without a flush waiting for itself");
         flushed.expect("the flush answers");
         later_flushed.expect("the later flush answers");
+
+        assert_eq!(
+            in_flight
+                .wait_for_pending_within(None, Duration::from_millis(10))
+                .await,
+            1,
+            "the later call is still running at the bound"
+        );
+        later_release.cancel();
+        later
+            .await
+            .expect("the later call ran")
+            .expect("the later call answers");
     }
 }

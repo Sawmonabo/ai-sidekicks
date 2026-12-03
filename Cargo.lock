@@ -8744,7 +8744,6 @@ dependencies = [
 name = "sidekicks-daemon"
 version = "0.0.0"
 dependencies = [
- "alacritty_terminal",
  "axum",
  "base16ct 1.0.0",
  "blake3",
@@ -9115,7 +9114,6 @@ dependencies = [
 name = "sidekicks-search"
 version = "0.0.0"
 dependencies = [
- "caseless",
  "icu_casemap",
  "lru 0.19.0",
  "serde",

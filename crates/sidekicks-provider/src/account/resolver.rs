@@ -268,6 +268,8 @@ mod tests {
     };
     use sidekicks_contracts::provider::id::ProviderId;
     use sidekicks_contracts::wire::instant::WireInstant;
+    use sidekicks_store::credential_store::service::KeychainService;
+    use sidekicks_store::credential_store::test_keychain::test_keychain;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::writer::test_file::TestDatabase;
 
@@ -277,22 +279,23 @@ mod tests {
     use crate::account::registry::{
         HealthObservation, HealthObserver, ProviderAccountRegistry, open_test_registry,
     };
-    use crate::account::token_custody::tests::ScriptedKeychain;
     use crate::driver::schema::schema_parts;
     use crate::driver::{AccountFoldersError, CurrentProviderAccount, ProviderAccountReader};
 
     fn accounts_over(
         database: &TestDatabase,
         registry: &ProviderAccountRegistry,
-    ) -> ProviderAccounts {
-        ProviderAccounts::new(
+    ) -> (tempfile::TempDir, ProviderAccounts) {
+        let (keychain_folder, _, keychain) = test_keychain(KeychainService::ProviderTokens);
+        let accounts = ProviderAccounts::new(
             Arc::new(DatabaseReadPool::new(
                 database.path(),
                 PROVIDER_ACCOUNTS_STATEMENT_CAPACITY,
             )),
-            Arc::new(ScriptedKeychain::default()),
+            keychain,
             registry.observed_auth_modes(),
-        )
+        );
+        (keychain_folder, accounts)
     }
 
     fn claude() -> ProviderId {
@@ -317,7 +320,7 @@ mod tests {
                 [marked.account_id.as_str()],
             )
             .expect("the current account is marked for removal");
-        let accounts = accounts_over(&database, &registry);
+        let (_keychain_folder, accounts) = accounts_over(&database, &registry);
 
         let for_create =
             select_current_account(&connection, &claude()).expect("the current account is read");
@@ -367,7 +370,7 @@ mod tests {
             stored.health.map(|health| health.state),
             Some(ProviderAccountHealthState::Authenticated)
         );
-        let accounts = accounts_over(&database, &registry);
+        let (_keychain_folder, accounts) = accounts_over(&database, &registry);
 
         let unregistered = ProviderAccountId::new("0".repeat(32)).expect("an account id");
         assert!(matches!(
@@ -404,7 +407,8 @@ mod tests {
         let account = register(&registry, provider).await;
         let home = account.credential_home.path();
 
-        let folders = accounts_over(&database, &registry)
+        let (_keychain_folder, accounts) = accounts_over(&database, &registry);
+        let folders = accounts
             .resolve_account_folders(account.account_id.clone())
             .await
             .expect("the account's folders resolve");
@@ -428,7 +432,7 @@ mod tests {
         let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
         let first = register(&registry, "claude").await;
         let second = register(&registry, "claude").await;
-        let accounts = accounts_over(&database, &registry);
+        let (_keychain_folder, accounts) = accounts_over(&database, &registry);
 
         let (first_folders, second_folders) = tokio::join!(
             accounts.resolve_account_folders(first.account_id.clone()),
@@ -450,38 +454,21 @@ mod tests {
         }
     }
 
-    /// A registry write that changes an account's kind of sign-in, each of which drops its cached
-    /// entry.
-    #[derive(Clone, Copy, Debug)]
-    enum KindWrite {
-        TokenReplacement,
-        SignIn,
-        RemovalMark,
-    }
-
-    // After a first read the kind is answered from memory, so a change made past the registry is
-    // not seen; each registry write that changes the kind drops the entry, so the next read
-    // answers the written kind, or no registered account after the removal mark. Killed by no
-    // cache (the raw change is read), and by no drop at the token replacement, at the sign-in or
-    // at the removal mark.
-    #[rstest]
-    #[case::token_replacement(KindWrite::TokenReplacement)]
-    #[case::sign_in(KindWrite::SignIn)]
-    #[case::removal_mark(KindWrite::RemovalMark)]
     #[tokio::test]
-    async fn a_cached_kind_of_sign_in_is_answered_until_a_registry_write_changes_it(
-        #[case] write: KindWrite,
-    ) {
+    async fn registry_changes_invalidate_the_cached_sign_in_mode() {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
         let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
         let account = register(&registry, "codex").await;
-        let accounts = accounts_over(&database, &registry);
-        let first = accounts
-            .read_observed_auth_mode(account.account_id.clone())
-            .await
-            .expect("the kind is read");
-        assert_eq!(first, None);
+        let (_keychain_folder, accounts) = accounts_over(&database, &registry);
+        let account_id = &account.account_id;
+        assert_eq!(
+            accounts
+                .read_observed_auth_mode(account_id.clone())
+                .await
+                .expect("the kind is read"),
+            None
+        );
 
         create_workflow_steps_table(&database);
         let connection = Connection::open(database.path()).expect("the test opens the database");
@@ -490,56 +477,63 @@ mod tests {
                 "UPDATE provider_accounts SET observed_auth_mode = ?1 WHERE account_id = ?2",
                 [
                     <&'static str>::from(ProviderAuthMode::ApiKey),
-                    account.account_id.as_str(),
+                    account_id.as_str(),
                 ],
             )
             .expect("the kind is changed past the registry");
-        let cached = accounts
-            .read_observed_auth_mode(account.account_id.clone())
-            .await
-            .expect("the kind is read");
-        assert_eq!(cached, first, "the cached kind is answered");
+        assert_eq!(
+            accounts
+                .read_observed_auth_mode(account_id.clone())
+                .await
+                .expect("the kind is read"),
+            None,
+            "a change made outside the registry does not change the cache"
+        );
 
         let observation = HealthObservation {
             state: ProviderAccountHealthState::Authenticated,
             observed_at: WireInstant::now(),
         };
-        let written = ProviderAuthMode::OauthToken;
-        match write {
-            KindWrite::TokenReplacement => {
-                registry
-                    .record_token_replacement(account.account_id.clone(), &observation, written)
-                    .await
-                    .expect("the replaced token is stored");
-            }
-            KindWrite::SignIn => {
-                registry
-                    .record_sign_in(&account.account_id, &observation, Some(written))
-                    .await
-                    .expect("the sign-in is stored");
-            }
-            KindWrite::RemovalMark => {
-                registry
-                    .mark_removal_intent(&account.account_id)
-                    .await
-                    .expect("the account is marked for removal");
-            }
-        }
+        registry
+            .record_token_replacement(
+                account_id.clone(),
+                &observation,
+                ProviderAuthMode::OauthToken,
+            )
+            .await
+            .expect("the replaced token is stored");
+        assert_eq!(
+            accounts
+                .read_observed_auth_mode(account_id.clone())
+                .await
+                .expect("the replacement is read"),
+            Some(ProviderAuthMode::OauthToken)
+        );
 
-        let after = accounts
-            .read_observed_auth_mode(account.account_id.clone())
-            .await;
-        match write {
-            KindWrite::TokenReplacement | KindWrite::SignIn => {
-                assert_eq!(after.expect("the kind is read"), Some(written));
-            }
-            KindWrite::RemovalMark => {
-                let error = after.expect_err("a marked account is not registered");
-                assert!(
-                    is_account_not_found(&*error),
-                    "a marked account reads as not registered: {error}"
-                );
-            }
-        }
+        registry
+            .record_sign_in(
+                account_id,
+                &observation,
+                Some(ProviderAuthMode::OauthSubscription),
+            )
+            .await
+            .expect("the sign-in is stored");
+        assert_eq!(
+            accounts
+                .read_observed_auth_mode(account_id.clone())
+                .await
+                .expect("the sign-in is read"),
+            Some(ProviderAuthMode::OauthSubscription)
+        );
+
+        registry
+            .mark_removal_intent(account_id)
+            .await
+            .expect("the account is marked for removal");
+        let error = accounts
+            .read_observed_auth_mode(account_id.clone())
+            .await
+            .expect_err("a marked account is not registered");
+        assert!(is_account_not_found(&*error), "{error}");
     }
 }

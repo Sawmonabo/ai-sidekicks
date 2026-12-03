@@ -4,7 +4,6 @@
 
 use std::path::PathBuf;
 
-use rstest::rstest;
 use rusqlite::params;
 use serde_json::{Value, json};
 use sidekicks_contracts::session::id::SessionId;
@@ -110,41 +109,35 @@ fn started_node_run(
     )
 }
 
-/// `A`'s two outputs, kept together as an artifact, are read back and split by their counts; one
-/// kept in another session is stored again in the run's session, under the step that computed
-/// it, and replayed from that copy, and one in the run's session is replayed as it is. Mutations:
-/// hand `A` its items joined on one output; keep the other session's ref (no copy is written).
-#[rstest]
-#[case::another_session(false)]
-#[case::the_run_session(true)]
-#[tokio::test]
-async fn a_reused_artifact_output_is_read_back_and_split(#[case] is_same_session: bool) {
-    let fixture = Fixture::new(&chain_body(), TestSession::WithoutFolder, None).await;
-    let outputs = vec![vec![large("kept")], vec![large("dropped")]];
+async fn store_other_sessions_output(fixture: &Fixture, outputs: &[Vec<WorkflowItem>]) {
     let mut steps = chain_steps(vec![named("given")]);
-    steps[1].3 = outputs.clone();
+    steps[1].3 = outputs.to_vec();
     store_earlier_run(&fixture.rows, VERSION_ID, &steps);
-    let earlier_session = if is_same_session {
-        session_id()
-    } else {
-        SessionId::new(OTHER_SESSION_ID).expect("the other session's id")
-    };
+    let other_session = SessionId::new(OTHER_SESSION_ID).expect("the other session's id");
     fixture
         .rows
         .execute(
             "UPDATE workflow_runs SET session_id = ?1 WHERE id = ?2",
-            params![earlier_session.text().as_str(), EARLIER_RUN_ID],
+            params![other_session.text().as_str(), EARLIER_RUN_ID],
         )
         .expect("the test moves the earlier run to its session");
     let earlier_ref = write_step_payload(
         fixture.payloads.as_ref(),
-        earlier_session,
+        other_session,
         &earlier_key("A", 1),
         &outputs.concat(),
     )
     .await
     .expect("the earlier output is stored");
     set_payload_ref(&fixture.rows, "A", 1, "output_ref", &earlier_ref);
+}
+
+// The copied output keeps both of A's original ports when the node run loads its reused steps.
+#[tokio::test]
+async fn a_reused_artifact_output_is_read_back_and_split() {
+    let fixture = Fixture::new(&chain_body(), TestSession::WithoutFolder, None).await;
+    let outputs = vec![vec![large("kept")], vec![large("dropped")]];
+    store_other_sessions_output(&fixture, &outputs).await;
 
     let (run, ..) = started_node_run(
         fixture
@@ -165,21 +158,16 @@ async fn a_reused_artifact_output_is_read_back_and_split(#[case] is_same_session
     assert_eq!(a.seed.record.outputs, outputs);
     assert_eq!(a.session_id, session_id());
     let writes = fixture.payloads.writes();
-    if is_same_session {
-        assert_eq!(writes.len(), 1);
-        assert_eq!(a.seed.record.output_ref, earlier_ref);
-    } else {
-        assert_eq!(writes.len(), 2);
-        let copy = &writes[1];
-        assert_eq!(
-            (copy.session_id, &copy.step, &copy.bytes),
-            (session_id(), &earlier_key("A", 1), &writes[0].bytes)
-        );
-        let WorkflowPayloadRef::Artifact { artifact_id, .. } = a.seed.record.output_ref else {
-            panic!("the copy is an artifact");
-        };
-        assert_eq!(artifact_id, copy.artifact_id);
-    }
+    assert_eq!(writes.len(), 2);
+    let copy = &writes[1];
+    assert_eq!(
+        (copy.session_id, &copy.step, &copy.bytes),
+        (session_id(), &earlier_key("A", 1), &writes[0].bytes)
+    );
+    let WorkflowPayloadRef::Artifact { artifact_id, .. } = a.seed.record.output_ref else {
+        panic!("the copy is an artifact");
+    };
+    assert_eq!(artifact_id, copy.artifact_id);
 }
 
 /// A reused output of another session that cannot be stored in the run's session fails the
@@ -189,26 +177,7 @@ async fn a_reused_artifact_output_is_read_back_and_split(#[case] is_same_session
 async fn a_reused_output_not_stored_again_fails_the_start() {
     let fixture = Fixture::new(&chain_body(), TestSession::WithoutFolder, None).await;
     let outputs = vec![vec![large("kept")], vec![large("dropped")]];
-    let mut steps = chain_steps(vec![named("given")]);
-    steps[1].3 = outputs.clone();
-    store_earlier_run(&fixture.rows, VERSION_ID, &steps);
-    let other_session = SessionId::new(OTHER_SESSION_ID).expect("the other session's id");
-    fixture
-        .rows
-        .execute(
-            "UPDATE workflow_runs SET session_id = ?1 WHERE id = ?2",
-            params![other_session.text().as_str(), EARLIER_RUN_ID],
-        )
-        .expect("the test moves the earlier run to its session");
-    let earlier_ref = write_step_payload(
-        fixture.payloads.as_ref(),
-        other_session,
-        &earlier_key("A", 1),
-        &outputs.concat(),
-    )
-    .await
-    .expect("the earlier output is stored");
-    set_payload_ref(&fixture.rows, "A", 1, "output_ref", &earlier_ref);
+    store_other_sessions_output(&fixture, &outputs).await;
     fixture.payloads.refuse_writes_past(1);
 
     let outcome = fixture

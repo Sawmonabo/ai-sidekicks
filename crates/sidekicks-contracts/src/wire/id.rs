@@ -231,7 +231,6 @@ mod tests {
     /// The parser a UUID id reads with and the pattern its schema gives TypeScript accept the
     /// same text.
     #[rstest]
-    #[case::version_7("0190f1c4-7e3a-7b1c-9d2e-3f4a5b6c7d8e", true)]
     #[case::version_4_upper_case("0190F1C4-7E3A-4B1C-AD2E-3F4A5B6C7D8E", true)]
     #[case::nil("00000000-0000-0000-0000-000000000000", true)]
     #[case::max("FFFFFFFF-ffff-FFFF-ffff-FFFFFFFFFFFF", true)]

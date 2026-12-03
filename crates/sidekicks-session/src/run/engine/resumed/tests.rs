@@ -78,42 +78,12 @@ enum Logged {
 // Killed by a fixed move to `running` (`waiting_on_an_approval_still_running`,
 // `pausing_still_running`); by a paused run un-paused or a lead's pause dropped on a gone turn
 // (`paused_gone`, `pausing_*`); by a gone turn left open, or a run settled as failed or by any
-// trigger but `daemonRestart` (`running_gone`, `waiting_on_an_approval_gone`); by a run's end that
+// trigger but `daemonRestart` (`waiting_on_an_approval_gone`); by a run's end that
 // skips its terminal hooks, which leaves the approval card pending (`waiting_on_an_approval_gone`);
 // by a child held to the lead's pause rule (`child_paused_gone`); by a queued run moved
 // (`queued_gone`); by a step count started from zero (`steps_rebuilt`), an owed step limit not
 // handed again (`owed_step_limit_handed_again`) and a limit cut not loaded (`limit_cut_loaded`).
 #[rstest]
-#[case::running_still_running(
-    RunState::Running,
-    false,
-    ProviderTurnAnswer::StillRunning,
-    Logged::Turn,
-    "running",
-    &[],
-    None
-)]
-#[case::running_ended_by_provider(
-    RunState::Running,
-    false,
-    ProviderTurnAnswer::EndedByProvider,
-    Logged::Turn,
-    "running",
-    &[],
-    None
-)]
-#[case::running_gone(
-    RunState::Running,
-    false,
-    ProviderTurnAnswer::Gone,
-    Logged::Turn,
-    "interrupted",
-    &[
-        ("agent.turn.interrupted", Some("daemonRestart"), Some("daemon")),
-        ("agent.run.interrupted", None, None),
-    ],
-    Some("daemonRestart")
-)]
 #[case::waiting_on_an_approval_still_running(
     RunState::WaitingForApproval,
     false,

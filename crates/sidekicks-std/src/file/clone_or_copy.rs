@@ -110,7 +110,7 @@ mod tests {
 
     // Kills the truncating byte copy the clone falls back to.
     #[test]
-    fn a_failed_copy_leaves_no_target_and_an_existing_target_keeps_its_bytes() {
+    fn a_copy_is_published_whole_and_failures_leave_the_target_as_it_was() {
         let scratch = tempfile::tempdir().expect("a scratch folder");
         let unreadable = scratch.path().join("folder");
         fs::create_dir(&unreadable).expect("a folder whose read fails is made");
@@ -147,20 +147,12 @@ mod tests {
             fs::read(&destination).expect("the copy reads"),
             b"the source's bytes"
         );
-    }
 
-    // Fails when the target is removed before the source has opened, as a removal ahead of the
-    // byte copy would remove it whenever the source cannot be read.
-    #[test]
-    fn a_source_that_does_not_open_leaves_an_existing_target_whole() {
+        // A superuser can still read the source after its read permission is removed.
         if is_superuser() {
             return;
         }
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let source = scratch.path().join("source");
-        fs::write(&source, b"the source's bytes").expect("the source is written");
-        let destination = scratch.path().join("destination");
-        fs::write(&destination, b"written before").expect("the target is written");
+        fs::write(&destination, b"written before").expect("the target is rewritten");
         let _unreadable = make_unreadable(&source).expect("the source is made unreadable");
 
         let refusal =

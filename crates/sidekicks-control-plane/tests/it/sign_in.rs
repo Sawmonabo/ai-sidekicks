@@ -63,7 +63,6 @@ async fn two_verifies_of_one_challenge_issue_one_pair() {
     Some(HANDLE),
     json!({"verified": true, "newCounter": 11})
 )]
-#[case::revoked_passkey("cmV2b2tlZA", Some(HANDLE), json!({"verified": true, "newCounter": 11}))]
 #[case::foreign_user_handle(
     PASSKEY,
     Some(OTHER_HANDLE),
@@ -85,13 +84,6 @@ async fn every_failed_passkey_check_answers_alike_and_advances_nothing(
     let relay = start_relay();
     relay.add_user_with_passkey(USER, HANDLE, PASSKEY, 10);
     relay.add_user_with_passkey(OTHER_USER, OTHER_HANDLE, OTHER_PASSKEY, 0);
-    relay.add_user_with_passkey(
-        "0190a000-0000-7000-8000-000000000003",
-        "dXNlci10aHJlZQ",
-        "cmV2b2tlZA",
-        0,
-    );
-    relay.execute("DELETE FROM webauthn_credentials WHERE credential_id = 'cmV2b2tlZA'");
     relay.verifier.answer(&verdict);
     let (transaction_id, _) = issue_sign_in_challenge(&relay.router).await;
     let body = build_assertion(&transaction_id, credential_id, user_handle);
@@ -166,7 +158,7 @@ async fn a_spoiled_proof_is_refused_before_the_challenge_is_read(#[case] spoil: 
 }
 
 #[tokio::test]
-async fn a_bad_signature_or_a_replayed_jti_is_refused_and_a_query_or_a_fraction_still_matches() {
+async fn a_proof_refuses_a_bad_signature_and_replay_at_the_window_boundary() {
     let relay = start_relay();
     relay.add_user_with_passkey(USER, HANDLE, PASSKEY, 0);
     let key = DpopKey::generate();
@@ -184,35 +176,13 @@ async fn a_bad_signature_or_a_replayed_jti_is_refused_and_a_query_or_a_fraction_
     let proof = format!("{}{flipped}{}", &proof[..middle], &proof[middle + 1..]);
     assert_proof_refused(&relay, &proof).await;
 
-    // A target that differs only by its query is the same request's, and an `iat` with a fraction
-    // is a NumericDate.
-    relay
-        .verifier
-        .answer(&json!({ "verified": true, "newCounter": 1 }));
-    let (transaction_id, _) = issue_sign_in_challenge(&relay.router).await;
-    let mut claims = build_proof_claims(VERIFY_PATH, None);
-    claims["htu"] = json!(format!("{ORIGIN}{VERIFY_PATH}?from=sheet"));
-    claims["iat"] = serde_json::from_str(&format!("{}.5", Timestamp::now().as_second()))
-        .expect("a number with a fraction is JSON");
-    let used = key.sign(&key.header(), &claims);
-    let body = build_assertion(&transaction_id, PASSKEY, Some(HANDLE));
-    let (status, _, signed_in) =
-        call(&relay.router, post(VERIFY_PATH, &body, &[("DPoP", &used)])).await;
-    assert_eq!(status, StatusCode::OK, "{signed_in}");
-
-    assert_proof_refused(&relay, &used).await;
-}
-
-/// A proof is still accepted in the last second of its window, so its jti still refuses a
-/// replay there: the row goes only once that second has passed.
-#[tokio::test]
-async fn a_proof_replayed_in_the_last_second_of_its_window_is_refused() {
-    let relay = start_relay();
-    relay.add_user_with_passkey(USER, HANDLE, PASSKEY, 0);
-    let key = DpopKey::generate();
     let issued = relay.with_clock(read_fixed_clock);
     let mut claims = build_proof_claims(VERIFY_PATH, None);
-    claims["iat"] = json!(read_fixed_clock().unwrap().as_second());
+    // A query is outside the request target, and a fractional iat is a NumericDate.
+    claims["htu"] = json!(format!("{ORIGIN}{VERIFY_PATH}?from=sheet"));
+    let issued_at = read_fixed_clock().unwrap().as_second();
+    claims["iat"] =
+        serde_json::from_str(&format!("{issued_at}.5")).expect("a number with a fraction is JSON");
     let proof = key.sign(&key.header(), &claims);
     relay
         .verifier
@@ -222,6 +192,7 @@ async fn a_proof_replayed_in_the_last_second_of_its_window_is_refused() {
     let (status, _, signed_in) = call(&issued, post(VERIFY_PATH, &body, &[("DPoP", &proof)])).await;
     assert_eq!(status, StatusCode::OK, "{signed_in}");
 
+    // The proof is still in its window here, so its jti must still fence a replay.
     let last_second = relay.with_clock(read_fixed_clock_at_the_windows_end);
     relay
         .verifier

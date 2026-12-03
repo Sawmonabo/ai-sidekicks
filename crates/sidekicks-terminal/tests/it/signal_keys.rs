@@ -4,9 +4,8 @@
 use bytes::Bytes;
 use sidekicks_terminal::TerminalExit;
 
-use crate::helpers::{
-    KeepAllOutput, no_listener, read_past_line, read_to_exit, request, terminals,
-};
+use crate::helpers::{read_past_line, read_to_exit, request, terminals};
+use crate::test_support::{KeepAllOutput, NoListener};
 
 /// More input than a terminal holds unread, so the write never finishes.
 const FILLING_INPUT_BYTES: usize = 128 * 1024;
@@ -16,7 +15,11 @@ async fn an_interrupt_key_ends_a_program_that_reads_none_of_its_full_input() {
     let terminals = terminals();
     let sleeper = sidekicks_platforms::interruptible_sleeper();
     let mut spawned = terminals
-        .spawn(request(sleeper.program), no_listener, KeepAllOutput)
+        .spawn(
+            request(sleeper.program),
+            |_answers| NoListener,
+            KeepAllOutput,
+        )
         .await
         .expect("the shell starts");
     read_past_line(&mut spawned.output, "ready").await;
@@ -49,7 +52,7 @@ async fn an_interrupt_key_behind_a_line_the_terminal_takes_reaches_the_program_a
     let terminals = terminals();
     let program = sidekicks_platforms::echoing_line_reader();
     let mut spawned = terminals
-        .spawn(request(program), no_listener, KeepAllOutput)
+        .spawn(request(program), |_answers| NoListener, KeepAllOutput)
         .await
         .expect("the shell starts");
     read_past_line(&mut spawned.output, "ready").await;

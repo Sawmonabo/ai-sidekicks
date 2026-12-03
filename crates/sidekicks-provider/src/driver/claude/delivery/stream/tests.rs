@@ -6,7 +6,6 @@ use crate::driver::diagnostics::RecordedEvents;
 use crate::port::run_host::test_host::EngineCall;
 use crate::run::state_entry::RunStateEntry;
 use crate::run::turn_end::TurnOutcome;
-use rstest::rstest;
 use serde_json::{Value, json};
 
 mod exit;
@@ -102,29 +101,16 @@ async fn a_turn_ending_after_the_daemon_wrote_the_runs_end_writes_only_the_turn_
     assert_eq!(session.engine.moves_of_run(run_id), []);
 }
 
-// Killed by quarantining a `result` whose subtype the census does not list (the `result/` arm of
-// `ClaudeWireFrameKind::read` dropped) or that carries none (its bare-`result` arm dropped): the
-// run would stay running with nothing holding the turn; by ending it completed or twice; and by
-// reporting it on every such frame.
-#[rstest]
-#[case::unlisted_subtype(
-    result(&json!({"subtype": "error_unlisted"})),
-    "error_unlisted: done",
-    "result/error_unlisted"
-)]
+// An unrecognized result still ends the run, once, with the provider's failure details.
 #[tokio::test(start_paused = true)]
-async fn a_result_of_an_unlisted_subtype_or_none_fails_its_run_once_and_is_reported_once(
-    #[case] frame: Value,
-    #[case] detail: &str,
-    #[case] raw_wire_type: &str,
-) {
+async fn a_result_of_an_unlisted_subtype_fails_its_run_and_is_reported_once() {
     let session = ScriptedSession::new().await;
     let run_id = session.hold_lead_turn("lead");
     let recorded = RecordedEvents::default();
     let recording = recorded.record_until_dropped();
 
     session.frame(&init());
-    session.frame(&frame);
+    session.frame(&result(&json!({"subtype": "error_unlisted"})));
     settle().await;
     drop(recording);
 
@@ -133,13 +119,13 @@ async fn a_result_of_an_unlisted_subtype_or_none_fails_its_run_once_and_is_repor
         matches!(
             moves.as_slice(),
             [RunStateEntry::Failed { provider_failure_detail: Some(failed), .. }]
-                if failed.as_str() == detail
+                if failed.as_str() == "error_unlisted: done"
         ),
         "{moves:?}"
     );
     assert!(!session.start.routes.is_turn_held(session.session_id));
     assert_eq!(
         recorded.field_on("driver.normalize.unmappedWireKind", "raw_wire_type"),
-        [raw_wire_type]
+        ["result/error_unlisted"]
     );
 }

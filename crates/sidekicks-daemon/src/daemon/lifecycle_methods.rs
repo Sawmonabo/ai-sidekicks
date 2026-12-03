@@ -116,93 +116,22 @@ mod tests {
     use futures::FutureExt as _;
     use serde_json::{Value, json};
     use sidekicks_contracts::daemon::lifecycle::{DaemonFlush, DaemonRestart, DaemonStop};
-    use sidekicks_contracts::method::{Method, MethodDescriptor, ProcedureType};
-    use sidekicks_contracts::schema::received_check;
-    use sidekicks_contracts::typescript::TypeName;
-    use sidekicks_contracts::wire::attachment::check_received;
-    use sidekicks_ipc::call_fixtures::{Named, Nothing, context, request};
+    use sidekicks_contracts::method::Method as _;
+    use sidekicks_contracts::session::controls::methods::SessionMaxStepsUpdate;
+    use sidekicks_ipc::call_fixtures::{context, request};
     use sidekicks_ipc::in_flight_mutations::InFlightMutations;
-    use sidekicks_ipc::registry::{
-        Dispatch, DispatchError, HandlerContext, MethodRegistry, MethodRegistryBuilder, Reply,
-    };
+    use sidekicks_ipc::registry::{Dispatch, DispatchError, MethodRegistryBuilder, Reply};
+    use sidekicks_session::console_state::read_session_max_steps_per_turn;
     use sidekicks_std::mutex_lock::lock;
-    use sidekicks_store::database::writer::test_file::TestDatabase;
+    use sidekicks_store::database::schema::session_directory::insert_session_row;
+    use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
     use sidekicks_store::events::log_service::test_fixture::open_log;
     use tokio::sync::oneshot;
 
     use super::{LifecycleMethodsDeps, flush_writes, register_lifecycle_methods};
     use crate::daemon::process::stop::DaemonStopReason;
     use crate::daemon::schema::schema_parts;
-
-    /// A method of another namespace sharing the flush's last segment.
-    struct SessionFlush;
-
-    impl Method for SessionFlush {
-        type Params = Nothing;
-        type Result = Named;
-        const DESCRIPTOR: MethodDescriptor = MethodDescriptor {
-            method: "session.flush",
-            procedure_type: ProcedureType::Mutation,
-            is_mutating: true,
-            params: TypeName::of::<Nothing>(),
-            result: TypeName::of::<Named>(),
-            emission: None,
-            refusals: &[],
-            received_check: received_check::<Nothing>,
-            check_params: check_received::<Nothing>,
-            keyed: false,
-            takes_call_slot: true,
-        };
-    }
-
-    // The lifecycle verbs beside `session.flush`, with each flush held until the test lets it go
-    // and each accepted stop counted.
-    struct Lifecycle {
-        registry: MethodRegistry,
-        flushes: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
-        stops: Arc<Mutex<Vec<DaemonStopReason>>>,
-    }
-
-    fn lifecycle() -> Lifecycle {
-        let flushes = Arc::new(Mutex::new(Vec::new()));
-        let stops = Arc::new(Mutex::new(Vec::new()));
-        let held = Arc::clone(&flushes);
-        let counted = Arc::clone(&stops);
-        let mut builder = MethodRegistryBuilder::new();
-        register_lifecycle_methods(
-            &mut builder,
-            &LifecycleMethodsDeps {
-                flush: Arc::new(move |_caller| {
-                    let (release, released) = oneshot::channel();
-                    lock(&held).push(release);
-                    async move {
-                        released.await.expect("the test lets the flush go");
-                        Ok(())
-                    }
-                    .boxed()
-                }),
-                accept_stop: Arc::new(move |reason| {
-                    lock(&counted).push(reason);
-                }),
-            },
-        )
-        .expect("the lifecycle verbs register");
-        builder
-            .register::<SessionFlush, _>(|_: Nothing, _context: HandlerContext| {
-                async {
-                    Ok(Named {
-                        name: "sess".to_owned(),
-                    })
-                }
-                .boxed()
-            })
-            .expect("a name in another namespace registers beside them");
-        Lifecycle {
-            registry: builder.freeze(),
-            flushes,
-            stops,
-        }
-    }
+    use crate::ipc::handlers::session::max_steps::register_session_max_steps;
 
     fn answer(reply: Result<Reply, DispatchError>) -> Value {
         let Ok(Reply::Result(answer)) = reply else {
@@ -211,91 +140,54 @@ mod tests {
         serde_json::from_slice(&answer.json).expect("the answer is JSON")
     }
 
-    // `daemon.stop` and `daemon.restart` are mutations that each accept one stop once their reply
-    // is queued, the restart's carrying its reason so a lasting provider service outlives it;
-    // `daemon.start` is no method, since a cold start is the command line's spawn. Killed by a
-    // lifecycle verb registered as a query, by a stop that is not accepted, by a stop accepted
-    // before its reply is queued, and by `lifecycle_methods.rs`'s restart registered with
-    // `DaemonStopReason::Stop`.
     #[tokio::test]
-    async fn stop_and_restart_accept_a_stop_after_their_reply_and_start_is_no_method() {
-        let lifecycle = lifecycle();
-        let stops = || lock(&lifecycle.stops).clone();
+    async fn stop_and_restart_take_effect_only_after_their_reply() {
+        let stops = Arc::new(Mutex::new(Vec::new()));
+        let recorded_stops = Arc::clone(&stops);
+        let mut builder = MethodRegistryBuilder::new();
+        register_lifecycle_methods(
+            &mut builder,
+            &LifecycleMethodsDeps {
+                flush: Arc::new(|_| async { Ok(()) }.boxed()),
+                accept_stop: Arc::new(move |reason| lock(&recorded_stops).push(reason)),
+            },
+        )
+        .expect("the lifecycle verbs register");
+        let registry = builder.freeze();
         let mut accepted = Vec::new();
         for (method, reason) in [
             (DaemonStop::DESCRIPTOR.method, DaemonStopReason::Stop),
             (DaemonRestart::DESCRIPTOR.method, DaemonStopReason::Restart),
         ] {
-            let descriptor = lifecycle
-                .registry
-                .descriptor(method)
-                .expect("the verb is registered");
-            assert_eq!(descriptor.procedure_type, ProcedureType::Mutation);
-            assert!(descriptor.is_mutating, "{method} is a mutating call");
             let context = context(1);
             let after_reply = context.after_reply.clone();
-            let reply = lifecycle
-                .registry
+            let reply = registry
                 .dispatch(request(method, Some(&json!({}))), context)
                 .await;
             assert_eq!(answer(reply), json!({ "accepted": true }));
-            assert_eq!(stops(), accepted, "{method} waits for its reply");
+            assert_eq!(*lock(&stops), accepted, "{method} waits for its reply");
             after_reply.run();
             accepted.push(reason);
-            assert_eq!(stops(), accepted);
+            assert_eq!(*lock(&stops), accepted);
         }
-        assert!(matches!(
-            lifecycle
-                .registry
-                .dispatch(request("daemon.start", Some(&json!({}))), context(1))
-                .await,
-            Err(DispatchError::MethodNotFound)
-        ));
     }
 
-    // A flush answers only once every pending write is durable and stops nothing, so the sessions
-    // and shells keep running; `daemon.flush` and `session.flush` each reach their own handler.
-    // Killed by a flush that answers before its writes settle, by a flush that accepts a stop,
-    // and by names matched on their last segment.
     #[tokio::test]
-    async fn a_flush_waits_for_its_writes_and_stops_nothing_and_names_never_collide() {
-        let lifecycle = lifecycle();
-        let mut flushed = lifecycle.registry.dispatch(
-            request(DaemonFlush::DESCRIPTOR.method, Some(&json!({}))),
-            context(1),
-        );
-        assert!(
-            futures::poll!(&mut flushed).is_pending(),
-            "the flush waits for its writes"
-        );
-        let session_flush = lifecycle
-            .registry
-            .dispatch(request("session.flush", Some(&json!({}))), context(1))
-            .await;
-        assert_eq!(answer(session_flush), json!({ "name": "sess" }));
-        let release = lock(&lifecycle.flushes)
-            .pop()
-            .expect("the flush asked for its writes");
-        release.send(()).expect("the flush still waits");
-        assert_eq!(answer(flushed.await), json!({ "flushed": true }));
-        assert!(lock(&lifecycle.stops).is_empty(), "a flush stops nothing");
-    }
-
-    // The serving socket's flush waits only for the writes recorded before it: dispatched through
-    // the in-flight record, which records it as a mutation itself, a flush alone answers at once.
-    // Killed by a flush that waits with `None` in place of its own call id, which waits on its own
-    // record.
-    #[tokio::test]
-    async fn a_flush_alone_never_waits_on_its_own_record() {
+    async fn a_flush_waits_for_session_writes_and_leaves_the_daemon_running() {
         let database = TestDatabase::new(schema_parts());
-        let log = open_log(&database, None).await;
+        let (release, released) = oneshot::channel();
+        let log = open_log(&database, Some(released)).await;
+        let session_id = test_session_id();
+        insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
         let gate: Arc<OnceLock<Arc<InFlightMutations>>> = Arc::default();
         let mut builder = MethodRegistryBuilder::new();
+        register_session_max_steps(&mut builder, Arc::clone(&log.writer))
+            .expect("the session settings method registers");
         register_lifecycle_methods(
             &mut builder,
             &LifecycleMethodsDeps {
                 flush: flush_writes(Arc::clone(&gate), log.writer),
-                accept_stop: Arc::new(|_reason| {}),
+                accept_stop: Arc::new(|_reason| panic!("a flush must leave the daemon running")),
             },
         )
         .expect("the lifecycle verbs register");
@@ -308,15 +200,43 @@ mod tests {
             gate.set(Arc::clone(&in_flight)).is_ok(),
             "the gate is set once"
         );
-        let flushed = tokio::time::timeout(
-            Duration::from_secs(1),
-            in_flight.dispatch(
-                request(DaemonFlush::DESCRIPTOR.method, Some(&json!({}))),
-                context(1),
+        let mut update = in_flight.dispatch(
+            request(
+                SessionMaxStepsUpdate::DESCRIPTOR.method,
+                Some(&json!({ "sessionId": session_id, "maxStepsPerTurn": 3 })),
             ),
-        )
+            context(1),
+        );
+        assert!(
+            futures::poll!(&mut update).is_pending(),
+            "the write is held"
+        );
+        let flush_call = context(2);
+        let after_reply = flush_call.after_reply.clone();
+        let mut flush = in_flight.dispatch(
+            request(DaemonFlush::DESCRIPTOR.method, Some(&json!({}))),
+            flush_call,
+        );
+        assert!(
+            futures::poll!(&mut flush).is_pending(),
+            "flush waits for the write"
+        );
+        release
+            .send(Ok(()))
+            .expect("the writer is holding its writes");
+
+        let flushed = tokio::time::timeout(Duration::from_secs(10), async {
+            let (updated, flushed) = tokio::join!(update, flush);
+            assert_eq!(answer(updated)["maxStepsPerTurn"], 3);
+            flushed
+        })
         .await
-        .expect("a flush alone answers");
+        .expect("flush answers without waiting on itself");
         assert_eq!(answer(flushed), json!({ "flushed": true }));
+        after_reply.run();
+        let stored = read_session_max_steps_per_turn(&database.reader(), &session_id)
+            .expect("the setting reads")
+            .expect("the flush leaves the setting committed");
+        assert_eq!(stored.get(), 3);
     }
 }

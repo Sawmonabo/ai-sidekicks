@@ -6,9 +6,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use sidekicks_terminal::TerminalExit;
 
-use crate::helpers::{
-    KeepAllOutput, no_listener, read_past_line, read_to_exit, request, terminals,
-};
+use crate::helpers::{read_past_line, read_to_exit, request, terminals};
+use crate::test_support::{KeepAllOutput, NoListener};
 
 /// How long tokio keeps an idle blocking thread before it ends.
 const BLOCKING_THREAD_IDLE_LIFE: Duration = Duration::from_secs(10);
@@ -18,7 +17,11 @@ async fn an_abnormal_end_reports_the_code_and_signal_the_system_gave() {
     let terminals = terminals();
     let abnormal = sidekicks_platforms::abnormal_exit();
     let mut spawned = terminals
-        .spawn(request(abnormal.program), no_listener, KeepAllOutput)
+        .spawn(
+            request(abnormal.program),
+            |_answers| NoListener,
+            KeepAllOutput,
+        )
         .await
         .expect("the shell starts");
 
@@ -46,7 +49,7 @@ async fn a_shell_starts_in_its_launch_s_folder_with_exactly_its_environment() {
         .environment
         .push(("LAUNCH_CHECK".to_owned(), "a=b c".to_owned()));
     let mut spawned = terminals
-        .spawn(launch, no_listener, KeepAllOutput)
+        .spawn(launch, |_answers| NoListener, KeepAllOutput)
         .await
         .expect("the shell starts");
 
@@ -88,7 +91,7 @@ async fn a_shell_is_alive_after_the_spawner_has_idled_past_a_blocking_thread_s_l
     let mut spawned = terminals
         .spawn(
             request(sidekicks_platforms::waiting_printer(1)),
-            no_listener,
+            |_answers| NoListener,
             KeepAllOutput,
         )
         .await

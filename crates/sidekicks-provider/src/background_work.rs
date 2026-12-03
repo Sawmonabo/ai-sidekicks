@@ -177,39 +177,33 @@ fn names_background_subcommand<W: WordText>(
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
     use sidekicks_policy::shell_commands::ShellLineReader;
 
     use super::{BackgroundWorkForms, refuse_background_work};
     use crate::driver::PROVIDERS;
 
-    // Far past every line here, so the cases read the walk and never the cap.
-    const LIMIT: usize = 4096;
-
-    #[rstest]
-    #[case::subcommand("claude --model opus agents", true)]
-    #[case::flag_with_value("claude --background=yes x", true)]
-    #[case::literal_prompt(r#"claude "list the agents""#, false)]
-    #[case::session_listing("claude attach 7c5dcf5d", false)]
-    #[case::nested_shell(r#"sh -c "bash -c 'claude agents'""#, true)]
-    #[case::split_wrapper("env -S'-u HOME claude --bg x'", true)]
-    #[case::unread_line(r#"claude --bg x && echo "unterminated"#, true)]
-    #[case::here_document("sh <<E\nclaude --bg x\nE", true)]
-    #[case::git_alias("git -c alias.x='!claude --bg' x", true)]
-    #[case::xargs_input("xargs sh <<< 'claude --bg x'", false)]
-    #[case::xargs_input_file("xargs -a f sh <<< 'claude --bg x'", true)]
-    fn a_line_starts_background_work(#[case] line: &str, #[case] is_refused: bool) {
-        let mut reader = ShellLineReader::new(LIMIT);
-        let reading = reader.read(line);
-
-        assert_eq!(
-            refuse_background_work(
-                &BackgroundWorkForms::of_providers(PROVIDERS),
-                &mut reader,
-                &reading
-            )
-            .is_some(),
-            is_refused
-        );
+    #[test]
+    fn background_work_is_distinguished_from_text_and_found_in_nested_commands() {
+        let forms = BackgroundWorkForms::of_providers(PROVIDERS);
+        let mut reader = ShellLineReader::new(4096);
+        for (line, is_refused) in [
+            ("claude --model opus agents", true),
+            ("claude --background=yes x", true),
+            (r#"claude "list the agents""#, false),
+            (r#"sh -c "bash -c 'claude agents'""#, true),
+            ("env -S'-u HOME claude --bg x'", true),
+            (r#"claude --bg x && echo "unterminated"#, true),
+            ("sh <<E\nclaude --bg x\nE", true),
+            ("git -c alias.x='!claude --bg' x", true),
+            ("xargs sh <<< 'claude --bg x'", false),
+            ("xargs -a f sh <<< 'claude --bg x'", true),
+        ] {
+            let reading = reader.read(line);
+            assert_eq!(
+                refuse_background_work(&forms, &mut reader, &reading).is_some(),
+                is_refused,
+                "{line}"
+            );
+        }
     }
 }

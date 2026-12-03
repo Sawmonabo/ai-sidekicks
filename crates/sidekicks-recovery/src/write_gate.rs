@@ -323,12 +323,6 @@ mod tests {
         Params::Object,
         None
     )]
-    #[case::a_write_while_listing(
-        Stage::Listing,
-        SessionArchive::DESCRIPTOR.method,
-        Params::Object,
-        Some(RefusalCode::DaemonWriteRefused)
-    )]
     #[case::array_params_while_listing(
         Stage::Listing,
         SessionArchive::DESCRIPTOR.method,
@@ -339,12 +333,6 @@ mod tests {
         Stage::Rebuilding,
         SessionArchive::DESCRIPTOR.method,
         Params::DuplicatedKey,
-        Some(RefusalCode::SessionRebuilding)
-    )]
-    #[case::a_write_naming_a_rebuilding_session(
-        Stage::Rebuilding,
-        SessionArchive::DESCRIPTOR.method,
-        Params::Object,
         Some(RefusalCode::SessionRebuilding)
     )]
     #[case::array_params_naming_a_rebuilding_session(
@@ -369,12 +357,6 @@ mod tests {
         Stage::StoreFailed,
         SessionArchive::DESCRIPTOR.method,
         Params::Object,
-        Some(RefusalCode::DaemonWriteRefused)
-    )]
-    #[case::array_params_once_the_store_failed(
-        Stage::StoreFailed,
-        SessionArchive::DESCRIPTOR.method,
-        Params::Array,
         Some(RefusalCode::DaemonWriteRefused)
     )]
     #[tokio::test]

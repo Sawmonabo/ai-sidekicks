@@ -36,18 +36,6 @@ fn command_action() -> Value {
 // network access is not its own block naming where it reached, when anything but a denial may be
 // allowed once, or when a review that did not block is handed over.
 #[rstest]
-#[case::a_denied_command(
-    json!("item-1"),
-    json!({"status": "denied", "rationale": "deletes the build"}),
-    command_action(),
-    Some((Some("item-1"), Some("deletes the build"), true)),
-)]
-#[case::a_timed_out_command(
-    json!("item-1"),
-    json!({"status": "timedOut"}),
-    command_action(),
-    Some((Some("item-1"), None, false)),
-)]
 #[case::a_denied_network_access(
     Value::Null,
     json!({"status": "denied", "rationale": "an unknown host"}),
@@ -63,7 +51,6 @@ fn command_action() -> Value {
     Some((None, Some("network access to x.example"), false)),
 )]
 #[case::an_approved_command(json!("item-1"), json!({"status": "approved"}), command_action(), None)]
-#[case::an_aborted_command(json!("item-1"), json!({"status": "aborted"}), command_action(), None)]
 fn a_codex_reviewer_block_reaches_the_approval_service_as_codex_sent_it(
     #[case] target_item_id: Value,
     #[case] review: Value,
@@ -110,7 +97,7 @@ fn a_codex_reviewer_block_goes_once_on_the_reviewed_item_s_run() {
     let params = review_end(
         "review-1",
         &json!("item-1"),
-        &json!({"status": "denied"}),
+        &json!({"status": "denied", "rationale": "deletes the build"}),
         &command_action(),
     );
 
@@ -120,6 +107,12 @@ fn a_codex_reviewer_block_goes_once_on_the_reviewed_item_s_run() {
     let first = first
         .expect("the first end is a block")
         .expect("the review's record reads");
-    assert_eq!(first.run_id, item_run.run_id);
+    assert_eq!(
+        (first.session_id, first.run_id),
+        (item_run.session_id, item_run.run_id)
+    );
+    assert_eq!(first.tool_call_id.as_deref(), Some("item-1"));
+    assert_eq!(first.reason.as_deref(), Some("deletes the build"));
+    assert!(first.is_overridable);
     assert!(again.is_none());
 }

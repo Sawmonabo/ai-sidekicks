@@ -506,15 +506,28 @@ async fn plain_calls_settle_unknown_when_canceled_or_the_session_closes() {
     assert_eq!(canceled_requests(&server), called_ids);
 }
 
-// Mutations: close the connection before the cancel, as a close that does not wait for the
-// dispatch would; or write the 2025-11-25 ack as anything but `failed`.
+// Cancel while the connection is open. If the task already ended, read its result once.
+#[rstest::rstest]
+#[case::cancel_taken(false, McpToolCallEnd::Canceled, "failed")]
+#[case::task_ended(true, tracked_end(), "completed")]
 #[tokio::test(start_paused = true)]
-async fn a_closing_sessions_task_is_canceled_before_its_connection_closes() {
+async fn closing_a_session_settles_its_task_before_disconnect(
+    #[case] has_ended: bool,
+    #[case] expected_end: McpToolCallEnd,
+    #[case] expected_status: &str,
+) {
     let fixture = Fixture::new().await;
+    let mut is_cancel_sent = false;
     let (standing, server) = fixture
-        .connect(task_server(|method, _| match method {
+        .connect(task_server(move |method, _| match method {
+            "tasks/get" if is_cancel_sent => v1_status_reply("completed"),
             "tasks/get" => v1_status_reply("working"),
+            "tasks/cancel" if has_ended => {
+                is_cancel_sent = true;
+                Reply::Answer(json!({ "error": { "code": -32602, "message": "task ended" } }))
+            }
             "tasks/cancel" => v1_status_reply("cancelled"),
+            "tasks/result" => Reply::Answer(json!({ "result": text_result("tracked") })),
             _ => method_not_found(),
         }))
         .await;
@@ -534,13 +547,33 @@ async fn a_closing_sessions_task_is_canceled_before_its_connection_closes() {
     );
     let (end, written) = dispatched.expect("the call is dispatched").complete().await;
 
+    let received = server
+        .received
+        .lock()
+        .expect("the test's record is never poisoned")
+        .iter()
+        .map(|(_, message)| message["method"].clone())
+        .collect::<Vec<_>>();
+    let cancel_position = received
+        .iter()
+        .position(|method| method == "tasks/cancel")
+        .expect("the cancel reached the server");
+    let polls_after_cancel = received[cancel_position..]
+        .iter()
+        .filter(|method| *method == "tasks/get")
+        .count();
     assert_eq!(server.requests("tasks/cancel").len(), 1);
-    assert_eq!(end.expect("the call ends"), McpToolCallEnd::Canceled);
+    assert_eq!(polls_after_cancel, usize::from(has_ended));
+    assert_eq!(
+        server.requests("tasks/result").len(),
+        usize::from(has_ended)
+    );
+    assert_eq!(end.expect("the call ends"), expected_end);
     assert!(matches!(written, Err(McpCallCompletionError::Settled)));
     let [stored] = <[_; 1]>::try_from(fixture.receipts()).expect("one receipt");
     assert_eq!(
         (stored.status.as_str(), stored.is_completed),
-        ("failed", true)
+        (expected_status, true)
     );
 }
 
@@ -587,68 +620,6 @@ async fn a_closing_sessions_task_whose_cancel_was_refused_is_not_asked_again() {
     assert_eq!(
         (stored.status.as_str(), stored.is_completed),
         ("unknown", true)
-    );
-}
-
-// Mutation: write `unknown` on the cancel's `-32602` without reading the task.
-#[tokio::test(start_paused = true)]
-async fn a_closing_sessions_task_that_ended_meanwhile_is_read_once_for_its_result() {
-    let fixture = Fixture::new().await;
-    let mut is_cancel_sent = false;
-    let (standing, server) = fixture
-        .connect(task_server(move |method, _| match method {
-            "tasks/get" if is_cancel_sent => v1_status_reply("completed"),
-            "tasks/get" => v1_status_reply("working"),
-            "tasks/cancel" => {
-                is_cancel_sent = true;
-                Reply::Answer(json!({ "error": { "code": -32602, "message": "task ended" } }))
-            }
-            "tasks/result" => Reply::Answer(json!({ "result": text_result("tracked") })),
-            _ => method_not_found(),
-        }))
-        .await;
-    let contact = contact();
-    let uncanceled = CancellationToken::new();
-
-    let (dispatched, ()) = tokio::join!(
-        fixture
-            .dispatch
-            .call(&standing, track_call(), &contact, &uncanceled),
-        async {
-            server
-                .wait_until(|server| !server.requests("tasks/get").is_empty())
-                .await;
-            fixture.client.close_session(fixture.session_id).await;
-        },
-    );
-    let (end, written) = dispatched.expect("the call is dispatched").complete().await;
-
-    let received = server
-        .received
-        .lock()
-        .expect("the test's record is never poisoned")
-        .iter()
-        .map(|(_, message)| message["method"].clone())
-        .collect::<Vec<_>>();
-    let cancel_position = received
-        .iter()
-        .position(|method| method == "tasks/cancel")
-        .expect("the cancel reached the server");
-    let polls_after_cancel = received[cancel_position..]
-        .iter()
-        .filter(|method| *method == "tasks/get")
-        .count();
-    assert_eq!(
-        polls_after_cancel, 1,
-        "one read follows the rejected cancel"
-    );
-    assert_eq!(server.requests("tasks/result").len(), 1);
-    assert_eq!(end.expect("the call ends"), tracked_end());
-    assert!(matches!(written, Err(McpCallCompletionError::Settled)));
-    let [stored] = <[_; 1]>::try_from(fixture.receipts()).expect("one receipt");
-    assert_eq!(
-        (stored.status.as_str(), stored.is_completed),
-        ("completed", true)
     );
 }
 

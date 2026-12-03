@@ -117,27 +117,28 @@ mod tests {
     // build. Killed by a move at Down, a move for keep or hand-off, the follow-up missing, and the
     // move marked as the provider's own.
     #[rstest]
+    #[case::build_restarting(
+        SessionProcessState::Restarting,
+        PlanVerdict::Build { level: PermissionLevel::Ask },
+        true,
+        true
+    )]
+    #[case::build_down(
+        SessionProcessState::Down,
+        PlanVerdict::Build { level: PermissionLevel::Ask },
+        false,
+        true
+    )]
+    #[case::keep_live(SessionProcessState::Live, PlanVerdict::Keep {}, false, false)]
+    #[case::hand_off_live(SessionProcessState::Live, PlanVerdict::HandOff {}, false, false)]
     #[tokio::test]
     async fn a_plan_holding_no_request_moves_to_build_only_for_a_build_on_a_running_process(
-        #[values(
-            SessionProcessState::Live,
-            SessionProcessState::Restarting,
-            SessionProcessState::Down
-        )]
-        state: SessionProcessState,
-        #[values(
-            PlanVerdict::Keep {},
-            PlanVerdict::Build { level: PermissionLevel::Ask },
-            PlanVerdict::HandOff {}
-        )]
-        verdict: PlanVerdict,
+        #[case] state: SessionProcessState,
+        #[case] verdict: PlanVerdict,
+        #[case] is_moved: bool,
+        #[case] is_followed_up: bool,
     ) {
         let session_id = new_session_id();
-        let is_build = matches!(verdict, PlanVerdict::Build { .. });
-        let is_running = matches!(
-            state,
-            SessionProcessState::Live | SessionProcessState::Restarting
-        );
         let mut driver = MockProviderDriver::new();
         driver.expect_session_process_state().return_const(state);
         driver
@@ -147,7 +148,7 @@ mod tests {
                     && params.mode == SessionMode::Build
                     && !params.is_provider_reported
             })
-            .times(usize::from(is_build && is_running))
+            .times(usize::from(is_moved))
             .returning(|_params| async { Ok(()) }.boxed());
 
         let answer = answer_plan_holding_no_request(
@@ -165,7 +166,7 @@ mod tests {
         assert_eq!(
             answer,
             PlanVerdictAnswer::Answered {
-                follow_up_message: is_build.then(|| IMPLEMENT_THE_PLAN.to_owned()),
+                follow_up_message: is_followed_up.then(|| IMPLEMENT_THE_PLAN.to_owned()),
             }
         );
     }

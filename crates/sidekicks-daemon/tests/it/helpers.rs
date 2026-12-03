@@ -1,17 +1,14 @@
 //! What several of the integration tests' behaviors share: the daemon's own program, the spawner
-//! its modes start on, a terminal's output kept whole with no screen listener, and its service run
-//! on a home of the test's.
+//! its modes start on, and its service run on a home of the test's.
 
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
-use alacritty_terminal::event::EventListener;
 use sidekicks_contracts::daemon::lifecycle::DAEMON_READY_LINE;
 use sidekicks_daemon::program::ISOLATED_SERVICE_MODE;
 use sidekicks_platforms::{DaemonRunFolder, PathRules, Spawner};
 use sidekicks_store::data_folder::data_folder;
-use sidekicks_terminal::{OutputFilter, ScreenListener};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::Child;
 use tokio::runtime::Handle;
@@ -31,29 +28,6 @@ pub(crate) fn daemon_program() -> PathBuf {
 /// A spawner on the test's runtime. Panics when its thread does not start.
 pub(crate) fn spawner() -> Spawner {
     Spawner::new(Handle::current()).expect("the spawner thread starts")
-}
-
-/// A terminal output filter that keeps every byte of the output.
-pub(crate) struct KeepAllOutput;
-
-impl OutputFilter for KeepAllOutput {
-    fn filter(&mut self, chunk: &[u8], kept: &mut Vec<u8>) {
-        kept.extend_from_slice(chunk);
-    }
-
-    fn finish(&mut self, _kept: &mut Vec<u8>) {}
-}
-
-/// A screen-copy listener that hears nothing and answers nothing.
-#[derive(Clone)]
-pub(crate) struct NoListener;
-
-impl EventListener for NoListener {}
-
-impl ScreenListener for NoListener {
-    fn find_questions(&mut self, _output: &[u8], _ends: &mut Vec<usize>) {}
-
-    fn answer_question(&mut self) {}
 }
 
 /// A temporary home under `/tmp`, short enough that the run folder's sockets in it fit the

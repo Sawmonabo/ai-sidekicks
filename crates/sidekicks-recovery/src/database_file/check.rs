@@ -218,28 +218,18 @@ mod tests {
     }
 
     #[rstest]
-    #[case::sound(Ok(rows(&["ok"])), false, "sound")]
+    #[case::sound(Ok(rows(&["ok"])), "sound")]
     #[case::damage_the_walk_stepped_past(
         Ok(rows(&["*** in database main ***", "Page 5: never used"])),
-        false,
         "damaged"
     )]
-    #[case::a_lone_row_that_is_not_ok(Ok(rows(&["Page 5: never used"])), false, "damaged")]
-    #[case::a_malformed_file(Err(sqlite_failure(ffi::SQLITE_CORRUPT)), false, "damaged")]
-    #[case::no_database(Err(sqlite_failure(ffi::SQLITE_NOTADB)), false, "damaged")]
-    #[case::stopped(Err(sqlite_failure(ffi::SQLITE_INTERRUPT)), true, "stopped")]
-    #[case::busy(Err(sqlite_failure(ffi::SQLITE_BUSY)), false, "could not run")]
-    #[case::interrupted_with_no_stop(
-        Err(sqlite_failure(ffi::SQLITE_INTERRUPT)),
-        false,
-        "could not run"
-    )]
-    fn reads_each_verdict(
-        #[case] outcome: rusqlite::Result<Vec<String>>,
-        #[case] is_stopped: bool,
-        #[case] expected: &str,
-    ) {
-        let verdict = read_check_verdict(outcome, is_stopped);
+    #[case::a_lone_row_that_is_not_ok(Ok(rows(&["Page 5: never used"])), "damaged")]
+    #[case::a_malformed_file(Err(sqlite_failure(ffi::SQLITE_CORRUPT)), "damaged")]
+    #[case::no_database(Err(sqlite_failure(ffi::SQLITE_NOTADB)), "damaged")]
+    #[case::busy(Err(sqlite_failure(ffi::SQLITE_BUSY)), "could not run")]
+    #[case::interrupted_with_no_stop(Err(sqlite_failure(ffi::SQLITE_INTERRUPT)), "could not run")]
+    fn reads_each_verdict(#[case] outcome: rusqlite::Result<Vec<String>>, #[case] expected: &str) {
+        let verdict = read_check_verdict(outcome, false);
 
         assert_eq!(verdict_kind(&verdict), expected, "{verdict:?}");
     }

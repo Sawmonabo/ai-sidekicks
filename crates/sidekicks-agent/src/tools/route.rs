@@ -171,30 +171,31 @@ mod tests {
         AgentToolServerRoute::new(Arc::clone(&served.entries), 4_100, Arc::new(key))
     }
 
-    // Across a restart, a conversation Codex kept running under the earlier start's address and
-    // secret is admitted by the spawn that adopts it: the key read back from the keychain derives
-    // the same secret, and a call under the session id the earlier start handed out is served as
-    // it stands; once the adoption is let go the address answers nothing. Killed by a secret
-    // minted at random, a key made again at each start, and an adoption that answers nothing or
-    // never leaves.
+    // Adoption serves the earlier start's conversation only under the secret this daemon issued
+    // for it, and only while the new spawn holds the adoption.
     #[tokio::test]
-    async fn an_adopted_conversation_is_admitted_under_its_rebuilt_secret() {
+    async fn an_adopted_conversation_only_accepts_its_original_secret() {
         let (_data_folder, _platform_store, keychain) =
             test_keychain(KeychainService::ToolServerKey);
         let session_id = SessionId::new(CODEX_SESSION).expect("the text is a UUID");
 
         let earlier = serve_stub().await;
+        let spawn = codex_spawn(session_id);
+        let earlier_path = ToolServerPath {
+            session_id,
+            conversation: spawn.conversation,
+            server_name: DAEMON_TOOL_SERVER_NAME.to_owned(),
+        };
         let kept = route_over(&earlier, keychain.as_ref())
             .await
-            .open(codex_spawn(session_id), &[DAEMON_TOOL_SERVER_NAME]);
+            .open(spawn, &[DAEMON_TOOL_SERVER_NAME]);
         let (path, secret) = path_and_secret(&kept);
         let kept_session = earlier.handshake(&path, &secret, REVISION).await;
         drop((kept, earlier));
 
         let later = serve_stub().await;
-        let adopted = route_over(&later, keychain.as_ref())
-            .await
-            .adopt(codex_spawn(session_id), &[DAEMON_TOOL_SERVER_NAME]);
+        let route = route_over(&later, keychain.as_ref()).await;
+        let adopted = route.adopt(codex_spawn(session_id), &[DAEMON_TOOL_SERVER_NAME]);
         let answered = ping(&later, &path, &kept_session, REVISION)
             .bearer_auth(&secret)
             .send()
@@ -202,45 +203,8 @@ mod tests {
             .expect("an answer");
         assert_eq!(answered.status(), StatusCode::OK);
 
-        drop(adopted);
-        let let_go = initialize(&later, &path, REVISION)
-            .bearer_auth(&secret)
-            .send()
-            .await
-            .expect("an answer");
-        assert_eq!(let_go.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    // While a spawn adopts its session's earlier conversations, a request at another conversation's
-    // address of the session is admitted only with the secret this daemon's key derives for that
-    // address: a secret another key derived for the same address, is 401
-    // with no `WWW-Authenticate`, and another session's address is 401 even under the secret
-    // derived for it. Killed by an adoption that admits any secret, an unkeyed hash, a refusal
-    // that names a challenge, and an adoption that answers for every session.
-    #[tokio::test]
-    async fn a_secret_this_daemon_never_issued_is_refused_beside_an_adoption() {
-        let key = ToolServerSecretKey::of_bytes(1);
-        let served = serve_stub().await;
-        let route = AgentToolServerRoute::new(Arc::clone(&served.entries), 4_100, Arc::new(key));
-        let session_id = SessionId::new(CODEX_SESSION).expect("the text is a UUID");
-        let _adopted = route.adopt(codex_spawn(session_id), &[DAEMON_TOOL_SERVER_NAME]);
-        let earlier = ToolServerPath {
-            session_id,
-            conversation: ToolServerConversation::mint(),
-            server_name: DAEMON_TOOL_SERVER_NAME.to_owned(),
-        };
-        let path = earlier.to_string();
-
-        let issued = ToolServerSecretKey::of_bytes(1).secret_of(&earlier);
-        let admitted = initialize(&served, &path, REVISION)
-            .bearer_auth(issued.text().as_str())
-            .send()
-            .await
-            .expect("an answer");
-        assert_eq!(admitted.status(), StatusCode::OK);
-
-        let other_key = ToolServerSecretKey::of_bytes(7).secret_of(&earlier);
-        let refused = initialize(&served, &path, REVISION)
+        let other_key = ToolServerSecretKey::of_bytes(7).secret_of(&earlier_path);
+        let refused = initialize(&later, &path, REVISION)
             .bearer_auth(other_key.text().as_str())
             .send()
             .await
@@ -254,8 +218,8 @@ mod tests {
             conversation: ToolServerConversation::mint(),
             server_name: DAEMON_TOOL_SERVER_NAME.to_owned(),
         };
-        let its_own = ToolServerSecretKey::of_bytes(1).secret_of(&other_session);
-        let refused = initialize(&served, &other_session.to_string(), REVISION)
+        let its_own = route.key.secret_of(&other_session);
+        let refused = initialize(&later, &other_session.to_string(), REVISION)
             .bearer_auth(its_own.text().as_str())
             .send()
             .await
@@ -265,5 +229,13 @@ mod tests {
             StatusCode::UNAUTHORIZED,
             "another session's address, under the secret derived for it"
         );
+
+        drop(adopted);
+        let let_go = initialize(&later, &path, REVISION)
+            .bearer_auth(&secret)
+            .send()
+            .await
+            .expect("an answer");
+        assert_eq!(let_go.status(), StatusCode::UNAUTHORIZED);
     }
 }

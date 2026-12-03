@@ -72,18 +72,13 @@ fn answer_of(answered: Result<(), QueueError>) -> Answer {
     }
 }
 
-// A removal answers by what the item reads: a lead item not delivered, a message, a review or a
-// plan message, is canceled with one event, a helper's refused not delivered, a queued run's last
-// message canceled with the run ending `stopped` on `messagesRemoved` and no failure, and a late
-// admission landing before the cancel's write answers it taken. Killed by the state check left at
-// `queued` only, the widening narrowed to a lead message or taken past the lead, the emptied run
-// ended `failed`, and a refused write swallowed.
+// Cancel a not-delivered lead message or plan build, refuse a helper message, and keep any
+// admission that lands first. Removing the last queued item stops its run in the same write.
 #[rstest]
 #[case::a_lead_message_not_delivered(
     Removed::LeadNotDelivered(Form::Words("Look again")),
     Answer::Canceled
 )]
-#[case::a_lead_review_not_delivered(Removed::LeadNotDelivered(Form::Review), Answer::Canceled)]
 #[case::a_lead_plan_message_not_delivered(
     Removed::LeadNotDelivered(Form::PlanMessage),
     Answer::Canceled

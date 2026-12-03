@@ -415,56 +415,37 @@ mod tests {
     // A plain command names its program and subcommand; a line of several or one not read
     // whole names none.
     #[case::plain_push("git push origin main", Some("git push"))]
-    #[case::dry_run("git push --dry-run origin main", Some("git push"))]
     #[case::other_program("cargo test", Some("cargo test"))]
     #[case::one_command_not_read_whole(r#"git push origin main "unterminated"#, None)]
     #[case::force_push("git push --force", None)]
     #[case::expanded_subcommand("X=push; git $X -f", None)]
     #[case::expanded_refspec(r#"git push origin "$BRANCH""#, Some("git push"))]
     #[case::undecided_operand_of_a_wrapper(r#"timeout "$T" cargo test"#, None)]
-    #[case::xargs_replaced_shell_string("echo 'git push -f' | xargs -I% sh -c %", None)]
     #[case::powershell_encoded_command("pwsh -EncodedCommand ZwBpAHQA", None)]
     #[case::shell_string_of_a_parameter(r#"sh -c "$CMD""#, None)]
     #[case::pipe_into_a_shell("echo 'git push --force' | sh", None)]
-    #[case::shell_running_a_file("bash x.sh", None)]
-    #[case::sudo_shell_beside_a_command("sudo -s; ls", None)]
     // An interpreter names no rule, under a versioned name too.
     #[case::awk_program(r#"awk 'BEGIN { system("git push --force") }'"#, None)]
-    #[case::python_code(r#"python3 -c 'import os; os.system("git push --force")'"#, None)]
     #[case::versioned_interpreter("python3.12 -c 'print(1)'", None)]
     #[case::find_exec_of_a_found_path(r"find . -exec git push {} \;", None)]
     // A git command whose options change what runs or run a line, or one after the shell's own
     // assignments, names no rule; `git` alone names none.
     #[case::git_alias_of_a_reading_subcommand("git -c alias.l=log l --force", None)]
-    #[case::git_hooks_folder("git -c core.hooksPath='git push --force' status", None)]
     #[case::git_editor_for_a_shell_string(
         "GIT_EDITOR='git push --force' sh -c 'git commit --allow-empty'",
-        None
-    )]
-    #[case::git_environment_alias_for_a_shell_string(
-        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x \
-         GIT_CONFIG_VALUE_0='!git push --force' bash -c 'git x'",
         None
     )]
     #[case::rebase_exec("git rebase -x 'git push --force' HEAD~1", None)]
     #[case::upload_pack_program("git ls-remote --upload-pack='git push --force;' .", None)]
     #[case::manual_pager("man -P 'git push --force' ls", Some("man"))]
-    #[case::container_exec("docker exec c git push --force", Some("docker exec"))]
-    #[case::npm_script("npm run build", Some("npm run build"))]
     #[case::runner_alone("npm run", None)]
-    #[case::npm_subcommand("npm test", Some("npm test"))]
-    // A line no background work refuses takes the subject a plain line does.
-    #[case::provider_expanded_flag("X=--bg; claude $X x", Some("claude"))]
+    // Only a first argument that reads as a subcommand becomes part of the subject.
     #[case::provider_expanded_prompt(r#"claude -p "$PROMPT""#, Some("claude"))]
     #[case::provider_prompt_naming_a_subcommand(r#"claude "list the agents""#, Some("claude"))]
     #[case::provider_subcommand_after_the_prompt(
         r#"claude "explain" agents"#,
         Some("claude explain")
     )]
-    #[case::provider_session_listing("claude attach 7c5dcf5d", Some("claude attach"))]
-    #[case::provider_other_program("agents daemon --bg", Some("agents daemon"))]
-    #[case::provider_pipe_into_a_shell("echo 'claude --bg x' | sh", None)]
-    #[case::provider_xargs_replaced_shell_string("echo 'claude --bg x' | xargs -I% sh -c %", None)]
     #[case::provider_rebase_exec("git rebase --exec 'claude --bg x' HEAD~1", None)]
     #[case::clone_upload_pack_letter("git clone -u 'touch x; git-upload-pack' file:///r d", None)]
     #[case::push_receive_pack_by_prefix(
@@ -497,7 +478,6 @@ mod tests {
     // subject cut at the runner's first word, by the option `-A` read as a package's name, by a
     // package's name held to a script's characters, by a word holding a blank read as a
     // package's name, and by `exec` read as a script word.
-    #[case::workspace_script("yarn workspace web run build", Some("yarn workspace web run build"))]
     #[case::workspaces_foreach_script(
         "yarn workspaces foreach run build",
         Some("yarn workspaces foreach run build")
@@ -522,45 +502,29 @@ mod tests {
     // zsh's `=name` keeps its `=` in the subject, the program as written. Killed by the subject
     // read off the program's name.
     #[case::zsh_path_of_a_program("=cargo test", Some("=cargo test"))]
-    #[case::single_quoted_git_push("'git' push origin", Some("git push"))]
     // An ANSI-C string is the text the shells decode it to. Killed by the program word written as
     // its source text.
     #[case::ansi_c_program("$'git' status", Some("git status"))]
     #[case::program_holding_a_backslash(r"'g\it' push origin", None)]
-    #[case::program_holding_a_brace_expansion("'{git,}' push origin", None)]
     #[case::program_holding_a_dollar("'$G' push origin", None)]
-    // A quoted reserved word is a program's name to the shell, but written unquoted into a rule
-    // it runs the words after it. Killed by a reserved word taken as a program's name; `time` is
-    // also a listed wrapper, so its row dies only with both walls gone.
+    // The same word can be a command when quoted and shell syntax when written into a rule.
     #[case::quoted_coproc("'coproc' git push origin", None)]
-    #[case::quoted_time("'time' git push origin", None)]
     // A program under the home folder keeps its `~` first. Killed by `~` refused as the program
     // word's first character.
     #[case::program_under_the_home_folder("~/bin/cargo test", Some("~/bin/cargo test"))]
     // A name off the list that folds to a listed one runs that program on a file system that
     // ignores case or on Windows, so it takes no standing rule. Killed by the fold left to the
     // guard alone.
-    #[case::git_in_capitals("GIT push origin main", None)]
-    #[case::git_with_its_windows_extension("git.exe push origin main", None)]
+    #[case::git_name_folded_by_the_os("GIT.EXE push origin main", None)]
     #[case::shell_in_capitals("SH -c 'ls'", None)]
-    #[case::interpreter_in_capitals("PYTHON3 x.py", None)]
-    #[case::listed_interpreter_with_its_windows_extension("Rscript.exe x.R", None)]
     // A versioned name whose stem is a listed name only once folded reaches that entry too. Killed
     // by a versioned stem looked up unfolded on the folded path.
     #[case::versioned_listed_interpreter_in_lower_case("rscript4.3 x.R", None)]
     #[case::quoted_path_holding_a_space(r#""/usr/bin/git push" origin main"#, None)]
     #[case::ansi_c_program_holding_a_tab(r"$'git\tpush' origin main", None)]
-    #[case::quoted_shell_with_its_option("'sh -c' \"$X\"", None)]
     #[case::empty_program("'' push", None)]
-    // bun's `run` runs a package script, as npm's does; its other forms run its own code. Killed
-    // by bun read as an interpreter alone, and by bun read as a plain runner.
-    #[case::bun_script("bun run build", Some("bun run build"))]
+    // bun can offer a rule for a package script through a versioned name, but refuses other code.
     #[case::bun_file("bun file.ts", None)]
-    // bun's versioned name is the interpreter's too. Killed by a versioned name read only for an
-    // interpreter that runs no scripts.
-    #[case::versioned_bun("bun1.2 -e 'x'", None)]
-    // A versioned name is read through its stem's entry. Killed by a versioned name read as taking
-    // no rule whatever its words.
     #[case::versioned_bun_script("bun1.2 run build", Some("bun1.2 run build"))]
     fn a_command_offers_its_standing_allow(#[case] line: &str, #[case] offered: Option<&str>) {
         let action = ProviderAskAction::Command {

@@ -49,6 +49,26 @@ impl SessionTestLog {
         insert_test_event(&self.writer, self.session_id, event, body, AT)
     }
 
+    /// Writes a queued run, recording its provider subagent lineage if it has a parent run.
+    pub fn run_queued(&self, run_id: RunId, parent_run_id: Option<RunId>) {
+        let mut payload = json!({
+            "sessionId": self.session_id,
+            "runId": run_id,
+            "runVersion": 0,
+            "newState": "queued",
+            "agentId": mint_uuid_v7().to_string(),
+            "admittedProviderAccountId": "account-1",
+        });
+        if let Some(parent_run_id) = parent_run_id {
+            payload["parentRunId"] = json!(parent_run_id);
+            payload["reachedBy"] = json!("providerSubagent");
+        }
+        self.write(
+            json!({ "type": "agent.run.queued", "payload": payload }),
+            None,
+        );
+    }
+
     /// Writes a piece of `event_type` (`agent.message.sent` or `agent.thinking.updated`) of
     /// `run_id`'s provider message `message_id`, in its block `block`, an `(index, attempt)` pair,
     /// where it names one.

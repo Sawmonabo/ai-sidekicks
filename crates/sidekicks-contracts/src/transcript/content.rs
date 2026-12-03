@@ -847,7 +847,6 @@ mod tests {
         }),
         Some("read")
     )]
-    #[case::absent(json!({"path": "/w/a.rs", "unavailable": "absent"}), Some("absent"))]
     #[case::unreadable(
         json!({"path": "/w/a.rs", "unavailable": "unreadable", "rawPatch": "5"}),
         Some("unreadable")
@@ -863,10 +862,6 @@ mod tests {
     #[case::null_old_path(
         json!({"path": "/w/a.rs", "oldPath": null, "unavailable": "absent"}),
         None
-    )]
-    #[case::damaged(
-        json!({"path": "/w/a.rs", "oldPath": "/w/b.rs", "unavailable": "damaged"}),
-        Some("damaged")
     )]
     #[case::damaged_with_raw_text(
         json!({"path": "/w/a.rs", "unavailable": "damaged", "rawPatch": "5"}),

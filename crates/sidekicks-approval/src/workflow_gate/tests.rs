@@ -365,45 +365,21 @@ async fn a_wait_s_card_is_answered_through_its_wait() {
     assert_eq!(card_state(&fixture, card), "canceled");
 }
 
-// The restart's settle cancels a step's card whose wait no step holds and leaves the one a waiting
-// step holds. Killed by dropping the wait arm of the settle's read, which leaves both standing.
+// Restart cancels cards whose step or chain no longer waits. A chain's first run can end while a
+// later run still holds its question, so that card stays pending until the question is answered.
 #[tokio::test]
-async fn the_restart_settle_cancels_a_card_no_step_holds() {
-    let fixture = gate_fixture().await;
-    let held = fixture
-        .service
-        .raise_workflow_gate(step_card(&fixture, RUN_ID, wait_id(1)))
-        .await
-        .expect("the held card is raised");
-    let unheld = fixture
-        .service
-        .raise_workflow_gate(step_card(&fixture, RUN_ID, wait_id(9)))
-        .await
-        .expect("the unheld card is raised");
-
-    fixture
-        .service
-        .cancel_unheld_wait_asks(fixture.session_id)
-        .await
-        .expect("the settle's cancels are kept");
-
-    assert_eq!(card_state(&fixture, held), "pending");
-    assert_eq!(card_state(&fixture, unheld), "canceled");
-}
-
-// A chain's card is raised while its question waits though its first run has ended, and the
-// restart's settle leaves it until no step of the chain waits on the question, then cancels it;
-// the restart's list names the card's session once while any unheld card stands. Killed by
-// guarding a chain's card on its first run's status, which refuses the raise and cancels the
-// card at once, and by dropping the chain arm of the unheld read, which leaves it standing.
-#[tokio::test]
-async fn a_chain_s_card_stands_while_its_question_waits() {
+async fn the_restart_settle_cancels_only_unheld_cards() {
     let fixture = gate_fixture().await;
     let chain = fixture
         .service
         .raise_workflow_gate(chain_card(&fixture, ENDED_RUN_ID))
         .await
         .expect("the chain's card is raised");
+    let held = fixture
+        .service
+        .raise_workflow_gate(step_card(&fixture, RUN_ID, wait_id(1)))
+        .await
+        .expect("the held card is raised");
     let unheld = fixture
         .service
         .raise_workflow_gate(step_card(&fixture, RUN_ID, wait_id(9)))
@@ -422,6 +398,7 @@ async fn a_chain_s_card_stands_while_its_question_waits() {
         .await
         .expect("the settle's cancels are kept");
     assert_eq!(card_state(&fixture, chain), "pending");
+    assert_eq!(card_state(&fixture, held), "pending");
     assert_eq!(card_state(&fixture, unheld), "canceled");
     assert_eq!(unheld_sessions(), []);
 
@@ -443,6 +420,7 @@ async fn a_chain_s_card_stands_while_its_question_waits() {
         .expect("the settle's cancels are kept");
 
     assert_eq!(card_state(&fixture, chain), "canceled");
+    assert_eq!(card_state(&fixture, held), "pending");
 }
 
 // A closed session's cancel of its pending asks cancels a run's card and leaves a wait's card to

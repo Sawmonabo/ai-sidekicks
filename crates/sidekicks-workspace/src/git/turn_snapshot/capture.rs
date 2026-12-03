@@ -270,34 +270,27 @@ pub(crate) struct SparseListingPartition<'listing> {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
-
     use super::{join_nul_terminated_listing, split_nul_terminated_listing_bytes};
 
     // Paths reach git and the snapshot's trailers byte for byte, so a split that decoded, dropped a
     // tail or kept an empty entry would record a different tree.
-    #[rstest]
-    #[case::non_utf8_entry(
-        b"a\xff\xfeb\0c\0",
-        &[b"a\xff\xfeb".as_slice(), b"c".as_slice()],
-        b"a\xff\xfeb\0c\0"
-    )]
-    #[case::unterminated_tail(b"a\0tail", &[b"a".as_slice(), b"tail".as_slice()], b"a\0tail\0")]
-    #[case::empty_entries_drop(b"\0\0a\0\0b\0", &[b"a".as_slice(), b"b".as_slice()], b"a\0b\0")]
-    #[case::only_terminators(b"\0\0", &[], b"")]
-    #[case::terminated_round_trip(
-        b"dir/\0file\0",
-        &[b"dir/".as_slice(), b"file".as_slice()],
-        b"dir/\0file\0"
-    )]
-    fn a_listing_splits_and_joins_byte_for_byte(
-        #[case] listing: &[u8],
-        #[case] entries: &[&[u8]],
-        #[case] joined: &[u8],
-    ) {
+    #[test]
+    fn a_listing_keeps_path_bytes_and_drops_empty_entries() {
+        let listing = b"\0a\xff\xfeb\0\0dir/\0tail";
         let split = split_nul_terminated_listing_bytes(listing).collect::<Vec<_>>();
 
-        assert_eq!(split, entries);
-        assert_eq!(join_nul_terminated_listing(&split), joined);
+        assert_eq!(
+            split,
+            [
+                b"a\xff\xfeb".as_slice(),
+                b"dir/".as_slice(),
+                b"tail".as_slice()
+            ]
+        );
+        assert_eq!(
+            join_nul_terminated_listing(&split),
+            b"a\xff\xfeb\0dir/\0tail\0"
+        );
+        assert!(split_nul_terminated_listing_bytes(b"\0\0").next().is_none());
     }
 }

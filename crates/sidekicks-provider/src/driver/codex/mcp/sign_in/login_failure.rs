@@ -36,53 +36,28 @@ pub(crate) fn read_codex_login_failure(error: Option<&str>) -> ProviderSignInFai
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
-
     use super::read_codex_login_failure;
-    use crate::driver::contract::sign_in::ProviderSignInFailure;
+    use crate::driver::contract::sign_in::ProviderSignInFailure::{
+        CallbackCarriedError, CodeNotRedeemed, DidNotFinishInTime, ReplyUnreadable,
+    };
 
-    // Each text Codex's login ends with reads as its kind, and any other text, or none, as the
-    // unread kind. Killed by a misread, a dropped prefix or two kinds swapped.
-    #[rstest]
-    #[case::callback_error(
-        Some(
-            "OAuth provider returned `access_denied`: see https://idp.example.test/deny?code=one"
-        ),
-        ProviderSignInFailure::CallbackCarriedError
-    )]
-    #[case::callback_description(
-        Some("OAuth error: refused"),
-        ProviderSignInFailure::CallbackCarriedError
-    )]
-    #[case::exchange(
-        Some("failed to handle OAuth callback"),
-        ProviderSignInFailure::CodeNotRedeemed
-    )]
-    #[case::credentials(
-        Some("failed to retrieve OAuth credentials"),
-        ProviderSignInFailure::CodeNotRedeemed
-    )]
-    #[case::no_credentials(
-        Some("OAuth provider did not return credentials"),
-        ProviderSignInFailure::CodeNotRedeemed
-    )]
-    #[case::timeout(
-        Some("timed out waiting for OAuth callback"),
-        ProviderSignInFailure::DidNotFinishInTime
-    )]
-    #[case::canceled(
-        Some("OAuth callback was cancelled"),
-        ProviderSignInFailure::DidNotFinishInTime
-    )]
-    #[case::other(
-        Some("the listener could not bind"),
-        ProviderSignInFailure::ReplyUnreadable
-    )]
-    #[case::none(None, ProviderSignInFailure::ReplyUnreadable)]
-    fn codex_login_text_reads_as_its_kind(
-        #[case] text: Option<&str>,
-        #[case] expected: ProviderSignInFailure,
-    ) {
-        assert_eq!(read_codex_login_failure(text), expected);
+    #[test]
+    fn codex_login_text_reads_as_its_kind() {
+        for (text, expected) in [
+            (
+                "OAuth provider returned `access_denied`",
+                CallbackCarriedError,
+            ),
+            ("OAuth error: refused", CallbackCarriedError),
+            ("failed to handle OAuth callback", CodeNotRedeemed),
+            ("failed to retrieve OAuth credentials", CodeNotRedeemed),
+            ("OAuth provider did not return credentials", CodeNotRedeemed),
+            ("timed out waiting for OAuth callback", DidNotFinishInTime),
+            ("OAuth callback was cancelled", DidNotFinishInTime),
+            ("the listener could not bind", ReplyUnreadable),
+        ] {
+            assert_eq!(read_codex_login_failure(Some(text)), expected, "{text}");
+        }
+        assert_eq!(read_codex_login_failure(None), ReplyUnreadable);
     }
 }

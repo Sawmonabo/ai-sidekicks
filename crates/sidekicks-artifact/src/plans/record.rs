@@ -254,23 +254,15 @@ mod tests {
     }
 
     #[test]
-    fn plan_markdown_counts_top_level_steps_and_distinct_local_paths() {
+    fn a_plan_records_a_usable_title_top_level_steps_and_distinct_local_paths() {
         let payload = compose_payload_of(
-            "1. one\n   1. nested\n2. two\n\n- a note\n- another\n\n3) three\n\n\
+            "Add the\0 export\n\n1. one\n   1. nested\n2. two\n\n- a note\n- another\n\n3) three\n\n\
              Edit `src/a.rs` twice (`src/a.rs`), [notes](docs/b.md), and [reference][notes].\n\
              <https://example.com/c.md> `not a path`\n\n[notes]: docs/notes.md\n",
         );
+        // The first line supplies the title used to name a fresh session.
+        assert_eq!(payload.title, "Add the\u{FFFD} export");
         assert_eq!(payload.step_count.get(), 3);
         assert_eq!(payload.file_count.get(), 2);
-    }
-
-    // A fresh session is named after the title, which a NUL would leave unnameable. Killed by the
-    // replacement dropped (the first line's NUL is kept).
-    #[test]
-    fn a_plan_s_title_holds_no_nul() {
-        assert_eq!(
-            compose_payload_of("Add the\0 export\nBody.\n").title,
-            "Add the\u{FFFD} export"
-        );
     }
 }

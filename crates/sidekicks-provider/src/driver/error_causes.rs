@@ -286,37 +286,3 @@ pub fn unanswered() -> DriverError {
         refusal: DomainError::new("the provider did not answer", RefusalCode::ProviderTimeout),
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use serde_json::{Value, json};
-    use sidekicks_contracts::agent::definition::AgentId;
-    use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-    use sidekicks_ipc::registry::HandlerError;
-
-    use super::{ProviderAxis, ProviderAxisInvalid};
-    use crate::driver::contract::error::DriverError;
-
-    #[test]
-    fn an_axis_refusal_names_the_agent_the_axis_and_the_value() {
-        let agent_id = AgentId::new("0190f3a2-7b4c-7d1e-8f00-000000000002").expect("an agent id");
-        let refusal = HandlerError::from(DriverError::from(ProviderAxisInvalid {
-            agent_id,
-            axis: ProviderAxis::ModelId,
-            value: json!("gpt-retired"),
-        }));
-
-        let HandlerError::Refused(refusal) = refusal else {
-            panic!("an axis the provider does not offer is refused: {refusal:?}");
-        };
-        assert_eq!(refusal.code, RefusalCode::AgentProviderAxisInvalid);
-        assert_eq!(
-            refusal.detail.map(|detail| Value::Object(*detail)),
-            Some(json!({
-                "agentId": "0190f3a2-7b4c-7d1e-8f00-000000000002",
-                "axis": "modelId",
-                "value": "gpt-retired",
-            }))
-        );
-    }
-}

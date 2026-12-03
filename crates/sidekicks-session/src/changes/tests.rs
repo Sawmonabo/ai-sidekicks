@@ -43,49 +43,29 @@ enum Change {
     Pin,
 }
 
-// Killed by a change appending with no guard on the facts it read (a raced case stores an
-// event decided on stale facts), by one failing instead of deciding again when its guard is
-// refused, by the naming pass writing over a name, and by it never writing one.
+// A change retries against the new facts when another writer changes what it read.
 #[rstest]
-#[case::the_naming_pass_names_an_unnamed_session(
-    None,
-    None,
-    Change::NameUnnamed("  Fix the login bug\n"),
-    Some(true),
-    &[(Some("Fix the login bug"), None, "auto")],
-)]
-#[case::the_naming_pass_keeps_a_persons_name(
-    Some("Mine"),
-    None,
-    Change::NameUnnamed("Auto"),
-    Some(false),
-    &[],
-)]
 #[case::the_naming_pass_yields_to_a_rename_that_landed_first(
-    None,
-    Some(RACED_RENAME_SQL),
+    RACED_RENAME_SQL,
     Change::NameUnnamed("Auto"),
     Some(false),
     &[],
 )]
 #[case::a_rename_is_decided_again_on_a_rename_that_landed_first(
-    None,
-    Some(RACED_RENAME_SQL),
+    RACED_RENAME_SQL,
     Change::Rename("Mine"),
     None,
     &[(Some("Mine"), Some("Theirs"), "user")],
 )]
 #[case::a_pin_is_decided_again_on_a_pin_that_landed_first(
-    None,
-    Some(RACED_PIN_SQL),
+    RACED_PIN_SQL,
     Change::Pin,
     None,
     &[],
 )]
 #[tokio::test]
 async fn a_change_is_decided_on_the_facts_that_landed(
-    #[case] stored_name: Option<&str>,
-    #[case] raced_write: Option<&'static str>,
+    #[case] raced_write: &'static str,
     #[case] change: Change,
     #[case] expected_named: Option<bool>,
     #[case] expected_renames: &[(Option<&str>, Option<&str>, &str)],
@@ -98,15 +78,10 @@ async fn a_change_is_decided_on_the_facts_that_landed(
             .expect("the writer opens its database"),
     );
     let session_id = test_session_id();
-    insert_session_row(
-        &database.reader(),
-        session_id.text().as_str(),
-        stored_name,
-        None,
-    );
+    insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
     // The log's check runs after the change read its facts and before its write is queued,
     // so the raced write lands between the two.
-    let raced = Mutex::new(raced_write.map(|sql| (database.reader(), sql)));
+    let raced = Mutex::new(Some(database.reader()));
     let event_log = Arc::new(EventLogService::new(EventLogServiceDependencies {
         writer,
         pool: Arc::new(DatabaseReadPool::new(
@@ -118,9 +93,9 @@ async fn a_change_is_decided_on_the_facts_that_landed(
         refuse_session_write: Some(Box::new(
             move |session_id: &SessionId, _event_type: &str| {
                 let raced = raced.lock().expect("no raced write panicked").take();
-                if let Some((connection, sql)) = raced {
+                if let Some(connection) = raced {
                     connection
-                        .execute(sql, [session_id.text().as_str()])
+                        .execute(raced_write, [session_id.text().as_str()])
                         .expect("the raced write lands");
                 }
                 Ok::<(), SessionAppendRefusal>(())

@@ -248,20 +248,8 @@ fn ends_a_name(rest: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
-
-    use rstest::rstest;
-
     use super::{WriterName, WriterVocabulary, compose_seed};
     use crate::hand_over::PLANNING_TRANSCRIPT_FILE_NAME;
-
-    const STORAGE_FOLDER: &str = "/data/sessions/fresh";
-
-    fn transcript_file() -> PathBuf {
-        Path::new(STORAGE_FOLDER).join(PLANNING_TRANSCRIPT_FILE_NAME)
-    }
-
-    const SANDBOX_SENTENCE: &str = "Commands run inside the workspace sandbox without network.";
 
     fn known(written: &str, description: Option<&str>) -> WriterName {
         WriterName {
@@ -270,70 +258,48 @@ mod tests {
         }
     }
 
-    fn writer_vocabulary() -> WriterVocabulary {
-        WriterVocabulary {
+    #[test]
+    fn a_crossing_seed_rewrites_only_the_plan() {
+        let sandbox_sentence = "Commands run inside the workspace sandbox without network.";
+        let vocabulary = WriterVocabulary {
             names: vec![
                 known("/review", Some("review the current diff")),
                 known("$deploy", Some("deploy the  staging\nbuild")),
                 known("@reviewer", Some("a reviewing agent")),
                 known("mcp__tracker__create_issue", None),
-                // The same name from a second source with no description keeps the first's.
                 known("/review", None),
                 known("/usr", Some("never written")),
                 known("@example", Some("never written")),
             ],
-            fixed_sentences: vec![SANDBOX_SENTENCE.to_owned()],
-        }
-    }
-
-    fn seed_of(plan: &str) -> String {
-        let pointer = format!(
-            "If you need specific details from the planning conversation (like exact code \
-             snippets, error messages, or content you generated), read its whole transcript, one \
-             plain file at `{STORAGE_FOLDER}/{PLANNING_TRANSCRIPT_FILE_NAME}`, with your file \
-             tools."
+            fixed_sentences: vec![sandbox_sentence.to_owned()],
+        };
+        let transcript = std::env::temp_dir()
+            .join(" @reviewer notes")
+            .join(PLANNING_TRANSCRIPT_FILE_NAME);
+        let plan = format!(
+            "Run /review with @reviewer.\n\
+             Copy /usr/bin/env, mail @example.com, pay $5 and see a/review.\n\
+             Then call mcp__tracker__create_issue to file it.\n\
+             ```\n$deploy\n```\n\
+             {sandbox_sentence}\n\
+             🛠 Generated with a planning assistant\n\
+             Signed-off-by: A Writer\n  Reviewed-by: Another\n"
         );
-        format!("Implement the following plan:\n\n{plan}\n\n{pointer}")
-    }
+        let unchanged = compose_seed(&plan, &transcript, None);
+        let rewritten = compose_seed(&plan, &transcript, Some(&vocabulary));
+        let (opening, rest) = unchanged.split_once("\n\n").expect("the seed opens");
+        let (unchanged_plan, pointer) = rest.rsplit_once("\n\n").expect("the pointer follows");
+        assert_eq!(opening, "Implement the following plan:");
+        assert_eq!(unchanged_plan, plan.trim_end());
+        assert!(pointer.contains(&format!("`{}`", transcript.display())));
 
-    #[test]
-    fn same_provider_seed_is_the_opening_the_plan_as_written_and_the_pointer() {
-        let plan = "# Plan\n\nRun /review, then $deploy.\nCo-Authored-By: A Writer\n";
-        let seed = compose_seed(plan, &transcript_file(), None);
+        let expected_plan = "Run review the current diff with a reviewing agent.\n\
+                             Copy /usr/bin/env, mail @example.com, pay $5 and see a/review.\n\
+                             Then call to file it.\n\
+                             ```\ndeploy the staging build\n```";
         assert_eq!(
-            seed,
-            seed_of("# Plan\n\nRun /review, then $deploy.\nCo-Authored-By: A Writer")
+            rewritten,
+            format!("{opening}\n\n{expected_plan}\n\n{pointer}")
         );
-    }
-
-    #[rstest]
-    #[case::a_slash_name_becomes_its_description(
-        "Run /review before merging.",
-        "Run review the current diff before merging."
-    )]
-    #[case::a_dollar_name_s_description_is_one_line(
-        "Then $deploy.",
-        "Then deploy the staging build."
-    )]
-    #[case::a_name_with_no_description_is_dropped(
-        "Then call mcp__tracker__create_issue to file it.",
-        "Then call to file it."
-    )]
-    #[case::paths_addresses_and_prices_stay(
-        "Copy /usr/bin/env, mail @example.com, pay $5 and see a/review.",
-        "Copy /usr/bin/env, mail @example.com, pay $5 and see a/review."
-    )]
-    #[case::names_in_a_code_block_are_rewritten(
-        "```\n$deploy\nmcp__tracker__create_issue\n```",
-        "```\ndeploy the staging build\n\n```"
-    )]
-    #[case::commit_trailers_go(
-        "Step one.\nSigned-off-by: A Writer\n  Reviewed-by: Another",
-        "Step one."
-    )]
-    fn a_crossing_seed_drops_the_writer_s_own_words(#[case] plan: &str, #[case] rewritten: &str) {
-        let vocabulary = writer_vocabulary();
-        let seed = compose_seed(plan, &transcript_file(), Some(&vocabulary));
-        assert_eq!(seed, seed_of(rewritten));
     }
 }

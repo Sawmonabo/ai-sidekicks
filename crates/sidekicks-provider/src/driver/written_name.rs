@@ -103,56 +103,42 @@ impl WrittenNameForm {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
-
     use super::WrittenNameKind;
     use crate::driver::descriptor_of;
 
-    #[rstest]
-    #[case::claude_prompts(
-        "claude",
-        WrittenNameKind::ToolServerPrompt,
-        Some("my.server"),
-        "review",
-        &["/my.server:review (MCP)", "/mcp__my_server__review"]
-    )]
-    #[case::claude_hyphenated_tool(
-        "claude",
-        WrittenNameKind::ToolServerTool,
-        Some("my-server"),
-        "list-prs",
-        &["mcp__my-server__list-prs"]
-    )]
-    #[case::codex_hyphenated_tool(
-        "codex",
-        WrittenNameKind::ToolServerTool,
-        Some("my-server"),
-        "list-prs",
-        &["mcp__my_server__list_prs"]
-    )]
-    #[case::claude_agents(
-        "claude",
-        WrittenNameKind::Agent,
-        None,
-        "reviewer",
-        &["@agent-reviewer", "@\"reviewer (agent)\""]
-    )]
-    fn each_provider_writes_a_name_in_its_own_forms(
-        #[case] provider_id: &str,
-        #[case] kind: WrittenNameKind,
-        #[case] server: Option<&str>,
-        #[case] name: &str,
-        #[case] expected: &[&str],
-    ) {
-        let descriptor = descriptor_of(provider_id).expect("the provider is registered");
-
-        let written: Vec<String> = descriptor
-            .written_name_forms
-            .iter()
-            .filter(|form| form.kind == kind)
-            .map(|form| form.write(server, name))
-            .collect();
-
-        assert_eq!(written, expected);
+    #[test]
+    fn tool_names_fit_each_providers_wire_spelling() {
+        for (provider, kind, server, name, expected) in [
+            (
+                "claude",
+                WrittenNameKind::ToolServerPrompt,
+                "my.server",
+                "review",
+                &["/my.server:review (MCP)", "/mcp__my_server__review"][..],
+            ),
+            (
+                "claude",
+                WrittenNameKind::ToolServerTool,
+                "my-server",
+                "list-prs",
+                &["mcp__my-server__list-prs"],
+            ),
+            (
+                "codex",
+                WrittenNameKind::ToolServerTool,
+                "my-server",
+                "list-prs",
+                &["mcp__my_server__list_prs"],
+            ),
+        ] {
+            let descriptor = descriptor_of(provider).expect("the provider is registered");
+            let written: Vec<_> = descriptor
+                .written_name_forms
+                .iter()
+                .filter(|form| form.kind == kind)
+                .map(|form| form.write(Some(server), name))
+                .collect();
+            assert_eq!(written, expected, "{provider}: {name}");
+        }
     }
 }

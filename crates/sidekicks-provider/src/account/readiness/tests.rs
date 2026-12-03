@@ -1,5 +1,4 @@
 use ProviderAccountHealthState::{Authenticated, ReauthRequired};
-use rstest::rstest;
 use sidekicks_contracts::provider::account::record::readiness::{
     ChooseCurrentRemedyKind, ProviderChooseCurrentRemedy, ProviderReadiness,
     ProviderRegisterRemedy, ProviderSignInExpiredRemedy, RegisterRemedyKind,
@@ -75,50 +74,49 @@ fn no_account(provider_id: &str) -> ProviderReadiness {
     }
 }
 
-fn reauth_required(id: &str, remedy: ProviderSignInExpiredRemedy) -> ProviderReadiness {
-    ProviderReadiness::ReauthRequired {
-        provider: provider("alpha"),
-        resolved_account_id: account_id(id),
-        observed_at: Some(observed_at()),
-        remedy,
-    }
-}
-
-#[rstest]
-#[case::seeded_with_no_default(
-    vec![
+#[test]
+fn readiness_guides_the_person_to_choose_an_account_or_replace_a_token() {
+    let accounts = [
         row("alpha", "a1", false, Some(Authenticated), None),
         row("alpha", "a2", false, Some(Authenticated), None),
-    ],
-    vec![
-        ProviderReadiness::NoCurrent {
-            provider: provider("alpha"),
-            resolved_account_id: None,
-            observed_at: None,
-            remedy: ProviderChooseCurrentRemedy {
-                kind: ChooseCurrentRemedyKind::Value,
-                candidate_account_ids: BoundedVec::new(vec![account_id("a1"), account_id("a2")])
-                    .expect("two candidates"),
-            },
-        },
-        no_account("beta"),
-    ],
-)]
-#[case::a_token_account_signed_out(
-    vec![row("alpha", "a1", true, Some(ReauthRequired), Some(ProviderAuthMode::OauthToken))],
-    vec![
-        reauth_required(
-            "a1",
-            ProviderSignInExpiredRemedy::PasteToken { account_id: account_id("a1") },
+        row(
+            "beta",
+            "b1",
+            true,
+            Some(ReauthRequired),
+            Some(ProviderAuthMode::OauthToken),
         ),
-        no_account("beta"),
-    ],
-)]
-fn readiness_guides_the_person_to_choose_an_account_or_replace_a_token(
-    #[case] accounts: Vec<RegisteredAccount>,
-    #[case] expected: Vec<ProviderReadiness>,
-) {
-    let readiness = derive_provider_readiness(&[provider("alpha"), provider("beta")], &accounts);
+    ];
+    let readiness = derive_provider_readiness(
+        &[provider("alpha"), provider("beta"), provider("gamma")],
+        &accounts,
+    );
 
-    assert_eq!(readiness, expected);
+    assert_eq!(
+        readiness,
+        [
+            ProviderReadiness::NoCurrent {
+                provider: provider("alpha"),
+                resolved_account_id: None,
+                observed_at: None,
+                remedy: ProviderChooseCurrentRemedy {
+                    kind: ChooseCurrentRemedyKind::Value,
+                    candidate_account_ids: BoundedVec::new(vec![
+                        account_id("a1"),
+                        account_id("a2")
+                    ])
+                    .expect("two candidates"),
+                },
+            },
+            ProviderReadiness::ReauthRequired {
+                provider: provider("beta"),
+                resolved_account_id: account_id("b1"),
+                observed_at: Some(observed_at()),
+                remedy: ProviderSignInExpiredRemedy::PasteToken {
+                    account_id: account_id("b1")
+                },
+            },
+            no_account("gamma"),
+        ]
+    );
 }

@@ -193,7 +193,6 @@ fn check_fingerprint(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::path::Path;
 
     use rusqlite::Connection;
     use rusqlite::types::Value;
@@ -221,20 +220,12 @@ mod tests {
             .expect("the pragma reads")
     }
 
-    fn schema_version(database_path: &Path) -> i64 {
-        Connection::open(database_path)
-            .expect("the test opens the file")
-            .query_row("PRAGMA schema_version", [], |row| row.get(0))
-            .expect("the schema version reads")
-    }
-
-    /// A fresh file opens durable, with foreign keys on and deletes zeroed. Mutation: drop a
-    /// pragma.
     #[test]
-    fn a_fresh_file_opens_durable() {
+    fn a_writer_opens_durable_and_reopens_without_changing_the_store() {
         let folder = tempfile::tempdir().expect("the test makes a temporary folder");
-        let connection = open_database(&folder.path().join("daemon.db"), &store_schema())
-            .expect("the fresh file opens");
+        let database_path = folder.path().join("daemon.db");
+        let schema = store_schema();
+        let connection = open_database(&database_path, &schema).expect("the fresh file opens");
 
         assert_eq!(
             pragma_value(&connection, "journal_mode"),
@@ -253,6 +244,24 @@ mod tests {
                 "{pragma}"
             );
         }
+
+        connection
+            .execute(
+                "INSERT INTO session_drafts (session_id, text, revision, updated_at)
+                 VALUES ('session', 'half typed', 1, '2026-10-18T09:00:00.000Z')",
+                [],
+            )
+            .expect("a row is written");
+        let schema_version = pragma_value(&connection, "schema_version");
+        drop(connection);
+
+        let connection = open_database(&database_path, &schema).expect("the file opens again");
+
+        assert_eq!(pragma_value(&connection, "schema_version"), schema_version);
+        let text: String = connection
+            .query_row("SELECT text FROM session_drafts", [], |row| row.get(0))
+            .expect("the row is kept");
+        assert_eq!(text, "half typed");
     }
 
     /// A schema that fails partway creates nothing: the whole script runs in one transaction. A
@@ -275,32 +284,6 @@ mod tests {
             table_names(&connection),
             BTreeSet::from(["provider_account_usage_windows".to_owned()])
         );
-    }
-
-    /// A second open of a file with the schema changes nothing and keeps its rows. Mutation: drop
-    /// the check for an existing schema.
-    #[test]
-    fn a_second_open_commits_nothing_and_keeps_the_rows() {
-        let folder = tempfile::tempdir().expect("the test makes a temporary folder");
-        let database_path = folder.path().join("daemon.db");
-        open_database(&database_path, &store_schema())
-            .expect("the fresh file opens")
-            .execute(
-                "INSERT INTO session_drafts (session_id, text, revision, updated_at)
-                 VALUES ('session', 'half typed', 1, '2026-10-18T09:00:00.000Z')",
-                [],
-            )
-            .expect("a row is written");
-        let version_before = schema_version(&database_path);
-
-        let connection =
-            open_database(&database_path, &store_schema()).expect("the file opens again");
-
-        assert_eq!(schema_version(&database_path), version_before);
-        let text: String = connection
-            .query_row("SELECT text FROM session_drafts", [], |row| row.get(0))
-            .expect("the row is kept");
-        assert_eq!(text, "half typed");
     }
 
     /// Two daemons opening one fresh file at once both open it, over one schema. Mutations: open

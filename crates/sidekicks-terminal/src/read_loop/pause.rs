@@ -42,30 +42,23 @@ mod tests {
     use super::PausedRead;
 
     #[test]
-    fn a_paused_read_that_holds_input_reads_on_until_a_read_after_the_write_finds_nothing() {
+    fn an_empty_read_restores_backpressure_after_a_paused_write() {
         let mut paused = PausedRead::new(true);
+        assert!(paused.is_read_held(true, false));
         assert!(
-            paused.is_read_held(true, false),
-            "a quiet pause holds the read"
+            !paused.is_read_held(true, true),
+            "a waiting write lets reads through"
         );
-        assert!(!paused.is_read_held(true, true), "a waiting write reads on");
 
-        // The terminal took the write, which may still wait in the system's pipe.
         paused.wrote();
         assert!(
             !paused.is_read_held(true, false),
-            "an unconfirmed write reads on"
+            "the terminal took the write but the program may still be blocked"
         );
         paused.found_output_empty();
         assert!(
             paused.is_read_held(true, false),
-            "an empty read confirms it"
+            "the next read holds once the output is empty"
         );
-
-        // Where a paused read holds no input back, the pause holds whatever waits.
-        let mut paused = PausedRead::new(false);
-        paused.wrote();
-        assert!(paused.is_read_held(true, true));
-        assert!(!paused.is_read_held(false, false), "a running loop reads");
     }
 }

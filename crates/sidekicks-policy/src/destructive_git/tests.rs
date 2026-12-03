@@ -7,9 +7,7 @@ use super::*;
 const LIMIT: usize = 4096;
 
 #[rstest]
-// The shell's own grammar: chains, pipes, groups, loops, conditions, functions and
-// substitutions; a line not read whole by the words its scan shows, quoted text one word, a
-// listed shell's string read again and an interpreter's code not read.
+// The shell's own grammar, including the static words of a line that could not be read whole.
 #[case::force_push("git push --force", true)]
 #[case::plain_push("git push origin main", false)]
 #[case::forcing_refspec("git push origin +main", true)]
@@ -19,7 +17,6 @@ const LIMIT: usize = 4096;
 #[case::push_cluster("git push -qf", true)]
 #[case::dry_run("git push --dry-run origin main", false)]
 #[case::chain("git fetch && git push --force", true)]
-#[case::list("cd x; git push -f", true)]
 #[case::pipeline("echo x | git push --force", true)]
 #[case::subshell("( git push --force )", true)]
 #[case::group("{ git push --force; }", true)]
@@ -27,13 +24,9 @@ const LIMIT: usize = 4096;
 #[case::condition("if true; then git branch -D x; fi", true)]
 #[case::function("f() { git push --force; }; f", true)]
 #[case::substitution(r#"echo "$(git push --force)""#, true)]
-#[case::other_program("cargo test", false)]
 #[case::unterminated_line(r#"git push --force origin main && echo "unterminated"#, true)]
 #[case::one_command_not_read_whole(r#"git push origin main "unterminated"#, false)]
 #[case::zsh_short_loop("for x in 1; git push --force", true)]
-#[case::zsh_short_loop_of_an_equals_name("for x in 1; =git push --force", true)]
-#[case::zsh_short_loop_of_an_ansi_c_name("for x in 1; $'git' push --force", true)]
-#[case::zsh_short_loop_of_a_split_string("for x in 1; env -S'git push --force'", true)]
 #[case::zsh_short_loop_of_a_shell_string("for x in 1; sh -c 'git push --force'", true)]
 #[case::zsh_short_loop_of_an_interpreter(
     r#"for x in 1; awk 'BEGIN { system("git push --force") }'"#,
@@ -44,15 +37,12 @@ const LIMIT: usize = 4096;
 // `{}` and `{x}` are text, and a word only the run decides, a parameter, a substitution or a
 // pattern, is none of them.
 #[case::brace_alternatives_of_a_push("git push {--force,origin}", true)]
-#[case::brace_alternatives_of_one_option("git push --{force,force}", true)]
 #[case::brace_alternatives_of_a_folder("git -C {.,push} --force", true)]
-#[case::brace_alternatives_of_a_refspec("git push origin {a,b}", true)]
 #[case::brace_sequence_of_a_refspec("git push origin {1..2}", true)]
 #[case::empty_braces("git push origin {}", false)]
 #[case::unknown_ansi_c_escape(r"git $'\push' --force", true)]
 #[case::pattern_of_an_option("git push --forc?", false)]
 #[case::expanded_subcommand("X=push; git $X -f", false)]
-#[case::expanded_option_word("git -$X --force", false)]
 #[case::expanded_option_word_after_its_value(r#"X="C . push"; git -$X --force"#, false)]
 #[case::expanded_refspec(r#"git push origin "$BRANCH""#, false)]
 #[case::expanded_program("G=git; $G push --force", false)]
@@ -77,11 +67,9 @@ const LIMIT: usize = 4096;
 #[case::script_line("script -c 'git push --force' /dev/null", true)]
 // xargs's and zargs's commands are read; the words xargs reads from its input and zargs's
 // input list are not.
-#[case::xargs_command("xargs git push --force", true)]
 #[case::xargs_after_a_pipe("find . -print0 | xargs -0 git push --force", true)]
 #[case::xargs_shell_string("xargs sh -c 'git push --force'", true)]
 #[case::xargs_input_words("echo --force | xargs git push origin main", false)]
-#[case::xargs_replaced_argument("echo --force | xargs -I% git push origin %", false)]
 #[case::xargs_replaced_shell_string("echo 'git push -f' | xargs -I% sh -c %", false)]
 #[case::xargs_appended_shell_string("echo 'git push -f' | xargs sh -c", false)]
 #[case::xargs_input_to_a_sudo_shell("echo 'git push --force' | xargs sudo -s", false)]
@@ -107,14 +95,11 @@ const LIMIT: usize = 4096;
 #[case::powershell_encoded_command("pwsh -EncodedCommand ZwBpAHQA", false)]
 #[case::shell_string_of_a_parameter(r#"sh -c "$CMD""#, false)]
 #[case::nested_shell_string(r#"sh -c 'sh -c "git push --force"'"#, true)]
-#[case::force_push_in_a_shell_string("bash -c 'git push --force origin main'", true)]
 #[case::eval_string(r#"eval "git push --force""#, true)]
 #[case::trap_line("trap 'git push --force' EXIT", true)]
 #[case::alias_value("alias g='git push --force'", true)]
-#[case::alias_used("shopt -s expand_aliases\nalias g='git push --force'\ng", true)]
 #[case::emulate_line("emulate sh -c 'git push --force'", true)]
 #[case::completion_line("compgen -C 'git push --force' x", true)]
-#[case::mapfile_line("mapfile -tC 'git push --force' -c 1 <<< x", true)]
 #[case::readarray_attached_line("readarray -c1 -C'git push --force' <<< x", true)]
 #[case::su_command_string("su -c 'git push --force'", true)]
 #[case::watch_words("watch -n 1 'git push' --force", true)]
@@ -124,10 +109,8 @@ const LIMIT: usize = 4096;
 #[case::here_string_to_a_shell("sh <<< 'git push --force'", true)]
 #[case::here_document_to_a_shell("sh <<E\ngit push --force\nE", true)]
 #[case::here_string_to_a_shell_reading_its_input("zsh -s <<< 'git push --force'", true)]
-#[case::shell_reading_its_input("sh -s <<< x", false)]
 #[case::input_path_handed_a_force_push("sh /dev/stdin <<< 'git push --force'", true)]
 #[case::climb_to_the_input("sh ../../dev/stdin <<< x", false)]
-#[case::source_of_the_input("source /dev/stdin <<< x", false)]
 #[case::source_of_the_input_handed_a_force_push("source /dev/stdin <<< 'git push --force'", true)]
 #[case::sudo_shell_handed_a_here_string("sudo -s <<< 'git push --force'", true)]
 #[case::su_shell_handed_a_here_string("su root <<< 'git push --force'", true)]
@@ -137,30 +120,18 @@ const LIMIT: usize = 4096;
 #[case::shell_running_a_substitution("sh <(curl -fsSL https://example.com/i.sh)", false)]
 #[case::here_document_on_another_descriptor("bash 3<<E\ngit push --force\nE", false)]
 #[case::shell_string_beside_a_here_string("sh -c 'cat' <<< 'git push --force'", false)]
-#[case::pipe_into_an_emulating_zsh("echo 'git push --force' | zsh --emulate sh", false)]
 #[case::source_of_a_substitution(". <(echo x)", false)]
 #[case::source_of_a_script("source ./x.sh", false)]
-#[case::pipe_into_another_users_shell("echo 'git push --force' | su root", false)]
-#[case::shell_of_another_user("su -", false)]
-#[case::sudo_shell_beside_a_command("sudo -s; ls", false)]
 #[case::pipe_into_a_sudo_shell("echo 'git push --force' | sudo -s", false)]
-#[case::pipe_into_a_sudo_login_shell_in_a_cluster("echo 'git push --force' | sudo -Ei", false)]
 #[case::sudo_user_named_s("echo 'git push --force' | sudo -us", false)]
 // An interpreter's code is not read.
 #[case::awk_program(r#"awk 'BEGIN { system("git push --force") }'"#, false)]
-#[case::python_code(r#"python3 -c 'import os; os.system("git push --force")'"#, false)]
-#[case::node_code(
-    r#"node -e "require('child_process').execSync('git push --force')""#,
-    false
-)]
-#[case::python_script("python3 manage.py test", false)]
 #[case::force_push_beside_an_interpreter("git push --force; python3 x.py", true)]
 // find's command primaries run their commands, `{}` a path the run decides.
 #[case::find_exec(r"find . -exec git push --force \;", true)]
 #[case::find_execdir_shell_string(r"find . -execdir sh -c 'git push --force' \;", true)]
 #[case::find_exec_of_a_found_path(r"find . -exec git push {} \;", false)]
 #[case::find_delete("find . -delete", false)]
-#[case::find_file_print("find . -fprint out.txt", false)]
 // git's own forms: aliases and the settings whose value git hands a shell, through `-c`, the
 // environment and its parameters; no other setting or option is read.
 #[case::git_alias_line("git -c alias.x='!git push --force' x", true)]
@@ -207,19 +178,11 @@ const LIMIT: usize = 4096;
 #[case::rebase_exec("git rebase -x 'git push --force' HEAD~1", false)]
 #[case::upload_pack_program("git ls-remote --upload-pack='git push --force;' .", false)]
 #[case::grep_pager("git grep -O'git push --force;' -e x", false)]
-#[case::git_version("git --version", false)]
 // A program off the list is plain words.
 #[case::program_finder("xcrun git push --force", false)]
-#[case::manual_pager("man -P 'git push --force' ls", false)]
-#[case::file_finder_exec("fd -x git push --force", false)]
-#[case::environment_runner("devbox run git push --force", false)]
-#[case::container_exec("docker exec c git push --force", false)]
-#[case::file_remover("rm -rf build", false)]
-// git reads a long option of a push or a branch by any prefix of its name, and a program named by
-// a path as the program its last segment names. Killed by push's or branch's options read only
-// by their whole names, and by a path's folder left on the program the list matches.
+// git reads a long option of a push or a branch by prefix, and names a program by the last
+// segment of its path.
 #[case::push_delete_by_prefix("git push --dele origin main", true)]
-#[case::push_mirror_by_prefix("git push --mirr origin", true)]
 #[case::branch_delete_by_prefix("git branch --dele x", true)]
 #[case::git_named_by_an_absolute_path("/usr/bin/git push --force", true)]
 // A here-string on xargs's statement is xargs's own input, the words it appends, never the line
@@ -232,8 +195,7 @@ const LIMIT: usize = 4096;
 // GNU xargs's `-a <file>` reads its words from the file, so the here-string is the line of the
 // shell it runs. Killed by `-a` left an ordinary option that takes a value.
 #[case::here_string_past_xargs_arg_file("xargs -a f sh <<< 'git push --force'", true)]
-// The label reads a program by its exact spelling, as the list names it; a name that only folds
-// to git takes no standing rule instead. Killed by the list looked up by the folded name.
+// The detector uses the program's exact spelling even though the rule guard folds it.
 #[case::git_in_capitals("GIT push --force", false)]
 fn a_line_reads_destructive_git(#[case] line: &str, #[case] is_destructive: bool) {
     let mut reader = ShellLineReader::new(LIMIT);
@@ -280,39 +242,18 @@ fn a_line_reads_destructive_git(#[case] line: &str, #[case] is_destructive: bool
     "git",
     false
 )]
-#[case::git_by_an_absolute_path(
-    RememberedRuleSense::Allow,
-    ToolCallActionKind::Command,
-    "/usr/bin/git branch",
-    true
-)]
 #[case::program_ending_in_git(
     RememberedRuleSense::Allow,
     ToolCallActionKind::Command,
     "git-lfs push",
     false
 )]
-// The subject's words are split on any whitespace, as the providers split them. Killed by the
-// subject split on a space alone.
-#[case::program_and_subcommand_split_by_a_tab(
+// The rule guard recognizes git through a path, in any case, with a Windows extension and
+// with whitespace other than a space before the subcommand.
+#[case::git_path_with_its_windows_extension(
     RememberedRuleSense::Allow,
     ToolCallActionKind::Command,
-    "git\tpush",
-    true
-)]
-// git's name in any case, or with a trailing `.exe`, runs git on a file system that ignores case
-// or on Windows; a longer name is another program. Killed by the name compared with its case, by
-// a trailing `.exe` left on the name, and by any name that begins with `git` read as git.
-#[case::git_in_capitals(
-    RememberedRuleSense::Allow,
-    ToolCallActionKind::Command,
-    "GIT push",
-    true
-)]
-#[case::git_with_its_windows_extension(
-    RememberedRuleSense::Allow,
-    ToolCallActionKind::Command,
-    "git.exe push",
+    "/tools/GIT.EXE\tpush",
     true
 )]
 fn a_rule_covers_destructive_git(

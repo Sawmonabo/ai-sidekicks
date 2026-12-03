@@ -90,30 +90,30 @@ mod tests {
     use std::fmt::Write;
 
     use proptest::prelude::*;
-    use rstest::rstest;
 
     use super::decode_inbound_json;
 
-    #[rstest]
-    #[case::pair(br"\uD83D\uDE00", r"\uD83D\uDE00")]
-    #[case::high_before_short_escape(br"\uD800\n", r"\uFFFD\n")]
-    #[case::high_before_pair(br"\uD800\uD800\uDC00", r"\uFFFD\uD800\uDC00")]
-    #[case::escaped_solidus_before_u(br"\\uD800", r"\\uD800")]
-    #[case::high_before_escaped_solidus(br"\uD800\\uDC00", r"\uFFFD\\uDC00")]
-    #[case::invalid_utf8(b"\xF0\x80\x80\x41\xE2\x82", "\u{FFFD}\u{FFFD}\u{FFFD}A\u{FFFD}")]
-    fn a_json_string_reads_with_each_lone_surrogate_repaired(
-        #[case] inside: &[u8],
-        #[case] expected: &str,
-    ) {
-        let line = [b"\"", inside, b"\""].concat();
+    #[test]
+    fn a_json_string_borrows_valid_bytes_and_repairs_invalid_sequences() {
+        let valid = br#""\uD83D\uDE00\\uD800""#;
+        assert!(
+            matches!(decode_inbound_json(valid), Cow::Borrowed(text) if text.as_bytes() == valid)
+        );
+
+        let line: Vec<u8> = [
+            br#""\uD800\n\uD800\uD800\uDC00\uD800\\uDC00"#.as_slice(),
+            b"\xF0\x80\x80\x41\xE2\x82\"",
+        ]
+        .concat();
 
         let decoded = decode_inbound_json(&line);
 
-        assert_eq!(*decoded, format!("\"{expected}\""));
-        // Text that needs no repair is the provider's own bytes, never a copy.
         assert_eq!(
-            matches!(decoded, Cow::Borrowed(_)),
-            inside == expected.as_bytes()
+            decoded,
+            concat!(
+                r#""\uFFFD\n\uFFFD\uD800\uDC00\uFFFD\\uDC00"#,
+                "\u{FFFD}\u{FFFD}\u{FFFD}A\u{FFFD}\""
+            )
         );
         serde_json::from_str::<String>(&decoded).expect("the repaired line parses");
     }

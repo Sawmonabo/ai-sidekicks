@@ -84,43 +84,41 @@ impl McpServerNameRule {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
     use sidekicks_contracts::mcp::server::McpServerName;
 
-    use super::McpServerNameRefusal;
+    use super::McpServerNameRefusal::{Characters, KeptByDaemon, KeptByProvider};
     use crate::driver::descriptor_of;
 
-    const KEPT_BY_PROVIDER: Result<(), McpServerNameRefusal> =
-        Err(McpServerNameRefusal::KeptByProvider);
-    const KEPT_BY_DAEMON: Result<(), McpServerNameRefusal> =
-        Err(McpServerNameRefusal::KeptByDaemon);
-
-    /// Each provider's rule, read through its descriptor, answers each name as the provider's own
-    /// validator does, and keeps the daemon's two names through the part it matches.
-    #[rstest]
-    #[case::claude_workspace("claude", "workspace", KEPT_BY_PROVIDER)]
-    #[case::claude_workspace_before_double_underscore("claude", "workspace__x", KEPT_BY_PROVIDER)]
-    #[case::claude_workspace_with_suffix("claude", "workspace_x", Ok(()))]
-    #[case::claude_daemon("claude", "sidekicks", KEPT_BY_DAEMON)]
-    #[case::claude_daemon_hooks("claude", "sidekicks_hooks", KEPT_BY_DAEMON)]
-    #[case::claude_dot("claude", "a.b", Err(McpServerNameRefusal::Characters {
-        allowed: "letters, digits, hyphens and underscores",
-    }))]
-    #[case::codex_scoped_package("codex", "@scope/pkg:1", Ok(()))]
-    #[case::codex_apps("codex", "codex_apps", KEPT_BY_PROVIDER)]
-    #[case::codex_daemon("codex", "sidekicks", KEPT_BY_DAEMON)]
-    #[case::codex_space("codex", "a b", Err(McpServerNameRefusal::Characters {
-        allowed: "letters, digits, hyphens, underscores, colons, at signs, slashes and dots",
-    }))]
-    fn a_provider_checks_a_server_name_by_its_own_rule(
-        #[case] provider: &str,
-        #[case] name: &str,
-        #[case] expected: Result<(), McpServerNameRefusal>,
-    ) {
-        let rule = &descriptor_of(provider)
-            .expect("the provider is in the table")
-            .mcp_server_names;
-        let name = McpServerName::new(name.to_owned()).expect("a server name");
-        assert_eq!(rule.check(&name), expected);
+    #[test]
+    fn tool_server_names_cannot_claim_a_reserved_namespace() {
+        for (provider, name, expected) in [
+            ("claude", "workspace__x", Err(KeptByProvider)),
+            ("claude", "workspace_x", Ok(())),
+            ("claude", "sidekicks__x", Err(KeptByDaemon)),
+            ("claude", "sidekicks_hooks", Err(KeptByDaemon)),
+            (
+                "claude",
+                "a.b",
+                Err(Characters {
+                    allowed: "letters, digits, hyphens and underscores",
+                }),
+            ),
+            ("codex", "@scope/pkg:1", Ok(())),
+            ("codex", "codex_apps", Err(KeptByProvider)),
+            ("codex", "sidekicks", Err(KeptByDaemon)),
+            (
+                "codex",
+                "a b",
+                Err(Characters {
+                    allowed: "letters, digits, hyphens, underscores, colons, at signs, slashes and dots",
+                }),
+            ),
+        ] {
+            let rule = &descriptor_of(provider)
+                .expect("the provider is in the table")
+                .mcp_server_names;
+            let name = McpServerName::new(name.to_owned()).expect("a server name");
+            assert_eq!(rule.check(&name), expected, "{provider}: {name:?}");
+        }
     }
 }

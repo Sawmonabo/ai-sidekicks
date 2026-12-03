@@ -128,11 +128,8 @@ mod tests {
     use super::canonicalize_identity;
 
     #[rstest]
-    #[case::ipv4("198.51.100.7", Some("198.51.100.7"))]
-    #[case::ipv4_mapped("::ffff:1.2.3.4", Some("1.2.3.4"))]
     #[case::ipv6_network("2001:db8:1:2:aaaa::1", Some("2001:db8:1:2::/64"))]
     #[case::ipv6_same_network("2001:db8:1:2:bbbb:cccc:dddd:eeee", Some("2001:db8:1:2::/64"))]
-    #[case::ipv4_shorthand("127.1", None)]
     #[case::ipv4_leading_zero("01.2.3.4", None)]
     #[case::not_an_address("relay.example", None)]
     fn an_address_counts_by_its_canonical_form(

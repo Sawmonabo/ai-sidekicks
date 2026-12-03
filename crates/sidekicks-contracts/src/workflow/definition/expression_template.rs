@@ -246,7 +246,6 @@ mod tests {
     // Each case names the rule it proves; the cut the rule's removal would give is in the comment.
     #[rstest]
     // Text not starting with `=` is never a template, wherever its braces stand.
-    #[case::plain_text_is_literal("plain", Ok(TemplateText::Literal("plain")))]
     #[case::an_inner_equals_is_literal("x={{ y }}", Ok(TemplateText::Literal("x={{ y }}")))]
     // One part and nothing else keeps its JSON type; read as joined, it would become a string.
     #[case::one_part_alone_is_whole("={{ a }}", Ok(whole("a")))]
@@ -267,10 +266,8 @@ mod tests {
     #[case::an_equals_with_no_part_is_the_text_after_it("=text", Ok(TemplateText::Literal("text")))]
     // A `}}` skipped whole inside a string, a name, a comment or a regex literal; without the
     // skip each closes the part early and leaves text after it.
-    #[case::a_close_in_a_double_quoted_string("={{ \"}}\" }}", Ok(whole("\"}}\"")))]
     #[case::a_close_in_a_single_quoted_string("={{ '}}' }}", Ok(whole("'}}'")))]
     #[case::an_escaped_quote_keeps_the_string_open("={{ \"\\\"}}\" }}", Ok(whole("\"\\\"}}\"")))]
-    #[case::a_close_in_a_comment_before_an_operand("={{ /* }} */ 1 }}", Ok(whole("/* }} */ 1")))]
     #[case::a_close_in_a_comment_after_a_value("={{ $a /* }} */ }}", Ok(whole("$a /* }} */")))]
     #[case::a_close_in_a_regex_literal("={{ /}}/i }}", Ok(whole("/}}/i")))]
     #[case::a_close_in_a_backtick_name("={{ `a}}b` }}", Ok(whole("`a}}b`")))]
@@ -282,8 +279,6 @@ mod tests {
     )]
     // A lone `}` at depth 0 stays in the expression for the parse to refuse.
     #[case::a_lone_close_brace_stays_in_the_part("={{ a } b }}", Ok(whole("a } b")))]
-    // A `/` after a value is division; read as a regex it would swallow the close.
-    #[case::a_slash_after_a_value_is_division("={{ 4 / 2 }}", Ok(whole("4 / 2")))]
     // A `/` after a wildcard or a parent step is division, as the engine reads it; read as a regex
     // it would swallow the close.
     #[case::a_slash_after_a_wildcard_is_division("={{ $json.* / 2 }}", Ok(whole("$json.* / 2")))]

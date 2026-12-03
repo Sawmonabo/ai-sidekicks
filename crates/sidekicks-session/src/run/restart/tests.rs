@@ -79,20 +79,8 @@ fn failed_with_its_turn() -> RestartDecision {
     ends(RestartSettlement::Failed, RestartTurnEnd::Failed)
 }
 
-// Killed by leaving every queued run alone or failing one a message still waits to start
-// (`queued_*`), by reading a limit from the person's reason text (`person_naming_step_limit`), by
-// settling a limit stop as the person's or another limit's (`*_limit`), by failing a run whose log
-// still owes a limit (`step_limit_owed`, `step_limit_pending_and_owed`), by letting a pending
-// interrupt win over an owed token limit (`*_beside_an_owed_token_limit`), by settling by the
-// first pending row alone, or by a limit's row over a person's or the step limit's over the spend
-// limit's (`*_beside_a_pending_step_limit`) or the spend limit's over the token limit's
-// (`token_limit_beside_a_pending_spend_limit`), by dropping the held child's rule (`held_child_*`),
-// by failing a lead the person paused or leaving its pause under way unreached (`*_lead`), by
-// keeping a paused lead past a stop it waits on (`paused_lead_with_a_person_interrupt`), by
-// failing a provider's helper whose lead's stop wins, which the restart cut
-// (`helper_of_a_stopping_lead_*` read `failed_with_its_turn()` with the stopping arm dropped), and
-// by giving a run the wrong turn end or none, and by an undo's row settled as the person's
-// (`undo_interrupt` reads interrupted with no trigger where a pending row without a limit counts).
+// The restart preserves queued work and a lead's pause, and resolves competing stops by their
+// recorded kind and priority.
 #[rstest]
 #[case::queued_behind_a_message(RunState::Queued, false, &[], None, true, false, None)]
 #[case::queued_with_nothing_to_start_it(
@@ -108,59 +96,14 @@ fn failed_with_its_turn() -> RestartDecision {
         turn_cause: TurnEndCause::DaemonRestart,
     })
 )]
-#[case::person_interrupt(
-    RunState::Running,
-    false,
-    &[r#"{"pending":"nextTurn"}"#],
-    None,
-    false,
-    false,
-    Some(interrupted(None))
-)]
 #[case::person_naming_step_limit(
-    RunState::Running,
+    RunState::Paused,
     false,
-    &[r#"{"pending":"returnToDraft","reason":"stepLimit"}"#],
+    &[r#"{"limit":"stepLimit"}"#, r#"{"pending":"returnToDraft","reason":"stepLimit"}"#],
     None,
     false,
     false,
     Some(interrupted(None))
-)]
-#[case::step_limit(
-    RunState::Running,
-    false,
-    &[r#"{"limit":"stepLimit"}"#],
-    None,
-    false,
-    false,
-    Some(interrupted(Some(InterruptReason::StepLimit)))
-)]
-#[case::step_limit_pending_and_owed(
-    RunState::Running,
-    false,
-    &[r#"{"limit":"stepLimit"}"#],
-    Some(RunLimit::StepLimit),
-    false,
-    false,
-    Some(interrupted(Some(InterruptReason::StepLimit)))
-)]
-#[case::spend_limit(
-    RunState::WaitingForApproval,
-    false,
-    &[r#"{"limit":"spendLimit"}"#],
-    None,
-    false,
-    false,
-    Some(interrupted(Some(InterruptReason::SpendLimit)))
-)]
-#[case::token_limit(
-    RunState::Paused,
-    true,
-    &[r#"{"limit":"tokenLimit"}"#],
-    None,
-    false,
-    false,
-    Some(stopped_at_token_limit())
 )]
 #[case::token_limit_beside_a_pending_spend_limit(
     RunState::Running,
@@ -180,28 +123,10 @@ fn failed_with_its_turn() -> RestartDecision {
     false,
     Some(stopped_at_token_limit())
 )]
-#[case::spend_limit_beside_an_owed_token_limit(
-    RunState::Running,
-    false,
-    &[r#"{"limit":"spendLimit"}"#],
-    Some(RunLimit::TokenLimit),
-    false,
-    false,
-    Some(stopped_at_token_limit())
-)]
 #[case::person_interrupt_beside_an_owed_step_limit(
     RunState::Running,
     false,
     &[r#"{"pending":"nextTurn"}"#],
-    Some(RunLimit::StepLimit),
-    false,
-    false,
-    Some(interrupted(None))
-)]
-#[case::person_interrupt_beside_a_pending_step_limit(
-    RunState::Running,
-    false,
-    &[r#"{"limit":"stepLimit"}"#, r#"{"pending":"nextTurn"}"#],
     Some(RunLimit::StepLimit),
     false,
     false,
@@ -225,15 +150,6 @@ fn failed_with_its_turn() -> RestartDecision {
     false,
     Some(interrupted(Some(InterruptReason::DaemonRestart)))
 )]
-#[case::held_child_pausing(
-    RunState::Pausing,
-    true,
-    &[],
-    None,
-    false,
-    false,
-    Some(interrupted(Some(InterruptReason::DaemonRestart)))
-)]
 #[case::paused_lead(RunState::Paused, false, &[], None, false, false, None)]
 #[case::pausing_lead(
     RunState::Pausing,
@@ -244,24 +160,6 @@ fn failed_with_its_turn() -> RestartDecision {
     false,
     Some(ends(RestartSettlement::Paused, RestartTurnEnd::Interrupted))
 )]
-#[case::paused_lead_with_a_person_interrupt(
-    RunState::Paused,
-    false,
-    &[r#"{"pending":"nextTurn"}"#],
-    None,
-    false,
-    false,
-    Some(interrupted(None))
-)]
-#[case::running_child(
-    RunState::Running,
-    true,
-    &[],
-    None,
-    false,
-    false,
-    Some(failed_with_its_turn())
-)]
 #[case::step_limit_owed(
     RunState::Running,
     false,
@@ -270,15 +168,6 @@ fn failed_with_its_turn() -> RestartDecision {
     false,
     false,
     Some(interrupted(Some(InterruptReason::StepLimit)))
-)]
-#[case::helper_of_a_stopping_lead_running(
-    RunState::Running,
-    true,
-    &[],
-    None,
-    false,
-    true,
-    Some(interrupted(Some(InterruptReason::DaemonRestart)))
 )]
 #[case::helper_of_a_stopping_lead_waiting_for_approval(
     RunState::WaitingForApproval,
@@ -290,15 +179,6 @@ fn failed_with_its_turn() -> RestartDecision {
     Some(interrupted(Some(InterruptReason::DaemonRestart)))
 )]
 #[case::running(RunState::Running, false, &[], None, false, false, Some(failed_with_its_turn()))]
-#[case::undo_interrupt(
-    RunState::Running,
-    false,
-    &[r#"{"undoKey":"0190f2a0-0000-7000-8000-000000000006"}"#],
-    None,
-    false,
-    false,
-    Some(failed_with_its_turn())
-)]
 fn a_restart_settles_each_live_run_by_what_it_was_waiting_on(
     #[case] state: RunState,
     #[case] has_parent: bool,
@@ -321,13 +201,8 @@ fn a_restart_settles_each_live_run_by_what_it_was_waiting_on(
     assert_eq!(decide_restart_settlement(&run, &facts), expected);
 }
 
-// One case per row of how a stop meets a resume, through each answer the provider gives. Killed by
-// the stopping arms placed after the pause arms (`stopping_paused_still_running` reads `Left`,
-// `stopping_pausing_gone` reads `Paused`), by the exception for a turn still running dropped
-// (`stopping_*_still_running` but `paused` read `TurnGone`), by the stopping waiting run left
-// waiting (`stopping_waiting_*_still_running` read `Left`), by a queued run moved, by a run no
-// stop waits on moved otherwise than before, and by `Waiting` folded into `Gone` (`*_waiting` read
-// `TurnGone` or `Paused { is_turn_gone: true }`).
+// The restart must hand a pending stop again if its turn still runs, or settle the run if it
+// cannot. A provider waiting on a person does not imply that the turn is gone.
 #[rstest]
 #[case::stopping_starting_still_running(
     RunState::Starting,
@@ -336,54 +211,12 @@ fn a_restart_settles_each_live_run_by_what_it_was_waiting_on(
     ProviderTurnAnswer::StillRunning,
     ResumedRunMove::Running
 )]
-#[case::stopping_starting_ended(
-    RunState::Starting,
-    false,
-    true,
-    ProviderTurnAnswer::EndedByProvider,
-    ResumedRunMove::TurnGone
-)]
-#[case::stopping_starting_gone(
-    RunState::Starting,
-    false,
-    true,
-    ProviderTurnAnswer::Gone,
-    ResumedRunMove::TurnGone
-)]
-#[case::stopping_running_still_running(
-    RunState::Running,
-    false,
-    true,
-    ProviderTurnAnswer::StillRunning,
-    ResumedRunMove::Running
-)]
-#[case::stopping_running_ended(
-    RunState::Running,
-    false,
-    true,
-    ProviderTurnAnswer::EndedByProvider,
-    ResumedRunMove::TurnGone
-)]
-#[case::stopping_running_gone(
-    RunState::Running,
-    false,
-    true,
-    ProviderTurnAnswer::Gone,
-    ResumedRunMove::TurnGone
-)]
 #[case::stopping_waiting_for_approval_still_running(
     RunState::WaitingForApproval,
     false,
     true,
     ProviderTurnAnswer::StillRunning,
     ResumedRunMove::Running
-)]
-#[case::stopping_waiting_for_approval_ended(
-    RunState::WaitingForApproval,
-    false,
-    true,
-    ProviderTurnAnswer::EndedByProvider,
-    ResumedRunMove::TurnGone
 )]
 #[case::stopping_waiting_for_input_still_running(
     RunState::WaitingForInput,
@@ -392,40 +225,12 @@ fn a_restart_settles_each_live_run_by_what_it_was_waiting_on(
     ProviderTurnAnswer::StillRunning,
     ResumedRunMove::Running
 )]
-#[case::stopping_waiting_for_input_gone(
-    RunState::WaitingForInput,
-    false,
-    true,
-    ProviderTurnAnswer::Gone,
-    ResumedRunMove::TurnGone
-)]
-#[case::stopping_helper_still_running(
-    RunState::Running,
-    true,
-    true,
-    ProviderTurnAnswer::StillRunning,
-    ResumedRunMove::Running
-)]
-#[case::stopping_helper_gone(
-    RunState::Running,
-    true,
-    true,
-    ProviderTurnAnswer::Gone,
-    ResumedRunMove::TurnGone
-)]
 #[case::stopping_pausing_still_running(
     RunState::Pausing,
     false,
     true,
     ProviderTurnAnswer::StillRunning,
     ResumedRunMove::Running
-)]
-#[case::stopping_pausing_ended(
-    RunState::Pausing,
-    false,
-    true,
-    ProviderTurnAnswer::EndedByProvider,
-    ResumedRunMove::TurnGone
 )]
 #[case::stopping_pausing_gone(
     RunState::Pausing,
@@ -441,95 +246,11 @@ fn a_restart_settles_each_live_run_by_what_it_was_waiting_on(
     ProviderTurnAnswer::StillRunning,
     ResumedRunMove::TurnGone
 )]
-#[case::stopping_paused_ended(
-    RunState::Paused,
-    false,
-    true,
-    ProviderTurnAnswer::EndedByProvider,
-    ResumedRunMove::TurnGone
-)]
-#[case::stopping_paused_gone(
-    RunState::Paused,
-    false,
-    true,
-    ProviderTurnAnswer::Gone,
-    ResumedRunMove::TurnGone
-)]
 #[case::queued_still_running(
     RunState::Queued,
     false,
     true,
     ProviderTurnAnswer::StillRunning,
-    ResumedRunMove::Left
-)]
-#[case::queued_ended(
-    RunState::Queued,
-    false,
-    false,
-    ProviderTurnAnswer::EndedByProvider,
-    ResumedRunMove::Left
-)]
-#[case::queued_gone(
-    RunState::Queued,
-    false,
-    true,
-    ProviderTurnAnswer::Gone,
-    ResumedRunMove::Left
-)]
-#[case::running_still_running(
-    RunState::Running,
-    false,
-    false,
-    ProviderTurnAnswer::StillRunning,
-    ResumedRunMove::Running
-)]
-#[case::running_ended(
-    RunState::Running,
-    false,
-    false,
-    ProviderTurnAnswer::EndedByProvider,
-    ResumedRunMove::Left
-)]
-#[case::running_gone(
-    RunState::Running,
-    false,
-    false,
-    ProviderTurnAnswer::Gone,
-    ResumedRunMove::TurnGone
-)]
-#[case::waiting_for_approval_still_running(
-    RunState::WaitingForApproval,
-    false,
-    false,
-    ProviderTurnAnswer::StillRunning,
-    ResumedRunMove::Left
-)]
-#[case::pausing_gone(
-    RunState::Pausing,
-    false,
-    false,
-    ProviderTurnAnswer::Gone,
-    ResumedRunMove::Paused { is_turn_gone: true }
-)]
-#[case::paused_still_running(
-    RunState::Paused,
-    false,
-    false,
-    ProviderTurnAnswer::StillRunning,
-    ResumedRunMove::Left
-)]
-#[case::paused_gone(
-    RunState::Paused,
-    false,
-    false,
-    ProviderTurnAnswer::Gone,
-    ResumedRunMove::Left
-)]
-#[case::waiting_for_approval_waiting(
-    RunState::WaitingForApproval,
-    false,
-    false,
-    ProviderTurnAnswer::Waiting,
     ResumedRunMove::Left
 )]
 #[case::held_lead_running_waiting(

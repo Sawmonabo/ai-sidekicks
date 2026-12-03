@@ -225,33 +225,22 @@ mod tests {
         https: Option<String>,
     }
 
-    fn case_table() -> CaseTable {
-        serde_json::from_str(include_str!("../tests/fixtures/web-address.json"))
-            .expect("the case table reads")
-    }
-
     #[test]
-    fn an_address_passes_only_with_a_web_scheme() {
-        for case in case_table().faults {
+    fn web_addresses_are_checked_and_kept_as_in_typescript() {
+        let table: CaseTable =
+            serde_json::from_str(include_str!("../tests/fixtures/web-address.json"))
+                .expect("the case table reads");
+        for case in table.faults {
             let address = Url::parse(&case.address).expect("each address parses");
             assert_eq!(web_address_fault(&address), case.fault, "{}", case.address);
         }
-    }
-
-    #[test]
-    fn keeps_text_as_the_typescript_url_check_keeps_it() {
-        for case in case_table().texts {
+        for case in table.texts {
             let web = WebAddress::new(&case.text).map(|address| address.as_str().to_owned());
             assert_eq!(web, case.web, "web address: {}", case.name);
             let https = HttpsAddress::<{ usize::MAX }>::new(&case.text)
                 .map(|address| address.as_str().to_owned());
             assert_eq!(https, case.https, "https address: {}", case.name);
         }
-    }
-
-    #[test]
-    fn caps_an_https_address_as_sent() {
-        let table = case_table();
         assert_eq!(
             table.https_cap, HTTPS_CAP,
             "the table's cap is the one the test reads under"
