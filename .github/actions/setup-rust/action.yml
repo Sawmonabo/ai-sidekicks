@@ -51,4 +51,6 @@ runs:
         esac
         curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${VERSION}/${ASSET}" -o "${RUNNER_TEMP}/${ASSET}"
         echo "${SHA256}  ${RUNNER_TEMP}/${ASSET}" | shasum -a 256 -c -
-        tar -xzf "${RUNNER_TEMP}/${ASSET}" -C "${CARGO_HOME:-$HOME/.cargo}/bin"
+        bin_dir="${CARGO_HOME:-$HOME/.cargo}/bin"
+        mkdir -p "$bin_dir"
+        tar -xzf "${RUNNER_TEMP}/${ASSET}" -C "$bin_dir"

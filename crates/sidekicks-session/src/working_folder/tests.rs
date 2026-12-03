@@ -6,7 +6,6 @@ use notify::NullWatcher;
 use rusqlite::params;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::repo::mount::{RepoMountId, WorkspaceId};
-use sidekicks_contracts::session::directory::SessionWorkingFolderDisposition;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;

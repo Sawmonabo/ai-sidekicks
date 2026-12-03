@@ -6,8 +6,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::question::{
-    QuestionAnswerInvalidReason, QuestionId, QuestionPrompt, QuestionWaitOutcome,
-    QuestionWaitSettledPayload,
+    QuestionId, QuestionPrompt, QuestionWaitOutcome, QuestionWaitSettledPayload,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};

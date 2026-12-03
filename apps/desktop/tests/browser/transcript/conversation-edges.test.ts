@@ -24,7 +24,7 @@ import { TranscriptRowProjector } from "#renderer/features/transcript/projection
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 
 /** The session's log, many screens longer than the window keeps. */
-const LOG_ROW_COUNT = 300;
+const LOG_ROW_COUNT = 120;
 /** Characters into a row's message where the selection's end is placed. */
 const END_OFFSET = 3;
 

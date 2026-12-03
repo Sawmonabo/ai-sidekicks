@@ -7,9 +7,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, params};
 use serde_json::json;
-use sidekicks_contracts::session::directory::{
-    SessionActivity, SessionListChange, SessionListEntry,
-};
+use sidekicks_contracts::session::directory::{SessionListChange, SessionListEntry};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
