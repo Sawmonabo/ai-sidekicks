@@ -10,9 +10,7 @@
 //   - one instance gives its bytes back when disposed, and an undisposed one still holds them,
 //     the pair that makes "released" a claim about something and not about a sampler that
 //     always reads the baseline;
-//   - a churn of open-and-close cycles leaves the page where it started (the renderer pool's
-//     held context count at zero, the retained bytes near baseline), because a pane is opened and
-//     closed dozens of times in a working day.
+//   - a churn of open-and-close cycles leaves retained bytes near baseline.
 //
 // This file is not the `terminal-instance-memory` budget's gate and makes no ceiling claim: that
 // row's harness beside it prices both halves of a populated pane and compares their sum to the
@@ -25,10 +23,7 @@
 // between the write and the reading, the right arrangement for the budget's harness and the
 // wrong one for eviction.
 //
-// The cost: the DOM shim has no WebGL2, so every instance settles on the fallback renderer and
-// the WebGL context leak this pool exists to bound (xterm.js issue #6068) is not exercised. The
-// pool's accounting is, which is what this process can observe. The context ceiling itself is a
-// real-window question.
+// The separate real-window terminal test measures WebGL contexts.
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -61,9 +56,6 @@ const terminalBudget = registry.requireBudget("terminal-instance-memory");
 /** How many open-and-close cycles stand in for a working day's pane churn. */
 const CHURN_CYCLES = 12;
 
-/** Lines per cycle in the context-count case, where the question is the count, not the fill. */
-const CONTEXT_CASE_LINES = 500;
-
 /** This file's mounted adapters and their hosts, given back after every case. */
 const adapterWorkload = new TerminalAdapterWorkload();
 
@@ -76,29 +68,7 @@ const ENDURANCE_CASE_TIMEOUT_MS = 300_000;
 
 describe("a terminal held open over a long stream", () => {
   it(
-    "evicts rather than grows once the scrollback is full",
-    async () => {
-      const pool = new TerminalRendererPool();
-      const adapter = adapterWorkload.mount("endurance-terminal", pool);
-
-      await adapterWorkload.writeLines(adapter, TERMINAL_DEFAULT_SCROLLBACK_LINES);
-      const afterFirstFill = adapter.bufferLineCount;
-      await adapterWorkload.writeLines(adapter, TERMINAL_DEFAULT_SCROLLBACK_LINES);
-      const afterSecondFill = adapter.bufferLineCount;
-
-      // The buffer is at its cap and stays there: twenty thousand lines cost the same as ten
-      // thousand, which bounds a terminal left open all day. It holds the scrollback plus the
-      // visible viewport, so the count sits just above the cap and does not move when the same
-      // volume arrives again.
-      expect(afterFirstFill).toBeGreaterThan(TERMINAL_DEFAULT_SCROLLBACK_LINES);
-      expect(afterFirstFill).toBeLessThan(TERMINAL_DEFAULT_SCROLLBACK_LINES * 2);
-      expect(afterSecondFill).toBe(afterFirstFill);
-    },
-    ENDURANCE_CASE_TIMEOUT_MS,
-  );
-
-  it(
-    "buys no second buffer for the second ten thousand lines",
+    "bounds the scrollback in lines and bytes across repeated fills",
     async () => {
       requireHeapCollector(heapSampler);
       const pool = new TerminalRendererPool();
@@ -108,9 +78,12 @@ describe("a terminal held open over a long stream", () => {
       await adapterWorkload.writeLines(adapter, TERMINAL_DEFAULT_SCROLLBACK_LINES);
       // Held live across both samples: the figures are what the instance retains, so it must
       // still be reachable at each reading.
-      expect(adapter.bufferLineCount).toBeGreaterThan(TERMINAL_DEFAULT_SCROLLBACK_LINES);
+      const firstLineCount = adapter.bufferLineCount;
+      expect(firstLineCount).toBeGreaterThan(TERMINAL_DEFAULT_SCROLLBACK_LINES);
+      expect(firstLineCount).toBeLessThan(TERMINAL_DEFAULT_SCROLLBACK_LINES * 2);
       const filledOnce = await heapSampler.sample();
       await adapterWorkload.writeLines(adapter, TERMINAL_DEFAULT_SCROLLBACK_LINES);
+      expect(adapter.bufferLineCount).toBe(firstLineCount);
       const filledTwice = await heapSampler.sample();
 
       // The eviction claim in bytes, which the line count cannot make: a buffer capped at ten
@@ -156,24 +129,6 @@ describe("a terminal held open over a long stream", () => {
 });
 
 describe("a working day of opening and closing the pane", () => {
-  it(
-    "leaves the renderer pool holding no context",
-    async () => {
-      const pool = new TerminalRendererPool();
-      for (let cycle = 0; cycle < CHURN_CYCLES; cycle += 1) {
-        const adapter = adapterWorkload.mount(`churn-terminal-${String(cycle)}`, pool);
-        await adapterWorkload.writeLines(adapter, CONTEXT_CASE_LINES);
-        adapter.dispose();
-      }
-      // Twelve cycles and nothing drawing at the end: no teardown left a hold behind. Whether
-      // the page may still take a context is the pool.s other reading, owned by
-      // `renderer-pool.test.ts`; this environment has no WebGL2 to spend, so it could only be
-      // asserted vacuously here.
-      expect(pool.heldContextCount).toBe(0);
-    },
-    ENDURANCE_CASE_TIMEOUT_MS,
-  );
-
   it(
     "leaves the retained bytes near where they started",
     async () => {

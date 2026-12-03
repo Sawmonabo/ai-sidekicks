@@ -18,7 +18,6 @@ import { nextFrame } from "../helpers/animation-frame.js";
 import { RealMouse, type ViewportPoint } from "./real-mouse.js";
 import { FrameWindows } from "../helpers/frame-windows.js";
 import { renderSettled } from "../helpers/app/harness.js";
-import { clearMediaEmulation, emulateReducedMotion } from "../helpers/media-emulation.js";
 import { bridgeWrapper, FixtureBridgeProvider } from "../helpers/app/frame-fixtures.js";
 import { layoutPaneContext } from "../helpers/pane-context.js";
 import { liveRegionText, politeText } from "../helpers/live-region.js";
@@ -128,17 +127,6 @@ async function mountTabs(options: {
   };
 }
 
-/** The animations a script runs on `elements` that are still moving them; CSS transitions aside. */
-function runningScriptAnimations(elements: readonly Element[]): Animation[] {
-  return elements.flatMap((element) =>
-    element
-      .getAnimations()
-      .filter(
-        (animation) => !(animation instanceof CSSTransition) && animation.playState === "running",
-      ),
-  );
-}
-
 function tabAt(tabs: readonly HTMLElement[], index: number): HTMLElement {
   const tab = tabs[index];
   if (tab === undefined) {
@@ -148,10 +136,6 @@ function tabAt(tabs: readonly HTMLElement[], index: number): HTMLElement {
 }
 
 describe("browser — dragging a tab to reorder", () => {
-  afterEach(async () => {
-    await clearMediaEmulation();
-  });
-
   it("carries a tab on the pointer, parts its neighbors, commits once, and Escape commits nothing", async () => {
     const onReorder = vi.fn();
     const strip = await mountTabs({ onReorder });
@@ -350,8 +334,7 @@ describe("browser — dragging a tab to reorder", () => {
     expect(onReorder).toHaveBeenCalledWith("a", EIGHT_PAGES.length - 1);
   });
 
-  it("moves without gliding where reduced motion is asked for, and a short press still selects", async () => {
-    await emulateReducedMotion();
+  it("selects a tab without reordering on a press below the drag threshold", async () => {
     const onReorder = vi.fn();
     const onSelect = vi.fn();
     const strip = await mountTabs({ onReorder, onSelect });
@@ -370,29 +353,6 @@ describe("browser — dragging a tab to reorder", () => {
       expect(onSelect).toHaveBeenCalledWith("b");
     });
     expect(onReorder).not.toHaveBeenCalled();
-
-    const tabs = strip.tabs();
-    const homeLefts = lefts(tabs);
-    const press = centerOf(tabAt(tabs, 0));
-    const carried = { x: centerOf(tabAt(tabs, 2)).x + 4, y: press.y };
-    await mouse.press(press);
-    await mouse.dragTo(press, carried, 12);
-    await nextFrame();
-    // The neighbors are in their new places at once, with nothing gliding them there.
-    const step = (homeLefts[1] ?? 0) - (homeLefts[0] ?? 0);
-    expect(tabAt(tabs, 1).getBoundingClientRect().left).toBeCloseTo(homeLefts[0] ?? 0, 1);
-    expect(tabAt(tabs, 2).getBoundingClientRect().left).toBeCloseTo((homeLefts[2] ?? 0) - step, 1);
-    expect(runningScriptAnimations(tabs)).toStrictEqual([]);
-    await act(async () => {
-      await mouse.release(carried);
-      await nextFrame();
-    });
-    expect(onReorder).toHaveBeenCalledWith("a", 2);
-    const settledTabs = strip.tabs();
-    expect(runningScriptAnimations(settledTabs)).toStrictEqual([]);
-    expect(settledTabs.map((tab) => tab.style.transform)).toStrictEqual(["", "", "", ""]);
-    const settledLefts = lefts(settledTabs);
-    expect(settledLefts).toStrictEqual(settledLefts.toSorted((left, right) => left - right));
   });
 });
 

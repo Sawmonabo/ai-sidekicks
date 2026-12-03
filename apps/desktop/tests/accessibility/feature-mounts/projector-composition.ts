@@ -10,9 +10,8 @@
 // directly.
 //
 // It is composed into registries this module owns, which is what makes module scope safe:
-// `registerFeatureContributions` writes only into the registries it is handed
-// (`app/registrations.test.ts` asserts it). A constant rather than a factory, since the snapshot
-// is frozen at the registry's edge and every mount then folds with one table.
+// `registerFeatureContributions` writes only into the registries it is handed. The frozen
+// snapshot lets every mount fold events with the same projector table.
 
 import { registerFeatureContributions } from "#renderer/app/registrations.js";
 import { CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";

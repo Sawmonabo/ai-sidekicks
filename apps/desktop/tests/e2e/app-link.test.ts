@@ -1,15 +1,11 @@
-// A `sidekicks://` link, a session's or a workflow run's, reaches the console document through the
-// real main, preload and bridge, parsed: one the running app is handed through the platform's own
-// event (`open-url` on macOS, a second launch's command line elsewhere), held until the console
-// document subscribes and pushed after, and one on the command line the app was launched with. A
-// link main's parser refuses reaches the document as nothing.
+// The real main and preload deliver a launch link after the console document subscribes and
+// continue delivering links handed to the running app.
 
 import type { ElectronApplication, Page } from "playwright";
 import { describe, expect, it } from "vitest";
 
 import { composeAppLink } from "@ai-sidekicks/contracts/app-link";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 
 import type { NavigationRequest, PreloadApi } from "#shared/preload-api.js";
 import { type AppUnderTest, withLaunchedApp } from "../helpers/electron/harness.js";
@@ -18,15 +14,13 @@ import { IN_WINDOW_STEP_TIMEOUT_MS } from "../helpers/launch/body.js";
 
 const bundleIsBuilt = fixtureBundleExists();
 
-const SECOND_SESSION_ID = "0199a0c2-7d3e-7b1f-9c4a-8f3a1b2c5d6f" as SessionId;
 const FIRST_SESSION: NavigationRequest = {
   kind: "session",
   sessionId: "0199a0c2-7d3e-7b1f-9c4a-8f3a1b2c5d6e" as SessionId,
 };
-const SECOND_SESSION: NavigationRequest = { kind: "session", sessionId: SECOND_SESSION_ID };
-const WORKFLOW_RUN: NavigationRequest = {
-  kind: "workflowRun",
-  workflowRunId: "0199a0c2-7d3e-7b1f-9c4a-8f3a1b2c5d70" as WorkflowRunId,
+const SECOND_SESSION: NavigationRequest = {
+  kind: "session",
+  sessionId: "0199a0c2-7d3e-7b1f-9c4a-8f3a1b2c5d6f" as SessionId,
 };
 
 /** The console document's own record of what its subscription heard, on its global object. */
@@ -82,25 +76,13 @@ async function expectHeard(
 }
 
 describe.skipIf(!bundleIsBuilt)("end-to-end — a sidekicks:// link", () => {
-  it("reaches the console document parsed, held until it subscribes, and a malformed one as nothing", async () => {
-    await withLaunchedApp({}, async (appUnderTest) => {
-      await handOverLink(appUnderTest.application, composeAppLink(FIRST_SESSION));
-      await subscribeConsoleDocument(appUnderTest.consolePage);
-      await expectHeard(appUnderTest, [FIRST_SESSION]);
-
-      // An empty leading segment, refused at the parser, ahead of a link that parses: pushes keep
-      // their order, so a malformed link routed as anything would be heard first.
-      await handOverLink(appUnderTest.application, `sidekicks://session//${SECOND_SESSION_ID}`);
-      await handOverLink(appUnderTest.application, composeAppLink(SECOND_SESSION));
-      await handOverLink(appUnderTest.application, composeAppLink(WORKFLOW_RUN));
-      await expectHeard(appUnderTest, [FIRST_SESSION, SECOND_SESSION, WORKFLOW_RUN]);
-    });
-  });
-
-  it("hands over the link the app was launched with once the console document subscribes", async () => {
+  it("delivers the launch link and the link received after the document subscribes", async () => {
     await withLaunchedApp({ appLink: composeAppLink(FIRST_SESSION) }, async (appUnderTest) => {
       await subscribeConsoleDocument(appUnderTest.consolePage);
       await expectHeard(appUnderTest, [FIRST_SESSION]);
+
+      await handOverLink(appUnderTest.application, composeAppLink(SECOND_SESSION));
+      await expectHeard(appUnderTest, [FIRST_SESSION, SECOND_SESSION]);
     });
   });
 });

@@ -3,7 +3,6 @@
 // export is inert, so a tier wanting a different composition states a new mount.
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { Clock } from "#renderer/lib/clock.js";
-import type { ScenarioEngine } from "#renderer/services/daemon/engine.fixture.js";
 import { buildDiffFixture } from "#test/helpers/diff/fixture/model.js";
 import { EXTENDED_HEADER_DIFF_SHAPE } from "#test/helpers/diff/fixture/shapes.js";
 import type { DiffModel } from "#renderer/features/repos/diff/model.js";
@@ -13,7 +12,7 @@ import { SessionStore } from "#renderer/store/session/store.js";
 import { COMPOSED_ENTITY_PROJECTORS } from "../projector-composition.js";
 
 /**
- * A bridge, the engine playing it, the frozen clock its window runs on, and a store over the
+ * A bridge, its frozen clock, and a store over the
  * repos scenario's session, opened with the fold a window composes.
  *
  * The fold is required: a store without projectors folds every event into no entity, and a mount
@@ -21,12 +20,13 @@ import { COMPOSED_ENTITY_PROJECTORS } from "../projector-composition.js";
  */
 export function scenarioBridgeAndStore(): {
   bridge: PlatformBridge;
-  scenarioEngine: ScenarioEngine;
   clock: Clock;
   sessionStore: SessionStore;
 } {
+  const { bridge, clock } = bridgeOnClock("repos");
   return {
-    ...bridgeOnClock("repos"),
+    bridge,
+    clock,
     sessionStore: new SessionStore({
       sessionId: SESSION_ID,
       projectors: COMPOSED_ENTITY_PROJECTORS,

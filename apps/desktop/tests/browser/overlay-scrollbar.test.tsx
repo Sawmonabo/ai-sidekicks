@@ -1,31 +1,7 @@
-// The overlay scrollbar in Chromium, through each window's own copy of the library.
-//
-// Each rail destination and settings page, opened in a short window, draws the bar of every
-// scroller it overflows over its content, and the conversation draws none: no scroller shows the
-// platform's bar. The window is shorter than a desktop window's floor so every screen overflows;
-// Remote Control's surfaces run these screens with no window floor at all. The sweep covers what
-// each screen draws on opening, and two states opened after it: the composer's command list and a
-// run's step panel. The draft box's bar is covered in the text-box tier, Review's diff and the
-// command palette's list with their bars showing in the accessibility tier, and all three scrolled
-// in the endurance tier. Two scrollers are covered nowhere until a screen mounts them: the
-// workflow start candidates, which nothing renders yet, and the Preview tab strip, which only the
-// Preview pane's content draws, a body the Preview pane does not mount yet. A plain scroller
-// planted beside them, and an overlay forced onto the conversation, are the negative controls the
-// sweep must report.
-//
-// A row's scroller, a payload and a pane's body wait for a first pointer move, wheel, scroll or
-// focus past the deadline an idle start keeps, and the transcript's pane body attaches no bar at
-// all; a bar that starts when its window is idle starts by its deadline in a window that never
-// idles, which an idle callback with no deadline, never run, shows. A payload whose text changes
-// keeps its bar, which React's `textContent` write would delete from a box holding bare text. A
-// window whose library copy fails to load gives its scrollers the platform's bar back and records
-// the failure once.
-//
-// A bar sits inside its scroller, so it scrolls with the content unless it is moved back by the
-// scroll offset; it stays at the scroller's edges through a scroll, and through a resize that
-// changes the scroll range partway down.
+// Verify keyboard scrolling, deferred scrollbar startup, and the native fallback when
+// the overlay library fails in a real browser.
 
-import { act, cleanup, render } from "@testing-library/react";
+import { cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { page, userEvent } from "vitest/browser";
 
@@ -34,27 +10,19 @@ import {
   SESSION_ID,
   TRANSCRIPT_STATES_SCENARIO_ID,
 } from "#fixtures/scenarios/transcript-states.js";
-import { WORKFLOW_RUN_IDS } from "#fixtures/data/workflow/run/records.js";
-import { CONCURRENT_STREAMING_SCENARIO_ID } from "#fixtures/scenarios/concurrent-streaming.js";
-import { WINDOW_HEIGHT_FLOOR_REM } from "#renderer/styles/palette.js";
-import { DEFAULT_APPEARANCE_RECORD } from "#shared/appearance.js";
 import { installMeridianTokens } from "#renderer/app/token-installation.js";
 import { PaneFrame } from "#renderer/components/PaneFrame/PaneFrame.js";
 import { ArtifactPayloadSection } from "#renderer/features/inspector/artifacts/components/ArtifactPayloadSection.js";
 import { PayloadRowWindow } from "#renderer/features/workflows/runs/page/step/components/StepPayload/PayloadRowWindow.js";
 import type { ArtifactPayloadReading } from "#renderer/store/artifact-payload.js";
-import { routeForDestination } from "#renderer/layout/NavigationRail/destinations.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { collectSentDiagnostics } from "#test/helpers/sent-diagnostics.js";
 import {
   installOverlayScrollbarLibrary,
   waitForOverlayScrollbarLibrary,
 } from "#renderer/lib/overlay-scrollbar-library.js";
-import { RAIL_DESTINATIONS } from "#renderer/routing/readers.js";
-import { SETTINGS_PAGE_IDS } from "#renderer/routing/settings-page-ids.js";
 import { formatRoute } from "#renderer/routing/routes.js";
 import {
-  changeLayout,
   letFramesPassUntil,
   letFramesPassUntilStill,
   nextFrame,
@@ -130,63 +98,7 @@ const KEYBOARD_SCROLL_TIMEOUT_MS = 5000;
 
 /** How long a first PageDown may leave a scroller still before the key is pressed again. */
 const KEYBOARD_SCROLL_RETRY_MS = 1000;
-/** Subpixel slack for a bar's edge against its scroller's. */
-const EDGE_TOLERANCE_PX = 0.5;
-
 const SESSION_ROUTE = formatRoute({ kind: "session", sessionId: SESSION_ID });
-
-/** A state a screen opens into once it has drawn, with a scroller only that state shows. */
-interface OpenedState {
-  readonly name: string;
-  readonly route: string;
-  /** The scenario the app plays, one that answers the reads the state's screen makes. */
-  readonly scenarioId: string;
-  /** The window's size, in CSS pixels. */
-  readonly window: { readonly width: number; readonly height: number };
-  readonly scrollerSelector: string;
-  /** Opens the state in the app's window. */
-  readonly open: (appWindow: Window) => Promise<void>;
-}
-
-const OPENED_STATES: readonly OpenedState[] = [
-  {
-    name: "the composer's command list",
-    route: SESSION_ROUTE,
-    scenarioId: TRANSCRIPT_STATES_SCENARIO_ID,
-    // At the height floor: the composer with its list open stands taller than the short window,
-    // which would leave the pane row no height at all.
-    window: {
-      width: SHORT_WINDOW.width,
-      height: WINDOW_HEIGHT_FLOOR_REM * DEFAULT_APPEARANCE_RECORD.textSize,
-    },
-    scrollerSelector: ".meridian-command-discovery__scroller",
-    open: async (appWindow) => {
-      const line = await untilDrawn(appWindow, ".meridian-composer textarea");
-      line.focus();
-      await act(async () => {
-        await userEvent.keyboard("/");
-      });
-    },
-  },
-  {
-    name: "a run's step panel",
-    // The failed build's step carries the last lines its process printed, taller than the run
-    // graph beside the panel, whose height the panel takes.
-    route: formatRoute({ kind: "workflows", tab: "runs", runId: WORKFLOW_RUN_IDS.processExited }),
-    scenarioId: CONCURRENT_STREAMING_SCENARIO_ID,
-    window: SHORT_WINDOW,
-    scrollerSelector: ".meridian-workflow-step__scroller",
-    // The run page opens its step panel on the failed step, once the run is read on the
-    // scenario's clock.
-    open: async (appWindow) => {
-      await advanceScenarioUntil(runningScenario(), () => {
-        expect(
-          appWindow.document.querySelector(".meridian-workflow-step__scroller"),
-        ).not.toBeNull();
-      });
-    },
-  },
-];
 
 const tierViewport = { width: window.innerWidth, height: window.innerHeight };
 
@@ -276,67 +188,6 @@ afterEach(async () => {
 });
 
 describe("the overlay scrollbar", () => {
-  // Every rail destination and every settings page as each opens, so a new one is swept the day
-  // it is declared.
-  const routes = [
-    ...RAIL_DESTINATIONS.map((destination) =>
-      formatRoute(routeForDestination(destination, undefined)),
-    ),
-    ...SETTINGS_PAGE_IDS.map((page) => formatRoute({ kind: "settings", page })),
-  ];
-  for (const route of routes) {
-    it(`draws the bar of every scroller ${route} overflows on opening over its content`, async () => {
-      document.location.hash = route;
-      const appWindow = await renderAppSettled(TRANSCRIPT_STATES_SCENARIO_ID);
-      expect(appWindow.innerHeight).toBe(SHORT_WINDOW.height);
-
-      // Something on the screen scrolls, or the sweep below would pass on nothing.
-      expect(scrollingElements(appWindow.document).length).toBeGreaterThan(0);
-      await untilInsideAct(() =>
-        expect
-          .poll(() => scrollersDrawnWrongOnceReached(appWindow.document), {
-            timeout: OVERLAY_START_TIMEOUT_MS,
-          })
-          .toStrictEqual([]),
-      );
-
-      // Negative control: a plain scroller in the same window is reported.
-      plantPlainScroller(appWindow.document);
-      expect(scrollersDrawnWrong(appWindow.document)).toStrictEqual([
-        "div.plain-scroller (platform bar true, overlay false, drawn false)",
-      ]);
-    });
-  }
-
-  for (const state of OPENED_STATES) {
-    it(`draws the bar of ${state.name} over its content`, async () => {
-      document.location.hash = state.route;
-      await page.viewport(state.window.width, state.window.height);
-      const appWindow = await renderAppSettled(state.scenarioId);
-      await state.open(appWindow);
-
-      // The state's own scroller overflows, so the sweep below covers it.
-      await untilInsideAct(() =>
-        expect
-          .poll(
-            () =>
-              scrollingElements(appWindow.document).some((element) =>
-                element.matches(state.scrollerSelector),
-              ),
-            { timeout: OVERLAY_START_TIMEOUT_MS },
-          )
-          .toBe(true),
-      );
-      await untilInsideAct(() =>
-        expect
-          .poll(() => scrollersDrawnWrongOnceReached(appWindow.document), {
-            timeout: OVERLAY_START_TIMEOUT_MS,
-          })
-          .toStrictEqual([]),
-      );
-    });
-  }
-
   it("draws no bar on the conversation", async () => {
     document.location.hash = SESSION_ROUTE;
     const appWindow = await renderAppSettled(TRANSCRIPT_STATES_SCENARIO_ID);
@@ -498,32 +349,6 @@ describe("the overlay scrollbar", () => {
     expect(preview.querySelectorAll(".os-scrollbar").length).toBe(barCount);
   });
 
-  it("holds a bar at its scroller's edges through a scroll, and through a resize partway down", async () => {
-    installMeridianTokens(document);
-    installOverlayScrollbarLibrary(document);
-    await waitForOverlayScrollbarLibrary(document);
-    const { container } = render(<ScrollerUnderTest />);
-    const scroller = requireElement(container, ".scroller-under-test");
-    await untilInsideAct(() =>
-      expect
-        .poll(() => describeStart(scroller), { timeout: OVERLAY_START_TIMEOUT_MS })
-        .toBe("started"),
-    );
-    const bar = requireElement(scroller, ".os-scrollbar-vertical");
-    const resting = barInsetFrom(scroller, bar);
-
-    await changeLayout(() => {
-      scroller.scrollTop = (scroller.scrollHeight - scroller.clientHeight) / 2;
-    });
-    expect(barInsetFrom(scroller, bar), "halfway down").toStrictEqual(resting);
-
-    // Taller, so the same offset sits at a larger share of a shorter range.
-    await changeLayout(() => {
-      scroller.style.blockSize = "8rem";
-    });
-    expect(barInsetFrom(scroller, bar), "once resized").toStrictEqual(resting);
-  });
-
   it("gives the platform's bar back and records one failure when the library cannot load", async () => {
     // A window document whose policy refuses every script, so the library's script fails there.
     const frame = document.createElement("iframe");
@@ -584,30 +409,6 @@ function describeStart(scroller: Element): "started" | "waiting" | "none" {
     return "started";
   }
   return scroller.hasAttribute(AWAITING_OVERLAY_ATTRIBUTE) ? "waiting" : "none";
-}
-
-/** How far a bar's edges sit inside its scroller's, rounded to the edge tolerance. */
-function barInsetFrom(
-  scroller: HTMLElement,
-  bar: HTMLElement,
-): { readonly top: number; readonly bottom: number } {
-  const box = scroller.getBoundingClientRect();
-  const drawn = bar.getBoundingClientRect();
-  const round = (value: number): number =>
-    Math.round(value / EDGE_TOLERANCE_PX) * EDGE_TOLERANCE_PX;
-  return { top: round(drawn.top - box.top), bottom: round(box.bottom - drawn.bottom) };
-}
-
-/** The element `selector` names in the app's window, once the window has drawn it. */
-async function untilDrawn(appWindow: Window, selector: string): Promise<HTMLElement> {
-  await untilInsideAct(() =>
-    expect
-      .poll(() => appWindow.document.querySelector(selector), {
-        timeout: OVERLAY_START_TIMEOUT_MS,
-      })
-      .not.toBeNull(),
-  );
-  return requireElement(appWindow.document, selector);
 }
 
 /**

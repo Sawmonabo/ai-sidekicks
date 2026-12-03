@@ -25,7 +25,7 @@ import { installMeridianTokens } from "#renderer/app/token-installation.js";
 import { RunGraphCanvas } from "#renderer/features/workflows/runs/page/graph/RunGraphCanvas.js";
 
 /** A fixture run and the document it ran. */
-export interface FixtureRun {
+interface FixtureRun {
   readonly run: WorkflowRunReadResponse;
   readonly workflowDocument: WorkflowDocument;
 }

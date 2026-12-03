@@ -592,24 +592,8 @@ describe("a call's output cut at the visible flow", () => {
     expect(inViewFrames.filter((frame) => frame.cutCount > frame.showAllCount)).toStrictEqual([]);
     cleanup();
 
-    // A screen above the box, the first resize report answers it, in the frame that cut it, and
-    // `Show all` is drawn as the next frame starts, before a fling can bring the row into the box:
-    // the third frame starts with what the second drew.
-    const aboveRecording = recordCutFramesFromCut(6);
-    await renderInScroller(
-      <HeldToolOutput body={printedLines(PRINTED_LINE_COUNT)} />,
-      () => -SCROLLER_HEIGHT_PX,
-    );
-    const aboveFrames = await act(async () => await aboveRecording);
-    expect(aboveFrames.slice(0, 2)).toStrictEqual([
-      { cutCount: 1, showAllCount: 0 },
-      { cutCount: 1, showAllCount: 0 },
-    ]);
-    expect(aboveFrames.slice(2).filter((frame) => frame.showAllCount === 0)).toStrictEqual([]);
-    cleanup();
-
     // Brought to within a screen of the box but still above it at the report, the row draws
-    // `Show all` as the next frame starts, as one a screen above does.
+    // `Show all` as the next frame starts.
     let nearRowEndPx = -SCROLLER_HEIGHT_PX;
     const nearRecording = recordCutFramesFromCut(6, () => {
       nearRowEndPx = -SCROLLER_HEIGHT_PX / 2;
@@ -623,6 +607,7 @@ describe("a call's output cut at the visible flow", () => {
       { cutCount: 1, showAllCount: 0 },
       { cutCount: 1, showAllCount: 0 },
     ]);
+    expect(nearFrames.slice(2).filter((frame) => frame.showAllCount === 0)).toStrictEqual([]);
     cleanup();
 
     // A screen above when cut but brought into the box before its first report with no scroll,

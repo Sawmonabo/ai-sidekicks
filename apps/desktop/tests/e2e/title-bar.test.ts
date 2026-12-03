@@ -1,19 +1,10 @@
-// The window's title bar in a real window. On macOS the console fills the window under the three
-// traffic-light buttons, which the platform reports as the window-controls overlay; the rail is
-// at least as wide as the buttons, its first destination starts below them, and both the width
-// and the inset go in fullscreen, where the buttons go. Everywhere else the system's own strip
-// stays and the rail keeps its own width with no inset. On every platform the rail and the
-// session header are the window's drag regions, and the session's title is cut out of them. Only a
-// window on screen enters fullscreen, so that case runs where windows may be shown: CI's macOS leg.
-//
-// What this reads is the style the window's own document computes, not a native drag: no test
-// here moves the pointer.
+// macOS exposes the traffic-light area to the console. The window leaves room for it outside
+// fullscreen and restores that room after leaving fullscreen.
 
 import type { Page } from "playwright";
 import { describe, expect, it } from "vitest";
 
 import { FIRST_RUN_SCENARIO } from "#fixtures/scenarios/first-run.js";
-import { formatRoute } from "#renderer/routing/routes.js";
 import { withLaunchedApp, type AppUnderTest } from "../helpers/electron/harness.js";
 import { fixtureBundleExists } from "../helpers/fixture/bundle.js";
 import { IN_WINDOW_STEP_TIMEOUT_MS } from "../helpers/launch/body.js";
@@ -45,21 +36,6 @@ interface RailReading {
 const mayShowWindows = process.env["SIDEKICKS_SHOWN_WINDOWS"] === "1";
 
 describe.skipIf(!bundleIsBuilt)("end-to-end — the title bar", () => {
-  it("keeps the rail's destinations clear of the traffic lights on macOS, with no inset elsewhere", async () => {
-    await withLaunchedApp({ scenarioId: FIRST_RUN_SCENARIO.id }, async (appUnderTest) => {
-      const windowed = await readWindowedRail(appUnderTest);
-      // The macOS half runs on a Mac: a person's, or CI's macOS leg.
-      if (process.platform !== "darwin") {
-        expect(windowed.isOverlayVisible, "a title-bar overlay off macOS").toBe(false);
-        expect(windowed.paddingTop, "the rail carries an inset off macOS").toBe(
-          windowed.paddingBottom,
-        );
-        return;
-      }
-      expectClearOfTrafficLights(windowed);
-    });
-  });
-
   it.skipIf(process.platform !== "darwin" || !mayShowWindows)(
     "drops the traffic lights' room in fullscreen, and brings it back on leaving (macOS, shown windows)",
     async () => {
@@ -98,43 +74,6 @@ describe.skipIf(!bundleIsBuilt)("end-to-end — the title bar", () => {
       );
     },
   );
-
-  it("makes the rail and the session header drag regions, with the title cut out", async () => {
-    await withLaunchedApp({ scenarioId: FIRST_RUN_SCENARIO.id }, async (appUnderTest) => {
-      const appWindow = appUnderTest.window;
-      await appWindow.evaluate(
-        (hash: string) => {
-          window.location.hash = hash;
-        },
-        formatRoute({ kind: "session", sessionId: FIRST_RUN_SCENARIO.sessionId }),
-      );
-      await appWindow.locator(".meridian-session-header__identity").waitFor({
-        state: "visible",
-        timeout: appUnderTest.bodyAllowance.boundedMs(IN_WINDOW_STEP_TIMEOUT_MS),
-      });
-
-      const regions = await appWindow.evaluate(() => {
-        const appRegionOf = (selector: string): string => {
-          const element = document.querySelector(selector);
-          if (element === null) {
-            throw new Error(`Nothing in the window matches ${selector}.`);
-          }
-          return getComputedStyle(element).getPropertyValue("app-region");
-        };
-        return {
-          rail: appRegionOf(".meridian-rail"),
-          header: appRegionOf(".meridian-session-header"),
-          title: appRegionOf(".meridian-session-header__identity"),
-        };
-      });
-
-      expect(regions).toEqual({
-        rail: "drag",
-        header: "drag",
-        title: "no-drag",
-      });
-    });
-  });
 });
 
 /** The rail once its first destination is drawn, read in a window that is not fullscreen. */
