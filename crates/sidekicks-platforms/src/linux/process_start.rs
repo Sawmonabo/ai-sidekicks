@@ -12,9 +12,7 @@ use crate::process_start::ProcessStart;
 /// set them, as the parent can see once its own wait on the start returns, or a kernel thread.
 /// Blocks on the reads; fails with the system's error on any other refusal.
 pub fn read_process_start(process_id: u32) -> io::Result<Option<ProcessStart>> {
-    let Some(arguments) =
-        read_entries(process_id, "cmdline")?.filter(|entries| !entries.is_empty())
-    else {
+    let Some(arguments) = read_arguments(process_id)? else {
         return Ok(None);
     };
     let Some(environment) = read_entries(process_id, "environ")? else {
@@ -24,6 +22,11 @@ pub fn read_process_start(process_id: u32) -> io::Result<Option<ProcessStart>> {
         arguments,
         environment,
     }))
+}
+
+/// The process's arguments alone, with the same absence and refusal semantics as its full start.
+pub(crate) fn read_arguments(process_id: u32) -> io::Result<Option<Vec<String>>> {
+    Ok(read_entries(process_id, "cmdline")?.filter(|entries| !entries.is_empty()))
 }
 
 // The zero-ended entries of `/proc/<process_id>/<file>`; `None` when the process ended or another

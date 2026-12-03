@@ -1,6 +1,15 @@
 //! What a process started with: its arguments and its environment, as each platform's module reads
 //! them.
 
+use std::fs::File;
+use std::io::{self, ErrorKind};
+
+#[cfg(unix)]
+use crate::posix::process::inspection::read_process_arguments;
+#[cfg(windows)]
+use crate::windows::process_start::read_process_arguments;
+use crate::{EntryIdentity, PinnedProcess, open_file_identity, read_program_path};
+
 /// The arguments and environment a process started with, as the system shows them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessStart {
@@ -8,4 +17,40 @@ pub struct ProcessStart {
     pub arguments: Vec<String>,
     /// The environment it started with, one `NAME=value` entry each.
     pub environment: Vec<String>,
+}
+
+/// Reads the first two arguments after the program name from a pinned process running one of the
+/// expected files. It reads no arguments of a different image. Returns `None` if the image,
+/// process, or arguments cannot be verified. Other system errors are returned.
+pub fn read_verified_helper_arguments(
+    process: &PinnedProcess,
+    expected_images: &[EntryIdentity],
+) -> io::Result<Option<(EntryIdentity, [Option<String>; 2])>> {
+    let Some(path) = read_program_path(process)? else {
+        return Ok(None);
+    };
+    let executable = match File::open(&path) {
+        Ok(file) => file,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let identity = open_file_identity(&executable)?;
+    if !expected_images.contains(&identity) {
+        return Ok(None);
+    }
+    let Some(arguments) = read_process_arguments(process)? else {
+        return Ok(None);
+    };
+    if read_program_path(process)?.as_ref() != Some(&path) {
+        return Ok(None);
+    }
+    let mut arguments = arguments.into_iter().skip(1);
+    Ok(Some((identity, [arguments.next(), arguments.next()])))
 }
