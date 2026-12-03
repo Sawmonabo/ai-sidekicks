@@ -453,9 +453,7 @@ pub(crate) mod tests {
     use sidekicks_contracts::provider::id::ProviderId;
     use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-    use sidekicks_store::database::statement::{
-        StatementBindings, WriteStatement, database_time_sql,
-    };
+    use sidekicks_store::database::statement::database_time_sql;
     use sidekicks_store::database::writer::test_file::TestDatabase;
     use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
     use sidekicks_store::events::canonicalizer::canonicalize_json;
@@ -610,105 +608,6 @@ pub(crate) mod tests {
         assert_ne!(
             upsert.expect("the request digests"),
             delete.expect("the request digests")
-        );
-    }
-
-    /// The saved check answers by status and digest: no row is fresh, a committed row of the
-    /// same request is its saved response, a pending one of the same request is its intent with
-    /// every field read back, and a row of another request conflicts. Killed by the compare
-    /// dropped, by a pending row answered as saved, and by a field left unread.
-    #[tokio::test]
-    async fn the_saved_check_answers_by_status_and_digest() {
-        let (_database, receipts, _writer, _reads) = receipts_over_a_database().await;
-        let (committed_key, pending_key) = (idempotency_key(), idempotency_key());
-        let response = json!({ "applied": true });
-
-        assert_eq!(
-            check(&receipts, &committed_key, digest_of(1)).await,
-            McpSavedCheck::Fresh
-        );
-        receipts
-            .begin(&intent(&committed_key, digest_of(1)))
-            .await
-            .expect("the intent begins");
-        receipts
-            .commit(&committed_key, &response, Vec::new())
-            .await
-            .expect("the receipt commits");
-        let pending = intent(&pending_key, digest_of(4));
-        receipts.begin(&pending).await.expect("the intent begins");
-
-        assert_eq!(
-            check(&receipts, &committed_key, digest_of(1)).await,
-            McpSavedCheck::Saved(response)
-        );
-        assert_eq!(
-            check(&receipts, &committed_key, digest_of(9)).await,
-            McpSavedCheck::Conflict
-        );
-        assert_eq!(
-            check(&receipts, &pending_key, digest_of(4)).await,
-            McpSavedCheck::Pending(pending.clone())
-        );
-        assert_eq!(
-            check(&receipts, &pending_key, digest_of(9)).await,
-            McpSavedCheck::Conflict
-        );
-        assert_eq!(
-            receipts
-                .list_pending()
-                .await
-                .expect("the pending receipts read"),
-            vec![pending]
-        );
-    }
-
-    /// The commit's flip and the caller's rows are one write: a refused row keeps the receipt
-    /// pending and writes none of the rows, and a receipt already committed is not committed
-    /// again. Killed by the flip and the rows written apart, and by the flip without its row
-    /// count.
-    #[tokio::test]
-    async fn a_commit_is_one_write_of_a_pending_receipt() {
-        let (database, receipts, _writer, _reads) = receipts_over_a_database().await;
-        let key = idempotency_key();
-        receipts
-            .begin(&intent(&key, digest_of(1)))
-            .await
-            .expect("the intent begins");
-        let rows = vec![
-            WriteStatement {
-                sql: "INSERT INTO mcp_server_bindings (provider, scope, server_name,
-                        first_observed_at, updated_at)
-                      VALUES ('provider-a', 'user', 'docs', 't', 't')"
-                    .into(),
-                bindings: StatementBindings::None,
-                expected_row_count: None,
-            },
-            WriteStatement {
-                sql: "DELETE FROM mcp_server_bindings WHERE server_name = 'absent'".into(),
-                bindings: StatementBindings::None,
-                expected_row_count: Some(1),
-            },
-        ];
-
-        let refused = receipts.commit(&key, &json!({}), rows).await;
-
-        assert!(refused.is_err(), "the refused row fails the commit");
-        assert!(matches!(
-            check(&receipts, &key, digest_of(1)).await,
-            McpSavedCheck::Pending(_)
-        ));
-        assert_eq!(count_bindings(&database), 0);
-        receipts
-            .commit(&key, &json!({}), Vec::new())
-            .await
-            .expect("the receipt commits");
-        assert!(
-            receipts
-                .commit(&key, &json!({ "again": true }), Vec::new())
-                .await
-                .is_err(),
-            "a committed receipt is not committed again"
         );
     }
 

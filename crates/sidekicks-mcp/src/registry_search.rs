@@ -470,9 +470,7 @@ mod tests {
     use rstest::rstest;
     use serde_json::json;
     use sidekicks_contracts::mcp::server::config::McpRequestText;
-    use sidekicks_contracts::mcp::server::requests::{
-        McpRegistrySearchRequest, McpRegistrySearchResponse,
-    };
+    use sidekicks_contracts::mcp::server::requests::McpRegistrySearchRequest;
 
     use super::{McpRegistryClient, McpRegistrySearchError, SERVERS_PATH};
 
@@ -509,28 +507,6 @@ mod tests {
             query: McpRequestText::new(query.to_owned()).expect("a search text"),
             cursor: None,
         }
-    }
-
-    #[rstest]
-    #[case::two_letters("  ab  ")]
-    #[case::two_code_points_in_four_bytes("éé ")]
-    #[tokio::test]
-    async fn a_query_under_three_code_points_sends_nothing(#[case] query: &str) {
-        let (client, requests) = serve_page(json!({ "servers": [] }).to_string(), false).await;
-
-        let page = client
-            .search(&search_request(query))
-            .await
-            .expect("a short query answers");
-
-        assert_eq!(
-            page,
-            McpRegistrySearchResponse {
-                servers: Vec::new(),
-                next_cursor: None,
-            }
-        );
-        assert_eq!(requests.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

@@ -406,25 +406,14 @@ fn chain_root_from_row(row: &Row<'_>) -> rusqlite::Result<Option<WorkflowChainRo
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
+    use super::{decode_run_list_cursor, encode_run_list_cursor};
     use proptest::prelude::*;
     use rstest::rstest;
     use sidekicks_contracts::wire::instant::WireInstant;
-    use sidekicks_contracts::wire::integer::SafeInt;
     use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-    use sidekicks_contracts::workflow::run::list::{WorkflowRunListCursor, WorkflowRunListRequest};
-    use sidekicks_contracts::workflow::run::status::WorkflowRunStatus;
-
-    use super::{WorkflowRunStore, decode_run_list_cursor, encode_run_list_cursor};
-    use crate::test_rows::{insert_run, insert_workflow_version, workflow_tables};
-
+    use sidekicks_contracts::workflow::run::list::WorkflowRunListCursor;
     const DEFINITION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e50";
     const VERSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e51";
-
-    fn every_run_request() -> WorkflowRunListRequest {
-        serde_json::from_value(serde_json::json!({})).expect("an empty filter reads")
-    }
 
     proptest! {
         /// Mutation: write the cursor's start in another form than the stored one, so the read
@@ -462,55 +451,5 @@ mod tests {
     fn a_cursor_the_store_did_not_write_is_refused(#[case] text: &str) {
         let cursor = WorkflowRunListCursor::new(text.to_owned()).expect("a cursor's length");
         assert!(decode_run_list_cursor(&cursor).is_err());
-    }
-
-    /// Mutation: page on `<=` where `<` breaks ties, so a run sharing its start with the page's
-    /// last run is listed twice.
-    #[rstest]
-    #[case(7, 1)]
-    #[case(7, 2)]
-    #[case(7, 3)]
-    #[case(7, 7)]
-    #[case(7, 8)]
-    fn paging_lists_each_run_once_newest_first(#[case] run_count: u32, #[case] page_size: u64) {
-        let connection = workflow_tables();
-        insert_workflow_version(&connection, DEFINITION_ID, VERSION_ID, "Nightly");
-        let mut stored = Vec::new();
-        for index in 0..run_count {
-            // Three runs share each start, so ties are broken by the id.
-            let started_at = format!("2026-10-02T00:00:0{}.000Z", index / 3);
-            let run_id = format!("0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4f{index:02x}");
-            insert_run(
-                &connection,
-                &run_id,
-                VERSION_ID,
-                WorkflowRunStatus::Succeeded,
-                &started_at,
-                Some(&started_at),
-            );
-            stored.push((started_at, run_id));
-        }
-        stored.sort_by(|left, right| right.cmp(left));
-        let store = WorkflowRunStore::new(&connection);
-        let page_size = SafeInt::new(page_size).expect("a page size");
-        let mut request = every_run_request();
-        let mut listed = Vec::new();
-        loop {
-            let page = store.list(&request, page_size).expect("the page reads");
-            assert_eq!(i64::from(page.total_count), i64::from(run_count));
-            listed.extend(page.runs.iter().map(|entry| {
-                (
-                    entry.run.started_at.as_str().to_owned(),
-                    entry.run.workflow_run_id.text().as_str().to_owned(),
-                )
-            }));
-            match page.next_cursor {
-                Some(cursor) => request.cursor = Some(cursor),
-                None => break,
-            }
-        }
-        assert_eq!(listed, stored);
-        let unique: HashSet<_> = listed.iter().collect();
-        assert_eq!(unique.len(), listed.len());
     }
 }

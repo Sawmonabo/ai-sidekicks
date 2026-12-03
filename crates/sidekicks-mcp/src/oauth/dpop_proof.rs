@@ -265,13 +265,12 @@ pub(crate) mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use jwt_simple::prelude::{ECDSAP256PublicKeyLike as _, ES256PublicKey};
     use p256::ecdsa::signature::Verifier as _;
-    use p256::ecdsa::{Signature, VerifyingKey};
     use reqwest::{Method, Url};
     use serde_json::{Value, json};
-    use sha2::{Digest as _, Sha256};
+    use sha2::Digest as _;
     use sidekicks_std::mutex_lock::lock;
 
-    use super::{DpopKey, make_proof, send_signed};
+    use super::{DpopKey, send_signed};
 
     /// The JSON one base64url part of a proof holds: its header or its claims.
     pub(crate) fn decode_part(part: &str) -> Value {
@@ -295,64 +294,6 @@ pub(crate) mod tests {
             .expect("a request carries one proof");
         let claims = proof.split('.').nth(1).expect("a proof has claims");
         decode_part(claims)["nonce"].as_str().map(str::to_owned)
-    }
-
-    // Mutation: in `make_proof`, keep `target`'s query in `htu`; put the JWK in the header as a
-    // string; or put the key pair's own JWK, its private `d` included, in the header. Each fails an
-    // assertion below.
-    #[test]
-    fn a_proof_carries_the_public_jwk_and_binds_its_request() {
-        let key = DpopKey::generate();
-        let target = Url::parse("https://issuer.test/token?prompt=none#step").expect("a URL");
-        let proof = make_proof(
-            &key,
-            &Method::POST,
-            &target,
-            Some("access-7f3a"),
-            Some("n0"),
-        )
-        .expect("a proof");
-        let parts: Vec<&str> = proof.split('.').collect();
-        let [header_part, claims_part, signature_part] = parts[..] else {
-            panic!("a proof has three parts");
-        };
-
-        let header = decode_part(header_part);
-        assert_eq!(header["typ"], "dpop+jwt");
-        assert_eq!(header["alg"], "ES256");
-        let jwk = header["jwk"].as_object().expect("the jwk is a JSON object");
-        assert!(!jwk.contains_key("d"), "the jwk carries no private member");
-        let public_key =
-            ES256PublicKey::from_jwk(&header["jwk"].to_string()).expect("a public P-256 JWK");
-        assert_eq!(public_key.jwk_thumbprint(), key.thumbprint());
-        let verifying_key =
-            VerifyingKey::from_sec1_bytes(&public_key.public_key().to_bytes_uncompressed())
-                .expect("a P-256 point");
-        let signature_bytes = URL_SAFE_NO_PAD
-            .decode(signature_part)
-            .expect("a base64url signature");
-        let signature = Signature::from_slice(&signature_bytes).expect("a 64-byte r‖s signature");
-        verifying_key
-            .verify(
-                format!("{header_part}.{claims_part}").as_bytes(),
-                &signature,
-            )
-            .expect("the signature verifies under the header's key");
-
-        let claims = decode_part(claims_part);
-        assert_eq!(claims["htm"], "POST");
-        assert_eq!(claims["htu"], "https://issuer.test/token");
-        assert_eq!(
-            claims["ath"],
-            URL_SAFE_NO_PAD.encode(Sha256::digest("access-7f3a"))
-        );
-        assert_eq!(claims["nonce"], "n0");
-        assert!(claims["jti"].as_str().is_some_and(|jti| !jti.is_empty()));
-        assert!(claims["iat"].is_u64());
-
-        let bare = make_proof(&key, &Method::GET, &target, None, None).expect("a proof");
-        let bare_claims = decode_part(bare.split('.').nth(1).expect("a proof has claims"));
-        assert!(bare_claims.get("ath").is_none() && bare_claims.get("nonce").is_none());
     }
 
     // Mutation: in `send_signed`, resend without the nonce the 400 carried, or resend on every

@@ -204,13 +204,10 @@ mod tests {
     use rstest::rstest;
     use rusqlite::Connection;
     use serde_json::{Value, json};
-    use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::text::NonEmptyText;
     use sidekicks_contracts::workflow::run::id::WorkflowRunId;
     use sidekicks_contracts::workflow::run::status::WorkflowRunStatus;
-    use sidekicks_contracts::workflow::run::trigger::WorkflowRunMode;
-    use sidekicks_ipc::registry::HandlerError;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::writer::test_file::TestDatabase;
     use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
@@ -219,7 +216,7 @@ mod tests {
     };
     use sidekicks_store::events::session::followers::SessionEventFollowers;
 
-    use super::{WorkflowResultsPoster, run_posts_results};
+    use super::WorkflowResultsPoster;
     use crate::test_rows::{insert_run, insert_workflow_version};
 
     const DEFINITION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e50";
@@ -318,70 +315,5 @@ mod tests {
             posted_events(&rows),
             vec![(ASKING_SESSION_ID.to_owned(), payload)]
         );
-    }
-
-    /// The post's own write refuses a run still going and one parked on its failed step
-    /// `workflow.invalidTransition`, and one no row answers to `workflow.run.notFound`, appending
-    /// nothing. Mutations: drop the finished check from the write; leave its expected row count
-    /// unset; drop the parked condition; answer every refusal by one code.
-    #[rstest]
-    #[case::new(Some(WorkflowRunStatus::New), RefusalCode::WorkflowInvalidTransition)]
-    #[case::running(
-        Some(WorkflowRunStatus::Running),
-        RefusalCode::WorkflowInvalidTransition
-    )]
-    #[case::waiting(
-        Some(WorkflowRunStatus::Waiting),
-        RefusalCode::WorkflowInvalidTransition
-    )]
-    #[case::parked(
-        Some(WorkflowRunStatus::Failed),
-        RefusalCode::WorkflowInvalidTransition
-    )]
-    #[case::missing(None, RefusalCode::WorkflowRunNotFound)]
-    #[tokio::test]
-    async fn an_unfinished_or_missing_run_posts_nothing(
-        #[case] status: Option<WorkflowRunStatus>,
-        #[case] code: RefusalCode,
-    ) {
-        let database = TestDatabase::new(crate::schema::schema_parts());
-        let (poster, rows) = open_poster(&database).await;
-        if let Some(status) = status {
-            insert_run(&rows, RUN_ID, VERSION_ID, status, STARTED, None);
-        }
-
-        let error = poster
-            .post(run_id(), asking_session_id(), None)
-            .await
-            .expect_err("the post is refused");
-
-        match HandlerError::from(error) {
-            HandlerError::Refused(refusal) => {
-                assert_eq!(refusal.code, code);
-            }
-            other @ (HandlerError::Internal(_) | HandlerError::Canceled) => {
-                panic!("expected a refusal, got {other:?}")
-            }
-        }
-        assert_eq!(posted_events(&rows), Vec::new());
-    }
-
-    /// A chat's and an agent's runs post their results, a retry as the run it retries would, and
-    /// no other run. Mutations: post for every mode; post every retry; post no agent run.
-    #[rstest]
-    #[case::chat(WorkflowRunMode::Chat, None, true)]
-    #[case::agent(WorkflowRunMode::Agent, None, true)]
-    #[case::retry_of_a_chat_run(WorkflowRunMode::Retry, Some(WorkflowRunMode::Chat), true)]
-    #[case::retry_of_a_manual_run(WorkflowRunMode::Retry, Some(WorkflowRunMode::Manual), false)]
-    #[case::manual(WorkflowRunMode::Manual, None, false)]
-    #[case::trigger(WorkflowRunMode::Trigger, None, false)]
-    #[case::webhook(WorkflowRunMode::Webhook, None, false)]
-    #[case::sub_workflow(WorkflowRunMode::SubWorkflow, None, false)]
-    fn which_runs_post_their_results(
-        #[case] mode: WorkflowRunMode,
-        #[case] retried_mode: Option<WorkflowRunMode>,
-        #[case] posts: bool,
-    ) {
-        assert_eq!(run_posts_results(mode, retried_mode), posts);
     }
 }

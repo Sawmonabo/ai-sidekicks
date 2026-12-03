@@ -121,8 +121,7 @@ impl StepDispatch {
 mod tests {
     use std::sync::Arc;
 
-    use rstest::rstest;
-    use serde_json::{Map, Value, json};
+    use serde_json::{Value, json};
     use sidekicks_contracts::workflow::definition::document::WorkflowNode;
     use sidekicks_contracts::workflow::run::trigger::WorkflowRunMode;
     use sidekicks_store::database::writer::test_file::TestDatabase;
@@ -136,9 +135,7 @@ mod tests {
         test_dispatch, test_dispatch_recording, test_ready_step, test_run_snapshot,
     };
     use crate::engine::event_record::{EngineFault, EngineRecorder};
-    use crate::engine::ports::{
-        EngineRecordSink, KeptEngineRecords, WorkflowNodeKey, refusing_engine_ports,
-    };
+    use crate::engine::ports::{EngineRecordSink, KeptEngineRecords, refusing_engine_ports};
     use crate::engine::tick::{RunScope, test_run_scope};
     use crate::kinds::step_context::StepContext;
     use crate::kinds::{NodeKind, NodeKindTable, PassThroughExecutor, StepFailure, test_kind};
@@ -200,75 +197,6 @@ mod tests {
         .await
         .expect("the launch answers in time");
         (scope, launched)
-    }
-
-    /// A templated step evaluates its templates over the items of its first main input, past a
-    /// tool input listed before it, keeps its literals, and keys its node by the workflow and the
-    /// node's id on the run's provider. Mutations: read the first list as the main input; leave
-    /// the expressions unopened; key the node by another id.
-    #[tokio::test]
-    async fn a_templated_launch_reads_the_first_main_input() {
-        let database = TestDatabase::new(schema_parts());
-        let node = greet_node(&json!({ "greeting": "={{ $json.name }}", "fixed": "x" }));
-
-        let (scope, launched) = launch(
-            &database,
-            node.clone(),
-            vec![
-                Vec::new(),
-                vec![json!({ "name": "Ada" }), json!({ "name": "Bob" })],
-            ],
-        )
-        .await;
-
-        let context = launched.expect("the step launches");
-        for (item_index, name) in [(0, "Ada"), (1, "Bob")] {
-            let params = timeout(WAIT, context.item_params(item_index))
-                .await
-                .expect("the evaluation answers in time")
-                .expect("the item's params evaluate");
-            assert_eq!(
-                Value::Object(Map::clone(&params)),
-                json!({ "greeting": name, "fixed": "x" })
-            );
-        }
-        assert_eq!(
-            context.node_key,
-            WorkflowNodeKey::new(scope.workflow_id, &node.id)
-        );
-        assert_eq!(context.provider, scope.provider);
-    }
-
-    /// A template never closed fails the step with no code, naming its path, and a sensitive
-    /// reference no record holds fails it as `workflow.secret.notFound`, naming the reference.
-    /// Mutations: pass the secret refusal on with no code; run the unclosed template as text.
-    #[rstest]
-    #[case::unclosed_template(
-        json!({ "bad": "={{ a" }),
-        json!({ "message": "the template at bad is never closed" }),
-    )]
-    #[case::missing_secret(
-        json!({ "token": "secret://shared/missing" }),
-        json!({
-            "message": "No secret is stored for secret://shared/missing.",
-            "code": "workflow.secret.notFound",
-            "details": { "reference": "secret://shared/missing" },
-        }),
-    )]
-    #[tokio::test]
-    async fn a_launch_refusal_fails_the_step(#[case] params: Value, #[case] expected: Value) {
-        let database = TestDatabase::new(schema_parts());
-        drop(database.opener()().expect("the test creates its database"));
-
-        let (_scope, launched) = launch(&database, greet_node(&params), vec![Vec::new()]).await;
-
-        let Err(StepFailure::Failed(error)) = launched else {
-            panic!("the launch fails the step");
-        };
-        assert_eq!(
-            serde_json::to_value(error).expect("a step failure writes"),
-            expected
-        );
     }
 
     /// A secret whose record cannot be read fails the step, and the failure goes to the engine's

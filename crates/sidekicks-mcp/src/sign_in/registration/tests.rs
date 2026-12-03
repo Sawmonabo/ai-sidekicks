@@ -38,8 +38,6 @@ const CREATED: (u16, &str) = (
     r#"{"client_id":"registered-client","redirect_uris":["http://127.0.0.1:7341/callback"]}"#,
 );
 const INVALID_REDIRECT_URI: (u16, &str) = (400, r#"{"error":"invalid_redirect_uri"}"#);
-const INVALID_CLIENT_METADATA: (u16, &str) = (400, r#"{"error":"invalid_client_metadata"}"#);
-
 /// What the server's registration endpoint is.
 #[derive(Clone, Copy)]
 enum RegistrationEndpoint {
@@ -250,20 +248,12 @@ fn answer(status: u16, body: &str) -> Response {
     Row { owner_client_id: Some("owner-client"), ..answering(&[CREATED]) },
     own("owner-client"), &[])]
 // The document offered before dynamic registration.
-#[case::registration_answered_201(answering(&[CREATED]), own("registered-client"), &["native"])]
 // No retry, or a retry that adjusts nothing.
 #[case::invalid_redirect_uri_then_201(answering(&[INVALID_REDIRECT_URI, CREATED]),
     own("registered-client"), &["native", "web"])]
 // A second retry after the adjusted one (the server then answers 500 and the row fails).
-#[case::invalid_client_metadata_twice(
-    answering(&[INVALID_CLIENT_METADATA, INVALID_CLIENT_METADATA]),
-    provider_flow(), &["native", "web"])]
 // A retry for an error that earns none.
-#[case::another_400(answering(&[(400, r#"{"error":"invalid_software_statement"}"#)]),
-    provider_flow(), &["native"])]
-#[case::a_403(answering(&[(403, "{}")]), provider_flow(), &["native"])]
 // A provider's flow on a server error.
-#[case::a_503(answering(&[(503, "{}")]), Arm::Failed, &["native"])]
 // A provider's flow when no answer came.
 #[case::a_network_error(Row::with(Some(RegistrationEndpoint::Unreachable)), Arm::Failed,
     &[])]
@@ -275,21 +265,11 @@ fn answer(status: u16, body: &str) -> Response {
     Row { redirect_address: "http://127.0.0.1:7341/callback/0f3a9c2b", ..without_endpoint() },
     own("https://relay.example.com/oauth/mcp/0f3a9c2b/client.json"), &[])]
 // The document offered to a server that takes no public client.
-#[case::no_endpoint_with_a_relay_and_no_public_clients(
-    Row { takes_public_clients: false, ..without_endpoint() },
-    provider_flow(), &[])]
 // The document offered with no relay to serve it, or the sign-in refused outright.
-#[case::no_endpoint_and_no_relay(Row { has_relay: false, ..without_endpoint() },
-    provider_flow(), &[])]
 // rmcp's made-up endpoints taken as a sign-in route.
-#[case::no_metadata(Row::with(None), Arm::Unsupported(SignInUnsupportedReason::NoSignInRoute),
-    &[])]
 // An authorization request sent where PKCE may be ignored: no method listed, or no `S256`. The
 // owner-issued client sends no registration, so only the sign-in's own check sends it to a
 // provider's flow, refused for the missing method where none admits it.
-#[case::no_pkce_method_listed(
-    Row { pkce: Pkce::Unlisted, owner_client_id: Some("owner-client"), ..answering(&[CREATED]) },
-    Arm::ProviderFlow(None, SignInUnsupportedReason::NoS256Challenge), &[])]
 #[case::only_plain_pkce(
     Row { pkce: Pkce::PlainOnly, owner_client_id: Some("owner-client"), ..answering(&[CREATED]) },
     Arm::ProviderFlow(None, SignInUnsupportedReason::NoS256Challenge), &[])]

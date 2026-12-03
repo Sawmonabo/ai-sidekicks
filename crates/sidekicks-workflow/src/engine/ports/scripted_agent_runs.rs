@@ -1,8 +1,8 @@
 //! An agent step runner for a test, whose runs read the gate place, progress, start and outcome
-//! the test sets, and count and can fail each stop and resume.
+//! the test sets, and count each resume.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -26,25 +26,11 @@ struct ScriptedAgentRunControls {
     outcome: watch::Sender<Option<AgentStepOutcome>>,
     /// Woken at each run's `cancel()`; a wake with no waiter is kept for the next.
     canceled: tokio::sync::Notify,
-    /// Woken at each run's `resume()`; a wake with no waiter is kept for the next.
-    resumed: tokio::sync::Notify,
-    /// Whether every run's `cancel()` fails.
-    is_stop_failing: AtomicBool,
     /// How many times a run's `resume()` was called.
     resumes: AtomicUsize,
-    /// Whether every run's `resume()` fails.
-    is_resume_failing: AtomicBool,
-    /// What the test reads at each `resume()` call, where it set a read.
-    resume_read: std::sync::Mutex<Option<ResumeRead>>,
-    /// What each `resume()` call read, in order.
-    read_at_resumes: std::sync::Mutex<Vec<String>>,
 }
 
-/// A read the test makes at the moment a run's `resume()` is called.
-type ResumeRead = Box<dyn Fn() -> String + Send>;
-
-/// An agent step runner for a test: it records each request, holds each creation until the test
-/// releases it when built to, and answers runs that read the controls the test sets.
+/// A test runner that records each request and shares its controls with every agent step.
 pub(crate) struct ScriptedAgentRunner {
     /// What every run it answers reads.
     controls: Arc<ScriptedAgentRunControls>,
@@ -54,16 +40,12 @@ pub(crate) struct ScriptedAgentRunner {
     stored: std::sync::Mutex<Vec<WorkflowStepKey>>,
     /// Woken at each `run`; a wake with no waiter is kept for the next.
     requested: tokio::sync::Notify,
-    /// Whether each creation waits for the test's release.
-    is_holding_creations: bool,
-    /// Lets a held creation go on; a release with no waiter is kept for the next.
-    creation_released: tokio::sync::Notify,
 }
 
 impl ScriptedAgentRunner {
     /// A runner whose runs start at the gate at `admission`: `None` holds, `Some(Admitted)` admits
-    /// at once. Each creation waits for [`Self::release_creation`] when `is_holding_creations`.
-    pub(crate) fn new(admission: Option<StepAdmissionOutcome>, is_holding_creations: bool) -> Self {
+    /// at once.
+    pub(crate) fn new(admission: Option<StepAdmissionOutcome>) -> Self {
         Self {
             controls: Arc::new(ScriptedAgentRunControls {
                 admission: watch::Sender::new(admission),
@@ -71,24 +53,13 @@ impl ScriptedAgentRunner {
                 start: watch::Sender::new(None),
                 outcome: watch::Sender::new(None),
                 canceled: tokio::sync::Notify::new(),
-                resumed: tokio::sync::Notify::new(),
-                is_stop_failing: AtomicBool::new(false),
+
                 resumes: AtomicUsize::new(0),
-                is_resume_failing: AtomicBool::new(false),
-                resume_read: std::sync::Mutex::new(None),
-                read_at_resumes: std::sync::Mutex::new(Vec::new()),
             }),
             requests: std::sync::Mutex::new(Vec::new()),
             stored: std::sync::Mutex::new(Vec::new()),
             requested: tokio::sync::Notify::new(),
-            is_holding_creations,
-            creation_released: tokio::sync::Notify::new(),
         }
-    }
-
-    /// Lets one held creation go on.
-    pub(crate) fn release_creation(&self) {
-        self.creation_released.notify_one();
     }
 
     /// The requests made so far, in order.
@@ -113,31 +84,9 @@ impl ScriptedAgentRunner {
         self.requested.notified().await;
     }
 
-    /// Fails every run's `cancel()` from now on.
-    pub(crate) fn fail_stops(&self) {
-        self.controls.is_stop_failing.store(true, Ordering::SeqCst);
-    }
-
-    /// Fails every run's `resume()` from now on.
-    pub(crate) fn fail_resumes(&self) {
-        self.controls
-            .is_resume_failing
-            .store(true, Ordering::SeqCst);
-    }
-
     /// How many times a run's `resume()` was called.
     pub(crate) fn resumes(&self) -> usize {
         self.controls.resumes.load(Ordering::SeqCst)
-    }
-
-    /// Calls `read` at each run's `resume()`, before the call answers, keeping what it read.
-    pub(crate) fn read_at_resume(&self, read: impl Fn() -> String + Send + 'static) {
-        *sidekicks_std::mutex_lock::lock(&self.controls.resume_read) = Some(Box::new(read));
-    }
-
-    /// What each `resume()` call read, in order.
-    pub(crate) fn read_at_resumes(&self) -> Vec<String> {
-        sidekicks_std::mutex_lock::lock(&self.controls.read_at_resumes).clone()
     }
 
     /// Holds every run at the gate until [`Self::admit`].
@@ -172,11 +121,6 @@ impl ScriptedAgentRunner {
         self.controls.canceled.notified().await;
     }
 
-    /// Returns once a run's `resume()` was called, at once when one was since the last return.
-    pub(crate) async fn wait_for_resume(&self) {
-        self.controls.resumed.notified().await;
-    }
-
     /// A run reading the controls, as each creation answers.
     pub(crate) fn made_run(&self) -> Box<dyn AgentStepRun> {
         Box::new(ScriptedAgentRun {
@@ -193,9 +137,6 @@ impl AgentStepRunner for ScriptedAgentRunner {
         Box::pin(async move {
             sidekicks_std::mutex_lock::lock(&self.requests).push(request);
             self.requested.notify_one();
-            if self.is_holding_creations {
-                self.creation_released.notified().await;
-            }
             Ok(self.made_run())
         })
     }
@@ -245,28 +186,12 @@ impl AgentStepRun for ScriptedAgentRun {
 
     fn cancel(&self) -> BoxFuture<'_, Result<(), PortError>> {
         self.controls.canceled.notify_one();
-        let is_failing = self.controls.is_stop_failing.load(Ordering::SeqCst);
-        Box::pin(async move {
-            if is_failing {
-                return Err("the run's process did not take the stop".into());
-            }
-            Ok(())
-        })
+        Box::pin(async { Ok(()) })
     }
 
-    /// Counts the call, keeps what the test's read answers at it, and clears the outcome, so the
-    /// test ends the resumed run again; the run's place at the gate stays as the test set it.
     fn resume(&self) -> BoxFuture<'_, Result<(), PortError>> {
         self.controls.resumes.fetch_add(1, Ordering::SeqCst);
-        if let Some(read) = &*sidekicks_std::mutex_lock::lock(&self.controls.resume_read) {
-            let value = read();
-            sidekicks_std::mutex_lock::lock(&self.controls.read_at_resumes).push(value);
-        }
-        if self.controls.is_resume_failing.load(Ordering::SeqCst) {
-            return Box::pin(async { Err("the run's provider did not take the turn".into()) });
-        }
         self.controls.outcome.send_replace(None);
-        self.controls.resumed.notify_one();
         Box::pin(async { Ok(()) })
     }
 }

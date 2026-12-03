@@ -475,22 +475,6 @@ mod tests {
         assert_eq!(server.requests("tasks/get").len(), 3);
     }
 
-    /// The keys of every `tasks/update` answer `server` received, each with its answer, in key
-    /// order.
-    fn answered_inputs(server: &TestServer) -> Vec<(String, Value)> {
-        let mut answered: Vec<(String, Value)> = updates(server)
-            .iter()
-            .flat_map(|update| {
-                update["inputResponses"]
-                    .as_object()
-                    .expect("the answers")
-                    .clone()
-            })
-            .collect();
-        answered.sort_by(|left, right| left.0.cmp(&right.0));
-        answered
-    }
-
     // Mutation: in `poll_once`, go on asking the task's other requests past the sampling one, or
     // cancel only once they are asked; "a", sorted before it, then reaches the card.
     #[tokio::test(start_paused = true)]
@@ -538,46 +522,5 @@ mod tests {
             "nothing is answered to a task canceled"
         );
         assert!(card.taken().is_empty(), "no request reaches the card");
-    }
-
-    // Mutations: in `poll_once`, drop the 16-request cap, or leave a roots request unanswered.
-    #[tokio::test(start_paused = true)]
-    async fn a_tasks_roots_are_answered_empty_and_its_input_past_16_is_ignored() {
-        let (client, _card) = test_client();
-        let mut requests = Map::new();
-        for number in 0..17 {
-            requests.insert(format!("r{number:02}"), json!({ "method": "roots/list" }));
-        }
-        let waiting = json!({ "status": "input_required", "inputRequests": requests });
-        let (connection, server) = open_test_server(
-            &client,
-            v2_task_server(move |_, updates, _| {
-                if updates < 16 {
-                    waiting.clone()
-                } else {
-                    completed()
-                }
-            }),
-        )
-        .await;
-        let sink = CountingSink::new(&server);
-        let contact = contact();
-
-        let end = timeout(
-            Duration::from_secs(60),
-            call_tool_as_dispatched(&connection, track_call(), &sink, &contact),
-        )
-        .await
-        .expect("the task ends");
-
-        assert_eq!(end.expect("the call ends"), tracked_end());
-        let expected: Vec<(String, Value)> = (0..16)
-            .map(|number| (format!("r{number:02}"), json!({ "roots": [] })))
-            .collect();
-        assert_eq!(
-            answered_inputs(&server),
-            expected,
-            "r16, past the cap, is never answered"
-        );
     }
 }

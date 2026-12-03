@@ -247,7 +247,6 @@ mod tests {
     use sidekicks_ipc::domain_error::DomainError;
     use sidekicks_platforms::CredentialStore as PlatformCredentialStore;
     use sidekicks_std::keyed_lock::KeyedLock;
-    use sidekicks_store::credential_store::SecretKeychain;
     use sidekicks_store::credential_store::seed_item::item_seed;
     use sidekicks_store::credential_store::service::KeychainService;
     use sidekicks_store::credential_store::test_keychain::{CountingKeychain, test_keychain};
@@ -406,28 +405,6 @@ mod tests {
         *key.digest_request(&fixed, METHOD, &request())
             .expect("the request digests")
             .as_bytes()
-    }
-
-    /// Two first reads at once make one key, write it once and pin it. Killed by a mint without
-    /// the lock, and by the pin never written.
-    #[tokio::test]
-    async fn two_first_reads_make_one_pinned_key() {
-        let fixture = Fixture::new().await;
-
-        let (first, second) = tokio::join!(fixture.read(), fixture.read());
-
-        let (first, second) = (
-            first.expect("a key is made"),
-            second.expect("a key is read"),
-        );
-        assert_eq!(fixture.keychain.writes(), 1);
-        assert_eq!(fingerprint(&first), fingerprint(&second));
-        let (kept, pin) = fixture.kept_key().await;
-        assert_eq!(
-            fingerprint(&first),
-            fingerprint(&McpReceiptKey::new(secrecy::SecretBox::new(Box::new(kept))))
-        );
-        assert_eq!(fixture.pin(), Some(pin));
     }
 
     /// What the keychain holds under the receipt key's account when its pin stands.

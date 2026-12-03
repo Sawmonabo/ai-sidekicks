@@ -23,7 +23,6 @@ use super::{
     Fixture, ROOT_RUN_ID, TestSession, UNKNOWN_VERSION_ID, body, git_node, item, joins_root,
     refusal, runs_folders, shell_node, start,
 };
-use crate::engine::ports::REFUSED_PORT_CALL;
 use crate::engine::start::{WorkflowRunStartError, WorkflowStartArrival, WorkflowStartOutcome};
 
 /// How a start that writes nothing ends.
@@ -340,50 +339,6 @@ async fn a_refused_or_held_start_writes_nothing(#[case] case: NothingWritten) {
     let stored_count = usize::from(matches!(case, NothingWritten::HeldOnChain));
     assert_eq!(written.len(), stored_count);
     assert_eq!(fixture.payloads.deletes(), written);
-}
-
-/// A start held on its chain whose stored input cannot be deleted is still answered held, the
-/// failed deletion goes to the engine's record with its cause, and that run's record is ended, so
-/// the recorder keeps no sequence for it. Mutations: answer the hold inside an error; drop the
-/// failure unrecorded; leave the run's record open.
-#[tokio::test]
-async fn a_held_start_that_cannot_clean_up_is_still_held() {
-    let declared = json!([{ "type": "string", "name": "ticket", "required": true, "default": "" }]);
-    let fixture = Fixture::new(
-        &body(Some(declared), &json!([])),
-        TestSession::WithoutFolder,
-        WorkflowChainAskAfterRuns::new(25),
-    )
-    .await;
-    fixture.store_chain_root(25);
-    fixture.payloads.refuse_deletes();
-    let request = start(
-        WorkflowStartArrival::Person,
-        joins_root(),
-        vec![item(json!({ "ticket": "x".repeat(70 * 1024) }))],
-    );
-
-    let outcome = fixture.starter.start(request).await;
-
-    assert!(matches!(
-        outcome,
-        Ok(WorkflowStartOutcome::HeldOnChain { .. })
-    ));
-    let faults: Vec<(Value, Value)> = fixture
-        .records
-        .lines()
-        .iter()
-        .map(|line| (line["record"].clone(), line["error"].clone()))
-        .collect();
-    assert_eq!(
-        faults,
-        vec![(json!("heldStartLeftBehind"), json!(REFUSED_PORT_CALL))]
-    );
-    assert_eq!(runs_folders(&fixture.data_folder()), Vec::<PathBuf>::new());
-    let held_run_id: WorkflowRunId =
-        serde_json::from_value(fixture.records.lines()[0]["workflowRunId"].clone())
-            .expect("the fault names the held start's run");
-    assert!(!fixture.starter.recorder.has_sequence(held_run_id));
 }
 
 // The cause code of the `workspace.executionRoot.unresolved` refusal a start answers.

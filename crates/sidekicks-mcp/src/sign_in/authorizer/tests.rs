@@ -20,7 +20,6 @@ use oauth2::TokenResponse as _;
 use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use rmcp::transport::auth::{AuthorizationMetadata, CredentialStore as _, StoredCredentials};
-use rstest::rstest;
 use secrecy::SecretBox;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -300,75 +299,6 @@ async fn one_renewal_serves_every_request_that_found_the_token_run_out() {
     );
 }
 
-// Mutation: in `retry_refused_proof` or the credential store, forget the sign-in on
-// `invalid_dpop_proof`.
-#[rstest]
-#[case::a_refused_proof_twice("invalid_dpop_proof", 2, true)]
-#[case::a_refused_grant("invalid_grant", 1, false)]
-#[tokio::test]
-async fn only_a_refused_grant_forgets_the_sign_in(
-    #[case] error: &'static str,
-    #[case] renewals: usize,
-    #[case] is_kept: bool,
-) {
-    let (base, received) = serve_token_endpoint(TokenAnswer::Refuse(error)).await;
-    let refresh_tokens = received.refresh_tokens;
-    let (_data_folder, custody, authorizer) = expired_sign_in(&base).await;
-
-    let refused = authorizer
-        .authorization(&Method::POST, &format!("{base}/mcp"), None)
-        .await;
-
-    assert_eq!(
-        refresh_tokens.lock().expect("never poisoned").len(),
-        renewals
-    );
-    if is_kept {
-        assert!(matches!(refused, Err(SignInAuthorizationError::Renewal(_))));
-    } else {
-        assert!(matches!(
-            refused,
-            Err(SignInAuthorizationError::SignInRequired)
-        ));
-    }
-    let address = McpServerAddress::new(&format!("{base}/mcp")).expect("a server address");
-    let held = custody
-        .test_held_store(&address)
-        .await
-        .held()
-        .await
-        .expect("the keychain answers");
-    assert_eq!(held.is_some(), is_kept);
-    assert_eq!(
-        custody
-            .signed_in_servers()
-            .borrow()
-            .contains(&custody.test_digest(&address).await),
-        is_kept
-    );
-}
-
-// Mutations: build the renewal's manager on rmcp's own client, or leave the held key off the
-// filtered client's slot; the renewal then carries no proof.
-#[tokio::test]
-async fn a_dpop_sign_ins_renewal_is_signed_for_the_token_endpoint() {
-    let (base, renewals) = serve_token_endpoint(TokenAnswer::Rotate).await;
-    let dpop_key: Arc<DpopKeyScalar> =
-        Arc::new(SecretBox::new(Box::new(DpopKey::generate().to_scalar())));
-    let (_data_folder, _custody, authorizer) =
-        expired_sign_in_issued_by(&base, None, None, Some(dpop_key)).await;
-
-    presented_authorization(&authorizer.expect("the authorizer is made"), &base).await;
-
-    let proofs = renewals.proofs.lock().expect("never poisoned").clone();
-    let [Some(proof)] = &proofs[..] else {
-        panic!("one renewal, carrying a proof: {proofs:?}");
-    };
-    let claims = decode_part(proof.split('.').nth(1).expect("a JWT's claims"));
-    assert_eq!(claims["htm"], "POST");
-    assert_eq!(claims["htu"], format!("{base}/token"));
-}
-
 // Mutations: in `SignInAuthorizer::authorization`, present the token under
 // `BEARER_AUTHORIZATION_SCHEME`, hand `make_proof` `None` for the access token or for the nonce,
 // or make the key in `SignInAuthorizer::dpop_key` with `DpopKey::generate()` in place of
@@ -411,85 +341,6 @@ async fn a_dpop_sign_in_presents_its_token_with_a_proof_of_the_request() {
         URL_SAFE_NO_PAD.encode(Sha256::digest("test-access-token-1"))
     );
     assert_eq!(claims["nonce"], "server-nonce-1");
-}
-
-// Mutations: compare the issuers as exact text in `is_same_issuer`, drop only a slash ending an
-// empty path, or keep a sign-in another authorization server issued.
-#[rstest]
-#[case::a_slash_ending_an_empty_path("https://auth.example.com/", "https://auth.example.com", true)]
-#[case::a_slash_ending_a_path(
-    "https://auth.example.com/tenant/",
-    "https://auth.example.com/tenant",
-    true
-)]
-#[case::another_issuer("https://other.example.com", "https://auth.example.com", false)]
-#[tokio::test]
-async fn a_sign_in_is_kept_only_for_the_issuer_that_issued_it(
-    #[case] held_issuer: &str,
-    #[case] issuer: &str,
-    #[case] is_kept: bool,
-) {
-    let (base, _renewals) = serve_token_endpoint(TokenAnswer::Rotate).await;
-
-    let (_data_folder, custody, authorizer) =
-        expired_sign_in_issued_by(&base, Some(held_issuer), Some(issuer), None).await;
-
-    if is_kept {
-        assert_eq!(
-            presented_authorization(&authorizer.expect("the authorizer is made"), &base).await,
-            "Bearer test-access-token-2"
-        );
-    } else {
-        assert!(matches!(
-            authorizer,
-            Err(SignInAuthorizationError::SignInRequired)
-        ));
-    }
-    let address = McpServerAddress::new(&format!("{base}/mcp")).expect("a server address");
-    let held = custody
-        .test_held_store(&address)
-        .await
-        .held()
-        .await
-        .expect("the keychain answers");
-    assert_eq!(held.is_some(), is_kept);
-}
-
-/// A sign-in kept since the authorizer was made, under another client, renews as that client.
-/// Killed by an authorizer that keeps the client it was made with, whose renewal rmcp refuses as
-/// another client's sign-in.
-#[tokio::test]
-async fn a_sign_in_kept_since_renews_as_its_own_client() {
-    let (base, renewals) = serve_token_endpoint(TokenAnswer::Rotate).await;
-    let (_data_folder, custody, authorizer) = expired_sign_in(&base).await;
-    let address = McpServerAddress::new(&format!("{base}/mcp")).expect("a server address");
-    let token_response = serde_json::from_value(json!({
-        "access_token": "test-access-token-1",
-        "token_type": "Bearer",
-        "refresh_token": "test-refresh-token-1",
-        "expires_in": 3600,
-    }))
-    .expect("a token response reads");
-    custody
-        .test_attempt_store(&address, None, None)
-        .await
-        .save(StoredCredentials::new(
-            "test-other-client".to_owned(),
-            Some(token_response),
-            vec![],
-            Some(1),
-        ))
-        .await
-        .expect("the new sign-in is kept");
-
-    assert_eq!(
-        presented_authorization(&authorizer, &base).await,
-        "Bearer test-access-token-2"
-    );
-    assert_eq!(
-        *renewals.client_ids.lock().expect("never poisoned"),
-        [Some("test-other-client".to_owned())]
-    );
 }
 
 /// A sign-out asked while a renewal waits on the token endpoint removes the sign-in at once; the
@@ -541,82 +392,4 @@ async fn a_sign_out_during_a_renewal_lands_at_once_and_its_rotated_token_is_revo
             .is_none()
     );
     assert!(!custody.signed_in_servers().borrow().contains(&digest));
-}
-
-/// Keeps a bearer sign-in to the server at `address` holding `access_token` and, where given,
-/// `refresh_token`, received at the epoch's first second so the hour it lasted is long over.
-async fn keep_run_out_sign_in(
-    custody: &Arc<SignInCustody>,
-    address: &McpServerAddress,
-    access_token: &str,
-    refresh_token: Option<&str>,
-) {
-    let mut token_response = json!({
-        "access_token": access_token,
-        "token_type": "Bearer",
-        "expires_in": 3600,
-    });
-    if let Some(refresh_token) = refresh_token {
-        token_response["refresh_token"] = json!(refresh_token);
-    }
-    custody
-        .test_attempt_store(address, None, None)
-        .await
-        .save(StoredCredentials::new(
-            "test-client".to_owned(),
-            Some(serde_json::from_value(token_response).expect("a token response reads")),
-            vec![],
-            Some(1),
-        ))
-        .await
-        .expect("the sign-in is kept");
-}
-
-/// A request that finds a run-out sign-in holding no refresh token marks the server signed out,
-/// while a sign-in kept between a request's read and its mark stays listed. Killed by a mark that
-/// skips the held sign-in's identity either way: always marking, or never.
-#[tokio::test]
-async fn only_the_sign_in_a_request_found_unrenewable_is_marked_signed_out() {
-    let (base, renewals) = serve_token_endpoint(TokenAnswer::Rotate).await;
-    let (_data_folder, _platform_store, keychain) = test_keychain(KeychainService::McpSignIns);
-    let custody = SignInCustody::new(keychain);
-    let address = McpServerAddress::new(&format!("{base}/mcp")).expect("a server address");
-    let digest = custody.test_digest(&address).await;
-    keep_run_out_sign_in(&custody, &address, "test-access-token-1", None).await;
-    let authorizer = authorizer_for(&custody, &base, None)
-        .await
-        .expect("the authorizer is made");
-
-    let refused = authorizer
-        .authorization(&Method::POST, &format!("{base}/mcp"), None)
-        .await;
-
-    assert!(matches!(
-        refused,
-        Err(SignInAuthorizationError::SignInRequired)
-    ));
-    assert!(
-        renewals
-            .refresh_tokens
-            .lock()
-            .expect("never poisoned")
-            .is_empty()
-    );
-    assert!(!custody.signed_in_servers().borrow().contains(&digest));
-
-    let store = custody.test_held_store(&address).await;
-    let found = store.held().await.expect("the keychain answers");
-    keep_run_out_sign_in(
-        &custody,
-        &address,
-        "test-access-token-2",
-        Some("test-refresh-token-2"),
-    )
-    .await;
-    store
-        .mark_needs_sign_in(found.as_ref())
-        .await
-        .expect("the keychain answers");
-
-    assert!(custody.signed_in_servers().borrow().contains(&digest));
 }

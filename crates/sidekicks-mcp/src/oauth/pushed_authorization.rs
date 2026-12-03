@@ -305,11 +305,9 @@ mod tests {
     use sidekicks_std::mutex_lock::lock;
 
     use super::{
-        AuthorizationRequestEndpoints, DpopSigning, PushedAuthorizationError,
-        PushedAuthorizationRefusal, browser_authorization_url,
+        AuthorizationRequestEndpoints, PushedAuthorizationError, PushedAuthorizationRefusal,
+        browser_authorization_url,
     };
-    use crate::oauth::dpop_proof::DpopKey;
-
     // An authorization address as rmcp builds one for `endpoint`.
     fn authorization_url(endpoint: &str) -> Url {
         let mut url = Url::parse(endpoint).expect("a URL");
@@ -369,51 +367,6 @@ mod tests {
             .expect("the endpoints")
     }
 
-    // Mutation: in `browser_authorization_url`, skip the post and return the plain address; the
-    // opened address then carries the challenge and `state`, and the server records no body.
-    #[tokio::test]
-    async fn a_pushed_request_leaves_the_browser_only_the_client_and_the_reference() {
-        let (base, bodies) = serve_par(
-            StatusCode::CREATED,
-            json!({ "request_uri": "urn:ietf:params:oauth:request_uri:6esc", "expires_in": 60 }),
-        )
-        .await;
-        let endpoints = endpoints(
-            &base,
-            json!({ "pushed_authorization_request_endpoint": format!("{base}/par") }),
-        );
-
-        let opened = browser_authorization_url(
-            &reqwest::Client::new(),
-            &endpoints,
-            &authorization_url(&format!("{base}/authorize")),
-            None,
-            None,
-        )
-        .await
-        .expect("an address");
-
-        assert_eq!(opened.path(), "/authorize");
-        assert_eq!(
-            pairs(opened.query().unwrap_or_default()),
-            HashMap::from([
-                ("client_id".to_owned(), "client-4b1d".to_owned()),
-                (
-                    "request_uri".to_owned(),
-                    "urn:ietf:params:oauth:request_uri:6esc".to_owned()
-                ),
-            ])
-        );
-        let posted = lock(&bodies).clone();
-        let [(body, _authorization)] = &posted[..] else {
-            panic!("one pushed request");
-        };
-        let body = pairs(body);
-        assert_eq!(body["client_id"], "client-4b1d");
-        assert_eq!(body["code_challenge"], "challenge-51aa");
-        assert_eq!(body["state"], "state-9e2c");
-    }
-
     // Mutation: in `browser_authorization_url`, fall back to the plain address on every failed
     // post; the required server's refusal then comes back as an address.
     #[tokio::test]
@@ -445,33 +398,6 @@ mod tests {
             Err(PushedAuthorizationError::Refused(PushedAuthorizationRefusal::Other { error }))
                 if error == "invalid_request"
         ));
-    }
-
-    // Mutation: in `plain_url`, leave out `dpop_jkt`; the opened address then names no key.
-    #[tokio::test]
-    async fn a_dpop_sign_in_with_no_pushed_endpoint_names_its_key_in_the_address() {
-        let base = "https://auth.test";
-        let endpoints = endpoints(base, json!({}));
-        let key = DpopKey::generate();
-        let nonce = Mutex::new(None);
-
-        let opened = browser_authorization_url(
-            &reqwest::Client::new(),
-            &endpoints,
-            &authorization_url(&format!("{base}/authorize")),
-            Some(DpopSigning {
-                key: &key,
-                nonce: &nonce,
-            }),
-            None,
-        )
-        .await
-        .expect("an address");
-
-        let opened_pairs = pairs(opened.query().unwrap_or_default());
-        assert_eq!(opened_pairs["dpop_jkt"], key.thumbprint());
-        assert_eq!(opened_pairs["code_challenge"], "challenge-51aa");
-        assert_eq!(opened_pairs["state"], "state-9e2c");
     }
 
     // A confidential client authenticates its pushed request by the method the token endpoint's

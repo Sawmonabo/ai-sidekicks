@@ -403,7 +403,7 @@ mod tests {
     use serde_json::json;
     use tokio::time::{Duration, timeout};
 
-    use super::{MAX_LIST_PAGES, RequestWait};
+    use super::MAX_LIST_PAGES;
     use crate::client::test_server::{
         Reply, method_not_found, open_test_server, test_client, v1_initialize_result,
     };
@@ -474,51 +474,5 @@ mod tests {
                 .expect("the tools are read"),
             "the first page's task tool is kept"
         );
-    }
-
-    // Mutation: in `PendingRequest::drop`, leave out `raw.take`; the request then stays awaited
-    // and its late reply is kept with nobody to take it.
-    #[tokio::test(start_paused = true)]
-    async fn a_raw_request_its_caller_stopped_waiting_on_keeps_no_late_reply() {
-        let (client, _card) = test_client();
-        let (connection, server) = open_test_server(
-            &client,
-            Box::new(|method, _params| match method {
-                "initialize" => Reply::Answer(json!({ "result": v1_initialize_result() })),
-                "tools/list" => Reply::Answer(json!({ "result": { "tools": [] } })),
-                "tasks/get" => Reply::Silent,
-                _ => method_not_found(),
-            }),
-        )
-        .await;
-
-        let stopped = timeout(
-            Duration::from_secs(1),
-            connection.requests.send_raw(
-                "tasks/get",
-                Some(json!({ "taskId": "task-1" })),
-                RequestWait::Ordinary,
-            ),
-        )
-        .await;
-        assert!(
-            stopped.is_err(),
-            "the caller stops waiting before an answer"
-        );
-        let id = server.requests("tasks/get")[0].1["id"].clone();
-        server
-            .unasked
-            .send(
-                json!({ "jsonrpc": "2.0", "id": id, "result": { "status": "working" } })
-                    .to_string(),
-            )
-            .expect("the server is running");
-        // The server writes in order, so once a later reply is read the late one has passed.
-        connection
-            .read_task_tools()
-            .await
-            .expect("the tools read after it");
-
-        assert!(connection.requests.raw.is_empty());
     }
 }

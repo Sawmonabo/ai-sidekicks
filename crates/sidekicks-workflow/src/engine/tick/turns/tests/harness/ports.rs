@@ -99,11 +99,6 @@ impl RecordingAsks {
         self.is_refusing.store(true, Ordering::SeqCst);
     }
 
-    /// Makes every later read of a question fail, as a question store that cannot be read.
-    pub(in crate::engine::tick::turns) fn refuse_reattaches(&self) {
-        self.is_refusing_reattaches.store(true, Ordering::SeqCst);
-    }
-
     /// Forgets every call taken, so no question asked so far reads as open, as a stop that lost
     /// its open questions leaves them.
     pub(in crate::engine::tick::turns) fn forget_questions(&self) {
@@ -264,17 +259,6 @@ impl RecordingSnapshotPoints {
     /// Opens the gate when `is_open`, ending every capture held at it, or shuts it.
     pub(in crate::engine::tick::turns) fn set_gate(&self, is_open: bool) {
         self.gate.send_modify(|gate| gate.is_open = is_open);
-    }
-
-    /// Ends the capture of pause `pause_number` of the run's execution, held at the shut gate.
-    pub(in crate::engine::tick::turns) fn end_capture(&self, pause_number: u64) {
-        self.gate
-            .send_modify(|gate| gate.ended_pauses.push(pause_number));
-    }
-
-    /// Makes every later capture fail, as a checkout that cannot be recorded.
-    pub(in crate::engine::tick::turns) fn refuse_every_capture(&self) {
-        self.is_refusing.store(true, Ordering::SeqCst);
     }
 }
 

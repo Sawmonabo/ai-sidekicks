@@ -69,11 +69,6 @@ impl KeptPayloads {
             .clone()
     }
 
-    /// Refuses every later delete.
-    pub(crate) fn refuse_deletes(&self) {
-        self.is_refusing_deletes.store(true, Ordering::SeqCst);
-    }
-
     /// Keeps `count` writes in all, those already kept among them, and refuses every one past them.
     pub(crate) fn refuse_writes_past(&self, count: usize) {
         *self.write_limit.lock().expect("the test's payloads lock") = Some(count);

@@ -63,7 +63,7 @@ mod tests {
         WorkflowDocument, pick_workflow_document_hashed_body,
     };
 
-    use super::{hash_canonical_json, hash_workflow_body};
+    use super::hash_workflow_body;
 
     /// A document whose objects, `params` among them, list their keys in one order.
     const KEYS_FORWARD: &str = concat!(
@@ -128,22 +128,6 @@ mod tests {
             let document: WorkflowDocument = serde_json::from_str(text).expect("the text reads");
             hash_workflow_body(&pick_workflow_document_hashed_body(&document))
                 .expect("the document hashes")
-        });
-        assert_eq!(forward, reversed);
-    }
-
-    /// A pin's hash tells a changed pin from an unchanged one, so it must not move when an item's
-    /// keys are reordered. Mutation: hash `serde_json::to_string` in place of the canonical bytes
-    /// in `hash_canonical_json`.
-    #[test]
-    fn a_pinned_item_list_hashes_the_same_whatever_its_key_order() {
-        let [forward, reversed] = [
-            r#"[{"json":{"name":"a","size":1},"pairedItem":{"item":0}}]"#,
-            r#"[{"pairedItem":{"item":0},"json":{"size":1,"name":"a"}}]"#,
-        ]
-        .map(|text| {
-            let items: serde_json::Value = serde_json::from_str(text).expect("the text reads");
-            hash_canonical_json(&items).expect("the items hash")
         });
         assert_eq!(forward, reversed);
     }

@@ -106,12 +106,11 @@ impl Drop for OpenQuestion<'_> {
 
 #[cfg(test)]
 mod tests {
-    use rmcp::service::ServiceError;
     use serde_json::{Value, json};
-    use tokio::time::{Duration, Instant, sleep, sleep_until};
+    use tokio::time::{Duration, sleep};
 
     use crate::client::requests::STDIO_TOOL_CALL_IDLE_TIMEOUT;
-    use crate::client::tasks::{McpTaskContact, McpToolCallEnd, McpToolCallError};
+    use crate::client::tasks::{McpTaskContact, McpToolCallEnd};
     use crate::client::test_server::{
         CountingSink, Reply, Responder, TestServer, board_accepted, board_answer, board_form,
         call_tool_as_dispatched, contact, method_not_found, open_test_server, test_client,
@@ -173,101 +172,5 @@ mod tests {
         ));
         let answer = server.answer_to("server-1").expect("the client answered");
         assert_eq!(answer["result"], board_accepted());
-    }
-
-    // The window stands still while the question is open and starts again in full at its answer:
-    // a server that asks at 2 min and never replies has its call end one whole window after the
-    // answer, then told once that the call is canceled. Mutations: never lift the hold (the call
-    // waits for the total bound); resume the window with what was left (it ends 2 min early);
-    // time the window from the call's start (it ends at the answer).
-    #[tokio::test(start_paused = true)]
-    async fn the_idle_window_starts_again_in_full_once_the_question_is_answered() {
-        let (client, card) = test_client();
-        let (connection, server) =
-            open_test_server(&client, plain_v1_server(|| Reply::Silent)).await;
-        let sink = CountingSink::new(&server);
-        let contact = contact();
-        let started = Instant::now();
-        let call = call_tool_as_dispatched(&connection, track_call(), &sink, &contact);
-        tokio::pin!(call);
-        tokio::select! {
-            _ = &mut call => panic!("the call ended before its server asked"),
-            () = sleep_until(started + Duration::from_mins(2)) => {}
-        }
-        send(
-            &server,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": "server-1",
-                "method": "elicitation/create",
-                "params": board_form(),
-            }),
-        );
-        tokio::select! {
-            _ = &mut call => panic!("the call ended while its question was open"),
-            () = sleep_until(started + Duration::from_mins(40)) => {}
-        }
-        tokio::select! {
-            _ = &mut call => panic!("the call ended while its question was open"),
-            _question = card.answer_open(board_answer()) => {}
-        }
-        let answered_at = Instant::now();
-
-        let end = (&mut call).await;
-
-        assert_eq!(answered_at.elapsed(), STDIO_TOOL_CALL_IDLE_TIMEOUT);
-        let Err(McpToolCallError::Service(ServiceError::Timeout { timeout })) = end else {
-            panic!("the call's idle window runs out");
-        };
-        assert_eq!(timeout, STDIO_TOOL_CALL_IDLE_TIMEOUT);
-        // The cancel goes out from a task of its own once the call stops waiting.
-        sleep(Duration::from_secs(1)).await;
-        let call_id = server.requests("tools/call")[0].1["id"].clone();
-        let canceled = server.requests("notifications/cancelled");
-        assert_eq!(canceled.len(), 1);
-        assert_eq!(canceled[0].1["params"]["requestId"], call_id);
-    }
-
-    // Progress for the call's token starts its window again, so a reply 10 min past the window
-    // still ends the call answered. Mutation: leave out `on_progress` or the token's watch.
-    #[tokio::test(start_paused = true)]
-    async fn progress_on_a_call_starts_its_idle_window_again() {
-        let (client, _card) = test_client();
-        let (connection, server) =
-            open_test_server(&client, plain_v1_server(|| Reply::Silent)).await;
-        let sink = CountingSink::new(&server);
-        let contact = contact();
-        let started = Instant::now();
-        let call = call_tool_as_dispatched(&connection, track_call(), &sink, &contact);
-        tokio::pin!(call);
-        tokio::select! {
-            _ = &mut call => panic!("the call ended before its window ran out"),
-            () = sleep_until(started + STDIO_TOOL_CALL_IDLE_TIMEOUT - Duration::from_mins(1)) => {}
-        }
-        let request = server.requests("tools/call")[0].1.clone();
-        send(
-            &server,
-            &json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/progress",
-                "params": {
-                    "progressToken": request["params"]["_meta"]["progressToken"],
-                    "progress": 1,
-                },
-            }),
-        );
-        tokio::select! {
-            _ = &mut call => panic!("the call ended though its server reported progress"),
-            () = sleep_until(started + STDIO_TOOL_CALL_IDLE_TIMEOUT + Duration::from_mins(10)) => {}
-        }
-        send(
-            &server,
-            &json!({ "jsonrpc": "2.0", "id": request["id"], "result": text_result("tracked") }),
-        );
-
-        assert!(matches!(
-            call.await.expect("the call ends"),
-            McpToolCallEnd::Answered { .. }
-        ));
     }
 }

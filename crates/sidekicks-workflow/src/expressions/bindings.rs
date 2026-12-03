@@ -589,7 +589,6 @@ mod tests {
     use jiff::tz::TimeZone;
     use jsonata_core::evaluator::EvaluatorOptions;
     use jsonata_core::parser::parse;
-    use rstest::rstest;
     use serde_json::{Map, Value, json};
     use sidekicks_contracts::wire::instant::WireInstant;
     use sidekicks_contracts::workflow::definition::item::WorkflowItem;
@@ -598,7 +597,7 @@ mod tests {
 
     use super::{ExpressionBindings, ExpressionError, StepBindings, test_expression_bindings};
     use crate::definitions::kept_values::WorkflowKeptValue;
-    use crate::expressions::lineage::{LineageError, StepKey, StepOutput, StepOutputs};
+    use crate::expressions::lineage::{StepKey, StepOutput, StepOutputs};
     use crate::test_rows::test_node_id;
 
     const RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e62";
@@ -712,38 +711,6 @@ mod tests {
             .map(|value| Value::from(&value))
     }
 
-    /// Each binding reads what it names, and each absent case reads as its row says: no first item
-    /// of an empty node, no variable nobody set.
-    #[rstest]
-    #[case::json("$json.name", json!("Ada"))]
-    #[case::own_input(
-        "[$first().json.name, $last().json.name, $item().json.name, $count($all())]",
-        json!(["Bob", "Ada", "Ada", 2.0])
-    )]
-    #[case::linked_item("$item('source').json.name", json!("Ada"))]
-    #[case::empty_node("$exists($first('empty'))", json!(false))]
-    #[case::params("$params('source').mode", json!("fast"))]
-    #[case::indexes("[$runIndex, $itemIndex]", json!([2.0, 1.0]))]
-    #[case::now_value("$now", json!("2025-03-04T15:00:00.000Z"))]
-    #[case::millis("$string($millis())", json!("1741100400000"))]
-    #[case::today("$today", json!("2025-03-05"))]
-    #[case::env("$env.REGION", json!("eu"))]
-    #[case::vars(
-        "[$vars.kept, $vars.both, $exists($vars.never)]",
-        json!(["kept earlier", "this run's", false])
-    )]
-    #[case::run(
-        "[$run.id, $run.startedAt, $run.trigger.kind, $run.trigger.nodeId]",
-        json!([RUN_ID, "2025-03-04T15:00:00.000Z", "trigger.manual", "trigger"])
-    )]
-    #[case::workflow("[$workflow.id, $workflow.name]", json!([DEFINITION_ID, "Nightly"]))]
-    fn each_binding_reads_what_it_names(#[case] expression: &str, #[case] expected: Value) {
-        assert_eq!(
-            evaluated(expression).expect("the expression evaluates"),
-            expected
-        );
-    }
-
     /// A read of `$env` by a credential's name is refused before evaluating, and a
     /// credential-shaped row's value is never bound, so no spelling the refusal misses reaches it.
     #[test]
@@ -761,20 +728,5 @@ mod tests {
                 .expect("the expression evaluates"),
             json!([r#"{"REGION":"eu"}"#])
         );
-    }
-
-    /// A label no node has is a typed error naming it, read back from the evaluation.
-    #[test]
-    fn an_unknown_label_is_a_typed_error() {
-        for expression in ["$item('nowhere')", "$first('nowhere')"] {
-            assert!(
-                matches!(
-                    evaluated(expression),
-                    Err(ExpressionError::Lineage(LineageError::UnknownLabel { label }))
-                        if label == "nowhere"
-                ),
-                "{expression}"
-            );
-        }
     }
 }

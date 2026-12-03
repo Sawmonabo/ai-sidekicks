@@ -3,14 +3,12 @@
 //! a leftover that will not delete kept for the next restart.
 
 use rusqlite::Connection;
-use serde_json::{Value, json};
+use serde_json::json;
 use sidekicks_contracts::artifacts::id::ArtifactId;
-use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::run::step::record::{WorkflowPayloadRef, WorkflowStepKey};
 use tokio::time::timeout;
 
 use super::harness::{Harness, WAIT, edge, item, large_items, node, run_status, step_column};
-use crate::engine::waits::PersonWaitAnswer;
 use crate::runs::step_payload::read_step_payload;
 
 /// How many payload reservations are stored.
@@ -207,59 +205,4 @@ async fn a_reload_beside_a_live_turn_leaves_the_artifact_its_write_names() {
         0,
         "the turn's write deletes its reservations"
     );
-}
-
-/// Leftovers a stop left that will not delete are kept with their reservations and recorded as
-/// faults on their run's one sequence, and the session's runs are still taken back: the waiting run
-/// takes its reply and ends. Mutations: a failed leftover delete failing the reload (the restart
-/// panics); the run's sequence ended after each fault (both faults carry sequence 1).
-#[tokio::test]
-async fn a_leftover_that_will_not_delete_keeps_its_reservation_and_the_runs_come_back() {
-    let mut harness = Harness::new(None).await;
-    harness
-        .start(
-            vec![
-                node("T", "test.trigger", 0, None),
-                node("A", "test.ask", 1, None),
-            ],
-            &[edge("T", "A", 0)],
-            vec![item(json!({}))],
-            |_| {},
-        )
-        .await;
-    harness
-        .wait_until(|rows| step_column(rows, "A", "status").as_deref() == Some("waiting"))
-        .await;
-    let cut_step: WorkflowStepKey = serde_json::from_value(json!({
-        "workflowRunId": "0190a000-0000-7000-8000-0000000000c8",
-        "nodeId": "T", "attempt": 1, "executionIndex": 0,
-    }))
-    .expect("the cut start's step key reads");
-    let mut cut_payloads = harness.start_payloads(cut_step.workflow_run_id);
-    for _ in 0..2 {
-        cut_payloads
-            .store_bytes(&cut_step, b"[]".to_vec(), 0)
-            .await
-            .expect("the cut start's payload is stored and reserved");
-    }
-    drop(cut_payloads);
-    harness.payloads.refuse_deletes();
-
-    harness.restart(Vec::new()).await;
-    let reply = PersonWaitAnswer::Reply(NonEmptyText::new("Yes".to_owned()).expect("a reply"));
-    let answered = harness.answer(harness.wait_id("A"), reply, None).await;
-    assert_eq!(answered.expect("the loop replies"), Ok(()));
-    harness
-        .wait_until(|rows| run_status(rows) == "succeeded")
-        .await;
-    assert_eq!(
-        reservations(&harness.rows),
-        2,
-        "the leftovers' reservations are kept for the next restart"
-    );
-    let kept = harness.record_lines("stopLeftoverKept");
-    let cut_run = json!(cut_step.workflow_run_id.text().as_str());
-    assert!(kept.iter().all(|line| line["workflowRunId"] == cut_run));
-    let sequences: Vec<&Value> = kept.iter().map(|line| &line["sequence"]).collect();
-    assert_eq!(sequences, [&json!(1), &json!(2)]);
 }

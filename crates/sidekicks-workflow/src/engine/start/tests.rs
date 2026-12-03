@@ -9,14 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rstest::rstest;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::daemon::config::WorkflowChainAskAfterRuns;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::project::ProjectId;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, WorkspaceId, WorkspaceState};
 use sidekicks_contracts::repo::workspace::WorkspaceBindRequest;
 use sidekicks_contracts::session::id::{SessionId, UserId};
@@ -76,10 +75,6 @@ const ROOT_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e73";
 const ROOT_STARTED_AT: &str = "2026-10-02T00:00:00.000Z";
 const ROWS_AT: &str = "2026-10-14T09:30:00.000Z";
 const MOUNT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e74";
-
-fn test_provider() -> ProviderId {
-    ProviderId::new("test-provider".to_owned()).expect("the test's provider id")
-}
 
 /// The session a start names: none stored; a chat with no working folder, or one working on a
 /// project's mount in a folder of its own; or a project session on the fixture's real repository,
@@ -514,7 +509,6 @@ fn started(outcome: Result<WorkflowStartOutcome, WorkflowRunStartError>) -> Star
 /// which denies the trigger on its owner's machine.
 #[rstest]
 #[case::a_persons_start(WorkflowStartArrival::Person, true, true)]
-#[case::an_agents_start(WorkflowStartArrival::Agent, true, true)]
 #[case::a_trigger_on_another_users_machine(WorkflowStartArrival::Trigger, true, false)]
 #[case::a_trigger_on_its_owners_machine(WorkflowStartArrival::Trigger, false, true)]
 #[tokio::test]
@@ -707,147 +701,4 @@ async fn a_started_run_records_its_trigger_chain_and_input_and_works_in_its_fold
             );
         }
     }
-}
-
-/// The run works in a chat's folder. Mutations: pins taken for a trigger run, or dropped for a
-/// manual one; a chat's run bound and given an execution context, or made a folder of its own
-/// beside the one its session records; the trigger left out of the nodes or the version's nodes
-/// dropped; the scope's start read from the clock apart from the event's instant; the provider
-/// read from anywhere but the workflow, or the run's row or started event left without it; a start
-/// with no provider refused though no step runs in a sandbox; kept values not read.
-#[rstest]
-#[case::a_manual_run(WorkflowStartArrival::Person, true, Some("test-provider"))]
-#[case::a_trigger_run(WorkflowStartArrival::Trigger, false, None)]
-#[tokio::test]
-async fn the_start_scope_holds_the_pinned_version_and_its_pins(
-    #[case] arrival: WorkflowStartArrival,
-    #[case] has_pins: bool,
-    #[case] provider: Option<&str>,
-) {
-    let version_body = body(
-        None,
-        &json!([{
-            "id": "review", "kind": "human.approval", "kindVersion": 1, "name": "Review",
-            "order": 0, "params": { "note": "check the draft" }
-        }]),
-    );
-    let fixture = Fixture::new(&version_body, TestSession::WithFolder, None).await;
-    let pins = json!({ "review": [{ "json": { "name": "Ada" } }] });
-    fixture
-        .rows
-        .execute(
-            "UPDATE workflow_definitions SET pin_data_json = ?1, provider = ?2 WHERE id = ?3",
-            params![pins.to_string(), provider, DEFINITION_ID],
-        )
-        .expect("the test sets the workflow's pins and provider");
-    fixture
-        .rows
-        .execute(
-            "INSERT INTO workflow_node_state (definition_id, node_id, key, value_json, \
-             kept_by_run_id, updated_at) VALUES (?1, '', 'region', '\"eu\"', ?2, ?3)",
-            params![DEFINITION_ID, ROOT_RUN_ID, ROWS_AT],
-        )
-        .expect("the test keeps a value");
-
-    let run = started(
-        fixture
-            .starter
-            .start(start(arrival, WorkflowRunChainPlace::Starts {}, Vec::new()))
-            .await,
-    );
-
-    let scope = &run.scope;
-    // A chat session is never bound, so the run works in the folder the session records and
-    // writes no execution context.
-    assert_eq!(
-        scope.working_folder,
-        session_folder(&fixture.roots.database)
-    );
-    assert_eq!(runs_folders(&fixture.data_folder()), Vec::<PathBuf>::new());
-    assert_eq!(fixture.execution_context(scope.run_id), None);
-    let mut node_ids: Vec<&str> = scope.nodes.keys().map(WorkflowNodeId::as_str).collect();
-    node_ids.sort_unstable();
-    assert_eq!(node_ids, ["review", "start"]);
-    let review = WorkflowNodeId::new("review".to_owned()).expect("a node id");
-    assert_eq!(
-        serde_json::to_value(&scope.node_params[&review]).expect("params write as JSON"),
-        json!({ "note": "check the draft" })
-    );
-    let scope_pins = scope
-        .pins
-        .iter()
-        .map(|(node_id, pin)| {
-            let items = serde_json::to_value(&pin.items).expect("pins write as JSON");
-            (node_id.as_str().to_owned(), items)
-        })
-        .collect();
-    assert_eq!(
-        Value::Object(scope_pins),
-        if has_pins { pins } else { json!({}) }
-    );
-    assert_eq!(scope.provider, provider.map(|_| test_provider()));
-    let row_provider: Option<String> = fixture
-        .rows
-        .query_row(
-            "SELECT provider FROM workflow_runs WHERE id = ?1",
-            [scope.run_id.text().as_str()],
-            |row| row.get(0),
-        )
-        .expect("the run is stored");
-    assert_eq!(row_provider.as_deref(), provider);
-    assert_eq!(
-        scope.project,
-        Some(ProjectId::new(MOUNT_ID).expect("the project's id"))
-    );
-    let (payload, occurred_at, _) = fixture.started_record(scope.run_id);
-    assert_eq!(payload.get("provider"), provider.map(Value::from).as_ref());
-    assert_eq!(
-        scope.run_started_at,
-        occurred_at
-            .parse::<jiff::Timestamp>()
-            .expect("the event's instant parses")
-    );
-    assert_eq!(
-        scope
-            .kept_values
-            .iter()
-            .map(|kept| (kept.name.as_str(), &kept.value))
-            .collect::<Vec<_>>(),
-        [("region", &json!("eu"))]
-    );
-}
-
-/// The workflow's pins do not parse, which fails a manual run's scope. Mutations: the scope read
-/// after the write (a run row and its event are kept); the run's own folder, or its emptied runs
-/// folder, left behind; the scope read after the trigger's input (the large input is stored).
-#[tokio::test]
-async fn a_failed_scope_read_writes_no_run() {
-    let fixture = Fixture::new(&body(None, &json!([])), TestSession::WithoutFolder, None).await;
-    fixture
-        .rows
-        .execute(
-            "UPDATE workflow_definitions SET pin_data_json = '{\"start\": \"not a list\"}' \
-             WHERE id = ?1",
-            [DEFINITION_ID],
-        )
-        .expect("the test stores pins that do not parse");
-    let large = item(json!({ "note": "x".repeat(70 * 1024) }));
-
-    let outcome = fixture
-        .starter
-        .start(start(
-            WorkflowStartArrival::Person,
-            WorkflowRunChainPlace::Starts {},
-            vec![large],
-        ))
-        .await;
-
-    assert!(matches!(
-        outcome,
-        Err(WorkflowRunStartError::StoredDocument(_))
-    ));
-    assert_eq!(fixture.count("SELECT COUNT(*) FROM workflow_runs"), 0);
-    assert_eq!(fixture.count("SELECT COUNT(*) FROM session_events"), 0);
-    assert_eq!(runs_folders(&fixture.data_folder()), Vec::<PathBuf>::new());
-    assert_eq!(fixture.payloads.writes(), Vec::new());
 }

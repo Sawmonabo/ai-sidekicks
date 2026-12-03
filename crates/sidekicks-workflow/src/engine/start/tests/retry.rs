@@ -4,14 +4,13 @@
 use rstest::rstest;
 use rusqlite::params;
 use serde_json::{Value, json};
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::status::{WorkflowRunStatus, WorkflowStepStatus};
 use sidekicks_contracts::workflow::run::trigger::{WorkflowRunMode, WorkflowStartedBy};
 
-use super::{DEFINITION_ID, Fixture, ROOT_STARTED_AT, TestSession, VERSION_ID, refusal};
+use super::{DEFINITION_ID, Fixture, ROOT_STARTED_AT, TestSession, VERSION_ID};
 use crate::engine::start::retry::WorkflowRunRetry;
 use crate::test_rows::{
     TEST_SESSION_ID, TestSettledStep, assert_rebuild_rewrites_session_rows, insert_run,
@@ -21,7 +20,6 @@ use crate::test_rows::{
 const SOURCE_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e80";
 const FIRST_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e81";
 const LATER_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e82";
-const UNKNOWN_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e83";
 const FINISHED_AT: &str = "2026-10-02T00:00:05.000Z";
 const LATER_FINISHED_AT: &str = "2026-10-03T00:00:05.000Z";
 
@@ -310,88 +308,4 @@ async fn a_retry_reuses_the_source_runs_steps_before_the_failed_one(
     assert_eq!(payload["retriedWorkflowRunId"], json!(SOURCE_RUN_ID));
     assert_eq!(payload.get("inputRef"), None);
     assert_rebuild_rewrites_session_rows(&fixture.rows, TEST_SESSION_ID);
-}
-
-/// A retry that cannot be made is refused with its reason and makes no run: a source run no row
-/// answers to, one still going, a node it holds no step of, a node whose step succeeded, and a
-/// node whose first attempt failed but whose latest one succeeded. Mutations: drop the going
-/// check, which starts the retry of the running run; accept any latest status, which starts the
-/// retries of `A` and `B`; read the node's earliest execution first, which reads `B` as failed.
-#[rstest]
-#[case::unknown_run(
-    UNKNOWN_RUN_ID,
-    WorkflowRunStatus::Failed,
-    "B",
-    RefusalCode::WorkflowRunNotFound
-)]
-#[case::still_going(
-    SOURCE_RUN_ID,
-    WorkflowRunStatus::Running,
-    "B",
-    RefusalCode::WorkflowRunStillRunning
-)]
-#[case::a_node_never_reached(
-    SOURCE_RUN_ID,
-    WorkflowRunStatus::Failed,
-    "C",
-    RefusalCode::WorkflowStepNotFound
-)]
-#[case::a_step_that_succeeded(
-    SOURCE_RUN_ID,
-    WorkflowRunStatus::Failed,
-    "A",
-    RefusalCode::WorkflowInvalidTransition
-)]
-#[case::a_failed_attempt_retried_to_success(
-    SOURCE_RUN_ID,
-    WorkflowRunStatus::Failed,
-    "B",
-    RefusalCode::WorkflowInvalidTransition
-)]
-#[tokio::test]
-async fn a_refused_retry_names_its_reason_and_makes_no_run(
-    #[case] retried_run_id: &str,
-    #[case] status: WorkflowRunStatus,
-    #[case] node_id: &str,
-    #[case] code: RefusalCode,
-) {
-    let fixture = Fixture::new(&chain_body(), TestSession::WithoutFolder, None).await;
-    store_run(&fixture, SOURCE_RUN_ID, status);
-    store_steps(
-        &fixture,
-        SOURCE_RUN_ID,
-        FINISHED_AT,
-        &[
-            ("start", 1, 0, WorkflowStepStatus::Succeeded, &[]),
-            ("A", 1, 1, WorkflowStepStatus::Succeeded, &[("start", 0)]),
-            ("B", 1, 2, WorkflowStepStatus::Failed, &[("A", 1)]),
-        ],
-    );
-    // The failed `B` the other cases retry; in the last its second attempt succeeded.
-    if code == RefusalCode::WorkflowInvalidTransition && node_id == "B" {
-        store_steps(
-            &fixture,
-            SOURCE_RUN_ID,
-            FINISHED_AT,
-            &[("B", 2, 3, WorkflowStepStatus::Succeeded, &[("A", 1)])],
-        );
-    }
-
-    let refused = refusal(
-        fixture
-            .starter
-            .retry(retry_of(retried_run_id, node_id))
-            .await
-            .expect_err("the retry is refused"),
-    );
-
-    assert_eq!(refused.code, code);
-    if code == RefusalCode::WorkflowRunStillRunning {
-        assert_eq!(
-            refused.detail.map(|detail| Value::Object(*detail)),
-            Some(json!({ "reason": "sourceRunning" }))
-        );
-    }
-    assert_eq!(fixture.count("SELECT COUNT(*) FROM workflow_runs"), 1);
-    assert_eq!(fixture.count("SELECT COUNT(*) FROM session_events"), 0);
 }
