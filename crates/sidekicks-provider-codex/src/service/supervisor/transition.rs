@@ -156,12 +156,12 @@ impl Supervision {
         (SupervisorState::Starting { launch, recovery }, actions)
     }
 
-    // The process ended on its own at `at`, or the daemon ended it for its silence: a restart
-    // after the crash window's wait, or the crash loop that leaves it down, reported with
-    // `start_failure` where the crash was a restart that failed; a silent end also counts toward
-    // the half hour's limit. A replaced service is never restarted and its record goes. With no
-    // `at`, a lasting service a former daemon started whose end the daemon could not read, it
-    // starts again at once and no crash is counted, since a crash loop names its end.
+    // The process ended on its own at `at`, or the daemon ended it for its silence: a restart after
+    // the crash window's wait, or the crash loop that leaves it down, reported with `start_failure`
+    // where the crash was a restart that failed; a silent end also counts toward the half hour's
+    // limit. A replaced service is never restarted and its record goes; a read's transient one
+    // stops. With no `at`, a lasting service a former daemon started whose end the daemon could not
+    // read starts again at once, uncounted, since a crash loop names its end.
     fn crash(
         &mut self,
         at: Option<SystemTime>,
@@ -169,6 +169,10 @@ impl Supervision {
         silent_for: Option<Duration>,
         mut actions: Vec<SupervisorAction>,
     ) -> (SupervisorState, Vec<SupervisorAction>) {
+        if self.kind == CodexServiceKind::Transient {
+            actions.push(SupervisorAction::Publish(CodexServiceAvailability::Stopped));
+            return (SupervisorState::Stopped, actions);
+        }
         actions.push(match silent_for {
             Some(silent_for) => SupervisorAction::ReportSilentEnd { silent_for },
             None => SupervisorAction::ReportProcessExited,
@@ -654,6 +658,8 @@ impl Supervision {
                     LastingServiceEnd::Stop,
                     Vec::new(),
                 ),
+                // A read's transient service serves only its read: none follows it.
+                CodexServiceKind::Transient => (state, Vec::new()),
                 CodexServiceKind::Terminal => (state, vec![Action::BeginPlannedRestart]),
                 CodexServiceKind::Joined => self.redial(
                     launch,
@@ -718,14 +724,6 @@ impl Supervision {
                     is_unwaited_process_gone,
                 },
             ) if failed == dial => match (self.kind, is_unwaited_process_gone) {
-                (CodexServiceKind::Account | CodexServiceKind::Terminal, true) => self.crash(
-                    None,
-                    None,
-                    None,
-                    vec![Action::Disconnect {
-                        is_process_gone: true,
-                    }],
-                ),
                 // Nothing answers where Codex's own service was: the folder is free to start the
                 // daemon's own, and that service's end is the conversations' crash.
                 (CodexServiceKind::Joined, _) if !is_listening => self.start(
@@ -742,9 +740,24 @@ impl Supervision {
                     silence,
                     vec![Action::ReportUnanswered],
                 ),
-                (CodexServiceKind::Account | CodexServiceKind::Terminal, _) => {
-                    self.redial(launch, attempt.saturating_add(1), silence, Vec::new())
-                }
+                // The daemon's own process is gone: its end is a crash.
+                (
+                    CodexServiceKind::Account
+                    | CodexServiceKind::Transient
+                    | CodexServiceKind::Terminal,
+                    is_process_gone @ true,
+                ) => self.crash(
+                    None,
+                    None,
+                    None,
+                    vec![Action::Disconnect { is_process_gone }],
+                ),
+                (
+                    CodexServiceKind::Account
+                    | CodexServiceKind::Transient
+                    | CodexServiceKind::Terminal,
+                    false,
+                ) => self.redial(launch, attempt.saturating_add(1), silence, Vec::new()),
             },
             (State::Reconnecting { launch, .. }, Event::ProcessExited { launch: ended, at })
                 if ended == launch =>

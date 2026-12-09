@@ -3,8 +3,10 @@
 //! the launch of a lasting service kept in its record. A service on an account home or the
 //! switching home is a lasting service started or joined as `account` says, with the daemon's
 //! relay to its executor added before it answers; the capability read's, and a read's transient
-//! one on the person's own Codex folder, are the daemon's own children, dialed once they listen,
-//! with no relay; the terminal service on that folder starts as `terminal` says.
+//! one on an account's home or the person's own Codex folder, are the daemon's own children,
+//! dialed once they listen, with no record and no relay, an API-key account's transient one
+//! handed its key as the lasting one is; the terminal service on the person's own folder starts as
+//! `terminal` says.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,6 +15,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::create_private_folder;
 use sidekicks_provider::driver::ReportedVersionReading;
 use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
@@ -75,7 +78,7 @@ const LOADED_THREADS_PAGE_BOUND: usize = 20;
 
 /// A service process the daemon started or re-pinned.
 pub(crate) enum CodexServiceProcess {
-    /// The daemon's own child, the capability read's service.
+    /// The daemon's own child: the capability read's service, or a read's transient one.
     Managed(ManagedCodexService),
     /// A lasting service, on the person's own Codex folder or an account home, with the file its
     /// record is kept in.
@@ -187,22 +190,25 @@ pub(super) async fn start_codex_service(
             cause: Some(Box::new(error)),
         })?;
     service.set_native_command(None);
-    let started = match service.home().kind {
-        CodexHomeKind::Account(_) | CodexHomeKind::ApiKeyAccount(_) | CodexHomeKind::Switching => {
-            start_relayed_service(&service, launch, &cancel, &executable).await
-        }
-        CodexHomeKind::CapabilityRead
-        | CodexHomeKind::McpSignIn
-        | CodexHomeKind::TokenStatusRead => {
-            start_own_child_service(&service, launch, &cancel, &executable).await
-        }
-        // A read's transient service on the folder is the daemon's own child, as the capability
-        // read's is.
-        CodexHomeKind::PersonalFolder if service.kind() == CodexServiceKind::Account => {
-            start_own_child_service(&service, launch, &cancel, &executable).await
-        }
-        CodexHomeKind::PersonalFolder => {
-            start_terminal_service(&service, launch, &cancel, &executable, start_lock).await
+    // A read's transient service is the daemon's own child on any home, as the capability read's
+    // is.
+    let started = if service.kind() == CodexServiceKind::Transient {
+        start_own_child_service(&service, launch, &cancel, &executable).await
+    } else {
+        match service.home().kind {
+            CodexHomeKind::Account(_)
+            | CodexHomeKind::ApiKeyAccount(_)
+            | CodexHomeKind::Switching => {
+                start_relayed_service(&service, launch, &cancel, &executable).await
+            }
+            CodexHomeKind::CapabilityRead
+            | CodexHomeKind::McpSignIn
+            | CodexHomeKind::TokenStatusRead => {
+                start_own_child_service(&service, launch, &cancel, &executable).await
+            }
+            CodexHomeKind::PersonalFolder => {
+                start_terminal_service(&service, launch, &cancel, &executable, start_lock).await
+            }
         }
     }?;
     if started.process.is_none() {
@@ -266,12 +272,7 @@ async fn start_relayed_service(
                     .await
             }
             CodexHomeKind::ApiKeyAccount(provider_account_id) => {
-                let api_key = read_codex_api_key(
-                    &service.dependencies().provider_accounts,
-                    provider_account_id,
-                )
-                .await?;
-                log_in_with_api_key(&started.connection, api_key).await
+                hand_api_key(service, &started.connection, provider_account_id).await
             }
             CodexHomeKind::Account(_)
             | CodexHomeKind::PersonalFolder
@@ -289,6 +290,21 @@ async fn start_relayed_service(
             earlier_record_file: started.earlier_record_file,
         }),
     }
+}
+
+// Hands an API-key account's service, on `connection`, the key sealed for `provider_account_id`,
+// which it keeps in memory alone. Fails as the key's read or the sign-in fails.
+async fn hand_api_key(
+    service: &CodexService,
+    connection: &CodexAppServerConnection,
+    provider_account_id: &ProviderAccountId,
+) -> Result<(), CodexError> {
+    let api_key = read_codex_api_key(
+        &service.dependencies().provider_accounts,
+        provider_account_id,
+    )
+    .await?;
+    log_in_with_api_key(connection, api_key).await
 }
 
 /// The relay of `service`, reading its conversations' sessions and telling the service's events
@@ -318,9 +334,9 @@ pub(crate) fn compose_exec_relay(service: &Arc<CodexService>) -> Arc<CodexExecRe
     )
 }
 
-// A service that is the daemon's own child, the capability read's or a read's transient one on
-// the person's own Codex folder: launched with the shared switches and the service's own, dialed
-// once it listens.
+// A service that is the daemon's own child, the capability read's or a read's transient one:
+// launched with the shared switches and the service's own, dialed once it listens, and on an
+// API-key account's home handed the account's key before it answers.
 async fn start_own_child_service(
     service: &Arc<CodexService>,
     launch: u64,
@@ -357,12 +373,15 @@ async fn start_own_child_service(
         let (connection, reply) = opened?;
         let version = read_service_version(&reply, executable)?;
         let physical_socket = read_physical_socket(service.socket_path()).await?;
+        if let CodexHomeKind::ApiKeyAccount(provider_account_id) = &service.home().kind {
+            hand_api_key(service, &connection, provider_account_id).await?;
+        }
         Ok::<_, CodexError>((connection, version, physical_socket))
     }
     .await;
     match started {
         Ok((connection, version, physical_socket)) => Ok(StartedService {
-            kind: CodexServiceKind::Account,
+            kind: service.kind(),
             process,
             connection,
             version,
@@ -436,7 +455,7 @@ pub(super) async fn join_former_service(
                 start_failed("The daemon's hook commands could not be composed.", error)
             })?,
         ),
-        CodexServiceKind::Account | CodexServiceKind::Joined => None,
+        CodexServiceKind::Account | CodexServiceKind::Transient | CodexServiceKind::Joined => None,
     };
     let joined = async {
         let (connection, reply) = connect(

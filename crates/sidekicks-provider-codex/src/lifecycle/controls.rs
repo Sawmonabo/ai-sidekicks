@@ -53,6 +53,7 @@ use crate::mcp::read_codex_mcp_servers;
 use crate::mcp::requirements::CodexRequirementsSources;
 use crate::model_windows::join_codex_model_windows;
 use crate::pricing::CODEX_REVIEWER_MODELS;
+use crate::service::home::CodexServiceKind;
 use crate::service::registry::CodexHomeResolver;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
@@ -248,10 +249,13 @@ impl CodexDriver {
 
     /// The models of the account the params name, else of Codex's current account, each with its
     /// windows from the catalog dump; once they are read, the reviewer's models are marked in use
-    /// on the price list. A catalog read that asks for a restart starts a second service beside it
-    /// on the build the program resolves to now and reads once more there. Refused
-    /// `provider.account.notRegistered` or `provider.account.current.notSet` with no account named
-    /// and none to run on; fails as the service's start or the catalog read fails.
+    /// on the price list. With a session named they are read on the account's lasting service,
+    /// started where it is not; with none, on the service the registry's read on an account's home
+    /// takes, so a read alone leaves no Codex process running. A catalog read on a lasting service
+    /// that asks for a restart starts a second service beside it on the build the program
+    /// resolves to now and reads once more there. Refused `provider.account.notRegistered` or
+    /// `provider.account.current.notSet` with no account named and none to run on; fails as the
+    /// service's start or the catalog read fails.
     pub(crate) async fn list_models(
         &self,
         params: ListModelsParams,
@@ -260,25 +264,41 @@ impl CodexDriver {
             Some(provider_account_id) => provider_account_id,
             None => read_current_account(&self.provider_accounts, DESCRIPTOR.provider_id()).await?,
         };
-        let mut service = self.registry.service_for(&provider_account_id).await?;
-        let models = match read_service_models(&service).await {
-            Err(DriverError::Internal(error))
-                if error
-                    .downcast_ref::<CodexError>()
-                    .is_some_and(CodexError::asks_for_restart) =>
-            {
-                self.parts()?
-                    .recovery
-                    .restart_and_wait(&service, CodexServiceRestart::Beside(None))
-                    .await?;
-                // The home's service is now the one started beside the first.
-                service = self.registry.service_for(&provider_account_id).await?;
-                read_service_models(&service).await?
+        let account = &provider_account_id;
+        // The catalog and its windows, everything the list reads on the service.
+        let read = |mut service: Arc<CodexService>| async move {
+            let models = match read_service_models(&service).await {
+                // A transient service runs the build the program resolves to now.
+                Err(DriverError::Internal(error))
+                    if service.kind() != CodexServiceKind::Transient
+                        && error
+                            .downcast_ref::<CodexError>()
+                            .is_some_and(CodexError::asks_for_restart) =>
+                {
+                    self.parts()?
+                        .recovery
+                        .restart_and_wait(&service, CodexServiceRestart::Beside(None))
+                        .await?;
+                    // The home's service is now the one started beside the first.
+                    service = self.registry.service_for(account).await?;
+                    read_service_models(&service).await?
+                }
+                read => read?,
+            };
+            let windows = self.model_windows.refresh(&service).await;
+            Ok::<_, DriverError>((models, windows))
+        };
+        let (models, windows) = match params.session_id {
+            Some(_) => Box::pin(read(self.registry.service_for(account).await?)).await?,
+            None => {
+                Box::pin(
+                    self.registry
+                        .read_on_account_home(account, |service| Box::pin(read(service))),
+                )
+                .await?
             }
-            read => read?,
         };
         self.pricing.mark_in_use(&CODEX_REVIEWER_MODELS).await;
-        let windows = self.model_windows.refresh(&service).await;
         Ok(join_codex_model_windows(models, &windows))
     }
 

@@ -15,8 +15,9 @@ use sidekicks_std::retry::jitter::draw_jitter_sample;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::service::home::CodexHomeKind;
 use crate::service::registry::CodexServiceRegistry;
-use crate::service::registry::personal_folder::PERSONAL_FOLDER_HOLDS;
+use crate::service::registry::transient::TRANSIENT_HOLDS;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::reconnect::reconnect_wait;
 use crate::terminal_session::exchanges::{CodexTerminalTurnEnd, read_settled_turn_end};
@@ -176,16 +177,16 @@ impl CodexServiceRegistry {
     // each wait its turn's reading, and retires the service holding the folder until it has
     // stopped. A folder terminal reach no longer names starts no service, its turns unreachable.
     async fn read_stored_turns(self: Arc<Self>, folder: PathBuf) {
-        let hold = PERSONAL_FOLDER_HOLDS.acquire(folder).await;
+        let hold = TRANSIENT_HOLDS.acquire(folder).await;
         let folder = hold.key().clone();
         let is_reached = folder == self.homes.terminal_reach_home().codex_home;
         let mut service = None;
         let mut connection = None;
         if is_reached {
-            let started = match self.transient_service(&hold) {
+            let started = match self.transient_service(hold, CodexHomeKind::PersonalFolder) {
                 Ok(made) => {
-                    let started = self.start_transient(&made).await;
-                    let made_connection = started.and_then(|()| made.connection());
+                    let started = self.start_transient(made.service()).await;
+                    let made_connection = started.and_then(|()| made.service().connection());
                     service = Some(made);
                     made_connection
                 }
@@ -215,9 +216,8 @@ impl CodexServiceRegistry {
                 outcome,
             }));
         }
-        if let Some(service) = service {
-            self.retire_transient(service, hold);
-        }
+        // Retires the service, which holds the folder until it has stopped.
+        drop(service);
     }
 
     // Starts the read that lists `folder`'s turns: its place among the folder's reads, the report

@@ -2,7 +2,8 @@
 //! agent's providers publish, and the provider sessions typed in a terminal that a provider's
 //! shared service holds, with each one's provider words. A call that names a session is refused by
 //! the session first, then the agent it names, then the binding, and only then by a driver; the
-//! terminal sessions' list names none and is refused by none but a driver.
+//! model list that names none reads each provider once, on its default account, and the terminal
+//! sessions' list names none and is refused by none but a driver.
 
 use std::sync::Arc;
 
@@ -11,17 +12,16 @@ use futures::future::{join_all, try_join_all};
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::declaration::ProviderDeclarationText;
-use sidekicks_contracts::provider::driver::capabilities::{ProviderModel, find_provider_model_row};
+use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBinding, ProviderCommandListResponse,
 };
 use sidekicks_contracts::provider::driver::methods::{
-    ProviderAccountReadFailure, ProviderCommandList, ProviderCommandListRequest, ProviderModeList,
-    ProviderModeListResponse, ProviderModeReport, ProviderModelList, ProviderModelListResponse,
-    ProviderModelReport, ProviderModelsFailed, ProviderModelsListed, ProviderModesFailed,
-    ProviderModesListed, ProviderReadFailure,
+    ProviderCommandList, ProviderCommandListRequest, ProviderModeList, ProviderModeListResponse,
+    ProviderModeReport, ProviderModelList, ProviderModelListResponse, ProviderModelReport,
+    ProviderModelsFailed, ProviderModelsListed, ProviderModesFailed, ProviderModesListed,
+    ProviderReadFailure,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::{
@@ -36,7 +36,6 @@ use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
-use sidekicks_provider::account::registry::{ProviderAccountRegistry, RegisteredAccount};
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -72,8 +71,6 @@ pub(crate) struct DriverMethodSources {
     pub(crate) read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
     /// The held price list, on which every model a provider lists is marked in use.
     pub(crate) price_list: Arc<PortRegistration<Arc<HeldPriceList>>>,
-    /// The registered accounts, whose models a read with no session lists.
-    pub(crate) accounts: Arc<ProviderAccountRegistry>,
 }
 
 /// Why a driver method's read of a session did not answer: a refusal the caller reads by its code,
@@ -91,17 +88,13 @@ pub(crate) enum DriverMethodReadError {
     Pool(#[from] DatabaseReadError),
 }
 
-// One provider's read of its catalog: the provider, the rule that prices its requests, what the
-// read answered, and each account whose failed read a listed catalog leaves out.
+// One provider's read of its catalog: the provider, the rule that prices its requests, and what
+// the read answered.
 struct CatalogRead {
     provider: ProviderId,
     pricer: Option<Arc<dyn RequestPricer>>,
-    read: ModelsRead,
-    unread_accounts: Vec<(ProviderAccountId, DriverError)>,
+    read: Result<Vec<ProviderModel>, DriverError>,
 }
-
-// What one read of a provider's models answered.
-type ModelsRead = Result<Vec<ProviderModel>, DriverError>;
 
 /// Registers `provider.model.list`, `provider.mode.list`, `provider.command.list` and
 /// `provider.terminalSession.list` over `sources`. Fails the start when one is already registered.
@@ -158,22 +151,18 @@ impl DriverMethodSources {
     }
 }
 
-// Each installed provider's catalog: with a session, its own provider first, read against its
-// bound account; with none, every provider in the table's order, read against each of its
-// accounts. A provider whose bare command name no search found is not installed and is left out,
-// and one whose read failed, a typed command path with nothing runnable at it among them, carries
-// its failure; a listed one with no session names each account it could not read. Every model
-// listed is marked in use on the held price list, so its prices are read from then on, and one
-// whose row the held copy carries but prices at no rate for a speed the listing offers is fetched
-// for at once.
+// Each installed provider's catalog, read once per provider and kept nowhere: with a session, its
+// own provider first, read against its bound account; with none, every provider in the table's
+// order, read against its default account. A provider whose bare command name no search found is
+// not installed and is left out, and one whose read failed, a typed command path with nothing
+// runnable at it or no default account among them, carries its failure. Every model listed is
+// marked in use on the held price list, so its prices are read from then on, and one whose row the
+// held copy carries but prices at no rate for a speed the listing offers is fetched for at once.
 async fn list_models(
     sources: &DriverMethodSources,
     session_id: Option<SessionId>,
 ) -> Result<ProviderModelListResponse, HandlerError> {
-    let reads = match session_id {
-        Some(session_id) => read_session_catalogs(sources, session_id).await?,
-        None => read_account_catalogs(sources).await?,
-    };
+    let reads = read_catalogs(sources, session_id).await?;
     if let Some(price_list) = sources.price_list.port() {
         let listed = || {
             (reads.iter())
@@ -196,23 +185,13 @@ async fn list_models(
     let providers = reads
         .into_iter()
         .filter_map(|catalog| {
-            let unread_accounts = catalog.unread_accounts;
             provider_outcome(
                 catalog.provider,
                 catalog.read,
                 |provider_name, models| {
-                    let unread_accounts = (unread_accounts.into_iter())
-                        .map(
-                            |(provider_account_id, failure)| ProviderAccountReadFailure {
-                                provider_account_id,
-                                failure: read_failure(&provider_name, failure),
-                            },
-                        )
-                        .collect();
                     ProviderModelReport::Listed(ProviderModelsListed {
                         provider_name,
                         models,
-                        unread_accounts: BoundedVec::new(unread_accounts),
                         failure: None,
                     })
                 },
@@ -390,16 +369,22 @@ impl From<DriverMethodReadError> for HandlerError {
     }
 }
 
-// The catalogs a session's model control reads: the session's own provider first, read against
-// the session and its bound account, every other one against its default account.
-async fn read_session_catalogs(
+// The catalogs a model list reads: with a session, its own provider first, read against the session
+// and its bound account, and every other one against its default account; with none, every
+// provider in the table's order against its default account, which its driver resolves.
+async fn read_catalogs(
     sources: &DriverMethodSources,
-    session_id: SessionId,
+    session_id: Option<SessionId>,
 ) -> Result<Vec<CatalogRead>, HandlerError> {
-    let drivers = read_drivers_own_first(sources, session_id).await?;
+    let drivers = match session_id {
+        Some(session_id) => read_drivers_own_first(sources, session_id).await?,
+        None => (sources.providers.drivers())
+            .map(|(provider, driver)| (provider, driver, None))
+            .collect(),
+    };
     let reads = drivers.into_iter().map(|(provider, driver, own_lead)| {
         let read = driver.list_models(ListModelsParams {
-            session_id: own_lead.is_some().then_some(session_id),
+            session_id: session_id.filter(|_| own_lead.is_some()),
             provider_account_id: own_lead.and_then(|lead| lead.binding.provider_account_id),
         });
         let pricer = driver.request_pricer();
@@ -408,110 +393,10 @@ async fn read_session_catalogs(
                 provider: provider.clone(),
                 pricer,
                 read: read.await,
-                unread_accounts: Vec::new(),
             }
         }
     });
     Ok(join_all(reads).await)
-}
-
-// The catalogs no session asks for: every provider in the table's order, read against each of its
-// registered accounts at once, its default account first, the reads merged into one catalog; a
-// provider with no account is read once against none, which its driver refuses for want of one.
-// Fails as the accounts' read fails.
-async fn read_account_catalogs(
-    sources: &DriverMethodSources,
-) -> Result<Vec<CatalogRead>, HandlerError> {
-    let mut accounts = sources.accounts.list(None).await?;
-    // Stable, so the rest keep their oldest-first order.
-    accounts.sort_by_key(|account| !account.is_default);
-    let reads = sources.providers.drivers().map(|(provider, driver)| {
-        let provider_accounts: Vec<&RegisteredAccount> = (accounts.iter())
-            .filter(|account| account.provider == *provider)
-            .collect();
-        let read_on = move |provider_account_id| {
-            driver.list_models(ListModelsParams {
-                session_id: None,
-                provider_account_id,
-            })
-        };
-        let account_reads = provider_accounts.into_iter().map(move |account| {
-            let read = read_on(Some(account.account_id.clone()));
-            let (account_id, is_default) = (account.account_id.clone(), account.is_default);
-            async move { (account_id, is_default, read.await) }
-        });
-        let pricer = driver.request_pricer();
-        async move {
-            let account_reads = join_all(account_reads).await;
-            let (read, unread_accounts) = if account_reads.is_empty() {
-                (read_on(None).await, Vec::new())
-            } else {
-                merge_account_catalogs(provider, account_reads)
-            };
-            CatalogRead {
-                provider: provider.clone(),
-                pricer,
-                read,
-                unread_accounts,
-            }
-        }
-    });
-    Ok(join_all(reads).await)
-}
-
-// One provider's catalog over its accounts' reads, the default account's first: each row once, by
-// its id and window, where the first read to list it put it, and marked only where the default
-// account's read marks it, so at most one row is marked and none where that read failed or the
-// provider has no default account. It fails only when no read listed, with the first read's
-// failure; every failure it leaves out is logged and, beside a listed catalog, returned with its
-// account.
-fn merge_account_catalogs(
-    provider: &ProviderId,
-    reads: Vec<(ProviderAccountId, bool, ModelsRead)>,
-) -> (ModelsRead, Vec<(ProviderAccountId, DriverError)>) {
-    let mut catalog: Option<Vec<ProviderModel>> = None;
-    let mut failures = Vec::new();
-    for (account_id, is_default, read) in reads {
-        match read {
-            Ok(models) => {
-                let catalog = catalog.get_or_insert_with(Vec::new);
-                for mut model in models {
-                    model.is_default &= is_default;
-                    if find_provider_model_row(catalog, model.id.as_str(), model.larger_window)
-                        .is_none()
-                    {
-                        catalog.push(model);
-                    }
-                }
-            }
-            Err(failure) => failures.push((account_id, failure)),
-        }
-    }
-    let mut failures = failures.into_iter();
-    let catalog = match catalog {
-        Some(catalog) => Ok(catalog),
-        None => Err(failures
-            .next()
-            .map(|(_, failure)| failure)
-            .expect("a provider read against no listing account has a failure")),
-    };
-    let left_out: Vec<_> = failures
-        .inspect(|(_, failure)| log_unlisted_account(provider, failure))
-        .collect();
-    match catalog {
-        Ok(catalog) => (Ok(catalog), left_out),
-        Err(failure) => (Err(failure), Vec::new()),
-    }
-}
-
-// Logs one account's failed read the merged catalog leaves out, which another account's listed
-// models or the first account's failure stands for.
-fn log_unlisted_account(provider: &ProviderId, failure: &DriverError) {
-    tracing::warn!(
-        provider = provider.as_str(),
-        error = failure as &(dyn std::error::Error + 'static),
-        "one account's models could not be read"
-    );
 }
 
 // Every registered driver, the session's own provider first and the rest in the table's order,

@@ -15,13 +15,12 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_provider::account::registry::open_test_registry;
 use sidekicks_provider::driver::capabilities::{
     DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
 };
 use sidekicks_provider::driver::contract::params_and_results::{ListModelsParams, ListModesParams};
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
-use sidekicks_provider::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_descriptor_of};
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::registry_of_first_providers;
 use sidekicks_session::run::engine::test_fixture::insert_run;
 use sidekicks_session::run::live_bindings::LIVE_RUN_BINDINGS_STATEMENT_CAPACITY;
@@ -29,7 +28,6 @@ use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
-use tempfile::TempDir;
 
 use super::{
     DRIVER_METHODS_STATEMENT_CAPACITY, DriverMethodSources, list_models, list_modes,
@@ -40,12 +38,11 @@ use crate::daemon::schema::schema_parts;
 /// The instant the tests' events carry.
 const AT: &str = "2026-10-19T12:00:00.000Z";
 
-/// A session the daemon holds, the drivers' registry, and the accounts' with their homes' folder.
+/// A session the daemon holds and the sources the driver methods read through.
 struct Fixture {
     database: TestDatabase,
     sources: DriverMethodSources,
     session_id: SessionId,
-    _data_folder: TempDir,
 }
 
 #[tokio::test]
@@ -80,7 +77,7 @@ async fn only_the_sessions_own_provider_reads_its_account_and_model() {
             driver
         })
         .collect();
-    let fixture = fixture(drivers).await;
+    let fixture = fixture(drivers);
     let account = ProviderAccountId::new("account-1".to_owned()).expect("an account id");
     fixture
         .database
@@ -173,7 +170,7 @@ async fn every_binding_is_admitted_before_any_command_list_is_read() {
     first.expect_list_provider_commands().times(0);
     let mut second = MockProviderDriver::new();
     second.expect_list_provider_commands().times(0);
-    let fixture = fixture(vec![first, second]).await;
+    let fixture = fixture(vec![first, second]);
     let agent_id = AgentId::new(&mint_uuid_v7().to_string()).expect("a minted UUID is an agent id");
     for index in 0..2 {
         live_run_of_agent(&fixture, &agent_id, index);
@@ -209,17 +206,11 @@ async fn every_binding_is_admitted_before_any_command_list_is_read() {
     assert_eq!(refusal.code, RefusalCode::ProviderCapabilityUnsupported);
 }
 
-async fn fixture(drivers: Vec<MockProviderDriver>) -> Fixture {
+fn fixture(drivers: Vec<MockProviderDriver>) -> Fixture {
     let database = TestDatabase::new(schema_parts());
-    let data_folder = tempfile::tempdir().expect("the test makes a data folder");
-    let (accounts, _writer) = open_test_registry(
-        &database,
-        data_folder.path(),
-        Arc::new(stand_in_descriptor_of),
-    )
-    .await;
+    let schema = database.opener()().expect("the test creates its database");
     let session_id = test_session_id();
-    insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
+    insert_session_row(&schema, session_id.text().as_str(), None, None);
     let drivers = drivers
         .into_iter()
         .map(|mut driver| {
@@ -235,13 +226,11 @@ async fn fixture(drivers: Vec<MockProviderDriver>) -> Fixture {
         providers: Arc::new(registry_of_first_providers(drivers)),
         read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
         price_list: Arc::new(PortRegistration::new("price list")),
-        accounts: Arc::new(accounts),
     };
     Fixture {
         database,
         sources,
         session_id,
-        _data_folder: data_folder,
     }
 }
 

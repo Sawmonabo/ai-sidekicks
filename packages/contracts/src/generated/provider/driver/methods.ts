@@ -5,7 +5,6 @@
 
 import type { AgentId } from "../../agent/definition.js";
 import type { SessionId } from "../../session/id.js";
-import type { ProviderAccountId } from "../account/record.js";
 import type { ProviderId } from "../id.js";
 import type { ProviderMode, ProviderModel } from "./capabilities.js";
 import type { ProviderCommandListResponse } from "./commands.js";
@@ -34,10 +33,9 @@ export const PROVIDER_TIMEOUT_CODE = "provider.timeout" as const;
 /**
  * One installed provider's outcome in the `provider.model.list` reply: its models, or the failure
  * its catalog's read answered, so one provider's outage never hides another's models. With no
- * session named, the models are every model any of its registered accounts lists, each row once,
- * the default account's first, at most one row marked and that one the default account's mark;
- * the listed outcome names each account it could not read, and the failure, carried only when no
- * account's read listed, is the default account's where it has one.
+ * session named, the provider is read once, on its default account, and the outcome is that
+ * read's: its models with that account's own mark, or its failure, a provider with no account or
+ * no default account among them.
  */
 export type ProviderModelReport =
   | {
@@ -50,13 +48,6 @@ export type ProviderModelReport =
        * the provider hides is never listed.
        */
       models: ProviderModel[];
-      /**
-       * With no session named, each of the provider's accounts whose models could not be read,
-       * with why; absent where every account was read.
-       *
-       * @minItems 1
-       */
-      unreadAccounts?: [ProviderAccountReadFailure, ...ProviderAccountReadFailure[]];
       /**
        * Only a failed read carries a failure.
        */
@@ -112,8 +103,8 @@ export type ProviderModeReport =
 
 /**
  * The request of `provider.model.list`: the session whose model control reads the catalog, or
- * none for every installed provider's models across its accounts, as a page with no session reads
- * them.
+ * none for each installed provider's models read once on its default account, as a page with no
+ * session reads them; no account is named.
  */
 export interface ProviderModelListRequest {
   /**
@@ -145,20 +136,8 @@ export interface ProviderReadFailure {
   providerFailureDetail?: string;
 }
 /**
- * One account whose models a read with no session could not read, and why.
- */
-export interface ProviderAccountReadFailure {
-  /**
-   * The account.
-   */
-  providerAccountId: ProviderAccountId;
-  /**
-   * Why its read failed.
-   */
-  failure: ProviderReadFailure;
-}
-/**
- * A provider whose catalog was read: its models.
+ * A provider whose catalog was read: its models, with no session named those its default
+ * account's read listed.
  */
 export interface ProviderModelsListed {
   /**
@@ -170,13 +149,6 @@ export interface ProviderModelsListed {
    * the provider hides is never listed.
    */
   models: ProviderModel[];
-  /**
-   * With no session named, each of the provider's accounts whose models could not be read,
-   * with why; absent where every account was read.
-   *
-   * @minItems 1
-   */
-  unreadAccounts?: [ProviderAccountReadFailure, ...ProviderAccountReadFailure[]];
   /**
    * Only a failed read carries a failure.
    */

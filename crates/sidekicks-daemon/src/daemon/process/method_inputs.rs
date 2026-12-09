@@ -656,7 +656,6 @@ pub(crate) async fn register_method_inputs(
         providers: Arc::clone(&registry),
         read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
         price_list: Arc::clone(&providers.ports.price_list),
-        accounts: Arc::clone(&accounts.methods.accounts),
     });
     // The messages waiting for a paused run, which a run's and a child's continue deliver.
     let continued: Arc<dyn ContinuedMessages> = Arc::new(session.queue.delivery());

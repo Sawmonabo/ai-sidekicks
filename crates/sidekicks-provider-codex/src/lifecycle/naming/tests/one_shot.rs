@@ -145,8 +145,9 @@ impl StandIn {
 }
 
 // A service on a home of `home_kind` whose program is `program`, with its folders under `folder`,
-// up on a connection the test scripts. A home of the person's own folder carries no store switch,
-// so a stand-in reads the server list by its first argument.
+// up on a connection the test scripts: on the person's own folder a read's transient one, else
+// the account's own. A home of the person's own folder carries no store switch, so a stand-in
+// reads the server list by its first argument.
 fn service_running(
     folder: &Path,
     program: PathBuf,
@@ -162,6 +163,11 @@ fn service_running(
         Arc::new(UnrecordedChildren),
     );
     let socket = folder.join("codex.sock");
+    let kind = if home_kind == CodexHomeKind::PersonalFolder {
+        CodexServiceKind::Transient
+    } else {
+        CodexServiceKind::Account
+    };
     script_codex_service(
         CodexServiceHome {
             codex_home: folder.join("home"),
@@ -171,7 +177,7 @@ fn service_running(
             path: socket.clone(),
             home_socket: socket,
         },
-        CodexServiceKind::Account,
+        kind,
         dependencies,
     )
 }

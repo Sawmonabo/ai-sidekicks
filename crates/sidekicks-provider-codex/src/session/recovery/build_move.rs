@@ -240,7 +240,10 @@ impl CodexServiceRecovery {
                 self.replace_terminal_service_once_free(service, change);
                 Ok(())
             }
-            (CodexServiceKind::Terminal, CodexServiceRestart::Beside(_)) => Ok(()),
+            // A terminal service down is left as it is; a read's transient service holds no
+            // conversation and ends with its read.
+            (CodexServiceKind::Terminal, CodexServiceRestart::Beside(_))
+            | (CodexServiceKind::Transient, _) => Ok(()),
             (
                 CodexServiceKind::Account | CodexServiceKind::Terminal,
                 CodexServiceRestart::InPlace,
@@ -379,6 +382,8 @@ impl CodexServiceRecovery {
             CodexServiceKind::Account | CodexServiceKind::Joined => {
                 service.restart_planned().await?;
             }
+            // A read's transient service is never restarted.
+            CodexServiceKind::Transient => {}
         }
         self.dependencies.release.forget_service(service.id());
         for (claim, inbound) in held {

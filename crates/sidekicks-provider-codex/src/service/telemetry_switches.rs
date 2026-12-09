@@ -82,12 +82,15 @@ pub(crate) struct CodexLaunchTelemetry {
 /// The switches a launch of `service` carries for its kind of home: the daemon's export, under a
 /// tag the driver's export register takes the launch under and the launch's own token minted for
 /// it, where the daemon's sessions run and `target` is registered; every exporter off on a read
-/// service and before `target` is registered; and none on the person's own folder's terminal
-/// service. Fails when the token cannot be minted.
+/// service, a read's transient one on any home among them, and before `target` is registered;
+/// and none on the person's own folder's terminal service. Fails when the token cannot be minted.
 pub(crate) fn compose_telemetry_switches(
     service: &Arc<CodexService>,
     target: Option<&TelemetryTarget>,
 ) -> Result<TelemetrySwitches, getrandom::Error> {
+    if service.kind() == CodexServiceKind::Transient {
+        return Ok(exporters_off());
+    }
     match &service.home().kind {
         CodexHomeKind::Account(_) | CodexHomeKind::ApiKeyAccount(_) | CodexHomeKind::Switching => {
             target.map_or_else(
@@ -98,11 +101,7 @@ pub(crate) fn compose_telemetry_switches(
         CodexHomeKind::CapabilityRead
         | CodexHomeKind::McpSignIn
         | CodexHomeKind::TokenStatusRead => Ok(exporters_off()),
-        CodexHomeKind::PersonalFolder => Ok(match service.kind() {
-            // A read's transient service on the folder.
-            CodexServiceKind::Account => exporters_off(),
-            CodexServiceKind::Terminal | CodexServiceKind::Joined => TelemetrySwitches::default(),
-        }),
+        CodexHomeKind::PersonalFolder => Ok(TelemetrySwitches::default()),
     }
 }
 

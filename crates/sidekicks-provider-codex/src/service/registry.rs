@@ -7,8 +7,9 @@
 //! service, which takes a socket of its own beside it under a name no daemon start reuses, the
 //! terminal home's socket then pointed at it. The capability read and each MCP sign-in run one
 //! short-lived service of their own on a folder of the daemon's own, which the registry never
-//! holds, and a read on the person's own folder with no fitting service there runs one on a
-//! socket of its own beside it.
+//! holds, and a read no session names, on an account's home with no lasting service to run on or
+//! on the person's own folder with no fitting service there, runs a transient one on a socket of
+//! its own beside the home's, which the registry holds only until it has stopped.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -47,8 +48,10 @@ use crate::service::supervisor::{CodexService, CodexServiceDependencies, CodexSe
 use crate::service::telemetry_switches::compose_command_telemetry_switches;
 use crate::session::errors::CodexError;
 
+mod account_home_read;
 pub(crate) mod personal_folder;
 pub(crate) mod terminal_sessions;
+mod transient;
 
 /// The folder under a Codex home that holds its control sockets.
 const CODEX_CONTROL_SOCKET_FOLDER: &str = "app-server-control";
@@ -99,8 +102,8 @@ struct RegisteredServices {
     // Services that left their home and are ending, so a shutdown meanwhile stops them too: those a
     // planned restart took over from until they are retired, and the one the switch-off stops.
     replaced: Vec<Arc<CodexService>>,
-    // Services started for one read on the person's own Codex folder, held until stopped so a
-    // shutdown meanwhile stops them too.
+    // Services started for one read no session names, on an account's home or the person's own
+    // Codex folder, held until stopped so a shutdown meanwhile stops them too.
     transient: Vec<Arc<CodexService>>,
     // Whether the daemon's stop has begun, after which a retire leaves each service to it and no
     // transient service is made.
@@ -341,8 +344,9 @@ impl CodexServiceRegistry {
     }
 
     /// Takes the service on `provider_account_id`'s own home off it and stops it on the driver's
-    /// tracked tasks, for an account that was removed, so nothing runs on its home afterward.
-    /// Answers the stop's task; `None` where no service of the driver is on that home.
+    /// tracked tasks, for an account that was removed, so nothing runs on its home afterward, with
+    /// every read's transient service there, whose read fails. Answers the stops' task; `None`
+    /// where no service of the driver is on that home.
     pub(crate) fn stop_account_service(
         &self,
         provider_account_id: &ProviderAccountId,
@@ -361,14 +365,19 @@ impl CodexServiceRegistry {
                 | CodexHomeKind::McpSignIn
                 | CodexHomeKind::TokenStatusRead => false,
             })
-            .map(|(codex_home, _)| codex_home.clone())?;
-        let service = self.leave_home(&codex_home)?;
+            .map(|(codex_home, _)| codex_home.clone());
+        let lasting = codex_home.and_then(|codex_home| self.leave_home(&codex_home));
+        let transients = self.account_transients(provider_account_id);
+        if lasting.is_none() && transients.is_empty() {
+            return None;
+        }
         let services = Arc::clone(&self.services);
-        Some(
-            self.dependencies
-                .tasks
-                .spawn(async move { retire_service(&services, &service).await }),
-        )
+        Some(self.dependencies.tasks.spawn(async move {
+            if let Some(service) = &lasting {
+                retire_service(&services, service).await;
+            }
+            join_all(transients.iter().map(|transient| transient.stop())).await;
+        }))
     }
 
     // Takes the service off `codex_home`, kept among the replaced while it ends.
@@ -440,15 +449,16 @@ impl CodexServiceRegistry {
         })
     }
 
-    /// Whether no service holds `codex_home`: none of the driver's is on it, no service a record
-    /// of the home keeps still runs, a former daemon's second service on a socket of its own among
-    /// them, and nothing listens on the home's control socket, a service of the person's own among
-    /// them; a read or a connect that tells nothing either way reads as held. The records are read
-    /// as [`read_running_kept_services`] reads them. Blocking: called on a blocking thread of the
-    /// daemon's runtime.
+    /// Whether no service holds `codex_home`: none of the driver's is on it, a read's transient
+    /// one among them, no service a record of the home keeps still runs, a former daemon's second
+    /// service on a socket of its own among them, and nothing listens on the home's control
+    /// socket, a service of the person's own among them; a read or a connect that tells nothing
+    /// either way reads as held. The records are read as [`read_running_kept_services`] reads
+    /// them. Blocking: called on a blocking thread of the daemon's runtime.
     pub(crate) fn is_home_quiet(&self, codex_home: &Path) -> bool {
         let runtime = Handle::current();
         self.service_on(codex_home).is_none()
+            && !self.has_transient_on(codex_home)
             && runtime
                 .block_on(read_running_kept_services(
                     &self.dependencies.data_folder,
@@ -766,7 +776,8 @@ fn own_service_kind(kind: &CodexHomeKind) -> CodexServiceKind {
     }
 }
 
-// Whether `home` is the person's own folder, which only the terminal service runs on.
+// Whether `home` is the person's own folder, the one terminal reach names: the folder's own
+// service runs there, and a read's transient one beside it.
 fn is_terminal_reach_home(home: &CodexServiceHome) -> bool {
     home.kind == CodexHomeKind::PersonalFolder
 }

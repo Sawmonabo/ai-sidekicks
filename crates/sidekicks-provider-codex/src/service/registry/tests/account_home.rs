@@ -1,7 +1,7 @@
 //! An account's home and its lasting service: the home's kind as the account signs in, the store
 //! its sign-in is kept in, a restart that keeps the service, a restart in the middle of a build
-//! move that joins the second service, a record that does not read as one, and an API-key
-//! account's key handed at each start.
+//! move that joins the second service, a record that does not read as one, an API-key account's
+//! key handed at each start, and a read no session names, which leaves no service running.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,15 +21,18 @@ use sidekicks_provider::runtime_binding::test_store::{
 use sidekicks_std::port_registration::PortRegistration;
 
 use super::stand_in::{
-    account_home, another_daemon, cut_short_planned_restart, is_running, per_home_services,
-    recorded_requests, services_on, this_daemon, wait_for_end_and_record_removal,
+    CRASH_WAIT, account_home, another_daemon, cut_short_planned_restart, is_running,
+    per_home_services, recorded_requests, services_on, this_daemon,
+    wait_for_end_and_record_removal, wait_until_gone,
 };
 use crate::DESCRIPTOR;
-use crate::service::home::CodexHomeKind;
+use crate::service::home::{CodexHomeKind, CodexServiceKind};
+use crate::service::registry::transient::TRANSIENT_HOLDS;
 use crate::service::supervisor::test_service::{
     CONVERSATION_WRITERS_NAME, HANG_UP_GRACE_NAME, RESUMED_TURN_NAME, WRITER_LET_GO_NAME,
 };
 use crate::service::switching::test_sign_in::AccountHomes;
+use crate::session::errors::CodexError;
 use crate::session::test_fixture::TestCodexSession;
 
 /// The conversation of a session the build move had not moved when the daemon restarted.
@@ -242,4 +245,84 @@ async fn an_api_key_accounts_service_is_handed_its_key_at_each_start() {
     assert_eq!(handed[1]["params"], login);
     assert_eq!(handed[3]["params"], login);
     assert!(!codex_home.join("auth.json").exists());
+}
+
+// Fails when a read no session names on an account whose lasting service is not serving starts
+// that lasting service, which then runs on with nothing of the read's keeping it, or leaves the
+// service it ran on running or held once the read settled; and when the same read on an account
+// whose lasting service serves runs on another service or stops that one.
+#[rstest]
+#[case::with_no_service_serving(false)]
+#[case::with_the_lasting_service_serving(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_with_no_session_leaves_no_service_but_the_lasting_one_serving(
+    #[case] is_lasting_serving: bool,
+) {
+    if !CAN_BIND_A_SOCKET_LISTENER {
+        return;
+    }
+    let services = per_home_services(CodexHomeKind::Account(test_provider_account_id()));
+    let codex_home = services.home.codex_home.clone();
+    let daemon = this_daemon(&services);
+    let lasting = if is_lasting_serving {
+        let lasting = daemon
+            .service_for(&test_provider_account_id())
+            .await
+            .expect("the home resolves");
+        lasting
+            .ensure_started(services.dependencies.startup_timeout)
+            .await
+            .expect("the lasting service starts");
+        Some(lasting)
+    } else {
+        None
+    };
+
+    let (read_on, process_id) = daemon
+        .read_on_account_home(&test_provider_account_id(), |service| async move {
+            let process_id = service.process_id();
+            Ok::<_, CodexError>((service, process_id))
+        })
+        .await
+        .expect("the read runs");
+    // The home's hold is let go only once the read's own service has stopped.
+    let retired =
+        tokio::time::timeout(CRASH_WAIT, TRANSIENT_HOLDS.acquire(codex_home.clone())).await;
+    let process_id = process_id.expect("the read ran on a process");
+    let is_process_gone = if is_lasting_serving {
+        !is_running(process_id)
+    } else {
+        wait_until_gone(process_id).await
+    };
+    let is_home_held =
+        daemon.service_on(&codex_home).is_some() || daemon.has_transient_on(&codex_home);
+    let is_lasting_left_serving = lasting.as_ref().is_some_and(|lasting| lasting.is_serving());
+    let launches = services.launch_count();
+    daemon
+        .shutdown(DaemonStopIntent::Stop, daemon_stop_deadline())
+        .await;
+
+    assert!(
+        retired.is_ok(),
+        "the read's hold on the home was never let go"
+    );
+    assert_eq!(
+        launches, 1,
+        "the read started a service beside the one it ran on"
+    );
+    if let Some(lasting) = &lasting {
+        assert!(
+            Arc::ptr_eq(&read_on, lasting),
+            "the read ran on another service"
+        );
+        assert!(
+            is_lasting_left_serving,
+            "the read stopped the lasting service"
+        );
+        assert!(!is_process_gone, "the lasting service's process ended");
+    } else {
+        assert_eq!(read_on.kind(), CodexServiceKind::Transient);
+        assert!(is_process_gone, "the read's own service runs on");
+        assert!(!is_home_held, "a service is still held on the home");
+    }
 }
