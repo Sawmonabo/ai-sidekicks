@@ -2,6 +2,14 @@
 //! its own and checked by the registry's SHA-512 before it is unpacked, and the fork of a Claude
 //! Code conversation its `forkSession` makes under bun.
 
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the undo's fork before Claude Code's last compaction runs it"
+    )
+)]
+
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::File;
@@ -208,6 +216,10 @@ struct ReleaseDist {
 impl ClaudeAgentSdk {
     /// The SDK's files under `tools_folder`, fetched from the npm registry over `https` alone, or
     /// the failure to build their client.
+    #[expect(
+        dead_code,
+        reason = "the undo's fork before Claude Code's last compaction runs it"
+    )]
     pub(crate) fn for_registry(tools_folder: &Path) -> ClaudeAgentSdkClient {
         let client = outbound_client_builder(IDLE_CONNECTIONS_PER_HOST)
             .https_only(true)
@@ -234,6 +246,10 @@ impl ClaudeAgentSdk {
     /// Starts the fetch for `claude_code_version` unless one is live or one was refused, and
     /// answers once it is started, without waiting on it; a refusal stands for the daemon's run,
     /// so each session start does not fetch the record again for the same refusal.
+    #[expect(
+        dead_code,
+        reason = "the undo's fork before Claude Code's last compaction runs it"
+    )]
     pub(crate) async fn start_fetch(&self, claude_code_version: &Version) {
         drop(
             self.fetch_for(claude_code_version, SettledRefusal::Kept)
@@ -244,13 +260,6 @@ impl ClaudeAgentSdk {
     /// The SDK's file for `claude_code_version`, from a live fetch, a new one, or the folder
     /// already holding it; a passing failure is tried again until it ends, so the caller bounds
     /// the wait. Fails with the fetch's refusal, or with `Ended` when its task ended unanswered.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the undo's fork before Claude Code's last compaction runs it"
-        )
-    )]
     pub(crate) async fn ensure_for(
         &self,
         claude_code_version: &Version,
