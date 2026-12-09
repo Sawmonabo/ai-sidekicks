@@ -1,14 +1,92 @@
-//! The pending row a screen draws for a stored queue item.
+//! The pending rows a screen draws for stored queue items, each message's files read with the rows
+//! in one call: a file as the daemon holds it, or the marker in its place where its stored copy no
+//! longer reads.
 
+use std::collections::{HashMap, HashSet};
+use std::error::Error;
+
+use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSummary;
+use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::run::queue::{
     QueueCompactionSummary, QueueItemSummary, QueueMessageSummary, QueuePlanMessageSummary,
     QueueReviewSummary,
 };
+use sidekicks_contracts::session::draft::SessionAttachmentSummary;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::attachments::{
+    AttachmentResolver, ProviderAttachment, ResolvedAttachment, resolve_message_attachments,
+};
 
-use crate::queue_store::{QueueItemBody, QueueItemRecord, RecordedQueueItemState};
+use crate::queue_store::{
+    QueueItemBody, QueueItemRecord, QueueMessageBody, RecordedQueueItemState,
+};
 
-/// The pending row a screen draws for `record`.
-pub fn summary_of(record: QueueItemRecord) -> QueueItemSummary {
+/// The read of a queue's message files failed, so its stored items could not be read as the
+/// pending rows a screen draws; the resolver's own failure is kept beneath.
+#[derive(Debug, thiserror::Error)]
+#[error("the queued messages' files could not be read")]
+pub struct QueueItemSummaryReadError(#[source] pub Box<dyn Error + Send + Sync>);
+
+/// The pending rows a screen draws for `records`, all of `session_id`, in their order, each
+/// message's files in its own staging order: every message's files are bound in one call to
+/// `resolver`, which nothing asks when no message carries a file. Fails with
+/// [`QueueItemSummaryReadError`] when the files cannot be read.
+pub async fn read_queue_item_summaries(
+    resolver: &dyn AttachmentResolver,
+    session_id: &SessionId,
+    records: Vec<QueueItemRecord>,
+) -> Result<Vec<QueueItemSummary>, QueueItemSummaryReadError> {
+    let mut seen = HashSet::new();
+    let artifact_ids: Vec<ArtifactId> = records
+        .iter()
+        .filter_map(|record| record.body.as_message())
+        .flat_map(QueueMessageBody::attachment_ids)
+        .filter(|artifact_id| seen.insert(*artifact_id))
+        .collect();
+    let files: HashMap<ArtifactId, MessageAttachmentSummary> =
+        resolve_message_attachments(resolver, session_id, &artifact_ids)
+            .await
+            .map_err(QueueItemSummaryReadError)?
+            .into_iter()
+            .map(attachment_summary_of)
+            .collect();
+    Ok(records
+        .into_iter()
+        .map(|record| summary_of(record, &files))
+        .collect())
+}
+
+// A bound file as its row draws it, under its own artifact id; the path the provider reads stays
+// behind.
+fn attachment_summary_of(attachment: ProviderAttachment) -> (ArtifactId, MessageAttachmentSummary) {
+    match attachment {
+        ProviderAttachment::Resolved(ResolvedAttachment {
+            artifact_id,
+            file_name,
+            media_type,
+            size_bytes,
+            ..
+        }) => {
+            let summary = SessionAttachmentSummary {
+                artifact_id,
+                file_name,
+                mime_type: media_type,
+                size_bytes,
+            };
+            (artifact_id, MessageAttachmentSummary::Stored(summary))
+        }
+        ProviderAttachment::Unresolved(marker) => (
+            marker.artifact_id,
+            MessageAttachmentSummary::Unresolved(marker),
+        ),
+    }
+}
+
+// The pending row a screen draws for `record`, its message's files taken from `files` by id.
+fn summary_of(
+    record: QueueItemRecord,
+    files: &HashMap<ArtifactId, MessageAttachmentSummary>,
+) -> QueueItemSummary {
     let QueueItemRecord {
         id,
         state,
@@ -24,7 +102,17 @@ pub fn summary_of(record: QueueItemRecord) -> QueueItemSummary {
     match body {
         QueueItemBody::Message(message) => {
             let content = message.content;
-            let attachments = message.attachments;
+            let attachments = message.attachments.map(|list| {
+                list.0
+                    .iter()
+                    .map(|artifact_id| {
+                        files
+                            .get(artifact_id)
+                            .cloned()
+                            .expect("the resolver answers every id it was asked")
+                    })
+                    .collect()
+            });
             QueueItemSummary::Message(match state {
                 RecordedQueueItemState::Queued => QueueMessageSummary::Queued {
                     id,
@@ -230,6 +318,185 @@ pub fn summary_of(record: QueueItemRecord) -> QueueItemSummary {
                     }
                 }
             })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use futures::FutureExt as _;
+    use futures::future::BoxFuture;
+    use sidekicks_contracts::artifacts::attachment_reference::{
+        AttachmentReferenceList, MessageAttachmentSummary, UnresolvedAttachmentCause,
+        UnresolvedAttachmentMarker,
+    };
+    use sidekicks_contracts::artifacts::id::ArtifactId;
+    use sidekicks_contracts::run::queue::{QueueItemId, QueueItemSummary, QueueMessageSummary};
+    use sidekicks_contracts::session::draft::SessionAttachmentSummary;
+    use sidekicks_contracts::session::id::SessionId;
+    use sidekicks_contracts::wire::id::mint_uuid_v7;
+    use sidekicks_contracts::wire::instant::WireInstant;
+    use sidekicks_contracts::wire::integer::SafeInt;
+    use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText};
+    use sidekicks_provider::driver::attachments::{
+        AttachmentResolver, ProviderAttachment, ResolvedAttachment,
+    };
+    use sidekicks_std::mutex_lock::lock;
+    use sidekicks_store::database::writer::test_file::test_session_id;
+
+    use super::read_queue_item_summaries;
+    use crate::queue_store::test_items::words;
+    use crate::queue_store::{
+        QueueItemBody, QueueItemRecord, QueueMessageBody, RecordedQueueItemState,
+    };
+
+    /// Binds `stored` to a stored copy and marks every other id deleted, keeping each call's ids.
+    struct RecordingResolver {
+        stored: ArtifactId,
+        calls: Mutex<Vec<Vec<ArtifactId>>>,
+    }
+
+    impl AttachmentResolver for RecordingResolver {
+        fn resolve_attachments(
+            &self,
+            _session_id: SessionId,
+            artifact_ids: Vec<ArtifactId>,
+        ) -> BoxFuture<'_, Result<Vec<ProviderAttachment>, Box<dyn Error + Send + Sync>>> {
+            lock(&self.calls).push(artifact_ids.clone());
+            let answers = artifact_ids
+                .into_iter()
+                .map(|artifact_id| {
+                    if artifact_id == self.stored {
+                        let SessionAttachmentSummary {
+                            file_name,
+                            mime_type,
+                            size_bytes,
+                            ..
+                        } = stored_summary(artifact_id);
+                        ProviderAttachment::Resolved(ResolvedAttachment {
+                            artifact_id,
+                            path: PathBuf::from("/payloads/screenshot"),
+                            file_name,
+                            media_type: mime_type,
+                            size_bytes,
+                        })
+                    } else {
+                        ProviderAttachment::Unresolved(missing_marker(artifact_id))
+                    }
+                })
+                .collect();
+            async move { Ok(answers) }.boxed()
+        }
+    }
+
+    /// An edit resends the files this list names, so a file dropped, repeated or moved changes the
+    /// message: each message keeps its own files in staging order, a missing one as its marker in
+    /// its place, all read in one call that asks for each file once, and none for words alone.
+    #[tokio::test]
+    async fn each_message_keeps_its_files_in_staging_order_from_one_read() {
+        let session_id = test_session_id();
+        let stored = mint_artifact_id();
+        let missing = mint_artifact_id();
+        let resolver = RecordingResolver {
+            stored,
+            calls: Mutex::default(),
+        };
+        let records = vec![
+            waiting(session_id, 0, with_files("first", &[missing, stored])),
+            waiting(session_id, 1, QueueItemBody::Compaction {}),
+            waiting(session_id, 2, with_files("second", &[stored])),
+        ];
+
+        let summaries = read_queue_item_summaries(&resolver, &session_id, records)
+            .await
+            .expect("the stub answers every file");
+
+        assert_eq!(*lock(&resolver.calls), vec![vec![missing, stored]]);
+        let stored_file = MessageAttachmentSummary::Stored(stored_summary(stored));
+        let missing_file = MessageAttachmentSummary::Unresolved(missing_marker(missing));
+        assert_eq!(
+            summaries.iter().map(files_of).collect::<Vec<_>>(),
+            vec![
+                Some(vec![missing_file, stored_file.clone()]),
+                None,
+                Some(vec![stored_file]),
+            ]
+        );
+
+        let words_only = vec![waiting(
+            session_id,
+            0,
+            QueueItemBody::Message(words("only words")),
+        )];
+        read_queue_item_summaries(&resolver, &session_id, words_only)
+            .await
+            .expect("words alone read without the stub");
+        assert_eq!(lock(&resolver.calls).len(), 1);
+    }
+
+    fn mint_artifact_id() -> ArtifactId {
+        ArtifactId::try_from(mint_uuid_v7()).expect("a minted UUID is an artifact id")
+    }
+
+    // The stored file the stub binds, as its row draws it.
+    fn stored_summary(artifact_id: ArtifactId) -> SessionAttachmentSummary {
+        SessionAttachmentSummary {
+            artifact_id,
+            file_name: BoundedText::new("screenshot.png".to_owned()).expect("the name fits"),
+            mime_type: NonEmptyText::new("image/png".to_owned()).expect("the type fits"),
+            size_bytes: SafeInt::new(2048).expect("the size is a safe integer"),
+        }
+    }
+
+    fn missing_marker(artifact_id: ArtifactId) -> UnresolvedAttachmentMarker {
+        UnresolvedAttachmentMarker {
+            artifact_id,
+            cause: UnresolvedAttachmentCause::Deleted,
+            file_name: None,
+            mime_type: None,
+            size_bytes: None,
+        }
+    }
+
+    fn with_files(text: &str, files: &[ArtifactId]) -> QueueItemBody {
+        QueueItemBody::Message(QueueMessageBody {
+            attachments: Some(AttachmentReferenceList(files.to_vec())),
+            ..words(text)
+        })
+    }
+
+    // A waiting item of `session_id`'s lead queue carrying `body` at `position`.
+    fn waiting(session_id: SessionId, position: u64, body: QueueItemBody) -> QueueItemRecord {
+        let now = WireInstant::now();
+        QueueItemRecord {
+            id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id"),
+            session_id,
+            state: RecordedQueueItemState::Queued,
+            body,
+            target_run_id: None,
+            child_handle: None,
+            position: SafeInt::new(position).expect("a test position is a safe integer"),
+            client_idempotency_key: None,
+            created_at: now.clone(),
+            updated_at: now,
+            sent_now_id: None,
+        }
+    }
+
+    // The files a waiting message carries; none for an item that is no message.
+    fn files_of(summary: &QueueItemSummary) -> Option<Vec<MessageAttachmentSummary>> {
+        match summary {
+            QueueItemSummary::Message(QueueMessageSummary::Queued { attachments, .. }) => {
+                attachments.clone()
+            }
+            QueueItemSummary::Message(_)
+            | QueueItemSummary::Review(_)
+            | QueueItemSummary::Compaction(_)
+            | QueueItemSummary::PlanMessage(_) => None,
         }
     }
 }

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,6 +13,9 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::future::ready;
 use serde_json::{Map, Value};
+use sidekicks_contracts::artifacts::attachment_reference::{
+    UnresolvedAttachmentCause, UnresolvedAttachmentMarker,
+};
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::event::usage::UsageCostSource;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -33,10 +36,7 @@ use sidekicks_provider::callback_tools::host::{
 use sidekicks_provider::callback_tools::spawn_binding::{
     CallbackToolSpawnBinding, bind_callback_tools_for_spawn,
 };
-use sidekicks_provider::driver::attachments::{
-    AttachmentResolver, ProviderAttachment, ResolvedAttachment, UnresolvedAttachmentCause,
-    UnresolvedAttachmentMarker,
-};
+use sidekicks_provider::driver::attachments::{AttachmentResolver, ProviderAttachment};
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
 use sidekicks_provider::driver::ports::{DriverPorts, MessageTakenListener, ProcessGoneListener};
 use sidekicks_provider::driver::run_control::{
@@ -124,13 +124,11 @@ pub(crate) struct RecordingUsage {
     quota_windows: Mutex<Vec<(ProviderAccountId, Vec<ProviderQuotaWindow>)>>,
 }
 
-/// Files whose read takes the given time, and stored PNG pictures: a picture's id answers its
-/// stored copy, and every other id its unresolved marker once its delay passed, so a message's
-/// blocks name it.
+/// Files whose read takes the given time: every id answers its unresolved marker once its delay
+/// passed, so a message's blocks name it.
 #[derive(Default)]
 pub(crate) struct ScriptedAttachments {
     delays: Mutex<HashMap<ArtifactId, Duration>>,
-    pictures: Mutex<HashMap<ArtifactId, PathBuf>>,
 }
 
 /// Opens every daemon turn on one binding, after the process opener the recording ports hold
@@ -410,22 +408,16 @@ impl AttachmentResolver for ScriptedAttachments {
             .unwrap_or_default();
         async move {
             tokio::time::sleep(delay).await;
-            let pictures = lock(&self.pictures).clone();
             Ok(artifact_ids
                 .into_iter()
-                .map(|artifact_id| match pictures.get(&artifact_id) {
-                    Some(path) => ProviderAttachment::Resolved(ResolvedAttachment {
-                        artifact_id,
-                        path: path.clone(),
-                        file_name: path
-                            .file_name()
-                            .map_or_default(|name| name.to_string_lossy().into_owned()),
-                        media_type: "image/png".to_owned(),
-                    }),
-                    None => ProviderAttachment::Unresolved(UnresolvedAttachmentMarker {
+                .map(|artifact_id| {
+                    ProviderAttachment::Unresolved(UnresolvedAttachmentMarker {
                         artifact_id,
                         cause: UnresolvedAttachmentCause::Deleted,
-                    }),
+                        file_name: None,
+                        mime_type: None,
+                        size_bytes: None,
+                    })
                 })
                 .collect())
         }

@@ -38,7 +38,7 @@ use sidekicks_session::checkpoints::resends::{
     read_staged_resends, return_staged_resend_statements,
 };
 use sidekicks_session::interventions::store::read_sessions_with_unreleased_interrupts;
-use sidekicks_session::queue_store::summary::summary_of;
+use sidekicks_session::queue_store::summary::read_queue_item_summaries;
 use sidekicks_session::queue_store::{
     QueueItemReader, QueueItemRecord, QueueMessageBody, RecordedQueueItemState,
 };
@@ -132,7 +132,8 @@ pub struct RunQueueDeps {
     /// Marks a run whose continue after an orphaned answer failed on the daemon's side as halted.
     pub halted_runs: Arc<dyn HaltedRunRecord>,
     /// Binds a kept message's files to their stored copies, for the words a continued helper's
-    /// messages make in its lead's continue, and reads what a message of files alone carries.
+    /// messages make in its lead's continue, reads what a message of files alone carries, and
+    /// reads the files of the messages a list or a reorder answers.
     pub attachments: Arc<dyn AttachmentResolver>,
     /// Holds a session's provider process up through a compaction.
     pub awake: Arc<dyn HoldSessionAwake>,
@@ -172,6 +173,8 @@ pub struct RunQueue {
     halted_runs: Arc<dyn HaltedRunRecord>,
     // Holds a session's process up through a compaction.
     awake: Arc<dyn HoldSessionAwake>,
+    // Reads the files of the messages a list or a reorder answers.
+    attachments: Arc<dyn AttachmentResolver>,
     // The compactions asked at rest still running, by session and key.
     compactions_at_rest: CompactionsAtRest,
     _following: FollowerAttachment,
@@ -209,6 +212,7 @@ impl RunQueue {
             let session_lock = Arc::new(QueueSessionLock::new());
             let openings = Arc::new(RunOpenings::default());
             let send_attachments = Arc::clone(&attachments);
+            let list_attachments = Arc::clone(&attachments);
             let undo_reads = (
                 Arc::clone(&providers),
                 Arc::clone(&provider_sessions),
@@ -296,6 +300,7 @@ impl RunQueue {
                 continues: TaskTracker::new(),
                 halted_runs,
                 awake,
+                attachments: list_attachments,
                 compactions_at_rest: CompactionsAtRest::default(),
                 _following: following,
             }
@@ -502,8 +507,8 @@ impl RunQueue {
     }
 
     /// A queue, the lead's or a child's, in its order, only the items in `state` when it is
-    /// given. Refuses a session the daemon does not hold (`session.notFound`); fails as the read
-    /// fails.
+    /// given, every message's files read in one call. Refuses a session the daemon does not hold
+    /// (`session.notFound`); fails as the read fails.
     pub async fn list(
         &self,
         request: AgentQueueItemListRequest,
@@ -521,7 +526,7 @@ impl RunQueue {
         }
         let items = self.read_queue(session_id, child_handle, state).await?;
         Ok(AgentQueueItemListResponse {
-            items: items.into_iter().map(summary_of).collect(),
+            items: read_queue_item_summaries(self.attachments.as_ref(), &session_id, items).await?,
         })
     }
 
@@ -580,8 +585,10 @@ impl RunQueue {
         let items = self
             .read_queue(session_id, child_handle, Some(QueueItemState::Queued))
             .await?;
+        // The new order is read; its files need no hold on the session.
+        drop(hold);
         Ok(AgentQueueItemListResponse {
-            items: items.into_iter().map(summary_of).collect(),
+            items: read_queue_item_summaries(self.attachments.as_ref(), &session_id, items).await?,
         })
     }
 

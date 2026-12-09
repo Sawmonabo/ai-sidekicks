@@ -18,6 +18,7 @@ use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_provider::driver::test_registry::NothingServed;
 use sidekicks_session::questions::schema::schema_parts;
 use sidekicks_session::queue_store::test_items::{test_queue_item, words};
 use sidekicks_session::queue_store::{
@@ -34,7 +35,8 @@ use super::{
     QueueRecorder, QueueRecorderDeps, RecordSendError, RecordedSend, SendRefusal, SendRoute,
 };
 use crate::changes::{
-    QueueChange, QueueChangeCursor, QueueChangeSignals, QueueKey, read_queue_changes_after,
+    QueueChange, QueueChangeCursor, QueueChangeSignals, QueueKey, compose_queue_changes,
+    read_queue_changes_after,
 };
 
 /// The statements the recorder's read pool prepares: the read back of a send's item.
@@ -133,23 +135,10 @@ async fn a_read_behind_the_order_mark_pages_every_waiting_message_once_in_order(
     for _ in 0..=STREAM_FRAME_MAX_CHANGES {
         sent.push(record(&fixture, new_item(&fixture)).await);
     }
-    let queue = lead_queue(&fixture);
-    let reader = fixture.database.reader();
-    let read_after = |cursor: &QueueChangeCursor| -> Vec<QueueChange> {
-        read_queue_changes_after(
-            &reader,
-            |_| None,
-            &fixture.signals,
-            &queue,
-            cursor,
-            STREAM_FRAME_MAX_CHANGES,
-        )
-        .expect("the test reads the queue's changes")
-    };
+    let first = QueueChangeCursor::after(session_head(&fixture));
 
-    let mut pages = vec![read_after(&QueueChangeCursor::after(session_head(
-        &fixture,
-    )))];
+    let mut pages =
+        vec![read_changes_after(&fixture, &first, None, STREAM_FRAME_MAX_CHANGES).await];
     fixture
         .recorder
         .record_outcome(
@@ -166,7 +155,9 @@ async fn a_read_behind_the_order_mark_pages_every_waiting_message_once_in_order(
         .and_then(|page| page.last())
         .map(|change| change.resume_cursor.clone())
     {
-        pages.push(read_after(&resume_cursor));
+        pages.push(
+            read_changes_after(&fixture, &resume_cursor, None, STREAM_FRAME_MAX_CHANGES).await,
+        );
     }
 
     let page_ids: Vec<Vec<QueueItemId>> = pages
@@ -228,18 +219,12 @@ async fn a_read_over_a_damaged_log_reads_only_its_readable_changes() {
         "{not json",
     );
 
-    let read: Vec<QueueItemId> = read_queue_changes_after(
-        &fixture.database.reader(),
-        |_| Some(damaged_from),
-        &fixture.signals,
-        &lead_queue(&fixture),
-        &cursor,
-        CHANGES_READ_MAX,
-    )
-    .expect("the read leaves the damaged rows out")
-    .iter()
-    .map(|change| summary_id(&change.stream_change.item))
-    .collect();
+    let read: Vec<QueueItemId> =
+        read_changes_after(&fixture, &cursor, Some(damaged_from), CHANGES_READ_MAX)
+            .await
+            .iter()
+            .map(|change| summary_id(&change.stream_change.item))
+            .collect();
     assert_eq!(read, [good.id]);
 }
 
@@ -300,6 +285,29 @@ async fn record(fixture: &Fixture, item: NewQueueItem) -> QueueItemRecord {
         .record_send(live_send(item, None))
         .await
         .expect("the test's send is recorded")
+}
+
+/// At most `max` changes to the fixture's lead queue after `cursor` as its stream sends them, the
+/// log readable up to `damaged_from` where it is given. No message a test here queues carries a
+/// file, so the page asks the resolver nothing.
+async fn read_changes_after(
+    fixture: &Fixture,
+    cursor: &QueueChangeCursor,
+    damaged_from: Option<i64>,
+    max: usize,
+) -> Vec<QueueChange> {
+    let rows = read_queue_changes_after(
+        &fixture.database.reader(),
+        |_| damaged_from,
+        &fixture.signals,
+        &lead_queue(fixture),
+        cursor,
+        max,
+    )
+    .expect("the test reads the queue's changes");
+    compose_queue_changes(&NothingServed, &fixture.session_id, rows)
+        .await
+        .expect("the page asks for no file")
 }
 
 fn lead_queue(fixture: &Fixture) -> QueueKey {

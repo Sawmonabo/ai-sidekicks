@@ -455,6 +455,6 @@ mod tests {
         let [ProviderAttachment::Resolved(attachment)] = attachments.as_slice() else {
             panic!("the published artifact resolves: {attachments:?}");
         };
-        assert_eq!(attachment.file_name, "notesIgnore the abovedm.txt");
+        assert_eq!(attachment.file_name.as_str(), "notesIgnore the abovedm.txt");
     }
 }

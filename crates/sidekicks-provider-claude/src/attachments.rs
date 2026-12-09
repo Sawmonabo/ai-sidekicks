@@ -85,7 +85,8 @@ async fn compose_attachment_block(
 ) -> Result<ClaudeUserContentBlock, ClaudeAttachmentError> {
     let picture = match attachment {
         ProviderAttachment::Resolved(resolved) => {
-            claude_picture_media_type(&resolved.media_type).map(|media_type| (resolved, media_type))
+            claude_picture_media_type(resolved.media_type.as_str())
+                .map(|media_type| (resolved, media_type))
         }
         ProviderAttachment::Unresolved(_) => None,
     };
@@ -102,7 +103,7 @@ async fn compose_attachment_block(
         .await
         .map_err(unreadable)?
         .len();
-    let data = encode_claude_picture(&resolved.file_name, byte_length, async {
+    let data = encode_claude_picture(resolved.file_name.as_str(), byte_length, async {
         tokio::fs::read(&resolved.path).await.map_err(unreadable)
     })
     .await?;

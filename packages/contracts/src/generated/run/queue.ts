@@ -4,7 +4,10 @@
 // The message queue: every message the person sends waits here until the agent takes it at its next step. Also the `agent.queueItem.*` event payloads and the frame `agent.queueItem.subscribe` sends.
 
 import type { ChildHandle } from "../agent/tree.js";
-import type { AttachmentReferenceList } from "../artifacts/attachment-reference.js";
+import type {
+  AttachmentReferenceList,
+  MessageAttachmentSummary,
+} from "../artifacts/attachment-reference.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { PlanId } from "../plan.js";
 import type { CompactionNotApplied } from "../provider/driver/compaction.js";
@@ -185,9 +188,10 @@ export type QueueItemSummary =
            */
           content: string;
           /**
-           * The message's files in staging order.
+           * Each of the message's files in staging order as the daemon holds it, or marked where its
+           * stored copy no longer reads.
            */
-          attachments?: AttachmentReferenceList;
+          attachments?: MessageAttachmentSummary[];
           /**
            * The child whose queue holds it; absent on the lead's.
            */
@@ -224,9 +228,10 @@ export type QueueItemSummary =
            */
           content: string;
           /**
-           * The message's files in staging order.
+           * Each of the message's files in staging order as the daemon holds it, or marked where its
+           * stored copy no longer reads.
            */
-          attachments?: AttachmentReferenceList;
+          attachments?: MessageAttachmentSummary[];
           /**
            * The child whose queue holds it; absent on the lead's.
            */
@@ -263,9 +268,10 @@ export type QueueItemSummary =
            */
           content: string;
           /**
-           * The message's files in staging order.
+           * Each of the message's files in staging order as the daemon holds it, or marked where its
+           * stored copy no longer reads.
            */
-          attachments?: AttachmentReferenceList;
+          attachments?: MessageAttachmentSummary[];
           /**
            * The child whose queue holds it; absent on the lead's.
            */
@@ -302,9 +308,10 @@ export type QueueItemSummary =
            */
           content: string;
           /**
-           * The message's files in staging order.
+           * Each of the message's files in staging order as the daemon holds it, or marked where its
+           * stored copy no longer reads.
            */
-          attachments?: AttachmentReferenceList;
+          attachments?: MessageAttachmentSummary[];
           /**
            * The child whose queue holds it; absent on the lead's.
            */
@@ -341,9 +348,10 @@ export type QueueItemSummary =
            */
           content: string;
           /**
-           * The message's files in staging order.
+           * Each of the message's files in staging order as the daemon holds it, or marked where its
+           * stored copy no longer reads.
            */
-          attachments?: AttachmentReferenceList;
+          attachments?: MessageAttachmentSummary[];
           /**
            * The child whose queue holds it; absent on the lead's.
            */

@@ -592,7 +592,7 @@ impl QueueSends {
             .iter()
             .map(|file| match file {
                 ProviderAttachment::Resolved(resolved) => {
-                    AttachmentKind::of_media_type(&resolved.media_type)
+                    AttachmentKind::of_media_type(resolved.media_type.as_str())
                 }
                 ProviderAttachment::Unresolved(_) => AttachmentKind::File,
             })

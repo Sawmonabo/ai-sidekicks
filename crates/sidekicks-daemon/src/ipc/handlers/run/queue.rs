@@ -3,14 +3,16 @@
 //! came from. The stream follows from after the cursor a returning screen names, replaying each
 //! item changed past it and then every item still waiting, or else from the session's newest event;
 //! it reads each frame from the store at its cursor once its lane has credit, so nothing is
-//! dropped. A session the daemon does not hold or a cursor it cannot read is refused before
-//! anything opens, and a read that fails later ends the subscription with the failure.
+//! dropped, and reads the files of every message in the frame in one call. A session the daemon
+//! does not hold or a cursor it cannot read is refused before anything opens, and a read that fails
+//! later ends the subscription with the failure.
 
 use std::convert::Infallible;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_artifact::attachment_resolver::is_read_pool_closed;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::run::control::{
@@ -25,11 +27,13 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_ipc::stream::feed::{ChangeRecord, DistanceRead, Feed, RecordPage};
 use sidekicks_ipc::stream::frame_batcher::{ChangeFeed, FrameRead};
+use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_queue::changes::{
     QueueChange, QueueChangeCursor, QueueChangeReadError, QueueChangeSignals, QueueKey,
-    read_current_queue_cursor, read_queue_changes_after,
+    compose_queue_changes, read_current_queue_cursor, read_queue_changes_after,
 };
 use sidekicks_queue::service::RunQueue;
+use sidekicks_session::queue_store::summary::QueueItemSummaryReadError;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -49,6 +53,8 @@ pub(crate) struct RunQueueMethods {
     pub(crate) signals: Arc<QueueChangeSignals>,
     /// Where each damaged session's log stops being readable.
     pub(crate) read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
+    /// Reads the files of a stream page's messages.
+    pub(crate) attachments: Arc<dyn AttachmentResolver>,
 }
 
 /// Why a page of a queue's stream could not be read.
@@ -63,6 +69,9 @@ enum QueueStreamError {
     /// The session's newest sequence could not be read.
     #[error(transparent)]
     Log(#[from] SessionLogReadError),
+    /// The page's items could not be read as their rows, with their messages' files.
+    #[error(transparent)]
+    Summaries(#[from] QueueItemSummaryReadError),
 }
 
 /// One queue's changes as its stream reads them.
@@ -70,6 +79,7 @@ struct QueueRecord {
     pool: Arc<DatabaseReadPool>,
     signals: Arc<QueueChangeSignals>,
     read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
+    attachments: Arc<dyn AttachmentResolver>,
     queue: QueueKey,
     change_count: watch::Receiver<u64>,
 }
@@ -108,6 +118,7 @@ pub(crate) fn register_run_queue(
     let pool = Arc::clone(&methods.pool);
     let signals = Arc::clone(&methods.signals);
     let read_damaged_from_sequence = Arc::clone(&methods.read_damaged_from_sequence);
+    let attachments = Arc::clone(&methods.attachments);
     registry.register_subscription::<AgentQueueItemSubscribe, _>(
         move |request: AgentQueueItemSubscribeRequest,
               _context: HandlerContext,
@@ -122,6 +133,7 @@ pub(crate) fn register_run_queue(
                 pool: Arc::clone(&pool),
                 signals: Arc::clone(&signals),
                 read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
+                attachments: Arc::clone(&attachments),
                 queue,
                 change_count,
             };
@@ -186,8 +198,9 @@ impl ChangeRecord for QueueRecord {
         let signals = Arc::clone(&self.signals);
         let read_damaged_from_sequence = Arc::clone(&self.read_damaged_from_sequence);
         let queue = self.queue.clone();
+        let session_id = queue.session_id;
         async move {
-            let changes = self
+            let rows = self
                 .pool
                 .read(ReadLength::Short, move |reader| {
                     Ok::<_, QueueStreamError>(read_queue_changes_after(
@@ -201,9 +214,12 @@ impl ChangeRecord for QueueRecord {
                 })
                 .await?;
             // The queue's read is cut by its count alone.
+            let is_cut_short = rows.len() == max;
+            let changes =
+                compose_queue_changes(self.attachments.as_ref(), &session_id, rows).await?;
             Ok(RecordPage {
                 read_through: changes.last().map(|change| change.resume_cursor.clone()),
-                is_cut_short: changes.len() == max,
+                is_cut_short,
                 changes,
             })
         }
@@ -229,6 +245,9 @@ impl ChangeRecord for QueueRecord {
     fn is_store_closed(error: &QueueStreamError) -> bool {
         match error {
             QueueStreamError::Pool(DatabaseReadError::Closed) => true,
+            QueueStreamError::Summaries(QueueItemSummaryReadError(cause)) => {
+                is_read_pool_closed(cause.as_ref())
+            }
             QueueStreamError::Pool(DatabaseReadError::Open(_) | DatabaseReadError::Join(_))
             | QueueStreamError::Read(_)
             | QueueStreamError::Log(_) => false,

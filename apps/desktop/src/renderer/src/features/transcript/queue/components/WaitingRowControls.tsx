@@ -140,7 +140,7 @@ export function WaitingRowControls(props: WaitingRowControlsProps): React.JSX.El
               rowKey,
               queueItemId,
               content: item.content,
-              attachments: item.attachments ?? [],
+              attachments: item.attachments?.map((file) => file.artifactId) ?? [],
             });
           }}
         />

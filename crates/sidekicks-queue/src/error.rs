@@ -13,6 +13,7 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_session::driver_resolution::LiveRunDriverError;
 use sidekicks_session::idle_sleep::IdleSleepError;
+use sidekicks_session::queue_store::summary::QueueItemSummaryReadError;
 use sidekicks_session::run::agent::RunAgentReadError;
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::refusals::RunRefusal;
@@ -87,6 +88,9 @@ pub enum QueueError {
     /// The idle sleep could not hold the session's process up for a compaction.
     #[error("the session's process could not be held up for the compaction")]
     NotAwake(#[source] Arc<IdleSleepError>),
+    /// A queue's items could not be read as their rows, with their messages' files.
+    #[error("the queue's rows could not be read")]
+    Summaries(#[from] QueueItemSummaryReadError),
 }
 
 impl From<RunRefusal> for QueueError {
@@ -118,7 +122,8 @@ impl From<QueueError> for HandlerError {
             | QueueError::Gate(_)
             | QueueError::DrainEnded
             | QueueError::ContinueTakenOver { .. }
-            | QueueError::Port(_)) => Self::Internal(Box::new(fault)),
+            | QueueError::Port(_)
+            | QueueError::Summaries(_)) => Self::Internal(Box::new(fault)),
         }
     }
 }

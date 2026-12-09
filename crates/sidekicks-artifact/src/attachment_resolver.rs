@@ -8,24 +8,33 @@ use std::sync::{Arc, LazyLock};
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension, named_params};
-use sidekicks_contracts::artifacts::id::ArtifactId;
-use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::attachments::{
-    AttachmentResolver, ProviderAttachment, ResolvedAttachment, UnresolvedAttachmentCause,
-    UnresolvedAttachmentMarker,
+use sidekicks_contracts::artifacts::attachment_reference::{
+    UnresolvedAttachmentCause, UnresolvedAttachmentMarker,
 };
-use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-use sidekicks_store::database::stored_column::text_column;
+use sidekicks_contracts::artifacts::id::ArtifactId;
+use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText};
+use sidekicks_provider::driver::attachments::{
+    AttachmentResolver, ProviderAttachment, ResolvedAttachment,
+};
+use sidekicks_store::database::connection::read_pool::{
+    DatabaseReadError, DatabaseReadPool, ReadLength,
+};
+use sidekicks_store::database::stored_column::{
+    optional_text_column, safe_int_column, text_column,
+};
 
 use crate::payload_store::{ContentHash, PayloadStore};
 use crate::refusals::ArtifactError;
 use crate::validation::MANIFEST_FILE_NAME_SQL;
 
-// The manifest's newest payload reference within the message's session, with the file name the
-// manifest records; a manifest whose payload was reclaimed has none.
+// The manifest's newest payload reference within the message's session, with its size and the
+// file name the manifest records; a manifest whose payload was reclaimed has none.
 static SELECT_PAYLOAD_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT refs.storage_path, refs.media_type, {MANIFEST_FILE_NAME_SQL}
+        "SELECT refs.storage_path, refs.media_type, refs.size_bytes, {MANIFEST_FILE_NAME_SQL}
   FROM artifact_manifests AS manifests
   JOIN artifact_payload_refs AS refs ON refs.manifest_id = manifests.id
   WHERE manifests.id = @artifactId AND manifests.session_id = @sessionId
@@ -42,11 +51,17 @@ static SELECT_FILE_NAME_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// A stored media type or file name that does not fit its type, which no write stores.
+#[derive(Debug, thiserror::Error)]
+#[error("the stored {0} does not fit its type")]
+struct StoredTextUnfit(&'static str);
+
 /// One attachment's stored payload as its row names it.
 struct StoredPayload {
     content_hash: ContentHash,
-    media_type: String,
-    file_name: Option<String>,
+    media_type: NonEmptyText,
+    size_bytes: SafeInt<0>,
+    file_name: Option<BoundedText<1, FILE_PATH_MAX_LEN>>,
 }
 
 /// Resolves a message's attachments against the session's manifests and the payload store.
@@ -79,15 +94,20 @@ impl ArtifactAttachmentResolver {
                                 Some(stored) => ProviderAttachment::Resolved(ResolvedAttachment {
                                     artifact_id,
                                     path: payloads.object_path_of(&stored.content_hash),
-                                    file_name: stored
-                                        .file_name
-                                        .unwrap_or_else(|| artifact_id.text().as_str().to_owned()),
+                                    file_name: stored.file_name.unwrap_or_else(|| {
+                                        BoundedText::new(artifact_id.text().as_str().to_owned())
+                                            .expect("an artifact id is a name that fits")
+                                    }),
                                     media_type: stored.media_type,
+                                    size_bytes: stored.size_bytes,
                                 }),
                                 None => {
                                     ProviderAttachment::Unresolved(UnresolvedAttachmentMarker {
                                         artifact_id,
                                         cause: UnresolvedAttachmentCause::Deleted,
+                                        file_name: None,
+                                        mime_type: None,
+                                        size_bytes: None,
                                     })
                                 }
                             };
@@ -134,9 +154,19 @@ impl AttachmentResolver for ArtifactAttachmentResolver {
     }
 }
 
-// The newest payload of `artifact_id` within `session_id`, with the file name its manifest records;
-// a file name that is not text reads as none. Fails as SQLite does, or when a stored key is no
-// content hash.
+/// Whether `error`, as [`ArtifactAttachmentResolver`] failed, is its read pool closed by the
+/// daemon's stop.
+pub fn is_read_pool_closed(error: &(dyn Error + Send + Sync + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<ArtifactError>(),
+        Some(ArtifactError::Read(DatabaseReadError::Closed))
+    )
+}
+
+// The newest payload of `artifact_id` within `session_id`, with its size and the file name its
+// manifest records; a file name that is not text reads as none. Fails as SQLite does, or when a
+// stored key is no content hash, a stored size no safe integer, or a stored media type or file
+// name does not fit its type.
 fn read_stored_payload(
     connection: &Connection,
     session_id: &SessionId,
@@ -152,8 +182,13 @@ fn read_stored_payload(
             |row| {
                 Ok(StoredPayload {
                     content_hash: text_column(row, 0, ContentHash::from_stored)?,
-                    media_type: row.get(1)?,
-                    file_name: row.get(2)?,
+                    media_type: text_column(row, 1, |text| {
+                        NonEmptyText::new(text).ok_or(StoredTextUnfit("media type"))
+                    })?,
+                    size_bytes: safe_int_column(row, 2)?,
+                    file_name: optional_text_column(row, 3, |text| {
+                        BoundedText::new(text).ok_or(StoredTextUnfit("file name"))
+                    })?,
                 })
             },
         )
@@ -164,10 +199,14 @@ fn read_stored_payload(
 mod tests {
     use std::borrow::Cow;
 
+    use sidekicks_contracts::artifacts::attachment_reference::{
+        UnresolvedAttachmentCause, UnresolvedAttachmentMarker,
+    };
     use sidekicks_contracts::artifacts::id::ArtifactId;
+    use sidekicks_contracts::wire::integer::SafeInt;
+    use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText};
     use sidekicks_provider::driver::attachments::{
-        AttachmentResolver, ProviderAttachment, ResolvedAttachment, UnresolvedAttachmentCause,
-        UnresolvedAttachmentMarker,
+        AttachmentResolver, ProviderAttachment, ResolvedAttachment,
     };
     use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
     use sidekicks_store::database::writer::test_file::test_session_id;
@@ -210,16 +249,25 @@ mod tests {
                 ProviderAttachment::Unresolved(UnresolvedAttachmentMarker {
                     artifact_id: others,
                     cause: UnresolvedAttachmentCause::Deleted,
+                    file_name: None,
+                    mime_type: None,
+                    size_bytes: None,
                 }),
                 ProviderAttachment::Resolved(ResolvedAttachment {
                     artifact_id: own,
                     path: store.payloads.object_path_of(&content_hash),
-                    file_name: "notes.txt".to_owned(),
-                    media_type: "text/plain".to_owned(),
+                    file_name: BoundedText::new("notes.txt".to_owned())
+                        .expect("the test's name fits"),
+                    media_type: NonEmptyText::new("text/plain".to_owned())
+                        .expect("the test's media type fits"),
+                    size_bytes: SafeInt::new(5).expect("the test's size is a safe integer"),
                 }),
                 ProviderAttachment::Unresolved(UnresolvedAttachmentMarker {
                     artifact_id: missing,
                     cause: UnresolvedAttachmentCause::Deleted,
+                    file_name: None,
+                    mime_type: None,
+                    size_bytes: None,
                 }),
             ]
         );

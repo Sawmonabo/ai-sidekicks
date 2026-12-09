@@ -749,6 +749,7 @@ pub(crate) async fn register_method_inputs(
                 pool: Arc::clone(&reads),
                 signals: Arc::clone(&session.signals),
                 read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
+                attachments: Arc::clone(&artifacts.attachments) as _,
             },
             event_log: Arc::clone(&database.event_log),
             mcp_methods: McpMethodSources {

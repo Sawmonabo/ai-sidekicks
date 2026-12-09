@@ -377,6 +377,8 @@ export interface SessionAttachmentCoverResponse {
   attachment: SessionAttachmentSummary;
 }
 
+export { validateSessionAttachmentSummary } from "../checks/session/draft.js";
+
 /** The methods of {@link SESSION_DRAFT_METHOD_DESCRIPTORS}, each with its kind. */
 export interface SessionDraftMethodDescriptors {
   readonly "session.draft.update": {

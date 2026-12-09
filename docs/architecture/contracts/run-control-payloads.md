@@ -133,9 +133,25 @@ type QueueItemSummary =
 // A queued message: its words and files, and the child whose queue holds it.
 type QueueMessageSummary = QueueItemByState<{
   content: string;
-  attachments?: ArtifactId[];
+  // Each of its files in staging order, as the daemon holds it or marked where its stored copy no
+  // longer reads, so `Edit` puts each back in the message box as a chip with no further call.
+  attachments?: MessageAttachmentSummary[];
   childHandle?: ChildHandle; // the child whose queue holds it; absent on the lead's
 }>;
+
+// One of a message's files: the staged file's summary
+// ([§Plan-001 — Session Core](./session-payloads.md#plan-001--session-core)), its name, media
+// type and size, which the window draws a chip from; or the marker that keeps the file's place
+// where its stored copy no longer reads, told apart by `fileName`. The daemon reads every listed
+// message's files in one call per list or stream page and stores none of this on the queued item.
+type MessageAttachmentSummary = SessionAttachmentSummary | UnresolvedAttachmentMarker;
+interface UnresolvedAttachmentMarker {
+  artifactId: ArtifactId;
+  cause: "deleted"; // the session holds no stored copy of it
+  fileName?: never;
+  mimeType?: never;
+  sizeBytes?: never;
+}
 
 // A queued review of the session's changes, on the lead's queue: what it covers. It carries no
 // words, so an edit naming it is refused (`agent.queueItem.changeRefused`, `reviewItem`); one that

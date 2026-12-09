@@ -6,12 +6,17 @@ use std::error::Error;
 use std::path::PathBuf;
 
 use futures::future::BoxFuture;
+use sidekicks_contracts::artifacts::attachment_reference::{
+    UnresolvedAttachmentCause, UnresolvedAttachmentMarker,
+};
 use sidekicks_contracts::artifacts::id::ArtifactId;
+use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::is_blank;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText, is_blank};
 
 /// One staged file bound to its stored copy: the absolute path the provider reads, the file's own
-/// name, and the media type read from its bytes.
+/// name, the media type read from its bytes and its size.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedAttachment {
     /// The attachment's artifact.
@@ -19,26 +24,11 @@ pub struct ResolvedAttachment {
     /// The stored copy's absolute path.
     pub path: PathBuf,
     /// The file's own name.
-    pub file_name: String,
+    pub file_name: BoundedText<1, FILE_PATH_MAX_LEN>,
     /// The media type read from the file's bytes.
-    pub media_type: String,
-}
-
-/// Why an attachment could not be delivered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnresolvedAttachmentCause {
-    /// Its manifest went with its payload.
-    Deleted,
-}
-
-/// The marker in the place of an attachment the daemon could not bind to its manifest at delivery,
-/// so the list keeps its length and order and the recipient reads why the file is missing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnresolvedAttachmentMarker {
-    /// The attachment's artifact.
-    pub artifact_id: ArtifactId,
-    /// Why it could not be delivered.
-    pub cause: UnresolvedAttachmentCause,
+    pub media_type: NonEmptyText,
+    /// Its size in bytes, as measured when it was stored.
+    pub size_bytes: SafeInt<0>,
 }
 
 /// One attachment as a driver hands it to its provider, a bound file or the marker in its place.
@@ -83,13 +73,13 @@ pub fn compose_attachment_text(attachment: &ProviderAttachment) -> String {
     match attachment {
         ProviderAttachment::Resolved(resolved) => format!(
             "Attached file {}: {}",
-            resolved.file_name,
+            resolved.file_name.as_str(),
             resolved.path.to_string_lossy()
         ),
         ProviderAttachment::Unresolved(marker) => format!(
             "Attached file {} was not delivered: {}.",
             marker.artifact_id,
-            marker.cause.reason()
+            reason_of(marker.cause)
         ),
     }
 }
@@ -111,11 +101,9 @@ pub fn compose_message_text(content: &str, attachments: &[ProviderAttachment]) -
     text
 }
 
-impl UnresolvedAttachmentCause {
-    /// What the agent reads in the place of a file that could not be delivered for this cause.
-    const fn reason(self) -> &'static str {
-        match self {
-            Self::Deleted => "it was deleted",
-        }
+// What the agent reads in the place of a file that could not be delivered for `cause`.
+const fn reason_of(cause: UnresolvedAttachmentCause) -> &'static str {
+    match cause {
+        UnresolvedAttachmentCause::Deleted => "it was deleted",
     }
 }

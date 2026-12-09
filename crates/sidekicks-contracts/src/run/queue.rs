@@ -9,7 +9,7 @@ use strum::{EnumDiscriminants, IntoStaticStr, VariantArray};
 
 use crate::agent::definition::binding::ProviderToken;
 use crate::agent::tree::ChildHandle;
-use crate::artifacts::attachment_reference::AttachmentReferenceList;
+use crate::artifacts::attachment_reference::{AttachmentReferenceList, MessageAttachmentSummary};
 use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
 use crate::internal::branded::branded_uuid_id;
@@ -578,14 +578,15 @@ queue_item_summary_by_state! {
     QueueMessageSummary {
         /// The words; blank on a message of files alone.
         content: MessageText,
-        /// The message's files in staging order.
+        /// Each of the message's files in staging order as the daemon holds it, or marked where its
+        /// stored copy no longer reads.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::wire::present"
         )]
-        #[schemars(with = "AttachmentReferenceList")]
-        attachments: Option<AttachmentReferenceList>,
+        #[schemars(with = "Vec<MessageAttachmentSummary>")]
+        attachments: Option<Vec<MessageAttachmentSummary>>,
         /// The child whose queue holds it; absent on the lead's.
         #[serde(
             default,

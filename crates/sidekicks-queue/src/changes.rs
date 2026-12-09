@@ -1,5 +1,6 @@
 //! A queue's changes as its stream reads them: the signal that wakes a reader once a change to
-//! the queue commits, the cursor a reader resumes from, and the read of the changes after it. A
+//! the queue commits, the cursor a reader resumes from, and the read of the changes after it, whose
+//! page of rows becomes the stream's changes once its messages' files are read in one call. A
 //! change an `agent.queueItem.*` event records goes out at that event's cursor; a reorder, which
 //! no event records, moves the queue's order mark, and a reader behind the mark reads the waiting
 //! items again in their new order, a page at a time, at the session's newest cursor.
@@ -12,12 +13,15 @@ use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState, RunQueueStreamChange};
 use sidekicks_contracts::session::event_cursor::{
-    EventCursorPositionOutOfRange, START_OF_LOG_POSITION, encode_event_cursor,
+    EventCursor, EventCursorPositionOutOfRange, START_OF_LOG_POSITION, encode_event_cursor,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::{SafeInt, count_bound};
-use sidekicks_session::queue_store::summary::summary_of;
+use sidekicks_provider::driver::attachments::AttachmentResolver;
+use sidekicks_session::queue_store::summary::{
+    QueueItemSummaryReadError, read_queue_item_summaries,
+};
 use sidekicks_session::queue_store::{
     COLUMN_COUNT, COLUMNS, QUEUE_ORDER, QueueItemRecord, record_of,
 };
@@ -166,6 +170,18 @@ enum WaitingPage<'cursor> {
     After(&'cursor WaitingPlace),
 }
 
+/// One change to a queue as the read of its changes found it, before its message's files are
+/// read: the item's row, the cursor it goes out at and the cursor that resumes after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueChangeRow {
+    /// The item's row as it now stands.
+    pub record: QueueItemRecord,
+    /// Where the change stands in the session's log.
+    pub cursor: EventCursor,
+    /// The cursor that resumes after it.
+    pub resume_cursor: QueueChangeCursor,
+}
+
 /// One change on a queue's stream with the cursor that resumes after it, which the stream drops
 /// when it builds its frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -307,12 +323,13 @@ pub fn read_current_queue_cursor(
     })
 }
 
-/// At most `max` changes to `queue` after `cursor`, oldest first, read on `reader` in one
-/// transaction: each item a readable `agent.queueItem.*` event changed, at that event's cursor;
-/// then, once `queue`'s order mark moved past the cursor's, or while a page of waiting items is
-/// unfinished, the waiting items in the queue's order at the session's newest cursor. No event
-/// past a damaged session's last good point or in a range it skipped is read. Fails with
-/// [`QueueChangeReadError`] when SQLite refuses the read or a stored value does not read.
+/// The rows of at most `max` changes to `queue` after `cursor`, oldest first, read on `reader` in
+/// one transaction: each item a readable `agent.queueItem.*` event changed, at that event's
+/// cursor; then, once `queue`'s order mark moved past the cursor's, or while a page of waiting
+/// items is unfinished, the waiting items in the queue's order at the session's newest cursor. No
+/// event past a damaged session's last good point or in a range it skipped is read;
+/// [`compose_queue_changes`] makes the page the stream sends. Fails with [`QueueChangeReadError`]
+/// when SQLite refuses the read or a stored value does not read.
 pub fn read_queue_changes_after(
     reader: &Connection,
     read_damaged_from_sequence: impl Fn(&SessionId) -> Option<i64>,
@@ -320,7 +337,7 @@ pub fn read_queue_changes_after(
     queue: &QueueKey,
     cursor: &QueueChangeCursor,
     max: usize,
-) -> Result<Vec<QueueChange>, QueueChangeReadError> {
+) -> Result<Vec<QueueChangeRow>, QueueChangeReadError> {
     // Marked before the read, so a reorder committed after it moves the mark past this one.
     let order_mark = signals.order_mark(queue);
     let transaction = reader.unchecked_transaction()?;
@@ -331,7 +348,7 @@ pub fn read_queue_changes_after(
         .read_head(&queue.session_id)?
         .unwrap_or(START_OF_LOG_POSITION);
     let newest_cursor = encode_event_cursor(head)?;
-    let mut changes: Vec<QueueChange> = reader
+    let mut changes: Vec<QueueChangeRow> = reader
         .prepare_cached(&CHANGED_AFTER_SQL)?
         .query_map(
             named_params! {
@@ -346,12 +363,9 @@ pub fn read_queue_changes_after(
         .map(|changed| {
             let (record, sequence) = changed?;
             let sequence = i64::from(sequence);
-            Ok(QueueChange {
-                stream_change: RunQueueStreamChange {
-                    cursor: encode_event_cursor(sequence)
-                        .expect("a stored sequence is a safe integer"),
-                    item: summary_of(record),
-                },
+            Ok(QueueChangeRow {
+                record,
+                cursor: encode_event_cursor(sequence).expect("a stored sequence is a safe integer"),
                 resume_cursor: QueueChangeCursor {
                     sequence,
                     order_mark: cursor.order_mark,
@@ -380,16 +394,14 @@ pub fn read_queue_changes_after(
         let is_page_finished = waiting.len() < room;
         // Every readable event change after the cursor went out above, so the waiting items
         // resume from the newest readable sequence.
-        changes.extend(waiting.into_iter().map(|record| QueueChange {
+        changes.extend(waiting.into_iter().map(|record| QueueChangeRow {
             resume_cursor: QueueChangeCursor {
                 sequence: head,
                 order_mark,
                 waiting_place: Some(WaitingPlace::of(&record)),
             },
-            stream_change: RunQueueStreamChange {
-                cursor: newest_cursor.clone(),
-                item: summary_of(record),
-            },
+            cursor: newest_cursor.clone(),
+            record,
         }));
         // The pass of this mark is whole, so the reader stands at the mark with no page open.
         if is_page_finished && let Some(last) = changes.last_mut() {
@@ -399,6 +411,29 @@ pub fn read_queue_changes_after(
     }
     transaction.commit()?;
     Ok(changes)
+}
+
+/// The changes of one page of `rows` of a queue of `session_id`, in their order, as its stream
+/// sends them: the page's files are read in one call to `resolver`, which nothing asks when no
+/// message carries a file. Fails with [`QueueItemSummaryReadError`] when the files cannot be read.
+pub async fn compose_queue_changes(
+    resolver: &dyn AttachmentResolver,
+    session_id: &SessionId,
+    rows: Vec<QueueChangeRow>,
+) -> Result<Vec<QueueChange>, QueueItemSummaryReadError> {
+    let (records, cursors): (Vec<QueueItemRecord>, Vec<(EventCursor, QueueChangeCursor)>) = rows
+        .into_iter()
+        .map(|row| (row.record, (row.cursor, row.resume_cursor)))
+        .unzip();
+    let items = read_queue_item_summaries(resolver, session_id, records).await?;
+    Ok(items
+        .into_iter()
+        .zip(cursors)
+        .map(|(item, (cursor, resume_cursor))| QueueChange {
+            stream_change: RunQueueStreamChange { cursor, item },
+            resume_cursor,
+        })
+        .collect())
 }
 
 // Up to `room` waiting items of `queue` in its order that no readable event changed after
