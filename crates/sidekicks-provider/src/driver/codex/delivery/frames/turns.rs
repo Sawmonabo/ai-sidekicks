@@ -211,8 +211,8 @@ impl CodexFrameDelivery {
         }
         match turn_run {
             None => {
-                // A turn no run holds is a compaction's own, whose frame came before this end if
-                // it ran.
+                // A turn no run holds ends any compaction wait still armed on its conversation; a
+                // compaction that ran completed its item before its turn's end.
                 self.dependencies
                     .pending_compactions
                     .observe_turn_end(&codex_compaction_wait_key(record, &thread_id));
@@ -682,7 +682,7 @@ impl CodexFrameDelivery {
 }
 
 /// The compaction-wait key: session and thread together, since a fork or superseding resume moves
-/// the thread and a session-only key would settle on the replacement's `thread/compacted`.
+/// the thread and a session-only key would settle on the replacement's compaction item.
 /// NUL-joined, since every bounded string on this leg refuses NUL.
 pub(crate) fn codex_compaction_wait_key(record: &CodexSessionRecord, thread_id: &str) -> String {
     format!("{}\u{0}{thread_id}", record.session_id)

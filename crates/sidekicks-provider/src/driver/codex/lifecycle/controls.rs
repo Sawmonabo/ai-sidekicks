@@ -190,7 +190,7 @@ impl CodexDriver {
         Ok(wait_for_side_question_answer(answer).await?)
     }
 
-    /// Compacts the live conversation, settling on Codex's own compaction frame.
+    /// Compacts the live conversation, settling on the completion of Codex's compaction item.
     pub(crate) async fn compact_context(
         &self,
         params: CompactContextParams,

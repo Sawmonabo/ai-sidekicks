@@ -52,12 +52,22 @@ pub(crate) const CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE: &str = "collabAgentTool
 /// The v1 helper tool that spawns a helper.
 pub(crate) const CODEX_SPAWN_AGENT_TOOL: &str = "spawnAgent";
 
+/// The item of a compaction, whose `item/completed` comes only once the compacted history has
+/// replaced the old one.
+pub(crate) const CODEX_CONTEXT_COMPACTION_ITEM_TYPE: &str = "contextCompaction";
+
+/// The item of a call to a tool server's tool.
+const CODEX_MCP_TOOL_CALL_ITEM_TYPE: &str = "mcpToolCall";
+
+/// The item of a call to a tool `thread/start` declared as one the client serves.
+const CODEX_DYNAMIC_TOOL_CALL_ITEM_TYPE: &str = "dynamicToolCall";
+
 /// The item types that are a tool call, each with what its start and its end carry.
 const CODEX_TOOL_ITEM_TYPES: [&str; 7] = [
-    "commandExecution",
+    CODEX_COMMAND_ITEM_TYPE,
     "fileChange",
-    "mcpToolCall",
-    "dynamicToolCall",
+    CODEX_MCP_TOOL_CALL_ITEM_TYPE,
+    CODEX_DYNAMIC_TOOL_CALL_ITEM_TYPE,
     CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE,
     "webSearch",
     "imageView",
@@ -409,7 +419,9 @@ fn tool_activity(
 fn read_tool_name(item: &Map<String, Value>) -> &str {
     let item_type = item_type(item).unwrap_or_default();
     match item_type {
-        "mcpToolCall" | "dynamicToolCall" | CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE => {
+        CODEX_MCP_TOOL_CALL_ITEM_TYPE
+        | CODEX_DYNAMIC_TOOL_CALL_ITEM_TYPE
+        | CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE => {
             read_non_empty_string(item, "tool").unwrap_or(item_type)
         }
         _ => item_type,
@@ -442,7 +454,7 @@ fn read_invocation_body(item: &Map<String, Value>) -> Option<String> {
 // The member a tool item carries its call's arguments in.
 fn read_invocation_member(item: &Map<String, Value>) -> Option<&Value> {
     item.get(match item_type(item)? {
-        "commandExecution" => "command",
+        CODEX_COMMAND_ITEM_TYPE => "command",
         "fileChange" => "changes",
         "webSearch" => "query",
         "imageView" => "path",
@@ -460,14 +472,14 @@ fn read_omitted_patches(item: &Map<String, Value>) -> Option<Vec<TranscriptOmitt
 // the result or error the tool returned.
 fn read_result_body(item: &Map<String, Value>) -> Option<String> {
     match item_type(item)? {
-        "commandExecution" => stringify(item.get("aggregatedOutput")),
+        CODEX_COMMAND_ITEM_TYPE => stringify(item.get("aggregatedOutput")),
         "fileChange" => Some(stored_patch_files_body(&read_codex_patch_files(item))),
-        "mcpToolCall" => stringify(
+        CODEX_MCP_TOOL_CALL_ITEM_TYPE => stringify(
             item.get("error")
                 .filter(|error| !error.is_null())
                 .or_else(|| item.get("result")),
         ),
-        "dynamicToolCall" => stringify(item.get("contentItems")),
+        CODEX_DYNAMIC_TOOL_CALL_ITEM_TYPE => stringify(item.get("contentItems")),
         _ => None,
     }
 }

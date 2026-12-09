@@ -56,9 +56,6 @@ pub(crate) const CODEX_THREAD_STATUS_CHANGED_METHOD: &str = "thread/status/chang
 /// What every item frame's method starts with.
 pub(crate) const CODEX_ITEM_METHOD_PREFIX: &str = "item/";
 
-/// The `thread/compacted` method, which settles a compaction the person asked for.
-pub(crate) const CODEX_THREAD_COMPACTED_METHOD: &str = "thread/compacted";
-
 /// The `skills/changed` method, on which the held command list is read again.
 pub(crate) const CODEX_SKILLS_CHANGED_METHOD: &str = "skills/changed";
 
@@ -161,7 +158,6 @@ pub(crate) enum CodexInboundMethod {
     TurnPlanUpdated,
     ThreadSettingsUpdated,
     ThreadTokenUsageUpdated,
-    ThreadCompacted,
     ThreadClosed,
     ThreadStatusChanged,
     ServerRequestResolved,
@@ -276,7 +272,6 @@ impl CodexInboundMethod {
             Self::TurnPlanUpdated => "turn/plan/updated",
             Self::ThreadSettingsUpdated => CODEX_THREAD_SETTINGS_UPDATED_METHOD,
             Self::ThreadTokenUsageUpdated => CODEX_THREAD_TOKEN_USAGE_METHOD,
-            Self::ThreadCompacted => CODEX_THREAD_COMPACTED_METHOD,
             Self::ThreadClosed => "thread/closed",
             Self::ThreadStatusChanged => CODEX_THREAD_STATUS_CHANGED_METHOD,
             Self::ServerRequestResolved => "serverRequest/resolved",
@@ -370,9 +365,6 @@ impl CodexInboundMethod {
             ),
             Self::ThreadTokenUsageUpdated => {
                 notification(USAGE, Reads("metered by the usage accountant"))
-            }
-            Self::ThreadCompacted => {
-                notification(USAGE, Reads("settles a compaction the person asked for"))
             }
             Self::ThreadClosed => notification(
                 LIFECYCLE,

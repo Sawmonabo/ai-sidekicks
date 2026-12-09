@@ -83,6 +83,8 @@ pub(super) struct LiveCodexSession {
     pub(super) questions: Arc<PortRegistration<Arc<dyn QuestionPort>>>,
     /// The run engine and its dispatch, which record each call the driver makes.
     pub(super) engine: Arc<RecordingRunEngine>,
+    /// Opens the run of each turn Codex starts by itself, none until a test names a binding.
+    pub(super) daemon_turn_bindings: Arc<TestDaemonTurnBindings>,
 }
 
 /// The binding store the driver writes, holding the database its file is in for as long as the
@@ -151,10 +153,11 @@ impl LiveCodexSession {
                 .register(Arc::clone(&engine) as _)
                 .is_ok()
         );
+        let daemon_turn_bindings = Arc::new(TestDaemonTurnBindings::new(agent_id));
         assert!(
             ports
                 .daemon_turn_bindings
-                .register(Arc::new(TestDaemonTurnBindings::new(agent_id)))
+                .register(Arc::clone(&daemon_turn_bindings) as _)
                 .is_ok()
         );
         assert!(ports.message_taken.register(queue.clone()).is_ok());
@@ -267,6 +270,7 @@ impl LiveCodexSession {
             queue,
             questions,
             engine,
+            daemon_turn_bindings,
         }
     }
 }

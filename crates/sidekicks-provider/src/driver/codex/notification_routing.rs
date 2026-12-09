@@ -1,9 +1,9 @@
 //! A session's routing band: its frame router, usage accountant and terminal gate, kept together on
 //! the session's task so no frame routes to an unmetered conversation. The session's conversation
 //! is bound at each establishment; each notification is then routed, its usage metered, its
-//! context window read, a compaction wait settled on its boundary, a helper's child run started
-//! and ended, a tool server's startup on the session's own conversation reported to its status
-//! sink, and every frame the router keeps handed to the frame delivery.
+//! context window read, a compaction wait settled on its compaction item, a helper's child run
+//! started and ended, a tool server's startup on the session's own conversation reported to its
+//! status sink, and every frame the router keeps handed to the frame delivery.
 
 use std::collections::{HashMap, HashSet};
 
@@ -19,13 +19,13 @@ use tokio::time::Instant;
 
 use crate::compaction_wait::PendingCompactionRegistry;
 use crate::driver::codex::DESCRIPTOR;
-use crate::driver::codex::compaction::read_codex_compaction_boundary_position;
 use crate::driver::codex::delivery::children::{CodexHelperStart, read_codex_helper_thread};
 use crate::driver::codex::delivery::frames::turns::codex_compaction_wait_key;
 use crate::driver::codex::delivery::frames::{CodexFrameDelivery, CodexFrameDispatch};
+use crate::driver::codex::delivery::rows::CODEX_CONTEXT_COMPACTION_ITEM_TYPE;
 use crate::driver::codex::event_normalizer::{
     CODEX_ITEM_COMPLETED_METHOD, CODEX_MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD,
-    CODEX_THREAD_COMPACTED_METHOD, CODEX_THREAD_TOKEN_USAGE_METHOD, CODEX_TURN_COMPLETED_METHOD,
+    CODEX_THREAD_TOKEN_USAGE_METHOD, CODEX_TURN_COMPLETED_METHOD,
     classify_codex_frame_family_for_routing,
 };
 use crate::driver::codex::mcp::status_list::list_codex_mcp_server_statuses;
@@ -449,7 +449,7 @@ impl CodexSessionRouting {
                         .context_windows
                         .extend(read_context_window(&usage, &frame.params));
                 }
-                self.observe_compaction_boundary(record, frame);
+                self.observe_compaction_item(record, frame);
                 self.complete_child_on_terminal(delivery, record, frame)
                     .await;
                 self.deliver(delivery, record, frame, route, routed).await;
@@ -569,19 +569,25 @@ impl CodexSessionRouting {
         }
     }
 
-    // Settles a compaction wait on `thread/compacted`, keyed on the frame's own conversation,
-    // since the record's has moved on at a rewind; an unarmed key settles nothing.
-    fn observe_compaction_boundary(&self, record: &CodexSessionRecord, frame: &CodexRoutableFrame) {
-        if frame.method != CODEX_THREAD_COMPACTED_METHOD {
+    // Settles a compaction wait on its compaction item's `item/completed`, which Codex sends only
+    // once the compacted history has replaced the old one. Keyed on the frame's own conversation,
+    // since the record's has moved on at a rewind; an unarmed key settles nothing. The item states
+    // no boundary position.
+    fn observe_compaction_item(&self, record: &CodexSessionRecord, frame: &CodexRoutableFrame) {
+        if frame.method != CODEX_ITEM_COMPLETED_METHOD {
             return;
         }
         let Some(thread_id) = &frame.thread_id else {
             return;
         };
-        self.pending_compactions.observe_boundary(
-            &codex_compaction_wait_key(record, thread_id),
-            read_codex_compaction_boundary_position(&frame.params),
-        );
+        // Only the item's type is read; params that do not read as an object settle nothing.
+        let item_type = read_codex_object::<CompletedItemFrame>(frame.params.get())
+            .and_then(|completed| completed.item?.item_type);
+        if item_type.as_deref() != Some(CODEX_CONTEXT_COMPACTION_ITEM_TYPE) {
+            return;
+        }
+        self.pending_compactions
+            .observe_boundary(&codex_compaction_wait_key(record, thread_id), None);
     }
 
     // Lets go of a helper whose turn ended: its router entry and usage base, and for a subagent
@@ -820,6 +826,18 @@ fn read_context_window(
         breakdown,
         is_conversation_start: usage.cumulative.total == Some(window_used_tokens),
     })
+}
+
+/// The member of an `item/completed` frame the compaction settle reads.
+#[derive(Deserialize)]
+struct CompletedItemFrame {
+    item: Option<CompletedItemType>,
+}
+
+#[derive(Deserialize)]
+struct CompletedItemType {
+    #[serde(rename = "type")]
+    item_type: Option<String>,
 }
 
 /// The members of `turn/completed` the terminal check reads.

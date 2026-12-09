@@ -1,34 +1,25 @@
 //! Codex compaction: `thread/compact/start` sent on a session's conversation, `applied` only once
-//! the `thread/compacted` frame proves it ran, and the boundary position that frame carries.
+//! the compaction item's `item/completed` proves the compacted history replaced the old one. The
+//! item states no boundary position, so `applied` carries none.
 
-use serde::Deserialize;
-use serde_json::value::RawValue;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::compaction::{
     AgentRunContextCompactResponse, CompactionFailure,
 };
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_std::error_description::describe_error;
 
 use crate::compaction_wait::{CompactionWaitTerminal, PendingCompactionRegistry};
 use crate::driver::codex::DESCRIPTOR;
 use crate::driver::codex::app_server_protocol::ThreadCompactStartParams;
-use crate::driver::codex::transport::connection::{CodexAppServerConnection, read_codex_object};
+use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
 
 /// Codex's own compaction request, answered before the compaction runs.
 const CODEX_THREAD_COMPACT_START_METHOD: &str = "thread/compact/start";
-
-/// The member of a `thread/compacted` frame the boundary is read from.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CompactedFrame {
-    boundary_position: Option<Value>,
-}
 
 /// The conversation one compaction runs on, and where its diagnostics name it.
 pub(crate) struct CodexCompactionTarget<'target> {
@@ -43,8 +34,8 @@ pub(crate) struct CodexCompactionTarget<'target> {
 }
 
 /// Sends `thread/compact/start` on `connection` with the wait armed first, so an early frame is
-/// seen, and answers `applied` only on the compaction frame; every other end is `failed` with its
-/// reason, reported as a diagnostic.
+/// seen, and answers `applied`, with no boundary position, only on the compaction item's
+/// completion; every other end is `failed` with its reason, reported as a diagnostic.
 pub(crate) async fn dispatch_codex_compaction(
     connection: &CodexAppServerConnection,
     pending_compactions: &PendingCompactionRegistry,
@@ -70,7 +61,7 @@ pub(crate) async fn dispatch_codex_compaction(
     let (reason, terminal) = match settlement.terminal {
         CompactionWaitTerminal::Observed => {
             return AgentRunContextCompactResponse::Applied {
-                boundary_position: settlement.boundary_position.and_then(SafeInt::new),
+                boundary_position: None,
             };
         }
         CompactionWaitTerminal::NotCompacted => (CompactionFailure::NotCompacted, "notCompacted"),
@@ -82,14 +73,6 @@ pub(crate) async fn dispatch_codex_compaction(
         .expect("only an observed compaction has no failure detail");
     report_compaction_end(&target, detail, terminal);
     AgentRunContextCompactResponse::Failed { reason }
-}
-
-/// The boundary position a `thread/compacted` frame carries: only a non-negative integer, since
-/// Codex's frame names only the thread and turn today, so a build that adds one is read.
-pub(crate) fn read_codex_compaction_boundary_position(params: &RawValue) -> Option<u64> {
-    read_codex_object::<CompactedFrame>(params.get())
-        .and_then(|frame| frame.boundary_position)
-        .and_then(|position| position.as_u64())
 }
 
 fn report_compaction_end(target: &CodexCompactionTarget<'_>, detail: &str, terminal: &str) {
