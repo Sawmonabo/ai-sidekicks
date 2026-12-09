@@ -13,6 +13,7 @@ use sidekicks_provider::driver::session_control::{
 };
 use tokio::sync::oneshot;
 
+use crate::compaction::turn::CodexCompactionWithdrawal;
 use crate::run::turn_end_waiters::CodexRecordExit;
 use crate::session::calls::ask_codex_session;
 use crate::session::errors::CodexError;
@@ -66,22 +67,22 @@ pub(crate) enum CodexLifecycleCall {
         reply: oneshot::Sender<Result<CodexSideQuestionAnswer, CodexError>>,
     },
     /// Begins a compaction of the session's live conversation: reads it only while no turn of the
-    /// session is in flight, since Codex's compaction aborts a running turn, and marks the
-    /// compaction asked for where the reading has a connection to send on, so no turn the daemon
-    /// starts goes out before it ends.
+    /// session is in flight and no goal's run waits for the next turn Codex starts by itself, since
+    /// Codex's compaction aborts a running turn, and marks it where the reading can be sent on.
     BeginCompaction {
         /// The id the mark carries, which the call chose.
         compaction_id: u64,
         /// Where the reading goes, `None` while a turn is in flight, so nothing is sent.
         reply: oneshot::Sender<Option<CodexConversationReading>>,
     },
-    /// Withdraws the compaction asked for while Codex has not started its turn: its call ended
-    /// before its wait settled, or no turn of it started within the request deadline after
-    /// Codex's answer. Another call's mark stays.
+    /// Withdraws the call's compaction as `withdrawal` allows; another call's mark stays.
     WithdrawCompaction {
         /// The id of the mark to withdraw.
         compaction_id: u64,
-        /// Whether it was withdrawn, `false` once its turn started or for another call's mark.
+        /// Why the call withdraws it.
+        withdrawal: CodexCompactionWithdrawal,
+        /// Whether the call let its mark go; `false` for one the task ended in a given-back turn's
+        /// words, its wait settled.
         reply: oneshot::Sender<bool>,
     },
     /// Reads the session's live conversation, which a resource list runs on.

@@ -410,9 +410,9 @@ impl CodexSessionRecord {
     }
 
     /// Whether a turn runs, is starting or is still ending, the person's compaction waits for its
-    /// turn or runs, or one Codex started by itself is opening or runs with no run, so input the
-    /// daemon sends would fold into it. The opening of `opening_turn_id` itself does not count, for
-    /// the run that opening starts.
+    /// turn, holds one provisionally or runs, or one Codex started by itself is opening, is owed
+    /// its opening or runs with no run, so input the daemon sends would fold into it. The opening
+    /// of `opening_turn_id` itself does not count, for the run that opening starts.
     pub(crate) fn is_turn_in_flight(&self, opening_turn_id: Option<&str>) -> bool {
         self.delivery.compaction.is_some()
             || self.is_turn_besides_compaction_in_flight(opening_turn_id)

@@ -12,7 +12,6 @@ use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::CallbackToolHost;
-use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
 use sidekicks_provider::driver::SessionSpawnContextResolver;
 use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
 use sidekicks_provider::driver::error_causes::{
@@ -110,8 +109,6 @@ pub(crate) struct CodexSessionEstablishmentDependencies {
     pub(crate) delivery: Arc<CodexFrameDelivery>,
     /// The driver's run routes, which an adopted conversation's live turns are bound on again.
     pub(crate) run_routes: Arc<CodexRunRoutes>,
-    /// The compaction waits each session's routing band settles.
-    pub(crate) pending_compactions: PendingCompactionRegistry,
     /// The provider command lists, whose list read before a resume is dropped.
     pub(crate) provider_commands: Arc<CodexProviderCommandCache>,
     /// Which provider process runs each session, where each session's service process is kept.
@@ -434,7 +431,7 @@ impl CodexSessionEstablishment {
         } else {
             ThreadBaseEstablishment::Fresh
         };
-        let mut routing = CodexSessionRouting::new(self.dependencies.pending_compactions.clone());
+        let mut routing = CodexSessionRouting::new();
         let thread_id = record.thread_id.clone();
         let delivery = &self.dependencies.delivery;
         let mut routed = routing

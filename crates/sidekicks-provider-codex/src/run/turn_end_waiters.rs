@@ -1,9 +1,12 @@
 //! Waiting on a session's turns: an undo, a faster-model retry, a start, a goal set or clear and
 //! `Allow once` wait, after the daemon sent `turn/interrupt`, which Codex answers on acceptance,
-//! for the turn's `turn/completed`, a start also for the person's compaction to end, and a fork
-//! onto a changed config for the session to go idle.
-//! The waits live beside the record on the session's task, which settles them after each frame;
-//! each is bound by a deadline, so a turn that never ends or starts cannot hold anything forever.
+//! for the turn's `turn/completed`, a start also for the person's compaction to end, a fork onto a
+//! changed config for the session to go idle, and the person's compaction for a turn to take and
+//! for a taken turn to be given back.
+//! The waits live beside the record on the session's task, which settles them after each frame.
+//! A wait given a deadline ends with it, so a turn that never ends or starts holds nothing
+//! forever; a wait for the session to go idle may go without one, and a compaction's wait for its
+//! turn's give-back always does, its call ending with the compaction's own wait instead.
 //! A turn its service dropped ends the wait as not ended, and a session's close refuses it.
 
 use std::sync::OnceLock;
@@ -13,6 +16,7 @@ use sidekicks_contracts::session::id::SessionId;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
+use crate::compaction::turn::CodexCompaction;
 use crate::session::errors::CodexError;
 use crate::session::state::CodexSessionRecord;
 use crate::transport::connection::CODEX_REQUEST_TIMEOUT;
@@ -21,7 +25,7 @@ use crate::transport::connection::CODEX_REQUEST_TIMEOUT;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CodexTurnWait {
     /// The turn `turn_id` to end: neither live, nor stopped by the daemon and still ending, nor
-    /// started by Codex with no run, nor running the person's compaction.
+    /// started by Codex with no run, nor held by the person's compaction.
     End {
         /// The turn.
         turn_id: String,
@@ -33,6 +37,19 @@ pub(crate) enum CodexTurnWait {
     TurnInFlight,
     /// No turn to run, start, still end or open its run, so the session is idle.
     Idle,
+    /// The person's compaction `compaction_id` no longer waiting for its turn: it holds one, or
+    /// it ended.
+    CompactionTurnTaken {
+        /// The compaction's id.
+        compaction_id: u64,
+    },
+    /// The person's compaction `compaction_id` waiting for its turn again, the turn it held given
+    /// back. Never answered once the compaction ended, since the session's task settles its wait
+    /// before it clears the mark.
+    CompactionTurnGivenBack {
+        /// The compaction's id.
+        compaction_id: u64,
+    },
 }
 
 /// How a record stopped being its session's: the session closed, or it goes on without the record.
@@ -155,7 +172,7 @@ impl CodexTurnWait {
                 record.active_turn_run(turn_id).is_some()
                     || record.ending_turn_ids().contains(&turn_id.as_str())
                     || record.delivery.unowned_turn_ids.contains(turn_id)
-                    || record.delivery.is_compaction_turn(turn_id)
+                    || record.delivery.is_turn_taken_by_compaction(turn_id)
             }
             Self::StoppedTurns => {
                 !record.ending_turn_ids().is_empty()
@@ -164,6 +181,20 @@ impl CodexTurnWait {
             }
             Self::TurnInFlight => !record.is_turn_besides_compaction_in_flight(None),
             Self::Idle => record.is_turn_in_flight(None),
+            Self::CompactionTurnTaken { compaction_id } => {
+                is_compaction_waiting_for_turn(record, *compaction_id)
+            }
+            Self::CompactionTurnGivenBack { compaction_id } => {
+                !is_compaction_waiting_for_turn(record, *compaction_id)
+            }
         }
     }
+}
+
+// Whether the person's compaction `compaction_id` waits for its turn on `record`.
+fn is_compaction_waiting_for_turn(record: &CodexSessionRecord, compaction_id: u64) -> bool {
+    matches!(
+        &record.delivery.compaction,
+        Some(CodexCompaction::Requested { compaction_id: marked, .. }) if *marked == compaction_id
+    )
 }

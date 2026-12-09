@@ -4,7 +4,7 @@
 //! list; its errors, which the end's failure reads and whose retries file a retried request's row;
 //! the safety hold Codex keeps on it until its answer starts; the hook runs that block its prompt;
 //! the asks it held, which its end or Codex's own settle withdraws; and the person's compaction,
-//! which its own turn's start, taken by no run, and end carry.
+//! whose turn no run takes, and whose proven turn's end ends it.
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::usage::{ApiRetryErrorKind, UsageApiRequestRetriedPayload};
@@ -122,13 +122,10 @@ impl CodexFrameDelivery {
     }
 
     /// Opens the started turn `turn_id` on the run that holds it: its run epoch given, then its
-    /// execution and its numbered turn opened, once. A turn no run holds is reported unattributed,
-    /// but for the person's compaction's, which no run takes.
+    /// execution and its numbered turn opened, once. A turn no run holds is reported unattributed.
     pub(crate) async fn open_started_turn(&self, record: &mut CodexSessionRecord, turn_id: &str) {
         let Some(turn_run) = self.turn_run_for(record, turn_id) else {
-            if !record.delivery.is_compaction_turn(turn_id) {
-                report_unattributed(TURN_STARTED_METHOD, Some(turn_id));
-            }
+            report_unattributed(record, TURN_STARTED_METHOD, Some(turn_id));
             return;
         };
         record
@@ -142,7 +139,8 @@ impl CodexFrameDelivery {
     // live turn's run ends through the terminal gate, as does a pause's turn that failed by itself.
     // A held continuation's end is written as the daemon's, its run left live. An interrupted
     // turn's end is written by the run engine, a paused one's by run control, and a retried one's
-    // run goes on in the turn the retry sends. The person's compaction's turn ends the compaction.
+    // run goes on in the turn the retry sends. The person's compaction's proven turn ends the
+    // compaction.
     pub(super) async fn deliver_turn_completed(
         &self,
         record: &mut CodexSessionRecord,
@@ -218,10 +216,10 @@ impl CodexFrameDelivery {
         }
         match turn_run {
             None => {
-                // The compaction's turn is held by no run; its words are read before the turn's
-                // memory is forgotten below.
+                // The compaction's proven turn is held by no run; its words are read before the
+                // turn's memory is forgotten below.
                 if !self.end_compaction_turn(record, &turn_id, members) {
-                    report_unattributed(TURN_COMPLETED_METHOD, Some(&turn_id));
+                    report_unattributed(record, TURN_COMPLETED_METHOD, Some(&turn_id));
                 }
             }
             Some(turn_run) => {
@@ -529,7 +527,7 @@ impl CodexFrameDelivery {
                 }
             }
             // The run ended before its turn opened, so the turn has no run to number it.
-            Ok(None) => report_unattributed(TURN_STARTED_METHOD, Some(turn_id)),
+            Ok(None) => report_unattributed(record, TURN_STARTED_METHOD, Some(turn_id)),
             Err(error) => CodexTransportDiagnostic::PortDeliveryFailed {
                 provider_account_id: Some(record.provider_account_id.clone()),
                 port: CodexDeliveryPort::TurnStart,
@@ -711,32 +709,37 @@ pub(super) fn read_prompt_hook_run(
         return;
     };
     let status = run.get("status").and_then(Value::as_str);
-    let is_blocked = status == Some("blocked");
-    let is_stopped = status == Some("stopped");
-    let mut words: Vec<String> = Vec::new();
-    if is_blocked || is_stopped {
-        words.extend(
-            run.get("entries")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|entry| entry.get("text").and_then(Value::as_str))
-                .filter(|text| !text.is_empty())
-                .map(str::to_owned),
-        );
-        if words.is_empty()
-            && let Some(message) = read_non_empty_string(run, "statusMessage")
-        {
-            words.push(message.to_owned());
-        }
-    }
     dispatch.prompt_hook_runs.push(CodexPromptHookRun {
         turn_id: read_non_empty_string(members, "turnId").map(str::to_owned),
         run_id: run_id.to_owned(),
-        is_blocked,
-        is_stopped,
-        words,
+        is_blocked: status == Some("blocked"),
+        is_stopped: status == Some("stopped"),
+        words: read_hook_stop_words(run).unwrap_or_default(),
     });
+}
+
+/// The words of a hook run, a `hook/completed`'s `run`, that blocked or stopped what it ran on:
+/// its entries' text, else its status message, possibly none; `None` for any other status.
+pub(crate) fn read_hook_stop_words(run: &Map<String, Value>) -> Option<Vec<String>> {
+    let status = run.get("status").and_then(Value::as_str);
+    if status != Some("blocked") && status != Some("stopped") {
+        return None;
+    }
+    let mut words: Vec<String> = run
+        .get("entries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("text").and_then(Value::as_str))
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if words.is_empty()
+        && let Some(message) = read_non_empty_string(run, "statusMessage")
+    {
+        words.push(message.to_owned());
+    }
+    Some(words)
 }
 
 // An error Codex retries marks the turn retried; one it will not retry is the turn's final error,

@@ -1,6 +1,7 @@
 //! A live session's service restarted after the executor's end, and a compaction the person
 //! asked for, run in a turn of Codex's own that holds back the session's turns, settled on Codex's
-//! compaction item or failed in Codex's words, through the driver.
+//! compaction item in that turn, past another turn Codex started first, or failed in Codex's
+//! words, through the driver.
 
 use std::future::poll_fn;
 use std::pin::pin;
@@ -34,6 +35,9 @@ use crate::session::test_fixture::{TEST_THREAD, turn_completed, turn_reply, turn
 
 /// The turn Codex runs a compaction in.
 const COMPACTION_TURN: &str = "turn-compaction";
+
+/// A turn Codex starts by itself just before its compaction's, such as a goal's next turn.
+const GOAL_TURN: &str = "turn-goal";
 
 /// How long a test watches for a turn start the compaction holds back.
 const HELD_START_WATCH: Duration = Duration::from_millis(300);
@@ -75,8 +79,8 @@ async fn an_executor_s_end_restarts_its_service_under_the_recovery_s_mark() {
 // A compaction ends applied once Codex completes its compaction item, which lands the session's
 // compacted row on the session itself, since no run takes the compaction's turn. Killed by waiting
 // on any frame Codex does not send, which leaves the wait unsettled until the timeout fails it, and
-// by opening a run for the compaction's turn, which fails on this session with no binding to open
-// and stops the turn, holding its task on Codex's answer.
+// by opening a run for the compaction's turn instead of holding it: no turn is then proven the
+// compaction's, so its item settles nothing and the compaction never ends applied.
 #[tokio::test]
 async fn a_compaction_ends_applied_on_codexs_compaction_item() {
     let LiveCodexSession {
@@ -225,6 +229,56 @@ async fn a_failed_codex_compaction_ends_not_compacted_with_codexs_words() {
             detail: read_provider_words("You’ve hit your usage limit."),
         }
     );
+}
+
+// A compaction asked as Codex starts another turn by itself, which Codex's compaction replaces,
+// ends applied on the compaction item of its own turn: the replaced turn, given back at its end,
+// has its run's opening attempted, which fails on this session with no binding to open, the
+// compaction's own turn has none attempted, and no turn is interrupted. Killed by deleting the
+// proof: the compaction's turn then ends unproven and is given back too, a second opening is
+// attempted, and the wait never settles.
+#[tokio::test]
+async fn a_codex_compaction_settles_on_the_turn_its_item_confirms() {
+    let LiveCodexSession {
+        driver,
+        session_id,
+        mut scripted,
+        engine,
+        ..
+    } = LiveCodexSession::idle().await;
+    let compacting = driver.compact_context(CompactContextParams { session_id });
+    let answering = async {
+        let request = scripted.next_request("thread/compact/start").await;
+        let script = &scripted.script;
+        script.answer(&request, &json!({}));
+        script.send(&turn_started(GOAL_TURN));
+        script.send(&turn_completed(TEST_THREAD, GOAL_TURN, "interrupted"));
+        script.send(&turn_started(COMPACTION_TURN));
+        for method in ["item/started", "item/completed"] {
+            script.send(&compaction_item_frame(method));
+        }
+        script.send(&turn_completed(TEST_THREAD, COMPACTION_TURN, "completed"));
+    };
+
+    let (compacted, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(compacting, answering)
+    })
+    .await
+    .expect("the compaction settles");
+
+    assert_eq!(
+        compacted.expect("the compaction is answered"),
+        SessionContextCompactResponse::Applied {}
+    );
+    // The compaction's turn ends after the wait settled, so its frames are given time to apply.
+    let sent = scripted.script.next_sent_within(HELD_START_WATCH).await;
+    assert!(sent.is_none(), "no turn is interrupted: {sent:?}");
+    let run_opens = engine
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, EngineCall::StartDaemonTurn(_)))
+        .count();
+    assert_eq!(run_opens, 1, "only the replaced turn's run is attempted");
 }
 
 impl CodexServiceEvents for DriverExecutorEnds {

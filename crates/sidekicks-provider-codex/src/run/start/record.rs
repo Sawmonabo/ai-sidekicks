@@ -177,11 +177,12 @@ pub(crate) struct CodexRunCallDependencies {
 
 /// Takes a turn's start on the record, on the session's task: refuses a turn its run withdrew, any
 /// other once the session's close began, so no turn starts between the close's interrupts and its
-/// let-go, one while a turn Codex started by itself runs as a run's, and a turn the daemon starts
-/// while any turn is in flight, since Codex would fold it in; owes a wait for a held account switch
-/// to land, whose login would cut the turn, a wait for the person's compaction to end, a wait or
-/// a fork first where one is owed; else adopts the run's binding, resolves the turn's output speed
-/// against the model's tier list and puts the run first among the runs whose turn is starting.
+/// let-go, one while a turn Codex started by itself runs as a run's or is owed its run's opening,
+/// and a turn the daemon starts while any turn is in flight, since Codex would fold it in; owes a
+/// wait for a held account switch to land, whose login would cut the turn, a wait for the person's
+/// compaction to end, a wait or a fork first where one is owed; else adopts the run's binding,
+/// resolves the turn's output speed against the model's tier list and puts the run first among the
+/// runs whose turn is starting.
 pub(crate) async fn begin_codex_turn_start(
     task: &mut CodexSessionTask<'_>,
     dependencies: &CodexRunCallDependencies,
@@ -222,11 +223,13 @@ pub(crate) async fn begin_codex_turn_start(
     if !record.ending_turn_ids().is_empty() || !record.delivery.unowned_turn_ids.is_empty() {
         return CodexTurnBeginAnswer::WaitForStoppedTurns;
     }
+    // A turn the person's compaction let go runs in Codex while its run is owed its opening.
     let is_self_started_turn_running = record
         .delivery
         .self_started_turn_ids
         .iter()
-        .any(|turn_id| record.active_turn_run(turn_id).is_some());
+        .any(|turn_id| record.active_turn_run(turn_id).is_some())
+        || record.delivery.self_started_turn_opening.is_some();
     if is_self_started_turn_running {
         return session_turn_in_flight();
     }

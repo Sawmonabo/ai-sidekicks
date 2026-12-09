@@ -1,9 +1,9 @@
 //! Codex compaction: the person's `/compact` sent as `thread/compact/start` on a session's
 //! conversation, which Codex answers at once and runs in a turn of its own, `applied` only once the
-//! compaction item's `item/completed` proves the compacted history replaced the old one; that
-//! compaction on the session's task, from its mark to its turn's end (`turn`); and every
-//! compaction item of the session's conversation, with its row and the readings it holds back
-//! (`item`).
+//! compaction item's `item/completed` in that turn proves the compacted history replaced the old
+//! one; that compaction on the session's task, from its mark through the turns it holds until one
+//! is proven its, to that turn's end (`turn`); and every compaction item of the session's
+//! conversation, with its row and the readings it holds back (`item`).
 
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,13 +26,16 @@ use tokio::sync::oneshot;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{THREAD_COMPACT_START_METHOD, ThreadCompactStartParams};
+use crate::compaction::turn::CodexCompactionWithdrawal;
 use crate::delivery::memory::CodexDeliveryMemory;
+use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
+use crate::session::calls::wait_for_codex_turns;
 use crate::session::errors::CodexError;
 use crate::session::inbound::{CodexSessionInbound, CodexSessionInboundSender};
 use crate::session::lifecycle_call::{
     CodexConversationReading, CodexLifecycleCall, call_codex_lifecycle,
 };
-use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
+use crate::transport::connection::CodexAppServerConnection;
 
 pub(crate) mod item;
 pub(crate) mod turn;
@@ -53,9 +56,8 @@ pub(crate) struct CodexCompactionTarget<'target> {
 }
 
 /// One call's compaction mark on its session's task, held from before the mark is asked for:
-/// dropped while still owed, as a call that failed or was dropped before its wait settled is, it
-/// withdraws its own mark while its turn has not started, so nothing is left holding the
-/// session's runs.
+/// dropped while still owed, as a call dropped before its wait settled is, it withdraws its mark,
+/// a turn the mark holds staying held with no call waiting.
 pub(crate) struct CodexCompactionMark<'inbound> {
     inbound: &'inbound CodexSessionInboundSender,
     // The id the mark carries, so this call's withdrawal never clears another call's mark.
@@ -89,12 +91,11 @@ impl<'inbound> CodexCompactionMark<'inbound> {
     }
 }
 
-/// Sends `thread/compact/start` on `connection` with the wait armed first, so an early frame is
-/// seen, for the compaction `mark` holds on its session's task, and answers `applied` only on the
-/// compaction item's completion. Codex answers before it starts the compaction's turn, so a turn
-/// not started within the request deadline after the answer ends it `failed {providerError}`, as
-/// Codex's error answer to the request does with its words; every other end is `failed` with its
-/// reason, reported as a diagnostic.
+/// Sends `thread/compact/start` on `connection`, the wait armed first, for the compaction `mark`
+/// holds, and answers `applied` only on the compaction item's completion in its proven turn. While
+/// it waits for a turn, none taken within the request deadline ends it `failed {providerError}`,
+/// or in the words of the turn it last gave back where that turn failed; every other end is
+/// `failed` with its reason, reported as a diagnostic.
 pub(crate) async fn dispatch_codex_compaction(
     connection: &CodexAppServerConnection,
     mut mark: CodexCompactionMark<'_>,
@@ -112,6 +113,15 @@ pub(crate) async fn dispatch_codex_compaction(
         .await;
     if let Err(error) = sent {
         drop(wait);
+        // A request written but unanswered may still have queued the compaction; any other
+        // failure is Codex's refusal or never reached Codex, so none was queued.
+        let withdrawal = if matches!(error, CodexError::Unanswered { .. }) {
+            CodexCompactionWithdrawal::CallEnded
+        } else {
+            CodexCompactionWithdrawal::SendFailed
+        };
+        request_compaction_withdrawal(mark.inbound, mark.compaction_id, withdrawal).await;
+        mark.is_owed = false;
         report_compaction_end(
             &target,
             &describe_error(&error),
@@ -123,23 +133,53 @@ pub(crate) async fn dispatch_codex_compaction(
         };
     }
     let mut settled = pin!(wait.settled());
-    let terminal = match tokio::time::timeout(CODEX_REQUEST_TIMEOUT, &mut settled).await {
-        Ok(terminal) => terminal,
-        Err(_elapsed) => {
+    let compaction_id = mark.compaction_id;
+    // The settle is read first: the session's task settles the wait before it clears the mark,
+    // which answers the turn waits.
+    let terminal = loop {
+        let deadline = CodexTurnEndDeadline::for_request();
+        let taken = tokio::select! {
+            biased;
+            terminal = &mut settled => break terminal,
+            taken = wait_for_codex_turns(
+                mark.inbound,
+                CodexTurnWait::CompactionTurnTaken { compaction_id },
+                Some(&deadline),
+            ) => taken,
+        };
+        if !matches!(taken, Ok(true))
+            && request_compaction_withdrawal(
+                mark.inbound,
+                compaction_id,
+                CodexCompactionWithdrawal::TurnOverdue,
+            )
+            .await
+        {
             mark.is_owed = false;
-            if withdraw_compaction(mark.inbound, mark.compaction_id).await {
-                report_compaction_end(
-                    &target,
-                    "codex started no compaction turn within the request deadline",
-                    CompactionFailure::ProviderError,
-                );
-                return SessionContextCompactResponse::Failed {
-                    reason: CompactionFailure::ProviderError,
-                    detail: None,
-                };
-            }
-            // Its turn started, so the wait ends with that turn or with the session's process.
-            settled.await
+            report_compaction_end(
+                &target,
+                "codex started no compaction turn within the request deadline",
+                CompactionFailure::ProviderError,
+            );
+            return SessionContextCompactResponse::Failed {
+                reason: CompactionFailure::ProviderError,
+                detail: None,
+            };
+        }
+        // A turn was taken, or the compaction ended, its wait settled: the wait rides that turn
+        // until its give-back.
+        let given_back = tokio::select! {
+            biased;
+            terminal = &mut settled => break terminal,
+            given_back = wait_for_codex_turns(
+                mark.inbound,
+                CodexTurnWait::CompactionTurnGivenBack { compaction_id },
+                None,
+            ) => given_back,
+        };
+        // A task that let its record go released the wait as it went.
+        if !matches!(given_back, Ok(true)) {
+            break (&mut settled).await;
         }
     };
     mark.is_owed = false;
@@ -163,24 +203,32 @@ impl Drop for CodexCompactionMark<'_> {
         let _gone = self.inbound.push(CodexSessionInbound::Lifecycle(
             CodexLifecycleCall::WithdrawCompaction {
                 compaction_id: self.compaction_id,
+                withdrawal: CodexCompactionWithdrawal::CallEnded,
                 reply,
             },
         ));
     }
 }
 
-/// Forgets the session's compaction and its open compaction item, which no frame of theirs ends
-/// any longer: the session's process ended, or the session moved off the conversation.
+/// Forgets the session's compaction, its open compaction item and a turn it let go whose run is
+/// still owed its opening, which no frame of theirs ends any longer: the session's process ended,
+/// or the session moved off the conversation.
 pub(crate) fn forget_codex_compaction(memory: &mut CodexDeliveryMemory) {
     memory.compaction = None;
     memory.compaction_item = None;
+    memory.self_started_turn_opening = None;
 }
 
-// Withdraws the compaction `compaction_id` on the session's task while Codex has not started its
-// turn; `true` when it had not.
-async fn withdraw_compaction(inbound: &CodexSessionInboundSender, compaction_id: u64) -> bool {
+// Asks the session's task to withdraw the compaction `compaction_id` as `withdrawal` allows;
+// `true` when it did, `false` once it holds a turn or ended, its wait settled.
+async fn request_compaction_withdrawal(
+    inbound: &CodexSessionInboundSender,
+    compaction_id: u64,
+    withdrawal: CodexCompactionWithdrawal,
+) -> bool {
     let withdrawn = call_codex_lifecycle(inbound, |reply| CodexLifecycleCall::WithdrawCompaction {
         compaction_id,
+        withdrawal,
         reply,
     })
     .await;

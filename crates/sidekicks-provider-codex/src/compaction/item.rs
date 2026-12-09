@@ -1,7 +1,8 @@
 //! The compaction items of a session's own conversation, the person's or Codex's own: the
 //! session's compacting signal while one is open, the context readings held until it completes,
 //! since a reading taken mid-compaction is the old history's, and its `session.context.compacted`
-//! row, on the run whose turn it ran in, else on the session.
+//! row, on the run whose turn it ran in, else on the session. Its completion in the turn the
+//! person's compaction runs in settles that compaction `applied`.
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -12,7 +13,9 @@ use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
     CONTEXT_COMPACTION_ITEM_TYPE, ITEM_COMPLETED_METHOD, ITEM_STARTED_METHOD,
 };
+use crate::compaction::turn::CodexCompaction;
 use crate::delivery::frames::CodexFrameDelivery;
+use crate::delivery::frames::turns::codex_compaction_wait_key;
 use crate::delivery::memory::CodexDeliveryMemory;
 use crate::delivery::rows::CodexRow;
 use crate::notification_routing::{CodexContextWindowReading, CodexRoutedFrames};
@@ -41,7 +44,7 @@ struct CompactionItemFrame {
 
 /// The item an item frame carries.
 #[derive(Deserialize)]
-struct FrameItem {
+pub(super) struct FrameItem {
     #[serde(rename = "type")]
     item_type: Option<String>,
     id: Option<String>,
@@ -66,7 +69,8 @@ impl CodexFrameDelivery {
     /// Takes the `item/started` or `item/completed` of a compaction item on the session's own
     /// conversation, its frame `method` with `params`: the start opens the item; the completion
     /// closes it, hands the reading it held to `routed` to publish and lands the session's
-    /// compacted row. Answers whether the frame was a compaction item's, which draws nothing else.
+    /// compacted row, settling the person's compaction `applied` in its proven turn. Answers
+    /// whether the frame was a compaction item's, which draws nothing else.
     pub(crate) async fn deliver_compaction_item(
         &self,
         record: &mut CodexSessionRecord,
@@ -80,10 +84,7 @@ impl CodexFrameDelivery {
         let Some(frame) = read_codex_object::<CompactionItemFrame>(params.get()) else {
             return false;
         };
-        let Some(item) = frame
-            .item
-            .filter(|item| item.item_type.as_deref() == Some(CONTEXT_COMPACTION_ITEM_TYPE))
-        else {
+        let Some(item) = frame.item.filter(FrameItem::is_compaction_item) else {
             return false;
         };
         if method == ITEM_STARTED_METHOD {
@@ -95,6 +96,20 @@ impl CodexFrameDelivery {
                 });
             }
             return true;
+        }
+        // Codex completes the item only once the compacted history replaced the old one; a
+        // regular turn's own compaction sends the same item, which settles no one.
+        if let Some(CodexCompaction::Running {
+            turn_id: running,
+            is_applied,
+            ..
+        }) = &mut record.delivery.compaction
+            && frame.turn_id.as_deref() == Some(running.as_str())
+        {
+            *is_applied = true;
+            self.dependencies
+                .pending_compactions
+                .observe_boundary(&codex_compaction_wait_key(record, &record.thread_id));
         }
         let closed = record
             .delivery
@@ -125,5 +140,12 @@ impl CodexFrameDelivery {
         };
         self.send(record, delivery, method).await;
         true
+    }
+}
+
+impl FrameItem {
+    /// Whether the item is a compaction item.
+    pub(super) fn is_compaction_item(&self) -> bool {
+        self.item_type.as_deref() == Some(CONTEXT_COMPACTION_ITEM_TYPE)
     }
 }

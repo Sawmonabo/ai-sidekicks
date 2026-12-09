@@ -41,7 +41,7 @@ use crate::app_server_protocol::{
     ITEM_COMPLETED_METHOD, SKILLS_CHANGED_METHOD, THREAD_SETTINGS_UPDATED_METHOD,
     TURN_COMPLETED_METHOD, TURN_STARTED_METHOD,
 };
-use crate::compaction::turn::{CodexCompaction, withdraw_codex_compaction};
+use crate::compaction::turn::CodexCompaction;
 use crate::delivery::frames::turns::codex_compaction_wait_key;
 use crate::lifecycle::CodexDriverParts;
 use crate::lifecycle::account_move::CodexBindingMove;
@@ -557,14 +557,19 @@ impl CodexSessionIntake {
                 compaction_id,
                 reply,
             } => {
-                // The turn check, the conversation's reading and the mark are made together.
-                let begun = if record.is_turn_in_flight(None) {
+                // The turn check, the conversation's reading and the mark are made together; a
+                // goal's run waiting for the next turn Codex starts counts as a turn in flight.
+                let begun = if record.is_turn_in_flight(None)
+                    || parts.run_routes.has_goal_turn_claim(record.session_id)
+                {
                     None
                 } else {
                     let reading = read_conversation(record);
                     if reading.connection.is_ok() {
-                        record.delivery.compaction =
-                            Some(CodexCompaction::Requested { compaction_id });
+                        record.delivery.compaction = Some(CodexCompaction::Requested {
+                            compaction_id,
+                            given_back_failure: None,
+                        });
                     }
                     Some(reading)
                 };
@@ -572,9 +577,13 @@ impl CodexSessionIntake {
             }
             CodexLifecycleCall::WithdrawCompaction {
                 compaction_id,
+                withdrawal,
                 reply,
             } => {
-                let withdrawn = withdraw_codex_compaction(&mut record.delivery, compaction_id);
+                let withdrawn = parts
+                    .delivery
+                    .withdraw_compaction(record, compaction_id, withdrawal)
+                    .await;
                 let _unheard = reply.send(withdrawn);
             }
             CodexLifecycleCall::ReadConversation { reply } => {

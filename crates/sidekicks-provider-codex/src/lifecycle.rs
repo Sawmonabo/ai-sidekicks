@@ -484,7 +484,6 @@ impl CodexDriver {
                 hook_tools: Arc::clone(&self.hook_tools),
                 delivery: Arc::clone(&delivery),
                 run_routes: Arc::clone(&self.run_routes),
-                pending_compactions: self.pending_compactions.clone(),
                 provider_commands: Arc::clone(&self.provider_commands),
                 processes: Arc::clone(&self.processes),
                 reviewer_denials: Arc::clone(&ports.reviewer_denials),
@@ -607,6 +606,7 @@ impl CodexDriver {
             self_started: CodexSelfStartedTurnDependencies {
                 engine: Arc::clone(&engine),
                 daemon_turn_bindings,
+                delivery: Arc::clone(&delivery),
             },
             rate_limits,
             engine,

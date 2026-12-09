@@ -196,7 +196,7 @@ impl CodexDriver {
     /// Compacts the live conversation in a turn of Codex's own, which holds back every turn the
     /// daemon starts until it ends, settling on the completion of Codex's compaction item. Fails
     /// with `DriverError::SessionTurnInFlight`, nothing sent, while a turn of the session is in
-    /// flight.
+    /// flight or a goal's run waits for the next turn Codex starts by itself.
     pub(crate) async fn compact_context(
         &self,
         params: CompactContextParams,

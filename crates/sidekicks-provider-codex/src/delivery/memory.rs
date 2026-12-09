@@ -179,7 +179,8 @@ pub(crate) struct CodexDeliveryMemory {
     /// The files each change item in flight touches, by item id, which its approval names; each
     /// leaves with its item's end or its turn's terminal.
     pub(crate) changed_paths_by_item_id: HashMap<String, Vec<String>>,
-    /// The turn Codex started by itself whose run is opening; `None` when none opens.
+    /// The turn Codex started by itself whose run is opening, or is owed its opening at the next
+    /// frame once Codex refused the person's compaction that held it; `None` when none opens.
     pub(crate) self_started_turn_opening: Option<String>,
     /// Turns Codex started by itself whose run did not open: no run takes them.
     pub(crate) unowned_turn_ids: HashSet<String>,
@@ -328,18 +329,29 @@ impl CodexDeliveryMemory {
     }
 
     /// Whether a turn's start is for no run to take: its run is opening as the session's own, its
-    /// opening failed, or it is the person's compaction's.
+    /// opening failed, or the person's compaction holds it.
     pub(crate) fn is_turn_taken_by_no_run(&self, turn_id: &str) -> bool {
         self.self_started_turn_opening.as_deref() == Some(turn_id)
             || self.unowned_turn_ids.contains(turn_id)
-            || self.is_compaction_turn(turn_id)
+            || self.is_turn_taken_by_compaction(turn_id)
     }
 
-    /// Whether the person's compaction runs in the turn `turn_id`.
+    /// Whether the person's compaction runs in the turn `turn_id`, proven to be its own.
     pub(crate) fn is_compaction_turn(&self, turn_id: &str) -> bool {
         matches!(
             &self.compaction,
-            Some(CodexCompaction::Running { turn_id: running }) if running == turn_id
+            Some(CodexCompaction::Running { turn_id: running, .. }) if running == turn_id
+        )
+    }
+
+    /// Whether the person's compaction holds the turn `turn_id`, proven or not.
+    pub(crate) fn is_turn_taken_by_compaction(&self, turn_id: &str) -> bool {
+        matches!(
+            &self.compaction,
+            Some(
+                CodexCompaction::Provisional { turn_id: held, .. }
+                | CodexCompaction::Running { turn_id: held, .. }
+            ) if held == turn_id
         )
     }
 

@@ -111,8 +111,8 @@ pub(crate) struct CodexFrameDeliveryDependencies {
     pub(crate) reviewer_denials: Arc<PortRegistration<Arc<dyn ReviewerDenialPort>>>,
     /// The running commands of every session; absent, a command's output is dropped.
     pub(crate) command_output: Arc<PortRegistration<Arc<RunningCommandSets>>>,
-    /// The compaction waits, each ended by its compaction item's end or, failing that, by Codex's
-    /// refusal to start the compaction or the end of the compaction's own turn.
+    /// The compaction waits, each ended by its compaction item's end in the compaction's proven
+    /// turn or, failing that, by Codex's refusal, that turn's end or a given-back turn's failure.
     pub(crate) pending_compactions: PendingCompactionRegistry,
     /// The helpers stopped alone, whose later turns are interrupted at their start.
     pub(crate) stopped_helpers: Arc<CodexStoppedHelpers>,
@@ -266,7 +266,7 @@ impl CodexFrameDelivery {
         // what it lacks.
         let members: Map<String, Value> = serde_json::from_str(params.get()).unwrap_or_default();
         let mut dispatch = CodexFrameDispatch::default();
-        if self.take_compaction_frame(record, method, &members) {
+        if self.take_compaction_frame(record, method, &members).await {
             return dispatch;
         }
         match method {
@@ -438,7 +438,7 @@ impl CodexFrameDelivery {
         let Some((turn_id, turn_run)) =
             turn_id.and_then(|turn_id| Some((turn_id, self.turn_run_for(record, turn_id)?)))
         else {
-            report_unattributed(method, turn_id);
+            report_unattributed(record, method, turn_id);
             return None;
         };
         Some(CodexItemRun {
@@ -518,8 +518,12 @@ fn read_turn_ending(
     }
 }
 
-/// Reports a frame whose run no live route, interrupt or starting turn names.
-fn report_unattributed(method: &str, turn_id: Option<&str>) {
+/// Reports a frame whose run no live route, interrupt or starting turn names, but for one of a
+/// turn the person's compaction holds, which no run takes.
+fn report_unattributed(record: &CodexSessionRecord, method: &str, turn_id: Option<&str>) {
+    if turn_id.is_some_and(|turn_id| record.delivery.is_turn_taken_by_compaction(turn_id)) {
+        return;
+    }
     CodexTransportDiagnostic::UnattributedTurnFrame {
         method: method.to_owned(),
         turn_id: turn_id.map(str::to_owned),

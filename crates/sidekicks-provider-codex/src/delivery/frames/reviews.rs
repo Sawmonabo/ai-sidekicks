@@ -37,7 +37,7 @@ impl CodexFrameDelivery {
         let (run, about_event_id) = if thread_id == Some(record.thread_id.as_str()) {
             let turn_run = turn_id.and_then(|turn_id| self.turn_run_for(record, turn_id));
             if turn_run.is_none() && method != GUARDIAN_WARNING_METHOD {
-                report_unattributed(method, turn_id);
+                report_unattributed(record, method, turn_id);
             }
             let about_event_id = turn_id
                 .and_then(|turn_id| record.delivery.started_turn_by_turn_id.get(turn_id))
@@ -53,7 +53,7 @@ impl CodexFrameDelivery {
                 }) => (Some(run), start_row_event_id),
                 Some(ChildRunLookup::Unstarted) => return,
                 Some(ChildRunLookup::NotAHelper) | None => {
-                    report_unattributed(method, turn_id);
+                    report_unattributed(record, method, turn_id);
                     return;
                 }
             }
@@ -70,7 +70,7 @@ impl CodexFrameDelivery {
         flag: CodexReviewFlag,
     ) {
         let Some(row) = flag.row() else {
-            report_unattributed(flag.method, flag.turn_id.as_deref());
+            report_unattributed(record, flag.method, flag.turn_id.as_deref());
             return;
         };
         let delivery = InboundDelivery::UnstampedRow {

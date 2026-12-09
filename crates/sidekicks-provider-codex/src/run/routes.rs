@@ -216,6 +216,12 @@ impl CodexRunRoutes {
         self.lock().goal_turn_claims.remove(&session_id)
     }
 
+    /// Whether a goal's run of `session_id` holds its claim on the next turn Codex starts by
+    /// itself.
+    pub(crate) fn has_goal_turn_claim(&self, session_id: SessionId) -> bool {
+        self.lock().goal_turn_claims.contains_key(&session_id)
+    }
+
     /// Marks `session_id`'s goal's run, whose turn claim was taken back, as ending: a turn Codex
     /// starts by itself meanwhile waits for that end before its own run opens, since the engine
     /// takes no second lead run while the goal's is live.

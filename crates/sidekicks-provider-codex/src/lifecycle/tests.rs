@@ -207,15 +207,8 @@ impl LiveCodexSession {
             .await
             .expect("the session's slot is free")
             .install(inbound.clone());
-        let (mut record, routing) = open_test_record(
-            &scripted,
-            session_id,
-            agent_id,
-            inbound,
-            &parts.delivery,
-            parts.pending_compactions.clone(),
-        )
-        .await;
+        let (mut record, routing) =
+            open_test_record(&scripted, session_id, agent_id, inbound, &parts.delivery).await;
         // As the run's turn start adopts its binding.
         record.binding_id = Some(binding_id.clone());
         for turn_id in turns {

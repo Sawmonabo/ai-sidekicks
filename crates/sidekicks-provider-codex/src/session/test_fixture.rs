@@ -228,15 +228,8 @@ impl TestCodexSession {
             .await
             .expect("the session's slot is free")
             .install(inbound.clone());
-        let (record, routing) = open_test_record(
-            &scripted,
-            session_id,
-            lead_agent_id,
-            inbound,
-            &delivery,
-            pending_compactions.clone(),
-        )
-        .await;
+        let (record, routing) =
+            open_test_record(&scripted, session_id, lead_agent_id, inbound, &delivery).await;
         let config_forks = Arc::new(CodexConfigForks::new(
             Arc::clone(&slots),
             TaskTracker::new(),
@@ -275,6 +268,7 @@ impl TestCodexSession {
             engine: Arc::clone(&engine) as _,
             daemon_turn_bindings: Arc::clone(&daemon_turn_bindings)
                 as Arc<dyn DaemonTurnBindingResolver>,
+            delivery: Arc::clone(&calls.forks.delivery),
         };
         let queue = Arc::new(RecordedQueue::default());
         assert!(ports.message_taken.register(queue.clone()).is_ok());
@@ -397,7 +391,6 @@ impl TestCodexSession {
             hook_tools: Arc::new(CodexHookTools::new(Vec::new())),
             delivery: Arc::clone(&self.task.calls.forks.delivery),
             run_routes: Arc::clone(&self.task.run_routes),
-            pending_compactions: self.task.calls.forks.pending_compactions.clone(),
             provider_commands: CodexProviderCommandCache::new(
                 Arc::new(PortRegistration::new("server prompts")),
                 Arc::new(|_session_id| None),
@@ -605,13 +598,12 @@ pub(crate) async fn open_test_record(
     lead_agent_id: AgentId,
     inbound: CodexSessionInboundSender,
     delivery: &Arc<CodexFrameDelivery>,
-    pending_compactions: PendingCompactionRegistry,
 ) -> (CodexSessionRecord, CodexSessionRouting) {
     scripted.service.attach_session(inbound.clone());
     scripted
         .service
         .register_thread(TEST_THREAD.to_owned(), session_id);
-    let mut routing = CodexSessionRouting::new(pending_compactions);
+    let mut routing = CodexSessionRouting::new();
     let mut record = CodexSessionRecord::new(CodexEstablishedConversation {
         session_id,
         lead_agent_id,

@@ -1,9 +1,9 @@
 //! A session's routing band: its frame router, usage accountant and terminal gate, kept together on
 //! the session's task so no frame routes to an unmetered conversation. The session's conversation
 //! is bound at each establishment; each notification is then routed, its usage metered, its
-//! context window read, a compaction wait settled on its compaction item, a helper's child run
-//! started and ended, a tool server's startup on the session's own conversation reported to its
-//! status sink, and every frame the router keeps handed to the frame delivery.
+//! context window read, a helper's child run started and ended, a tool server's startup on the
+//! session's own conversation reported to its status sink, and every frame the router keeps
+//! handed to the frame delivery.
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,7 +15,6 @@ use sidekicks_contracts::context_window::ContextWindowSource;
 use sidekicks_contracts::event::usage::UsageSightingSource;
 use sidekicks_contracts::mcp::server::{McpServerName, McpServerStatus};
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
-use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
@@ -33,12 +32,11 @@ use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
-    CONTEXT_COMPACTION_ITEM_TYPE, ITEM_COMPLETED_METHOD, MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD,
+    ITEM_COMPLETED_METHOD, MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD,
     THREAD_TOKEN_USAGE_UPDATED_METHOD, TURN_COMPLETED_METHOD,
 };
 use crate::compaction::item::hold_codex_compaction_reading;
 use crate::delivery::children::{CodexHelperStart, read_codex_helper_thread};
-use crate::delivery::frames::turns::codex_compaction_wait_key;
 use crate::delivery::frames::{CodexFrameDelivery, CodexFrameDispatch};
 use crate::event_normalizer::classify_codex_frame_family_for_routing;
 use crate::mcp::status_list::list_codex_mcp_server_statuses;
@@ -118,15 +116,14 @@ pub(crate) struct CodexSessionRouting {
     router: ThreadFrameRouter<CodexRoutableFrame>,
     accountant: UsageDeltaAccountant,
     gate: TerminalEmissionGate,
-    pending_compactions: PendingCompactionRegistry,
     // Each live spawned or restored helper's model by its conversation, which its usage readings
     // name.
     helper_models: HashMap<String, String>,
 }
 
 impl CodexSessionRouting {
-    /// An empty band for one session, settling compaction waits through `pending_compactions`.
-    pub(crate) fn new(pending_compactions: PendingCompactionRegistry) -> Self {
+    /// An empty band for one session.
+    pub(crate) fn new() -> Self {
         Self {
             router: ThreadFrameRouter::new(
                 DESCRIPTOR.provider_id(),
@@ -134,7 +131,6 @@ impl CodexSessionRouting {
             ),
             accountant: UsageDeltaAccountant::new(DESCRIPTOR.provider_id()),
             gate: TerminalEmissionGate::new(),
-            pending_compactions,
             helper_models: HashMap::new(),
         }
     }
@@ -426,9 +422,10 @@ impl CodexSessionRouting {
     }
 
     // Applies the router's decision to one frame: the session's own and connection-wide frames
-    // meter, settle a compaction and deliver, the session's own compaction item drawing only its
-    // row, its readings held while it runs; a helper's usage only meters; a helper's ask and rows
-    // deliver on its own identity; a held or quarantined frame the router already reported.
+    // meter and deliver, the session's own compaction item drawing only its row and the person's
+    // compaction's settle, its readings held while it runs; a helper's usage only meters; a
+    // helper's ask and rows deliver on its own identity; a held or quarantined frame the router
+    // already reported.
     async fn route_frame(
         &mut self,
         delivery: &CodexFrameDelivery,
@@ -450,7 +447,6 @@ impl CodexSessionRouting {
                     let unheld = hold_codex_compaction_reading(&mut record.delivery, reading);
                     routed.context_windows.extend(unheld);
                 }
-                self.observe_compaction_item(record, frame);
                 if route == ThreadFrameRoute::Project
                     && delivery
                         .deliver_compaction_item(record, &frame.method, &frame.params, routed)
@@ -575,26 +571,6 @@ impl CodexSessionRouting {
             thread_speed: thread_speed.and_then(|speed| BoundedText::new(speed.to_owned())),
             ..UsageRequestFacts::default()
         }
-    }
-
-    // Settles a compaction wait on its compaction item's `item/completed`, which Codex sends only
-    // once the compacted history has replaced the old one. Keyed on the frame's own conversation,
-    // since the record's has moved on at a rewind; an unarmed key settles nothing.
-    fn observe_compaction_item(&self, record: &CodexSessionRecord, frame: &CodexRoutableFrame) {
-        if frame.method != ITEM_COMPLETED_METHOD {
-            return;
-        }
-        let Some(thread_id) = &frame.thread_id else {
-            return;
-        };
-        // Only the item's type is read; params that do not read as an object settle nothing.
-        let item_type = read_codex_object::<CompletedItemFrame>(frame.params.get())
-            .and_then(|completed| completed.item?.item_type);
-        if item_type.as_deref() != Some(CONTEXT_COMPACTION_ITEM_TYPE) {
-            return;
-        }
-        self.pending_compactions
-            .observe_boundary(&codex_compaction_wait_key(record, thread_id));
     }
 
     // Lets go of a helper whose turn ended: its router entry and usage base, and for a subagent
@@ -834,18 +810,6 @@ fn read_context_window(
         breakdown,
         is_conversation_start: usage.cumulative.total == Some(window_used_tokens),
     })
-}
-
-/// The member of an `item/completed` frame the compaction settle reads.
-#[derive(Deserialize)]
-struct CompletedItemFrame {
-    item: Option<CompletedItemType>,
-}
-
-#[derive(Deserialize)]
-struct CompletedItemType {
-    #[serde(rename = "type")]
-    item_type: Option<String>,
 }
 
 /// The members of `turn/completed` the terminal check reads.
