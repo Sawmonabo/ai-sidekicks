@@ -67,8 +67,9 @@ const DEFAULT_MCP_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const PROBE_CEILING_MARGIN: Duration = Duration::from_secs(5);
 // How long the probe waits before asking `mcp_status` again while a server is pending.
 const PROBE_STATUS_INTERVAL: Duration = Duration::from_secs(1);
-// The failure text of a plugin's server whose plugin Claude Code did not load: its answer gives
-// no words for a plugin that failed to load.
+// The failure text of a plugin's server whose plugin the probe's own process did not load: its
+// answer gives no words for that. The probe reaches only plugins Claude Code's own plugin list did
+// not refuse, so this line shows only where the two disagree.
 const PLUGIN_NOT_LOADED_TEXT: &str = "Claude Code did not load the plugin.";
 // The failure text of a server the probe sent that no status answer named by the ceiling.
 const SERVER_NOT_REPORTED_TEXT: &str = "Claude Code did not report the server.";

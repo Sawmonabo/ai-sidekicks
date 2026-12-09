@@ -10,7 +10,7 @@ use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use super::project_key::resolve_claude_config_project_key;
 use super::{
     ClaudePersonConfigFiles, InstalledPluginRoot, MCP_SERVERS_MEMBER, PROJECTS_MEMBER,
-    SERVERS_FILE, read_installed_plugin_roots, read_json_file, value_at,
+    SERVERS_FILE, read_installed_plugin_roots, read_json_file, read_plugin_file, value_at,
 };
 use crate::session::settings_file::ClaudeSettingsReadError;
 
@@ -60,7 +60,8 @@ impl<'sources> ClaudeServerEntryReader<'sources> {
 
     /// `binding`'s entry: a `user` or `local` entry in `.claude.json`, a `project` entry in the
     /// root's `.mcp.json`, or a plugin's entry with its folders. `None` where the file or the
-    /// entry is gone, and for a binding no config file declares; fails as the config read does.
+    /// entry is gone, and for a binding no config file declares; a plugin's `.mcp.json` that
+    /// cannot be read declares nothing, as in the config read. Fails as the config read does.
     pub(crate) async fn read(
         &mut self,
         binding: &McpServerBindingRef,
@@ -73,18 +74,24 @@ impl<'sources> ClaudeServerEntryReader<'sources> {
         };
         let person = self.person;
         match binding {
-            McpServerBindingRef::User { server_name, .. } => Ok(declared(entry_at(
-                self.read_file(&person.person_config).await?,
-                &[MCP_SERVERS_MEMBER, server_name.as_str()],
-            ))),
+            McpServerBindingRef::User { server_name, .. } => {
+                let config = &person.person_config;
+                Ok(declared(entry_at(
+                    self.read_file(config, read_json_file::<Value>(config))
+                        .await?,
+                    &[MCP_SERVERS_MEMBER, server_name.as_str()],
+                )))
+            }
             McpServerBindingRef::Local {
                 scope_ref,
                 server_name,
                 ..
             } => {
                 let project_key = resolve_claude_config_project_key(scope_ref.as_str()).await?;
+                let config = &person.person_config;
                 Ok(declared(entry_at(
-                    self.read_file(&person.person_config).await?,
+                    self.read_file(config, read_json_file::<Value>(config))
+                        .await?,
                     &[
                         PROJECTS_MEMBER,
                         &project_key,
@@ -97,11 +104,14 @@ impl<'sources> ClaudeServerEntryReader<'sources> {
                 scope_ref,
                 server_name,
                 ..
-            } => Ok(declared(entry_at(
-                self.read_file(&Path::new(scope_ref.as_str()).join(SERVERS_FILE))
-                    .await?,
-                &[MCP_SERVERS_MEMBER, server_name.as_str()],
-            ))),
+            } => {
+                let servers_file = Path::new(scope_ref.as_str()).join(SERVERS_FILE);
+                Ok(declared(entry_at(
+                    self.read_file(&servers_file, read_json_file::<Value>(&servers_file))
+                        .await?,
+                    &[MCP_SERVERS_MEMBER, server_name.as_str()],
+                )))
+            }
             McpServerBindingRef::Plugin {
                 scope_ref,
                 server_name,
@@ -124,8 +134,16 @@ impl<'sources> ClaudeServerEntryReader<'sources> {
                     })
                     .collect();
                 for (root, id, inline) in plugins {
-                    let in_servers_file =
-                        entry_at(self.read_file(&root.join(SERVERS_FILE)).await?, &keys);
+                    let servers_file = root.join(SERVERS_FILE);
+                    let read_servers_file = async {
+                        Ok::<_, ClaudeSettingsReadError>(
+                            read_plugin_file::<Value>(&servers_file).await,
+                        )
+                    };
+                    let in_servers_file = entry_at(
+                        self.read_file(&servers_file, read_servers_file).await?,
+                        &keys,
+                    );
                     if let Some(entry) = in_servers_file.or(inline) {
                         return Ok(Some(ClaudeDeclaredEntry {
                             entry,
@@ -142,10 +160,15 @@ impl<'sources> ClaudeServerEntryReader<'sources> {
         }
     }
 
-    // The JSON file at `path`, read on its first use in this probe.
-    async fn read_file(&mut self, path: &Path) -> Result<Option<&Value>, ClaudeSettingsReadError> {
+    // The JSON file at `path`, read by `read` on its first use in this probe; `read` is dropped
+    // unpolled once the file is held.
+    async fn read_file(
+        &mut self,
+        path: &Path,
+        read: impl Future<Output = Result<Option<Value>, ClaudeSettingsReadError>>,
+    ) -> Result<Option<&Value>, ClaudeSettingsReadError> {
         if !self.files.contains_key(path) {
-            let file = read_json_file(path).await?;
+            let file = read.await?;
             self.files.insert(path.to_path_buf(), file);
         }
         Ok(self.files.get(path).and_then(Option::as_ref))

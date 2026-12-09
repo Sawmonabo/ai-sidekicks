@@ -10,7 +10,8 @@ use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerBindingRef, Mcp
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpAccountServers, McpProbeReading, McpRootReading, McpServerDeclaration, McpServerToolDefaults,
+    McpAccountServers, McpPluginVerdict, McpProbeReading, McpRootReading, McpServerDeclaration,
+    McpServerToolDefaults,
 };
 
 use crate::mcp::config::{ClaudeMcpConfigReading, ClaudeMcpServer, is_kept_out_server};
@@ -79,11 +80,13 @@ pub(crate) struct ClaudeMcpRanking {
 /// Applies Claude Code's precedence to `reading` under each of `accounts`, the organization
 /// servers and connectors the account read hands in, and names what each root loads by Claude
 /// Code's own config: nothing, since sessions start with the person's files left out, unless
-/// `has_managed_mcp_file`, where Claude Code loads only the organization's servers.
+/// `has_managed_mcp_file`, where Claude Code loads only the organization's servers. Each plugin's
+/// server carries Claude Code's verdict `plugin_verdicts` holds for its plugin's id.
 pub(crate) fn rank_claude_mcp_servers(
     reading: &ClaudeMcpConfigReading,
     accounts: &[ClaudeMcpAccountServers],
     has_managed_mcp_file: bool,
+    plugin_verdicts: &BTreeMap<String, McpPluginVerdict>,
 ) -> ClaudeMcpRanking {
     let account_sources: Vec<(&[ClaudeMcpServer], &[ClaudeMcpServer])> = if accounts.is_empty() {
         vec![(&[], &[])]
@@ -141,6 +144,11 @@ pub(crate) fn rank_claude_mcp_servers(
         is_switch_kept_by_daemon: true,
         tool_defaults: McpServerToolDefaults::with_approval_mode(CLAUDE_TOOL_APPROVAL_MODE),
         organization_managed: server.organization_managed,
+        plugin_verdict: server
+            .plugin_id
+            .as_ref()
+            .and_then(|plugin_id| plugin_verdicts.get(plugin_id))
+            .cloned(),
     };
 
     let declarations = reading

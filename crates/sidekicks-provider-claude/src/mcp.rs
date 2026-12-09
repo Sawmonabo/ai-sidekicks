@@ -4,6 +4,7 @@
 //! the names a person may give a server, how the daemon reaches a session's server to list what
 //! it offers, and a session's own switch of its servers.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,7 +25,7 @@ use tokio::sync::mpsc;
 
 use self::config::{
     ClaudeMcpConfigReading, ClaudeMcpConfigSources, ClaudeMcpRoot, ClaudePersonConfigFiles,
-    add_claude_switch_offs, read_claude_mcp_config,
+    add_claude_switch_offs, read_claude_mcp_config, read_installed_plugin_roots,
 };
 use self::machine_probe::{
     ClaudeMcpProbeSources, ClaudeProbePlan, plan_claude_probe, probe_claude_mcp_servers,
@@ -71,8 +72,12 @@ pub(crate) struct ClaudeMcpProcess {
 /// config of each account the request names for its config file, the one its sessions' processes
 /// read, switch off there, whether or not that account's servers were asked for or read. An
 /// organization server the administrator's MCP file declares is listed and probed as the file's
-/// entry, as Claude Code loads it. Fails as the config read, an account's environment or the probe
-/// does.
+/// entry, as Claude Code loads it. Where the request asks for plugin verdicts and the plugin home
+/// lists a plugin, Claude Code's own plugin list runs beside the config and account reads, this
+/// read answered only by a run that began after it asked, one at a time, and each server of a
+/// plugin it did not report loaded carries its verdict for this read and is not probed; a plugin
+/// the list leaves out, or a list that could not be read, gives `Unread` and fails nothing. Fails
+/// as the config read, an account's environment or the probe does.
 pub(crate) async fn read_claude_mcp_servers(
     driver: &ClaudeDriver,
     managed_settings_folder: Option<&Path>,
@@ -92,11 +97,24 @@ pub(crate) async fn read_claude_mcp_servers(
         .collect();
     let person =
         ClaudePersonConfigFiles::resolve(&sources.base_environment, &sources.home_folder).await;
+    let installed_plugins = read_installed_plugin_roots(&plugin_home)
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
     let config_sources = ClaudeMcpConfigSources {
         person: &person,
         managed_settings_folder,
-        plugin_home: &plugin_home,
+        installed_plugins: &installed_plugins,
         roots: &roots,
+    };
+    let plugin_verdicts = async {
+        if request.asks_plugin_verdicts && !installed_plugins.is_empty() {
+            driver
+                .plugin_list
+                .read_verdicts(&plugin_home, &installed_plugins)
+                .await
+        } else {
+            BTreeMap::new()
+        }
     };
     let account_reads = join_all(request.provider_account_ids.iter().map(|account| {
         let ask = if request.is_refresh {
@@ -106,8 +124,11 @@ pub(crate) async fn read_claude_mcp_servers(
         };
         driver.account_servers.read(account, ask)
     }));
-    let (reading, account_reads) =
-        tokio::join!(read_claude_mcp_config(&config_sources), account_reads);
+    let (reading, account_reads, plugin_verdicts) = tokio::join!(
+        read_claude_mcp_config(&config_sources),
+        account_reads,
+        plugin_verdicts
+    );
     let mut reading = reading.map_err(|error| DriverError::Internal(Box::new(error)))?;
     let config_environments =
         add_account_switch_offs(driver, &mut reading, &request.config_file_account_ids).await?;
@@ -150,7 +171,8 @@ pub(crate) async fn read_claude_mcp_servers(
             }
         });
     }
-    let ranking = rank_claude_mcp_servers(&reading, &accounts, has_managed_mcp_file);
+    let ranking =
+        rank_claude_mcp_servers(&reading, &accounts, has_managed_mcp_file, &plugin_verdicts);
     let mut probe_readings: Vec<McpProbeReading> = if request.is_refresh {
         accounts
             .iter()
@@ -180,7 +202,10 @@ pub(crate) async fn read_claude_mcp_servers(
                 }),
         );
     for (index, declaration) in declared {
-        if !request.probe.contains(&declaration.binding) || planned.contains(&&declaration.binding)
+        // A server Claude Code's own plugin list gave a verdict on reads it, never a probe's.
+        if !request.probe.contains(&declaration.binding)
+            || planned.contains(&&declaration.binding)
+            || declaration.plugin_verdict.is_some()
         {
             continue;
         }

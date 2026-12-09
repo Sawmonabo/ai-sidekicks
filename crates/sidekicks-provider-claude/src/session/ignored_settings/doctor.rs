@@ -15,6 +15,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::output_tail::OutputTail;
 
 use super::ClaudeDroppedSetting;
 use crate::session::rules::{
@@ -28,6 +29,10 @@ const CLAUDE_DOCTOR_ARGUMENTS: [&str; 1] = ["doctor"];
 
 /// How long one doctor run may take before it is ended; its checks take about 5.5 s.
 const CLAUDE_DOCTOR_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How much of the doctor's output is kept, in code points: its tail as a terminal shows it, far
+/// more than its report holds.
+const CLAUDE_DOCTOR_OUTPUT_MAX_LEN: usize = 65_536;
 
 /// The line that opens the doctor's list of the settings it skipped.
 const INVALID_SETTINGS_HEADING: &str = "Invalid settings";
@@ -238,6 +243,7 @@ async fn run_claude_doctor(
     executable: &ResolvedProviderExecutable,
     working_folder: &Path,
 ) -> Vec<ClaudeDroppedSetting> {
+    let mut output = OutputTail::<CLAUDE_DOCTOR_OUTPUT_MAX_LEN>::new();
     let ran = tokio::time::timeout(
         CLAUDE_DOCTOR_TIMEOUT,
         run_claude_one_shot(
@@ -245,13 +251,13 @@ async fn run_claude_doctor(
             executable,
             &CLAUDE_DOCTOR_ARGUMENTS,
             working_folder,
-            true,
+            Some(&mut |chunk: &[u8]| output.push(chunk)),
             false,
         ),
     )
     .await;
     match ran {
-        Ok(Ok(ended)) => read_invalid_settings(ended.output.as_deref().unwrap_or_default()),
+        Ok(Ok(_ended)) => read_invalid_settings(&output.into_text()),
         Ok(Err(error)) => {
             tracing::warn!(
                 error = &error as &(dyn Error + 'static),

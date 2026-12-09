@@ -435,8 +435,9 @@ interface PluginUninstallResponse {
 }
 // plugin.installed.list — the plugins in the daemon's plugin homes, and those the person installed
 // in their own terminal (`installedInTerminal`). A Claude Code row carries `loadError` when the
-// plugin did not load: Claude Code's reason from the newest session start whose `system/init`
-// `plugin_errors` named it, drawn as `Didn't load` with `Remove` and `Copy error`.
+// plugin did not load: the `errors` of its row in Claude Code's own plugin list,
+// `claude plugin list --json` run with the plugin home as `CLAUDE_CONFIG_DIR` and no session each
+// time this list is read, drawn as `Didn't load` with `Remove` and `Copy error`.
 interface PluginInstalledListRequest {
   provider?: ProviderId;
 }

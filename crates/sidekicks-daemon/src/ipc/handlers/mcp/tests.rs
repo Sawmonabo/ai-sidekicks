@@ -377,6 +377,7 @@ fn declaration_of(
         is_switch_kept_by_daemon: true,
         tool_defaults: McpServerToolDefaults::with_approval_mode(McpApprovalMode::Prompt),
         organization_managed: None,
+        plugin_verdict: None,
     }
 }
 

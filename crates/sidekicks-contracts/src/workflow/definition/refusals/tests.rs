@@ -2,12 +2,16 @@ use rstest::rstest;
 use serde_json::{Map, Value, json};
 
 use super::{WorkflowConnectionCheckInput, WorkflowGraphCheckInput};
+// The checks' JSON entry points are built only with the feature that exports them to the page, so
+// the cases that call them run with it; the input read below runs in every build.
+#[cfg(feature = "workflow-check-wasm")]
 use crate::workflow::definition::check::{
     check_workflow_connection_json, check_workflow_graph_json,
 };
 use crate::workflow::definition::document::node;
 use crate::workflow::kind::WorkflowNodeKindCategory;
 
+#[cfg(feature = "workflow-check-wasm")]
 #[rstest]
 #[case::a_cycle_of_main_edges(
     json!([node("a", "agent.run"), node("b", "agent.run")]),
@@ -61,6 +65,7 @@ fn the_graph_check_finds_what_the_save_refuses(
 // breaks, or repeating a bad edge it already holds, is still refused; a non-`main` edge closes no
 // cycle, an edge refused for its own fault closes no cycle and passes no input limit, a refused
 // edge the document holds counts toward no limit, and only the target handle's limit is checked.
+#[cfg(feature = "workflow-check-wasm")]
 #[rstest]
 #[case::a_connection_closing_a_cycle(
     json!([node("a", "agent.run"), node("b", "agent.run")]),
@@ -140,6 +145,7 @@ fn the_connection_check_refuses_what_the_edge_adds(
 /// document order; a named `Repository`, disabled steps or a trigger with no `Repository` give no
 /// finding. Mutations: the param's value ignored; a disabled node counted; the node that needs none
 /// listed; the nodes sorted by id; a finding under a trigger with no `Repository`.
+#[cfg(feature = "workflow-check-wasm")]
 #[rstest]
 #[case::repository_none(
     "trigger.manual",
@@ -221,6 +227,7 @@ fn main_edge(source: &str, target: &str) -> Value {
 }
 
 // A second `main` edge joining the same handles, under an id of its own.
+#[cfg(feature = "workflow-check-wasm")]
 fn repeated_main_edge(source: &str, target: &str) -> Value {
     let mut repeated = main_edge(source, target);
     repeated["id"] = json!(format!("{source}-{target}-again"));
@@ -296,6 +303,7 @@ fn graph(trigger: &Value, nodes: &Value, edges: &Value) -> Value {
     json!({ "trigger": trigger, "nodes": nodes, "edges": edges, "nodeHandles": node_handles })
 }
 
+#[cfg(feature = "workflow-check-wasm")]
 fn graph_findings(input: &Value) -> Value {
     let found = check_workflow_graph_json(&input.to_string()).expect("the input reads");
     serde_json::from_str(&found).expect("the findings are JSON")

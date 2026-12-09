@@ -1,14 +1,16 @@
 //! The read of the person's own Claude Code MCP config: the user and per-project servers in
-//! `.claude.json`, each attached root's `.mcp.json`, the servers of the plugins in the daemon's
-//! plugin home, the per-project names kept out of a root or switched off there, and the allow and
-//! deny lists. Every credential-bearing value is dropped at the read: a declaration keeps names
-//! only, and a remote address is held whole only in memory, for the duplicate match. The one read
-//! that keeps values takes a single server's entry for the probe that sends it, which drops it
-//! once sent. Beside the read sit the observe, compose, guarded edit and write of one server's
-//! entry in the person's own config, which keep values only in memory.
+//! `.claude.json`, each attached root's `.mcp.json`, the servers of every plugin the daemon's
+//! plugin home lists as installed, whether or not Claude Code loads it, the per-project names kept
+//! out of a root or switched off there, and the allow and deny lists. Every credential-bearing
+//! value is dropped at the read: a declaration keeps names only, and a remote address is held
+//! whole only in memory, for the duplicate match. Whether Claude Code loads a plugin is its own
+//! verdict, which no read here decides. The one read that keeps values takes a single server's
+//! entry for the probe that sends it, which drops it once sent. Beside the read sit the observe,
+//! compose, guarded edit and write of one server's entry in the person's own config, which keep
+//! values only in memory.
 
 use std::collections::BTreeMap;
-use std::io::ErrorKind;
+use std::error::Error;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -23,7 +25,6 @@ use sidekicks_provider::driver::mcp_server::address::{ServerAddressIdentity, rea
 use sidekicks_provider::driver::mcp_server::read::{McpServerPolicy, McpServerSignInSettings};
 use sidekicks_provider::inbound_json::decode_inbound_json;
 
-use self::plugin_manifest::read_plugin_manifest_name;
 use self::policy::read_server_policy;
 use self::project_key::resolve_claude_config_project_key;
 use crate::DESCRIPTOR;
@@ -43,7 +44,6 @@ mod edit;
 mod entry;
 mod lock;
 mod observe;
-mod plugin_manifest;
 mod policy;
 mod project_key;
 mod write;
@@ -143,8 +143,8 @@ pub(crate) struct ClaudeMcpConfigSources<'sources> {
     pub(crate) person: &'sources ClaudePersonConfigFiles,
     /// The folder of the administrator's managed settings; `None` where the system has none.
     pub(crate) managed_settings_folder: Option<&'sources Path>,
-    /// The daemon's plugin home for Claude Code, laid out as Claude Code lays out its own.
-    pub(crate) plugin_home: &'sources Path,
+    /// Each plugin the daemon's plugin home lists as installed, as its roots reader read them.
+    pub(crate) installed_plugins: &'sources [InstalledPluginRoot],
     /// The attached project roots.
     pub(crate) roots: &'sources [ClaudeMcpRoot],
 }
@@ -166,6 +166,9 @@ pub(crate) struct ClaudeMcpServer {
     /// The sign-in settings its entry's `oauth` member names, for an `http` or `sse` server
     /// signed in to at its address; `None` for a program, a WebSocket server and a connector.
     pub(crate) sign_in_settings: Option<McpServerSignInSettings>,
+    /// The id of the plugin it was read from, `<name>@<marketplace>`, by which Claude Code's
+    /// plugin list gives its verdict; `None` for every server no plugin declares.
+    pub(crate) plugin_id: Option<String>,
 }
 
 /// What Claude Code compares a plugin's server or a connector by to find that it duplicates a
@@ -228,8 +231,9 @@ pub(crate) struct ClaudePluginRoot {
     pub(crate) name: PluginToken,
     /// Its install root.
     pub(crate) root: PathBuf,
-    /// The name Claude Code loads it under from that root: its manifest's `name`, else the root's
-    /// folder name, which can differ from the id part the binding takes.
+    /// The name Claude Code loads it under from that root: the string `name` of its manifest
+    /// where that is an object holding one, else the root's folder name, which can differ from
+    /// the name the binding takes.
     pub(crate) loaded_name: String,
 }
 
@@ -322,13 +326,18 @@ struct ClaudeInstalledPlugin {
     install_path: PathBuf,
 }
 
-// One plugin `installed_plugins.json` lists: its name, its whole id, the root of its first
-// install and its manifest, values included, parsed once for the read; `None` where it has none.
-struct InstalledPluginRoot {
-    name: PluginToken,
-    id: String,
-    root: PathBuf,
-    manifest: Option<Value>,
+/// One plugin `installed_plugins.json` lists in the plugin home. It derives no `Debug`, since its
+/// manifest carries values.
+pub(crate) struct InstalledPluginRoot {
+    /// The name its servers' bindings take.
+    pub(crate) name: PluginToken,
+    /// Its whole id, `<name>@<marketplace>`.
+    pub(crate) id: String,
+    /// The root of its first install.
+    pub(crate) root: PathBuf,
+    /// Its manifest, values included, parsed once for the read; `None` where it is missing,
+    /// unreadable, not JSON or not a JSON object.
+    pub(crate) manifest: Option<Value>,
 }
 
 impl ClaudePersonConfigFiles {
@@ -478,7 +487,7 @@ pub(crate) async fn read_claude_mcp_config(
         });
     }
 
-    let (plugin_servers, plugin_roots) = read_plugin_servers(sources.plugin_home).await?;
+    let (plugin_servers, plugin_roots) = read_plugin_servers(sources.installed_plugins).await;
     Ok(ClaudeMcpConfigReading {
         user_servers,
         plugin_servers,
@@ -576,6 +585,19 @@ pub(super) async fn read_json_file<File: DeserializeOwned>(
     Ok(serde_json::from_str(&decode_inbound_json(&bytes)).ok())
 }
 
+// One of a plugin's own JSON files read into `File`, as [`read_json_file`] reads one, except that
+// any other read failure is logged at `warn` and reads as absent too: one plugin's file never
+// fails the read, since Claude Code's own list reports that plugin.
+pub(super) async fn read_plugin_file<File: DeserializeOwned>(path: &Path) -> Option<File> {
+    read_json_file(path).await.unwrap_or_else(|error| {
+        tracing::warn!(
+            error = &error as &(dyn Error + 'static),
+            "a plugin's file could not be read, so it reads as absent"
+        );
+        None
+    })
+}
+
 async fn read_settings(path: &Path) -> Result<Option<Map<String, Value>>, ClaudeSettingsReadError> {
     read_claude_settings_file(path)
         .await
@@ -638,6 +660,7 @@ fn read_servers(
                 endpoint,
                 organization_managed: None,
                 sign_in_settings,
+                plugin_id: None,
             })
         })
         .collect()
@@ -729,17 +752,18 @@ fn read_server_entry(
     }
 }
 
-// The servers of each plugin `installed_plugins.json` lists in the plugin home, those of the
-// plugin's root `.mcp.json` then those its manifest declares inline, a name taken once, and each
-// plugin's root.
+// The servers of each plugin in `installed_plugins`, those of the plugin's root `.mcp.json` then
+// those its manifest declares inline, a name taken once and kept with the id of the plugin it was
+// read from, and each plugin's root. Every plugin is read whether or not Claude Code loads it, and
+// a `.mcp.json` that cannot be read declares nothing.
 async fn read_plugin_servers(
-    plugin_home: &Path,
-) -> Result<(Vec<ClaudeMcpServer>, Vec<ClaudePluginRoot>), ClaudeSettingsReadError> {
+    installed_plugins: &[InstalledPluginRoot],
+) -> (Vec<ClaudeMcpServer>, Vec<ClaudePluginRoot>) {
     let mut servers: Vec<ClaudeMcpServer> = Vec::new();
     let mut roots: Vec<ClaudePluginRoot> = Vec::new();
-    for plugin in read_installed_plugin_roots(plugin_home).await? {
+    for plugin in installed_plugins {
         let servers_file: Option<ClaudeMcpServersFile> =
-            read_json_file(&plugin.root.join(SERVERS_FILE)).await?;
+            read_plugin_file(&plugin.root.join(SERVERS_FILE)).await;
         let inline = plugin
             .manifest
             .as_ref()
@@ -752,36 +776,38 @@ async fn read_plugin_servers(
                     server_name,
                 }
             });
-            for server in read {
+            for mut server in read {
                 if !servers.iter().any(|kept| kept.binding == server.binding) {
+                    server.plugin_id = Some(plugin.id.clone());
                     servers.push(server);
                 }
             }
         }
-        let loaded_name = if plugin.manifest.is_some() {
-            plugin.name.as_str().to_owned()
-        } else {
-            plugin
+        let loaded_name = match manifest_name(plugin.manifest.as_ref()) {
+            Some(name) => name.to_owned(),
+            None => plugin
                 .root
                 .file_name()
-                .map_or_default(|folder| folder.to_string_lossy().into_owned())
+                .map_or_default(|folder| folder.to_string_lossy().into_owned()),
         };
         roots.push(ClaudePluginRoot {
-            name: plugin.name,
-            root: plugin.root,
+            name: plugin.name.clone(),
+            root: plugin.root.clone(),
             loaded_name,
         });
     }
-    Ok((servers, roots))
+    (servers, roots)
 }
 
-// Each plugin `installed_plugins.json` lists in the plugin home, named as Claude Code names it in
-// its servers' `plugin:<name>:<server>`: by its manifest's `name`, else, where it has no manifest,
-// by its id's part before the marketplace, which for a built-in npm marketplace id such as
-// `@team/db.tools@npm` is the scoped package name. A plugin whose manifest Claude Code cannot read,
-// reads as no JSON or refuses is left out, logged at debug with its file, as Claude Code refuses to
-// load it; only an absent manifest, or a folder on its path that is a file, reads as none.
-async fn read_installed_plugin_roots(
+/// Each plugin `installed_plugins.json` lists in `plugin_home`, whether or not Claude Code loads
+/// it, named as Claude Code names it in its servers' `plugin:<name>:<server>`: by its manifest's
+/// string `name` where the manifest is a JSON object holding one the wire carries, else by its
+/// id's part before the marketplace, which for a built-in npm marketplace id such as
+/// `@team/db.tools@npm` is the scoped package name. Only a plugin no wire row can name, its id's
+/// name part refused too, is left out. A manifest that cannot be read or is not a JSON object
+/// declares no inline server, and the plugin stays; whether Claude Code loads the plugin is its own
+/// list's verdict. Fails as `installed_plugins.json` cannot be read.
+pub(crate) async fn read_installed_plugin_roots(
     plugin_home: &Path,
 ) -> Result<Vec<InstalledPluginRoot>, ClaudeSettingsReadError> {
     let installed: ClaudeInstalledPluginsFile =
@@ -800,60 +826,16 @@ async fn read_installed_plugin_roots(
             .install_path
             .join(".claude-plugin")
             .join("plugin.json");
-        let manifest = match tokio::fs::read(&manifest_file).await {
-            Ok(bytes) => match serde_json::from_str::<Value>(&decode_inbound_json(&bytes)) {
-                Ok(manifest) => Some(manifest),
-                Err(error) => {
-                    tracing::debug!(
-                        category = ?error.classify(),
-                        file = %manifest_file.display(),
-                        "a plugin is left out: its manifest is not JSON"
-                    );
-                    continue;
-                }
-            },
-            Err(failure)
-                if matches!(
-                    failure.kind(),
-                    ErrorKind::NotFound | ErrorKind::NotADirectory
-                ) =>
-            {
-                None
-            }
-            Err(failure) => {
-                tracing::debug!(
-                    error = &failure as &(dyn std::error::Error + 'static),
-                    file = %manifest_file.display(),
-                    "a plugin is left out: its manifest could not be read"
-                );
-                continue;
-            }
-        };
-        let name = match manifest.as_ref().map(Value::as_object) {
-            Some(None) => {
-                tracing::debug!(
-                    file = %manifest_file.display(),
-                    "a plugin is left out: its manifest is not a JSON object"
-                );
-                continue;
-            }
-            Some(Some(manifest)) => match read_plugin_manifest_name(manifest) {
-                Ok(name) => name.to_owned(),
-                Err(member) => {
-                    tracing::debug!(
-                        member,
-                        file = %manifest_file.display(),
-                        "a plugin is left out: Claude Code refuses its manifest"
-                    );
-                    continue;
-                }
-            },
-            None => plugin_id
-                .rsplit_once('@')
-                .map_or(plugin_id.as_str(), |(name, _)| name)
-                .to_owned(),
-        };
-        let Ok(name) = PluginToken::new(name) else {
+        let manifest = read_plugin_file::<Value>(&manifest_file)
+            .await
+            .filter(Value::is_object);
+        let id_name = plugin_id
+            .rsplit_once('@')
+            .map_or(plugin_id.as_str(), |(name, _)| name);
+        let Some(name) = manifest_name(manifest.as_ref())
+            .and_then(|name| PluginToken::new(name.to_owned()).ok())
+            .or_else(|| PluginToken::new(id_name.to_owned()).ok())
+        else {
             continue;
         };
         plugins.push(InstalledPluginRoot {
@@ -864,6 +846,11 @@ async fn read_installed_plugin_roots(
         });
     }
     Ok(plugins)
+}
+
+// The string `name` a plugin's manifest holds, where it holds one.
+fn manifest_name(manifest: Option<&Value>) -> Option<&str> {
+    manifest?.get("name")?.as_str()
 }
 
 #[cfg(test)]

@@ -330,7 +330,8 @@ macro_rules! inventory_entry {
                 #[schemars(with = "Vec<McpServerLegStatus>")]
                 #[garde(dive)]
                 legs: Option<Vec<McpServerLegStatus>>,
-                /// When the status was last observed.
+                /// When the status was last observed; for a status the provider's verdict on the
+                /// server's plugin decides, the time of this read.
                 #[serde(
                     default,
                     skip_serializing_if = "Option::is_none",
@@ -339,17 +340,19 @@ macro_rules! inventory_entry {
                 #[schemars(with = "WireInstant")]
                 #[garde(dive)]
                 observed_at: Option<WireInstant>,
-                /// Why the machine probe last read the server failed, in the provider's words or
-                /// the daemon's line where the provider gave none: present only while the probe's
-                /// reading decides a `failed` status, with no credential, address query or file
-                /// path in it.
+                /// Why the server reads `failed` where a read outside every session decided it:
+                /// the machine probe's reading, in the provider's words or the daemon's line where
+                /// the provider gave none, or the provider's own verdict on the plugin that
+                /// declares the server, read with the provider's plugin list. Present only while
+                /// one of those decides a `failed` status, with no credential, address query or
+                /// file path in it.
                 #[serde(
                     default,
                     skip_serializing_if = "Option::is_none",
                     deserialize_with = "crate::wire::present"
                 )]
                 #[schemars(with = "FreeFormText<ERROR_MESSAGE_MAX_LEN>")]
-                probe_failure_reason: Option<FreeFormText<ERROR_MESSAGE_MAX_LEN>>,
+                failure_reason: Option<FreeFormText<ERROR_MESSAGE_MAX_LEN>>,
                 /// Where another declaration of this provider takes this one's place, by the
                 /// provider's order: a project root, with the distribution it is in, where a
                 /// project's `local` binding wins over its `project` one, either over the `user`

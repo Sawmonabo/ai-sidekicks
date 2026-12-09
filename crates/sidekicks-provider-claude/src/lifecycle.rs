@@ -51,6 +51,7 @@ use crate::inbox::address::ClaudeRegisteredPlacesAddresser;
 use crate::inbox::listener::ClaudeSessionInboxes;
 use crate::intervention::ClaudeInterventions;
 use crate::mcp::connectors::organization_mark::ClaudeOrganizationMarks;
+use crate::plugin_list::ClaudePluginList;
 use crate::pricing::{ClaudeOneTurnPricing, ClaudeRequestPricer};
 use crate::rate_limit_windows::ClaudeUsageProbeModels;
 use crate::run::controls::ClaudeRunControls;
@@ -93,6 +94,9 @@ pub(crate) struct ClaudeDriver {
     figures: Arc<ClaudeHeldFigures>,
     /// Each account's read of its connectors and organization servers.
     pub(crate) account_servers: Arc<ClaudeAccountServerReads>,
+    /// Claude Code's plugin list for the reads that ask for its verdicts: one run at a time, each
+    /// read answered by a run that began after it asked.
+    pub(crate) plugin_list: ClaudePluginList,
     /// The daemon's services every session's process is started from.
     pub(crate) sources: Arc<ClaudeSpawnSources>,
     /// Reads Claude Code's stored credentials, and removes an MCP sign-in's keychain item.
@@ -256,6 +260,7 @@ impl ClaudeDriver {
                 Arc::clone(&sources),
                 ClaudeOrganizationMarks::new(sign_in.clone()),
             )),
+            plugin_list: ClaudePluginList::new(Arc::clone(&sources)),
             starts,
             sources,
             credentials: sign_in,

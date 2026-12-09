@@ -238,6 +238,7 @@ fn declared(binding: McpServerBindingRef, config: McpServerConfigView) -> McpSer
         is_switch_kept_by_daemon: false,
         tool_defaults: McpServerToolDefaults::with_approval_mode(McpApprovalMode::Auto),
         organization_managed: None,
+        plugin_verdict: None,
     }
 }
 

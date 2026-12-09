@@ -156,9 +156,9 @@ export function ServerDetail(props: {
           <Chip label="Must start for a run to start" />
         ) : null}
       </div>
-      {entry.probeFailureReason === undefined ? null : (
+      {entry.failureReason === undefined ? null : (
         <p className="meridian-settings-page__aside">
-          <WireFigure value={entry.probeFailureReason} />
+          <WireFigure value={entry.failureReason} />
         </p>
       )}
 

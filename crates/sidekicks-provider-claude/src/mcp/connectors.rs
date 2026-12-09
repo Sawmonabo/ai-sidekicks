@@ -317,5 +317,6 @@ fn read_connector(
         endpoint: address.identity.clone().map(ClaudeMcpEndpoint::Address),
         organization_managed,
         sign_in_settings: None,
+        plugin_id: None,
     })
 }

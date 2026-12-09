@@ -28,6 +28,10 @@ pub struct McpServersReadRequest {
     /// Whether the person asked for a refresh, so the driver reads again what it keeps between
     /// reads.
     pub is_refresh: bool,
+    /// Whether the driver also asks the provider's own plugin list for its verdict on each plugin
+    /// that declares a server, which may start a provider process; a driver whose provider has
+    /// no such list ignores it.
+    pub asks_plugin_verdicts: bool,
     /// The bindings the driver starts in a process of its own and reads once.
     pub probe: McpProbeScope,
     /// The `local` bindings the daemon's store keeps that the provider's config cannot declare,
@@ -116,6 +120,23 @@ pub struct McpServerDeclaration {
     /// Whether the account's organization manages a connector's sign-in, as the provider's own
     /// connector list reads it; `None` for every other server and where the list was not read.
     pub organization_managed: Option<bool>,
+    /// The provider's own verdict on the plugin that declares the server, for this read alone;
+    /// `None` where the read did not ask, the provider reported the plugin loaded, or the server
+    /// is no plugin's.
+    pub plugin_verdict: Option<McpPluginVerdict>,
+}
+
+/// The provider's own verdict on a plugin, read with its plugin list outside every session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpPluginVerdict {
+    /// The provider did not load the plugin.
+    NotLoaded {
+        /// The provider's reason, in its own words.
+        reason: String,
+    },
+    /// The provider's plugin list did not say whether it loaded the plugin this time: the list
+    /// could not be read, left the plugin out, or gave reasons none of which is text.
+    Unread,
 }
 
 /// The values a declaration gives its server's tools: whether each is on, and its approval mode.

@@ -564,21 +564,20 @@ impl McpMutationParts {
         landing: Option<McpBindingLanding<'_>>,
         words: &str,
     ) -> Result<McpServerInventoryEntry, McpRefusal> {
-        let read = match landing {
-            Some(landing) => self.inventory.read_landed(landing).await,
-            None => self.inventory.read(binding).await,
-        };
-        read.map_err(|error| {
-            tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                provider = binding.provider().as_str(),
-                "an MCP server's row could not be read for its change's answer"
-            );
-            McpRefusal::ProviderRefusedWrite {
-                binding: Box::new(binding.clone()),
-                words: words.to_owned(),
-            }
-        })
+        self.inventory
+            .read_change_answer(binding, landing)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    provider = binding.provider().as_str(),
+                    "an MCP server's row could not be read for its change's answer"
+                );
+                McpRefusal::ProviderRefusedWrite {
+                    binding: Box::new(binding.clone()),
+                    words: words.to_owned(),
+                }
+            })
     }
 
     // Begins `intent`, writes `write` against `before` and answers by its outcome: a refusal

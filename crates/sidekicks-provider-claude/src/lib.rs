@@ -124,6 +124,7 @@ mod lifecycle;
 mod live_sessions;
 mod mcp;
 mod output_speed;
+mod plugin_list;
 mod pricing;
 mod rate_limit_windows;
 mod release_notes;

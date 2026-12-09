@@ -179,6 +179,7 @@ pub(crate) fn attribute_codex_mcp_servers(reads: &[CodexRootConfigRead]) -> Code
                             is_switch_kept_by_daemon: false,
                             tool_defaults: declared.tool_defaults,
                             organization_managed: None,
+                            plugin_verdict: None,
                         },
                         transport: read_codex_server_transport(view_entry),
                         is_view_outside_projects,

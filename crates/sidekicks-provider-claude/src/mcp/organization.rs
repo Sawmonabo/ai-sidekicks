@@ -371,6 +371,7 @@ fn managed_server(
         endpoint,
         organization_managed: None,
         sign_in_settings,
+        plugin_id: None,
     })
 }
 

@@ -1,10 +1,11 @@
 //! The one place a Claude Code process's environment is composed: the session's environment with
 //! the run's credential variables and the withheld names (the person's telemetry settings among
 //! them) removed, then the home it runs on: an account's folders with the scratch folder the
-//! daemon keeps under its own data folder for each configuration home, a throwaway folder that
-//! holds all three for one read, or a throwaway folder on an account's own credential store; or,
-//! for a read that fills a server entry's variables, no home at all. The variables the app sets on
-//! every process travel in its settings document, never here.
+//! daemon keeps under its own data folder for each configuration home, the daemon's plugin home
+//! signed in nowhere with its scratch folder beside it, a throwaway folder that holds all three
+//! for one read, or a throwaway folder on an account's own credential store; or, for a read that
+//! fills a server entry's variables, no home at all. The variables the app sets on every process
+//! travel in its settings document, never here.
 
 use std::path::{Path, PathBuf};
 
@@ -97,6 +98,13 @@ pub(crate) enum ClaudeProcessHome<'a> {
         /// The account's folders.
         folders: &'a ClaudeAccountFolders,
     },
+    /// The daemon's plugin home for Claude Code, an absolute path, as both the configuration home
+    /// and the credential store, so a process on it signs in nowhere, with the scratch folder the
+    /// daemon keeps for that home: the home every `claude plugin` command the daemon runs reads.
+    PluginHome {
+        /// The plugin home.
+        folder: &'a Path,
+    },
     /// A folder the daemon made for one read and removes after it, an absolute path: the
     /// configuration home, the credential store and the scratch folder all sit in it, so the read
     /// signs in nowhere and keeps nothing.
@@ -183,6 +191,15 @@ pub(crate) fn compose_claude_process_environment(
                 .to_string_lossy()
                 .into_owned(),
         ),
+        ClaudeProcessHome::PluginHome { folder } => {
+            let scratch_folder = compose_claude_scratch_folder(request.data_folder, folder);
+            let folder = folder.to_string_lossy().into_owned();
+            (
+                folder.clone(),
+                folder,
+                scratch_folder.to_string_lossy().into_owned(),
+            )
+        }
         ClaudeProcessHome::Throwaway { folder } => {
             let folder = folder.to_string_lossy().into_owned();
             (folder.clone(), folder.clone(), folder)

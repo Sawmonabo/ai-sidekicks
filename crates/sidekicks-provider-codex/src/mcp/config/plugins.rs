@@ -195,6 +195,7 @@ pub(crate) async fn read_plugin_server_entries(plugin_home: &Path) -> Vec<CodexP
                         is_switch_kept_by_daemon: true,
                         tool_defaults: declared.tool_defaults,
                         organization_managed: None,
+                        plugin_verdict: None,
                     },
                     plugin_key: plugin_key.clone(),
                     entry,

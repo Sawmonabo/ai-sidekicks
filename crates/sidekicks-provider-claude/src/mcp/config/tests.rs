@@ -59,7 +59,7 @@ async fn a_declaration_reads_names_only_and_no_value_reaches_debug() {
     let reading = read_claude_mcp_config(&ClaudeMcpConfigSources {
         person: &ClaudePersonConfigFiles::resolve(&[], &home).await,
         managed_settings_folder: None,
-        plugin_home: &scratch.path().join("plugin-home"),
+        installed_plugins: &[],
         roots: &[],
     })
     .await

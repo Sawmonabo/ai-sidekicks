@@ -86,7 +86,7 @@ async fn run_sign_out(
         executable,
         &CLAUDE_SIGN_OUT_ARGUMENTS,
         &working_folder,
-        false,
+        None,
         false,
     )
     .await

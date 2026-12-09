@@ -1,7 +1,9 @@
 //! The MCP server inventory: every binding each provider's driver reads, joined with its status,
 //! what the binding store keeps for it and its server's newest tools, as `mcp.server.list` and
 //! `mcp.server.read` answer it. Each read reads every source again and keeps nothing between
-//! reads: a refresh's probe readings go to the status tracker, which the next read reads.
+//! reads: a refresh's probe readings go to the status tracker, which the next read reads. A
+//! page's read also asks each driver for its provider's own verdict on each plugin that declares a
+//! server, which that read alone draws over the tracker's reading and never records.
 
 use std::sync::Arc;
 
@@ -15,12 +17,13 @@ use sidekicks_contracts::mcp::server::inventory::{
 use sidekicks_contracts::mcp::server::requests::{
     McpProviderReadFailure, McpRootReadFailure, McpServerListRequest, McpServerListResponse,
 };
-use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpToolName};
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerStatus, McpToolName};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::True;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::wire::text::{TextError, is_ecmascript_whitespace};
@@ -31,7 +34,7 @@ use sidekicks_provider::account::homes::{AccountHome, AccountHomesReadError, rea
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpProbeReading, McpProbeScope, McpServerDeclaration, McpServerToolDefaults,
+    McpPluginVerdict, McpProbeReading, McpProbeScope, McpServerDeclaration, McpServerToolDefaults,
     McpServersReadRequest,
 };
 use sidekicks_provider::driver::mcp_server::status::McpServerReading;
@@ -39,6 +42,7 @@ use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_workspace::project::records::{ProjectReadError, ProjectRecords};
 
+use self::provider_read_ask::McpProviderReadAsk;
 use crate::binding::binding_arm;
 use crate::binding::resolver::{
     McpAccountsAsked, McpAttributionTable, McpBindingRow, attached_root_path, resolve_binding_rows,
@@ -51,6 +55,8 @@ use crate::status::McpServerStatusTracker;
 use crate::status::machine_probe::{
     McpMachineProbeGate, McpMachineProbeTurn, wait_for_machine_probe,
 };
+
+mod provider_read_ask;
 
 /// What the inventory reads: the providers' drivers, the database the accounts are read from, the
 /// attached projects, the binding store, the bindings' statuses, the attribution table each read
@@ -190,23 +196,27 @@ impl McpInventoryService {
         &self,
         binding: &McpServerBindingRef,
     ) -> Result<McpServerInventoryEntry, McpInventoryError> {
-        self.read_binding(binding, None).await
+        self.read_binding(binding, McpProviderReadAsk::page()).await
     }
 
-    /// The binding `landing` names, read as [`Self::read`] reads it with `landing`'s row laid over
-    /// what the store keeps, for a change's answer read before that row commits.
-    pub(crate) async fn read_landed(
-        &self,
-        landing: McpBindingLanding<'_>,
-    ) -> Result<McpServerInventoryEntry, McpInventoryError> {
-        self.read_binding(landing.binding, Some(landing)).await
-    }
-
-    // The binding `binding` names, with `landing`'s row laid over what the store keeps.
-    async fn read_binding(
+    /// The binding `binding` names as a change's answer reads it: as [`Self::read`] reads it, with
+    /// `landing`'s row, where given, laid over what the store keeps, for an answer read before
+    /// that row commits, and with no provider's plugin verdict, whose read may start a provider
+    /// process. Refuses and fails as [`Self::read`] does.
+    pub(crate) async fn read_change_answer(
         &self,
         binding: &McpServerBindingRef,
         landing: Option<McpBindingLanding<'_>>,
+    ) -> Result<McpServerInventoryEntry, McpInventoryError> {
+        self.read_binding(binding, McpProviderReadAsk::change_answer(landing))
+            .await
+    }
+
+    // The binding `binding` names, read as `ask` asks.
+    async fn read_binding(
+        &self,
+        binding: &McpServerBindingRef,
+        ask: McpProviderReadAsk<'_>,
     ) -> Result<McpServerInventoryEntry, McpInventoryError> {
         let key = McpBindingKey::of(binding);
         let not_found = || McpRefusal::ServerNotFound {
@@ -220,14 +230,7 @@ impl McpInventoryService {
             .ok_or_else(not_found)?;
         let context = self.read_context().await?;
         let (entries, _failed_roots) = self
-            .read_provider_rows(
-                provider,
-                driver.as_ref(),
-                &context,
-                false,
-                McpProbeScope::None,
-                landing,
-            )
+            .read_provider_rows(provider, driver.as_ref(), &context, ask)
             .await?;
         entries
             .into_iter()
@@ -257,9 +260,7 @@ impl McpInventoryService {
                 provider,
                 driver.as_ref(),
                 &context,
-                false,
-                McpProbeScope::None,
-                None,
+                McpProviderReadAsk::declarations(),
             )
             .await?;
         Ok(rows
@@ -285,9 +286,7 @@ impl McpInventoryService {
                     provider,
                     driver.as_ref(),
                     &context,
-                    false,
-                    McpProbeScope::None,
-                    None,
+                    McpProviderReadAsk::declarations(),
                 )
                 .await?;
             declarations.push((
@@ -346,6 +345,7 @@ impl McpInventoryService {
                     provider_account_ids: Vec::new(),
                     config_file_account_ids,
                     is_refresh: false,
+                    asks_plugin_verdicts: false,
                     probe: McpProbeScope::None,
                     emulated_local_bindings: Vec::new(),
                 };
@@ -384,26 +384,21 @@ impl McpInventoryService {
         context: &McpInventoryContext,
         is_refresh: bool,
     ) -> Result<McpProviderRows<McpServerInventoryEntry>, McpInventoryError> {
+        let page = McpProviderReadAsk::page();
         if !is_refresh {
             return self
-                .read_provider_rows(provider, driver, context, false, McpProbeScope::None, None)
+                .read_provider_rows(provider, driver, context, page)
                 .await;
         }
         match self.sources.probe_gate.enter(provider) {
             McpMachineProbeTurn::Run(_hold) => {
-                self.read_provider_rows(
-                    provider,
-                    driver,
-                    context,
-                    true,
-                    McpProbeScope::EveryBinding,
-                    None,
-                )
-                .await
+                let refresh = McpProviderReadAsk::refresh();
+                self.read_provider_rows(provider, driver, context, refresh)
+                    .await
             }
             McpMachineProbeTurn::Wait(running) => {
                 wait_for_machine_probe(running).await;
-                self.read_provider_rows(provider, driver, context, false, McpProbeScope::None, None)
+                self.read_provider_rows(provider, driver, context, page)
                     .await
             }
         }
@@ -451,34 +446,33 @@ impl McpInventoryService {
             .map_err(McpInventoryError::ProjectRoot)
     }
 
-    /// Reads `provider`'s bindings through `driver`, asking it to probe the bindings `probe`
-    /// names, the store's `local` bindings among them, and, on `is_refresh`, to read again what it
-    /// keeps, for each of the provider's stored accounts, with `landing`'s row, where given, laid
-    /// over what the store keeps; this is the one read a probe trigger calls. Each row is keyed by
-    /// its binding. The attribution table takes the provider's reading unless a later read already
-    /// replaced it, a refresh then has the driver ask its live sessions again, each probe reading
-    /// the driver answers lands in [`Self::keep_probe_readings`], and, where this read is the
-    /// newest, the tracker forgets the probe reading of every binding of the provider the rows no
-    /// longer hold. Fails with [`McpInventoryError::AccountId`] where a stored account of the
-    /// provider has an id that is not one, and as the driver's read fails; a store that does not
-    /// answer gives each row the store-unavailable arm and forgets no probe reading, since without
-    /// it the emulated `local` rows are not listed.
+    /// Reads `provider`'s bindings through `driver` as `ask` asks, for each of the provider's
+    /// stored accounts, the store's `local` bindings among those it may probe and the change's row
+    /// it carries, where given, laid over what the store keeps; this is the one read a probe
+    /// trigger calls. Each row is keyed by its binding. The attribution table takes the provider's
+    /// reading unless a later read already replaced it, a refresh then has the driver ask its live
+    /// sessions again, each probe reading the driver answers lands in
+    /// [`Self::keep_probe_readings`], and, where this read is the newest, the tracker forgets the
+    /// probe reading of every binding of the provider the rows no longer hold. Fails with
+    /// [`McpInventoryError::AccountId`] where a stored account of the provider has an id that is
+    /// not one, and as the driver's read fails; a store that does not answer gives each row the
+    /// store-unavailable arm and forgets no probe reading, since without it the emulated `local`
+    /// rows are not listed.
     async fn read_provider_rows(
         &self,
         provider: &ProviderId,
         driver: &dyn ProviderDriver,
         context: &McpInventoryContext,
-        is_refresh: bool,
-        probe: McpProbeScope,
-        landing: Option<McpBindingLanding<'_>>,
+        ask: McpProviderReadAsk<'_>,
     ) -> Result<McpProviderRows<McpServerInventoryEntry>, McpInventoryError> {
         let (rows, failed_roots) = self
-            .read_resolved_rows(provider, driver, context, is_refresh, probe, landing)
+            .read_resolved_rows(provider, driver, context, ask)
             .await?;
+        let read_at = WireInstant::now();
         let entries = rows
             .into_iter()
             .map(|(key, row)| {
-                let entry = self.entry(&key, row, context);
+                let entry = self.entry(&key, row, context, &read_at);
                 (key, entry)
             })
             .collect();
@@ -492,10 +486,14 @@ impl McpInventoryService {
         provider: &ProviderId,
         driver: &dyn ProviderDriver,
         context: &McpInventoryContext,
-        is_refresh: bool,
-        probe: McpProbeScope,
-        landing: Option<McpBindingLanding<'_>>,
+        ask: McpProviderReadAsk<'_>,
     ) -> Result<McpProviderRows<McpBindingRow>, McpInventoryError> {
+        let McpProviderReadAsk {
+            is_refresh,
+            probe,
+            landing,
+            asks_plugin_verdicts,
+        } = ask;
         let provider_account_ids = provider_account_ids(provider, context)?;
         // The store is read first, since the driver probes the `local` bindings it keeps.
         let stored = self
@@ -523,6 +521,7 @@ impl McpInventoryService {
             config_file_account_ids: Vec::clone(&provider_account_ids),
             provider_account_ids,
             is_refresh,
+            asks_plugin_verdicts,
             probe,
             emulated_local_bindings: stored
                 .as_ref()
@@ -577,12 +576,16 @@ impl McpInventoryService {
     }
 
     // One row's inventory entry: the declaration and the status, and what the store keeps where
-    // it answered, each project the daemon switched it off in named by the root it is at now.
+    // it answered, each project the daemon switched it off in named by the root it is at now. The
+    // provider's verdict on the server's plugin, read at `read_at`, decides the status over the
+    // tracker's: `failed` with its reason where the plugin did not load, `unknown` where the
+    // plugin list did not say whether it loaded.
     fn entry(
         &self,
         key: &McpBindingKey,
         row: McpBindingRow,
         context: &McpInventoryContext,
+        read_at: &WireInstant,
     ) -> McpServerInventoryEntry {
         let enabled = row.own_switch();
         let McpBindingRow {
@@ -592,12 +595,24 @@ impl McpInventoryService {
         let status_reading = self.sources.tracker.reading(key);
         let server_binding_id = key.server_binding_id();
         let config = declaration.config;
-        let status = status_reading.status;
         let legs = (!status_reading.legs.is_empty()).then_some(status_reading.legs);
-        let observed_at = status_reading.observed_at;
-        let probe_failure_reason = status_reading
-            .probe_failure_reason
-            .and_then(|text| failure_reason_text(&text));
+        let (status, observed_at, failure_reason) = match declaration.plugin_verdict {
+            Some(McpPluginVerdict::NotLoaded { reason }) => (
+                McpServerStatus::Failed,
+                Some(read_at.clone()),
+                failure_reason_text(&reason),
+            ),
+            Some(McpPluginVerdict::Unread) => {
+                (McpServerStatus::Unknown, Some(read_at.clone()), None)
+            }
+            None => (
+                status_reading.status,
+                status_reading.observed_at,
+                status_reading
+                    .probe_failure_reason
+                    .and_then(|text| failure_reason_text(&text)),
+            ),
+        };
         let superseded_in = unique_places(declaration.superseded_in);
         let organization_managed = declaration.organization_managed;
         let Some(stored) = stored else {
@@ -618,7 +633,7 @@ impl McpInventoryService {
                     status,
                     legs,
                     observed_at,
-                    probe_failure_reason,
+                    failure_reason,
                     superseded_in,
                     disabled_in,
                     organization_managed,
@@ -657,7 +672,7 @@ impl McpInventoryService {
                 status,
                 legs,
                 observed_at,
-                probe_failure_reason,
+                failure_reason,
                 superseded_in,
                 disabled_in,
                 organization_managed,
