@@ -17,11 +17,17 @@ test-group = "heavy"
 filter = "test(/(^|::)(measurements|live_provider|endurance)::/)"
 slow-timeout = "60s"
 
+# A machine with cores to spare runs the heavy tests like any other test: this profile takes them out of
+# their group, so its runs start as many as the machine has threads.
+[[profile.uncapped.overrides]]
+filter = "package(sidekicks-shell) | package(sidekicks-daemon) | package(sidekicks-store)"
+test-group = "@global"
+
 # Every failure is reported in one run.
 [profile.ci]
 fail-fast = false
 
 # The heavy tests (a PTY, a daemon process, SQLite on disk) run at most two at a time, so one suite run
-# does not start one per CPU and starve the machine's writers.
+# does not start one per CPU and starve the machine's writers; the `uncapped` profile lifts that.
 [test-groups]
 heavy = { max-threads = 2 }
