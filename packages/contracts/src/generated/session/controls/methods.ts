@@ -350,9 +350,10 @@ export interface SessionSideQuestionAskResponse {
   sideQuestionId: SideQuestionId;
 }
 /**
- * Asks the provider to compact the session's conversation, whether a run is live or the session
- * is at rest. The answer's `refused` and `failed` arms are data a caller branches on, never a
- * refusal.
+ * Asks the provider to compact the session's conversation. At rest it compacts at once; behind a
+ * running turn, or behind items already waiting on the lead's queue, it waits there as the
+ * session's next item and compacts when the turn before it ends, answered `held`. The answer's
+ * `refused` and `failed` arms are data a caller branches on, never a refusal.
  */
 export interface SessionContextCompactRequest {
   /**
@@ -360,7 +361,8 @@ export interface SessionContextCompactRequest {
    */
   sessionId: SessionId;
   /**
-   * The caller's own key for this compaction.
+   * A call again under the same key answers the item the first held, or, while the first
+   * still compacts at rest, what it answers.
    */
   clientIdempotencyKey: string;
 }

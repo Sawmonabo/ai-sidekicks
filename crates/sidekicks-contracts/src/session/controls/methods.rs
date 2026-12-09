@@ -389,18 +389,22 @@ pub struct SessionSideQuestionAskResponse {
     pub side_question_id: SideQuestionId,
 }
 
-/// Asks the provider to compact the session's conversation, whether a run is live or the session
-/// is at rest. The answer's `refused` and `failed` arms are data a caller branches on, never a
-/// refusal.
+/// Asks the provider to compact the session's conversation. At rest it compacts at once; behind a
+/// running turn, or behind items already waiting on the lead's queue, it waits there as the
+/// session's next item and compacts when the turn before it ends, answered `held`. The answer's
+/// `refused` and `failed` arms are data a caller branches on, never a refusal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct SessionContextCompactRequest {
     /// The session.
     pub session_id: SessionId,
-    /// The caller's own key for this compaction.
+    /// A call again under the same key answers the item the first held, or, while the first
+    /// still compacts at rest, what it answers.
     pub client_idempotency_key: ClientUuid,
 }
+
+impl KeyedRequest for SessionContextCompactRequest {}
 
 /// What a review covers: the working tree, the staged set, or the branch against its base.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -670,6 +674,10 @@ methods! {
                 ProviderAccountCredentialHomeUnavailable,
                 ProviderCapabilityUnsupported,
                 AgentProviderAxisInvalid,
+                ProviderAccountNotRegistered,
+                ProviderAccountCurrentNotSet,
+                AgentQueueItemPersistenceUnavailable,
+                AgentQueueItemRunChanged,
             ],
         },
         /// Queues the provider's own review and answers the queued item.

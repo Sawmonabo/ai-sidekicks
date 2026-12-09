@@ -29,7 +29,7 @@ use sidekicks_contracts::jsonrpc::negotiation::{
     NegotiationText, ProtocolVersion, SUPPORTED_PROTOCOL_VERSIONS,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::method::Method;
+use sidekicks_contracts::method::{KEYED_CALL_RESEND_WINDOW, Method};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_platforms::{DaemonRunFolder, check_private_run_folder, daemon_run_folder};
@@ -63,6 +63,15 @@ const QUIET_AFTER: Duration = Duration::from_secs(5);
 
 /// How long the link may carry no frame before it counts as lost.
 const LOST_AFTER: Duration = Duration::from_secs(20);
+
+// A keyed call lost with its link goes again on the next link, which opens after the loss is seen,
+// within the reopen window and at most two handshakes, the second for a token the daemon refused;
+// the daemon keeps its answer only that long, past these deadlines by a margin.
+const _: () = assert!(
+    LOST_AFTER.as_millis() + LINK_REOPEN_WINDOW.as_millis() + 2 * HANDSHAKE_DEADLINE.as_millis()
+        < KEYED_CALL_RESEND_WINDOW.as_millis(),
+    "a keyed call is sent again after the daemon stops keeping its answer",
+);
 
 /// Where the daemon on this machine is reached: its run folder, which holds its token file, and its
 /// socket.

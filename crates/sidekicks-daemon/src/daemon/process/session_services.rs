@@ -36,6 +36,7 @@ use sidekicks_queue::provider_session::{
 };
 use sidekicks_queue::run_token_limit::RunTokenLimitReader;
 use sidekicks_queue::service::answer_continue::HaltedRunRecord;
+use sidekicks_queue::service::compaction::HoldSessionAwake;
 use sidekicks_queue::service::undo::order::UndoService;
 use sidekicks_queue::service::{RunQueue, RunQueueDeps};
 use sidekicks_queue::undo::{UndoStops, UndoStopsDeps};
@@ -557,6 +558,7 @@ pub(crate) fn build_session_services(
         token_limits,
         halted_runs,
         attachments,
+        awake: Arc::clone(&idle_sleep) as Arc<dyn HoldSessionAwake>,
     });
     engine
         .set_interrupt_queue(Arc::downgrade(&queue) as Weak<_>)

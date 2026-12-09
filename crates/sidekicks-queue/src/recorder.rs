@@ -319,11 +319,12 @@ impl QueueRecorder {
                     Some(plan_message.clone()),
                 )?
             }
-            // A review has no words, so its own events carry the write, the last of them last.
-            QueueItemBody::Review { .. } => {
+            // A review or a compaction has no words, so its own events carry the write, the last
+            // of them last.
+            QueueItemBody::Review { .. } | QueueItemBody::Compaction {} => {
                 let last = item_events
                     .pop()
-                    .expect("a review's events hold its creation");
+                    .expect("an item's events hold its creation");
                 preceding_events.extend(item_events);
                 (last, None)
             }

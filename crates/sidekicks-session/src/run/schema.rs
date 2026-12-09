@@ -26,6 +26,7 @@ fn runs_schema_sql() -> String {
     let not_delivered = <&'static str>::from(QueueItemState::NotDelivered);
     let not_delivered_reasons = sql_list_of_every::<QueueItemNotDeliveredKind>();
     let refused_by_hook = <&'static str>::from(QueueItemNotDeliveredKind::RefusedByHook);
+    let not_compacted = <&'static str>::from(QueueItemNotDeliveredKind::NotCompacted);
     let intervention_types = sql_list_of_every::<InterventionType>();
     let intervention_states = sql_list_of_every::<InterventionState>();
     let requested = <&'static str>::from(InterventionState::Requested);
@@ -48,10 +49,14 @@ CREATE TABLE queue_items (
   session_id             TEXT NOT NULL,
   state                  TEXT NOT NULL DEFAULT '{queued}' CHECK(state IN ({queue_states})),
   -- Why a not-delivered item was not delivered: it waited past the daemon's delivery timeout, its
-  -- delivery failed outright, or the person's own prompt hook refused it once handed.
+  -- delivery failed outright, the person's own prompt hook refused it once handed, or a held
+  -- compaction was refused or failed.
   not_delivered_reason   TEXT CHECK(not_delivered_reason IN ({not_delivered_reasons})),
   -- The hook's own words, present exactly on an item the person's prompt hook refused.
   not_delivered_words    TEXT,
+  -- The held compaction's own refusal or failure, as JSON, present exactly on a compaction that
+  -- did not compact.
+  not_compacted          TEXT,
   payload                TEXT NOT NULL DEFAULT '{{}}', -- JSON
   -- The run the item is delivered into; NULL on an orchestration-authored item, which is admitted
   -- as a new run.
@@ -73,6 +78,7 @@ CREATE TABLE queue_items (
   updated_at             TEXT NOT NULL,
   CHECK((state = '{not_delivered}') = (not_delivered_reason IS NOT NULL)),
   CHECK((not_delivered_reason IS '{refused_by_hook}') = (not_delivered_words IS NOT NULL)),
+  CHECK((not_delivered_reason IS '{not_compacted}') = (not_compacted IS NOT NULL)),
   -- SQLite treats each NULL as distinct, so only sends dedupe.
   UNIQUE (session_id, client_idempotency_key)
 ) STRICT;

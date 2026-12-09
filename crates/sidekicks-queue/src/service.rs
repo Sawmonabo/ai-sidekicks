@@ -6,9 +6,10 @@
 //! never interleave; a skill pick is resolved before the lock, so a read waiting at the memory gate
 //! never holds the session's writes. A change to a message a provider was handed takes it back
 //! first, and one the provider does not give back reads not delivered and leaves the change. A send
-//! into a paused or pausing run resumes it once the lock is let go, or once an undo holding the
-//! session lets go. An undo holds the session's lead while it cuts the conversation, and its
-//! release sends the edited message ahead of every send held meanwhile.
+//! into a paused or pausing run resumes it once the lock is let go, or once a hold on the session's
+//! lead lets go. An undo holds the session's lead while it cuts the conversation, and its release
+//! sends the edited message ahead of every send held meanwhile; a compaction holds it while the
+//! provider compacts, asked at rest or held on the lead's queue behind a running turn.
 
 use std::sync::{Arc, Weak};
 
@@ -55,6 +56,8 @@ use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use tokio_util::task::TaskTracker;
 
 use self::answer_continue::HaltedRunRecord;
+use self::compaction::{CompactionsAtRest, HoldSessionAwake};
+use crate::admission::compactions::QueuedCompactions;
 use crate::admission::{QUEUE_DELIVERY_TIMEOUT, QueueAdmission, QueueAdmissionDeps, RunOpenings};
 use crate::changes::QueueChangeSignals;
 use crate::delivery::{
@@ -74,7 +77,9 @@ use crate::session_lock::{QueueSessionLock, UnreleasedInterrupts};
 
 pub mod answer_continue;
 mod cancel;
+pub mod compaction;
 mod interrupt;
+mod lead_hold;
 pub mod undo;
 pub mod withdrawal;
 
@@ -129,6 +134,8 @@ pub struct RunQueueDeps {
     /// Binds a kept message's files to their stored copies, for the words a continued helper's
     /// messages make in its lead's continue, and reads what a message of files alone carries.
     pub attachments: Arc<dyn AttachmentResolver>,
+    /// Holds a session's provider process up through a compaction.
+    pub awake: Arc<dyn HoldSessionAwake>,
 }
 
 /// The daemon's one run queue: the handlers' sends and changes, the interventions' interrupts, and
@@ -140,7 +147,8 @@ pub struct RunQueue {
     engine: Arc<RunEngine>,
     // The drivers, whose conversation cut an undo asks for.
     providers: Arc<ProviderRegistry>,
-    // The provider sessions, whose binding cursors an undo's cut is fenced on.
+    // The provider sessions, whose binding cursors an undo's cut is fenced on, and which a held
+    // compaction opens before it is asked.
     provider_sessions: Arc<ProviderSessions>,
     // Where each damaged session's log stops being readable, which an undo's read of its message
     // keeps to.
@@ -155,13 +163,17 @@ pub struct RunQueue {
     this: Weak<RunQueue>,
     // The releases settling once the session's hold is free.
     releases: TaskTracker,
-    // Holds an undo's release before it resumes the paused run it opened.
+    // Holds a lead hold's release before it resumes the paused run it opened.
     #[cfg(test)]
     resume_pause: sidekicks_std::pause_point::PausePoint,
     // The continues the person's answers owe the leads a restart held.
     continues: TaskTracker,
     // Where a continue that failed on the daemon's side halts its run.
     halted_runs: Arc<dyn HaltedRunRecord>,
+    // Holds a session's process up through a compaction.
+    awake: Arc<dyn HoldSessionAwake>,
+    // The compactions asked at rest still running, by session and key.
+    compactions_at_rest: CompactionsAtRest,
     _following: FollowerAttachment,
 }
 
@@ -186,6 +198,7 @@ impl RunQueue {
                 token_limits,
                 halted_runs,
                 attachments,
+                awake,
             } = deps;
             let recorder = Arc::new(QueueRecorder::new(QueueRecorderDeps {
                 event_log,
@@ -230,6 +243,7 @@ impl RunQueue {
                     read_damaged_from_sequence,
                     openings,
                     delivery: delivery.clone(),
+                    compactions: Arc::new(this.clone()) as Arc<dyn QueuedCompactions>,
                     delivery_timeout: QUEUE_DELIVERY_TIMEOUT,
                 }));
                 parts = Some((delivery.clone(), Arc::clone(&admission)));
@@ -281,6 +295,8 @@ impl RunQueue {
                 resume_pause: sidekicks_std::pause_point::PausePoint::default(),
                 continues: TaskTracker::new(),
                 halted_runs,
+                awake,
+                compactions_at_rest: CompactionsAtRest::default(),
                 _following: following,
             }
         })
@@ -323,7 +339,7 @@ impl RunQueue {
     /// retry carrying files, skills, an answered question or a speed, a skill pick the provider
     /// does not list or whose read waited past the delivery timeout, a send the store cannot keep
     /// and one whose lead run kept moving under it, writing nothing. A send into a paused run while
-    /// an undo holds the session leaves the run's resume to the undo's release.
+    /// an undo or a compaction holds the session's lead leaves the run's resume to the release.
     pub async fn create(
         &self,
         request: AgentQueueItemCreateRequest,
@@ -349,7 +365,7 @@ impl RunQueue {
                 request.skills.clone(),
             )
             .await?;
-        let (written, is_held_for_undo) = {
+        let (written, is_lead_held) = {
             let hold = self.session_lock.hold_session(session_id).await;
             if let Some(saved) = self.read_saved(session_id, &key).await? {
                 return Ok(created_response_of(saved));
@@ -380,13 +396,13 @@ impl RunQueue {
                         .await?
                 }
             };
-            // Read under the lock, which an undo's hold and release both take, so a resume owed
+            // Read under the lock, which a lead hold and its release both take, so a resume owed
             // here goes either now or at the release, once; a hold dropped off the runtime lets
             // go without the lock and opens nothing, so its owed resume waits for the next send.
-            (written, self.delivery.is_held_for_undo(session_id))
+            (written, self.delivery.is_lead_held(session_id))
         };
         if let Some((run_id, run)) = written.resumes
-            && !is_held_for_undo
+            && !is_lead_held
         {
             // A resume that did not go was logged, and the message waits.
             let _resumed = self.resume_paused_run(run_id, run.version).await;
@@ -645,8 +661,8 @@ impl RunQueue {
 
     // Resumes the paused or pausing run `run_id` at `run_version`, off the session's lock: a send
     // into it, so the message goes with the continue, a run moved on meanwhile taking the message
-    // as it runs; or an undo's release, for the run it opened and each run whose resume the undo
-    // held back. Answers whether the resume went, a failure logged.
+    // as it runs; or a lead hold's release, for the run it opened and each run whose resume the
+    // holds held back. Answers whether the resume went, a failure logged.
     async fn resume_paused_run(&self, run_id: RunId, run_version: i64) -> bool {
         let request = AgentRunResumeRequest {
             target_run_id: run_id,

@@ -73,6 +73,8 @@ pub(crate) fn unreturned_refusal(
 pub(crate) enum RetryItemKind {
     /// A review of the session's changes.
     Review,
+    /// The person's compaction.
+    Compaction,
     /// A plan's build message or a hand-off's seed.
     PlanMessage,
 }
@@ -82,13 +84,14 @@ impl RetryItemKind {
     fn phrase(self) -> &'static str {
         match self {
             Self::Review => "a review",
+            Self::Compaction => "a compaction",
             Self::PlanMessage => "a plan message",
         }
     }
 }
 
 /// The refusal of a retry of `queue_item_id`, an item of `item_kind`, that carries `members`, a
-/// message's files, skills, answered question or speed, which neither kind takes.
+/// message's files, skills, answered question or speed, which none of these kinds takes.
 pub(crate) fn retry_extras_refusal(
     queue_item_id: QueueItemId,
     item_kind: RetryItemKind,

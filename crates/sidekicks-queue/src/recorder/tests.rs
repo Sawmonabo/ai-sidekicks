@@ -344,7 +344,9 @@ fn summary_id(summary: &QueueItemSummary) -> QueueItemId {
             | QueueMessageSummary::Canceled { id, .. }
             | QueueMessageSummary::NotDelivered { id, .. },
         ) => *id,
-        QueueItemSummary::Review(_) | QueueItemSummary::PlanMessage(_) => {
+        QueueItemSummary::Review(_)
+        | QueueItemSummary::Compaction(_)
+        | QueueItemSummary::PlanMessage(_) => {
             panic!("the recorder's tests queue only the person's messages")
         }
     }

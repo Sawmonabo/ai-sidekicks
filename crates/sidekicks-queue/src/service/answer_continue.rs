@@ -44,10 +44,10 @@ pub trait HaltedRunRecord: Send + Sync {
 }
 
 impl RunQueue {
-    /// Continues `session_id`'s lead, on a task the queue's stop waits for, with the answers the
-    /// person gave while the daemon's restart held it and the words each paused run the person
-    /// continued kept, moving `run_id` back to `waiting` and halting it where the continue fails
-    /// before the provider carried it.
+    /// Continues `session_id`'s lead, on a task the queue's stop waits for, once no undo or
+    /// compaction holds it, with the answers the person gave while the daemon's restart held it
+    /// and the words each paused run the person continued kept, moving `run_id` back to `waiting`
+    /// and halting it where the continue fails before the provider carried it.
     pub fn continue_after_answer(
         &self,
         session_id: SessionId,
@@ -59,6 +59,8 @@ impl RunQueue {
             let Some(queue) = queue.upgrade() else {
                 return;
             };
+            // The continue reaches the driver, so it waits out an undo or a compaction on the lead.
+            queue.delivery.wait_out_lead_holds(session_id).await;
             // Read before the resume, so a failed continue knows which held lead to move back.
             let held_lead = match queue
                 .provider_sessions

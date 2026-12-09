@@ -1,7 +1,8 @@
 //! What the delivery remembers between calls, all behind its one mutex: the messages handed to a
 //! provider and not yet settled, the messages kept for a run's next turn, the runs holding a
-//! credits choice or held for an interrupt, the sessions held for an undo with the signal each
-//! one's release sends, and each session's chain; with the rules that read it.
+//! credits choice or held for an interrupt, the sessions whose lead an undo or a compaction holds
+//! with the signal each one's release sends, and each session's chain; with the rules that read
+//! it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -47,23 +48,26 @@ pub(super) struct HandedMessage {
     pub(super) hand_number: u64,
 }
 
-/// One undo's hold on a session, unique for the delivery's life, so a late release of a hold
-/// that was let go never lets go a newer hold an undo with the same key took.
+/// One hold of a session's lead, an undo's or a compaction's, unique for the delivery's life, so a
+/// late release of a hold that was let go never lets go a newer hold the same work took.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct UndoHoldId(u64);
+pub(crate) struct LeadHoldId(u64);
 
-/// The undos holding one session, the runs whose resume they held back, and the signal their last
-/// release closes.
+/// The holds on one session's lead, the runs whose resume they held back, and the signal their
+/// last release closes.
 #[derive(Default)]
-pub(super) struct UndoHolders {
-    /// The hold of each undo holding the session.
-    pub(super) holds: HashSet<UndoHoldId>,
+pub(super) struct LeadHolders {
+    /// Each hold on the session's lead.
+    pub(super) holds: HashSet<LeadHoldId>,
     /// The runs a resume read while the session was held, each owed one resume at the last
     /// release, in the order their resumes came and each once.
     pub(super) owed_resumes: Vec<RunId>,
-    /// Sends nothing and closes as the session's last undo lets go; a start waiting to read its
+    /// Sends nothing and closes as the session's last hold lets go; a start waiting to read its
     /// opening waits on it.
     pub(super) released: watch::Sender<()>,
+    /// How many of the holds' compactions are inside their provider calls, which an undo's hold
+    /// waits to read zero.
+    pub(super) compactions_in_call: watch::Sender<usize>,
 }
 
 /// Everything the delivery keeps, guarded by one `std::sync::Mutex` never held across an await.
@@ -81,13 +85,13 @@ pub(super) struct DeliveryState {
     /// Runs an interrupt is under way on, with each interrupt holding it; a run is handed nothing
     /// until every one of them settles.
     pub(super) interrupt_holds: HashMap<RunId, HashSet<InterventionId>>,
-    /// Sessions an undo is under way on, with the hold of each undo holding it and the signal that
-    /// closes once the last of them lets go; nothing of the session is handed until then.
-    pub(super) undo_holds: HashMap<SessionId, UndoHolders>,
+    /// Sessions whose lead an undo or a compaction holds, with each hold and the signal that closes
+    /// once the last of them lets go; nothing of the session is handed until then.
+    pub(super) lead_holds: HashMap<SessionId, LeadHolders>,
     /// Each session's chain, present only while its drain runs.
     pub(super) chains: HashMap<SessionId, SessionChain>,
     next_hand_number: u64,
-    next_undo_hold_id: u64,
+    next_lead_hold_id: u64,
 }
 
 impl DeliveryState {
@@ -151,10 +155,10 @@ impl DeliveryState {
         }
     }
 
-    /// Records `run_id` as owed a resume at the release of the undos holding `session_id`, once,
+    /// Records `run_id` as owed a resume at the release of the holds on `session_id`'s lead, once,
     /// and answers whether any holds it; nothing is recorded when none does.
-    pub(super) fn owe_resume_after_undo(&mut self, session_id: SessionId, run_id: RunId) -> bool {
-        let Some(holders) = self.undo_holds.get_mut(&session_id) else {
+    pub(super) fn owe_resume_after_hold(&mut self, session_id: SessionId, run_id: RunId) -> bool {
+        let Some(holders) = self.lead_holds.get_mut(&session_id) else {
             return false;
         };
         if !holders.owed_resumes.contains(&run_id) {
@@ -163,15 +167,15 @@ impl DeliveryState {
         true
     }
 
-    /// A fresh undo hold's id, no other hold's.
-    pub(super) fn mint_undo_hold_id(&mut self) -> UndoHoldId {
-        self.next_undo_hold_id += 1;
-        UndoHoldId(self.next_undo_hold_id)
+    /// A fresh lead hold's id, no other hold's.
+    pub(super) fn mint_lead_hold_id(&mut self) -> LeadHoldId {
+        self.next_lead_hold_id += 1;
+        LeadHoldId(self.next_lead_hold_id)
     }
 
     /// The messages of `lead_waiting` that go now: not handed, except by a continue no resume
     /// keeps when `rereads_continue` (a continue that did not go delivered nothing), not kept for
-    /// a next turn, and none of a session an undo holds.
+    /// a next turn, and none of a session whose lead an undo or a compaction holds.
     pub(super) fn unhanded_of(
         &self,
         lead_waiting: Vec<QueueItemRecord>,
@@ -189,7 +193,7 @@ impl DeliveryState {
                 };
                 is_free
                     && !self.next_turn_runs.contains_key(&item.id)
-                    && !self.undo_holds.contains_key(&item.session_id)
+                    && !self.lead_holds.contains_key(&item.session_id)
             })
             .collect()
     }

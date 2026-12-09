@@ -1,4 +1,4 @@
-//! A resume while an undo holds the run's session, and the wait for a call on a run under way.
+//! A resume while a hold on the session's lead stands, and the wait for a call on a run under way.
 
 use std::sync::atomic::Ordering;
 
@@ -8,7 +8,7 @@ use sidekicks_contracts::run::control::AgentRunResumeRequest;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 
-// A resume whose read finds the session held for an undo answers the run as it stands, its state
+// A resume whose read finds the session's lead held answers the run as it stands, its state
 // and version unchanged, and asks no driver: the run's row stays as it was and its message waits,
 // neither kept nor given back. Killed by reading the held answer as an empty list of messages (the
 // driver is resumed with none, which this driver refuses to take), and by writing `running` on a
@@ -17,7 +17,7 @@ use sidekicks_provider::driver::contract::MockProviderDriver;
 #[case::paused("paused", RunState::Paused)]
 #[case::pausing("pausing", RunState::Pausing)]
 #[tokio::test]
-async fn a_resume_held_for_an_undo_answers_the_runs_state_and_calls_no_driver(
+async fn a_resume_while_the_lead_is_held_answers_the_runs_state_and_calls_no_driver(
     #[case] stored_state: &str,
     #[case] state: RunState,
 ) {
@@ -25,7 +25,7 @@ async fn a_resume_held_for_an_undo_answers_the_runs_state_and_calls_no_driver(
     driver.expect_resume_run().times(0);
     let fixture = fixture(driver, stored_state).await;
     let messages = WaitingMessages {
-        is_held_for_undo: true,
+        is_lead_held: true,
         ..WaitingMessages::holding(waiting_message())
     };
 

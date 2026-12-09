@@ -29,6 +29,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
+use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::ExecutableUnresolvable;
@@ -334,7 +335,7 @@ impl Opening {
             },
         );
         let providers = Arc::new(registry_of_first_provider(Arc::new(driver)));
-        record_first_provider_capabilities(&providers, true);
+        record_first_provider_capabilities(&providers, &[DriverCapabilityFlag::Resume]);
         let changes = Arc::new(SessionChanges::new(
             Arc::new(DatabaseReadPool::new(
                 database.path(),

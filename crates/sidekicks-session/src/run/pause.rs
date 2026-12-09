@@ -215,10 +215,10 @@ impl From<RunPauseError> for HandlerError {
     }
 }
 
-// Why a resume's driver call did not go: an undo holds the run's session, the run as the engine
-// read it answering the call, or the resume failed.
+// Why a resume's driver call did not go: an undo or a compaction holds the run's session's lead,
+// the run as the engine read it answering the call, or the resume failed.
 enum ResumeHalt {
-    HeldForUndo(RunRead),
+    LeadHeld(RunRead),
     Failed(RunPauseError),
 }
 
@@ -326,8 +326,9 @@ impl RunPauseControl {
     /// A lead whose session's opening was deferred because a run beneath it waits on the person
     /// calls no driver either: its waiting messages are kept and it moves to `running`, its
     /// continue carrying them going with the person's answer that frees the session.
-    /// While an undo holds the run's session the driver is not asked and nothing moves: the answer
-    /// is the run as read, `paused` or `pausing`, and the run resumes at the undo's release.
+    /// While an undo or a compaction holds the session's lead the driver is not asked and nothing
+    /// moves: the answer is the run as read, `paused` or `pausing`, and the run resumes at the
+    /// hold's release.
     /// A resume the driver refuses moves nothing, gives the
     /// messages back and fails with [`RunPauseError::Driver`], as does one whose answer never
     /// came, which keeps the messages for the provider's own word to settle. A move refused once
@@ -389,8 +390,8 @@ impl RunPauseControl {
                             .read(&hold, run_id, driver.message_handing())
                             .await
                             .map_err(RunPauseError::WaitingMessagesUnread)?;
-                        if let ContinuedRead::HeldForUndo = read {
-                            return Err(ResumeHalt::HeldForUndo(run));
+                        if let ContinuedRead::LeadHeld = read {
+                            return Err(ResumeHalt::LeadHeld(run));
                         }
                         continued.keep(&hold, run_id);
                         if is_helper {
@@ -407,11 +408,11 @@ impl RunPauseControl {
                             .await
                             .map_err(RunPauseError::WaitingMessagesUnread)?
                     };
-                    // An undo holds the session: the run resumes at its release, so the driver is
-                    // not asked and nothing is written.
+                    // A hold on the session's lead: the run resumes at its release, so the driver
+                    // is not asked and nothing is written.
                     let messages = match read {
                         ContinuedRead::Messages(messages) => messages,
-                        ContinuedRead::HeldForUndo => return Err(ResumeHalt::HeldForUndo(run)),
+                        ContinuedRead::LeadHeld => return Err(ResumeHalt::LeadHeld(run)),
                     };
                     let params = ResumeRunParams {
                         session_id,
@@ -444,7 +445,7 @@ impl RunPauseControl {
             Ok(running) => running,
             Err(RunResumeError::Unstarted(refused)) => return Err(refused.into()),
             Err(RunResumeError::Driver(ResumeHalt::Failed(failure))) => return Err(failure),
-            Err(RunResumeError::Driver(ResumeHalt::HeldForUndo(run))) => {
+            Err(RunResumeError::Driver(ResumeHalt::LeadHeld(run))) => {
                 return Ok(RunResumed {
                     response: run_control_response(run_id, &run),
                     is_hold_lost: false,

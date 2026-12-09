@@ -100,20 +100,35 @@ interface AgentQueueItemListResponse {
 }
 
 // Why a message the daemon accepted was never delivered, tagged on `kind`: the run it waited for
-// waited at the memory gate past the daemon's own delivery timeout to start (`timedOut`), its
-// delivery failed outright (`failed`), or, handed to the provider, the person's own
-// `UserPromptSubmit` hook refused it (`refusedByHook`, with the hook's own words, which the red
-// `Not delivered · Retry` row shows under it). Either way it can be sent again.
+// waited at the memory gate past the daemon's own delivery timeout to start, or a held compaction
+// was still refused with nothing sent at its own (`timedOut`, the compaction alone, what waits
+// behind it going on), its delivery failed outright
+// (`failed`), or, handed to the provider, the person's own `UserPromptSubmit` hook refused it
+// (`refusedByHook`, with the hook's own words, which the red `Not delivered · Retry` row shows
+// under it), or a held compaction was refused or failed when it ran (`notCompacted`, with the
+// compaction's own answer). Either way it can be sent again.
 type QueueItemNotDeliveredReason =
   | { kind: "timedOut" }
   | { kind: "failed" }
-  | { kind: "refusedByHook"; words: string };
+  | { kind: "refusedByHook"; words: string }
+  | { kind: "notCompacted"; compaction: CompactionNotApplied };
 
-// One queue item as a pending row draws it, tagged on `kind`: a message the person sent, or the
-// provider's own review queued as the session's next item, whose report lands as the agent's reply.
+// How a held compaction that did not compact ended: the `refused` and `failed` arms of
+// `session.context.compact`'s answer, with the provider's words (`detail`) where it gave any.
+type CompactionNotApplied = Extract<
+  SessionContextCompactResponse,
+  { status: "refused" | "failed" }
+>;
+
+// One queue item as a pending row draws it, tagged on `kind`: a message the person sent, the
+// provider's own review queued as the session's next item, whose report lands as the agent's reply,
+// a compaction asked for while a turn ran, held as the session's next item, or a message the
+// daemon sent for a plan's verdict.
 type QueueItemSummary =
   | ({ kind: "message" } & QueueMessageSummary)
-  | ({ kind: "review" } & QueueReviewSummary);
+  | ({ kind: "review" } & QueueReviewSummary)
+  | ({ kind: "compaction" } & QueueCompactionSummary)
+  | ({ kind: "planMessage" } & QueuePlanMessageSummary);
 
 // A queued message: its words and files, and the child whose queue holds it.
 type QueueMessageSummary = QueueItemByState<{
@@ -131,6 +146,35 @@ type QueueMessageSummary = QueueItemByState<{
 type QueueReviewSummary = QueueItemByState<{
   target: SessionReviewTarget;
 }>;
+
+// A compaction of the session's conversation held on the lead's queue (`session.context.compact`
+// answered `held`), with no members of its own. It is never handed into a turn: it runs when it is
+// first among the lead's waiting items and no turn runs, through the same compaction as at rest,
+// opening no run. It reads `queued` while it waits and while it runs, when no removal or reorder
+// moves it, `admitted` once applied, and `notDelivered` with `notCompacted`, `timedOut` or
+// `failed`. It carries no words, so an edit naming it is refused
+// (`agent.queueItem.changeRefused`, `compactionItem`); one not delivered is sent again as a review
+// is, queueing the same compaction, and a retry carrying `attachments`, `skills`,
+// `answersQuestionId` or `outputSpeedForTurn` is refused (`retryExtras`).
+type QueueCompactionSummary = QueueItemByState<{}>;
+
+// A message the daemon sent for a plan's verdict, on the lead's queue: the plan it carries out. It
+// carries no words to edit, so an edit naming it is refused (`agent.queueItem.changeRefused`,
+// `planMessage`); one not delivered is sent again only in its own words (`notDelivered`
+// otherwise), and a retry carrying `attachments`, `skills`, `answersQuestionId` or
+// `outputSpeedForTurn` is refused (`retryExtras`).
+type QueuePlanMessageSummary = QueueItemByState<{
+  planMessage: PlanMessage;
+}>;
+
+// The plan a daemon-sent message carries out: the plan, what the message is for (`build` builds
+// the plan in its own session, `seed` seeds the fresh session it was handed to), and, on a seed,
+// the planning session it came from.
+interface PlanMessage {
+  planId: PlanId;
+  kind: "build" | "seed";
+  sourceSessionId?: SessionId;
+}
 
 // What a review covers: the working tree, the staged set, or the branch against its base.
 type SessionReviewTarget = "workingTree" | "staged" | "branch";
@@ -150,10 +194,11 @@ type QueueItemByState<Members> = Members & {
     | { state: "notDelivered"; notDeliveredReason: QueueItemNotDeliveredReason }
   );
 
-// `agent.queueItem.cancel`: `Remove`. Removes a waiting message, or a lead item that reads not
-// delivered; removing the last message of a queued run ends that run `stopped` with the trigger
-// `messagesRemoved`. Refused for an item the queue does not hold (`agent.queueItem.notFound`), one
-// the agent has taken (`agent.queueItem.changeRefused`, `alreadyTaken`), one Claude Code does not
+// `agent.queueItem.cancel`: `Remove`. Removes a waiting message or compaction, after which nothing
+// reaches the provider, or a lead item that reads not delivered; removing the last message of a
+// queued run ends that run `stopped` with the trigger `messagesRemoved`. Refused for an item the
+// queue does not hold (`agent.queueItem.notFound`), one the agent has taken or a compaction
+// already running (`agent.queueItem.changeRefused`, `alreadyTaken`), one Claude Code does not
 // give back, which then reads not delivered (`notDelivered`), a helper's message that reads not
 // delivered (`notDelivered`), and a hand-off's seed (`handOffSeed`).
 interface AgentQueueItemCancelRequest {
@@ -209,17 +254,18 @@ type AgentRunInterveneRequest =
       // The messages still waiting when the turn ends: sent at once as the next turn (`nextTurn`),
       // or put back into the draft one line per message in send order (`returnToDraft`, which
       // `Interrupt everything` sends), where a message with files, a review or a plan message
-      // ends not delivered instead.
+      // ends not delivered instead and a compaction is canceled.
       pending: "nextTurn" | "returnToDraft";
-      // `Send now` on a waiting message on a provider that reads no priority message (Codex): the
+      // `Send now` on a waiting message on a provider that reads no priority message (Codex), and
+      // on a waiting compaction on every provider, since none compacts inside a turn: the
       // interrupt ends the turn and this item goes first, the rest following in order as the next
       // turn's messages. Only with `pending: "nextTurn"`. On one that reads a priority message
-      // (Claude Code) `Send now` is no interrupt: the daemon takes back every waiting row, puts
-      // this one first marked sent now, and sends it with `priority: "now"`, the rest after it,
-      // with no `Turn interrupted` row. While a permission ask or a question is open the driver
-      // holds it until the card is answered; in any other state that takes no message it stays
-      // first, reading as sent now, until the run's next hand. A reorder that moves it off first
-      // place clears the mark, and the request's key keeps its first answer.
+      // (Claude Code) `Send now` on a message is no interrupt: the daemon takes back every waiting
+      // row, puts this one first marked sent now, and sends it with `priority: "now"`, the rest
+      // after it, with no `Turn interrupted` row. While a permission ask or a question is open the
+      // driver holds it until the card is answered; in any other state that takes no message it
+      // stays first, reading as sent now, until the run's next hand. A reorder that moves it off
+      // first place clears the mark, and the request's key keeps its first answer.
       deliverFirst?: QueueItemId;
     }
   | {

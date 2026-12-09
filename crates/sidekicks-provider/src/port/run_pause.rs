@@ -31,9 +31,9 @@ pub enum SessionOpening {
 pub enum ContinuedRead {
     /// The messages waiting for the run, in send order, each marked as the resume's.
     Messages(Vec<WaitingMessage>),
-    /// An undo holds the run's session: nothing was read or marked, and the run is owed one resume
-    /// when the session's last undo lets it go.
-    HeldForUndo,
+    /// An undo or a compaction holds the session's lead: nothing was read or marked, and the run is
+    /// owed one resume when the session's last hold lets it go.
+    LeadHeld,
 }
 
 /// The messages waiting for a paused run that its resume delivers: read once the resume is sure to
@@ -64,9 +64,10 @@ pub trait ContinuedMessages: Send + Sync {
     fn hold_session(&self, session_id: SessionId) -> BoxFuture<'_, KeyHold<'_, SessionId>>;
 
     /// The messages waiting for `run_id`, in send order, each marked as the resume's to a provider
-    /// that takes messages as `handing` says; [`ContinuedRead::HeldForUndo`] instead while an undo
-    /// holds the session, nothing marked and the run owed a resume at the undo's release. Called
-    /// under `hold`, which the undo's hold is set under, so the answer cannot race it.
+    /// that takes messages as `handing` says; [`ContinuedRead::LeadHeld`] instead while an undo or
+    /// a compaction holds the session's lead, nothing marked and the run owed a resume at the
+    /// hold's release. Called under `hold`, which a lead hold is set under, so the answer cannot
+    /// race it.
     fn read(
         &self,
         hold: &KeyHold<'_, SessionId>,

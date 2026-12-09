@@ -22,15 +22,21 @@ pub(crate) const FAILED_DELIVERY: QueueItemOutcome = QueueItemOutcome::NotDelive
     reason: FAILED_DELIVERY_REASON,
 };
 
-/// The ends of `items`, the messages waiting for a run the person's stop of the service settles
-/// or an interrupt returns to the draft, in queue order, for one write: a lead message is canceled
-/// and goes back into the draft whole, every other item ends not delivered, kept whole. Fails when
-/// an item's event cannot be drafted.
+/// The ends of `items`, the messages waiting for a run an interrupt returns to the draft, in
+/// queue order, for one write: a lead message is canceled and goes back into the draft whole, a
+/// compaction is canceled, the person having asked for everything to stop, and every other item
+/// ends not delivered, kept whole. Fails when an item's event cannot be drafted.
 pub fn stop_message_ends(
     items: &[QueueItemRecord],
     now: &WireInstant,
 ) -> Result<RunWriteCompanions, SessionEventDraftError> {
-    ends_at_stop(items, returned_message_outcome, now)
+    let outcome_of = |item: &QueueItemRecord| match item.body {
+        QueueItemBody::Compaction {} => QueueItemOutcome::Canceled,
+        QueueItemBody::Message(_)
+        | QueueItemBody::Review { .. }
+        | QueueItemBody::PlanMessage { .. } => returned_message_outcome(item),
+    };
+    ends_at_stop(items, outcome_of, now)
 }
 
 /// The ends of `items`, the messages waiting for `run_id` as the person's stop of the service
@@ -107,12 +113,14 @@ fn ends_at_stop(
 }
 
 // How a returned `item` ends: a lead message is canceled, going back into the draft whole; a
-// helper's message, a review or a plan message ends not delivered, since no composer holds it.
+// helper's message, a review, a compaction or a plan message ends not delivered, since no composer
+// holds it.
 fn returned_message_outcome(item: &QueueItemRecord) -> QueueItemOutcome {
     match &item.body {
         QueueItemBody::Message(_) if is_lead_message(item) => QueueItemOutcome::Canceled,
         QueueItemBody::Message(_)
         | QueueItemBody::Review { .. }
+        | QueueItemBody::Compaction {}
         | QueueItemBody::PlanMessage { .. } => FAILED_DELIVERY,
     }
 }

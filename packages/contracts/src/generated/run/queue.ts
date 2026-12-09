@@ -7,6 +7,7 @@ import type { ChildHandle } from "../agent/tree.js";
 import type { AttachmentReferenceList } from "../artifacts/attachment-reference.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { PlanId } from "../plan.js";
+import type { CompactionNotApplied } from "../provider/driver/compaction.js";
 import type { QuestionId } from "../question.js";
 import type { WorkspaceId } from "../repo/mount.js";
 import type { SessionReviewTarget } from "../session/controls/methods.js";
@@ -35,9 +36,10 @@ export const AGENT_QUEUE_ITEM_NOT_FOUND_CODE = "agent.queueItem.notFound" as con
 
 /**
  * The refusal of a change to a waiting message the agent has already taken or the provider
- * did not give back, a retry in other words than its own, an edit of a queued review or of a
- * plan message, the cancel of a hand-off's seed, a review's or a plan message's retry
- * carrying a message's extras, or a reorder whose list is not exactly the waiting items.
+ * did not give back, a retry in other words than its own, an edit of a queued review, of a
+ * queued compaction or of a plan message, the cancel of a hand-off's seed, a review's, a
+ * compaction's or a plan message's retry carrying a message's extras, or a reorder whose list
+ * is not exactly the waiting items.
  */
 export const AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE = "agent.queueItem.changeRefused" as const;
 
@@ -51,9 +53,9 @@ export type QueueItemId = string & { readonly __brand: "QueueItemId" };
 export type QueueItemState = "queued" | "admitted" | "superseded" | "canceled" | "notDelivered";
 /**
  * Why a taken message was never delivered, tagged on `kind`: it waited past the daemon's own
- * delivery timeout, its delivery failed outright, or the person's own `UserPromptSubmit` hook
- * refused it after the provider was handed it, with the hook's words. Either way it can be sent
- * again.
+ * delivery timeout, its delivery failed outright, the person's own `UserPromptSubmit` hook
+ * refused it after the provider was handed it, with the hook's words, or a held compaction was
+ * refused or failed, as the compaction's own answer says it. Either way it can be sent again.
  */
 export type QueueItemNotDeliveredReason =
   | {
@@ -68,6 +70,13 @@ export type QueueItemNotDeliveredReason =
        * The hook's own words.
        */
       words: string;
+    }
+  | {
+      kind: "notCompacted";
+      /**
+       * Its refusal or failure, with the provider's words where it gave any.
+       */
+      compaction: CompactionNotApplied;
     };
 /**
  * What a plan message is for: building the plan in its own session, or seeding the fresh session
@@ -156,8 +165,8 @@ export type AgentQueueItemCreateResponse =
     };
 /**
  * One queue item as a pending row draws it, tagged on `kind`: a message the person sent, the
- * provider's own review queued as the session's next item, or a message the daemon sent for a
- * plan's verdict; each also tagged on `state`.
+ * provider's own review queued as the session's next item, the person's compaction held behind a
+ * running turn, or a message the daemon sent for a plan's verdict; each also tagged on `state`.
  */
 export type QueueItemSummary =
   | ((
@@ -530,6 +539,145 @@ export type QueueItemSummary =
            */
           position: number;
           /**
+           * Whether `Send now` marked it and no later order moved it off first place.
+           */
+          isSentNow: boolean;
+          /**
+           * When it was queued.
+           */
+          createdAt: WireInstant;
+          /**
+           * When it last changed.
+           */
+          updatedAt: WireInstant;
+          /**
+           * Only a not-delivered item carries a reason.
+           */
+          notDeliveredReason?: never;
+        }
+      | {
+          state: "admitted";
+          /**
+           * The item.
+           */
+          id: QueueItemId;
+          /**
+           * Its place in its queue's order, lowest first.
+           */
+          position: number;
+          /**
+           * Whether `Send now` marked it and no later order moved it off first place.
+           */
+          isSentNow: boolean;
+          /**
+           * When it was queued.
+           */
+          createdAt: WireInstant;
+          /**
+           * When it last changed.
+           */
+          updatedAt: WireInstant;
+          /**
+           * Only a not-delivered item carries a reason.
+           */
+          notDeliveredReason?: never;
+        }
+      | {
+          state: "superseded";
+          /**
+           * The item.
+           */
+          id: QueueItemId;
+          /**
+           * Its place in its queue's order, lowest first.
+           */
+          position: number;
+          /**
+           * Whether `Send now` marked it and no later order moved it off first place.
+           */
+          isSentNow: boolean;
+          /**
+           * When it was queued.
+           */
+          createdAt: WireInstant;
+          /**
+           * When it last changed.
+           */
+          updatedAt: WireInstant;
+          /**
+           * Only a not-delivered item carries a reason.
+           */
+          notDeliveredReason?: never;
+        }
+      | {
+          state: "canceled";
+          /**
+           * The item.
+           */
+          id: QueueItemId;
+          /**
+           * Its place in its queue's order, lowest first.
+           */
+          position: number;
+          /**
+           * Whether `Send now` marked it and no later order moved it off first place.
+           */
+          isSentNow: boolean;
+          /**
+           * When it was queued.
+           */
+          createdAt: WireInstant;
+          /**
+           * When it last changed.
+           */
+          updatedAt: WireInstant;
+          /**
+           * Only a not-delivered item carries a reason.
+           */
+          notDeliveredReason?: never;
+        }
+      | {
+          state: "notDelivered";
+          /**
+           * The item.
+           */
+          id: QueueItemId;
+          /**
+           * Its place in its queue's order, lowest first.
+           */
+          position: number;
+          /**
+           * Whether `Send now` marked it and no later order moved it off first place.
+           */
+          isSentNow: boolean;
+          /**
+           * When it was queued.
+           */
+          createdAt: WireInstant;
+          /**
+           * When it last changed.
+           */
+          updatedAt: WireInstant;
+          /**
+           * Why it was never delivered.
+           */
+          notDeliveredReason: QueueItemNotDeliveredReason;
+        }
+    ) & {
+      kind: "compaction";
+    })
+  | ((
+      | {
+          state: "queued";
+          /**
+           * The item.
+           */
+          id: QueueItemId;
+          /**
+           * Its place in its queue's order, lowest first.
+           */
+          position: number;
+          /**
            * The plan it carries out.
            */
           planMessage: PlanMessage;
@@ -685,6 +833,7 @@ export type AgentQueueItemChangeRefusedReason =
   | "notDelivered"
   | "orderMismatch"
   | "reviewItem"
+  | "compactionItem"
   | "planMessage"
   | "handOffSeed"
   | "retryExtras";

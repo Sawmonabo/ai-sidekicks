@@ -1,7 +1,8 @@
 //! The pending row a screen draws for a stored queue item.
 
 use sidekicks_contracts::run::queue::{
-    QueueItemSummary, QueueMessageSummary, QueuePlanMessageSummary, QueueReviewSummary,
+    QueueCompactionSummary, QueueItemSummary, QueueMessageSummary, QueuePlanMessageSummary,
+    QueueReviewSummary,
 };
 
 use crate::queue_store::{QueueItemBody, QueueItemRecord, RecordedQueueItemState};
@@ -131,6 +132,51 @@ pub fn summary_of(record: QueueItemRecord) -> QueueItemSummary {
                 updated_at,
                 not_delivered_reason: reason,
             },
+        }),
+        // A compaction waits only on the lead's queue, and carries nothing but its place.
+        QueueItemBody::Compaction {} => QueueItemSummary::Compaction(match state {
+            RecordedQueueItemState::Queued => QueueCompactionSummary::Queued {
+                id,
+                position,
+                is_sent_now,
+                created_at,
+                updated_at,
+                not_delivered_reason: None,
+            },
+            RecordedQueueItemState::Admitted => QueueCompactionSummary::Admitted {
+                id,
+                position,
+                is_sent_now,
+                created_at,
+                updated_at,
+                not_delivered_reason: None,
+            },
+            RecordedQueueItemState::Superseded => QueueCompactionSummary::Superseded {
+                id,
+                position,
+                is_sent_now,
+                created_at,
+                updated_at,
+                not_delivered_reason: None,
+            },
+            RecordedQueueItemState::Canceled => QueueCompactionSummary::Canceled {
+                id,
+                position,
+                is_sent_now,
+                created_at,
+                updated_at,
+                not_delivered_reason: None,
+            },
+            RecordedQueueItemState::NotDelivered { reason } => {
+                QueueCompactionSummary::NotDelivered {
+                    id,
+                    position,
+                    is_sent_now,
+                    created_at,
+                    updated_at,
+                    not_delivered_reason: reason,
+                }
+            }
         }),
         // A plan message is the daemon's, drawn by its plan and never as the person's words; it
         // waits only on the lead's queue.

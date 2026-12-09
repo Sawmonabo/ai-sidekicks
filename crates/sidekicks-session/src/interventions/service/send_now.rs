@@ -84,8 +84,9 @@ impl InterventionService {
 
     /// Hands the message `interrupt` puts first in the next turn ahead of what the run's provider
     /// holds, where the provider reads a priority message; `None` leaves the request to the
-    /// interrupt, as does a provider no driver answers, whose interrupt then records why. Refuses
-    /// as the queue refuses the message, and fails as the driver's read or the queue fails.
+    /// interrupt, as does a compaction, which no turn takes, and a provider no driver answers,
+    /// whose interrupt then records why. Refuses as the queue refuses the message, and fails as the
+    /// driver's read or the queue fails.
     pub(super) async fn send_now(
         &self,
         interrupt: &InterventionInterruptRequest,
@@ -129,6 +130,7 @@ impl InterventionService {
                 ReachedState::Applied,
             ),
             SendNowOutcome::Expired => (target.clone(), ReachedState::Expired),
+            SendNowOutcome::Interrupts => return Ok(None),
             SendNowOutcome::Refused(refusal) => return Err(InterventionError::Refused(refusal)),
         };
         Ok(Some(self.answer(&answered, &state).await?))

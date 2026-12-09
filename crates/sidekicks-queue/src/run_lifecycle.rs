@@ -4,19 +4,20 @@
 //! applies them in turn: every action keys on the state the run is in now, so the coalesced change
 //! decides as the whole series would.
 //!
-//! A run waiting on a person gives its place up and takes it again when it runs; a run that runs
-//! is handed what waits for it. At a run's end its place is released, and the lead's messages still
-//! waiting for it, but those the provider's live process keeps for its next turn, become the next
-//! run's, or go into the lead run another start made live meanwhile. A run a person interrupted
-//! keeps its messages instead and is continued with them, its place parked while its process
-//! lives; one interrupted at a limit rests with them waiting until a send continues it. A newer
-//! lead run whose start failed before it ran leaves the interrupted run before it current, which
-//! rests again and takes the newer run's messages. An end seen while an interrupt of the run is
-//! under way waits for the interrupt's choice; the messages an end moved on stay the interrupt's to
-//! decide until the run they went to ends. The messages a resume kept are settled from the
-//! provider's record at the run's end and at its process's end, an unanswered read retried at the
-//! next of these. The lifecycle never takes the queue's session lock from under a holder: a settle
-//! a holder starts runs on the session's drain.
+//! A run waiting on a person gives its place up and takes it again when it runs, and a lead run
+//! whose turn ended with it waiting on the person's input runs the compaction first among its
+//! waiting items; a run that runs is handed what waits for it. At a run's end its place is
+//! released, and the lead's messages still waiting for it, but those the provider's live process
+//! keeps for its next turn, become the next run's, or go into the lead run another start made live
+//! meanwhile. A run a person interrupted keeps its messages instead and is continued with them, its
+//! place parked while its process lives; one interrupted at a limit rests with them waiting until a
+//! send continues it. A newer lead run whose start failed before it ran leaves the interrupted run
+//! before it current, which rests again and takes the newer run's messages. An end seen while an
+//! interrupt of the run is under way waits for the interrupt's choice; the messages an end moved on
+//! stay the interrupt's to decide until the run they went to ends. The messages a resume kept are
+//! settled from the provider's record at the run's end and at its process's end, an unanswered read
+//! retried at the next of these. The lifecycle never takes the queue's session lock from under a
+//! holder: a settle a holder starts runs on the session's drain.
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -287,11 +288,12 @@ impl QueueRunLifecycle {
             .map(|moved| moved.item_ids)
     }
 
-    /// Continues the interrupted run `run_id` with the lead's messages waiting for it, once its
-    /// end is settled, unless none waits, an interrupt of it or an undo of its session is under
-    /// way (the undo's release continues it), the provider's live process keeps one, which it
-    /// continues the run with itself, or the run rests from a limit and `is_by_send` is false:
-    /// only a send continues that one. Called under `hold`; fails as a read fails.
+    /// Continues the interrupted run `run_id` with the lead's messages waiting for it, once its end
+    /// is settled, unless none waits, an interrupt of it is under way, an undo or a compaction
+    /// holds its session's lead (the hold's release continues it), the provider's live process
+    /// keeps one, which it continues the run with itself, or the run rests from a limit and
+    /// `is_by_send` is false: only a send continues that one. Called under `hold`; fails as a read
+    /// fails.
     pub(crate) async fn continue_interrupted_run(
         &self,
         hold: &KeyHold<'_, SessionId>,
@@ -308,7 +310,7 @@ impl QueueRunLifecycle {
         let delivery = &self.deps.delivery;
         if !is_interrupted
             || delivery.is_held_for_interrupt(run_id)
-            || delivery.is_held_for_undo(session_id)
+            || delivery.is_lead_held(session_id)
         {
             return Ok(());
         }
@@ -462,9 +464,13 @@ impl QueueRunLifecycle {
             | StoredRunStateChange::Interrupted(_)
             | StoredRunStateChange::Stopped(_)
             | StoredRunStateChange::Failed(_) => self.end_run(session_id, run_id).await,
-            StoredRunStateChange::WaitingForApproval(_)
-            | StoredRunStateChange::WaitingForInput(_)
-            | StoredRunStateChange::Paused(_) => {
+            // The run entered a wait on the person, so a compaction first is asked once now.
+            StoredRunStateChange::WaitingForInput(_) => {
+                admission.park(run_id);
+                admission.compact_while_waiting(session_id, run_id);
+                Ok(())
+            }
+            StoredRunStateChange::WaitingForApproval(_) | StoredRunStateChange::Paused(_) => {
                 admission.park(run_id);
                 Ok(())
             }
@@ -644,7 +650,11 @@ impl QueueRunLifecycle {
                         admission.start(session_id, run_id);
                     }
                 }
-                RunState::WaitingForApproval | RunState::WaitingForInput | RunState::Paused => {
+                RunState::WaitingForInput => {
+                    admission.park(run_id);
+                    admission.compact_while_waiting(session_id, run_id);
+                }
+                RunState::WaitingForApproval | RunState::Paused => {
                     admission.park(run_id);
                 }
                 RunState::Running => {

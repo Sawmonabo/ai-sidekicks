@@ -24,8 +24,9 @@ use crate::recorder::QueueRecordError;
 
 impl QueueAdmission {
     /// Ends the queued run `run_id` `stopped`, quietly, once the person removed every message it
-    /// was queued for, with `outcomes` and `statements` in the same write. Called under `hold`;
-    /// fails with the write's refusal when the run or one of the messages has left `queued`.
+    /// was queued for or its held compactions took every item, with `outcomes` and `statements`
+    /// in the same write. Called under `hold`; fails with the write's refusal when the run or one
+    /// of the messages has left `queued`.
     pub(crate) async fn stop_emptied_run(
         &self,
         hold: &KeyHold<'_, SessionId>,

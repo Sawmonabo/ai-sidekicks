@@ -53,8 +53,8 @@ use crate::session_lock::QueueSessionLock;
 mod hands;
 mod interrupt_end;
 mod kept_messages;
+mod lead_hold;
 mod run_end;
-mod undo_hold;
 mod withdraws;
 
 /// The statements the tests' read pool prepares: the delivery's reads and the recorder's.
@@ -266,7 +266,7 @@ async fn hand(fixture: &Fixture) {
 }
 
 /// The ids of the messages a continue of the fixture's run reads, under the session lock; none
-/// while an undo holds the session.
+/// while an undo or a compaction holds the session's lead.
 async fn continued_ids(fixture: &Fixture) -> Vec<QueueItemId> {
     let hold = fixture.session_lock.hold_session(fixture.session_id).await;
     let read = ContinuedMessages::read(&fixture.delivery, &hold, fixture.run_id, HANDS_AT_ONCE)
@@ -274,7 +274,7 @@ async fn continued_ids(fixture: &Fixture) -> Vec<QueueItemId> {
         .expect("the continue reads the waiting messages");
     match read {
         ContinuedRead::Messages(messages) => messages.iter().map(|message| message.id).collect(),
-        ContinuedRead::HeldForUndo => Vec::new(),
+        ContinuedRead::LeadHeld => Vec::new(),
     }
 }
 

@@ -1,18 +1,21 @@
 //! The item each run the queue starts or continues opens with: the table of openings whose
-//! outcome is not yet written, with the openings an undo's release reserved beside it; the lock a
-//! read of a run's opening takes once no undo holds the session; the driver's start of the run's
-//! turn with it; and the admission and binding of a turn the daemon starts on a session itself,
-//! which opens a session this daemon has not opened as an admitted run does, after a place at the
-//! memory gate.
+//! outcome is not yet written, with the openings an undo's release reserved and the compactions
+//! running beside it; the lock a read of a run's opening takes once no hold on the session's lead
+//! stands; what the driver is handed for an opening, which a compaction never is; the driver's
+//! start of the run's turn with it; and the admission and binding of a turn the daemon starts on a
+//! session itself, which opens a session this daemon has not opened as an admitted run does, after
+//! a place at the memory gate.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
+use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
@@ -27,7 +30,9 @@ use sidekicks_provider::driver::run_control::{
     DaemonTurnProcess, InterruptRunRequest,
 };
 use sidekicks_session::console_state::read_session_max_steps_per_turn;
-use sidekicks_session::queue_store::{QueueItemBody, QueueItemReader, QueueItemRecord};
+use sidekicks_session::queue_store::{
+    QueueItemBody, QueueItemReader, QueueItemRecord, QueueMessageBody,
+};
 use sidekicks_session::run::agent::read_lead_agent_through;
 use sidekicks_session::run::start_request::RunTurnStart;
 use sidekicks_std::keyed_lock::KeyHold;
@@ -41,7 +46,8 @@ use crate::provider_session::errors::ProviderSessionError;
 
 /// The message each run being started or continued opens with, until the start writes its
 /// outcome, and beside them the item an undo's release reserved as a run's opening, which the run's
-/// read of its opening takes first and which no outcome is ever written for.
+/// read of its opening takes first and which no outcome is ever written for, and each held
+/// compaction running, until its end is written. None of them is handed, moved or changed.
 #[derive(Default)]
 pub(crate) struct RunOpenings {
     table: Mutex<OpeningsTable>,
@@ -52,6 +58,18 @@ pub(crate) struct RunOpenings {
 struct OpeningsTable {
     by_run: HashMap<RunId, QueueItemRecord>,
     reserved_by_run: HashMap<RunId, QueueItemId>,
+    compacting: HashSet<QueueItemId>,
+}
+
+/// A waiting item a turn opens with, as the driver is handed it: a message's words with its files,
+/// skills, output speed and repository, a review's target, or a plan message's words alone. A
+/// compaction opens no turn, so none is ever made of one.
+#[derive(Clone)]
+pub(super) struct DriverOpening {
+    id: QueueItemId,
+    item: RunOpeningItem,
+    output_speed_for_turn: Option<ProviderToken>,
+    workspace_id: Option<WorkspaceId>,
 }
 
 // A daemon turn's run that got no place at the memory gate: it waited past the delivery timeout,
@@ -60,6 +78,14 @@ struct OpeningsTable {
 #[error("run {run_id} got no place at the memory gate")]
 struct NotPlaced {
     run_id: RunId,
+}
+
+/// The mark of a held compaction running, which its drop forgets: under the session's queue lock
+/// once its end is written or it was left waiting, or whenever its call is dropped.
+#[must_use = "a compaction's mark is forgotten as it is dropped"]
+pub(crate) struct CompactingMark<'admission> {
+    openings: &'admission RunOpenings,
+    item_id: QueueItemId,
 }
 
 /// The reservation of a run whose start or continue has not yet read its opening: dropped, with
@@ -98,11 +124,18 @@ impl OpeningMessages for RunOpenings {
                 .get(&run_id)
                 .is_some_and(|opening| opening.id == item.id)
                 || table.reserved_by_run.get(&run_id) == Some(&item.id)
+                || table.compacting.contains(&item.id)
         })
     }
 
     fn take_reserved(&self, run_id: RunId) -> Option<QueueItemId> {
         self.lock().reserved_by_run.remove(&run_id)
+    }
+}
+
+impl Drop for CompactingMark<'_> {
+    fn drop(&mut self) {
+        self.openings.lock().compacting.remove(&self.item_id);
     }
 }
 
@@ -129,25 +162,18 @@ impl QueueAdmission {
         }
     }
 
-    /// Takes the session's queue lock for a read of a run's opening, once no undo holds the
-    /// session: while one does, the lock is let go until the undo's release and taken again, as
-    /// often as another undo holds it meanwhile. Answers only a hold taken with no undo holding.
+    /// Takes the session's queue lock for a read of a run's opening, once no hold on the session's
+    /// lead stands, as [`crate::delivery::QueueDelivery::hold_session_with_lead_free`] takes it.
     pub(super) async fn hold_session_for_opening(
         &self,
         session_id: SessionId,
     ) -> KeyHold<'_, SessionId> {
         #[cfg(test)]
         self.head_read_pause.pass().await;
-        loop {
-            let hold = self.deps.session_lock.hold_session(session_id).await;
-            let Some(mut release) = self.deps.delivery.undo_release(session_id) else {
-                return hold;
-            };
-            // The release takes the same lock, so it is let go before the wait.
-            drop(hold);
-            // The signal sends nothing, so its wait ends as it closes, with its hold.
-            drop(release.changed().await);
-        }
+        self.deps
+            .delivery
+            .hold_session_with_lead_free(&self.deps.session_lock, session_id)
+            .await
     }
 
     /// Records the opening of the run `pending` guards among `candidates`, the waiting items its
@@ -181,6 +207,18 @@ impl QueueAdmission {
             .insert(run_id, item_id);
     }
 
+    /// Marks the held compaction `item_id` as running, so no hand, removal, reorder or edit takes
+    /// it, until the answer is dropped; `None` when another call holds the mark. Called under the
+    /// session's queue lock.
+    pub(crate) fn mark_compacting(&self, item_id: QueueItemId) -> Option<CompactingMark<'_>> {
+        // Its own statement, so the table's lock is let go before a mark exists to drop.
+        let is_free = self.deps.openings.lock().compacting.insert(item_id);
+        is_free.then(|| CompactingMark {
+            openings: &self.deps.openings,
+            item_id,
+        })
+    }
+
     /// Drops the reservation of `run_id`, writing nothing, so the item waits as any message does.
     pub(crate) fn drop_reservation(&self, run_id: RunId) {
         self.deps.openings.lock().reserved_by_run.remove(&run_id);
@@ -203,14 +241,14 @@ impl QueueAdmission {
         session_id: SessionId,
         run_id: RunId,
         driver: &Arc<dyn ProviderDriver>,
-        opening: &QueueItemRecord,
+        opening: DriverOpening,
         execution_posture: ExecutionPosture,
         is_continue: bool,
     ) -> RunTurnStart {
+        let workspace_id = opening.workspace_id;
         let start_driver = {
             let admission = Arc::clone(self);
             let driver = Arc::clone(driver);
-            let opening = opening.clone();
             move |resolved_posture: ExecutionPosture| {
                 let admission = Arc::clone(&admission);
                 let driver = Arc::clone(&driver);
@@ -249,10 +287,7 @@ impl QueueAdmission {
         };
         RunTurnStart {
             run_id,
-            workspace_id: opening
-                .body
-                .as_message()
-                .and_then(|message| message.workspace_id),
+            workspace_id,
             execution_posture,
             start_driver: Box::new(start_driver),
             interrupt_driver: Box::new(interrupt_driver),
@@ -267,12 +302,17 @@ impl QueueAdmission {
         session_id: SessionId,
         run_id: RunId,
         driver: &dyn ProviderDriver,
-        opening: QueueItemRecord,
+        opening: DriverOpening,
         execution_posture: ExecutionPosture,
         is_continue: bool,
     ) -> Result<(), QueueError> {
+        let DriverOpening {
+            id: opening_id,
+            item,
+            output_speed_for_turn,
+            ..
+        } = opening;
         if is_continue {
-            let opening_id = opening.id;
             let current = self
                 .deps
                 .pool
@@ -293,27 +333,6 @@ impl QueueAdmission {
             .await?;
         let agent_id = read_lead_agent_through::<QueueError>(&self.deps.pool, session_id).await?;
         let step_bound = read_step_bound(&self.deps.pool, session_id).await?;
-        // Skill picks, files and the turn's own output speed ride a message only.
-        let (item, output_speed_for_turn) = match opening.body {
-            QueueItemBody::Message(message) => (
-                RunOpeningItem::Message {
-                    attachments: message.attachment_ids(),
-                    skills: message.skills.unwrap_or_default(),
-                    content: message.content,
-                },
-                message.output_speed_for_turn,
-            ),
-            QueueItemBody::Review { target } => (RunOpeningItem::Review { target }, None),
-            // A plan message opens its run as a message of its words alone.
-            QueueItemBody::PlanMessage { text, .. } => (
-                RunOpeningItem::Message {
-                    attachments: Vec::new(),
-                    skills: Vec::new(),
-                    content: text.into(),
-                },
-                None,
-            ),
-        };
         driver
             .start_run(StartRunParams {
                 run_id,
@@ -321,7 +340,7 @@ impl QueueAdmission {
                     session_id,
                     binding_id,
                     agent_id,
-                    message_id: opening.id,
+                    message_id: opening_id,
                     item,
                 },
                 conversation_history: None,
@@ -334,6 +353,46 @@ impl QueueAdmission {
             })
             .await?;
         Ok(())
+    }
+}
+
+impl DriverOpening {
+    /// `opening` as the driver is handed it; `None` for a compaction, which runs before any turn
+    /// opens.
+    pub(super) fn of(opening: &QueueItemRecord) -> Option<Self> {
+        let item = match &opening.body {
+            QueueItemBody::Message(message) => return Some(Self::of_message(opening.id, message)),
+            QueueItemBody::Review { target } => RunOpeningItem::Review { target: *target },
+            QueueItemBody::Compaction {} => return None,
+            // A plan message opens its run as a message of its words alone.
+            QueueItemBody::PlanMessage { text, .. } => RunOpeningItem::Message {
+                attachments: Vec::new(),
+                skills: Vec::new(),
+                content: text.clone().into(),
+            },
+        };
+        Some(Self {
+            id: opening.id,
+            item,
+            output_speed_for_turn: None,
+            workspace_id: None,
+        })
+    }
+
+    /// The person's message `message`, the item `id`, as the driver is handed it: its words with
+    /// its files and skill picks, and the turn's own output speed and repository, which ride a
+    /// message only.
+    pub(super) fn of_message(id: QueueItemId, message: &QueueMessageBody) -> Self {
+        Self {
+            id,
+            item: RunOpeningItem::Message {
+                attachments: message.attachment_ids(),
+                skills: message.skills.clone().unwrap_or_default(),
+                content: message.content.clone(),
+            },
+            output_speed_for_turn: message.output_speed_for_turn.clone(),
+            workspace_id: message.workspace_id,
+        }
     }
 }
 

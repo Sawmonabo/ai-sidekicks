@@ -2,15 +2,19 @@
 //! it. The run waits its turn at the memory gate, then passes the run's setup gates; the session's
 //! provider session is opened at its first admission after them, and the driver is handed the run's
 //! first waiting item as the turn's opening: a message, or a review or a plan message, either of
-//! which opens a run of its own and is never a continue's opening. Before the run's binding is
-//! opened the driver is waited on until the session's process no longer comes back on its own, so
-//! the binding names the leg it settled on. A run still waiting at the gate past the delivery
-//! timeout ends failed with its messages not delivered, and so does a run whose start failed while
-//! it still read queued; a process not settled within that same timeout fails the start
-//! `provider.unavailable`. An interrupt that ends a run during its start leaves the opening to the
-//! interrupt's choice. No start or continue reads its opening while an undo holds the session: it
-//! waits for the undo's release, then opens with the item that release reserved; one that leaves
-//! before that read, whatever the exit, drops the reservation and writes nothing for it.
+//! which opens a run of its own and is never a continue's opening. A compaction first among the
+//! waiting items runs before the opening is read, holding the lead, and opens no turn; one the
+//! driver still refuses at the delivery timeout ends not delivered, timed out, and the items behind
+//! it go on. A run its compactions leave with nothing to open with ends as one the person emptied.
+//! Before the run's binding is opened the driver is waited on until the session's process no longer
+//! comes back on its own, so the binding names the leg it settled on. A run still waiting at the
+//! gate past the delivery timeout ends failed with its messages not delivered, and so does a run
+//! whose start failed while it still read queued; a process not settled within that same timeout
+//! fails the start `provider.unavailable`. An interrupt that ends a run during its start leaves the
+//! opening to the interrupt's choice. No start or continue reads its opening while an undo or a
+//! compaction holds the session's lead: it waits for the hold's release, then opens with the item
+//! an undo's release reserved; one that leaves before that read, whatever the exit, drops the
+//! reservation and writes nothing for it.
 //!
 //! The place the gate grants is the run's until it ends: the run lifecycle parks it while the run
 //! waits on a person, and while it rests interrupted with its provider process alive, so a continue
@@ -64,6 +68,8 @@ use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument as _;
 
+use self::compactions::QueuedCompactions;
+use self::opening::DriverOpening;
 use crate::delivery::QueueDelivery;
 use crate::delivery::run_end::FAILED_DELIVERY_REASON;
 use crate::error::QueueError;
@@ -75,6 +81,7 @@ use crate::recorder::QueueRecorder;
 use crate::run_token_limit::RunTokenLimitReader;
 use crate::session_lock::QueueSessionLock;
 
+pub(crate) mod compactions;
 mod continues;
 mod opening;
 mod queued_run_end;
@@ -128,8 +135,11 @@ pub(crate) struct QueueAdmissionDeps {
     pub(crate) read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
     /// The openings of the runs whose drivers are being started.
     pub(crate) openings: Arc<RunOpenings>,
-    /// Hands the messages a newer lead run took over from a continue given up.
+    /// Hands the messages a newer lead run took over from a continue given up, and keeps the
+    /// undos' and compactions' holds on each session's lead.
     pub(crate) delivery: QueueDelivery,
+    /// Runs the compactions first among a run's waiting items before its opening is read.
+    pub(crate) compactions: Arc<dyn QueuedCompactions>,
     /// How long a run waits at the gate, and then for its session's process to settle.
     pub(crate) delivery_timeout: Duration,
 }
@@ -179,10 +189,10 @@ impl QueueAdmission {
     }
 
     /// Starts the queued run `run_id` on a task of its own, once the memory gate admits it. A start
-    /// of the run already under way is left to finish, and none begins while an undo holds the
-    /// session: the undo's release starts the run.
+    /// of the run already under way is left to finish, and none begins while an undo or a
+    /// compaction holds the session's lead: the hold's release starts the run.
     pub(crate) fn start(self: &Arc<Self>, session_id: SessionId, run_id: RunId) {
-        if self.deps.delivery.is_held_for_undo(session_id) {
+        if self.deps.delivery.is_lead_held(session_id) {
             return;
         }
         let Some(done) = self.begin(run_id) else {
@@ -395,7 +405,7 @@ impl QueueAdmission {
         session_id: SessionId,
         run_id: RunId,
     ) -> Result<(), QueueError> {
-        let pending = self.pending_reservation(run_id);
+        let mut pending = self.pending_reservation(run_id);
         let (provider, provider_account_id, driver) =
             self.read_run_driver(session_id, run_id).await?;
         match self
@@ -424,19 +434,35 @@ impl QueueAdmission {
             .provider_sessions
             .read_execution_posture(session_id, provider_account_id)
             .await?;
-        // Taken under the lock, so a removal either lands first or finds the opening taken.
-        let opening = {
-            let _hold = self.hold_session_for_opening(session_id).await;
+        let mut has_ended_compaction = false;
+        let (opening, driver_opening) = loop {
+            has_ended_compaction |= self.run_first_compactions(session_id, run_id).await?;
+            // Taken under the lock, so a removal either lands first or finds the opening taken.
+            let hold = self.hold_session_for_opening(session_id).await;
             let is_placed = self.lock().places.contains_key(&run_id);
             let candidates = if is_placed {
                 self.read_waiting(run_id).await?
             } else {
                 Vec::new()
             };
-            self.take_opening(pending, &candidates)
-        };
-        let Some(opening) = opening else {
-            return Ok(());
+            match self.take_opening(pending, &candidates) {
+                Some(opening) => {
+                    if let Some(driver_opening) = DriverOpening::of(&opening) {
+                        break (opening, driver_opening);
+                    }
+                    // A compaction that came first meanwhile runs before the run opens.
+                    self.deps.openings.remove(run_id);
+                    pending = self.pending_reservation(run_id);
+                }
+                // A run whose compactions, run or timed out, took every item ends as one the
+                // person emptied.
+                None if has_ended_compaction && is_placed => {
+                    return self
+                        .stop_emptied_run(&hold, run_id, Vec::new(), Vec::new())
+                        .await;
+                }
+                None => return Ok(()),
+            }
         };
         let started = self
             .deps
@@ -446,7 +472,7 @@ impl QueueAdmission {
                     session_id,
                     run_id,
                     &driver,
-                    &opening,
+                    driver_opening,
                     execution_posture,
                     false,
                 ),
@@ -762,14 +788,14 @@ fn provider_work(
 }
 
 // The words an opening carries, which stand in for a first message the session has not recorded:
-// a message's or a plan message's. A review has none, and a message of files alone needs none:
-// its own row, written with its item, already gave the session a first message reading what it
-// carries.
+// a message's or a plan message's. A review or a compaction has none, and a message of files alone
+// needs none: its own row, written with its item, already gave the session a first message reading
+// what it carries.
 fn opening_words(body: &QueueItemBody) -> Option<MessageContent> {
     match body {
         QueueItemBody::Message(message) => read_message_words(&message.content),
         QueueItemBody::PlanMessage { text, .. } => Some(text.clone()),
-        QueueItemBody::Review { .. } => None,
+        QueueItemBody::Review { .. } | QueueItemBody::Compaction {} => None,
     }
 }
 

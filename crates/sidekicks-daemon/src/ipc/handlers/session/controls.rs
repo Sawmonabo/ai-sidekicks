@@ -1,23 +1,18 @@
 //! The session controls a client calls on the session's provider: `session.permissionLevel.update`
 //! and `session.mode.update` move the level and the Build or Plan mode, `session.sideQuestion.ask`
 //! asks on a throwaway copy of the conversation, `session.context.compact` compacts the
-//! conversation, whether a run is live or the session is at rest, `session.codeReview.start`
+//! conversation, at once or held on the lead's queue until no turn runs, `session.codeReview.start`
 //! queues the provider's own review, and `session.providerCommand.subscribe` follows the live `/`
 //! list. Each refuses a session the daemon does not hold, then one whose provider no driver
 //! answers, before anything changes or opens.
 
-use std::error::Error;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
-use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandEntry, ProviderCommandListResponse,
-};
-use sidekicks_contracts::provider::driver::compaction::{
-    CompactionRefusal, SessionContextCompactResponse,
 };
 use sidekicks_contracts::session::controls::methods::{
     SessionAddressedRequest, SessionCodeReviewStart, SessionCodeReviewStartRequest,
@@ -38,17 +33,13 @@ use sidekicks_ipc::registry::{
 use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
-use sidekicks_provider::driver::contract::params_and_results::CompactContextParams;
 use sidekicks_provider::driver::session_control::{
     AskSideQuestionParams, SideQuestionPurpose, SubscribeProviderCommandsParams,
 };
 use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_queue::provider_session::controls::SideQuestionSource;
-use sidekicks_queue::provider_session::errors::ProviderSessionError;
 use sidekicks_queue::service::RunQueue;
-use sidekicks_session::idle_sleep::{IdleSleepError, SessionIdleSleep};
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
-use sidekicks_session::run::stored_leg::read_session_leg;
 
 use crate::ipc::handlers::driver::DriverMethodSources;
 
@@ -59,12 +50,11 @@ pub(crate) struct SessionControlMethods {
     /// Moves a session's level and mode by where the session's process stands, and composes a side
     /// question's resume material.
     pub(crate) provider_sessions: Arc<ProviderSessions>,
-    /// Queues a review as a session's next item.
+    /// Queues a review as a session's next item, and compacts a session's conversation or holds
+    /// the compaction behind its running turn.
     pub(crate) run_queue: Arc<RunQueue>,
     /// The bindings' cursors, which mark a side question's copy in flight on its binding.
     pub(crate) binding_cursors: Arc<RunBindingCursors>,
-    /// The idle sleep, which holds a session's process up through a compaction, waking it first.
-    pub(crate) idle_sleep: Arc<SessionIdleSleep>,
 }
 
 /// Registers the six session controls over `methods`, each refusing by the codes its method lists,
@@ -118,7 +108,7 @@ pub(crate) fn register_session_controls(
     registry.register::<SessionContextCompact, _>(
         move |request: SessionContextCompactRequest, _context: HandlerContext| {
             let methods = Arc::clone(&compacting);
-            async move { compact_context(&methods, request.session_id).await }.boxed()
+            async move { Ok(methods.run_queue.compact_context(request).await?) }.boxed()
         },
     )?;
     let reviewing = Arc::clone(&methods);
@@ -187,72 +177,6 @@ async fn ask_side_question(
         session_id,
         side_question_id,
     })
-}
-
-// Refused in order: the session, then a provider no driver answers, then a driver without the
-// flag. A session that never ran is answered `noConversation` next, before any process starts:
-// no provider conversation exists, and a provider may compact an empty one and report success.
-// Only then is the session's process held up, woken first where it sleeps, so the idle sleep never
-// stops it under the compaction; the driver's answer is data.
-async fn compact_context(
-    methods: &SessionControlMethods,
-    session_id: SessionId,
-) -> Result<SessionContextCompactResponse, HandlerError> {
-    let (provider, driver) = methods.sources.resolve_driver(session_id).await?;
-    methods
-        .sources
-        .providers
-        .check_capability(&provider, DriverCapabilityFlag::ContextCompaction)?;
-    let leg = read_session_leg(&methods.sources.pool, session_id)
-        .await
-        .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-    if leg.is_none() {
-        return Ok(SessionContextCompactResponse::Refused {
-            reason: CompactionRefusal::NoConversation,
-        });
-    }
-    let _awake = methods
-        .idle_sleep
-        .hold(session_id)
-        .await
-        .map_err(|failure| hold_failure(session_id, &failure))?;
-    Ok(driver
-        .compact_context(CompactContextParams { session_id })
-        .await?)
-}
-
-// What a failed hold of the session's process answers: the idle sleep's refusal as itself, a
-// driver's failure as the driver's own, a process its resume did not bring up as that resume's
-// failure answers everywhere, one the provider left asleep or the daemon's stop left down as a
-// bare `provider.unavailable`, and a failed read or write of the idle sleep's own as a fault in
-// the daemon. A fault, and a refusal whose own answer keeps a failure, keep the shared one.
-fn hold_failure(session_id: SessionId, failure: &Arc<IdleSleepError>) -> HandlerError {
-    let underneath = || -> Box<dyn Error + Send + Sync> { Box::new(Arc::clone(failure)) };
-    match &**failure {
-        IdleSleepError::Refused(refusal) => {
-            HandlerError::Refused(refusal.copy_with_source(underneath))
-        }
-        IdleSleepError::Driver(driver) => driver.copy_with_source(underneath).into(),
-        IdleSleepError::ProcessNotWoken { cause, .. } => {
-            match cause.downcast_ref::<ProviderSessionError>() {
-                Some(not_woken) => not_woken.answer(underneath),
-                None => HandlerError::Internal(underneath()),
-            }
-        }
-        IdleSleepError::NotWoken { .. } | IdleSleepError::WakeAbandoned { .. } => {
-            HandlerError::Refused(
-                DomainError::new(
-                    "The provider's process could not be woken",
-                    RefusalCode::ProviderUnavailable,
-                )
-                .with_detail(json!({ "sessionId": session_id })),
-            )
-        }
-        IdleSleepError::Database(_)
-        | IdleSleepError::Pool(_)
-        | IdleSleepError::Write(_)
-        | IdleSleepError::Schedule(_) => HandlerError::Internal(underneath()),
-    }
 }
 
 // Follows the session's live `/` list, gated on the provider's command list before the driver

@@ -5,7 +5,9 @@
 //! none of a message's extras; and a plan message, which goes as a review does, opens its run as a
 //! message carrying its plan, takes no edit, is sent again only in its own words and with none of a
 //! message's extras, and is removed by a person only when it builds the plan, never when it seeds a
-//! hand-off.
+//! hand-off; and a compaction, which holds the lead's starts while it compacts at rest, and asked
+//! behind a running turn waits on the lead's queue and runs at the run's end ahead of the next
+//! run's start.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -13,25 +15,31 @@ use std::sync::atomic::Ordering;
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::plan::PlanId;
+use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
 use sidekicks_contracts::run::queue::{
     AgentQueueItemCancelRequest, AgentQueueItemCreateRequest, AgentQueueItemCreateResponse,
     MessageText, PlanMessage, PlanMessageKind, QueueItemId, QueueItemNotDeliveredReason,
 };
 use sidekicks_contracts::session::controls::methods::{
-    SessionCodeReviewStartRequest, SessionReviewTarget,
+    SessionCodeReviewStartRequest, SessionContextCompactRequest, SessionReviewTarget,
 };
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::CurrentProviderAccount;
+use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord, RecordedQueueItemState};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
-use super::{DriverCalls, Fixture, WAIT, client_key, fixture, queue_over, recording_driver};
+use super::{
+    DriverCalls, Fixture, HELD_WATCH, WAIT, client_key, fixture, queue_over, recording_driver,
+};
 use crate::error::QueueError;
+use crate::provider_session::test_opening::record_first_provider_capabilities;
 
 /// The words of the plan messages the tests send.
 pub(super) const PLAN_MESSAGE_TEXT: &str = "Implement the plan.";
@@ -346,7 +354,134 @@ async fn a_person_removes_a_build_message_but_never_a_hand_off_s_seed() {
     assert_eq!(fixture.count_events(None, None), events);
 }
 
+// A compaction asked at rest holds the lead while the driver compacts: a message sent meanwhile
+// starts its run only once the compaction answers. A compaction the driver refuses while the
+// lead's turn runs is answered held on the lead's queue, waiting for that run, and at the run's
+// end it is compacted through the driver ahead of the next run's opening, with no run started for
+// it. Killed by a compaction at rest that holds no lead, whose message's run starts while it
+// compacts, and by a start that does not run the compaction first, which never reaches the driver.
+#[tokio::test]
+async fn a_compaction_held_during_a_turn_runs_at_its_end_ahead_of_the_next_start() {
+    let rest_calls = Arc::new(DriverCalls::default());
+    let at_rest = fixture(recording_driver(&rest_calls)).await;
+    at_rest.offer_compaction();
+    // A run that ran left the session a conversation, so the compaction reaches the driver.
+    let ended_run_id = at_rest.insert_run("running").await;
+    at_rest.set_run_state(ended_run_id, "completed");
+    let rest_compaction = rest_calls.compaction_pause.arm();
+    let compacting = tokio::spawn({
+        let queue = Arc::clone(&at_rest.queue);
+        let request = compaction_request(at_rest.session_id);
+        async move { queue.compact_context(request).await }
+    });
+    timeout(WAIT, rest_compaction.reached)
+        .await
+        .expect("the compaction at rest reaches the driver")
+        .expect("the compaction waits");
+    let rest_message_id = timeout(WAIT, at_rest.send())
+        .await
+        .expect("the send answers")
+        .expect("the send is saved");
+    sleep(HELD_WATCH).await;
+    let starts_while_compacting_at_rest = rest_calls.starts();
+    rest_compaction
+        .release
+        .send(())
+        .expect("the compaction waits");
+    let compacted_at_rest = timeout(WAIT, compacting)
+        .await
+        .expect("the compaction at rest answers")
+        .expect("the compaction's task ends")
+        .expect("the compaction applies");
+    timeout(WAIT, at_rest.queue.stop())
+        .await
+        .expect("the message's start settles");
+
+    assert_eq!(compacted_at_rest, SessionContextCompactResponse::Applied {});
+    assert!(
+        starts_while_compacting_at_rest.is_empty(),
+        "{starts_while_compacting_at_rest:?}"
+    );
+    let rest_run_id = at_rest
+        .stored_item(rest_message_id)
+        .target_run_id
+        .expect("the message waits for a run");
+    assert_eq!(rest_calls.starts(), [(rest_run_id, rest_message_id)]);
+
+    let calls = Arc::new(DriverCalls::default());
+    let fixture = fixture(recording_driver(&calls)).await;
+    fixture.offer_compaction();
+    let run_id = fixture.insert_run("running").await;
+
+    calls.is_turn_in_flight.store(true, Ordering::SeqCst);
+    let held = timeout(
+        WAIT,
+        fixture
+            .queue
+            .compact_context(compaction_request(fixture.session_id)),
+    )
+    .await
+    .expect("the compaction answers")
+    .expect("the compaction is held");
+    calls.is_turn_in_flight.store(false, Ordering::SeqCst);
+    let SessionContextCompactResponse::Held { queue_item_id } = held else {
+        panic!("a compaction behind a running turn is held, not {held:?}");
+    };
+    let held_item = fixture.stored_item(queue_item_id);
+
+    let compaction = calls.compaction_pause.arm();
+    let start = calls.start_pause.arm();
+    fixture.set_run_state(run_id, "completed");
+    fixture
+        .queue
+        .lifecycle
+        .settle_ended_run(fixture.session_id, run_id);
+    timeout(WAIT, compaction.reached)
+        .await
+        .expect("the run's end compacts")
+        .expect("the compaction reaches the driver");
+    let message_id = timeout(WAIT, fixture.send())
+        .await
+        .expect("the send answers")
+        .expect("the send is saved");
+    compaction.release.send(()).expect("the compaction waits");
+    timeout(WAIT, start.reached)
+        .await
+        .expect("the message's run starts")
+        .expect("the start reaches the driver");
+    start.release.send(()).expect("the start waits");
+    timeout(WAIT, fixture.queue.stop())
+        .await
+        .expect("the start settles");
+
+    assert_eq!(held_item.target_run_id, Some(run_id));
+    assert!(matches!(held_item.body, QueueItemBody::Compaction {}));
+    assert_eq!(held_item.state, RecordedQueueItemState::Queued);
+    let next_run_id = fixture
+        .stored_item(message_id)
+        .target_run_id
+        .expect("the message waits for a run");
+    assert_ne!(next_run_id, run_id);
+    assert_eq!(calls.starts(), [(next_run_id, message_id)]);
+    assert_eq!(calls.compactions.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        fixture.stored_state(queue_item_id),
+        RecordedQueueItemState::Admitted
+    );
+}
+
 impl Fixture {
+    /// Has the first provider's driver offer compaction beside the resume every test's offers.
+    fn offer_compaction(&self) {
+        record_first_provider_capabilities(
+            &self.queue.providers,
+            &[
+                DriverCapabilityFlag::Resume,
+                DriverCapabilityFlag::ContextCompaction,
+            ],
+        );
+    }
+
     /// Queues a review of the session's staged set under `key` as `session.codeReview.start` does,
     /// and answers the queued item's id.
     async fn queue_review(&self, key: ClientUuid) -> QueueItemId {
@@ -488,6 +623,14 @@ pub(super) fn queue_item_id_of(queued: &AgentQueueItemCreateResponse) -> QueueIt
         | AgentQueueItemCreateResponse::NotDelivered { .. }) => {
             panic!("the send waits or is admitted: {other:?}")
         }
+    }
+}
+
+/// A compaction of `session_id`'s conversation under a fresh key.
+fn compaction_request(session_id: SessionId) -> SessionContextCompactRequest {
+    SessionContextCompactRequest {
+        session_id,
+        client_idempotency_key: client_key(),
     }
 }
 

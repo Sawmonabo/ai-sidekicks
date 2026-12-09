@@ -17,6 +17,7 @@ use crate::jsonrpc::refusal::RefusalCode;
 use crate::jsonrpc::streaming::stream_frame;
 use crate::method::KeyedRequest;
 use crate::plan::PlanId;
+use crate::provider::driver::compaction::CompactionNotApplied;
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::question::QuestionId;
 use crate::repo::mount::WorkspaceId;
@@ -69,9 +70,9 @@ pub enum QueueItemState {
 }
 
 /// Why a taken message was never delivered, tagged on `kind`: it waited past the daemon's own
-/// delivery timeout, its delivery failed outright, or the person's own `UserPromptSubmit` hook
-/// refused it after the provider was handed it, with the hook's words. Either way it can be sent
-/// again.
+/// delivery timeout, its delivery failed outright, the person's own `UserPromptSubmit` hook
+/// refused it after the provider was handed it, with the hook's words, or a held compaction was
+/// refused or failed, as the compaction's own answer says it. Either way it can be sent again.
 #[derive(
     Clone,
     Debug,
@@ -106,6 +107,11 @@ pub enum QueueItemNotDeliveredReason {
     RefusedByHook {
         /// The hook's own words.
         words: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+    },
+    /// The held compaction did not compact.
+    NotCompacted {
+        /// Its refusal or failure, with the provider's words where it gave any.
+        compaction: CompactionNotApplied,
     },
 }
 
@@ -602,6 +608,13 @@ queue_item_summary_by_state! {
 }
 
 queue_item_summary_by_state! {
+    /// The person's compaction waiting on the lead's queue for the turn before it to end, as a
+    /// pending row draws it: its place in the queue's order and, once it was refused or failed,
+    /// the daemon's reason.
+    QueueCompactionSummary {}
+}
+
+queue_item_summary_by_state! {
     /// A message the daemon sent for a plan's verdict, waiting on the lead's queue, as a pending
     /// row draws it: the plan it carries out, its place in the queue's order, and, once its
     /// delivery has failed, the daemon's reason.
@@ -612,8 +625,8 @@ queue_item_summary_by_state! {
 }
 
 /// One queue item as a pending row draws it, tagged on `kind`: a message the person sent, the
-/// provider's own review queued as the session's next item, or a message the daemon sent for a
-/// plan's verdict; each also tagged on `state`.
+/// provider's own review queued as the session's next item, the person's compaction held behind a
+/// running turn, or a message the daemon sent for a plan's verdict; each also tagged on `state`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum QueueItemSummary {
@@ -621,6 +634,8 @@ pub enum QueueItemSummary {
     Message(#[garde(dive)] QueueMessageSummary),
     /// A review.
     Review(#[garde(dive)] QueueReviewSummary),
+    /// A compaction.
+    Compaction(#[garde(dive)] QueueCompactionSummary),
     /// A plan message.
     PlanMessage(#[garde(dive)] QueuePlanMessageSummary),
 }
@@ -745,9 +760,10 @@ ts_constants! {
     /// an item of another session, or one of another queue than the change names.
     AGENT_QUEUE_ITEM_NOT_FOUND_CODE = RefusalCode::AgentQueueItemNotFound;
     /// The refusal of a change to a waiting message the agent has already taken or the provider
-    /// did not give back, a retry in other words than its own, an edit of a queued review or of a
-    /// plan message, the cancel of a hand-off's seed, a review's or a plan message's retry
-    /// carrying a message's extras, or a reorder whose list is not exactly the waiting items.
+    /// did not give back, a retry in other words than its own, an edit of a queued review, of a
+    /// queued compaction or of a plan message, the cancel of a hand-off's seed, a review's, a
+    /// compaction's or a plan message's retry carrying a message's extras, or a reorder whose list
+    /// is not exactly the waiting items.
     AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE = RefusalCode::AgentQueueItemChangeRefused;
 }
 
@@ -763,13 +779,15 @@ pub enum AgentQueueItemChangeRefusedReason {
     OrderMismatch,
     /// The edit names a queued review, which carries no words to edit.
     ReviewItem,
+    /// The edit names a queued compaction, which carries no words to edit.
+    CompactionItem,
     /// The edit names a plan message, which carries no words to edit.
     PlanMessage,
     /// The cancel names the first message of a hand-off's fresh session, which only ending the
     /// hand-off cancels.
     HandOffSeed,
-    /// A retry of a review or a plan message carried files, skills, an answered question or a
-    /// speed, which neither can take.
+    /// A retry of a review, a compaction or a plan message carried files, skills, an answered
+    /// question or a speed, which none of them can take.
     RetryExtras,
 }
 

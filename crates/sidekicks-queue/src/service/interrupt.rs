@@ -26,7 +26,7 @@ use sidekicks_session::queue_store::send_now::{
     SentNow, mark_sent_now_statement, record_sent_now_statement,
 };
 use sidekicks_session::queue_store::{
-    QueueItemRecord, RecordedQueueItemState, placement_statements,
+    QueueItemBody, QueueItemRecord, RecordedQueueItemState, placement_statements,
 };
 use sidekicks_session::run::read::{read_run_through, safe_run_version};
 use sidekicks_session::run::refusals::RunRefusal;
@@ -327,6 +327,10 @@ impl RunQueue {
         };
         if item.state != RecordedQueueItemState::Queued {
             return Ok(SendNowOutcome::Refused(left_queue_refusal(&item)));
+        }
+        // No turn takes a compaction, so the interrupt itself puts it first and its end runs it.
+        if matches!(item.body, QueueItemBody::Compaction {}) {
+            return Ok(SendNowOutcome::Interrupts);
         }
         let marked_id = item.sent_now_id;
         let sent = SentNow {

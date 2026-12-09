@@ -4,6 +4,7 @@
 
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::time::Duration;
 
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -26,6 +27,16 @@ pub enum ProcedureType {
     /// Acknowledges, then streams emissions.
     Subscription,
 }
+
+/// How long after the daemon answers a keyed call a client may still send it once more, the answer
+/// lost with its link. The client sees a silent link as lost, opens a new one within its reopen
+/// window, with a second handshake when the daemon refused its token, each within its deadline,
+/// and sends the call again on that link first, or never does. Its stream's open and token's read
+/// carry no deadline of their own, being a local socket's connect and a small file's read, so the
+/// window runs 20 s past the sum of the client's deadlines, covering them and the daemon's own
+/// write of the answer and read of the call sent again. A keyed answer the daemon keeps in memory
+/// is kept this long, so the call sent again reads it.
+pub const KEYED_CALL_RESEND_WINDOW: Duration = Duration::from_secs(180);
 
 /// One method's contract as the table lists it.
 #[derive(Clone, Copy, Debug)]

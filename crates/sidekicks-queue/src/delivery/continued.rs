@@ -1,4 +1,4 @@
-//! The messages a paused run's resume delivers, never a review or a plan message: read and marked
+//! The messages a paused run's resume delivers, never another kind of item: read and marked
 //! handed under the session lock, admitted once the driver continued the run, given back when it
 //! did not, and kept when the resume went out with no answer back. A kept message is read by no
 //! later continue and stays handed past the run's end, until the provider shows it took it or its
@@ -6,13 +6,13 @@
 //! it. After the daemon's restart, when no hand is remembered, a resumed run's record settles the
 //! waiting messages the same way: one it holds admitted, and when it is unreadable every one ended
 //! not delivered in the run's own write, or alone where the run is left as it is. An item an
-//! undo's release reserved as the run's opening goes first; while an undo holds the session the
-//! read answers held, reading nothing, and the run is owed a resume at the undo's release. A paused
-//! run continued in a session no process of this daemon holds since its restart has the session
-//! opened first, as its first admission would. A paused run continued while the restart still
-//! holds its session's lead, a helper beneath it or the lead itself, keeps its messages for the
-//! lead's continue, which carries them as that run's words and has them delivered with it once the
-//! provider took it.
+//! undo's release reserved as the run's opening goes first; while an undo or a compaction holds the
+//! session's lead the read answers held, reading nothing, and the run is owed a resume at the
+//! hold's release. A paused run continued in a session no process of this daemon holds since its
+//! restart has the session opened first, as its first admission would. A paused run continued
+//! while the restart still holds its session's lead, a helper beneath it or the lead itself, keeps
+//! its messages for the lead's continue, which carries them as that run's words and has them
+//! delivered with it once the provider took it.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -49,7 +49,7 @@ impl QueueDelivery {
     // The unhanded lead messages waiting for `run_id` of `session_id`, a continue that did not go
     // read again (one a resume keeps excepted), each marked handed by the continue to a provider
     // that takes messages as `handing` says, in the queue's order, the item an undo's release
-    // reserved first. Under an undo's hold it answers held, nothing read, the reservation left
+    // reserved first. Under a lead hold it answers held, nothing read, the reservation left
     // for the release's own resume and the run owed a resume at the release. Called under the
     // session's queue lock, which the hold is set under.
     async fn read_continued(
@@ -58,8 +58,8 @@ impl QueueDelivery {
         run_id: RunId,
         handing: MessageHanding,
     ) -> Result<ContinuedRead, DeliveryError> {
-        if self.lock_state().owe_resume_after_undo(session_id, run_id) {
-            return Ok(ContinuedRead::HeldForUndo);
+        if self.lock_state().owe_resume_after_hold(session_id, run_id) {
+            return Ok(ContinuedRead::LeadHeld);
         }
         // Taken before the read, which leaves a reserved item out as an opening.
         let reserved = self.shared.deps.openings.take_reserved(run_id);
@@ -80,9 +80,10 @@ impl QueueDelivery {
             items
                 .iter()
                 .map(|item| {
-                    let message = item.body.as_message().expect(
-                        "a continue gathers only messages, never a review or a plan message",
-                    );
+                    let message = item
+                        .body
+                        .as_message()
+                        .expect("a continue gathers only messages, never another kind of item");
                     WaitingMessage {
                         id: item.id,
                         attachments: message.attachment_ids(),

@@ -2,7 +2,7 @@
 //! table's first provider, whose driver is a stand-in that records what it is asked: a send to a
 //! session that takes no change here; removals, sends, starts, run ends, a continued helper's
 //! failed lead continue, the interrupts' queue and an interrupt's late return to the draft, a plan
-//! message's withdrawal and an undo in the modules below.
+//! message's withdrawal, an undo and a compaction held behind a turn in the modules below.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use sidekicks_contracts::approval::ApprovalRequestId;
 use sidekicks_contracts::daemon::recovery::DaemonRecoveryHaltedRun;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{
     AgentQueueItemCreateRequest, MessageText, QueueItemId, QueuedSkillPick,
@@ -27,6 +28,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::CurrentProviderAccount;
+use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
@@ -46,6 +48,7 @@ use sidekicks_provider::runtime_binding::test_store::{
 };
 use sidekicks_session::agent_tree::schema::schema_parts as agent_tree_schema_parts;
 use sidekicks_session::checkpoints::schema::schema_parts as checkpoint_schema_parts;
+use sidekicks_session::idle_sleep::IdleSleepError;
 use sidekicks_session::questions::schema::schema_parts;
 use sidekicks_session::queue_store::test_items::{insert_item, words};
 use sidekicks_session::queue_store::{
@@ -64,6 +67,7 @@ use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use tempfile::TempDir;
 
 use super::answer_continue::HaltedRunRecord;
+use super::compaction::HoldSessionAwake;
 use super::{RunQueue, RunQueueDeps};
 use crate::changes::QueueChangeSignals;
 use crate::error::QueueError;
@@ -118,6 +122,12 @@ struct DriverCalls {
     dropped_priority_steers_left: AtomicUsize,
     /// Whether the provider's process keeps a message it took past its run's end.
     is_kept_by_process: AtomicBool,
+    /// How many compactions were asked.
+    compactions: AtomicUsize,
+    /// Holds a compaction before it answers.
+    compaction_pause: PausePoint,
+    /// Whether a compaction is refused for a turn in flight.
+    is_turn_in_flight: AtomicBool,
 }
 
 impl DriverCalls {
@@ -148,7 +158,8 @@ fn take_one(left: &AtomicUsize) -> bool {
 
 /// A driver whose provider takes messages at once, reads a priority message and gives back what
 /// it was handed, its process keeping one past the run's end as `calls` says, recording each
-/// start, steer and resume in `calls`.
+/// start, steer, resume and compaction in `calls`; a compaction applies unless `calls` says a turn
+/// is in flight.
 fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
     let mut driver = MockProviderDriver::new();
     let handing = Arc::clone(calls);
@@ -236,6 +247,21 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
         let messages = params.messages.iter().map(|message| message.id).collect();
         lock(&resuming.resumes).push((params.run_id, messages));
         async { Ok(ResumeRunOutcome::default()) }.boxed()
+    });
+    let compacting = Arc::clone(calls);
+    driver.expect_compact_context().returning(move |params| {
+        let calls = Arc::clone(&compacting);
+        async move {
+            calls.compactions.fetch_add(1, Ordering::SeqCst);
+            if calls.is_turn_in_flight.load(Ordering::SeqCst) {
+                return Err(DriverError::SessionTurnInFlight {
+                    session_id: params.session_id,
+                });
+            }
+            calls.compaction_pause.pass().await;
+            Ok(SessionContextCompactResponse::Applied {})
+        }
+        .boxed()
     });
     driver
 }
@@ -340,7 +366,7 @@ fn queue_over(
     ));
     let engine = test_engine(database, Arc::clone(&log.service), home.path());
     let providers = Arc::new(registry_of_first_provider(Arc::new(driver)));
-    record_first_provider_capabilities(&providers, true);
+    record_first_provider_capabilities(&providers, &[DriverCapabilityFlag::Resume]);
     let provider_sessions = test_provider_sessions(
         Arc::clone(&pool),
         Arc::clone(&log.service),
@@ -383,7 +409,20 @@ fn queue_over(
         },
         halted_runs,
         attachments: Arc::new(NothingServed),
+        awake: Arc::new(AlwaysAwake),
     })
+}
+
+// The idle sleep as the tests have it: every session's process is up, so a hold wakes nothing.
+struct AlwaysAwake;
+
+impl HoldSessionAwake for AlwaysAwake {
+    fn hold_awake(
+        &self,
+        _session_id: SessionId,
+    ) -> BoxFuture<'_, Result<Box<dyn Send>, Arc<IdleSleepError>>> {
+        future::ready(Ok(Box::new(()) as Box<dyn Send>)).boxed()
+    }
 }
 
 /// The `Tokens per run` every test's daemon configuration sets.

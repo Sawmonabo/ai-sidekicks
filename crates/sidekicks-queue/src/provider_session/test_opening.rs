@@ -278,17 +278,18 @@ impl ResumedRunsIngress for RecordedResumedRuns {
     }
 }
 
-/// Records the first provider's capabilities in `providers`, so its contract version reads and,
-/// where `is_resumable`, it resumes.
+/// Records the first provider's capabilities in `providers`, so its contract version reads and it
+/// offers each of `offered`, and no other.
 #[cfg(test)]
-pub(crate) fn record_first_provider_capabilities(providers: &ProviderRegistry, is_resumable: bool) {
+pub(crate) fn record_first_provider_capabilities(
+    providers: &ProviderRegistry,
+    offered: &[DriverCapabilityFlag],
+) {
     providers
         .record_capabilities(
             &first_provider(),
             DriverCapabilities {
-                flags: DriverCapabilityFlags::from_fn(|flag| {
-                    is_resumable && flag == DriverCapabilityFlag::Resume
-                }),
+                flags: DriverCapabilityFlags::from_fn(|flag| offered.contains(&flag)),
                 contract_version: FreeFormText::new("1.0.0".to_owned())
                     .expect("a contract version"),
             },

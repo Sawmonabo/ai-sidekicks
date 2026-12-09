@@ -3,7 +3,7 @@
 //! the turn's next tool boundary, the daemon holding them until then. A message sent while the run
 //! waits on the person's input goes as the next turn instead, except while the provider holds a
 //! credits choice, which the message settles. A review or a plan message is never handed: it opens
-//! a run of its own.
+//! a run of its own; nor is a compaction, which runs between turns.
 //!
 //! A handed message stays `queued` until the provider's record shows it took it, the run's end or
 //! a withdraw settles it. Until then no edit, removal or reorder moves it, except by a withdraw,
@@ -12,8 +12,8 @@
 //! shows it took it. A message the provider's process keeps past its run's end stays handed while
 //! that process runs; once it is gone, the message waits for the person's next send, unless a
 //! resume sent it, whose record then says what became of it. While an
-//! interrupt of a run is under way nothing more is handed to it, and while an undo of a session is
-//! under way nothing of the whole session is handed. Every hand, withdraw and settle
+//! interrupt of a run is under way nothing more is handed to it, and while an undo or a compaction
+//! holds a session's lead nothing of the whole session is handed. Every hand, withdraw and settle
 //! of a session's messages runs on one chain per session, so they reach the driver in the order
 //! the queue decided them.
 
@@ -57,23 +57,25 @@ use crate::session_lock::QueueSessionLock;
 mod chain;
 mod continued;
 mod interrupt;
+mod lead_hold;
 pub mod run_end;
 mod state;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_fixture;
-mod undo_hold;
 mod withdraw;
 
 pub(crate) use self::interrupt::InterruptHoldRelease;
-pub(crate) use self::state::UndoHoldId;
+pub(crate) use self::lead_hold::CompactionCall;
+pub(crate) use self::state::LeadHoldId;
 
 /// How long a change waits for a provider to give its handed messages back.
 pub(crate) const WITHDRAW_DEADLINE: Duration = Duration::from_secs(10);
 
-/// Which waiting messages open a run whose driver is being started.
+/// Which waiting items the queue already took: openings of runs whose drivers are being started,
+/// and held compactions running.
 pub(crate) trait OpeningMessages: Send + Sync {
-    /// Whether the waiting message `item` opens the run it waits for, whose driver is being
-    /// started, which that start delivers.
+    /// Whether the waiting item `item` opens the run it waits for, whose driver is being started,
+    /// which that start delivers, or is a held compaction running.
     fn is_opening(&self, item: &QueueItemRecord) -> bool;
 
     /// Takes the item an undo's release reserved as the opening of `run_id`, which a resume of the
@@ -177,14 +179,15 @@ impl QueueDelivery {
 
     /// Takes `item`, just sent, into the live run `run_id`: kept for the next turn while the run
     /// waits on input with no credits choice held, else handed as [`QueueDelivery::hand_waiting`]
-    /// does; left waiting while an undo holds the session. Called under `hold`; fails as that does.
+    /// does; left waiting while an undo or a compaction holds the session's lead. Called under
+    /// `hold`; fails as that does.
     pub(crate) async fn accept_send(
         &self,
         hold: &KeyHold<'_, SessionId>,
         item: &QueueItemRecord,
         run_id: RunId,
     ) -> Result<(), DeliveryError> {
-        if self.is_held_for_undo(*hold.key()) {
+        if self.is_lead_held(*hold.key()) {
             return Ok(());
         }
         if let Some(run) = self.read_run(run_id).await? {
@@ -236,8 +239,8 @@ impl QueueDelivery {
     /// Hands `item`, waiting for `run_id` and taken back from the provider, to the run marked
     /// priority, so the provider reads it ahead of what it holds, then every other lead message
     /// waiting for the run, in the queue's order, as [`QueueDelivery::hand_waiting`] does; nothing
-    /// while an undo holds the session. Called under `hold`, so the priority hand joins the chain
-    /// first. Fails when a read fails or the run's driver is refused.
+    /// while an undo or a compaction holds the session's lead. Called under `hold`, so the priority
+    /// hand joins the chain first. Fails when a read fails or the run's driver is refused.
     pub(crate) async fn hand_first(
         &self,
         hold: &KeyHold<'_, SessionId>,
@@ -245,8 +248,8 @@ impl QueueDelivery {
         item: QueueItemRecord,
     ) -> Result<(), DeliveryError> {
         let session_id = *hold.key();
-        // `item` reaches no read of the waiting messages, so the undo's hold is read for it here.
-        if self.is_held_for_undo(session_id) {
+        // `item` reaches no read of the waiting messages, so the lead's hold is read for it here.
+        if self.is_lead_held(session_id) {
             return Ok(());
         }
         let driver = read_run_driver::<DeliveryError>(
@@ -678,7 +681,8 @@ impl QueueDelivery {
     }
 
     // The lead's messages among `waiting` that a hand sends, less the openings of runs being
-    // started: a review or a plan message opens a run of its own, so no hand takes it into a turn.
+    // started: a review or a plan message opens a run of its own and a compaction runs between
+    // turns, so no hand takes one into a turn.
     fn lead_messages(&self, waiting: Vec<QueueItemRecord>) -> Vec<QueueItemRecord> {
         self.lead_waiting(waiting, false)
             .into_iter()
@@ -748,7 +752,7 @@ fn steer_of(
     let message = item
         .body
         .as_message()
-        .expect("a hand gathers only messages, so a review or a plan message is never steered");
+        .expect("a hand gathers only messages, so no other item is ever steered");
     ApplyInterventionParams::Steer {
         target_run_id: run_id,
         expected_run_version: safe_run_version(run_version),

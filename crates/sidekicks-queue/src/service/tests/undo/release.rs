@@ -129,7 +129,7 @@ async fn a_send_during_an_undo_waits_and_follows_the_edit(#[case] route: HeldRou
     assert!(starts_while_held.is_empty(), "{starts_while_held:?}");
     assert!(steers_while_held.is_empty(), "{steers_while_held:?}");
     assert!(!is_starting_while_held, "no start begins while held");
-    assert!(!fixture.queue.delivery.is_held_for_undo(fixture.session_id));
+    assert!(!fixture.queue.delivery.is_lead_held(fixture.session_id));
     if matches!(route, HeldRoute::RefusedResend) {
         assert!(
             matches!(
@@ -371,7 +371,7 @@ async fn a_retry_under_a_canceled_undos_key_keeps_its_own_hold() {
         .await
         .expect("the canceled hold's release settles");
     releases.reopen();
-    let is_held_after_late_release = fixture.queue.delivery.is_held_for_undo(fixture.session_id);
+    let is_held_after_late_release = fixture.queue.delivery.is_lead_held(fixture.session_id);
     fixture
         .queue
         .release_undo_hold(retry, None, device())
@@ -380,7 +380,7 @@ async fn a_retry_under_a_canceled_undos_key_keeps_its_own_hold() {
     fixture.queue.delivery.settle(fixture.session_id).await;
 
     assert!(is_held_after_late_release);
-    assert!(!fixture.queue.delivery.is_held_for_undo(fixture.session_id));
+    assert!(!fixture.queue.delivery.is_lead_held(fixture.session_id));
     let steers = scene.calls.steers();
     assert!(
         steers.iter().any(|(item_id, _)| *item_id == held_send),

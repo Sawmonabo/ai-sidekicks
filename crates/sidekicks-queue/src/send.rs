@@ -1,12 +1,14 @@
 //! Writes a send to a session's lead: a person's new message, which goes into the lead run that is
 //! live, continues the current one resting interrupted, or starts the next one; a review of the
-//! session's changes, or a message the daemon sends for a plan's verdict, which goes the same way
-//! but is never handed into a running or continued turn, so it opens a run of its own once the
-//! messages before it went; an edit of a waiting message, which takes its place; and a retry of an
-//! item not delivered, which goes again as a new message with the same words and files, as the same
-//! review or as the same plan message, while the failed one reads superseded. Each is one write,
-//! taken under the queue's session lock its caller holds. A send into a paused or pausing run
-//! answers the run to resume, which the caller resumes once it has let the lock go.
+//! session's changes, the person's compaction held behind a running turn, or a message the daemon
+//! sends for a plan's verdict, which goes the same way but is never handed into a running or
+//! continued turn: a review or a plan message opens a run of its own once the messages before it
+//! went, and a compaction runs once no turn runs and never continues a run resting from a limit;
+//! an edit of a waiting message, which takes its place; and a retry of an item not delivered, which
+//! goes again as a new message with the same words and files, as the same review, compaction or
+//! plan message, while the failed one reads superseded. Each is one write, taken under the queue's
+//! session lock its caller holds. A send into a paused or pausing run answers the run to resume,
+//! which the caller resumes once it has let the lock go.
 
 use std::sync::Arc;
 
@@ -75,8 +77,9 @@ pub(crate) struct QueueSendMessage {
 }
 
 /// What a send writes: a person's message from their device, a review of the session's changes
-/// the daemon queues as the session's next item, or a message the daemon sends for a plan's
-/// verdict; a review and a plan message each open a run of their own.
+/// the daemon queues as the session's next item, the person's compaction held behind a running
+/// turn, or a message the daemon sends for a plan's verdict; a review and a plan message each open
+/// a run of their own, and a compaction runs once no turn runs.
 pub(crate) enum QueueSendItem {
     /// A person's message.
     Message {
@@ -96,6 +99,17 @@ pub(crate) enum QueueSendItem {
         /// The account the run this review opens is admitted against, resolved before the send.
         provider_account_id: ProviderAccountId,
         /// The limits the run this review opens is admitted with, read before the send.
+        run_config: Option<OrchestrationRunConfig>,
+    },
+    /// A compaction.
+    Compaction {
+        /// The new item.
+        item_id: QueueItemId,
+        /// The call's own key.
+        client_idempotency_key: ClientUuid,
+        /// The account a run its leftovers move to is admitted against, resolved before the send.
+        provider_account_id: ProviderAccountId,
+        /// The limits that run is admitted with, read before the send.
         run_config: Option<OrchestrationRunConfig>,
     },
     /// A plan message.
@@ -168,12 +182,12 @@ impl QueueSends {
     }
 
     /// A new item: a message into the lead run that is live, the current one resting interrupted,
-    /// or as the opening of the next one; a review or a plan message waits for the same run, behind
-    /// its turn or the messages its continue opens with, or opens the next one. `retries` names a
-    /// not-delivered message it sends again, which reads superseded in the same write. Called under
-    /// `hold`; refuses a session closed or being purged, a retry whose message left meanwhile, a
-    /// key spent meanwhile answers the item it saved, and a lead run that changed under every
-    /// attempt refuses `agent.queueItem.runChanged`.
+    /// or as the opening of the next one; a review, a compaction or a plan message waits for the
+    /// same run, behind its turn or the messages its continue opens with, or opens the next one.
+    /// `retries` names a not-delivered message it sends again, which reads superseded in the same
+    /// write. Called under `hold`; refuses a session closed or being purged, a retry whose message
+    /// left meanwhile, a key spent meanwhile answers the item it saved, and a lead run that changed
+    /// under every attempt refuses `agent.queueItem.runChanged`.
     pub(crate) async fn send(
         &self,
         hold: &KeyHold<'_, SessionId>,
@@ -181,10 +195,13 @@ impl QueueSends {
         retries: Option<QueueItemRecord>,
     ) -> Result<WrittenSend, QueueError> {
         let session_id = *hold.key();
-        let opens_own_run = match &item {
+        let waits_behind_turn = match &item {
             QueueSendItem::Message { .. } => false,
-            QueueSendItem::Review { .. } | QueueSendItem::PlanMessage { .. } => true,
+            QueueSendItem::Review { .. }
+            | QueueSendItem::Compaction { .. }
+            | QueueSendItem::PlanMessage { .. } => true,
         };
+        let is_compaction = matches!(item, QueueSendItem::Compaction { .. });
         let attachment_kinds = self.read_attachment_kinds(session_id, &item).await?;
         let mut attempt = 1;
         loop {
@@ -236,9 +253,9 @@ impl QueueSends {
                 Err(SendFailure::Error(error)) => return Err(*error),
             };
             let resumes = match live_run_id {
-                // A review or a plan message waits behind the live run's turn; the run's end moves
-                // it on to a run of its own.
-                Some(_) if opens_own_run => None,
+                // A review, a compaction or a plan message waits behind the live run's turn; the
+                // run's end moves it on, a review or a plan message to a run of its own.
+                Some(_) if waits_behind_turn => None,
                 Some(_) => {
                     self.deps
                         .delivery
@@ -251,9 +268,12 @@ impl QueueSends {
                 }
                 None => {
                     if continues {
+                        // A compaction is no send that continues a run resting from a limit: it
+                        // waits behind the resting messages and goes when the person's next send
+                        // continues the run.
                         self.deps
                             .lifecycle
-                            .continue_interrupted_run(hold, run_id, true)
+                            .continue_interrupted_run(hold, run_id, !is_compaction)
                             .await?;
                     } else {
                         self.deps.admission.start(session_id, run_id);
@@ -270,11 +290,12 @@ impl QueueSends {
 
     /// Replaces the lead's item `replaces_queue_item_id`: a message still waiting is edited in its
     /// place, and an item not delivered is sent again, a message with its own words and files, a
-    /// review as the same review, the send's words unread, and a plan message as the same plan
-    /// message. Called under `hold`; refuses an item the lead's queue of the session does not
-    /// hold, an edit of a waiting review or plan message, one that has left the queue otherwise, a
-    /// retry of a message or a plan message in other words than its own, and a review's or a plan
-    /// message's retry that carries files, skills, an answered question or a speed.
+    /// review as the same review and a compaction as a compaction, the send's words unread, and a
+    /// plan message as the same plan message. Called under `hold`; refuses an item the lead's queue
+    /// of the session does not hold, an edit of a waiting review, compaction or plan message, one
+    /// that has left the queue otherwise, a retry of a message or a plan message in other words
+    /// than its own, and a review's, a compaction's or a plan message's retry that carries files,
+    /// skills, an answered question or a speed.
     pub(crate) async fn replace(
         &self,
         hold: &KeyHold<'_, SessionId>,
@@ -309,6 +330,32 @@ impl QueueSends {
                 AgentQueueItemChangeRefusedReason::ReviewItem,
                 &format!(
                     "Queue item {} is a queued review, which carries no words to edit",
+                    replaces.id
+                ),
+            )
+            .into()),
+            (QueueItemBody::Compaction {}, RecordedQueueItemState::NotDelivered { .. }) => {
+                let members = message_extras(&message.body);
+                if !members.is_empty() {
+                    return Err(retry_extras_refusal(
+                        replaces.id,
+                        RetryItemKind::Compaction,
+                        &members,
+                    )
+                    .into());
+                }
+                let item = QueueSendItem::Compaction {
+                    item_id: message.item_id,
+                    client_idempotency_key: message.client_idempotency_key,
+                    provider_account_id: message.provider_account_id,
+                    run_config: message.run_config,
+                };
+                self.send(hold, item, Some(replaces)).await
+            }
+            (QueueItemBody::Compaction {}, RecordedQueueItemState::Queued) => Err(change_refused(
+                AgentQueueItemChangeRefusedReason::CompactionItem,
+                &format!(
+                    "Queue item {} is a queued compaction, which carries no words to edit",
                     replaces.id
                 ),
             )
@@ -381,6 +428,7 @@ impl QueueSends {
             (
                 QueueItemBody::Message(_)
                 | QueueItemBody::Review { .. }
+                | QueueItemBody::Compaction {}
                 | QueueItemBody::PlanMessage { .. },
                 RecordedQueueItemState::Admitted
                 | RecordedQueueItemState::Superseded
@@ -581,6 +629,11 @@ fn admitted_with(item: &QueueSendItem) -> (&ProviderAccountId, &Option<Orchestra
             run_config,
             ..
         }
+        | QueueSendItem::Compaction {
+            provider_account_id,
+            run_config,
+            ..
+        }
         | QueueSendItem::PlanMessage {
             provider_account_id,
             run_config,
@@ -590,7 +643,7 @@ fn admitted_with(item: &QueueSendItem) -> (&ProviderAccountId, &Option<Orchestra
 }
 
 // The row `item` writes for `run_id`: a message or a plan message under its device and key, a
-// review under its key.
+// review or a compaction under its key.
 fn new_item(
     session_id: SessionId,
     item: &QueueSendItem,
@@ -612,6 +665,16 @@ fn new_item(
         } => (
             *item_id,
             QueueItemBody::Review { target: *target },
+            None,
+            Some(client_idempotency_key.clone()),
+        ),
+        QueueSendItem::Compaction {
+            item_id,
+            client_idempotency_key,
+            ..
+        } => (
+            *item_id,
+            QueueItemBody::Compaction {},
             None,
             Some(client_idempotency_key.clone()),
         ),

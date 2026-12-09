@@ -169,8 +169,8 @@ type RunOutputSpeedSettledListener = (
 //     skill
 // surface](../../specs/004-provider-driver-contract-and-capabilities.md#the-provider-command-and-skill-surface)).
 //
-// `session.context.compact` (`register_session_controls`, crates/sidekicks-daemon/src/ipc/
-// handlers/session/controls.rs) answers in a FIXED ORDER, each refusal on an ALREADY-REGISTERED
+// `session.context.compact` (`RunQueue::compact_context`, crates/sidekicks-queue/src/service/
+// compaction.rs) answers in a FIXED ORDER, each refusal on an ALREADY-REGISTERED
 // code, so this addressing mints none: `session.notFound` (unknown session), then
 // `provider.notFound` (no driver answers the session's provider), then
 // `provider.capability.unsupported` (the provider's `contextCompaction` flag is false), then
@@ -178,14 +178,13 @@ type RunOutputSpeedSettledListener = (
 // (`read_session_leg`) with no provider process started, closed or not. Only then does the daemon
 // hold the session's process up through the idle sleep for the whole call, waking a sleeping
 // session first, and call the driver; a wake that fails answers as opening the process answers
-// (Spec-004 §User-triggered context compaction lists the codes). The driver's turn-in-flight
-// error reaches the client as `provider.unavailable` with the reason `sessionTurnInFlight`. A
-// caller therefore cannot name another leg's binding at all: the class of request the driver-side
-// dispatch check exists to reject is unrepresentable on the wire, and that check remains as the
-// daemon-interior backstop rather than as the only one.
+// (Spec-004 §User-triggered context compaction lists the codes). A running turn, a waiting lead
+// item or a held lead holds the compaction on the lead's queue, answered `held`. No caller names
+// another leg's binding: the request the driver-side dispatch check exists to reject is
+// unrepresentable on the wire, and that check stays beneath it as the daemon-interior backstop.
 interface SessionContextCompactRequest {
   sessionId: SessionId;
-  clientIdempotencyKey: string; // the caller's own UUID for this compaction
+  clientIdempotencyKey: string; // a UUID; see Spec-004 for what a call again under it answers
 }
 
 interface SessionAddressedRequest {
@@ -203,15 +202,16 @@ interface CompactContextParams {
 // arm can carry a member another arm's state makes meaningless and no consumer has to guess which
 // optional members its arm implies. `applied` is reachable only after the provider's typed
 // compaction frame is observed, and carries no member: neither provider's frame states a boundary
-// position. `refused` means NOTHING WAS SENT; `failed` means something was sent and no compaction
-// was witnessed. There is deliberately no `capabilityUndeclared` reason: an undeclared flag refuses
-// at the static capability gate with `provider.capability.unsupported` BEFORE the driver is called
-// ([Spec-004 §Required
+// position. `held` is the daemon's answer, never a driver's: the compaction waits on the lead's
+// queue as the item `queueItemId` names. `refused` means NOTHING WAS SENT; `failed` means
+// something was sent and no compaction was witnessed. There is deliberately no
+// `capabilityUndeclared` reason: an undeclared flag refuses at the static capability gate with
+// `provider.capability.unsupported` BEFORE the driver is called ([Spec-004 §Required
 // Behavior](../../specs/004-provider-driver-contract-and-capabilities.md#required-behavior)), so an
-// arm for it would be a second, contradictory encoding of one refusal. No arm says a turn runs:
-// that is the driver's turn-in-flight error, a refusal of the call.
+// arm for it would be a second, contradictory encoding of one refusal.
 type SessionContextCompactResponse =
   | { status: "applied" }
+  | { status: "held"; queueItemId: QueueItemId }
   // `commandAbsent`: the pre-dispatch presence check on the emulated leg did not find the command
   // in the provider's own enumeration for this session. `noConversation`: the session never ran,
   // so no provider conversation exists; the daemon answers it before any provider process starts.

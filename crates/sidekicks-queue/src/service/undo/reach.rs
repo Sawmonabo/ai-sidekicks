@@ -344,6 +344,11 @@ impl QueuedOpeningKind {
             QueueItemBody::Message(message) => Self::Message(message.content.clone()),
             QueueItemBody::Review { target } => Self::Review(*target),
             QueueItemBody::PlanMessage { text, .. } => Self::PlanMessage(text.clone()),
+            // A turn's opening and a sent message are only ever an item a driver was handed:
+            // `DriverOpening::of` makes none of a compaction, which writes no sent message.
+            QueueItemBody::Compaction {} => {
+                unreachable!("no turn opened with a compaction and none was sent as a message")
+            }
         }
     }
 }

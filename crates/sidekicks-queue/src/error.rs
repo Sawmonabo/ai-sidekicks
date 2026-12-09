@@ -1,12 +1,18 @@
 //! Why a call on the run queue failed: a refusal the caller reads by its code, or a fault inside
 //! the daemon, every cause kept.
 
+use std::error::Error;
+use std::sync::Arc;
+
+use serde_json::json;
 use sidekicks_contracts::event::session::SessionEventReadError;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_session::driver_resolution::LiveRunDriverError;
+use sidekicks_session::idle_sleep::IdleSleepError;
 use sidekicks_session::run::agent::RunAgentReadError;
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::refusals::RunRefusal;
@@ -78,6 +84,9 @@ pub enum QueueError {
     /// A port the queue reads through is not registered yet.
     #[error(transparent)]
     Port(#[from] PortRegistrationError),
+    /// The idle sleep could not hold the session's process up for a compaction.
+    #[error("the session's process could not be held up for the compaction")]
+    NotAwake(#[source] Arc<IdleSleepError>),
 }
 
 impl From<RunRefusal> for QueueError {
@@ -87,14 +96,16 @@ impl From<RunRefusal> for QueueError {
 }
 
 impl From<QueueError> for HandlerError {
-    /// A refusal answers the call by its code, a driver's as the driver's own; anything else is a
-    /// fault inside the daemon.
+    /// A refusal answers the call by its code, a driver's as the driver's own, and a process the
+    /// idle sleep could not hold up as `not_awake_answer` says; anything else is a fault inside the
+    /// daemon.
     fn from(error: QueueError) -> Self {
         match error {
             QueueError::Refused(refusal) => Self::Refused(refusal),
             QueueError::Driver(driver) => driver.into(),
             QueueError::RunDriver(run_driver) => run_driver.into(),
             QueueError::ProviderSession(provider_session) => provider_session.into(),
+            QueueError::NotAwake(failure) => not_awake_answer(&failure),
             fault @ (QueueError::Read(_)
             | QueueError::Pool(_)
             | QueueError::EventRead(_)
@@ -109,5 +120,39 @@ impl From<QueueError> for HandlerError {
             | QueueError::ContinueTakenOver { .. }
             | QueueError::Port(_)) => Self::Internal(Box::new(fault)),
         }
+    }
+}
+
+// What a failed hold of the session's process answers: the idle sleep's refusal as itself, a
+// driver's failure as the driver's own, a process its resume did not bring up as that resume's
+// failure answers everywhere, one the provider left asleep or the daemon's stop left down as a
+// bare `provider.unavailable`, and a failed read or write of the idle sleep's own as a fault in
+// the daemon. A fault, and a refusal whose own answer keeps a failure, keep the shared one.
+fn not_awake_answer(failure: &Arc<IdleSleepError>) -> HandlerError {
+    let underneath = || -> Box<dyn Error + Send + Sync> { Box::new(Arc::clone(failure)) };
+    match &**failure {
+        IdleSleepError::Refused(refusal) => {
+            HandlerError::Refused(refusal.copy_with_source(underneath))
+        }
+        IdleSleepError::Driver(driver) => driver.copy_with_source(underneath).into(),
+        IdleSleepError::ProcessNotWoken { cause, .. } => {
+            match cause.downcast_ref::<ProviderSessionError>() {
+                Some(not_woken) => not_woken.answer(underneath),
+                None => HandlerError::Internal(underneath()),
+            }
+        }
+        IdleSleepError::NotWoken { session_id } | IdleSleepError::WakeAbandoned { session_id } => {
+            HandlerError::Refused(
+                DomainError::new(
+                    "The provider's process could not be woken",
+                    RefusalCode::ProviderUnavailable,
+                )
+                .with_detail(json!({ "sessionId": session_id })),
+            )
+        }
+        IdleSleepError::Database(_)
+        | IdleSleepError::Pool(_)
+        | IdleSleepError::Write(_)
+        | IdleSleepError::Schedule(_) => HandlerError::Internal(underneath()),
     }
 }

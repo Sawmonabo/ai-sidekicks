@@ -1,6 +1,7 @@
 //! The continue of an interrupted run: its place at the gate again, its opening taken under the
-//! session's lock, and what a continue that failed leaves for the run's messages. A review or a
-//! plan message is never a continue's opening: one left waiting for the run with no message beside
+//! session's lock, and what a continue that failed leaves for the run's messages. A compaction
+//! first among the run's waiting items runs before the continue. A review, a plan message or a
+//! compaction is never a continue's opening: one left waiting for the run with no message beside
 //! it goes on to a next run of its own.
 
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use sidekicks_session::run::start_request::RunContinueRequest;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
+use super::opening::DriverOpening;
 use super::{Placed, QueueAdmission, is_invalid_transition, is_waiting, log_failure};
 use crate::delivery::run_end::FAILED_DELIVERY_REASON;
 use crate::error::QueueError;
@@ -53,6 +55,10 @@ impl QueueAdmission {
             .provider_sessions
             .read_execution_posture(session_id, provider_account_id.clone())
             .await?;
+        // A compaction first among the waiting items, `Send now`'s among them, runs before the
+        // continue; one still refused at the timeout ends timed out, and the messages behind it
+        // continue the run.
+        self.run_first_compactions(session_id, run_id).await?;
         // Taken under the lock, so a removal either lands first or finds the opening taken.
         let (opening, own_run_id) = {
             let hold = self.hold_session_for_opening(session_id).await;
@@ -90,6 +96,10 @@ impl QueueAdmission {
             }
             return Ok(());
         };
+        let message = opening
+            .body
+            .as_message()
+            .expect("a continue opens only on a message");
         let continued = self
             .deps
             .engine
@@ -98,18 +108,12 @@ impl QueueAdmission {
                     session_id,
                     run_id,
                     &driver,
-                    &opening,
+                    DriverOpening::of_message(opening.id, message),
                     execution_posture,
                     true,
                 ),
                 // None for a message of files alone, whose row already recorded what it carries.
-                opening_words: read_message_words(
-                    &opening
-                        .body
-                        .as_message()
-                        .expect("a continue opens only on a message")
-                        .content,
-                ),
+                opening_words: read_message_words(&message.content),
             })
             .await;
         if let Err(continue_error) = continued {
