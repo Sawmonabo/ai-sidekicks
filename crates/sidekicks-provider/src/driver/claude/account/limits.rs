@@ -24,7 +24,6 @@ use crate::driver::claude::rate_limit_windows::{SESSION_WINDOW_MINUTES, WEEKLY_W
 use crate::driver::claude::session::errors::ClaudeSessionError;
 use crate::driver::claude::session::transport::channel::ClaudeProcessChannel;
 use crate::driver::claude::session::transport::control::ClaudeControlRequest;
-use crate::driver::claude::spawn::environment::{ClaudeAccountFolders, ClaudeProcessHome};
 use crate::driver::claude::spawn::launch::control_only::{
     ClaudeShortProcess, compose_claude_control_only_arguments,
 };
@@ -76,16 +75,9 @@ async fn observe_claude_limits(
         &legs.sources.0.data_folder,
         &CLAUDE_LIMITS_READ_FOLDER,
         async |folder| {
-            let folders = ClaudeAccountFolders::from(&folders);
             let executable = legs
                 .sources
-                .resolve_build_on(
-                    ClaudeProcessHome::AccountStore {
-                        folder,
-                        credential_store_folder: &folders.credential_store_folder,
-                    },
-                    &[],
-                )
+                .resolve_build_on_account_store(folder, &folders)
                 .await?;
             let debug_file = folder.join(DEBUG_FILE_NAME);
             let mut arguments = compose_claude_control_only_arguments(None);

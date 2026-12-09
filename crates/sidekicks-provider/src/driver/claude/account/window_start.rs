@@ -23,7 +23,6 @@ use crate::driver::claude::rate_limit_windows::{
 };
 use crate::driver::claude::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::driver::claude::spawn::arguments::CLAUDE_NO_MCP_SERVERS;
-use crate::driver::claude::spawn::environment::{ClaudeAccountFolders, ClaudeProcessHome};
 use crate::driver::claude::spawn::launch::ClaudeLaunchError;
 use crate::driver::claude::spawn::launch::control_only::{
     ClaudeShortProcess, ClaudeShortProcessArrival,
@@ -193,16 +192,9 @@ async fn run_claude_smallest_turn(
         &legs.sources.0.data_folder,
         &CLAUDE_WINDOW_TURN_FOLDER,
         async |folder| {
-            let folders = ClaudeAccountFolders::from(folders);
             let executable = legs
                 .sources
-                .resolve_build_on(
-                    ClaudeProcessHome::AccountStore {
-                        folder,
-                        credential_store_folder: &folders.credential_store_folder,
-                    },
-                    &[],
-                )
+                .resolve_build_on_account_store(folder, folders)
                 .await?;
             let working_folder = legs.launcher.control_only_folder().await?;
             let mut arguments: Vec<String> = CLAUDE_WINDOW_TURN_ARGUMENTS

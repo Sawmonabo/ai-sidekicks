@@ -2,6 +2,7 @@
 //! on the folders the caller names, and where its memory import reads and lands.
 
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, OnceLock, Weak};
 
 use futures::FutureExt;
@@ -19,7 +20,8 @@ use crate::account::registry::ProviderAccountRegistry;
 use crate::driver::claude::rate_limit_windows::ClaudeUsageProbeModels;
 use crate::driver::claude::session::establishment::ClaudeSessionEstablishment;
 use crate::driver::claude::spawn::environment::{
-    ClaudeProcessEnvironmentRequest, ClaudeProcessHome, compose_claude_process_environment,
+    ClaudeAccountFolders, ClaudeProcessEnvironmentRequest, ClaudeProcessHome,
+    compose_claude_process_environment,
 };
 use crate::driver::claude::spawn::launch::ClaudeProcessLauncher;
 use crate::driver::claude::spawn::launch::installed_build::resolve_claude_build;
@@ -219,6 +221,24 @@ impl ClaudeAccountProcessSources {
     ) -> Result<ResolvedProviderExecutable, DriverError> {
         let environment = self.compose_environment_on(home, deny_env_vars)?;
         resolve_claude_build(&self.0.command_search, &self.0.home_folder, environment).await
+    }
+
+    // The build a process names in `folder`, a read's own folder over the credential store of
+    // `folders`, with no variable removed. Fails as `resolve_build_on` does.
+    async fn resolve_build_on_account_store(
+        &self,
+        folder: &Path,
+        folders: &ProviderAccountFolders,
+    ) -> Result<ResolvedProviderExecutable, DriverError> {
+        let claude_folders = ClaudeAccountFolders::from(folders);
+        self.resolve_build_on(
+            ClaudeProcessHome::AccountStore {
+                folder,
+                credential_store_folder: &claude_folders.credential_store_folder,
+            },
+            &[],
+        )
+        .await
     }
 
     // The environment a process on `home` starts with over the base environment, with no

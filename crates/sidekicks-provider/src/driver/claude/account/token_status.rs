@@ -8,7 +8,6 @@ use sidekicks_contracts::provider::account::record::{ProviderAccountId, Provider
 use crate::account::read_folder::run_in_read_folder;
 use crate::driver::ProviderAccountFolders;
 use crate::driver::claude::account::ClaudeAccountLegs;
-use crate::driver::claude::spawn::environment::{ClaudeAccountFolders, ClaudeProcessHome};
 use crate::driver::claude::spawn::launch::control_only::probe_claude_sign_in;
 use crate::driver::contract::error::DriverError;
 
@@ -29,16 +28,9 @@ pub(super) async fn read_claude_token_status(
         &legs.sources.0.data_folder,
         &CLAUDE_TOKEN_STATUS_FOLDER,
         async |folder| {
-            let folders = ClaudeAccountFolders::from(folders);
             let executable = legs
                 .sources
-                .resolve_build_on(
-                    ClaudeProcessHome::AccountStore {
-                        folder,
-                        credential_store_folder: &folders.credential_store_folder,
-                    },
-                    &[],
-                )
+                .resolve_build_on_account_store(folder, folders)
                 .await?;
             let sources = probe_claude_sign_in(
                 &legs.launcher,
