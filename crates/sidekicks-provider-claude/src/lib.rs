@@ -736,7 +736,7 @@ impl ProviderDriver for ClaudeDriver {
         params: SubscribeProviderCommandsParams,
         listener: ProviderCommandsListener,
     ) -> ProviderCommandsSubscription {
-        self.subscribe_provider_commands(&params, listener)
+        self.subscribe_provider_commands(params, listener)
     }
 
     fn shutdown(

@@ -18,14 +18,12 @@ use sidekicks_provider::driver::contract::params_and_results::{
 use sidekicks_provider::driver::contract::plan_verdict::{
     AnswerPlanParams, PlanVerdictAnswer, answer_plan_holding_no_request,
 };
-use sidekicks_provider::driver::ports::resolve_run_folder;
 use sidekicks_provider::driver::session_control::{DriverGoalResult, SubagentDefinition};
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_std::mutex_lock::lock;
 
 use super::ClaudeDriver;
 use crate::compaction::compact_claude_context;
-use crate::handshake_register::compose_resting_command_entries;
 use crate::session::ultracode::{apply_claude_ultracode, requested_claude_ultracode};
 
 impl ClaudeDriver {
@@ -181,29 +179,10 @@ impl ClaudeDriver {
                 handshakes.enumerate_provider_commands(session_id, binding, run_id, &live)?;
             return Ok((group, live.initialize.agents.clone()));
         }
-        let provider_account_id = binding.provider_account_id.clone();
-        let run_folder = resolve_run_folder(&self.sources.ports.spawn_contexts, session_id).await?;
-        let environment = self
-            .sources
-            .account_environment(&provider_account_id)
-            .await?;
-        let helpers = offered.to_vec();
-        let listing = handshakes
-            .join_resting_listing_read(session_id, provider_account_id.clone(), offered, || {
-                self.starts.read_session_listing(
-                    environment,
-                    run_folder,
-                    provider_account_id,
-                    helpers,
-                )
-            })
-            .await?;
-        let group = ProviderCommandBindingGroup {
-            run_id,
-            entries: compose_resting_command_entries(session_id, &binding, &listing.commands),
-            binding,
-        };
-        Ok((group, listing.agents))
+        parts
+            .resting_listings
+            .read(session_id, binding, run_id, offered)
+            .await
     }
 
     /// Sends `/goal` with `goal_text`, or its clear with none: as the session's own run, which

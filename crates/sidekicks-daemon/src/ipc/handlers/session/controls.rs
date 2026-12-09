@@ -2,8 +2,8 @@
 //! and `session.mode.update` move the level and the Build or Plan mode, `session.sideQuestion.ask`
 //! asks on a throwaway copy of the conversation, `session.context.compact` compacts the
 //! conversation, at once or held on the lead's queue until no turn runs, `session.codeReview.start`
-//! queues the provider's own review, and `session.providerCommand.subscribe` follows the live `/`
-//! list. Each refuses a session the daemon does not hold, then one whose provider no driver
+//! queues the provider's own review, and `session.providerCommand.subscribe` follows the `/` list,
+//! idle or busy. Each refuses a session the daemon does not hold, then one whose provider no driver
 //! answers, before anything changes or opens.
 
 use std::sync::Arc;
@@ -39,9 +39,10 @@ use sidekicks_provider::driver::session_control::{
 use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_queue::provider_session::controls::SideQuestionSource;
 use sidekicks_queue::service::RunQueue;
+use sidekicks_session::driver_resolution::read_session_driver;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
 
-use crate::ipc::handlers::driver::DriverMethodSources;
+use crate::ipc::handlers::driver::{DriverMethodReadError, DriverMethodSources};
 
 /// What the session controls read and act through.
 pub(crate) struct SessionControlMethods {
@@ -179,19 +180,29 @@ async fn ask_side_question(
     })
 }
 
-// Follows the session's live `/` list, gated on the provider's command list before the driver
-// follows anything, so a refusal leaves nothing open.
+// Follows the session's `/` list, gated on the provider's command list before the driver follows
+// anything, so a refusal leaves nothing open. The driver gets the account the session is bound
+// to, which a session with no live process has its list read on.
 async fn follow_provider_commands(
     sources: &DriverMethodSources,
     session_id: SessionId,
 ) -> Result<Box<dyn Feed<Emission = SessionProviderCommandList>>, HandlerError> {
-    let (provider, driver) = sources.resolve_driver(session_id).await?;
+    let (provider, provider_account_id, driver) = read_session_driver::<DriverMethodReadError>(
+        &sources.pool,
+        &sources.providers,
+        sources.read_damaged_from_sequence.as_ref(),
+        session_id,
+    )
+    .await?;
     sources
         .providers
         .check_capability(&provider, DriverCapabilityFlag::ProviderCommands)?;
     let feed = LatestValueFeed::open(|outlet| async move {
         let subscription = driver.subscribe_provider_commands(
-            SubscribeProviderCommandsParams { session_id },
+            SubscribeProviderCommandsParams {
+                session_id,
+                provider_account_id,
+            },
             Arc::new(move |list: ProviderCommandListResponse| {
                 outlet.send(session_command_list(session_id, list));
             }),

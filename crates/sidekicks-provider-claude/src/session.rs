@@ -5,8 +5,8 @@
 //! daemon answers itself, its name, the figures read once per build, the settings Claude Code
 //! ignores, the hooks its process lists, what its processes showed the inspector, the purge of its
 //! conversations, its Ultracode switch, its MCP servers' readings, the reading of its `Auto memory`
-//! switch, the read of its account's connectors and organization servers, and the errors a session
-//! raises.
+//! switch, the read of its account's connectors and organization servers, the read of its commands
+//! and agents at rest, and the errors a session raises.
 
 pub(super) mod account_servers;
 pub(super) mod answered_commands;
@@ -36,6 +36,7 @@ pub(super) mod process;
 pub(super) mod purge;
 pub(super) mod reply_reserve;
 pub(super) mod restart;
+pub(super) mod resting_listing;
 pub(super) mod rules;
 #[cfg(test)]
 pub(super) mod scripted;

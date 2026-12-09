@@ -1,8 +1,8 @@
 //! The controls on a live Claude Code session as a whole, each answered on Claude Code's own
 //! means: Build or Plan, the commands the daemon answers itself (the output style and the advisor
 //! for this one session), a side question in a one-turn process that keeps nothing, locked down
-//! when another session asks it, Claude Code's own review as the session's own run, and the live
-//! command list.
+//! when another session asks it, Claude Code's own review as the session's own run, and the follow
+//! of the command list, idle or busy.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -30,11 +30,9 @@ use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::callback_tools::spawn_binding::CallbackToolSpawnBinding;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::ProviderCommandsSubscription;
 use sidekicks_provider::driver::error_causes::side_question_refusal;
 use sidekicks_provider::driver::session_control::{
-    ProviderCommandsListener, SessionCommandAnswer, SideQuestionPurpose,
-    UpdatePermissionLevelParams, UpdateSessionModeParams,
+    SessionCommandAnswer, SideQuestionPurpose, UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_provider::port::in_process_tool_servers::InProcessToolServers;
@@ -62,6 +60,7 @@ use crate::session::errors::ClaudeSessionError;
 use crate::session::idle_sleep::ClaudeSideQuestionHold;
 use crate::session::permission_level::{claude_permission_mode_for, move_claude_permission_level};
 use crate::session::permissions::read_claude_session_rules;
+use crate::session::resting_listing::ClaudeRestingListingReads;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::{
     ClaudeControlRequest, ClaudeFlagSettings, ClaudePermissionMode, ClaudeSettingsReply,
@@ -76,6 +75,7 @@ use crate::spawn::launch::one_turn::{
 };
 use crate::spawn::settings::{ClaudePreApprovals, ClaudeSessionAdvisor};
 
+mod command_list;
 mod review;
 mod staged_review;
 
@@ -94,12 +94,11 @@ struct ClaudeReviewProgress {
 // What the controls follow per session.
 #[derive(Default)]
 struct ClaudeControlTables {
-    followers: HashMap<SessionId, HashMap<u64, ProviderCommandsListener>>,
-    next_follower: u64,
+    followers: command_list::ClaudeCommandFollowers,
     reviews: HashMap<SessionId, ClaudeReviewProgress>,
 }
 
-/// Build or Plan, style, advisor, side questions, reviews and the live command list.
+/// Build or Plan, style, advisor, side questions, reviews and the follow of the command list.
 pub(crate) struct ClaudeSessionControls {
     run_start: ClaudeRunStart,
     starts: Arc<dyn ClaudeProcessStarts>,
@@ -107,6 +106,8 @@ pub(crate) struct ClaudeSessionControls {
     session_rules: Arc<PortRegistration<Arc<dyn SessionRulePort>>>,
     in_process_tool_servers: Arc<PortRegistration<Arc<dyn InProcessToolServers>>>,
     read_commands: ClaudeCommandListReader,
+    // Reads the command list of a session with no live list, the one process it starts shared.
+    resting_listings: ClaudeRestingListingReads,
     command_channels: Arc<ClaudeCommandChannels>,
     one_turn_pricing: Arc<ClaudeOneTurnPricing>,
     // The helper limit a copy's helpers count under with its session's.
@@ -176,7 +177,7 @@ impl ClaudeSessionControls {
     /// processes through `starts`, a staged review's on a channel of `command_channels`, whose
     /// spend `one_turn_pricing` records and prices on `recorded_turns`, the tasks `helper_count`
     /// answers on, and whose helpers count through `helper_count`, and read its command list
-    /// through `read_commands`.
+    /// through `read_commands`, else at rest through `resting_listings`.
     #[expect(
         clippy::too_many_arguments,
         reason = "the controls take each port and service their session's controls reach"
@@ -188,6 +189,7 @@ impl ClaudeSessionControls {
         session_rules: Arc<PortRegistration<Arc<dyn SessionRulePort>>>,
         in_process_tool_servers: Arc<PortRegistration<Arc<dyn InProcessToolServers>>>,
         read_commands: ClaudeCommandListReader,
+        resting_listings: ClaudeRestingListingReads,
         command_channels: Arc<ClaudeCommandChannels>,
         one_turn_pricing: ClaudeOneTurnPricing,
         helper_count: ClaudeSessionHelperCount,
@@ -200,6 +202,7 @@ impl ClaudeSessionControls {
             session_rules,
             in_process_tool_servers,
             read_commands,
+            resting_listings,
             command_channels,
             one_turn_pricing: Arc::new(one_turn_pricing),
             helper_count,
@@ -412,58 +415,12 @@ impl ClaudeSessionControls {
         Ok(answer)
     }
 
-    /// Follows the session's live command list: the listener gets the current list now and each
-    /// new one the session's process declares, until the subscription drops.
-    pub(crate) fn subscribe_provider_commands(
-        &self,
-        session_id: SessionId,
-        listener: ProviderCommandsListener,
-    ) -> ProviderCommandsSubscription {
-        let first = Arc::clone(&listener);
-        let follower = {
-            let mut tables = self.lock();
-            let follower = tables.next_follower;
-            tables.next_follower += 1;
-            tables
-                .followers
-                .entry(session_id)
-                .or_default()
-                .insert(follower, listener);
-            follower
-        };
-        if let Some(current) = (self.read_commands)(session_id) {
-            first(current);
-        }
-        let tables = Arc::clone(&self.tables);
-        ProviderCommandsSubscription::new(move || {
-            let mut tables = lock(&tables);
-            if let Some(followers) = tables.followers.get_mut(&session_id) {
-                followers.remove(&follower);
-                if followers.is_empty() {
-                    tables.followers.remove(&session_id);
-                }
-            }
-        })
-    }
-
     /// Reads one frame of the session's own thread on its task: a new `system/init` or a whole
     /// `/` list sent again gives the followers the new list, and a `result` finishes a review
     /// running as the session's turn.
     pub(crate) async fn observe_lead_frame(&self, session_id: SessionId, frame_kind: &str) {
         if matches!(frame_kind, "system/init" | "system/commands_changed") {
-            let listeners: Vec<_> = self
-                .lock()
-                .followers
-                .get(&session_id)
-                .map_or_default(|followers| followers.values().cloned().collect());
-            // Read only for a session someone follows, since each read checks every entry again.
-            if !listeners.is_empty()
-                && let Some(current) = (self.read_commands)(session_id)
-            {
-                for listener in &listeners {
-                    listener(current.clone());
-                }
-            }
+            self.send_live_list(session_id);
             return;
         }
         if is_claude_result_frame_kind(frame_kind) {
@@ -484,7 +441,7 @@ impl ClaudeSessionControls {
         } else {
             self.lock().reviews.remove(&session_id);
         }
-        self.lock().followers.remove(&session_id);
+        self.lock().followers.forget_session(session_id);
     }
 
     // A review running as the session's turn ended: finished now if its start notice went, else

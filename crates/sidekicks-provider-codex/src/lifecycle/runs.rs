@@ -91,13 +91,12 @@ impl CodexDriver {
         service
             .ensure_started(service.dependencies().startup_timeout)
             .await?;
-        Ok(CodexCommandSource {
+        Ok(CodexCommandSource::at_rest(
             session_id,
             service,
             provider_account_id,
-            working_directory: run_folder.to_string_lossy().into_owned(),
-            run_id: None,
-        })
+            &run_folder,
+        ))
     }
 
     /// The skills `picks` names as Codex lists them for the session, each by its name and the

@@ -55,7 +55,7 @@ pub struct ProviderReportedLevel {
     pub session_mode: SessionMode,
 }
 
-/// A follow of a session's live command list, ended when this drops.
+/// A follow of a session's command list, ended when this drops.
 #[must_use = "the command list is followed only while the subscription lives"]
 pub struct ProviderCommandsSubscription {
     /// Ends the follow; taken once, on drop.

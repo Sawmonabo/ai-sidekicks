@@ -4,9 +4,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use sidekicks_contracts::provider::driver::commands::{
-    ProviderCommandBinding, ProviderCommandListResponse,
-};
+use sidekicks_contracts::provider::driver::commands::ProviderCommandListResponse;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_platforms::{PathRules, sign_in_move};
@@ -75,6 +73,7 @@ use crate::session::permission_level::ClaudeCommandSandboxCheck;
 use crate::session::permission_level::check_claude_command_sandbox;
 use crate::session::restart::ClaudeSessionRestarts;
 use crate::session::restart::ended_process::{ClaudeEndedConversation, ended_conversation_of};
+use crate::session::resting_listing::ClaudeRestingListingReads;
 use crate::session::slots::ClaudeSessionSlots;
 use crate::spawn::launch::ClaudeProcessLauncher;
 use crate::spawn::launch::installed_build::{ClaudeInstalledBuild, ClaudeProcessStarts};
@@ -138,6 +137,8 @@ pub(crate) struct ClaudeSessionParts {
     cuts: Arc<ClaudeConversationCuts>,
     /// Build or Plan, side questions, reviews and the other controls on a whole session.
     pub(crate) session_controls: Arc<ClaudeSessionControls>,
+    /// Reads a resting session's commands and agents.
+    pub(crate) resting_listings: ClaudeRestingListingReads,
     goals: Arc<ClaudeGoalCommands>,
     reviewer: Arc<ClaudeReviewerCapture>,
 }
@@ -363,6 +364,11 @@ impl ClaudeDriver {
         let routes = Arc::new(ClaudeRunRoutes::default());
         let streams = Arc::new(ClaudeSessionStreams::default());
         let handshakes = Arc::new(ClaudeHandshakeRegister::default());
+        let resting_listings = ClaudeRestingListingReads {
+            handshakes: Arc::clone(&handshakes),
+            sources: Arc::clone(&self.sources),
+            starts: Arc::clone(&self.starts),
+        };
         let prompts = Arc::new(Mutex::new(ClaudeSentPrompts::default()));
         let pauses = Arc::new(Mutex::new(ClaudeRunPauses::default()));
         let helpers = Arc::new(Mutex::new(ClaudeHelperLimit::default()));
@@ -492,6 +498,7 @@ impl ClaudeDriver {
                 Arc::clone(&ports.session_rules),
                 Arc::clone(&ports.in_process_tool_servers),
                 compose_command_list_reader(slots.clone(), Arc::clone(&handshakes), &routes),
+                resting_listings.clone(),
                 Arc::clone(&self.sources.command_channels),
                 ClaudeOneTurnPricing {
                     usage: Arc::clone(&ports.usage),
@@ -598,6 +605,7 @@ impl ClaudeDriver {
             interventions,
             cuts,
             session_controls,
+            resting_listings,
             goals,
             reviewer,
         })
@@ -611,8 +619,10 @@ impl ClaudeSessionParts {
     }
 }
 
-// Reads a session's command list as its live process declared it, stamped with the account it was
-// admitted on and its lead run; `None` with no live process.
+// Reads a session's command list as its live process last declared it, the `initialize` list held
+// at bring-up until each `system/init` and `commands_changed` replaces it, stamped with the account
+// it was admitted on and its lead run; `None` with no live process and in the moment before its
+// declaration is held, so its list is read at rest.
 fn compose_command_list_reader(
     slots: ClaudeSessionSlots,
     handshakes: Arc<ClaudeHandshakeRegister>,
@@ -621,14 +631,8 @@ fn compose_command_list_reader(
     let routes = Arc::clone(routes);
     Box::new(move |session_id: SessionId| {
         let live = slots.live_session(session_id)?;
-        let binding = ProviderCommandBinding {
-            provider_name: DESCRIPTOR.provider_id(),
-            provider_account_id: live.admitted_provider_account_id(),
-        };
         let run_id = routes.lead_run_on(session_id).map(|lead| lead.run_id);
-        let group = handshakes
-            .enumerate_provider_commands(session_id, binding, run_id, &live)
-            .ok()?;
+        let group = handshakes.declared_command_group(session_id, run_id, &live)?;
         Some(ProviderCommandListResponse {
             bindings: BoundedVec::new(vec![group]).expect("one group is within the bounds"),
         })

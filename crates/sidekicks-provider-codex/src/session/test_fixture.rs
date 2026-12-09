@@ -376,9 +376,17 @@ impl TestCodexSession {
         folder: &Path,
         services: Arc<CodexServiceRegistry>,
     ) -> CodexSessionEstablishment {
+        let spawn_contexts = one_folder::one_folder_spawn_contexts(folder.join("work"));
+        let provider_commands = CodexProviderCommandCache::new(
+            Arc::new(PortRegistration::new("server prompts")),
+            Arc::new(|_session_id| None),
+            Arc::clone(&services),
+            Arc::clone(&spawn_contexts),
+            Arc::new(PortRegistration::new("provider accounts")),
+        );
         CodexSessionEstablishment::new(CodexSessionEstablishmentDependencies {
             services,
-            spawn_contexts: one_folder::one_folder_spawn_contexts(folder.join("work")),
+            spawn_contexts,
             execution_postures: Arc::new(ExecutionPostureService::new(
                 folder,
                 folder.join("session-token"),
@@ -391,10 +399,7 @@ impl TestCodexSession {
             hook_tools: Arc::new(CodexHookTools::new(Vec::new())),
             delivery: Arc::clone(&self.task.calls.forks.delivery),
             run_routes: Arc::clone(&self.task.run_routes),
-            provider_commands: CodexProviderCommandCache::new(
-                Arc::new(PortRegistration::new("server prompts")),
-                Arc::new(|_session_id| None),
-            ),
+            provider_commands,
             processes: Arc::clone(&self.processes),
             reviewer_denials: Arc::new(PortRegistration::new("reviewer denial")),
             command_channel_root: folder.join("command-channels"),

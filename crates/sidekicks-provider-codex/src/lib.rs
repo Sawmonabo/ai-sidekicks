@@ -734,7 +734,7 @@ impl ProviderDriver for CodexDriver {
         listener: ProviderCommandsListener,
     ) -> ProviderCommandsSubscription {
         self.provider_commands
-            .subscribe(params.session_id, listener)
+            .subscribe(params.session_id, params.provider_account_id, listener)
     }
 
     fn shutdown(

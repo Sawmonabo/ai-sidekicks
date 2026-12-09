@@ -3,9 +3,9 @@
 //! resume, close and naming, the helper policy and tool servers it opens with, the level and mode a
 //! new session starts at, the live permission-level and mode moves, a revoked rule's removal, the
 //! session's goal, the commands the daemon answers itself, the side question and the review, the
-//! hand-over brief's summary, the live command list, the move onto a fork or a new provider build,
-//! and the purge of the provider's own copy of its conversations; the sign-in probe's answer is in
-//! [`auth_probe`].
+//! hand-over brief's summary, the followed command list, the move onto a fork or a new provider
+//! build, and the purge of the provider's own copy of its conversations; the sign-in probe's answer
+//! is in [`auth_probe`].
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -557,11 +557,15 @@ pub enum SessionCommandAnswer {
     },
 }
 
-/// Params of `subscribe_provider_commands`: the session whose live command list is followed.
+/// Params of `subscribe_provider_commands`: the session whose command list is followed, and the
+/// account a read at rest reads it on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubscribeProviderCommandsParams {
     /// The session.
     pub session_id: SessionId,
+    /// The account the session is bound to; `None` where it follows the provider's current
+    /// account, which a driver resolves only for a read at rest.
+    pub provider_account_id: Option<ProviderAccountId>,
 }
 
 /// Receives each new command list a session's provider and its tool servers offer.

@@ -37,7 +37,6 @@ use crate::session::state::{ClaudeHeldHandshake, LiveClaudeSession};
 use crate::session::transport::declarations::{
     ClaudeFastModeDeclaration, ClaudeHandshakeDeclaration,
 };
-use crate::spawn::launch::ClaudeLaunchError;
 use crate::spawn::launch::initialize_reply::ClaudeListedCommand;
 use crate::spawn::launch::session_listing::ClaudeSessionListing;
 
@@ -47,9 +46,9 @@ const TERMINAL_COMMAND_SCOPE: &str = "terminal";
 // The end of the name Claude Code lists a tool server's prompt under, as `server:prompt (MCP)`.
 const CLAUDE_PROMPT_NAME_SUFFIX: &str = " (MCP)";
 
-// One resting listing read as it starts, before it is shared.
-type ClaudeRestingListingStart =
-    BoxFuture<'static, Result<ClaudeSessionListing, ClaudeLaunchError>>;
+// One resting listing read as it starts, before it is shared: the folder and environment it
+// reads, then the process.
+type ClaudeRestingListingStart = BoxFuture<'static, Result<ClaudeSessionListing, DriverError>>;
 
 // One read of a resting session's listing, which every concurrent read of the session offering the
 // same helpers awaits; its failure, answered as a start's, is shared, so it is held behind an
@@ -300,8 +299,7 @@ impl ClaudeHandshakeRegister {
     /// The listing read of resting `session_id` on `provider_account_id`'s account offering
     /// `offered` in flight, else the one `start` begins. The read runs to its end whoever still
     /// waits on it, so a dropped caller leaves no process behind, and it is forgotten as it
-    /// settles, so the next read starts afresh. Fails, for every waiter, as a session's start
-    /// fails for the same failure.
+    /// settles, so the next read starts afresh. Fails, for every waiter, as `start` fails.
     pub(crate) fn join_resting_listing_read(
         &self,
         session_id: SessionId,
@@ -331,7 +329,7 @@ impl ClaudeHandshakeRegister {
                             reads.remove(&key);
                         }
                     }
-                    listing.map_err(|error| Arc::new(DriverError::from(error)))
+                    listing.map_err(Arc::new)
                 })
                 .boxed()
                 .shared();
@@ -347,9 +345,9 @@ impl ClaudeHandshakeRegister {
 
     /// The command and skill entries one live session declared, all of them, stamped with
     /// `binding`'s provider and the account the session was admitted against, in one group with
-    /// `run_id`; before the handshake, which rides a turn the person may not have made, it answers
-    /// no entries. Fails with `Unavailable` (`ProviderAccountAmbiguous`) when `binding` names
-    /// another account than the admitted one.
+    /// `run_id`, as `declared_command_group` reads them; in the moment before the process's
+    /// declaration is held it answers no entries. Fails with `Unavailable`
+    /// (`ProviderAccountAmbiguous`) when `binding` names another account than the admitted one.
     pub(crate) fn enumerate_provider_commands(
         &self,
         session_id: SessionId,
@@ -366,12 +364,30 @@ impl ClaudeHandshakeRegister {
             provider_name: binding.provider_name,
             provider_account_id,
         };
-        let entries = self
-            .held_handshake_for(session_id, &live.provider_session_id)
-            .map_or_default(|held| {
-                compose_provider_command_entries(session_id, &held.declaration, &binding)
-            });
-        Ok(ProviderCommandBindingGroup {
+        let declared = self.declared_command_group(session_id, run_id, live);
+        Ok(declared.unwrap_or(ProviderCommandBindingGroup {
+            run_id,
+            binding,
+            entries: Vec::new(),
+        }))
+    }
+
+    /// The command and skill entries `live`'s process last declared, its `initialize` list until
+    /// a `system/init` or `commands_changed` replaces it, stamped with the account the session was
+    /// admitted against, in one group with `run_id`; `None` before a declaration is held.
+    pub(crate) fn declared_command_group(
+        &self,
+        session_id: SessionId,
+        run_id: Option<RunId>,
+        live: &LiveClaudeSession,
+    ) -> Option<ProviderCommandBindingGroup> {
+        let held = self.held_handshake_for(session_id, &live.provider_session_id)?;
+        let binding = ProviderCommandBinding {
+            provider_name: DESCRIPTOR.provider_id(),
+            provider_account_id: live.admitted_provider_account_id(),
+        };
+        let entries = compose_provider_command_entries(session_id, &held.declaration, &binding);
+        Some(ProviderCommandBindingGroup {
             run_id,
             binding,
             entries,

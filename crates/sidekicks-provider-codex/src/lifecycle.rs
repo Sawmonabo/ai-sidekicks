@@ -337,6 +337,9 @@ impl CodexDriver {
             Arc::new(move |session_id: SessionId| -> Option<CodexCommandSource> {
                 source_views.command_source(session_id)
             }),
+            Arc::clone(&registry),
+            Arc::clone(&services.ports.spawn_contexts),
+            Arc::clone(&services.ports.provider_accounts),
         );
         let stopped_helpers = Arc::new(CodexStoppedHelpers::new(tasks.clone()));
         let hook_tools = Arc::new(CodexHookTools::new(compose_hook_answerers(

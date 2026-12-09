@@ -733,8 +733,9 @@ pub trait ProviderDriver: Send + Sync {
         params: ExportHandoverBriefParams,
     ) -> BoxFuture<'_, Result<DriverHandoverBriefResult, DriverError>>;
 
-    /// Follows the session's live command list (gated on `providerCommands`): `listener` gets the
-    /// current list and each change until the returned subscription drops.
+    /// Follows the session's command list (gated on `providerCommands`): `listener` gets the
+    /// current list and each change until the returned subscription drops, the first list of a
+    /// session with no live process from a read at rest once it answers.
     fn subscribe_provider_commands(
         &self,
         params: SubscribeProviderCommandsParams,

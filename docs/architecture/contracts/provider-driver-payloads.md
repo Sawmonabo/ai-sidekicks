@@ -154,19 +154,19 @@ type RunOutputSpeedSettledListener = (
 //     is (api-payload-contracts.md §Authenticated Principal And Authorization Model, run control).
 //
 // WIRE ADDRESSING. Neither client-facing operation takes a `bindingId`, and the daemon reaches the
-// session's live provider process itself. This is not stylistic: no client-facing read publishes a
-// `bindingId` anywhere, so a binding-addressed wire request would be unconstructible from every
-// response a client can obtain, and a client that somehow held one would be holding a
-// daemon-internal lifecycle identifier whose liveness it cannot check.
+// session's provider itself. This is not stylistic: no client-facing read publishes a `bindingId`
+// anywhere, so a binding-addressed wire request would be unconstructible from every response a
+// client can obtain, and a client that somehow held one would be holding a daemon-internal
+// lifecycle identifier whose liveness it cannot check.
 //
 // Both take the SESSION, the identifier their own consumers already use:
 //   * `session.context.compact` compacts the session's conversation, whether a run is live or the
 //     session is at rest, so it names no run.
-//   * `session.providerCommand.subscribe`: the `/` list is bound to the session's live provider
-//     process, so the daemon follows that process and a new process brings a new list; the client
-//     never names an agent, a run or a binding to get it. Every entry still carries the
-//     `(providerName, providerAccountId)` it was read under ([Spec-004 §The provider command and
-//     skill
+//   * `session.providerCommand.subscribe`: the `/` list is the session's live provider process's,
+//     or while none runs the list read at rest on the session's account, so the daemon follows the
+//     session and a new process brings a new list; the client never names an agent, a run or a
+//     binding to get it. Every entry still carries the `(providerName, providerAccountId)` it was
+//     read under ([Spec-004 §The provider command and skill
 // surface](../../specs/004-provider-driver-contract-and-capabilities.md#the-provider-command-and-skill-surface)).
 //
 // `session.context.compact` (`RunQueue::compact_context`, crates/sidekicks-queue/src/service/
@@ -388,11 +388,12 @@ interface ProviderCommandListResponse {
 }
 
 // One emission of `session.providerCommand.subscribe` (running-command-payloads.md §Running-Command
-// Method Registry): the list of the session's live provider process, whole — on the first frame, on
-// each change the provider pushes (Claude Code's `commands_changed`, Codex's `skills/changed`), and
-// again for each new process — with each working tool server's prompts. It names no binding: the
-// daemon follows the session's live binding itself and never emits a list read under one the
-// session has left.
+// Method Registry): the list of the session's live provider process, or while none runs the list
+// read at rest, whole — on the first frame, on each change the provider pushes (Claude Code's
+// `commands_changed`, Codex's `skills/changed`), and again for each new process — with each working
+// tool server's prompts. It names no binding: the daemon follows the session's live binding itself
+// and never emits a live process's list read under one the session has left, and a list read at
+// rest is read on the session's account as the follow opened.
 interface SessionProviderCommandList {
   sessionId: SessionId;
   commands: ProviderCommandEntry[];

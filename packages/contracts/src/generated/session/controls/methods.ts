@@ -305,9 +305,10 @@ export interface SessionServerPrompt {
   description?: string;
 }
 /**
- * The live `/` list's provider half: the running process's slash commands, as its provider
- * publishes them, and each working server's prompts. It is sent whole on every change: a new
- * process, the provider's own list-changed push, a server coming up or going down.
+ * The `/` list's provider half: the live process's slash commands, or while none runs the list
+ * read at rest, as its provider publishes them, and each working server's prompts. It is sent
+ * whole on every change: a new process, the provider's own list-changed push, a server coming up
+ * or going down.
  */
 export interface SessionProviderCommandList {
   /**

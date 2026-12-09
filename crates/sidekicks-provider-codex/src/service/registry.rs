@@ -161,6 +161,13 @@ impl CodexServiceRegistry {
         }))
     }
 
+    /// The switching service while it serves, never made or started here; `None` while it does
+    /// not.
+    pub(crate) fn serving_switching_service(&self) -> Option<Arc<CodexService>> {
+        self.service_on(&switching_home(&self.dependencies.data_folder))
+            .filter(|service| service.is_serving())
+    }
+
     /// The service of the home that holds a conversation of `provider_account_id`'s, as `home`
     /// says: the switching service, or the account's own. Fails as that service's
     /// [`Self::switching_service`] or [`Self::service_for`] does.

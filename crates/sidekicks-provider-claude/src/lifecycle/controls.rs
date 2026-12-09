@@ -670,21 +670,29 @@ impl ClaudeDriver {
             .await?)
     }
 
-    /// Follows the session's live command list; while the session pieces cannot be composed no
-    /// session is live, so the failure is recorded and the follow, which gets nothing, ends.
+    /// Follows the session's command list, idle or busy: the live process's list, else the list
+    /// read at rest on the params' account, or the current one with none. While the session pieces
+    /// cannot be composed no session is live and no read can start, so the failure is recorded
+    /// and the follow, which gets nothing, ends.
     pub(crate) fn subscribe_provider_commands(
         &self,
-        params: &SubscribeProviderCommandsParams,
+        params: SubscribeProviderCommandsParams,
         listener: ProviderCommandsListener,
     ) -> ProviderCommandsSubscription {
+        let SubscribeProviderCommandsParams {
+            session_id,
+            provider_account_id,
+        } = params;
         match self.parts() {
-            Ok(parts) => parts
-                .session_controls
-                .subscribe_provider_commands(params.session_id, listener),
+            Ok(parts) => parts.session_controls.subscribe_provider_commands(
+                session_id,
+                provider_account_id,
+                listener,
+            ),
             Err(error) => {
                 record_unheard_claude_failure(
                     DriverDiagnosticKind::ProcessReportFailed,
-                    params.session_id,
+                    session_id,
                     "following the command list",
                     &error,
                 );
