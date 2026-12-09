@@ -23,6 +23,7 @@ use super::RemovedWorktreeStoreError;
 use super::put_back_copy;
 use super::restore::KeptCopyPutBackMarks;
 use super::test_fixture::KeptCopyFixture;
+use crate::git::process::test_repository::git_in_unless_refused;
 use crate::git::worktree::kept_copy::pins::KeptPin;
 use crate::git::worktree::kept_copy::{KEPT_TREE_ENTRY, RowWriteError};
 use crate::git::worktree::put_back::branch::BranchChoiceError;
@@ -245,11 +246,19 @@ async fn a_cleanup_removes_a_crash_left_record_with_its_refs_in_a_refs_payload()
         .await;
     fs::write(payload.join("refs/heads/main"), format!("{main}\n")).expect("main is written");
     fs::write(payload.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD is written");
-    for setting in [
+    // A git that keeps no refs in a payload refuses the setting, or the read in the repository
+    // after it, so the repository this case needs cannot exist there.
+    for arguments in [
         ["config", "core.repositoryformatversion", "1"],
         ["config", "extensions.refStorage", "files://../payload"],
+        ["rev-parse", "--verify", "HEAD"],
     ] {
-        fixture.git(&fixture.repository, &setting).await;
+        if let Err(refusal) =
+            git_in_unless_refused(&fixture.git, &fixture.repository, &arguments, "refstorage").await
+        {
+            eprintln!("this git keeps no refs in a payload · {refusal}");
+            return;
+        }
     }
     let tree = fixture.add_tree("fix", "fix").await;
     let removed_worktree_id = fixture.discard(&tree).await;

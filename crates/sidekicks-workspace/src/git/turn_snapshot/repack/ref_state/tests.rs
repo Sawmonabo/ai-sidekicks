@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime};
 use rstest::rstest;
 
 use super::read_ref_state;
-use crate::git::process::test_repository::{commit_empty, git_in};
+use crate::git::process::test_repository::{commit_empty, git_in, git_in_unless_refused};
 use crate::git::process::{read_git_common_folder, test_git_runner};
 use crate::git::turn_snapshot::repack::CaptureFolderPass;
 use crate::git::turn_snapshot::repack::object_folders::read_object_folder_state;
@@ -20,7 +20,8 @@ async fn a_pass_reads_unchanged_only_when_no_ref_of_any_worktree_moved(
     let git = test_git_runner();
     let root = tempfile::tempdir().expect("the temporary folder is made");
     let format = format!("--ref-format={ref_format}");
-    git_in(
+    // A git without this ref format refuses it by name, so no such repository exists under it.
+    if let Err(refusal) = git_in_unless_refused(
         &git,
         root.path(),
         &[
@@ -30,8 +31,13 @@ async fn a_pass_reads_unchanged_only_when_no_ref_of_any_worktree_moved(
             "--initial-branch=main",
             "repository",
         ],
+        ref_format,
     )
-    .await;
+    .await
+    {
+        eprintln!("this git keeps no refs as {ref_format} · {refusal}");
+        return;
+    }
     let repository = root.path().join("repository");
     git_in(&git, &repository, &["config", "user.name", "Test"]).await;
     git_in(

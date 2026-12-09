@@ -1,14 +1,38 @@
-//! Git in a test's scratch repository: running a call there and making a repository with one
-//! commit.
+//! Git in a test's scratch repository: running a call there, or one a git without the feature it
+//! needs refuses, and making a repository with one commit.
 
 use std::path::{Path, PathBuf};
 
-use super::{GitCall, GitRunner, in_folder};
+use super::{GitCall, GitError, GitOutput, GitRunner, in_folder};
+
+/// The words a git built without its file-watch daemon answers `fsmonitor--daemon start` with.
+pub const UNSUPPORTED_FILE_WATCH_REFUSAL: &str = "not supported on this platform";
 
 /// Runs git with `arguments` in `folder` and answers what it printed, trimmed. Panics when git
 /// fails.
 pub async fn git_in(git: &GitRunner, folder: &Path, arguments: &[&str]) -> String {
     run_trimmed(git, GitCall::read(in_folder(folder, arguments))).await
+}
+
+/// Runs git with `arguments` in `folder` and answers what it printed, trimmed, or, when git fails
+/// with `refusal` in its standard error, that standard error, trimmed: the installed git lacks
+/// the feature the call needs. Panics on any other failure.
+pub async fn git_in_unless_refused(
+    git: &GitRunner,
+    folder: &Path,
+    arguments: &[&str],
+    refusal: &str,
+) -> Result<String, String> {
+    let call = GitCall::read(in_folder(folder, arguments));
+    match git.run(None, call).await {
+        Err(GitError::Exited { stderr, .. }) if stderr.contains(refusal) => {
+            Err(stderr.trim().to_owned())
+        }
+        result => {
+            let output = result.expect("git runs in the test repository");
+            Ok(trimmed_stdout(&output))
+        }
+    }
 }
 
 /// Runs git with `arguments` in `folder`, writing `input` to it, and answers what it printed,
@@ -41,6 +65,10 @@ async fn run_trimmed(git: &GitRunner, call: GitCall) -> String {
         .run(None, call)
         .await
         .expect("git runs in the test repository");
+    trimmed_stdout(&output)
+}
+
+fn trimmed_stdout(output: &GitOutput) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 

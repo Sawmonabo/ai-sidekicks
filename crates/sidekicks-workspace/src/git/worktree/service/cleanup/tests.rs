@@ -29,9 +29,11 @@ use super::{RetiredWorktreeKeeper, WorktreeCleanupError, WorktreeCleanupFailure,
 use crate::event_emitter::WorkspaceEventEmitter;
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::process::environment::find_git_executable;
-use crate::git::process::test_repository::{git_in, make_test_repository};
+use crate::git::process::test_repository::{
+    UNSUPPORTED_FILE_WATCH_REFUSAL, git_in, git_in_unless_refused, make_test_repository,
+};
 use crate::git::process::{
-    GitCall, GitError, GitRunner, StartedFileWatch, in_folder, test_git_runner,
+    GitCall, GitRunner, StartedFileWatch, in_folder, test_git_runner,
     test_git_runner_with_environment,
 };
 use crate::git::worktree::event_emitter::WorktreeEventEmitter;
@@ -584,16 +586,16 @@ async fn the_cleanup_stops_a_running_file_watch_daemon_whatever_the_repository_s
         git: find_git_executable(&environment).expect("the tests run where git is"),
         folder: folder.clone(),
     };
-    // A git with no daemon on this platform (Linux before git 2.55) has no stop to prove.
-    if let Err(GitError::Exited { stderr, .. }) = fixture
-        .git
-        .run(
-            None,
-            GitCall::read(in_folder(&folder, &["fsmonitor--daemon", "start"])),
-        )
-        .await
-        && stderr.contains("not supported on this platform")
+    // A git built without the file-watch daemon starts none, so it has no stop to prove.
+    if let Err(refusal) = git_in_unless_refused(
+        &fixture.git,
+        &folder,
+        &["fsmonitor--daemon", "start"],
+        UNSUPPORTED_FILE_WATCH_REFUSAL,
+    )
+    .await
     {
+        eprintln!("this git has no file-watch daemon · {refusal}");
         return;
     }
     let status = || {

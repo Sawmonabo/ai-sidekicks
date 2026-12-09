@@ -24,6 +24,7 @@ use super::{
     WorktreeSessionSweep, WorktreeSweep, new_removed_worktree_id,
 };
 use crate::git::process::environment::find_git_executable;
+use crate::git::process::test_repository::{UNSUPPORTED_FILE_WATCH_REFUSAL, git_in_unless_refused};
 use crate::git::process::{
     GitRunner, StartedFileWatch, test_git_runner, test_git_runner_with_environment,
 };
@@ -317,15 +318,6 @@ async fn a_discard_stops_the_file_watch_in_the_tree_before_it_moves() {
         trace.to_str().expect("the scratch folder's path is text"),
     )]);
     let fixture = RemovalFixture::over(KeptCopyFixture::new().await, git);
-    if !fixture
-        .kept
-        .git
-        .has_built_in_file_watch(None)
-        .await
-        .expect("git reads whether it watches files")
-    {
-        return;
-    }
     let tree = fixture.kept.add_tree("watched", "watched").await;
     let folder = PathBuf::from(tree.fs_root.as_str());
     let environment: Vec<(String, String)> = std::env::vars().collect();
@@ -333,10 +325,18 @@ async fn a_discard_stops_the_file_watch_in_the_tree_before_it_moves() {
         git: find_git_executable(&environment).expect("the tests run where git is"),
         folder: folder.clone(),
     };
-    fixture
-        .kept
-        .git(&folder, &["fsmonitor--daemon", "start"])
-        .await;
+    // A git built without the file-watch daemon starts none, so it has no stop to prove.
+    if let Err(refusal) = git_in_unless_refused(
+        &fixture.kept.git,
+        &folder,
+        &["fsmonitor--daemon", "start"],
+        UNSUPPORTED_FILE_WATCH_REFUSAL,
+    )
+    .await
+    {
+        eprintln!("this git has no file-watch daemon · {refusal}");
+        return;
+    }
 
     let response = fixture
         .removal
