@@ -144,6 +144,17 @@ impl ClaudeHelperToolCalls {
             .retain(|task_id, _| listed.contains(task_id.as_str()));
     }
 
+    /// The helpers with a call open whose tool's name starts `tool_prefix`, one entry per call.
+    pub(crate) fn helpers_calling<'a>(
+        &'a self,
+        tool_prefix: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        self.open
+            .values()
+            .filter(move |call| call.tool_name.starts_with(tool_prefix))
+            .map(|call| call.helper_id.as_str())
+    }
+
     /// Drops each open call of the helper `helper_id`, which ended, so none outlives it; its
     /// background calls stay held until their tasks end.
     pub(crate) fn end_helper(&mut self, helper_id: &str) {

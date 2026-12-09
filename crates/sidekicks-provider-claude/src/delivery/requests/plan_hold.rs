@@ -73,7 +73,7 @@ impl ClaudeInboundRequests {
         let account_id = session.stream.provider_account_id().clone();
         let plan_id = mint_plan_id();
         let held = HeldRequest::Plan { plan_id };
-        let Some((admitted, admission, _let_go)) = self
+        let Ok((admitted, admission, _let_go)) = self
             .admit(
                 session,
                 &request_id,

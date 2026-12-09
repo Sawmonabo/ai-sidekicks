@@ -151,6 +151,7 @@ export const REFUSAL_CODE_CATEGORIES = {
   "provider.unavailable": "unavailable",
   "question.answerInvalid": "invalidArgument",
   "question.answersIncomplete": "invalidArgument",
+  "question.notClosable": "failedPrecondition",
   "question.notFound": "notFound",
   "question.notWaiting": "failedPrecondition",
   "question.waitNotHeld": "failedPrecondition",
@@ -425,6 +426,7 @@ export type RefusalCode =
   | "provider.unavailable"
   | "question.answersIncomplete"
   | "question.answerInvalid"
+  | "question.notClosable"
   | "question.notFound"
   | "question.notWaiting"
   | "question.waitingForRun"

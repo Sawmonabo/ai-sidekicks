@@ -9,7 +9,9 @@ use std::sync::{Arc, LazyLock};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use sidekicks_contracts::question::{QuestionAnswer, QuestionAskedState, QuestionPrompt};
+use sidekicks_contracts::question::{
+    QuestionAnswer, QuestionAskedState, QuestionClose, QuestionPrompt,
+};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
@@ -41,6 +43,18 @@ pub struct ProviderQuestion {
     /// False only on a question the agent does not wait for: its run keeps running and the
     /// person's queued message answers it.
     pub is_agent_waiting: bool,
+    /// Whether the question is a tool server's form, which the person may also close unanswered.
+    pub is_tool_server_form: bool,
+}
+
+/// The person's reply to a question: an answer to every page, in the question's order, or a tool
+/// server's form closed unanswered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuestionReply {
+    /// One answer per page, in the question's order.
+    Answers(Vec<QuestionAnswer>),
+    /// The form closed unanswered: declined or canceled.
+    Close(QuestionClose),
 }
 
 /// A question the provider withdrew before anyone answered it, by the request id it came under.
@@ -52,13 +66,13 @@ pub struct ProviderQuestionWithdrawal {
     pub request_id: String,
 }
 
-/// Where a tool server's answer went: to the request that waits on it, or kept for the server's
+/// Where a tool server's reply went: to the request that waits on it, or kept for the server's
 /// next ask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolServerAnswerDelivery {
     /// Sent to the request that waits on it.
     Delivered,
-    /// No request waits; the answer is kept for the server's next ask of the same form.
+    /// No request waits; the reply is kept for the server's next ask of the same form.
     Kept,
 }
 
@@ -110,14 +124,14 @@ pub enum QuestionTurnError {
 /// handed to [`take_question_in_turn`].
 pub struct QuestionLinePlace(Result<KeyHold<'static, RunId>, KeyWait<'static, RunId>>);
 
-/// Where the person's answers to a tool server task's question go: the tool-server client, which
-/// sends them to the server that asked.
+/// Where the person's reply to a tool server task's question goes: the tool-server client, which
+/// sends it to the server that asked.
 pub trait ToolServerQuestionAnswer: Send + Sync {
-    /// Sends `answers`, one per question in the question's order, or keeps them for the server's
-    /// next ask, and answers which. An error when the server could not be sent them.
+    /// Sends `reply`, the person's answers or close, or keeps it for the server's next ask, and
+    /// answers which. An error when the server could not be sent it.
     fn answer(
         &self,
-        answers: Vec<QuestionAnswer>,
+        reply: QuestionReply,
     ) -> BoxFuture<'_, Result<ToolServerAnswerDelivery, Box<dyn Error + Send + Sync>>>;
 }
 
@@ -176,10 +190,10 @@ pub trait QuestionPort: Send + Sync {
         withdrawal: ProviderQuestionWithdrawal,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
 
-    /// Settles answered the open question of `session_id` asked under `request_id`, whose answer
-    /// was kept, once the server's next ask has taken it: the person's turn, the settle and the
-    /// run's move back to `running` in one write. A question settled meanwhile is left as it is;
-    /// an error when the write fails, or when no answer was kept.
+    /// Settles the open question of `session_id` asked under `request_id`, whose reply was kept,
+    /// once the server's next ask has taken it, in one write with the run's move back to
+    /// `running`: answered with the person's turn, or canceled for a close. A question settled
+    /// meanwhile is left as it is; an error when the write fails, or when no reply was kept.
     fn settle_kept_answer(
         &self,
         session_id: SessionId,

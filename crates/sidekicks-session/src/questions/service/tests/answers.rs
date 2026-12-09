@@ -10,7 +10,7 @@ use sidekicks_contracts::question::{
 };
 use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
 use sidekicks_contracts::wire::list::BoundedVec;
-use sidekicks_provider::port::question::ToolServerAnswerDelivery;
+use sidekicks_provider::port::question::{QuestionReply, ToolServerAnswerDelivery};
 use sidekicks_store::events::content::codec::{StoredBodyColumns, stored_body_columns_sql};
 
 use super::{RecordingTaskAnswer, SECRET, form_field_page, refusal_of, secret_page};
@@ -21,10 +21,9 @@ use crate::questions::service::{HeldRequestAnswerer, QuestionRecording};
 // whoever sends it on, the driver under the provider's request id or the tool-server task that
 // asked, and never to the other, before one write settles it `answered`, appends the person's
 // turn with the device and the secret masked, and moves the run back to `running`; the secret is
-// in no stored row; a skip of a tool server's required field is taken. A second answer reads the
-// state back and sends nothing. Killed by writing before the answer goes out, by sending a task's
-// answer to the driver, by storing the secret, by a missing device, by dropping the settled-state
-// read, and by refusing a skip of a required page on a question no workflow wait holds.
+// in no stored row. A second answer reads the state back and sends nothing. Killed by writing
+// before the answer goes out, by sending a task's answer to the driver, by storing the secret, by a
+// missing device, and by dropping the settled-state read.
 #[rstest]
 #[case::through_the_driver(false)]
 #[case::through_the_tool_server_task(true)]
@@ -56,7 +55,7 @@ async fn a_held_questions_answer_goes_to_its_asker_then_settles_it_in_one_write(
     let answers = json!([
         { "kind": "picked", "labels": ["Beta"] },
         { "kind": "secret", "value": SECRET },
-        { "kind": "skipped" },
+        { "kind": "picked", "labels": ["Alpha"] },
     ]);
     let first = fixture.answer(question_id, answers.clone()).await;
     let second = fixture.answer(question_id, answers).await;
@@ -81,14 +80,20 @@ async fn a_held_questions_answer_goes_to_its_asker_then_settles_it_in_one_write(
         assert_eq!(handed.0, "request-1");
         handed
     };
-    assert!(matches!(&handed.1[1], QuestionAnswer::Secret { value } if value.as_str() == SECRET));
+    assert!(matches!(
+        &handed.1,
+        QuestionReply::Answers(answers) if matches!(
+            &answers[1],
+            QuestionAnswer::Secret { value } if value.as_str() == SECRET
+        )
+    ));
     assert_eq!(fixture.state(question_id), "answered");
     assert_eq!(fixture.run_state(), "running");
     let turns = fixture.payloads("user.message.sent");
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0]["answersQuestionId"], json!(question_id));
     assert_eq!(turns[0]["deviceId"], "device-1");
-    assert_eq!(turns[0]["message"], "Beta\nAnswered (secret)\nSkipped");
+    assert_eq!(turns[0]["message"], "Beta\nAnswered (secret)\nAlpha");
     // A stored body may be compressed, so each is decoded before it is searched.
     let reader = fixture.database.reader();
     let mut statement = reader
@@ -112,7 +117,7 @@ async fn a_held_questions_answer_goes_to_its_asker_then_settles_it_in_one_write(
 /// What a refused answer is given for.
 #[derive(Clone, Copy, Debug)]
 enum RefusedRecord {
-    /// A two-page question its agent waits on: a form field, then a secret.
+    /// A two-page run's question its agent waits on: a required page, then a secret.
     Waited,
     /// A one-page question its agent does not wait for.
     Unwaited,
@@ -128,12 +133,14 @@ enum RefusedRecord {
 // `question.answersIncomplete`, an answer its question cannot take `question.answerInvalid` with
 // its page and reason, an id no record holds `question.notFound`, a question its agent does not
 // wait for `question.notWaiting`, and one that waits for its run `question.waitingForRun`; none
-// of them reaches the driver or a wait, the record keeps its state and the run where it was; no
+// of them reaches the driver or a wait, the record keeps its state and the run where it was; a
+// skip of a run's required page, as a tool server's form marks one, is refused, nothing sent; no
 // wait's door is registered, so a skip of a wait's required page and a path on a page that takes
 // none, or text or a pick on one that takes only a path, are refused before the door. Killed by
 // removing the count check, any one reason's check, the waiting check, the check of a question
-// waiting for its run, reading `required` as present rather than true, either arm of the path
-// check, or a pick or text dropped from the path page's arm.
+// waiting for its run, reading `required` as present rather than true, refusing a required skip
+// only where a workflow wait holds the record, either arm of the path check, or a pick or text
+// dropped from the path page's arm.
 #[rstest]
 #[case::one_answer_short(
     RefusedRecord::Waited,
@@ -151,7 +158,7 @@ enum RefusedRecord {
 )]
 #[case::text_on_a_secret_question(
     RefusedRecord::Waited,
-    json!([{ "kind": "skipped" }, { "kind": "typed", "text": "plain" }]),
+    json!([{ "kind": "picked", "labels": ["Alpha"] }, { "kind": "typed", "text": "plain" }]),
     RefusalCode::QuestionAnswerInvalid,
     Some((1, "secretOnPlain")),
     "waitingForInput"
@@ -175,6 +182,13 @@ enum RefusedRecord {
     json!([{ "kind": "typed", "text": "Gamma" }, { "kind": "skipped" }]),
     RefusalCode::QuestionAnswerInvalid,
     Some((0, "textOnChoice")),
+    "waitingForInput"
+)]
+#[case::a_skip_of_a_runs_required_page(
+    RefusedRecord::Waited,
+    json!([{ "kind": "skipped" }, { "kind": "skipped" }]),
+    RefusalCode::QuestionAnswerInvalid,
+    Some((0, "skipOnRequired")),
     "waitingForInput"
 )]
 #[case::a_question_its_agent_does_not_wait_for(

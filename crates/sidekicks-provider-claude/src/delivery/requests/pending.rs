@@ -11,6 +11,7 @@ use sidekicks_contracts::session::id::SessionId;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use super::tool_server_form::ClaudeHeldForm;
 use super::{ClaudeHeldAsk, ClaudeHeldQuestion};
 
 /// What a pending request holds the person's answer for.
@@ -20,6 +21,8 @@ pub(super) enum HeldRequest {
     Ask(ClaudeHeldAsk),
     /// A question.
     Question(ClaudeHeldQuestion),
+    /// A tool server's form.
+    Form(ClaudeHeldForm),
     /// A plan, held for its verdict under the id its record is written under.
     Plan {
         /// The plan's id.
@@ -34,7 +37,7 @@ pub(super) struct PendingRequest {
     pub(super) held: HeldRequest,
     /// Its recording's number, so a close finds this recording and not a later one under the id.
     pub(super) admission: u64,
-    /// Whether its service has it: an ask or a question once admitted, a plan once its take
+    /// Whether its service has it: an ask, a question or a form once admitted, a plan once its take
     /// recorded it.
     pub(super) is_handed_on: bool,
     /// Canceled once it is closed or recorded over, so a question's take still writing its record
@@ -71,7 +74,7 @@ impl HeldRequest {
     pub(super) fn kind(&self) -> &'static str {
         match self {
             Self::Ask(_) => "permissionAsk",
-            Self::Question(_) => "question",
+            Self::Question(_) | Self::Form(_) => "question",
             Self::Plan { .. } => "plan",
         }
     }
@@ -125,7 +128,9 @@ impl RequestTables {
             .get_mut(request_id)
             .filter(|pending| pending.admission == admission)?;
         match pending.held {
-            HeldRequest::Ask(_) | HeldRequest::Question(_) => pending.is_handed_on = true,
+            HeldRequest::Ask(_) | HeldRequest::Question(_) | HeldRequest::Form(_) => {
+                pending.is_handed_on = true;
+            }
             HeldRequest::Plan { .. } => {
                 requests.plan_takes.insert(admission, PlanTake::Running);
             }

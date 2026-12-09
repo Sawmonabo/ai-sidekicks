@@ -1,12 +1,12 @@
 //! The requests a live Claude Code process holds a run on that the daemon's own hooks do not
-//! answer: tool asks, the question tool (as an ask, or through the Sandboxed question hook), the
-//! plan a plan turn proposes as it asks to leave plan mode, the reviewer's blocks, the choices, a
-//! tool server's messages and the withdrawals. Each ask, question and plan is recorded pending,
-//! attributed to its run's execution on the session's task and handed to its service on a task of
-//! its own once admitted; with no service registered an ask stays pending at Claude Code, while a
-//! question or a plan is refused. The pending requests are the session's open asks, which a
-//! `Send now` row waits out. The list of the session's jobs a turn's end reports goes to the idle
-//! sleep, answered at once with no decision.
+//! answer: tool asks, the question tool (as an ask, or through the Sandboxed question hook), a tool
+//! server's form, the plan a plan turn proposes as it asks to leave plan mode, the reviewer's
+//! blocks, the choices, a tool server's messages and the withdrawals. Each ask, question, form and
+//! plan is recorded pending, attributed to its run's execution on the session's task and handed to
+//! its service on a task of its own once admitted; with no service registered an ask stays pending
+//! at Claude Code, while a question or a plan is refused and a form declined. The pending requests
+//! are the session's open asks, which a `Send now` row waits out. The list of the session's jobs a
+//! turn's end reports goes to the idle sleep, answered at once with no decision.
 
 use std::error::Error;
 use std::io;
@@ -22,6 +22,7 @@ use sidekicks_provider::driver::delivery_dispatch::dispatch_delivery;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
+use sidekicks_provider::mcp::elicitation_form::compose_elicitation_result;
 use sidekicks_provider::port::in_process_tool_servers::SpawnInProcessToolServers;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::permission_ask::{
@@ -30,7 +31,7 @@ use sidekicks_provider::port::permission_ask::{
 };
 use sidekicks_provider::port::plan::PlanPort;
 use sidekicks_provider::port::question::{
-    ProviderQuestion, ProviderQuestionWithdrawal, QuestionLinePlace, QuestionPort,
+    ProviderQuestion, ProviderQuestionWithdrawal, QuestionLinePlace, QuestionPort, QuestionReply,
     QuestionTurnError, take_question_in_turn,
 };
 use sidekicks_provider::record_readers::read_non_empty_string;
@@ -78,6 +79,15 @@ pub(crate) mod answers;
 mod pending;
 mod plan_hold;
 mod question_prompts;
+mod tool_server_form;
+
+// Why a request was not handed on to its service.
+enum AdmitRefusal {
+    // Its run's execution did not admit it, so its recording closed while Claude Code holds it.
+    Refused,
+    // Claude Code let it go, or sent a new request under its id, while it was being admitted.
+    LetGo,
+}
 
 /// What the requests attribute, hand on and answer through.
 pub(crate) struct ClaudeInboundRequestsDependencies {
@@ -209,6 +219,9 @@ impl ClaudeInboundRequests {
                     message,
                 );
             }
+            ClaudeInboundRequestBody::Elicitation(form) => {
+                self.ask_tool_server_form(session, request_id, form).await;
+            }
             ClaudeInboundRequestBody::Unrouted { subtype } => {
                 record_unattributed(session, &subtype, &request_id);
             }
@@ -216,12 +229,14 @@ impl ClaudeInboundRequests {
     }
 
     /// Answers one request a run is held on under its own id: a question with its answers, one per
-    /// question in order, composed into the question tool's own answer; an ask with the approval
-    /// pipeline's answer, then the rule it made kept; a refusal once written closes the call's
-    /// command window, since the call never ran. The request stays held when nothing was written;
-    /// the session's open asks close once its answer went. Fails for a request the session no
-    /// longer holds or an answer of the other kind, as the answer's write fails, and with
-    /// [`ProviderRuleNotKeptError`] once the call is answered but its rule was not kept.
+    /// question in order, composed into the question tool's own answer; a tool server's form with
+    /// the person's answers or close, composed into the server's own result, the turn left running;
+    /// an ask with the approval pipeline's answer, then the rule it made kept; a refusal once
+    /// written closes the call's command window, since the call never ran. The request stays held
+    /// when nothing was written; the session's open asks close once its answer went. Fails for a
+    /// request the session no longer holds or an answer of the other kind, as the answer's write
+    /// fails, and with [`ProviderRuleNotKeptError`] once the call is answered but its rule was not
+    /// kept.
     pub(crate) async fn respond(
         &self,
         live: &LiveClaudeSession,
@@ -236,11 +251,17 @@ impl ClaudeInboundRequests {
                 request_id: request_id.to_owned(),
             })?;
         let (answer, made_rule, refused_call) = match (&held, response) {
-            (HeldRequest::Question(question), ProviderRequestAnswer::Question { answers }) => (
+            (
+                HeldRequest::Question(question),
+                ProviderRequestAnswer::Question(QuestionReply::Answers(answers)),
+            ) => (
                 compose_claude_question_answer(question, &answers),
                 None,
                 None,
             ),
+            (HeldRequest::Form(form), ProviderRequestAnswer::Question(reply)) => {
+                (compose_elicitation_result(&form.params, &reply), None, None)
+            }
             (HeldRequest::Ask(ask), ProviderRequestAnswer::Permission(answer)) => {
                 let composed = compose_claude_ask_answer(
                     ask,
@@ -252,11 +273,16 @@ impl ClaudeInboundRequests {
                     .flatten();
                 (composed, made_rule_of(answer), refused_call)
             }
-            (HeldRequest::Question(_), ProviderRequestAnswer::Permission(_))
-            | (HeldRequest::Ask(_), ProviderRequestAnswer::Question { .. })
+            (
+                HeldRequest::Question(_),
+                ProviderRequestAnswer::Question(QuestionReply::Close(_))
+                | ProviderRequestAnswer::Permission(_),
+            )
+            | (HeldRequest::Form(_), ProviderRequestAnswer::Permission(_))
+            | (HeldRequest::Ask(_), ProviderRequestAnswer::Question(_))
             | (
                 HeldRequest::Plan { .. },
-                ProviderRequestAnswer::Question { .. } | ProviderRequestAnswer::Permission(_),
+                ProviderRequestAnswer::Question(_) | ProviderRequestAnswer::Permission(_),
             ) => {
                 return Err(ClaudeRequestAnswerError::KindMismatch);
             }
@@ -315,7 +341,7 @@ impl ClaudeInboundRequests {
         let requests = self.lock().take_session(session_id);
         for (request_id, pending) in requests {
             match pending.held {
-                HeldRequest::Ask(_) | HeldRequest::Question(_) => {
+                HeldRequest::Ask(_) | HeldRequest::Question(_) | HeldRequest::Form(_) => {
                     self.hand_on_withdrawal(session_id, request_id, &pending);
                 }
                 HeldRequest::Plan { .. } => {}
@@ -324,8 +350,8 @@ impl ClaudeInboundRequests {
     }
 
     // Claude Code settled a request itself: an ask it withdrew goes to the approval pipeline, a
-    // question to the questions card, a plan to the plan record, and a choice it withdrew is
-    // recorded by the dialogs. One not handed on yet is only dropped, so it never reaches its
+    // question or a form to the questions card, a plan to the plan record, and a choice it withdrew
+    // is recorded by the dialogs. One not handed on yet is only dropped, so it never reaches its
     // service; a plan whose take still runs is reported by its take.
     async fn withdraw(&self, session: &ClaudeRequestSession<'_>, request_id: &str) {
         let session_id = session.stream.session_id();
@@ -364,17 +390,19 @@ impl ClaudeInboundRequests {
                         })
                     },
                 ),
-                HeldRequest::Question(_) => self.dependencies.questions.port().cloned().map(
-                    |port| -> BoxFuture<'static, _> {
-                        Box::pin(async move {
-                            port.withdraw_question(ProviderQuestionWithdrawal {
-                                session_id,
-                                request_id,
+                HeldRequest::Question(_) | HeldRequest::Form(_) => {
+                    self.dependencies.questions.port().cloned().map(
+                        |port| -> BoxFuture<'static, _> {
+                            Box::pin(async move {
+                                port.withdraw_question(ProviderQuestionWithdrawal {
+                                    session_id,
+                                    request_id,
+                                })
+                                .await
                             })
-                            .await
-                        })
-                    },
-                ),
+                        },
+                    )
+                }
                 HeldRequest::Plan { plan_id } => {
                     self.dependencies
                         .plans
@@ -440,7 +468,7 @@ impl ClaudeInboundRequests {
             action: reading.action.clone(),
             tool_use_id: tool_call_id.clone(),
         });
-        let Some((admitted, _admission, _let_go)) = self
+        let Ok((admitted, _admission, _let_go)) = self
             .admit(
                 session,
                 &request_id,
@@ -580,20 +608,53 @@ impl ClaudeInboundRequests {
             ClaudeQuestionRoute::Ask => "control_request/can_use_tool",
             ClaudeQuestionRoute::Hook => "control_request/hook_callback",
         };
-        let Some((admitted, admission, let_go)) = self
+        let admitted = match self
             .admit(session, &request_id, run, None, held, wire)
             .await
-        else {
-            return;
+        {
+            Ok(admitted) => admitted,
+            // Its run did not take it, yet Claude Code still waits on it, so the agent is refused.
+            Err(AdmitRefusal::Refused) => {
+                self.answer(session, request_id, &compose_claude_question_refusal(route))
+                    .await;
+                return;
+            }
+            Err(AdmitRefusal::LetGo) => return,
         };
-        // With no questions card registered, the agent is refused rather than left waiting.
+        let question = ProviderQuestion {
+            session_id,
+            run_id: run.run_id,
+            request_id,
+            questions,
+            is_agent_waiting: true,
+            is_tool_server_form: false,
+        };
+        self.put_on_card(
+            session,
+            question,
+            admitted,
+            compose_claude_question_refusal(route),
+        )
+        .await;
+    }
+
+    // Hands an admitted question to the questions card, as `admit` answered it; with no card
+    // registered, or once its take failed, Claude Code is answered `refusal` rather than left
+    // waiting.
+    async fn put_on_card(
+        &self,
+        session: &ClaudeRequestSession<'_>,
+        question: ProviderQuestion,
+        (admitted, admission, let_go): (&'static str, u64, CancellationToken),
+        refusal: Value,
+    ) {
+        let session_id = question.session_id;
         let Some(port) = self.dependencies.questions.port().cloned() else {
-            let refusal = compose_claude_question_refusal(route);
             let refused = write_answer(
                 &self.tables,
                 &*session.channel,
                 session_id,
-                &request_id,
+                &question.request_id,
                 admission,
                 &refusal,
             )
@@ -602,13 +663,6 @@ impl ClaudeInboundRequests {
                 record_hand_off_failure(session_id, admitted, &error);
             }
             return;
-        };
-        let question = ProviderQuestion {
-            session_id,
-            run_id: run.run_id,
-            request_id,
-            questions,
-            is_agent_waiting: true,
         };
         // Taken in its run's turn, its place in the run's line taken before its task runs: asked
         // while the run waits on something else, it waits on the card for the run; withdrawn or
@@ -630,13 +684,12 @@ impl ClaudeInboundRequests {
                 return;
             };
             record_hand_off_failure(session_id, admitted, &error);
-            // Withdrawn from the card by its take, so the agent is answered refused rather than
+            // Withdrawn from the card by its take, so Claude Code is answered `refusal` rather than
             // left waiting on a request no card holds; one Claude Code let go of meanwhile is not
             // answered, since its id may already name a new request.
             if let QuestionTurnError::Take { .. } = error
                 && !let_go.is_cancelled()
             {
-                let refusal = compose_claude_question_refusal(route);
                 let refused = write_answer(
                     &tables,
                     &*channel,
@@ -653,10 +706,10 @@ impl ClaudeInboundRequests {
         });
     }
 
-    // Records the request pending and admits it on its run's execution; `Some` with its kind, its
+    // Records the request pending and admits it on its run's execution; `Ok` with its kind, its
     // recording's number and its letting go once admitted and still pending, so it is handed on.
     // An ask from before an undo's cut is absorbed and never shown, and one withdrawn before it was
-    // admitted never reaches its service.
+    // admitted never reaches its service; the refusal says which.
     async fn admit(
         &self,
         session: &ClaudeRequestSession<'_>,
@@ -665,7 +718,7 @@ impl ClaudeInboundRequests {
         tool_call_id: Option<&str>,
         held: HeldRequest,
         wire: &str,
-    ) -> Option<(&'static str, u64, CancellationToken)> {
+    ) -> Result<(&'static str, u64, CancellationToken), AdmitRefusal> {
         let session_id = session.stream.session_id();
         let kind = held.kind();
         let admission = self.lock().record(session_id, request_id, held);
@@ -685,12 +738,14 @@ impl ClaudeInboundRequests {
         if is_admitted {
             return tables
                 .mark_handed_on(session_id, request_id, admission)
-                .map(|let_go| (kind, admission, let_go));
+                .map(|let_go| (kind, admission, let_go))
+                .ok_or(AdmitRefusal::LetGo);
         }
         if tables.is_pending(session_id, request_id, admission) {
             tables.close(session_id, request_id);
+            return Err(AdmitRefusal::Refused);
         }
-        None
+        Err(AdmitRefusal::LetGo)
     }
 
     // Answers a hook's request on the session's process.

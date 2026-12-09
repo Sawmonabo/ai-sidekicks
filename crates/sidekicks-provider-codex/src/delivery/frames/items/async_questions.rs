@@ -50,6 +50,7 @@ impl CodexFrameDelivery {
             request_id: item_id.to_owned(),
             questions,
             is_agent_waiting: false,
+            is_tool_server_form: false,
         });
     }
 }

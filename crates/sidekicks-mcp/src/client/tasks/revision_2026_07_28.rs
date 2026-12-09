@@ -3,7 +3,8 @@
 //! it goes on. Input asked of the call itself is answered round by round on the questions card,
 //! as rmcp's own helper drives the rounds; a task is polled with `tasks/get` until its result
 //! arrives inline, and each of its `inputRequests` that is an elicitation is asked on the card and
-//! answered with `tasks/update`.
+//! answered with `tasks/update`. An elicitation that is no form, one handing over a web address
+//! among them, raises no card and is declined.
 //!
 //! - Input the client does not take is answered as rmcp's own client answers it: a roots request
 //!   with an empty list, and sampling with method-not-found, which fails a call; a task has no
@@ -24,10 +25,12 @@ use rmcp::model::{
 };
 use rmcp::service::ServiceError;
 use serde_json::{Value, json};
-use sidekicks_contracts::question::QuestionAnswer;
+use sidekicks_contracts::question::QuestionClose;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_provider::mcp::elicitation_form::compose_elicitation_content;
-use sidekicks_provider::port::question::{ToolServerAnswerDelivery, ToolServerQuestionAnswer};
+use sidekicks_provider::mcp::elicitation_form::{compose_elicitation_result, is_form_elicitation};
+use sidekicks_provider::port::question::{
+    QuestionReply, ToolServerAnswerDelivery, ToolServerQuestionAnswer,
+};
 use tokio::sync::watch;
 
 use crate::client::calls::TrackedCall;
@@ -224,9 +227,10 @@ pub(super) async fn read_task_end(
     Ok(read_terminal_payload(reply.task.payload).ok())
 }
 
-/// The answers to one round of input asked of the call itself, each elicitation asked on the card
-/// under the call's run in turn and a roots request answered with an empty list. Fails on
-/// sampling, as rmcp's own client fails a call its default method-not-found answers.
+/// The answers to one round of input asked of the call itself, each elicitation that is a form
+/// asked on the card under the call's run in turn, any other declined, and a roots request
+/// answered with an empty list. Fails on sampling, as rmcp's own client fails a call its default
+/// method-not-found answers.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "rmcp marks the input request non-exhaustive, so a later kind is named by the wildcard"
@@ -248,10 +252,13 @@ async fn answer_call_input(
         };
         let params = serde_json::to_value(&elicitation.params)
             .map_err(|_unwritable| McpToolCallError::UnexpectedResult)?;
-        let response = match in_flight.ask(&connection.scope, params).await {
-            QuestionOutcome::Answered(content) => {
-                json!({ "action": "accept", "content": Value::Object(content) })
-            }
+        if !is_form_elicitation(&params) {
+            let declined = QuestionReply::Close(QuestionClose::Declined);
+            responses.insert(key, compose_elicitation_result(&params, &declined));
+            continue;
+        }
+        let response = match in_flight.ask(&connection.scope, &params).await {
+            QuestionOutcome::Replied(reply) => compose_elicitation_result(&params, &reply),
             QuestionOutcome::Withdrawn => json!({ "action": "cancel" }),
         };
         responses.insert(key, response);
@@ -294,8 +301,9 @@ async fn cancel_for_unsupported_input(connection: &McpServerConnection, mcp_task
 }
 
 /// Answers one input request of the task: an elicitation's form asked on the questions card and
-/// answered over `standing`'s live connection, a roots request answered with an empty list over
-/// the polling connection; true once it needs no answer again.
+/// answered over `standing`'s live connection, an elicitation that is no form declined and a
+/// roots request answered with an empty list over the polling connection; true once it needs no
+/// answer again.
 async fn answer_input_request(
     connection: &McpServerConnection,
     standing: &McpStandingConnection,
@@ -329,6 +337,24 @@ async fn answer_input_request(
             return false;
         }
     };
+    if !is_form_elicitation(&params) {
+        let declined = QuestionReply::Close(QuestionClose::Declined);
+        let response = input_response(
+            mcp_task_id,
+            key,
+            compose_elicitation_result(&params, &declined),
+        );
+        return match connection.requests.update_task(response).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "a tool server task's request that is no form was not declined"
+                );
+                false
+            }
+        };
+    }
     let answer = Arc::new(V2TaskAnswer {
         standing: standing.clone(),
         endpoint: connection.task_endpoint().clone(),
@@ -359,10 +385,9 @@ fn input_response(mcp_task_id: &str, key: &str, response: Value) -> UpdateTaskPa
 impl ToolServerQuestionAnswer for V2TaskAnswer {
     fn answer(
         &self,
-        answers: Vec<QuestionAnswer>,
+        reply: QuestionReply,
     ) -> BoxFuture<'_, Result<ToolServerAnswerDelivery, Box<dyn Error + Send + Sync>>> {
-        let content = compose_elicitation_content(&self.params, &answers);
-        let response = json!({ "action": "accept", "content": Value::Object(content) });
+        let response = compose_elicitation_result(&self.params, &reply);
         let params = input_response(&self.mcp_task_id, &self.key, response);
         self.send(params).boxed()
     }

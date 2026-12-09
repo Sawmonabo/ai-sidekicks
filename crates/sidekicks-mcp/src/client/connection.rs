@@ -30,9 +30,12 @@ use rmcp::service::{
 use rmcp::{ClientHandler, RoleClient};
 use serde_json::{Value, json};
 use sidekicks_contracts::mcp::server::McpServerName;
+use sidekicks_contracts::question::QuestionClose;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::mcp::elicitation_form::{compose_elicitation_result, is_form_elicitation};
+use sidekicks_provider::port::question::QuestionReply;
 use sidekicks_provider::spawn_environment::SpawnEnvironmentError;
 use sidekicks_std::mutex_lock::lock;
 use tokio::time::Instant;
@@ -433,6 +436,11 @@ impl ClientHandler for McpClientHandler {
         let _open_question = self.activity.open_question();
         let params = serde_json::to_value(&request)
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        // A request that is no form, one handing over a web address among them, raises no card
+        // and is declined.
+        if !is_form_elicitation(&params) {
+            return compose_elicit_result(&params, &QuestionReply::Close(QuestionClose::Declined));
+        }
         // rmcp moves the request's `_meta` out of its params into the context.
         let related_task = context
             .meta
@@ -444,10 +452,10 @@ impl ClientHandler for McpClientHandler {
                 Some(task_id) => {
                     self.scope
                         .task_watches
-                        .ask_v1_task_question(&self.scope, task_id, params, &self.closing)
+                        .ask_v1_task_question(&self.scope, task_id, params.clone(), &self.closing)
                         .await
                 }
-                None => self.calls.ask_newest_call(&self.scope, params).await,
+                None => self.calls.ask_newest_call(&self.scope, &params).await,
             }
         };
         // A request the server canceled drops its question, which withdraws it from the card. One
@@ -462,21 +470,20 @@ impl ClientHandler for McpClientHandler {
                 Some(QuestionOutcome::Withdrawn)
             }
         };
-        Ok(match asked {
-            Some(QuestionOutcome::Answered(content)) => {
-                let mut answer = ElicitResult::new(ElicitationAction::Accept);
-                answer.content = Some(Value::Object(content));
-                answer
+        let reply = match asked {
+            Some(QuestionOutcome::Replied(reply)) => reply,
+            Some(QuestionOutcome::Withdrawn) => {
+                return Ok(ElicitResult::new(ElicitationAction::Cancel));
             }
-            Some(QuestionOutcome::Withdrawn) => ElicitResult::new(ElicitationAction::Cancel),
             None => {
                 tracing::warn!(
                     server = self.scope.server_name.as_str(),
                     "a tool server asked for input no call or task of the client waits on"
                 );
-                ElicitResult::new(ElicitationAction::Cancel)
+                return Ok(ElicitResult::new(ElicitationAction::Cancel));
             }
-        })
+        };
+        compose_elicit_result(&params, &reply)
     }
 
     fn on_progress(
@@ -523,6 +530,13 @@ impl ClientHandler for McpClientHandler {
         }
         std::future::ready(())
     }
+}
+
+// The one composer's result for `reply` to `params`, `accept` with content or `decline` or
+// `cancel` with none, in rmcp's own type.
+fn compose_elicit_result(params: &Value, reply: &QuestionReply) -> Result<ElicitResult, ErrorData> {
+    serde_json::from_value(compose_elicitation_result(params, reply))
+        .map_err(|error| ErrorData::internal_error(error.to_string(), None))
 }
 
 /// `error`, with the stdio server's exit beside it once its process was ended.

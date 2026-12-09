@@ -29,7 +29,7 @@ export interface QuestionDraftsHandle {
   /** One draft per question, in the record's order. */
   readonly drafts: readonly QuestionDraft[];
   /** One answer per question in the record's order, or `undefined` while any has none. */
-  readonly answers: QuestionResolveRequest["answers"] | undefined;
+  readonly answers: NonNullable<QuestionResolveRequest["answers"]> | undefined;
   /** Mark an option row as the question's answer. */
   readonly pickOption: (questionIndex: number, label: string) => void;
   /** Make typed text the question's answer, unmarking any row. */
@@ -125,7 +125,7 @@ function emptyHeldDrafts(questionId: string, questions: readonly QuestionPrompt[
 /** The answers, once there is at least one and every question has one. */
 function everyAnswered(
   answers: readonly (QuestionAnswer | undefined)[],
-): QuestionResolveRequest["answers"] | undefined {
+): NonNullable<QuestionResolveRequest["answers"]> | undefined {
   const [first, ...rest] = answers;
   if (first === undefined || !rest.every((answer) => answer !== undefined)) {
     return undefined;

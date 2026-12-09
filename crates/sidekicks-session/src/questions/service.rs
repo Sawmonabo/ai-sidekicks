@@ -2,10 +2,11 @@
 //! one write, which moves its run to `waitingForInput` when its agent waits, and a question the
 //! provider withdraws is canceled in one write that moves its run back to `running`; one waiting
 //! for its run is canceled with the run unmoved. The provider's request id is held in memory for
-//! the answer and kept on the record with the digest of its pages, so a request its provider sends
+//! the reply and kept on the record with the digest of its pages, so a request its provider sends
 //! again after the daemon's restart, under the same id or a new one, is held again for its open
-//! question, with no second record and the run unmoved; one whose question was answered meanwhile
-//! is handed the orphaned answer once. A workflow wait's question is recorded open once per wait.
+//! question, with no second record and the run unmoved; one whose question was answered or closed
+//! meanwhile is handed the orphaned reply once. A workflow wait's question is recorded open once
+//! per wait.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -18,7 +19,7 @@ use rusqlite::{Connection, named_params};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::question::{
     QuestionAskedPayload, QuestionAskedState, QuestionCanceledPayload, QuestionCanceledReason,
-    QuestionId, QuestionPrompt, QuestionResolveResponse, RunQuestionAskedPayload,
+    QuestionClose, QuestionId, QuestionPrompt, QuestionResolveResponse, RunQuestionAskedPayload,
     WaitQuestionAskedPayload,
 };
 use sidekicks_contracts::release_manifest::Sha256Hex;
@@ -56,12 +57,11 @@ use sidekicks_store::events::session::appender::{
 };
 
 use crate::driver_resolution::LiveRunDriverError;
-use crate::questions::QuestionSettledState;
 use crate::questions::orphaned_answers::OrphanedSecretAnswers;
 use crate::questions::schema::QuestionState;
 use crate::questions::store::{
     insert_question_statement, question_input_digest, read_open_questions_asked_again,
-    read_open_wait_question, read_question, read_unsettled_among, settle_question_statement,
+    read_open_wait_question, read_question, read_unsettled_among,
 };
 use crate::questions::waits::QuestionWaits;
 use crate::run::engine::RunEngine;
@@ -106,18 +106,23 @@ pub(super) struct HeldRequest {
     /// Whether its question's record is written; until then a read of the settled questions
     /// keeps it.
     pub(super) is_recorded: bool,
-    /// The answer a tool server kept for its next ask, until its settle.
+    /// The reply a tool server kept for its next ask, until its settle.
     pub(super) kept_answer: Option<KeptAnswer>,
 }
 
-/// An answer a tool server kept for its next ask: the person's turn as it was composed before the
-/// answer went out, and the device that answered.
+/// A reply a tool server kept for its next ask: an answer, with the person's turn as it was
+/// composed before the answer went out and the device that answered, or the form closed.
 #[derive(Clone)]
-pub(super) struct KeptAnswer {
-    /// The person's turn.
-    pub(super) message: MessageContent,
-    /// The device that answered.
-    pub(super) device_id: DeviceId,
+pub(super) enum KeptAnswer {
+    /// The person's answers.
+    Answers {
+        /// The person's turn.
+        message: MessageContent,
+        /// The device that answered.
+        device_id: DeviceId,
+    },
+    /// The form closed unanswered, which settles the question canceled.
+    Close(QuestionClose),
 }
 
 /// Who sends a held question's answer to whoever asked it.
@@ -162,8 +167,8 @@ pub enum QuestionError {
         /// The question.
         question_id: QuestionId,
     },
-    /// A settle of a kept answer found none kept.
-    #[error("no answer is kept for question {question_id}")]
+    /// A settle of a kept reply found none kept.
+    #[error("no reply is kept for question {question_id}")]
     AnswerNotKept {
         /// The question.
         question_id: QuestionId,
@@ -203,8 +208,8 @@ pub enum QuestionError {
 pub struct QuestionResolution {
     /// The record's settled state, or `kept` for an answer a tool server kept for its next ask.
     pub response: QuestionResolveResponse,
-    /// The session and run of an orphaned answer, kept because no provider request held its
-    /// question.
+    /// The session and run of an orphaned answer or close, kept because no provider request held
+    /// its question, which the run's continue owes.
     pub orphaned: Option<(SessionId, RunId)>,
 }
 
@@ -302,6 +307,7 @@ impl QuestionsService {
             wait_id,
             state: None,
             form_schema,
+            is_tool_server_form: None,
             is_agent_waiting: true,
             questions,
         });
@@ -371,6 +377,7 @@ impl QuestionsService {
             request_id,
             questions,
             is_agent_waiting,
+            is_tool_server_form,
         } = question;
         let questions = BoundedVec::new(questions).ok_or_else(|| QuestionError::NoQuestions {
             request_id: request_id.clone(),
@@ -418,6 +425,7 @@ impl QuestionsService {
                 provider_request_id: provider_request_id.clone(),
                 wait_id: None,
                 form_schema: None,
+                is_tool_server_form,
                 is_agent_waiting,
                 questions: questions.clone(),
             })
@@ -630,37 +638,9 @@ impl QuestionsService {
             self.engine.wake_running_waiters(&run_id);
             return Ok(());
         }
-        let canceled = canceled_event(session_id, question_id, reason)?;
-        let moved = self
-            .engine
-            .transition(
-                RunStateChange {
-                    expected_state: Some(RunState::WaitingForInput),
-                    ..RunStateChange::new(
-                        run_id,
-                        RunStateEntry::Running {
-                            execution_posture: None,
-                        },
-                    )
-                },
-                RunWriteCompanions {
-                    statements: vec![settle_question_statement(
-                        &question_id,
-                        QuestionSettledState::Canceled,
-                    )],
-                    preceding_events: vec![canceled],
-                    ..RunWriteCompanions::default()
-                },
-            )
-            .await;
-        if let Err(failure) = moved {
-            // A question its run's end or an answer settled since stays as that settled it.
-            if self.read_state(question_id).await? == Some(QuestionState::Open) {
-                return Err(failure.into());
-            }
-        }
-        self.forget_held_request(&question_id);
-        Ok(())
+        self.settle_canceled(question_id, session_id, run_id, reason, Vec::new())
+            .await
+            .map(drop)
     }
 
     // Lets go every held request whose question a run's end settled with no word from its driver,
@@ -711,7 +691,7 @@ impl QuestionsService {
         lock(&self.held_requests).get(question_id).cloned()
     }
 
-    /// Keeps `kept`, the answer a tool server kept for its next ask, with `question_id`'s held
+    /// Keeps `kept`, the reply a tool server kept for its next ask, with `question_id`'s held
     /// request until its settle; false when the request is no longer held, as once its run's end
     /// settled the question and another question's take let the request go.
     pub(super) fn keep_answer(&self, question_id: &QuestionId, kept: KeptAnswer) -> bool {

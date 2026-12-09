@@ -12,10 +12,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sidekicks_contracts::event::declared_variants::ProviderBlock;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::question::QuestionClose;
 use sidekicks_contracts::run::failure_cause::RunFailureCause;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::lenient_json::read_lenient;
+use sidekicks_provider::mcp::elicitation_form::compose_elicitation_result;
 use sidekicks_provider::outbound_text::OutboundText;
+use sidekicks_provider::port::question::QuestionReply;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use tokio_util::sync::CancellationToken;
 
@@ -314,13 +317,17 @@ pub(crate) async fn answer_unwatched(
     .await;
 }
 
-/// The answer of a process no one watches to a request it holds: a tool ask is denied, since no one
-/// can approve it, and every other request passes, a helper-limit callback where no session's
-/// limit counts the process; a process that names no tool server sends no message for one.
+/// The answer of a process no one watches to a request it holds: a tool ask is denied and a tool
+/// server's form declined, since no one can answer them, and every other request passes, a
+/// helper-limit callback where no session's limit counts the process; a process that names no tool
+/// server sends no message for one.
 pub(crate) fn compose_unwatched_answer(body: &ClaudeInboundRequestBody) -> Value {
     match body {
         ClaudeInboundRequestBody::CanUseTool(_) => {
             json!({"behavior": "deny", "message": CLAUDE_ONE_TURN_ASK_DENIAL})
+        }
+        ClaudeInboundRequestBody::Elicitation(_) => {
+            compose_elicitation_result(&Value::Null, &QuestionReply::Close(QuestionClose::Declined))
         }
         ClaudeInboundRequestBody::McpMessage(_)
         | ClaudeInboundRequestBody::HookCallback(_)

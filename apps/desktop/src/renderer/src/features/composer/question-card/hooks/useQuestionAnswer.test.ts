@@ -11,7 +11,7 @@ import { useQuestionAnswer, type ResolveQuestionCall } from "./useQuestionAnswer
 
 const SAMPLE_QUESTION_ID = "019b793b-7b60-7a21-9f14-6b0c2a7d0e11";
 
-const SAMPLE_ANSWERS: QuestionResolveRequest["answers"] = [
+const SAMPLE_ANSWERS: NonNullable<QuestionResolveRequest["answers"]> = [
   { kind: "picked", labels: ["develop"] },
   { kind: "typed", text: "the flaky test is known" },
 ];

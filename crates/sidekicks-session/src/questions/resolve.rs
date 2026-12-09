@@ -1,6 +1,7 @@
 //! `question.resolve`: the person's answers to every question of one record, checked against its
-//! pages before anything goes out. A question its run waits on gets its answers through the run's
-//! driver first, or through the tool-server client when a tool server asked it; only then does
+//! pages before anything goes out, or a tool server's form closed unanswered (`close.rs`). A
+//! question its run waits on gets its answers through the run's driver first, or through the
+//! tool-server client when a tool server asked it; only then does
 //! one write settle the record `answered`, append the person's turn and move the run back to
 //! `running`, guarded so a second answer that raced the first, or the run's end, is refused whole
 //! and reads the state back. Where no provider request holds the question, as after the daemon's
@@ -8,8 +9,8 @@
 //! orphaned answer for the question asked again and the run's continue. An answer the tool server
 //! keeps for its next ask leaves the question open and its run waiting until that ask takes it,
 //! when the same one write settles it. A question a workflow wait holds gets its answers through
-//! the wait, which may refuse one its form field does not take, and takes no skip of a required
-//! page. A settled record answers its state and sends nothing.
+//! the wait, which may refuse one its form field does not take. No record takes a skip of a page
+//! its form requires. A settled record answers its state and sends nothing.
 //!
 //! One window stays open on a provider that drops its own pending requests when its turn ends and
 //! drops a late answer with no word back: an answer that reaches the driver in that window returns
@@ -35,7 +36,7 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::params_and_results::{
     ProviderRequestAnswer, RespondToRequestParams,
 };
-use sidekicks_provider::port::question::ToolServerAnswerDelivery;
+use sidekicks_provider::port::question::{QuestionReply, ToolServerAnswerDelivery};
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::appender::SessionEventDraft;
@@ -44,7 +45,8 @@ use crate::auto_title::message_first_words;
 use crate::driver_resolution::read_run_driver;
 use crate::questions::QuestionSettledState;
 use crate::questions::answer_text::compose_answer_text;
-use crate::questions::orphaned_answers::insert_orphaned_answer_statement;
+use crate::questions::close::canceled_reason;
+use crate::questions::orphaned_answers::insert_orphaned_reply_statement;
 use crate::questions::schema::QuestionState;
 use crate::questions::service::{
     HeldRequestAnswerer, KeptAnswer, QuestionError, QuestionResolution, QuestionsService,
@@ -63,23 +65,23 @@ struct OrphanedAnswer<'a> {
 }
 
 impl QuestionsService {
-    /// Answers every question of `request`'s record from `device_id` and answers its state, or
-    /// `kept` for an answer the tool server kept for its next ask, the question left open.
-    /// Refused `question.notFound` for an id no record holds, `question.notWaiting` for a question
-    /// its agent does not wait for, `question.waitingForRun` for one that still waits for its run,
-    /// `question.answersIncomplete` for a list that does not answer every question and
-    /// `question.answerInvalid` for an answer its question cannot take, each with nothing sent.
-    /// Names the session and run of an orphaned answer, kept because no provider request held its
-    /// question.
+    /// Answers every question of `request`'s record from `device_id`, or closes its tool server's
+    /// form unanswered, and answers its state, or `kept` for a reply the tool server kept for its
+    /// next ask, the question left open. Refused `question.notFound` for an id no record holds,
+    /// `question.notWaiting` for a question its agent does not wait for, `question.waitingForRun`
+    /// for one that still waits for its run, `question.notClosable` for a close of a question that
+    /// is no tool server's form, `question.answersIncomplete` for a list that does not answer
+    /// every question and `question.answerInvalid` for an answer its question cannot take, each
+    /// with nothing sent. Names the session and run of an orphaned answer, kept because no
+    /// provider request held its question.
     /// Fails as the driver or the wait fails, nothing written, or as the write fails after the
-    /// answer went out.
+    /// reply went out.
     pub async fn resolve_question(
         &self,
         request: QuestionResolveRequest,
         device_id: DeviceId,
     ) -> Result<QuestionResolution, QuestionError> {
-        let question_id = request.question_id;
-        let answers = request.answers.into_vec();
+        let question_id = request.question_id();
         let _question_hold = self.question_lock.acquire(question_id).await;
         let (stored, asked) = self
             .reads
@@ -107,8 +109,25 @@ impl QuestionsService {
             return Err(question_waiting_for_run(question_id).into());
         }
         let asked = asked.ok_or(QuestionError::AskedMissing { question_id })?;
-        let is_wait_held = matches!(stored.holder, QuestionHolder::Wait(_));
-        check_answers(question_id, asked_pages(&asked), &answers, is_wait_held)?;
+        let answers = match request {
+            QuestionResolveRequest::Answers(request) => request.answers.into_vec(),
+            QuestionResolveRequest::Close(request) => {
+                let (state, orphaned) = self
+                    .close_question(
+                        question_id,
+                        stored.session_id,
+                        &stored.holder,
+                        &asked,
+                        request.close,
+                    )
+                    .await?;
+                return Ok(QuestionResolution {
+                    response: QuestionResolveResponse { question_id, state },
+                    orphaned,
+                });
+            }
+        };
+        check_answers(question_id, asked_pages(&asked), &answers)?;
         let (state, orphaned): (QuestionResolveState, _) = match stored.holder {
             QuestionHolder::Wait(wait_id) => {
                 // A wait's row whose record is a run's has no record of its own.
@@ -187,7 +206,12 @@ impl QuestionsService {
             return Ok((state.into(), is_orphaned.then_some((session_id, run_id))));
         };
         let delivery = self
-            .send_answers(run_id, held.request_id, &held.answered_by, answers)
+            .send_reply(
+                run_id,
+                held.request_id,
+                &held.answered_by,
+                QuestionReply::Answers(answers),
+            )
             .await?;
         let state = match delivery {
             ToolServerAnswerDelivery::Delivered => {
@@ -196,7 +220,7 @@ impl QuestionsService {
                     .0
             }
             ToolServerAnswerDelivery::Kept => {
-                if self.keep_answer(&question_id, KeptAnswer { message, device_id }) {
+                if self.keep_answer(&question_id, KeptAnswer::Answers { message, device_id }) {
                     return Ok((QuestionResolveState::Kept, None));
                 }
                 // Let go meanwhile: the question was settled, so its state is read back.
@@ -209,10 +233,10 @@ impl QuestionsService {
         Ok((state.into(), None))
     }
 
-    /// Settles answered the open question `session_id`'s tool server asked under `request_id`,
-    /// whose answer was kept, in one write with the person's turn and the run's move, a question
-    /// no longer held left as it is. Fails with [`QuestionError::AnswerNotKept`] when no answer
-    /// was kept, and as the write fails.
+    /// Settles the open question `session_id`'s tool server asked under `request_id`, whose reply
+    /// was kept, in one write with the run's move: answered with the person's turn, or canceled
+    /// for a close, never with a turn. A question no longer held is left as it is. Fails with
+    /// [`QuestionError::AnswerNotKept`] when no reply was kept, and as the write fails.
     pub(crate) async fn settle_kept_answer(
         &self,
         session_id: SessionId,
@@ -225,18 +249,32 @@ impl QuestionsService {
         let Some(held) = self.held_request(&question_id) else {
             return Ok(());
         };
-        let KeptAnswer { message, device_id } = held
+        match held
             .kept_answer
-            .ok_or(QuestionError::AnswerNotKept { question_id })?;
-        self.settle_answered(
-            question_id,
-            held.session_id,
-            held.run_id,
-            message,
-            device_id,
-            None,
-        )
-        .await?;
+            .ok_or(QuestionError::AnswerNotKept { question_id })?
+        {
+            KeptAnswer::Answers { message, device_id } => {
+                self.settle_answered(
+                    question_id,
+                    held.session_id,
+                    held.run_id,
+                    message,
+                    device_id,
+                    None,
+                )
+                .await?;
+            }
+            KeptAnswer::Close(close) => {
+                self.settle_canceled(
+                    question_id,
+                    held.session_id,
+                    held.run_id,
+                    canceled_reason(close),
+                    Vec::new(),
+                )
+                .await?;
+            }
+        }
         Ok(())
     }
 
@@ -268,11 +306,11 @@ impl QuestionsService {
             {
                 orphaned_secret = Some((pages, answers));
             } else {
-                statements.push(insert_orphaned_answer_statement(
+                statements.push(insert_orphaned_reply_statement(
                     question_id,
                     session_id,
                     run_id,
-                    &answers,
+                    &QuestionReply::Answers(answers),
                 ));
             }
         }
@@ -335,15 +373,16 @@ impl QuestionsService {
             .ok_or_else(|| failure.into())
     }
 
-    /// Sends `answers` to `request_id` of `run_id` through `answered_by`: the run's driver, or the
-    /// tool server whose task asked, which answers whether a waiting request took them or it kept
-    /// them for its next ask. Fails as the driver's lookup or the send fails.
-    pub(super) async fn send_answers(
+    /// Sends `reply`, the person's answers or close, to `request_id` of `run_id` through
+    /// `answered_by`: the run's driver, or the tool server whose task asked, which answers whether
+    /// a waiting request took it or it kept it for its next ask. Fails as the driver's lookup or
+    /// the send fails.
+    pub(super) async fn send_reply(
         &self,
         run_id: RunId,
         request_id: String,
         answered_by: &HeldRequestAnswerer,
-        answers: Vec<QuestionAnswer>,
+        reply: QuestionReply,
     ) -> Result<ToolServerAnswerDelivery, QuestionError> {
         match answered_by {
             HeldRequestAnswerer::Driver => {
@@ -353,13 +392,13 @@ impl QuestionsService {
                     .respond_to_request(RespondToRequestParams {
                         run_id,
                         request_id,
-                        response: ProviderRequestAnswer::Question { answers },
+                        response: ProviderRequestAnswer::Question(reply),
                     })
                     .await?;
                 Ok(ToolServerAnswerDelivery::Delivered)
             }
             HeldRequestAnswerer::ToolServerTask(answer) => answer
-                .answer(answers)
+                .answer(reply)
                 .await
                 .map_err(QuestionError::ToolServerTask),
         }
@@ -400,8 +439,8 @@ pub(crate) fn asked_pages(asked: &QuestionAskedPayload) -> &[QuestionPrompt] {
     }
 }
 
-// The settled state a row's word reads as; none while it is open or waits for its run.
-fn settled_state(state: QuestionState) -> Option<QuestionSettledState> {
+/// The settled state a row's word reads as; none while it is open or waits for its run.
+pub(super) fn settled_state(state: QuestionState) -> Option<QuestionSettledState> {
     match state {
         QuestionState::WaitingForRun | QuestionState::Open => None,
         QuestionState::Answered => Some(QuestionSettledState::Answered),
@@ -410,12 +449,11 @@ fn settled_state(state: QuestionState) -> Option<QuestionSettledState> {
 }
 
 // Refuses a list that does not answer every page, then the first answer its page cannot take,
-// a skip of a required page among them where a workflow wait holds the record (`is_wait_held`).
+// a skip of a page its form requires among them.
 fn check_answers(
     question_id: QuestionId,
     pages: &[QuestionPrompt],
     answers: &[QuestionAnswer],
-    is_wait_held: bool,
 ) -> Result<(), DomainError> {
     if answers.len() != pages.len() {
         return Err(DomainError::new(
@@ -429,7 +467,7 @@ fn check_answers(
         })));
     }
     for (page, (prompt, answer)) in pages.iter().zip(answers).enumerate() {
-        if let Some(reason) = refused_answer(prompt, answer, is_wait_held) {
+        if let Some(reason) = refused_answer(prompt, answer) {
             return Err(answer_invalid(question_id, page, reason));
         }
     }
@@ -450,20 +488,20 @@ fn answer_invalid(
     .with_detail(json!({ "questionId": question_id, "page": page, "reason": reason }))
 }
 
-// Why `prompt` cannot take `answer`, if it cannot: a skip fits any question but a required one a
-// workflow wait holds (`is_wait_held`); a secret question takes only a secret or a skip, and only
-// it takes a secret; a path question takes only a path or a skip, and only it takes a path; picked
-// labels must be offered, one unless several are; typed text fits any question but a form field
-// whose options are its only values, and on a number or yes-or-no question it must spell a value of
-// its kind.
+// Why `prompt` cannot take `answer`, if it cannot: a skip fits any question but one whose form
+// requires it, as the asker's own schema says; a secret question takes only a secret or a skip,
+// and only it takes a secret; a path question takes only a path or a skip, and only it takes a
+// path; picked labels must be offered, one unless several are; typed text fits any question but a
+// form field whose options are its only values, and on a number or yes-or-no question it must
+// spell a value of its kind.
 fn refused_answer(
     prompt: &QuestionPrompt,
     answer: &QuestionAnswer,
-    is_wait_held: bool,
 ) -> Option<QuestionAnswerInvalidReason> {
     match answer {
-        QuestionAnswer::Skipped {} => (is_wait_held && prompt.required == Some(true))
-            .then_some(QuestionAnswerInvalidReason::SkipOnRequired),
+        QuestionAnswer::Skipped {} => {
+            (prompt.required == Some(true)).then_some(QuestionAnswerInvalidReason::SkipOnRequired)
+        }
         QuestionAnswer::Secret { .. } => {
             (!prompt.secret).then_some(QuestionAnswerInvalidReason::SecretOnPlain)
         }

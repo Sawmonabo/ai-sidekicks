@@ -565,6 +565,9 @@ interface QuestionAskedPayload {
   // a request the provider sends again after the daemon's restart finds this open record, with no
   // second record; absent where the id is longer than a provider handle.
   providerRequestId?: string;
+  // On a run's question only: true on a tool server's form, the one record a close settles and
+  // whose card offers `Accept`, `Decline` and `Cancel`; absent reads false.
+  isToolServerForm?: boolean;
   // False only on a question the agent does not wait for (Codex's `agentMessage` item carrying
   // `questions` with `delivery: "async"`): the run keeps running and no card of its own is raised.
   isAgentWaiting: boolean;
@@ -612,10 +615,11 @@ interface QuestionAskedPayload {
     // question is never secret and its `kind` is `text`.
     path?: boolean;
     // Whether the form must have this field answered. A tool server's form field and a workflow
-    // wait's question set it; on a question with options it refuses typed text, and a workflow
-    // wait's question with it true takes no skip. `default`, `minimum` and `maximum` come from a
-    // form or a Claude Code number question. Each is present only where its source sets it, and
-    // `minimum`, `maximum`, `step` and `unit` only on a `number` or `integer` question.
+    // wait's question set it; on a question with options it refuses typed text, and a question
+    // with it true takes no skip (`skipOnRequired`, nothing sent). `default`, `minimum` and
+    // `maximum` come from a form or a Claude Code number question. Each is present only where its
+    // source sets it, and `minimum`, `maximum`, `step` and `unit` only on a `number` or `integer`
+    // question.
     required?: boolean;
     // The answer the field starts from: the label of the option it preselects (several labels on a
     // field of several picks), or a typed field's value in its own type. A label is always one of
@@ -645,11 +649,12 @@ interface QuestionOpenedPayload {
 interface QuestionCanceledPayload {
   sessionId: SessionId;
   questionId: QuestionId;
-  // Its turn was interrupted, its provider withdrew the request, or its run ended, a restart of
-  // the background service among the ways a run ends. Where the run ended, the reason is read from
-  // its end state, never from which report arrived first: every `interrupted` end (the person's,
-  // an undo, a spend limit) is `interrupted`.
-  reason: "interrupted" | "withdrawn" | "runEnded";
+  // Its turn was interrupted, its provider withdrew the request, its run ended, a restart of the
+  // background service among the ways a run ends, or the person closed a tool server's form with
+  // `Decline` (`declined`) or `Cancel` or Esc (`canceled`). Where the run ended, the reason is read
+  // from its end state, never from which report arrived first: every `interrupted` end (the
+  // person's, an undo, a spend limit) is `interrupted`.
+  reason: "interrupted" | "withdrawn" | "runEnded" | "declined" | "canceled";
 }
 
 // question.wait.settled — the write that ended a workflow form or reply wait settled the question
@@ -663,7 +668,8 @@ interface QuestionWaitSettledPayload {
   outcome: "answered" | "timedOut" | "ended";
 }
 
-// question.resolve — one call answers every page. Per question the answer is exactly one of: the
+// question.resolve — one call answers every page, or closes a tool server's form unanswered.
+// Per question the answer is exactly one of: the
 // picked labels, typed text, a secret, a picked folder's path, or a skip — which is why the arms
 // are a closed union rather than five optional members. A path page's answer leaves the page as the
 // folder chooser's file token, and the desktop's main process puts the path it stands for in its
@@ -676,18 +682,30 @@ type QuestionAnswer =
   | { kind: "secret"; value: string }
   | { kind: "path"; path: string }
   | { kind: "skipped" };
-interface QuestionResolveRequest {
-  questionId: QuestionId;
-  // One entry per question, in the record's own order. Every question is answered together when the
-  // last page is answered, so a partial list is refused rather than half-applied.
-  answers: QuestionAnswer[];
-}
+type QuestionResolveRequest =
+  | {
+      questionId: QuestionId;
+      // One entry per question, in the record's own order. Every question is answered together
+      // when the last page is answered, so a partial list is refused rather than half-applied.
+      answers: QuestionAnswer[];
+      close?: never;
+    }
+  | {
+      questionId: QuestionId;
+      answers?: never;
+      // A tool server's form closed from its card: `Decline`, or `Cancel` and Esc. Its server is
+      // sent `decline` or `cancel` with no content, the record settles `canceled` with
+      // `question.canceled` carrying this reason, no turn is written and the run keeps running. A
+      // close of any other record is refused `question.notClosable`, nothing sent.
+      close: "declined" | "canceled";
+    };
 interface QuestionResolveResponse {
   questionId: QuestionId;
   // The record is the receipt: a question that has been answered cannot be answered again, and a
-  // second call reads this state rather than re-applying. `kept` is a tool server's question whose
-  // answer the server kept for its next ask: the question stays open and its run keeps waiting
-  // until that ask settles it.
+  // second call reads this state rather than re-applying. `canceled` is a record that ended
+  // unanswered: closed by the person, or canceled with the turn that held it. `kept` is a tool
+  // server's question whose answer or close the server kept for its next ask: the question stays
+  // open and its run keeps waiting until that ask settles it.
   state: "answered" | "canceled" | "kept";
 }
 ```

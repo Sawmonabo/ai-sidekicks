@@ -8,7 +8,8 @@ use futures::FutureExt as _;
 use serde_json::{Value, json};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::question::{
-    QuestionAnswer, QuestionId, QuestionPrompt, QuestionResolveRequest, QuestionResolveState,
+    QuestionAnswersRequest, QuestionId, QuestionPrompt, QuestionResolveRequest,
+    QuestionResolveState,
 };
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -21,7 +22,7 @@ use sidekicks_provider::driver::test_registry::{
     bind_run_to_first_provider, registry_of_first_provider,
 };
 use sidekicks_provider::port::question::{
-    ProviderQuestion, ProviderQuestionWithdrawal, WaitingQuestionOpening,
+    ProviderQuestion, ProviderQuestionWithdrawal, QuestionReply, WaitingQuestionOpening,
 };
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -48,8 +49,8 @@ use crate::run::engine::RunEngine;
 use crate::run::engine::test_fixture::{insert_run, test_engine};
 use crate::run::state_change::{RunStateChange, RunWriteCompanions};
 
-/// Each answer the stand-in driver was handed: its request id and its answers.
-pub(super) type HandedAnswers = Arc<Mutex<Vec<(String, Vec<QuestionAnswer>)>>>;
+/// Each reply the stand-in driver was handed: its request id and the reply.
+pub(super) type HandedAnswers = Arc<Mutex<Vec<(String, QuestionReply)>>>;
 
 /// A running run bound to a stand-in driver, its engine, the log with the queued answers'
 /// statements, and the questions service.
@@ -114,13 +115,13 @@ impl Fixture {
         let ending_engine = is_run_ended_on_answer.then(|| Arc::clone(&engine));
         let mut driver = MockProviderDriver::new();
         driver.expect_respond_to_request().returning(move |params| {
-            let ProviderRequestAnswer::Question { answers } = params.response else {
+            let ProviderRequestAnswer::Question(reply) = params.response else {
                 panic!("the questions service answers only questions");
             };
             recorded
                 .lock()
                 .expect("the test's record is never poisoned")
-                .push((params.request_id, answers));
+                .push((params.request_id, reply));
             let ending_engine = ending_engine.clone();
             async move {
                 if let Some(engine) = ending_engine {
@@ -215,6 +216,7 @@ impl Fixture {
             questions: serde_json::from_value::<Vec<QuestionPrompt>>(pages)
                 .expect("the test's pages read"),
             is_agent_waiting,
+            is_tool_server_form: false,
         }
     }
 
@@ -237,13 +239,14 @@ impl Fixture {
     ) -> Result<QuestionResolution, QuestionError> {
         self.questions
             .resolve_question(
-                QuestionResolveRequest {
+                QuestionResolveRequest::Answers(QuestionAnswersRequest {
                     question_id,
                     answers: BoundedVec::new(
                         serde_json::from_value(answers).expect("the test's answers read"),
                     )
                     .expect("the test answers at least once"),
-                },
+                    close: None,
+                }),
                 DeviceId::new("device-1".to_owned()).expect("a device id"),
             )
             .await

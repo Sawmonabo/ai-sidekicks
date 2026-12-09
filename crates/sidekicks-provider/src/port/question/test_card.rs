@@ -15,8 +15,8 @@ use sidekicks_contracts::session::id::SessionId;
 use tokio::sync::{Notify, Semaphore, watch};
 
 use crate::port::question::{
-    ProviderQuestion, ProviderQuestionWithdrawal, QuestionPort, ToolServerAnswerDelivery,
-    ToolServerQuestionAnswer, WaitingQuestionOpening,
+    ProviderQuestion, ProviderQuestionWithdrawal, QuestionPort, QuestionReply,
+    ToolServerAnswerDelivery, ToolServerQuestionAnswer, WaitingQuestionOpening,
 };
 
 /// One question on the card with its answerer, a tool server's, or none for a driver's.
@@ -164,22 +164,34 @@ impl QuestionCard {
         }
     }
 
-    /// Waits for an open question and answers the oldest with `answers` through its answerer: a
-    /// delivered answer closes it, and a kept one leaves it open at the front of the card, as the
-    /// questions service keeps a kept answer's question open until its settle. Fails the test
-    /// when the answerer fails.
+    /// Waits for an open question and answers the oldest with `answers` through its answerer, as
+    /// [`Self::reply_open`] does.
     pub async fn answer_open(&self, answers: Vec<QuestionAnswer>) -> ProviderQuestion {
-        self.try_answer_open(answers)
-            .await
-            .expect("the answer is sent")
+        self.reply_open(QuestionReply::Answers(answers)).await
     }
 
-    /// Answers the oldest open question as [`Self::answer_open`] does, once one is open; when its
-    /// answerer fails, the question is put back open at the front of the card, as the questions
-    /// service leaves a question open whose answer was not sent, and the answerer's error returned.
+    /// Waits for an open question and replies to the oldest with `reply` through its answerer: a
+    /// delivered reply closes it, and a kept one leaves it open at the front of the card, as the
+    /// questions service keeps a kept reply's question open until its settle. Fails the test
+    /// when the answerer fails.
+    pub async fn reply_open(&self, reply: QuestionReply) -> ProviderQuestion {
+        self.try_reply_open(reply).await.expect("the reply is sent")
+    }
+
+    /// Answers the oldest open question with `answers`, as [`Self::try_reply_open`] does.
     pub async fn try_answer_open(
         &self,
         answers: Vec<QuestionAnswer>,
+    ) -> Result<ProviderQuestion, Box<dyn Error + Send + Sync>> {
+        self.try_reply_open(QuestionReply::Answers(answers)).await
+    }
+
+    /// Replies to the oldest open question as [`Self::reply_open`] does, once one is open; when its
+    /// answerer fails, the question is put back open at the front of the card, as the questions
+    /// service leaves a question open whose reply was not sent, and the answerer's error returned.
+    pub async fn try_reply_open(
+        &self,
+        reply: QuestionReply,
     ) -> Result<ProviderQuestion, Box<dyn Error + Send + Sync>> {
         loop {
             let asked = self.asked.notified();
@@ -191,7 +203,7 @@ impl QuestionCard {
             if let Some((question, answer)) = open {
                 let answer =
                     answer.expect("a question answered on the card has a tool server's answerer");
-                let delivery = answer.answer(answers).await;
+                let delivery = answer.answer(reply).await;
                 match delivery {
                     Ok(ToolServerAnswerDelivery::Delivered) => self.closed.notify_waiters(),
                     Ok(ToolServerAnswerDelivery::Kept) | Err(_) => {

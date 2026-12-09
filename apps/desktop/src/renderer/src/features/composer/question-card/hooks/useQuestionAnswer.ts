@@ -26,7 +26,7 @@ export type ResolveQuestionCall = (
 export interface QuestionAnswerHandle {
   readonly delivery: AnswerDelivery;
   /** Deliver one answer per question, or do nothing while one is out or already taken. */
-  readonly answer: (answers: QuestionResolveRequest["answers"]) => void;
+  readonly answer: (answers: NonNullable<QuestionResolveRequest["answers"]>) => void;
 }
 
 /**
@@ -40,7 +40,7 @@ export function useQuestionAnswer(
 ): QuestionAnswerHandle {
   const [delivery, setDelivery] = useState<AnswerDelivery>(UNSENT_ANSWER_DELIVERY);
   const answer = useCallback(
-    (answers: QuestionResolveRequest["answers"]) => {
+    (answers: NonNullable<QuestionResolveRequest["answers"]>) => {
       if (delivery.status === "delivering" || delivery.status === "accepted") {
         return;
       }

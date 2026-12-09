@@ -243,6 +243,24 @@ impl ClaudeSessionStream {
         MAX_SAFE_INTEGER + 1 + self.unnumbered_turns.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Who has a call open whose tool's name starts `tool_prefix`, each once: `None` for the lead,
+    /// else the helper's id.
+    pub(crate) fn open_callers_of(&self, tool_prefix: &str) -> Vec<Option<String>> {
+        let readings = self.lock();
+        let lead = readings
+            .open_tool_calls
+            .values()
+            .any(|call| call.tool_name().as_str().starts_with(tool_prefix))
+            .then_some(None);
+        let mut callers: Vec<Option<String>> = lead.into_iter().collect();
+        for helper_id in readings.helper_tool_calls.helpers_calling(tool_prefix) {
+            if !callers.iter().flatten().any(|caller| caller == helper_id) {
+                callers.push(Some(helper_id.to_owned()));
+            }
+        }
+        callers
+    }
+
     /// Who sent the open turn's messages from other sessions.
     pub(crate) fn turn_senders(&self) -> ClaudeTurnSenders {
         self.lock().turn_senders.clone()

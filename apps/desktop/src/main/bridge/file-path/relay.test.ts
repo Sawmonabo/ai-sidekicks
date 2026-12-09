@@ -122,5 +122,8 @@ describe("a question card's answers", () => {
         TypeError,
       );
     }
+    // A tool server's form closed unanswered carries no answers and crosses as sent.
+    const closed = { questionId: SESSION_ID, close: "declined" };
+    expect(swapTokensForPaths(refs, page, QUESTION_RESOLVE, closed)).toBe(closed);
   });
 });

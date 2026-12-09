@@ -66,27 +66,32 @@ impl CallsInFlight {
     }
 
     /// Asks the elicitation `params` the server sent outside a task, under the newest call in
-    /// flight, and waits for the person's answer. `None` when no call is in flight, so no run can
+    /// flight, and waits for the person's reply. `None` when no call is in flight, so no run can
     /// be asked.
     pub(super) async fn ask_newest_call(
         &self,
         scope: &McpConnectionScope,
-        params: Value,
+        params: &Value,
     ) -> Option<QuestionOutcome> {
         let number = lock(&self.calls).last()?.number;
         Some(self.ask(scope, number, params).await)
     }
 
     /// Asks the elicitation `params` under call `number`'s run, in the run's turn, and waits for
-    /// the person's answer; withdrawn when the call ended or the card did not take it.
-    async fn ask(&self, scope: &McpConnectionScope, number: u64, params: Value) -> QuestionOutcome {
+    /// the person's reply; withdrawn when the call ended or the card did not take it.
+    async fn ask(
+        &self,
+        scope: &McpConnectionScope,
+        number: u64,
+        params: &Value,
+    ) -> QuestionOutcome {
         let watches: &TaskWatches = &scope.task_watches;
         let Some((run_id, ended)) = self.run_of(number) else {
             return QuestionOutcome::Withdrawn;
         };
         let request_id = mint_tool_server_request_id();
-        let question = compose_question(scope, run_id, request_id.clone(), &params);
-        let (answer, answered) = ElicitationAnswer::open(params);
+        let question = compose_question(scope, run_id, request_id.clone(), params);
+        let (answer, answered) = ElicitationAnswer::open();
         if !watches
             .take_question(
                 scope,
@@ -134,8 +139,8 @@ impl CallsInFlight {
 
 impl TrackedCall<'_> {
     /// Asks the elicitation `params` under this call's run, as a 2026-07-28 server's input
-    /// request on the call itself asks, and waits for the person's answer.
-    pub(super) async fn ask(&self, scope: &McpConnectionScope, params: Value) -> QuestionOutcome {
+    /// request on the call itself asks, and waits for the person's reply.
+    pub(super) async fn ask(&self, scope: &McpConnectionScope, params: &Value) -> QuestionOutcome {
         self.calls.ask(scope, self.number, params).await
     }
 }
@@ -160,7 +165,8 @@ impl Drop for TrackedCall<'_> {
 mod tests {
     use rstest::rstest;
     use serde_json::{Value, json};
-    use sidekicks_provider::port::question::is_tool_server_request_id;
+    use sidekicks_contracts::question::QuestionClose;
+    use sidekicks_provider::port::question::{QuestionReply, is_tool_server_request_id};
     use tokio::time::{Duration, timeout};
 
     use crate::client::tasks::McpToolCallEnd;
@@ -229,17 +235,43 @@ mod tests {
         calls[1].1["params"]["inputResponses"]["k1"].clone()
     }
 
-    // Mutations: in `connection.rs`'s `create_elicitation`, answer `cancel` instead of asking
-    // `ask_newest_call`; in `CallsInFlight::track`, record another run; or in
-    // `revision_2026_07_28::call_tool`, fail an `InputRequired` round instead of answering it; or
-    // in `CallsInFlight::ask`, mint the question's id anywhere but `mint_tool_server_request_id`.
+    // A person's answer goes to the server as `accept` with the form's content, and a close as
+    // `decline` or `cancel` with none, and the call goes on to its result. Mutations: in
+    // `connection.rs`'s `create_elicitation`, answer `cancel` instead of asking `ask_newest_call`;
+    // in `CallsInFlight::track`, record another run; or in `revision_2026_07_28::call_tool`, fail
+    // an `InputRequired` round instead of answering it; or in `CallsInFlight::ask`, mint the
+    // question's id anywhere but `mint_tool_server_request_id`; or send a close as `accept`.
     #[rstest]
-    #[case::a_2025_11_25_request(eliciting_v1_server(), v1_answer)]
-    #[case::a_2026_07_28_input_round(eliciting_v2_server(), v2_answer)]
+    #[case::a_2025_11_25_request(
+        eliciting_v1_server(),
+        v1_answer,
+        QuestionReply::Answers(board_answer()),
+        board_accepted()
+    )]
+    #[case::a_2026_07_28_input_round(
+        eliciting_v2_server(),
+        v2_answer,
+        QuestionReply::Answers(board_answer()),
+        board_accepted()
+    )]
+    #[case::a_2025_11_25_request_declined(
+        eliciting_v1_server(),
+        v1_answer,
+        QuestionReply::Close(QuestionClose::Declined),
+        json!({ "action": "decline" })
+    )]
+    #[case::a_2026_07_28_input_round_canceled(
+        eliciting_v2_server(),
+        v2_answer,
+        QuestionReply::Close(QuestionClose::Canceled),
+        json!({ "action": "cancel" })
+    )]
     #[tokio::test]
     async fn a_plain_calls_question_reaches_the_card_under_its_run(
         #[case] responder: Responder,
         #[case] server_answer: fn(&TestServer) -> Value,
+        #[case] reply: QuestionReply,
+        #[case] expected_answer: Value,
     ) {
         let (client, card) = test_client();
         let (connection, server) = open_test_server(&client, responder).await;
@@ -251,7 +283,7 @@ mod tests {
         let (end, question) = timeout(Duration::from_secs(60), async {
             tokio::join!(
                 call_tool_as_dispatched(&connection, call, &sink, &contact),
-                card.answer_open(board_answer()),
+                card.reply_open(reply),
             )
         })
         .await
@@ -269,7 +301,8 @@ mod tests {
             is_tool_server_request_id(&question.request_id),
             "the question's id is minted for the start's withdrawal to find"
         );
-        assert_eq!(server_answer(&server), board_accepted());
+        assert_eq!(server_answer(&server), expected_answer);
+        assert!(question.is_tool_server_form);
         assert!(sink.recorded().is_empty(), "a plain call records no task");
     }
 

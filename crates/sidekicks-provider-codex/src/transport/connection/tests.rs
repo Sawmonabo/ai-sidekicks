@@ -7,7 +7,9 @@ use rstest::rstest;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::question::QuestionClose;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::port::question::QuestionReply;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::Notify;
 
@@ -251,6 +253,54 @@ async fn a_server_request_nothing_decides_is_refused(
     }));
 
     assert_eq!(service.next_sent().await, expected);
+}
+
+// A person's close of a tool server's form goes to Codex as `decline` or `cancel` with no
+// `content`, and that answer is the only frame written, so nothing interrupts the turn. Kills: a
+// close composed as `accept`, a `content` member sent beside it, or the two actions swapped.
+#[rstest]
+#[case::declined(QuestionClose::Declined, "decline")]
+#[case::canceled(QuestionClose::Canceled, "cancel")]
+#[tokio::test]
+async fn a_closed_tool_server_form_is_answered_with_its_action_alone(
+    #[case] close: QuestionClose,
+    #[case] action: &str,
+) {
+    let held = Arc::new(Notify::new());
+    let (connection, mut service, _events) = connect(
+        usize::MAX,
+        Some(Arc::new(TestResponder::Hold(Arc::clone(&held)))),
+    );
+    service.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "mcpServer/elicitation/request",
+        "params": {
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+            "serverName": "tracker",
+            "mode": "form",
+            "message": "Which board?",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "board": { "type": "string" } },
+                "required": ["board"],
+            },
+        },
+    }));
+    held.notified().await;
+
+    let reply = QuestionReply::Close(close);
+    connection
+        .answer_held_request("7", &CodexServerRequestAnswer::Replied { reply })
+        .await
+        .expect("the close is sent");
+
+    assert_eq!(
+        service.next_sent().await,
+        json!({ "jsonrpc": "2.0", "id": 7, "result": { "action": action } })
+    );
+    assert!(service.sent.try_recv().is_err(), "nothing else was sent");
 }
 
 #[tokio::test]

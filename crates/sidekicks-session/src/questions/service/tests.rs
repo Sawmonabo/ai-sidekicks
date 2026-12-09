@@ -6,8 +6,9 @@
 use futures::FutureExt as _;
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::question::QuestionAnswer;
-use sidekicks_provider::port::question::{ToolServerAnswerDelivery, ToolServerQuestionAnswer};
+use sidekicks_provider::port::question::{
+    QuestionReply, ToolServerAnswerDelivery, ToolServerQuestionAnswer,
+};
 
 use super::QuestionError;
 use super::test_fixture::{Fixture, HandedAnswers, choice_page};
@@ -23,13 +24,13 @@ mod waits;
 /// The secret the tests answer with, which no stored row may hold.
 const SECRET: &str = "the-secret-value-41";
 
-/// A stand-in tool-server task that records each answer it is sent and answers with its delivery.
+/// A stand-in tool-server task that records each reply it is sent and answers with its delivery.
 struct RecordingTaskAnswer(HandedAnswers, ToolServerAnswerDelivery);
 
 impl ToolServerQuestionAnswer for RecordingTaskAnswer {
     fn answer(
         &self,
-        answers: Vec<QuestionAnswer>,
+        reply: QuestionReply,
     ) -> futures::future::BoxFuture<
         '_,
         Result<ToolServerAnswerDelivery, Box<dyn std::error::Error + Send + Sync>>,
@@ -37,7 +38,7 @@ impl ToolServerQuestionAnswer for RecordingTaskAnswer {
         self.0
             .lock()
             .expect("the test's record is never poisoned")
-            .push(("task".to_owned(), answers));
+            .push(("task".to_owned(), reply));
         let delivery = self.1;
         async move { Ok(delivery) }.boxed()
     }

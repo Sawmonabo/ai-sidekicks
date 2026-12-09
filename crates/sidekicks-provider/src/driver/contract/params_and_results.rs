@@ -16,7 +16,6 @@ use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBinding;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::ProviderToolMetadata;
-use sidekicks_contracts::question::QuestionAnswer;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::session::controls::methods::{
@@ -28,6 +27,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use crate::driver::capabilities::{DriverCapabilities, DriverCapabilityFlag};
 use crate::driver::run_control::PickedSkill;
 use crate::port::permission_ask::ProviderPermissionAnswer;
+use crate::port::question::QuestionReply;
 
 /// Where a session's provider process stands, as its driver holds it: the one predicate the
 /// session controls choose their arm by.
@@ -156,16 +156,14 @@ pub struct RespondToRequestParams {
     pub response: ProviderRequestAnswer,
 }
 
-/// The daemon's answer to one request a driver raised: the person's answers to a question, one per
-/// question in the request's own order, or the approval pipeline's answer to a permission ask. A
-/// secret answer's value reaches only the driver.
+/// The daemon's answer to one request a driver raised: the person's reply to a question, an
+/// answer per question in the request's own order or a tool server's form closed unanswered, or
+/// the approval pipeline's answer to a permission ask. A secret answer's value reaches only the
+/// driver.
 #[derive(Debug)]
 pub enum ProviderRequestAnswer {
-    /// The answers to a question.
-    Question {
-        /// One answer per question, in the request's order.
-        answers: Vec<QuestionAnswer>,
-    },
+    /// The person's reply to a question.
+    Question(QuestionReply),
     /// The answer to a permission ask.
     Permission(ProviderPermissionAnswer),
 }

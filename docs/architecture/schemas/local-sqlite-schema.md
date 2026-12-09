@@ -828,20 +828,23 @@ CREATE TABLE question_answer_items (
 CREATE INDEX idx_question_answer_items_question ON question_answer_items(question_id);
 
 -- Owner: Plan-010
--- Each answer given while no provider request held its question, as after a restart before the
--- provider asked again, written in the answer's own write; a question answered while a request
--- held it has none. The question asked again and the run's continue each claim their mark before
--- the answer goes out, so neither hand repeats. An answer holding a secret has no row: it is kept
+-- Each answer given, or tool server's form closed, while no provider request held its question,
+-- as after a restart before the provider asked again, written in the reply's own write; a question
+-- replied to while a request held it has none. The question asked again and the run's continue
+-- each claim their mark before the reply goes out, so neither hand repeats; the continue reads a
+-- close as one line, `Declined` or `Canceled`. An answer holding a secret has no row: it is kept
 -- in the daemon's memory only and lost at its next stop.
 CREATE TABLE question_orphaned_answers (
   question_id         TEXT PRIMARY KEY,  -- no REFERENCES: the questions are rebuilt from the log, and this row
                                          -- outlives a rebuild; a session purge deletes it
   session_id          TEXT NOT NULL,
   run_id              TEXT NOT NULL,
-  answer              TEXT NOT NULL,     -- JSON: the answers as question.resolve took them
+  answer              TEXT,              -- JSON: the answers as question.resolve took them, or
+  close               TEXT CHECK(close IN ('declined', 'canceled')), -- how the form closed
   recorded_at         TEXT NOT NULL,
   call_handed_at      TEXT,              -- the question asked again took it
-  continue_handed_at  TEXT               -- the run's continue took it
+  continue_handed_at  TEXT,              -- the run's continue took it
+  CHECK((answer IS NULL) <> (close IS NULL))
 ) STRICT;
 
 CREATE INDEX idx_question_orphaned_answers_session ON question_orphaned_answers(session_id);

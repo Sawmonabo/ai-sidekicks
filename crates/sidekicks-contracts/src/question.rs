@@ -1,17 +1,18 @@
 //! A question record and the one call that answers it. An agent's held question on either
 //! provider, a tool server's question and a workflow step waiting for a form or a chat reply all
 //! become one question record the screen renders (`question.asked`), answered by one call
-//! (`question.resolve`). The daemon holds an agent's or a tool server's question with no timer, and
-//! a workflow wait's question ends with its wait (`question.wait.settled`); each card is rebuilt on
-//! a reload and on every linked device, the first answer settles it everywhere, and a later answer
-//! reads back the settled state rather than applying again.
+//! (`question.resolve`), which also closes a tool server's form unanswered. The daemon holds an
+//! agent's or a tool server's question with no timer, and a workflow wait's question ends with its
+//! wait (`question.wait.settled`); each card is rebuilt on a reload and on every linked device, the
+//! first answer or close settles it everywhere, and a later call reads back the settled state
+//! rather than applying again.
 //!
 //! A secret answer is delivered and never stored: it reaches no event payload, no projection and
 //! no artifact, and the person's turn records only that a secret was answered.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use strum::VariantArray;
+use strum::{IntoStaticStr, VariantArray};
 
 use crate::free_form_string::FilesystemPath;
 use crate::internal::branded::branded_uuid_id;
@@ -233,7 +234,7 @@ pub struct QuestionPrompt {
     pub path: bool,
     /// Whether the form must have this field answered. A tool server's form field and a workflow
     /// wait's question set it; a producer that sets it on a question with options makes that
-    /// question refuse typed text, and a workflow wait's question with it true takes no skip.
+    /// question refuse typed text, and a question with it true takes no skip.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -449,6 +450,10 @@ question_asked! {
         )]
         #[schemars(with = "Never")]
         pub form_schema: Option<Never>,
+        /// Whether the question is a tool server's form, the one record a close settles and whose
+        /// card offers `Accept`, `Decline` and `Cancel`; absent reads false.
+        #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+        pub is_tool_server_form: bool,
     }
 }
 
@@ -482,6 +487,14 @@ question_asked! {
         )]
         #[schemars(with = "JsonRecord")]
         pub form_schema: Option<JsonRecord>,
+        /// Only a run's question is a tool server's form.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub is_tool_server_form: Option<Never>,
     }
 }
 
@@ -507,7 +520,8 @@ pub struct QuestionOpenedPayload {
 }
 
 /// Why an open question ended unanswered: its turn was interrupted, its provider withdrew the
-/// request, or its run ended, a restart of the background service among the ways a run ends.
+/// request, its run ended, a restart of the background service among the ways a run ends, or the
+/// person closed a tool server's form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum QuestionCanceledReason {
@@ -517,10 +531,15 @@ pub enum QuestionCanceledReason {
     Withdrawn,
     /// Its run ended.
     RunEnded,
+    /// The person declined the tool server's form.
+    Declined,
+    /// The person canceled the tool server's form.
+    Canceled,
 }
 
-/// `question.canceled`: an open question, or one waiting for its run, ended unanswered, so its card
-/// stays closed after a reload and on every device, and no `user.message.sent` is written.
+/// `question.canceled`: an open question, or one waiting for its run, ended unanswered, by its
+/// turn, its provider or its run, or by the person closing a tool server's form, so its card stays
+/// closed after a reload and on every device, and no `user.message.sent` is written.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QuestionCanceledPayload {
@@ -593,39 +612,115 @@ pub enum QuestionAnswer {
     Skipped {},
 }
 
-/// `question.resolve`: every answer at once, one per question in the record's own order. The
-/// daemon refuses a list that does not answer every question rather than applying half of it.
+/// How a person closes a tool server's form unanswered: `Decline`, or `Cancel` and Esc. Its server
+/// is sent `decline` or `cancel` with no content, and the turn keeps running.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    IntoStaticStr,
+    VariantArray,
+)]
+#[serde(rename_all = "camelCase")]
+#[strum(serialize_all = "camelCase")]
+pub enum QuestionClose {
+    /// Declined: the person says no to the form.
+    Declined,
+    /// Canceled: the person dismissed the form without a choice.
+    Canceled,
+}
+
+/// `question.resolve`'s answers: every answer at once, one per question in the record's own
+/// order. The daemon refuses a list that does not answer every question rather than applying
+/// half of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(inline)]
 #[garde(allow_unvalidated)]
-pub struct QuestionResolveRequest {
+pub struct QuestionAnswersRequest {
     /// The question.
     pub question_id: QuestionId,
     /// The answers.
     pub answers: BoundedVec<QuestionAnswer, 1, { usize::MAX }>,
+    /// Only a close names how the form closed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Never")]
+    pub close: Option<Never>,
 }
 
-/// The state `question.resolve` replies with: the record answered or canceled, or the answer kept
-/// for the tool server's next ask.
+/// `question.resolve`'s close of a tool server's form, unanswered; the daemon refuses a close of
+/// any other question.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(inline)]
+#[garde(allow_unvalidated)]
+pub struct QuestionCloseRequest {
+    /// The question.
+    pub question_id: QuestionId,
+    /// Only an answer carries answers.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Never")]
+    pub answers: Option<Never>,
+    /// How the person closed the form.
+    pub close: QuestionClose,
+}
+
+/// `question.resolve`: the request either answers every question of the record or closes a tool
+/// server's form unanswered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(untagged)]
+pub enum QuestionResolveRequest {
+    /// Every answer at once.
+    Answers(#[garde(dive)] QuestionAnswersRequest),
+    /// A tool server's form closed unanswered.
+    Close(#[garde(dive)] QuestionCloseRequest),
+}
+
+impl QuestionResolveRequest {
+    /// The question the request answers or closes.
+    pub fn question_id(&self) -> QuestionId {
+        match self {
+            Self::Answers(request) => request.question_id,
+            Self::Close(request) => request.question_id,
+        }
+    }
+}
+
+/// The state `question.resolve` replies with: the record answered or ended unanswered, or the
+/// reply kept for the tool server's next ask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum QuestionResolveState {
     /// Answered.
     Answered,
-    /// Canceled with the turn that held it.
+    /// Ended unanswered: closed by the person, or canceled with the turn that held it.
     Canceled,
-    /// The answer is kept for the tool server's next ask; the question stays open.
+    /// The reply is kept for the tool server's next ask; the question stays open.
     Kept,
 }
 
-/// The `question.resolve` result: the record's settled state, or the kept answer.
+/// The `question.resolve` result: the record's settled state, or the kept reply.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct QuestionResolveResponse {
     /// The question.
     pub question_id: QuestionId,
-    /// The record's settled state, or `kept` for an answer kept for the tool server's next ask.
+    /// The record's settled state, or `kept` for a reply kept for the tool server's next ask.
     pub state: QuestionResolveState,
 }
 
@@ -633,7 +728,8 @@ pub struct QuestionResolveResponse {
 /// question, a path for a question that takes none, a label the question does not offer, several
 /// labels for a question that takes one, typed text for a question that takes only its options,
 /// typed text that is not a value of the question's kind (a number, a whole number or a flag), a
-/// skip of a workflow wait's required question, or a value its workflow form field does not take.
+/// skip of a field its form requires (a workflow wait's required question or a tool server's
+/// required field), or a value its workflow form field does not take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum QuestionAnswerInvalidReason {
@@ -655,7 +751,8 @@ pub enum QuestionAnswerInvalidReason {
     NotAWholeNumber,
     /// Typed text that is neither `true` nor `false` for a yes-or-no question.
     NotAFlag,
-    /// A skip for a question a workflow wait holds with `required` true.
+    /// A skip of a field its form requires: a workflow wait's required question or a tool
+    /// server's required field.
     SkipOnRequired,
     /// A value its workflow form field's schema does not take once the kind check passed it: out
     /// of its bounds or another limit the field sets, or a required field left out. Typed text that
@@ -666,7 +763,7 @@ pub enum QuestionAnswerInvalidReason {
 methods! {
     /// The `question.*` methods a client calls.
     pub const QUESTION_METHOD_DESCRIPTORS = [
-        /// Answers every question of one record.
+        /// Answers every question of one record, or closes a tool server's form unanswered.
         QuestionResolve = mutation "question.resolve" {
             mutating: true,
             params: QuestionResolveRequest,
@@ -674,7 +771,9 @@ methods! {
             refusals: [
                 QuestionNotFound,
                 QuestionNotWaiting,
+                QuestionNotClosable,
                 QuestionWaitingForRun,
+                QuestionWaitNotHeld,
                 QuestionAnswersIncomplete,
                 QuestionAnswerInvalid,
             ],
@@ -701,6 +800,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<QuestionWaitSettledPayload>(),
         Definition::read::<QuestionAnswer>(),
         Definition::read::<QuestionAnswerInvalidReason>(),
+        Definition::read::<QuestionClose>(),
         Definition::read::<QuestionResolveRequest>(),
         Definition::read::<QuestionResolveState>(),
         Definition::read::<QuestionResolveResponse>(),

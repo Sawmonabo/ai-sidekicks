@@ -1,8 +1,11 @@
 use std::sync::Arc;
 
+use rstest::rstest;
 use serde_json::{Value, json};
-use sidekicks_provider::port::question::QuestionPort;
+use sidekicks_contracts::question::QuestionClose;
+use sidekicks_provider::driver::contract::params_and_results::ProviderRequestAnswer;
 use sidekicks_provider::port::question::test_card::QuestionCard;
+use sidekicks_provider::port::question::{QuestionPort, QuestionReply};
 
 use super::ClaudeRequestSession;
 use crate::run::controls::claude_dialog_session;
@@ -157,6 +160,68 @@ async fn an_unknown_helpers_ask_stays_pending_at_the_provider() {
         |write| matches!(write, ScriptedWrite::Answer { request_id, .. } if request_id == "ask"),
     );
     assert!(!is_answered, "the ask stays pending at the provider");
+}
+
+// A tool server's form the person closed goes back to Claude Code as the bare action with no
+// content, and it is the one thing written: no interrupt, so the turn runs on. Killed by sending a
+// close as `accept`, carrying content with it, or interrupting the turn.
+#[rstest]
+#[case::declined(QuestionClose::Declined, json!({"action": "decline"}))]
+#[case::canceled(QuestionClose::Canceled, json!({"action": "cancel"}))]
+#[tokio::test(start_paused = true)]
+async fn a_closed_tool_server_form_goes_back_as_its_bare_action(
+    #[case] close: QuestionClose,
+    #[case] expected: Value,
+) {
+    let session = ScriptedSession::new().await;
+    session.hold_lead_turn("lead");
+    let card = Arc::new(QuestionCard::default());
+    let port: Arc<dyn QuestionPort> = card.clone();
+    assert!(
+        session
+            .requests
+            .dependencies
+            .questions
+            .register(port)
+            .is_ok()
+    );
+    let written_before = session.channel.writes().len();
+    session.request(
+        "form",
+        &json!({
+            "subtype": "elicitation",
+            "mcp_server_name": "formprobe",
+            "message": "Please enter your name",
+            "mode": "form",
+            "requested_schema": {
+                "type": "object",
+                "properties": {"name": {"type": "string", "title": "Name"}},
+                "required": ["name"],
+            },
+            "property_order": ["name"],
+        }),
+    );
+    card.wait_until_taken(1).await;
+    assert!(card.taken()[0].is_tool_server_form);
+
+    session
+        .requests
+        .respond(
+            &session.live,
+            "form",
+            ProviderRequestAnswer::Question(QuestionReply::Close(close)),
+        )
+        .await
+        .expect("the close is written");
+    settle().await;
+
+    assert_eq!(
+        session.channel.writes().split_off(written_before),
+        [ScriptedWrite::Answer {
+            request_id: "form".to_owned(),
+            answer: expected,
+        }]
+    );
 }
 
 // A helper's ask, asked while the lead holds its turn.

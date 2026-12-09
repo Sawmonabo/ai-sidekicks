@@ -337,6 +337,7 @@ mod tests {
             state: None,
             form_schema: form_schema
                 .map(|schema| serde_json::from_value(schema).expect("a record")),
+            is_tool_server_form: None,
             is_agent_waiting: true,
             questions: pages,
         }

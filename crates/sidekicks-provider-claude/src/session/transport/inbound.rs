@@ -16,10 +16,6 @@ use sidekicks_provider::lenient_object;
 use crate::DESCRIPTOR;
 use crate::session::process::account::ClaudeProcessAccount;
 
-// The request subtypes Claude Code sends that the daemon knowingly leaves pending: an MCP
-// elicitation.
-const PENDING_REQUEST_SUBTYPES: &[&str] = &["elicitation"];
-
 /// What arrives on a process's request stream: a request, or Claude Code withdrawing one. It
 /// crosses from the process's reader to the session's task by value, the reader never waiting.
 #[derive(Debug)]
@@ -54,7 +50,9 @@ pub(crate) enum ClaudeInboundRequestBody {
     /// A message for a tool server the daemon hosts in-process, answered with a
     /// [`ClaudeMcpMessageAnswer`].
     McpMessage(ClaudeMcpMessage),
-    /// A request the daemon does not answer, which stays pending at the provider.
+    /// A form a tool server Claude Code connects to itself asks the person to fill in.
+    Elicitation(ClaudeElicitation),
+    /// A request of a subtype the daemon does not know, which stays pending at the provider.
     Unrouted {
         /// Its subtype, as sent.
         subtype: String,
@@ -121,6 +119,27 @@ pub(crate) struct ClaudeMcpMessage {
     /// The JSON-RPC message for it, relayed as sent.
     #[serde(default)]
     pub(crate) message: Option<Box<RawValue>>,
+}
+
+/// The members of an `elicitation` request: the asking server's own form, its schema relayed as
+/// the server sent it.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ClaudeElicitation {
+    /// The server, as Claude Code's configuration names it.
+    #[serde(default, deserialize_with = "read_lenient")]
+    pub(crate) mcp_server_name: Option<String>,
+    /// What the server asks.
+    #[serde(default, deserialize_with = "read_lenient")]
+    pub(crate) message: Option<String>,
+    /// `form` or `url`, as the server sent it.
+    #[serde(default, deserialize_with = "read_lenient")]
+    pub(crate) mode: Option<String>,
+    /// The form's fields, the server's `requestedSchema` as sent.
+    #[serde(default)]
+    pub(crate) requested_schema: Option<Box<RawValue>>,
+    /// The fields' names in the order the server listed them.
+    #[serde(default, deserialize_with = "read_lenient")]
+    pub(crate) property_order: Option<LenientList<String>>,
 }
 
 /// The success an `mcp_message` request is answered with: the server's JSON-RPC reply.
@@ -212,6 +231,7 @@ lenient_object!(
     ClaudeHookCallback,
     ClaudeUserDialog,
     ClaudeMcpMessage,
+    ClaudeElicitation,
     ControlRequestFrame,
     RequestSubtype,
     ControlCancelFrame,
@@ -260,7 +280,7 @@ impl ClaudeControlFrameReader {
                 read_body(&request, ClaudeInboundRequestBody::RequestUserDialog)
             }
             "mcp_message" => read_body(&request, ClaudeInboundRequestBody::McpMessage),
-            known if PENDING_REQUEST_SUBTYPES.contains(&known) => None,
+            "elicitation" => read_body(&request, ClaudeInboundRequestBody::Elicitation),
             unknown => {
                 self.once_reported.report(&self.record(
                     DriverDiagnosticKind::UnmappedWireKind,

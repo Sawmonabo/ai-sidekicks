@@ -1,9 +1,10 @@
-//! The orphaned answers: an answer given while no provider request held its question, as after the
-//! daemon's restart before its provider asked again, kept so the question asked again and the
-//! run's continue each take it once.
+//! The orphaned answers: an answer given, or a tool server's form closed, while no provider request
+//! held its question, as after the daemon's restart before its provider asked again, kept so the
+//! question asked again and the run's continue each take it once; the continue reads a close as
+//! one line, `Declined` or `Canceled`.
 //!
-//! - A plain answer's row is written in the answer's own write. A question answered while a
-//!   request held it has none: that request took the answer.
+//! - A plain answer's or a close's row is written in the reply's own write. A question replied to
+//!   while a request held it has none: that request took the reply.
 //! - An answer with a secret is kept in memory only, lost at the daemon's next stop, and a
 //!   continue reads it with the secret masked.
 //! - Each hand claims its mark before the answer goes out, so a stop between the two loses that
@@ -14,25 +15,29 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use rusqlite::named_params;
-use sidekicks_contracts::question::{QuestionAnswer, QuestionId};
+use serde_json::Value;
+use sidekicks_contracts::question::{QuestionAnswer, QuestionClose, QuestionId};
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_provider::port::question::QuestionReply;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::handed_mark::HandedMark;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
+use sidekicks_store::database::stored_column::{optional_text_column, text_column};
 
-use crate::questions::answer_text::compose_answer_text;
+use crate::questions::answer_text::{compose_answer_text, compose_close_text};
 use crate::questions::resolve::asked_pages;
 use crate::questions::service::{HeldRequestAnswerer, QuestionError, QuestionsService};
 use crate::questions::store::{read_asked, read_unsettled_held_questions};
 
 const INSERT_ORPHANED_ANSWER_SQL: &str = "INSERT INTO question_orphaned_answers
-    (question_id, session_id, run_id, answer, recorded_at)
-  VALUES (@questionId, @sessionId, @runId, @answer, @recordedAt)";
+    (question_id, session_id, run_id, answer, close, recorded_at)
+  VALUES (@questionId, @sessionId, @runId, @answer, @close, @recordedAt)";
 
 const CALL_HAND: HandedMark = HandedMark {
     table: "question_orphaned_answers",
@@ -46,21 +51,22 @@ const CONTINUE_HAND: HandedMark = HandedMark {
     mark_column: "continue_handed_at",
 };
 
-// The run's orphaned answers to a question of the same pages that no question asked again took yet.
+// The run's orphaned replies to a question of the same pages that no question asked again took yet.
 const ORPHANED_CALL_ANSWERS_SQL: &str =
-    "SELECT orphaned.question_id, orphaned.answer, orphaned.recorded_at
+    "SELECT orphaned.question_id, orphaned.answer, orphaned.close, orphaned.recorded_at
   FROM question_orphaned_answers AS orphaned
   JOIN questions ON questions.id = orphaned.question_id
   WHERE orphaned.run_id = @runId AND orphaned.call_handed_at IS NULL
     AND questions.input_digest = @inputDigest";
 
-// The session's orphaned answers neither a continue nor the question asked again took yet, since an
-// answer the question asked again took is not repeated to the agent.
-const OWED_CONTINUES_SQL: &str = "SELECT question_id, run_id, answer, recorded_at
+// The session's orphaned replies neither a continue nor the question asked again took yet, since a
+// reply the question asked again took is not repeated to the agent.
+const OWED_CONTINUES_SQL: &str = "SELECT question_id, run_id, answer, close, recorded_at
   FROM question_orphaned_answers
   WHERE session_id = @sessionId AND continue_handed_at IS NULL AND call_handed_at IS NULL";
 
-/// An orphaned answer a run's continue still owes its agent: the question and what the person said.
+/// An orphaned reply a run's continue still owes its agent: the question and what the person said,
+/// or how they closed a tool server's form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwedQuestionContinue {
     /// The question.
@@ -69,7 +75,8 @@ pub struct OwedQuestionContinue {
     pub run_id: RunId,
     /// Its pages' questions, one line each, in the record's order.
     pub question: String,
-    /// The person's answers, one line each, a secret read as answered secretly.
+    /// The person's answers, one line each, a secret read as answered secretly, or the one line of
+    /// a closed form, `Declined` or `Canceled`.
     pub answer: String,
 }
 
@@ -182,22 +189,30 @@ impl OrphanedSecretAnswers {
     }
 }
 
-/// The orphaned row of `answers`, plain answers to `question_id` of `run_id` in `session_id`,
-/// written in the answer's own write. Refused when the question's answer is already kept.
-pub(crate) fn insert_orphaned_answer_statement(
+/// The orphaned row of `reply`, plain answers to `question_id` of `run_id` in `session_id` or its
+/// tool server's form closed, written in the reply's own write. Refused when the question's reply
+/// is already kept.
+pub(crate) fn insert_orphaned_reply_statement(
     question_id: QuestionId,
     session_id: SessionId,
     run_id: RunId,
-    answers: &[QuestionAnswer],
+    reply: &QuestionReply,
 ) -> WriteStatement {
-    let answer = serde_json::to_string(answers).expect("a question's answers write as JSON");
+    let (answer, close) = match reply {
+        QuestionReply::Answers(answers) => (
+            Some(serde_json::to_string(answers).expect("a question's answers write as JSON")),
+            None,
+        ),
+        QuestionReply::Close(close) => (None, Some(<&'static str>::from(*close))),
+    };
     WriteStatement {
         sql: Cow::Borrowed(INSERT_ORPHANED_ANSWER_SQL),
         bindings: StatementBindings::Named(vec![
             text_binding("@questionId", question_id.text().as_str()),
             text_binding("@sessionId", session_id.text().as_str()),
             text_binding("@runId", run_id.text().as_str()),
-            text_binding("@answer", &answer),
+            nullable_text_binding("@answer", answer.as_deref()),
+            nullable_text_binding("@close", close),
             text_binding("@recordedAt", WireInstant::now().as_str()),
         ]),
         expected_row_count: Some(1),
@@ -222,9 +237,9 @@ impl QuestionsService {
         Ok(!unsettled.is_empty())
     }
 
-    /// Every orphaned answer the session's runs' continues still owe, oldest first: one the
-    /// question asked again did not take. Fails as the read fails, or where the log holds no
-    /// `question.asked` for an orphaned answer's question.
+    /// Every orphaned answer or close the session's runs' continues still owe, oldest first: one
+    /// the question asked again did not take. Fails as the read fails, or where the log holds no
+    /// `question.asked` for an orphaned reply's question.
     pub async fn owed_continues(
         &self,
         session_id: SessionId,
@@ -238,13 +253,22 @@ impl QuestionsService {
                     .query_map(
                         named_params! { "@sessionId": session_id.text().as_str() },
                         |row| {
-                            let answers: Vec<QuestionAnswer> =
-                                text_column(row, 2, |text| serde_json::from_str(&text))?;
+                            let close: Option<QuestionClose> =
+                                optional_text_column(row, 3, |text| {
+                                    serde_json::from_value(Value::String(text))
+                                })?;
+                            let answer = if let Some(close) = close {
+                                compose_close_text(close)
+                            } else {
+                                let answers: Vec<QuestionAnswer> =
+                                    text_column(row, 2, |text| serde_json::from_str(&text))?;
+                                compose_answer_text(&answers)
+                            };
                             Ok((
-                                row.get::<_, String>(3)?,
+                                row.get::<_, String>(4)?,
                                 text_column(row, 0, |text| QuestionId::new(&text))?,
                                 text_column(row, 1, |text| RunId::new(&text))?,
-                                compose_answer_text(&answers),
+                                answer,
                             ))
                         },
                     )?
@@ -303,10 +327,11 @@ impl QuestionsService {
             .await?)
     }
 
-    /// Hands the oldest orphaned answer of `run_id` to a question of `input_digest`'s pages, that
+    /// Hands the oldest orphaned reply of `run_id` to a question of `input_digest`'s pages, that
     /// no question asked again took yet, to `request_id` through `answered_by`, its mark claimed
-    /// first; answers the question it answered, or `None` where no such answer is kept. Fails as
-    /// the read, the claim or the hand fails; a hand that fails after its claim is not repeated.
+    /// first: the answers, or a tool server's form closed as `decline` or `cancel`. Answers the
+    /// question it replied to, or `None` where no such reply is kept. Fails as the read, the claim
+    /// or the hand fails; a hand that fails after its claim is not repeated.
     pub(super) async fn hand_orphaned_answer(
         &self,
         run_id: RunId,
@@ -329,10 +354,18 @@ impl QuestionsService {
                             |row| {
                                 let question_id =
                                     text_column(row, 0, |text| QuestionId::new(&text))?;
-                                let answers: Vec<QuestionAnswer> =
-                                    text_column(row, 1, |text| serde_json::from_str(&text))?;
-                                let recorded_at: String = row.get(2)?;
-                                Ok((question_id, (recorded_at, answers)))
+                                let close: Option<QuestionClose> =
+                                    optional_text_column(row, 2, |text| {
+                                        serde_json::from_value(Value::String(text))
+                                    })?;
+                                let reply = match close {
+                                    Some(close) => QuestionReply::Close(close),
+                                    None => QuestionReply::Answers(text_column(row, 1, |text| {
+                                        serde_json::from_str(&text)
+                                    })?),
+                                };
+                                let recorded_at: String = row.get(3)?;
+                                Ok((question_id, (recorded_at, reply)))
                             },
                         )?
                         .collect::<rusqlite::Result<HashMap<_, _>>>()?,
@@ -345,24 +378,24 @@ impl QuestionsService {
         );
         candidates.sort_by(|(left, _), (right, _)| left.cmp(right));
         for (_, question_id) in candidates {
-            let answers = match rows.remove(&question_id) {
-                Some((_, answers)) => {
+            let reply = match rows.remove(&question_id) {
+                Some((_, reply)) => {
                     if !CALL_HAND
                         .claim(&self.writer, question_id.text().as_str())
                         .await?
                     {
                         continue;
                     }
-                    answers
+                    reply
                 }
                 None => match self.orphaned_secrets.take_call(&question_id) {
-                    Some(answers) => answers,
+                    Some(answers) => QuestionReply::Answers(answers),
                     None => continue,
                 },
             };
-            // The question is settled already, so a tool server that keeps the answer for its
-            // next ask leaves nothing to settle when that ask takes it.
-            self.send_answers(run_id, request_id.to_owned(), answered_by, answers)
+            // The question is settled already, so a tool server that keeps the reply for its next
+            // ask leaves nothing to settle when that ask takes it.
+            self.send_reply(run_id, request_id.to_owned(), answered_by, reply)
                 .await?;
             return Ok(Some(question_id));
         }

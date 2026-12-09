@@ -1,15 +1,18 @@
-//! A tool server's elicitation form as the questions card asks it: each field the form names is one
-//! question, in the order the form's schema lists its fields, carrying the kind of answer its type
-//! takes, whether the form requires it, the answer it starts from and a number field's bounds; the
-//! answers go back keyed by field, each as the type the field declares.
+//! A tool server's elicitation form as the questions card asks it, a request naming no `mode` being
+//! a form as MCP's schema has it, and any other mode, a web address among them, no form the card
+//! asks, declined instead: each field the form names is one question, in the order the form's
+//! schema lists its fields, carrying the kind of answer its type takes, whether the form requires
+//! it, the answer it starts from and a number field's bounds; the answers go back keyed by field,
+//! each as the type the field declares, and a form the person closed goes back as `decline` or
+//! `cancel` with no content.
 
 use std::iter;
 use std::slice;
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sidekicks_contracts::question::{
-    QuestionAnswer, QuestionDefault, QuestionKind, QuestionOption, QuestionPrompt, read_typed_flag,
-    read_typed_number,
+    QuestionAnswer, QuestionClose, QuestionDefault, QuestionKind, QuestionOption, QuestionPrompt,
+    read_typed_flag, read_typed_number,
 };
 use sidekicks_contracts::wire::number::Number;
 use sidekicks_contracts::wire::text::NonEmptyText;
@@ -18,6 +21,7 @@ use crate::driver::question_answers::read_question_answer_texts;
 use crate::mcp::elicitation_form::option_sets::{
     ElicitationOption, ElicitationOptionSetReading, read_elicitation_field_option_set,
 };
+use crate::port::question::QuestionReply;
 use crate::record_readers::{read_non_empty_string, read_non_empty_text};
 
 pub(crate) mod option_sets;
@@ -165,6 +169,27 @@ pub fn compose_elicitation_content(
     content
 }
 
+/// The elicitation's result for the person's `reply` to `params`: `accept` with the form's
+/// [`compose_elicitation_content`] for answers, or `decline` or `cancel` with no `content` for a
+/// form the person closed.
+pub fn compose_elicitation_result(params: &Value, reply: &QuestionReply) -> Value {
+    match reply {
+        QuestionReply::Answers(answers) => json!({
+            "action": "accept",
+            "content": compose_elicitation_content(params, answers),
+        }),
+        QuestionReply::Close(QuestionClose::Declined) => json!({ "action": "decline" }),
+        QuestionReply::Close(QuestionClose::Canceled) => json!({ "action": "cancel" }),
+    }
+}
+
+/// Whether the untrusted elicitation `params` ask a form the questions card can draw: `mode`
+/// absent or `form`. Any other mode, a web address to finish elsewhere among them, raises no card
+/// and is declined.
+pub fn is_form_elicitation(params: &Value) -> bool {
+    is_form_mode(params.get("mode"))
+}
+
 /// The names of the fields [`read_elicitation_questions`] asks of `params`, one per question in
 /// the order it asks them, so a field's name gives its question's page; a property that is no
 /// object or is asked by nothing is not among them.
@@ -177,11 +202,12 @@ pub fn read_elicitation_field_names(params: &Value) -> Vec<&str> {
     })
 }
 
-// The fields of a `form` elicitation, in the order its schema lists its properties; none for
-// any other mode. A field asked by nothing (no title, description, name or form message) is
-// left out here, so the questions and the content pair every answer with the same field.
+// The fields of a `form` elicitation, one naming no `mode` among them, in the order its schema
+// lists its properties; none for any other mode. A field asked by nothing (no title, description,
+// name or form message) is left out here, so the questions and the content pair every answer with
+// the same field.
 fn read_elicitation_fields(payload: &Map<String, Value>) -> Vec<ElicitationField<'_>> {
-    if payload.get("mode").and_then(Value::as_str) != Some("form") {
+    if !is_form_mode(payload.get("mode")) {
         return Vec::new();
     }
     let Some(schema) = payload.get("requestedSchema").and_then(Value::as_object) else {
@@ -332,6 +358,12 @@ fn write_number(number: f64) -> Value {
     } else {
         Value::from(number)
     }
+}
+
+// Whether an elicitation's `mode` names a form: absent, since MCP makes a form's optional, or
+// `form`.
+fn is_form_mode(mode: Option<&Value>) -> bool {
+    mode.is_none_or(|mode| mode.as_str() == Some("form"))
 }
 
 // Text a reader already found non-empty, as the contract's non-empty text.

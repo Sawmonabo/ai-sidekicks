@@ -29,7 +29,7 @@ export interface QuestionCardProps {
   /** Where the last dispatched answer has got to; held by the mount, which owns the wire call. */
   readonly delivery: AnswerDelivery;
   /** Deliver one answer per question, in the record's order. */
-  readonly onAnswer: (answers: QuestionResolveRequest["answers"]) => void;
+  readonly onAnswer: (answers: NonNullable<QuestionResolveRequest["answers"]>) => void;
 }
 
 /**

@@ -57,7 +57,8 @@ const REQUEST_PATH_MEMBERS: ReadonlyMap<string, readonly RequestPathMember[]> = 
     REPO_METHOD_DESCRIPTORS["repoMount.attach"].method,
     [{ location: ["localPath"], purpose: "folder" }],
   ],
-  // A question card's path page, answered with a folder picked by the platform's chooser.
+  // A question card's path page, answered with a folder picked by the platform's chooser; a tool
+  // server's form closed unanswered carries no answers and crosses as sent.
   [
     QUESTION_METHOD_DESCRIPTORS["question.resolve"].method,
     [{ location: ["answers", "*", "path"], purpose: "folder" }],

@@ -66,6 +66,11 @@ export type QuestionAskedPayload =
        */
       formSchema?: never;
       /**
+       * Whether the question is a tool server's form, the one record a close settles and whose
+       * card offers `Accept`, `Decline` and `Cancel`; absent reads false.
+       */
+      isToolServerForm?: boolean;
+      /**
        * False only on a question the agent does not wait for: its run keeps running, no card
        * of its own is raised, and the admission of the queued message naming it as
        * `answersQuestionId` marks it answered.
@@ -108,6 +113,10 @@ export type QuestionAskedPayload =
         [k: string]: unknown | undefined;
       };
       /**
+       * Only a run's question is a tool server's form.
+       */
+      isToolServerForm?: never;
+      /**
        * False only on a question the agent does not wait for: its run keeps running, no card
        * of its own is raised, and the admission of the queued message naming it as
        * `answersQuestionId` marks it answered.
@@ -123,9 +132,15 @@ export type QuestionAskedPayload =
     };
 /**
  * Why an open question ended unanswered: its turn was interrupted, its provider withdrew the
- * request, or its run ended, a restart of the background service among the ways a run ends.
+ * request, its run ended, a restart of the background service among the ways a run ends, or the
+ * person closed a tool server's form.
  */
-export type QuestionCanceledReason = "interrupted" | "withdrawn" | "runEnded";
+export type QuestionCanceledReason =
+  | "interrupted"
+  | "withdrawn"
+  | "runEnded"
+  | "declined"
+  | "canceled";
 /**
  * How a workflow wait's question was settled: answered, timed out at its step's own `Timeout`, or
  * ended unanswered by its run's end or its branch's cancel.
@@ -174,7 +189,8 @@ export type QuestionAnswer =
  * question, a path for a question that takes none, a label the question does not offer, several
  * labels for a question that takes one, typed text for a question that takes only its options,
  * typed text that is not a value of the question's kind (a number, a whole number or a flag), a
- * skip of a workflow wait's required question, or a value its workflow form field does not take.
+ * skip of a field its form requires (a workflow wait's required question or a tool server's
+ * required field), or a value its workflow form field does not take.
  */
 export type QuestionAnswerInvalidReason =
   | "secretOnPlain"
@@ -188,8 +204,48 @@ export type QuestionAnswerInvalidReason =
   | "skipOnRequired"
   | "fieldValueInvalid";
 /**
- * The state `question.resolve` replies with: the record answered or canceled, or the answer kept
- * for the tool server's next ask.
+ * How a person closes a tool server's form unanswered: `Decline`, or `Cancel` and Esc. Its server
+ * is sent `decline` or `cancel` with no content, and the turn keeps running.
+ */
+export type QuestionClose = "declined" | "canceled";
+/**
+ * `question.resolve`: the request either answers every question of the record or closes a tool
+ * server's form unanswered.
+ */
+export type QuestionResolveRequest =
+  | {
+      /**
+       * The question.
+       */
+      questionId: QuestionId;
+      /**
+       * The answers.
+       *
+       * @minItems 1
+       */
+      answers: [QuestionAnswer, ...QuestionAnswer[]];
+      /**
+       * Only a close names how the form closed.
+       */
+      close?: never;
+    }
+  | {
+      /**
+       * The question.
+       */
+      questionId: QuestionId;
+      /**
+       * Only an answer carries answers.
+       */
+      answers?: never;
+      /**
+       * How the person closed the form.
+       */
+      close: QuestionClose;
+    };
+/**
+ * The state `question.resolve` replies with: the record answered or ended unanswered, or the
+ * reply kept for the tool server's next ask.
  */
 export type QuestionResolveState = "answered" | "canceled" | "kept";
 
@@ -259,7 +315,7 @@ export interface QuestionPrompt {
   /**
    * Whether the form must have this field answered. A tool server's form field and a workflow
    * wait's question set it; a producer that sets it on a question with options makes that
-   * question refuse typed text, and a workflow wait's question with it true takes no skip.
+   * question refuse typed text, and a question with it true takes no skip.
    */
   required?: boolean;
   /**
@@ -302,8 +358,9 @@ export interface QuestionOpenedPayload {
   questionId: QuestionId;
 }
 /**
- * `question.canceled`: an open question, or one waiting for its run, ended unanswered, so its card
- * stays closed after a reload and on every device, and no `user.message.sent` is written.
+ * `question.canceled`: an open question, or one waiting for its run, ended unanswered, by its
+ * turn, its provider or its run, or by the person closing a tool server's form, so its card stays
+ * closed after a reload and on every device, and no `user.message.sent` is written.
  */
 export interface QuestionCanceledPayload {
   /**
@@ -338,23 +395,7 @@ export interface QuestionWaitSettledPayload {
   outcome: QuestionWaitOutcome;
 }
 /**
- * `question.resolve`: every answer at once, one per question in the record's own order. The
- * daemon refuses a list that does not answer every question rather than applying half of it.
- */
-export interface QuestionResolveRequest {
-  /**
-   * The question.
-   */
-  questionId: QuestionId;
-  /**
-   * The answers.
-   *
-   * @minItems 1
-   */
-  answers: [QuestionAnswer, ...QuestionAnswer[]];
-}
-/**
- * The `question.resolve` result: the record's settled state, or the kept answer.
+ * The `question.resolve` result: the record's settled state, or the kept reply.
  */
 export interface QuestionResolveResponse {
   /**
@@ -362,7 +403,7 @@ export interface QuestionResolveResponse {
    */
   questionId: QuestionId;
   /**
-   * The record's settled state, or `kept` for an answer kept for the tool server's next ask.
+   * The record's settled state, or `kept` for a reply kept for the tool server's next ask.
    */
   state: QuestionResolveState;
 }

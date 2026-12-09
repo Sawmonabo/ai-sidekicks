@@ -9,11 +9,11 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::question::QuestionAnswer;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::inbound_json::decode_inbound_json;
-use sidekicks_provider::mcp::elicitation_form::compose_elicitation_content;
+use sidekicks_provider::mcp::elicitation_form::compose_elicitation_result;
+use sidekicks_provider::port::question::QuestionReply;
 use sidekicks_std::text_cut::cut_to_code_points;
 
 use crate::account::auth_file::CodexAuthTokens;
@@ -109,10 +109,11 @@ pub(crate) enum CodexServerRequestAnswer {
         /// Why, in words.
         reason: String,
     },
-    /// A question answered with the questions card's answers, one per question in order.
-    Answered {
-        /// The answers.
-        answers: Vec<QuestionAnswer>,
+    /// A question replied to on the questions card: its answers, one per question in order, or a
+    /// tool server's form closed unanswered.
+    Replied {
+        /// The person's reply.
+        reply: QuestionReply,
     },
 }
 
@@ -290,9 +291,9 @@ impl CodexRoutedMethod {
     }
 
     /// The result `answer` composes for one ask of this method, whose untrusted `params` the
-    /// service sent. `None` when the answer does not fit the ask: an allow for a question, or
-    /// answers for anything but a question, since answers sent for an approval would approve it;
-    /// the caller refuses the ask instead.
+    /// service sent. `None` when the answer does not fit the ask: an allow for a question, a
+    /// reply for anything but a question, since answers sent for an approval would approve it, or
+    /// a close for a question that has no decline; the caller refuses the ask instead.
     pub(crate) fn compose_answer_result(
         self,
         params: &RawValue,
@@ -306,8 +307,8 @@ impl CodexRoutedMethod {
             CodexServerRequestAnswer::Refuse { reason } => {
                 Some(self.compose_refused_result(reason))
             }
-            CodexServerRequestAnswer::Answered { answers } => {
-                self.compose_answered_result(params, answers)
+            CodexServerRequestAnswer::Replied { reply } => {
+                self.compose_replied_result(params, reply)
             }
         }
     }
@@ -357,15 +358,15 @@ impl CodexRoutedMethod {
         }
     }
 
-    // A question's answer from the questions card's answers, one per question in order; `None`
-    // for an ask that is no question, or whose params do not read as JSON.
-    fn compose_answered_result(
-        self,
-        params: &RawValue,
-        answers: &[QuestionAnswer],
-    ) -> Option<Value> {
+    // A question's answer from the person's reply on the questions card; `None` for an ask that is
+    // no question, whose params do not read as JSON, or, for a user-input question, which has no
+    // decline, a close.
+    fn compose_replied_result(self, params: &RawValue, reply: &QuestionReply) -> Option<Value> {
         match self {
             Self::UserInputRequest => {
+                let QuestionReply::Answers(answers) = reply else {
+                    return None;
+                };
                 let params = read_params_value(params)?;
                 Some(json!({ "answers": compose_codex_user_input_answers(&params, answers) }))
             }
@@ -374,10 +375,7 @@ impl CodexRoutedMethod {
                     return None;
                 }
                 let params = read_params_value(params)?;
-                Some(json!({
-                    "action": "accept",
-                    "content": compose_elicitation_content(&params, answers),
-                }))
+                Some(compose_elicitation_result(&params, reply))
             }
             Self::ToolCall
             | Self::CommandExecutionApproval
@@ -470,6 +468,7 @@ mod tests {
     use serde_json::{Value, json};
     use sidekicks_contracts::question::QuestionAnswer;
     use sidekicks_contracts::wire::text::NonEmptyText;
+    use sidekicks_provider::port::question::QuestionReply;
 
     use super::{
         CodexRoutedAskTurnId, CodexRoutedMethod, CodexServerRequestAnswer, read_routed_ask_turn_id,
@@ -481,10 +480,10 @@ mod tests {
 
     #[test]
     fn an_answer_that_does_not_fit_its_ask_composes_nothing() {
-        let answers = CodexServerRequestAnswer::Answered {
-            answers: vec![QuestionAnswer::Typed {
+        let answers = CodexServerRequestAnswer::Replied {
+            reply: QuestionReply::Answers(vec![QuestionAnswer::Typed {
                 text: NonEmptyText::new("yes".to_owned()).expect("the text is not blank"),
-            }],
+            }]),
         };
         let allow = CodexServerRequestAnswer::Allow {
             is_for_session: false,

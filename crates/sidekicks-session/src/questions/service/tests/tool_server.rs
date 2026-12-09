@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use sidekicks_contracts::question::{QuestionResolveRequest, QuestionResolveState};
+use sidekicks_contracts::question::{
+    QuestionAnswersRequest, QuestionResolveRequest, QuestionResolveState,
+};
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_provider::port::question::{
@@ -56,14 +58,15 @@ async fn a_kept_answer_leaves_its_question_open_until_its_settle() {
     let second = fixture
         .questions
         .resolve_question(
-            QuestionResolveRequest {
+            QuestionResolveRequest::Answers(QuestionAnswersRequest {
                 question_id,
                 answers: BoundedVec::new(
                     serde_json::from_value(json!([{ "kind": "picked", "labels": ["Beta"] }]))
                         .expect("the test's answers read"),
                 )
                 .expect("the test answers once"),
-            },
+                close: None,
+            }),
             DeviceId::new("device-2".to_owned()).expect("a device id"),
         )
         .await

@@ -6,14 +6,14 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::{Arc, Mutex, Weak};
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::mcp::elicitation_form::read_elicitation_questions;
 use sidekicks_provider::port::question::{
-    ProviderQuestion, ProviderQuestionWithdrawal, QuestionLinePlace, QuestionPort, QuestionTurnEnd,
-    QuestionTurnError, ToolServerQuestionAnswer, mint_tool_server_request_id,
+    ProviderQuestion, ProviderQuestionWithdrawal, QuestionLinePlace, QuestionPort, QuestionReply,
+    QuestionTurnEnd, QuestionTurnError, ToolServerQuestionAnswer, mint_tool_server_request_id,
     take_question_in_turn,
 };
 use sidekicks_std::mutex_lock::lock;
@@ -110,9 +110,9 @@ pub(in crate::client) enum QuestionTake {
 
 /// What a question came to.
 pub(in crate::client) enum QuestionOutcome {
-    /// The person answered; the form's content.
-    Answered(Map<String, Value>),
-    /// The card did not take the question, or it was withdrawn before an answer.
+    /// The person replied: the form's answers, or the form closed unanswered.
+    Replied(QuestionReply),
+    /// The card did not take the question, or it was withdrawn before a reply.
     Withdrawn,
 }
 
@@ -231,10 +231,10 @@ impl TaskWatches {
     }
 
     /// Asks the elicitation `params` a 2025-11-25 task sent during its `tasks/result`, on a
-    /// connection whose close cancels `closing`, and waits for the person's answer. The task's
+    /// connection whose close cancels `closing`, and waits for the person's reply. The task's
     /// question a closed connection left open takes an ask of its form, `_meta` aside: its kept
-    /// answer is the response, else the ask waits on it; an ask of another form withdraws it
-    /// first, a kept answer then lost, which the task's contact reads at once. Any ask ends a
+    /// reply is the response, else the ask waits on it; an ask of another form withdraws it
+    /// first, a kept reply then lost, which the task's contact reads at once. Any ask ends a
     /// re-bound follow's wait for it. `None` when the client follows no such task on the server.
     pub(in crate::client) async fn ask_v1_task_question(
         &self,
@@ -275,10 +275,10 @@ impl TaskWatches {
             // Not held while waiting, so a question the card lets go reads as withdrawn.
             drop(answer);
             return Some(match taken {
-                Ok(content) => {
+                Ok(reply) => {
                     self.forget_open_question(&key, &kept.request_id);
                     self.settle_kept_answer_later(scope.session_id, kept.request_id);
-                    QuestionOutcome::Answered(content)
+                    QuestionOutcome::Replied(reply)
                 }
                 Err(answered) => {
                     let detach = TaskQuestionDetach {
@@ -377,9 +377,9 @@ impl TaskWatches {
         }
     }
 
-    /// Settles answered question `request_id` of `session_id`, whose kept answer a server's next
-    /// ask took, in a task of its own beside that ask's response. A settle that fails is logged
-    /// and the question withdrawn, so it is not left open with every later answer refused.
+    /// Settles question `request_id` of `session_id`, whose kept reply a server's next ask took,
+    /// in a task of its own beside that ask's response. A settle that fails is logged and the
+    /// question withdrawn, so it is not left open with every later answer refused.
     fn settle_kept_answer_later(&self, session_id: SessionId, request_id: String) {
         let Some(port) = self.questions.port().cloned() else {
             return;
@@ -671,7 +671,7 @@ impl Drop for AwaitedQuestion<'_> {
 }
 
 /// The card's question for the elicitation `params` of `scope`'s server, asked in `run_id`
-/// under `request_id`; the run waits on it.
+/// under `request_id`: a tool server's form, which the run waits on.
 pub(in crate::client) fn compose_question(
     scope: &McpConnectionScope,
     run_id: RunId,
@@ -685,6 +685,7 @@ pub(in crate::client) fn compose_question(
         request_id,
         questions: read_elicitation_questions(params, header),
         is_agent_waiting: true,
+        is_tool_server_form: true,
     }
 }
 

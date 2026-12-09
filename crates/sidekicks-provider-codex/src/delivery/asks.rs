@@ -24,6 +24,7 @@ use futures::future::BoxFuture;
 use serde_json::{Map, Value};
 use sidekicks_contracts::approval::{ApprovalRequestId, RememberedScopeKind};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::question::QuestionClose;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
@@ -38,12 +39,13 @@ use sidekicks_provider::driver::contract::params_and_results::{
 };
 use sidekicks_provider::driver::question_answers::QUESTION_UNSHOWN_REASON;
 use sidekicks_provider::inbound_json::decode_inbound_json;
+use sidekicks_provider::mcp::elicitation_form::is_form_elicitation;
 use sidekicks_provider::port::permission_ask::{
     PermissionAskPort, ProviderAskAction, ProviderPermissionAnswer, ProviderPermissionAsk,
     ProviderPermissionAskWithdrawal, ProviderRuleNotKeptError,
 };
 use sidekicks_provider::port::question::{
-    ProviderQuestion, ProviderQuestionWithdrawal, QuestionLinePlace, QuestionPort,
+    ProviderQuestion, ProviderQuestionWithdrawal, QuestionLinePlace, QuestionPort, QuestionReply,
     QuestionTurnError, take_question_in_turn,
 };
 use sidekicks_provider::project_rule_folders::write_into_project_folders;
@@ -176,8 +178,9 @@ impl CodexAskHandOff {
     /// Delivers one approval or question of `record`'s session as a permission ask on `owner`'s
     /// binding and, once the run engine admits it, holds it for its card, the card raised once the
     /// connection holds the ask. An ask on no run, one the run engine absorbed or refused, and a
-    /// command that would start a provider's background work are refused at Codex. Called on the
-    /// session's task; it never waits for the person.
+    /// command that would start a provider's background work are refused at Codex, and a tool
+    /// server's request that is no form is declined. Called on the session's task; it never waits
+    /// for the person.
     pub(crate) async fn hold(
         &self,
         record: &CodexSessionRecord,
@@ -195,6 +198,16 @@ impl CodexAskHandOff {
             Ok(params) => params,
             Err(reason) => return refuse(reason),
         };
+        // A tool server's request that is no form, one handing over a web address among them,
+        // raises no card and is declined.
+        if request.ask_kind == CodexAskKind::Question
+            && request.method == CodexRoutedMethod::ElicitationRequest
+            && !is_form_elicitation(&Value::Object(params.clone()))
+        {
+            return CodexServerRequestDecision::Answer(CodexServerRequestAnswer::Replied {
+                reply: QuestionReply::Close(QuestionClose::Declined),
+            });
+        }
         let approval = match request.ask_kind {
             CodexAskKind::Approval => {
                 match self
@@ -248,12 +261,12 @@ impl CodexAskHandOff {
     ) -> Result<(), DriverError> {
         let connection = service.connection()?;
         let answer = match params.response {
-            ProviderRequestAnswer::Question { answers } => {
+            ProviderRequestAnswer::Question(reply) => {
                 lock(&self.state).forget_question(session_id, &params.request_id);
                 connection
                     .answer_held_request(
                         &params.request_id,
-                        &CodexServerRequestAnswer::Answered { answers },
+                        &CodexServerRequestAnswer::Replied { reply },
                     )
                     .await?;
                 return Ok(());
@@ -546,6 +559,7 @@ impl CodexAskHandOff {
             request_id: request.request_id.clone(),
             questions: read_codex_question_prompts(request.method, &Value::Object(params.clone())),
             is_agent_waiting: true,
+            is_tool_server_form: request.method == CodexRoutedMethod::ElicitationRequest,
         };
         let request_id = question.request_id.clone();
         let (state, service) = (Arc::clone(&self.state), Arc::clone(&record.service));

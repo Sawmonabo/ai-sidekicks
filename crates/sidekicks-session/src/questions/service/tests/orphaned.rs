@@ -3,6 +3,7 @@
 
 use serde_json::json;
 use sidekicks_contracts::question::QuestionAnswer;
+use sidekicks_provider::port::question::QuestionReply;
 
 use super::{SECRET, secret_page};
 use crate::questions::orphaned_answers::OwedQuestionContinue;
@@ -68,8 +69,11 @@ async fn an_answer_no_held_request_takes_is_orphaned_and_answers_the_question_as
     assert_eq!(handed.len(), 1);
     assert_eq!(handed[0].0, "request-2");
     assert!(matches!(
-        &handed[0].1[..],
-        [QuestionAnswer::Picked { labels }] if labels.as_slice()[0].as_str() == "Beta"
+        &handed[0].1,
+        QuestionReply::Answers(answers) if matches!(
+            &answers[..],
+            [QuestionAnswer::Picked { labels }] if labels.as_slice()[0].as_str() == "Beta"
+        )
     ));
     assert_eq!(fixture.run_state(), "running");
     fixture
@@ -130,8 +134,11 @@ async fn a_secret_answer_is_kept_in_memory_only() {
     assert_eq!(handed.len(), 1);
     assert_eq!(handed[0].0, "request-2");
     assert!(matches!(
-        &handed[0].1[..],
-        [QuestionAnswer::Secret { value }] if value.as_str() == SECRET
+        &handed[0].1,
+        QuestionReply::Answers(answers) if matches!(
+            &answers[..],
+            [QuestionAnswer::Secret { value }] if value.as_str() == SECRET
+        )
     ));
 }
 

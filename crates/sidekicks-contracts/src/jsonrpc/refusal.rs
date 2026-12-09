@@ -462,6 +462,9 @@ refusal_codes! {
     /// `labelNotOffered`, `severalOnSingle`, `textOnChoice`, `notANumber`, `notAWholeNumber`,
     /// `notAFlag`, `skipOnRequired` or `fieldValueInvalid`).
     QuestionAnswerInvalid = "question.answerInvalid" (InvalidArgument, 422);
+    /// `question.resolve` closed a question that is no tool server's form, which only an answer
+    /// settles; nothing is sent and the question stays open.
+    QuestionNotClosable = "question.notClosable" (FailedPrecondition, 409);
     /// `question.resolve` named a question the daemon does not hold.
     QuestionNotFound = "question.notFound" (NotFound, 404);
     /// `question.resolve` named a question the agent does not wait for, whose answer is a message
