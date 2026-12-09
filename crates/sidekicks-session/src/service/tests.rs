@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
@@ -43,34 +44,62 @@ async fn a_crash_loop_stands_until_its_restart() {
     let started = json!({ "kind": "settingsLoaded", "provider": reviewer });
     let file_loaded =
         json!({ "kind": "settingsLoaded", "provider": reviewer, "file": "/c/config.toml" });
+    let notice = SessionEventType::SessionNoticePosted;
     // The build move ends the loop and stands itself until a send.
     assert_eq!(
-        standing_notices(&[crash_loop(reviewer), moved.clone()]).await,
+        standing_payloads(&[crash_loop(reviewer), moved.clone()], notice).await,
         [moved]
     );
     assert_eq!(
-        standing_notices(&[crash_loop(reviewer), started]).await,
+        standing_payloads(&[crash_loop(reviewer), started], notice).await,
         Vec::<Value>::new()
     );
     assert_eq!(
-        standing_notices(&[crash_loop(reviewer), file_loaded]).await,
+        standing_payloads(&[crash_loop(reviewer), file_loaded], notice).await,
         [crash_loop(reviewer)]
     );
     assert_eq!(
-        standing_notices(&[crash_loop(reviewer), crash_loop(lead), restarted.clone()]).await,
+        standing_payloads(
+            &[crash_loop(reviewer), crash_loop(lead), restarted.clone()],
+            notice
+        )
+        .await,
         [crash_loop(lead)]
     );
     assert_eq!(
-        standing_notices(&[crash_loop(reviewer), restarted, crash_loop(reviewer)]).await,
+        standing_payloads(
+            &[crash_loop(reviewer), restarted, crash_loop(reviewer)],
+            notice
+        )
+        .await,
         [crash_loop(reviewer)]
     );
 }
 
+/// The session's newest compaction no run held, such as one asked at rest, stands, so a window
+/// that reads the session again folds it as the session's newest boundary; an older one and a
+/// compaction a run held that is not live do not. Killed by dropping the session's compaction arm,
+/// by taking its oldest, and by reading a run's compaction as the session's.
+#[tokio::test]
+async fn a_compaction_no_run_held_stands_in_a_session_read() {
+    let older = compacted(None, 64_000);
+    let newest = compacted(None, 12_000);
+    let run_held = compacted(Some("019a0000-0000-7000-8000-000000000005"), 9_000);
+    assert_eq!(
+        standing_payloads(
+            &[older, newest.clone(), run_held],
+            SessionEventType::SessionContextCompacted
+        )
+        .await,
+        [newest["payload"].clone()]
+    );
+}
+
 /// A session with the lead on the first stand-in provider and the reviewer on the second, whose log
-/// holds `notices`, each a `session.notice.posted` payload but its session, or a whole event where
-/// it names its `type`, in order, a binding change also moving its agent; answers the notice
-/// payloads of its read's standing events, in sequence order.
-async fn standing_notices(notices: &[Value]) -> Vec<Value> {
+/// holds `events`, each a `session.notice.posted` payload but its session, or a whole event where
+/// it names its `type`, in order, a binding change also moving its agent; answers the payloads of
+/// its read's standing events of `event_type`, in sequence order, each without its session.
+async fn standing_payloads(events: &[Value], event_type: SessionEventType) -> Vec<Value> {
     let database =
         TestDatabase::new(schema_parts().with_parts(crate::agents::schema::schema_parts()));
     let session_id = test_session_id();
@@ -95,9 +124,9 @@ async fn standing_notices(notices: &[Value]) -> Vec<Value> {
             &binding(STAND_IN_PROVIDERS[1].id, "model-a"),
         ),
     );
-    for notice in notices {
-        let event = if notice.get("type").is_some() {
-            let mut event = notice.clone();
+    for written in events {
+        let event = if written.get("type").is_some() {
+            let mut event = written.clone();
             event["payload"]["sessionId"] = json!(session_id);
             if event["type"] == "agent.providerBinding.changed" {
                 let moved: SessionEvent =
@@ -106,7 +135,7 @@ async fn standing_notices(notices: &[Value]) -> Vec<Value> {
             }
             event
         } else {
-            let mut payload = notice.clone();
+            let mut payload = written.clone();
             payload["sessionId"] = json!(session_id);
             json!({ "type": "session.notice.posted", "payload": payload })
         };
@@ -125,7 +154,7 @@ async fn standing_notices(notices: &[Value]) -> Vec<Value> {
     .expect("the session reads");
     read.standing_events
         .into_iter()
-        .filter(|standing| standing.event.event_type.as_str() == "session.notice.posted")
+        .filter(|standing| standing.event.event_type.as_str() == event_type.as_str())
         .map(|standing| {
             let mut payload = standing.event.payload;
             payload.remove("sessionId");
@@ -136,4 +165,17 @@ async fn standing_notices(notices: &[Value]) -> Vec<Value> {
 
 fn crash_loop(provider: &str) -> Value {
     json!({ "kind": "providerCrashLoop", "provider": provider, "exitCode": 1 })
+}
+
+// A compaction on the lead's provider that left `post_compaction_tokens`, held by `run_id` or by
+// no run.
+fn compacted(run_id: Option<&str>, post_compaction_tokens: u64) -> Value {
+    let mut payload = json!({
+        "provider": STAND_IN_PROVIDERS[0].id,
+        "postCompactionTokens": post_compaction_tokens,
+    });
+    if let Some(run_id) = run_id {
+        payload["runId"] = json!(run_id);
+    }
+    json!({ "type": "session.context.compacted", "payload": payload })
 }

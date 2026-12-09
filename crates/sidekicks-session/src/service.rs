@@ -87,13 +87,13 @@ const SELECT_TAGS_SQL: &str =
     "SELECT tag FROM session_tags WHERE session_id = ? ORDER BY tag_folded";
 
 // The sequences of the session's standing events. A live run's newest measured window and newest
-// compaction read the run-and-type index; the shells' lease changes, the events that brought an
-// agent in and each agent's newest binding switch read the type index. `UNION ALL`, since the arms
-// name different events and a sorting `UNION` would trade the type index for a walk of the whole
-// log in sequence order; the envelope read orders them. A live run with no such row answers NULL,
-// which the outer select drops; a compaction no run held names none, so no live run's arm picks
-// it. Each newest pick takes the newest readable row, so a damaged or skipped newer one never
-// hides the fact before it.
+// compaction read the run-and-type index; the session's newest compaction no run held (one asked
+// at rest), the shells' lease changes, the events that brought an agent in and each agent's newest
+// binding switch read the type index. `UNION ALL`, since the arms name different events and a
+// sorting `UNION` would trade the type index for a walk of the whole log in sequence order; the
+// envelope read orders them. A live run with no such row, and a session with no compaction of its
+// own, answer NULL, which the outer select drops. Each newest pick takes the newest readable row,
+// so a damaged or skipped newer one never hides the fact before it.
 //
 // The notices that stand: each provider's crash loop until the person's restart, a build move or a
 // new start's reading of that provider ends it; the newest ignored-settings notice per provider and
@@ -145,6 +145,13 @@ static SELECT_STANDING_SEQUENCES_SQL: LazyLock<String> = LazyLock::new(|| {
                AND {readable_compacted})
       FROM runs
      WHERE runs.session_id = @session_id AND runs.state NOT IN ({terminal_states})
+    UNION ALL
+    SELECT MAX(compacted.sequence)
+      FROM session_events AS compacted
+     WHERE compacted.session_id = @session_id
+       AND compacted.type = '{compacted}'
+       AND compacted.run_id IS NULL
+       AND {readable_compacted}
     UNION ALL
     SELECT MAX(sequence)
       FROM session_events AS lease

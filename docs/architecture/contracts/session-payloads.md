@@ -110,12 +110,17 @@ interface SessionReadResponse {
   // The newest event of each kind a reader keeps a standing fact from, whole, at the cursor the
   // stream delivers it at, in sequence order, so a window opened below them still reads those
   // facts: for each run not yet ended, its newest `usage.contextWindow.updated` that measures the
-  // window (both counts, a window above zero) and its newest `session.context.compacted`; for
-  // each shell, its newest `terminal.control.changed`, and the newest naming no shell; every event
-  // that brought an agent into the session, `session.created` and each `agent.run.queued` carrying
-  // `resolvedAgent`; and for each agent, its newest `agent.providerBinding.changed`. A reader holds
-  // them apart from its window, advancing each by every newer event of its kind and subject it
-  // admits.
+  // window (both counts, a window above zero) and its newest `session.context.compacted`; the
+  // session's newest `session.context.compacted` no run held, such as one asked at rest; for each
+  // shell, its newest `terminal.control.changed`, and the newest naming no shell; every event that
+  // brought an agent into the session, `session.created` and each `agent.run.queued` carrying
+  // `resolvedAgent`; for each agent, its newest `agent.providerBinding.changed`; and each
+  // `session.notice.posted` that still stands: a provider's crash loop until its restart, a build
+  // move or a new start's reading ends it, the newest ignored-settings notice per provider and file
+  // until a reading finds that file clean or a new start's reading begins while an agent of the
+  // session is on that provider, the newest build move until the next message is sent, and each
+  // distinct provider warning. A reader holds them apart from its window, advancing each by every
+  // newer event of its kind and subject it admits.
   standingEvents: Array<{ cursor: EventCursor; event: EventEnvelope }>;
 }
 
