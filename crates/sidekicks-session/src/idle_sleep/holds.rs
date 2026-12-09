@@ -13,7 +13,7 @@ use sidekicks_provider::driver::idle_sleep::KeptSchedule;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
 use crate::idle_sleep::IdleSleepError;
-use crate::idle_sleep::kept_schedules::holds_awake;
+use crate::idle_sleep::kept_schedules::{final_hold_end, holds_awake};
 use crate::queue_store::QueueItemReader;
 use crate::run::live_count::is_live;
 use crate::run::read::RunStateReader;
@@ -28,13 +28,17 @@ pub(super) struct HoldSources<'sources> {
     pub(super) driver: &'sources dyn ProviderDriver,
 }
 
-/// What one read of a session's holds found: whether one holds the session awake, and the timed
-/// fires its provider keeps, which the idle sleep stores for the session.
+/// What one read of a session's holds found: whether one holds the session awake, the timed fires
+/// its provider keeps, which the idle sleep stores for the session, and where a recurring job's
+/// final-run hold already ended.
 pub(super) struct SessionHolds {
     /// Whether anything holds the session awake.
     pub(super) is_held: bool,
     /// The timed fires the provider keeps.
     pub(super) schedules: Vec<KeptSchedule>,
+    /// The latest end, at or before the read, of a recurring job's final-run hold, from which the
+    /// idle limit counts even where no check fell inside the hold; `None` where none has ended.
+    pub(super) final_hold_ended_at: Option<Timestamp>,
 }
 
 /// Reads every hold on `session_id` at `now`, its timed fires matched in `zone`. Fails as the
@@ -71,8 +75,22 @@ pub(super) async fn read_session_holds(
             .schedules
             .iter()
             .any(|schedule| holds_awake(schedule, now, zone));
+    // A final-run hold ends after its job's expiry, so a job not yet expired is never read for it.
+    let final_hold_ended_at = provider_holds
+        .schedules
+        .iter()
+        .filter(|schedule| {
+            matches!(
+                schedule,
+                KeptSchedule::Recurring { expires_at: Some(expires_at), .. } if *expires_at < now
+            )
+        })
+        .filter_map(|schedule| final_hold_end(schedule, zone))
+        .filter(|hold_end| *hold_end <= now)
+        .max();
     Ok(SessionHolds {
         is_held,
         schedules: provider_holds.schedules,
+        final_hold_ended_at,
     })
 }

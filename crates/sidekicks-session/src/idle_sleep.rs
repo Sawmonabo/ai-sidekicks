@@ -3,10 +3,12 @@
 //! a message to a sleeping session wakes it first. What sleeps, and how, is the session's driver's:
 //! a provider whose sessions never sleep answers no holds and stays awake. A recurring job the
 //! provider keeps lets the session sleep and wakes it two minutes before each run, through the
-//! program's scheduler on the wall clock; the kept jobs and wake-ups are stored, so the daemon's
-//! next start wakes each session on its schedule and leaves every other session asleep. A scheduled
-//! wake that fails leaves the session asleep with the wake of its next fire armed, never the same
-//! fire again.
+//! program's scheduler on the wall clock, and its expiry holds the session from two minutes before
+//! it until two minutes after its final run's time (the later of the provider's stated time for
+//! that run and its schedule's match); the kept jobs and wake-ups are stored, so the daemon's next
+//! start wakes each session on its schedule and leaves every other session asleep. A scheduled wake
+//! that fails leaves the session asleep with the wake of its next fire armed, never the same fire
+//! again.
 //!
 //! The run queue's provider sessions, the one place a session's process opens, tell the idle sleep
 //! of each opening and close, and a sleeping session is brought up through them.

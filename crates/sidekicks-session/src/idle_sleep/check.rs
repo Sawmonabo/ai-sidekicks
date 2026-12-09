@@ -6,6 +6,7 @@ use std::error::Error;
 use std::time::Duration;
 
 use futures::FutureExt as _;
+use jiff::Timestamp;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_std::mutex_lock::lock;
@@ -88,10 +89,11 @@ impl SessionIdleSleep {
     /// looked at.
     pub(crate) async fn check(&self) -> usize {
         let now = Instant::now();
+        let wall_now = Timestamp::now();
         let followed: Vec<SessionId> = lock(&self.sessions).keys().copied().collect();
         let looked_at = followed.len();
         for session_id in followed {
-            if let Err(error) = self.check_session(session_id, now).await {
+            if let Err(error) = self.check_session(session_id, now, wall_now).await {
                 tracing::warn!(
                     session_id = %session_id,
                     error = &error as &(dyn Error + 'static),
@@ -106,6 +108,7 @@ impl SessionIdleSleep {
         &self,
         session_id: SessionId,
         now: Instant,
+        wall_now: Timestamp,
     ) -> Result<(), IdleSleepError> {
         let state = self
             .deps
@@ -141,7 +144,16 @@ impl SessionIdleSleep {
                         *idle_since = None;
                         false
                     } else {
-                        now.duration_since(*idle_since.get_or_insert(now)) >= IDLE_LIMIT
+                        let since = idle_since.get_or_insert(now);
+                        // A final-run hold that ended between two checks starts the idle limit at
+                        // its end, so a run the provider starts late after it is still waited for.
+                        if let Some(hold_end) = holds
+                            .final_hold_ended_at
+                            .and_then(|hold_end| instant_at(hold_end, now, wall_now))
+                        {
+                            *since = (*since).max(hold_end);
+                        }
+                        now.duration_since(*since) >= IDLE_LIMIT
                     }
                 }
                 Some(_) | None => false,
@@ -154,4 +166,11 @@ impl SessionIdleSleep {
         }
         Ok(())
     }
+}
+
+// The clock instant of wall-clock `instant`, read back from `now`, which `wall_now` was read
+// beside; one after `wall_now` reads as `now`, and `None` where it is before the clock can count.
+fn instant_at(instant: Timestamp, now: Instant, wall_now: Timestamp) -> Option<Instant> {
+    let elapsed = Duration::try_from(wall_now.duration_since(instant)).unwrap_or(Duration::ZERO);
+    now.checked_sub(elapsed)
 }

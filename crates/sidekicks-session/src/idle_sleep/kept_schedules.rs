@@ -1,13 +1,14 @@
 //! The timed fires a provider keeps for a session: when each holds the session awake and when it
 //! wakes the session from its sleep, and their rows, kept so the daemon's next start wakes each
 //! session on its schedule. A one-shot fire holds the session until two minutes after it fires; a
-//! recurring job lets it sleep and wakes it two minutes before each run until it expires, where
-//! the provider named an expiry, its runs matched in the computer's own time zone.
+//! recurring job lets it sleep and wakes it two minutes before each run, its runs matched in the
+//! computer's own time zone. Where the provider named an expiry, the job holds the session from two
+//! minutes before it until two minutes after its final run's time (the later of the provider's
+//! stated time for that run and its schedule's first match at or after the expiry), since a resume
+//! after the expiry no longer restores the job.
 
 use std::borrow::Cow;
-use std::error::Error;
 
-use croner::parser::{CronParser, Seconds, Year};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::Connection;
@@ -20,7 +21,8 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::stored_column::{optional_text_column, text_column};
 
-/// How long before a fire its session wakes, and how long after a one-shot fire it stays held.
+/// How long before a fire or a recurring job's expiry its session wakes, and how long after a
+/// one-shot fire or a recurring job's final run it stays held.
 pub(super) const FIRE_MARGIN: SignedDuration = SignedDuration::from_mins(2);
 
 const SELECT_KEPT_SCHEDULES_SQL: &str = "SELECT session_id, fires_at, cron, next_fire_at,
@@ -39,18 +41,37 @@ const INSERT_KEPT_SCHEDULE_SQL: &str = "INSERT INTO session_kept_schedules
   VALUES (@sessionId, @position, @jobId, @firesAt, @cron, @nextFireAt, @expiresAt)";
 
 /// Whether `schedule` holds its session awake at `now`: a one-shot fire until two minutes after it
-/// fires, a recurring job from two minutes before its next run, so a sleep never lands on a run.
+/// fires, a recurring job from two minutes before its next run, so a sleep never lands on a run,
+/// and one with an expiry from two minutes before it until its final-run hold ends.
 pub(super) fn holds_awake(schedule: &KeptSchedule, now: Timestamp, zone: &TimeZone) -> bool {
     match schedule {
         KeptSchedule::Once { fires_at, .. } => now < shifted(*fires_at, FIRE_MARGIN),
-        KeptSchedule::Recurring { .. } => {
-            next_fire(schedule, now, zone).is_some_and(|fire| fire <= shifted(now, FIRE_MARGIN))
+        KeptSchedule::Recurring { expires_at, .. } => {
+            let is_final_run_near = expires_at.is_some_and(|expires_at| {
+                now >= shifted(expires_at, -FIRE_MARGIN)
+                    && final_hold_end(schedule, zone).is_some_and(|hold_end| now < hold_end)
+            });
+            is_final_run_near
+                || schedule
+                    .next_fire(now, zone)
+                    .is_some_and(|fire| fire <= shifted(now, FIRE_MARGIN))
         }
     }
 }
 
+/// When a recurring job's final-run hold ends: two minutes after its final run's time, not the run
+/// itself; a run the provider starts later is covered by the idle limit, which counts from this
+/// end. `None` for a single fire, a job with no expiry, or a final run with no time.
+pub(super) fn final_hold_end(schedule: &KeptSchedule, zone: &TimeZone) -> Option<Timestamp> {
+    schedule
+        .final_fire_at(zone)
+        .map(|final_fire| shifted(final_fire, FIRE_MARGIN))
+}
+
 /// The earliest instant one of `schedules` wakes its sleeping session: two minutes before its next
-/// fire after `now`; `None` when none fires again.
+/// fire after `now`, or for a recurring job whose next fire is at or after its expiry, two minutes
+/// before the expiry while that is still ahead, since a resume after it no longer restores the job;
+/// `None` when none fires again.
 pub(super) fn next_wake_at(
     schedules: &[KeptSchedule],
     now: Timestamp,
@@ -58,7 +79,16 @@ pub(super) fn next_wake_at(
 ) -> Option<Timestamp> {
     schedules
         .iter()
-        .filter_map(|schedule| next_fire(schedule, now, zone))
+        .filter_map(|schedule| {
+            let fire = schedule.next_fire(now, zone)?;
+            match schedule {
+                KeptSchedule::Recurring {
+                    expires_at: Some(expires_at),
+                    ..
+                } if fire >= *expires_at => (*expires_at > now).then_some(*expires_at),
+                KeptSchedule::Once { .. } | KeptSchedule::Recurring { .. } => Some(fire),
+            }
+        })
         .min()
         .map(|fire| shifted(fire, -FIRE_MARGIN))
 }
@@ -68,41 +98,6 @@ fn shifted(instant: Timestamp, margin: SignedDuration) -> Timestamp {
     instant
         .saturating_add(margin)
         .expect("a signed duration carries no calendar unit")
-}
-
-// The schedule's next fire after `now`: a one-shot fire not yet past, or a recurring job's next
-// run before it expires, where the provider named an expiry, the provider's own figure while it
-// is ahead and its schedule's next match otherwise.
-fn next_fire(schedule: &KeptSchedule, now: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
-    let stated = schedule.stated_fire_at().filter(|fire| *fire > now);
-    match schedule {
-        KeptSchedule::Once { .. } => stated,
-        KeptSchedule::Recurring { cron, .. } => stated
-            .or_else(|| next_match(cron, now, zone))
-            .filter(|fire| schedule.is_kept_at(*fire)),
-    }
-}
-
-// The first match of `cron`, a five-field schedule, after `now` in `zone`. A schedule that does not
-// read fires never, written to the log, since the provider's job then never runs either.
-fn next_match(cron: &str, now: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
-    let parser = CronParser::builder()
-        .seconds(Seconds::Disallowed)
-        .year(Year::Disallowed)
-        .build();
-    let found = parser
-        .parse(cron)
-        .and_then(|schedule| schedule.find_next_occurrence(&now.to_zoned(zone.clone()), false));
-    match found {
-        Ok(next) => Some(next.timestamp()),
-        Err(error) => {
-            tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                "a recurring job's schedule does not read, so it wakes no sleeping session"
-            );
-            None
-        }
-    }
 }
 
 /// Every stored kept schedule, by session, in each session's order. Fails when SQLite refuses the

@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde_json::Value;
@@ -96,8 +97,9 @@ impl ClaudeIdleSleep {
     /// Reads the scheduling calls and their results out of one frame of the session's process:
     /// an `assistant` frame's calls of the scheduling tools, kept until their result comes, and a
     /// `user` frame's result of one of them, applied once it succeeded. A turn's `system/init`
-    /// lets go the one-shot fires already past, since the turn they started holds the session
-    /// itself. Frames are untrusted: one that reads otherwise changes nothing.
+    /// lets go the one-shot fires and the expired recurring jobs' final runs already past, since
+    /// the turn they started holds the session itself. Frames are untrusted: one that reads
+    /// otherwise changes nothing.
     pub(crate) fn observe_frame(&self, session_id: SessionId, frame_kind: &str, text: &str) {
         match frame_kind {
             "assistant" if mentions_schedule_tool(text) => {
@@ -157,10 +159,13 @@ impl ClaudeIdleSleep {
         }
     }
 
-    /// A process of the session is up, so it no longer sleeps.
+    /// A process of the session is up, so it no longer sleeps, and it holds no recurring job
+    /// already expired, since Claude Code's resume leaves such a job out.
     pub(crate) fn note_awake(&self, session_id: SessionId) {
         if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
             session.resume_on_wake = None;
+            let now = Timestamp::now();
+            session.jobs.retain(|_, job| !job.is_expired_recurring(now));
         }
     }
 
@@ -204,11 +209,11 @@ impl ClaudeIdleSleep {
     }
 
     /// Takes the schedules the daemon stored for a session it found asleep after its own restart,
-    /// as of `now`: each recurring job with the expiry it was stored with, if any, and each single
-    /// fire still ahead as a one-shot job, since the resume restores jobs and no wake-up, each
-    /// keyed by the Claude Code id stored with it so a later delete or list finds it, or by its
-    /// place where none was kept. A session already holding jobs keeps its own, and a later list
-    /// from Claude Code replaces them.
+    /// as of `now`: each recurring job not yet expired with the expiry it was stored with, if any,
+    /// and each single fire still ahead as a one-shot job, since the resume restores jobs and no
+    /// wake-up and leaves out a recurring job already expired, each keyed by the Claude Code id
+    /// stored with it so a later delete or list finds it, or by its place where none was kept. A
+    /// session already holding jobs keeps its own, and a later list from Claude Code replaces them.
     pub(crate) fn seed_schedules(
         &self,
         session_id: SessionId,
@@ -222,6 +227,10 @@ impl ClaudeIdleSleep {
         }
         for (index, schedule) in schedules.into_iter().enumerate() {
             let (job_id, job) = match schedule {
+                KeptSchedule::Recurring {
+                    expires_at: Some(expires_at),
+                    ..
+                } if expires_at <= now => continue,
                 KeptSchedule::Recurring {
                     cron,
                     next_fire_at,
@@ -258,7 +267,8 @@ impl ClaudeIdleSleep {
         lock(&self.sessions).remove(&session_id);
     }
 
-    // The session's holds as of `now`, the recurring jobs expired by then let go.
+    // The session's holds as of `now`. An expired job whose final run has no time goes, since it
+    // can be neither held nor woken for.
     fn holds(&self, session_id: SessionId, open_requests: u32, now: Timestamp) -> IdleSleepHolds {
         let mut sessions = lock(&self.sessions);
         let Some(session) = sessions.get_mut(&session_id) else {
@@ -267,8 +277,9 @@ impl ClaudeIdleSleep {
                 ..IdleSleepHolds::default()
             };
         };
+        let zone = TimeZone::system();
         session.jobs.retain(|_, job| {
-            !job.is_recurring || job.expires_at.is_none_or(|expires_at| expires_at > now)
+            !job.is_expired_recurring(now) || job.kept_schedule(None).final_fire_at(&zone).is_some()
         });
         IdleSleepHolds {
             open_requests,
@@ -352,11 +363,20 @@ impl SessionSleep {
         }
     }
 
-    // A turn began at `now`: each one-shot fire already past started it or an earlier one.
+    // A turn began at `now`: each one-shot fire already past, and each expired recurring job's
+    // final run already past, started it or an earlier one. An expired job whose schedule does not
+    // read goes too, since no final run of it can be waited on.
     fn release_fired(&mut self, now: Timestamp) {
         self.wakeups.retain(|fires_at| *fires_at > now);
+        let zone = TimeZone::system();
         self.jobs.retain(|_, job| {
-            job.is_recurring || job.next_fire_at.is_none_or(|fires_at| fires_at > now)
+            if job.is_expired_recurring(now) {
+                job.kept_schedule(None)
+                    .final_fire_at(&zone)
+                    .is_some_and(|final_fire| final_fire > now)
+            } else {
+                job.is_recurring || job.next_fire_at.is_none_or(|fires_at| fires_at > now)
+            }
         });
     }
 
@@ -372,20 +392,37 @@ impl SessionSleep {
                 JobKey::ClaudeCodeId(job_id) => Some(job_id.clone()),
                 JobKey::StoredPlace(_) => None,
             };
-            let next_fire_at = job.next_fire_at.filter(|fires_at| *fires_at > now);
-            match (job.is_recurring, job.next_fire_at) {
-                (false, Some(fires_at)) => KeptSchedule::Once { fires_at, job_id },
-                // A one-shot job whose fire Claude Code did not say fires at its schedule's next
-                // match, which a resume still restores, so it is kept by its schedule.
-                (true, _) | (false, None) => KeptSchedule::Recurring {
-                    cron: job.cron.clone(),
-                    next_fire_at,
-                    expires_at: job.expires_at,
-                    job_id,
-                },
+            let mut schedule = job.kept_schedule(job_id);
+            // A stated fire already past is neither stored nor named missed.
+            if let KeptSchedule::Recurring { next_fire_at, .. } = &mut schedule {
+                *next_fire_at = next_fire_at.filter(|fires_at| *fires_at > now);
             }
+            schedule
         });
         wakeups.chain(jobs).collect()
+    }
+}
+
+impl KeptJob {
+    // The job as a timed fire under `job_id`: a one-shot job a single fire, a recurring job by its
+    // schedule with its next fire as Claude Code last stated it, past or not.
+    fn kept_schedule(&self, job_id: Option<String>) -> KeptSchedule {
+        match (self.is_recurring, self.next_fire_at) {
+            (false, Some(fires_at)) => KeptSchedule::Once { fires_at, job_id },
+            // A one-shot job whose fire Claude Code did not say fires at its schedule's next
+            // match, which a resume still restores, so it is kept by its schedule.
+            (true, _) | (false, None) => KeptSchedule::Recurring {
+                cron: self.cron.clone(),
+                next_fire_at: self.next_fire_at,
+                expires_at: self.expires_at,
+                job_id,
+            },
+        }
+    }
+
+    // Whether the job is a recurring one whose expiry is at or before `now`.
+    fn is_expired_recurring(&self, now: Timestamp) -> bool {
+        self.is_recurring && self.expires_at.is_some_and(|expires_at| expires_at <= now)
     }
 }
 
