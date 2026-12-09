@@ -25,6 +25,8 @@ export interface StretchMeasureInputs {
   readonly foldedCallRowIds: ReadonlySet<string>;
   /** The calls whose output the reader opened whole; every other open call's output draws cut. */
   readonly openedOutputRowIds: ReadonlySet<string>;
+  /** The system messages whose summary the reader opened; every other one draws closed. */
+  readonly openedSummaryRowIds: ReadonlySet<string>;
 }
 
 /**
@@ -41,6 +43,7 @@ export function useStretchMeasure(inputs: StretchMeasureInputs): TranscriptStret
     foldedRunGroupKeys,
     foldedCallRowIds,
     openedOutputRowIds,
+    openedSummaryRowIds,
   } = inputs;
   const { scrollController, estimatedRowHeightPx, smallestRowHeightPx } = viewport;
   // Its own callback, stable while the box is, so the run windows cut against it are not cut
@@ -61,6 +64,7 @@ export function useStretchMeasure(inputs: StretchMeasureInputs): TranscriptStret
           foldedRunGroupKeys,
           foldedCallRowIds,
           openedOutputRowIds,
+          openedSummaryRowIds,
         }),
     }),
     [
@@ -72,6 +76,7 @@ export function useStretchMeasure(inputs: StretchMeasureInputs): TranscriptStret
       foldedRunGroupKeys,
       foldedCallRowIds,
       openedOutputRowIds,
+      openedSummaryRowIds,
     ],
   );
   const measureWith = history?.measureWith;

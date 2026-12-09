@@ -1,10 +1,10 @@
 // The newest event of each kind a standing fact is read from, held apart from the window: a run's
-// newest window measurement and compaction, a shell's newest change of holder, each event that
-// brought an agent into the session, each agent's newest switch of provider binding, the newest
-// notice a session banner stands on, and each mount's newest change of health. The window
-// lets go of rows far from the reader and the tail detaches, but these facts stand until a newer
-// event of the same kind and subject replaces them, so the store keeps the events and every reader
-// folds them as it would the log.
+// newest window measurement and compaction, the session's newest compaction no run held, a shell's
+// newest change of holder, each event that brought an agent into the session, each agent's newest
+// switch of provider binding, the newest notice a session banner stands on, and each mount's
+// newest change of health. The window lets go of rows far from the reader and the tail detaches,
+// but these facts stand until a newer event of the same kind and subject replaces them, so the
+// store keeps the events and every reader folds them as it would the log.
 //
 // A read seeds them (`session.read`'s standing events), and every row the stream admits, a page
 // recovers or a window read carries advances them. Newest by sequence wins whatever order rows
@@ -84,8 +84,9 @@ function standingSubjectOf(event: ProjectedSessionEvent): string | undefined {
       return readContextWindow(event) === undefined
         ? undefined
         : readWireString(event.payload?.["runId"]);
+    // A compaction no run held is the session's own.
     case CONTEXT_COMPACTED_EVENT_KIND:
-      return readWireString(event.payload?.["runId"]);
+      return readWireString(event.payload?.["runId"]) ?? UNNAMED_SUBJECT;
     // Readable or not: an unreadable change is what keeps a shell's lease unread.
     case TERMINAL_CONTROL_CHANGED_EVENT:
       return readWireString(event.payload?.["terminalId"]) ?? UNNAMED_SUBJECT;

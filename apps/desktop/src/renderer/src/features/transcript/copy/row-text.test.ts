@@ -42,6 +42,7 @@ function sourcesHolding(
     densityOf: () => density,
     fullBodyOf: () => undefined,
     clockLocale: "en-US",
+    openedSummaryRowIds: new Set(),
     view: TASKS_AT_ONCE,
   };
 }

@@ -108,9 +108,10 @@ export function selectAddressedBindingGroup(
 }
 
 /**
- * Compose the three sources into one list: console acts, then the provider's words with no
- * provider-marked skill, then the skills `providerName` can run. A skill another provider alone
- * runs, or whose folder is gone, is absent; with no addressed provider no skill is offered.
+ * Compose the three sources into one list: console acts, then the provider's other words with no
+ * provider-marked skill, then the skills `providerName` can run. A provider word the console owns
+ * is absent, since typed it runs the console's act; a skill another provider alone runs, or whose
+ * folder is gone, is absent; with no addressed provider no skill is offered.
  */
 export function composeCommandList(input: {
   readonly runnableCommands: readonly CommandDefinition[];
@@ -125,10 +126,11 @@ export function composeCommandList(input: {
     description: command.title,
     commandId: command.id,
   }));
+  const consoleNames = new Set(input.runnableCommands.map((command) => command.id));
   const providerEntries: CommandListEntry[] = [];
   for (const group of input.providerGroups) {
     for (const entry of group.entries) {
-      if (entry.kind === "skill") {
+      if (entry.kind === "skill" || consoleNames.has(entry.name)) {
         continue;
       }
       providerEntries.push({

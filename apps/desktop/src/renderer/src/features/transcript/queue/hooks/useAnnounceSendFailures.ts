@@ -1,6 +1,6 @@
 // A send that fails after the feed's first read settled is said through the window's one
 // announcer: the failed line's words when a send of this window fails or its line's words change,
-// and `Not delivered` when a waiting message's delivery fails. The rows are drawn and drawn again
+// and `Not delivered` when a waiting row's delivery fails. The rows are drawn and drawn again
 // as the reader scrolls, so the feed says each failure once, as it arrives; what already stood
 // when the feed mounted, or when the queue was first read, is reached by browsing.
 
@@ -8,6 +8,7 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
+import { drawsWaitingRow } from "../item-words.js";
 import type { QueueFeed } from "../reading.js";
 import { NOT_DELIVERED_WORDS } from "../waiting-rows.js";
 
@@ -32,7 +33,7 @@ export function useAnnounceSendFailures(sessionStore: SessionStore, queue: Queue
       }
     }
   }, [entries, announce]);
-  // The messages whose delivery failed, as found on the queue's first read and since.
+  // The waiting rows whose delivery failed, as found on the queue's first read and since.
   const notDeliveredItemIds = useRef<Set<string> | undefined>(undefined);
   const { items, phase } = queue;
   useEffect(() => {
@@ -42,7 +43,7 @@ export function useAnnounceSendFailures(sessionStore: SessionStore, queue: Queue
     const isFirstRead = notDeliveredItemIds.current === undefined;
     const held = (notDeliveredItemIds.current ??= new Set<string>());
     for (const item of items) {
-      if (item.kind !== "message" || item.state !== "notDelivered" || held.has(item.id)) {
+      if (!drawsWaitingRow(item) || item.state !== "notDelivered" || held.has(item.id)) {
         continue;
       }
       held.add(item.id);

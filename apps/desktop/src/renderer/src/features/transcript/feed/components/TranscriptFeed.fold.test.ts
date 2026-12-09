@@ -1,8 +1,9 @@
 // What folds in the mounted feed and where a fold leaves the reader: nothing folds itself, a folded
 // call stays folded while it is scrolled away, and the palette's two rows fold and open every
-// group around the row nearest the middle of the view, and find counts a match a fold hides and
-// opens the fold when a step reaches it. Where a press on one header leaves that header needs real
-// layout, so it is proven in the browser tier.
+// group around the row nearest the middle of the view, find counts a match a fold hides and
+// opens the fold when a step reaches it, and a compaction's row opens to its summary on a press.
+// Where a press on one header leaves that header needs real layout, so it is proven in the
+// browser tier.
 
 import { fireEvent } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -114,6 +115,66 @@ describe("the transcript feed — find reaches a match a fold hides", () => {
       [transcriptFixtureEventId(1), "find-match"],
       [transcriptFixtureEventId(3), "find-match"],
     ]);
+  });
+});
+
+describe("the transcript feed — a compaction's summary", () => {
+  it("opens on a press to the provider's words in a panel of its own, one row at a time", () => {
+    // Mutations: a row drawn open at rest shows the summary unasked; a row with no summary drawn
+    // as a press offers nothing to open; an opened set shared by every row opens the short one
+    // with the long; a summary reformatted on the way loses the provider's own line breaks.
+    withLaidOutViewport();
+    const sessionStore = openSessionStoreWithSystemMessage();
+    const longSummary = Array.from(
+      { length: 40 },
+      (_, line) => `${String(line + 1)}. Kept the plan for the release branch.`,
+    ).join("\n");
+    sessionStore.applyBatch(
+      [longSummary, "Kept the open question."].map((summary, offset) => ({
+        id: transcriptFixtureEventId(3 + offset),
+        sessionId: SESSION_ID,
+        sequence: 3 + offset,
+        cursor: transcriptFixtureStreamCursor(3 + offset),
+        kind: "session.context.compacted",
+        occurredAt: transcriptFixtureStampAt(3 + offset),
+        payload: { sessionId: SESSION_ID, runId: LIVE_RUN_ID, summary },
+        runStamp: { position: 3 + offset, epoch: 0 },
+      })),
+    );
+    const feed = renderFeed(sessionStore, undefined, RowIdBody);
+    const systemMessages = (): HTMLElement[] => [
+      ...feed.querySelectorAll<HTMLElement>(".meridian-system-message"),
+    ];
+    const pressOf = (index: number): HTMLButtonElement | null =>
+      systemMessages()[index]?.querySelector("button") ?? null;
+    const panels = (): HTMLElement[] => [
+      ...feed.querySelectorAll<HTMLElement>(".meridian-system-message__summary"),
+    ];
+    expect(systemMessages().map((line) => line.textContent)).toStrictEqual([
+      "Context compacted",
+      "Context compacted",
+      "Context compacted",
+    ]);
+    // The first compaction carries no summary: a plain line with nothing to press.
+    expect(pressOf(0)).toBeNull();
+    expect(pressOf(1)?.getAttribute("aria-expanded")).toBe("false");
+    expect(pressOf(2)?.getAttribute("aria-expanded")).toBe("false");
+    expect(panels()).toStrictEqual([]);
+
+    fireEvent.click(pressOf(1) as Element);
+    expect(pressOf(1)?.getAttribute("aria-expanded")).toBe("true");
+    expect(pressOf(2)?.getAttribute("aria-expanded")).toBe("false");
+    const [panel] = panels();
+    expect(panels()).toHaveLength(1);
+    expect(panel?.textContent).toBe(longSummary);
+    // A tab stop named by the row's label, so a keyboard alone scrolls it.
+    expect(panel?.tabIndex).toBe(0);
+    const labelId = panel?.getAttribute("aria-labelledby") ?? "";
+    expect(feed.ownerDocument.getElementById(labelId)?.textContent).toBe("Context compacted");
+
+    fireEvent.click(pressOf(1) as Element);
+    expect(pressOf(1)?.getAttribute("aria-expanded")).toBe("false");
+    expect(panels()).toStrictEqual([]);
   });
 });
 

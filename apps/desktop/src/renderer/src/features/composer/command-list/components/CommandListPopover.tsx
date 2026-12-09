@@ -1,7 +1,8 @@
 // The popover listing what the console can do, what the run's provider enumerated and the skills
 // that provider runs, in that order, each provider and skill row carrying its origin mark. Every
 // provider entry is one the provider enumerated for the addressed binding. A provider row's word
-// and a skill row are written into the message by the list's owner, and nothing here runs either.
+// and a skill row are written into the message by the list's owner, and nothing here runs either;
+// a console row the composer runs from its own line is sent as that line by the owner too.
 // `CommandList.tsx` owns when the line asks for the popover; the popover draws only while a row
 // matches what is typed, because a word no row matches goes to the provider as typed.
 
@@ -22,6 +23,7 @@ import {
   selectAddressedBindingGroup,
   type AddressedProviderBinding,
   type CommandListEntry,
+  type ConsoleCommandEntry,
   type ProviderCommandEntry,
   type SkillCommandEntry,
 } from "../entries.js";
@@ -45,8 +47,8 @@ const PICKED_ENTRY_READS_NO_LINE: readonly string[] = [];
  */
 export function CommandListPopover(props: CommandListPopoverProps): React.JSX.Element | null {
   const { prefix, readCommands, enumeration, skills, addressed, stepIntoListToken } = props;
-  const { onDismiss, onPickProviderCommand, onPickSkill, onReadSkillsAgain, lineEnterChoiceRef } =
-    props;
+  const { onDismiss, onPickProviderCommand, onPickSkill, onPickLineCommand } = props;
+  const { onReadSkillsAgain, lineEnterChoiceRef } = props;
   const listId = useId();
   const listRef = useRef<HTMLUListElement | null>(null);
   const scrollerScrollbarRef = useDrawOverlayScrollbar<HTMLDivElement>();
@@ -99,13 +101,17 @@ export function CommandListPopover(props: CommandListPopoverProps): React.JSX.El
     }
   }, [stepIntoListToken]);
 
-  // Enter, Space and a press on a row that can act come through here: a console entry runs, and a
-  // provider's word or a skill is written into the message.
+  // Enter, Space and a press on a row that can act come through here: a console entry the line runs
+  // is sent as that line, any other console entry runs, and a provider's word or a skill is
+  // written into the message.
   const activateEntry = useCallback(
     (entry: CommandListEntry) => {
       switch (entry.source) {
         case "console":
           setActionOutcome(undefined);
+          if (onPickLineCommand(entry)) {
+            return;
+          }
           void executor({ commandName: entry.commandId, text: `/${entry.commandId}` }).then(
             setActionOutcome,
           );
@@ -117,7 +123,7 @@ export function CommandListPopover(props: CommandListPopoverProps): React.JSX.El
           onPickProviderCommand(entry);
       }
     },
-    [executor, onPickProviderCommand, onPickSkill],
+    [executor, onPickLineCommand, onPickProviderCommand, onPickSkill],
   );
 
   // Enter in the line chooses the active row. A console or provider row already typed whole is
@@ -221,6 +227,11 @@ interface CommandListPopoverProps {
   readonly onPickProviderCommand: (entry: ProviderCommandEntry) => void;
   /** Picks a skill row into the message. */
   readonly onPickSkill: (entry: SkillCommandEntry) => void;
+  /**
+   * Sends a console row the composer runs from its own line as that line, answering whether it
+   * did; a row it does not send runs its palette act here.
+   */
+  readonly onPickLineCommand: (entry: ConsoleCommandEntry) => boolean;
   readonly addressed: AddressedProviderBinding;
   readonly stepIntoListToken: number;
   /** Where the popover answers Enter pressed in the line. */

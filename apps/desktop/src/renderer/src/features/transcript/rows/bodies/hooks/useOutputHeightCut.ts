@@ -15,13 +15,7 @@ import {
   TranscriptBodyViewportContext,
   type TranscriptBodyViewport,
 } from "#renderer/components/TranscriptBodyViewport/context.js";
-
-/**
- * The share of the visible flow a call's output is drawn to before the rest is one press away: a
- * quarter, the height a running command's tail is drawn at, so a row keeps its height when its
- * command settles.
- */
-export const OUTPUT_CUT_FLOW_SHARE = 0.25;
+import { flowCutHeightPx } from "../flow-cut.js";
 
 /** One output's cut, as `useOutputHeightCut` reads it. */
 export interface OutputHeightCut {
@@ -47,9 +41,7 @@ export function useOutputHeightCut(isCutAtFlowHeight: boolean, rowKey: string): 
   // Outside a viewport there is no flow to cut at, so the output is drawn whole.
   const flowHeightPx = useVisibleFlowHeight(null);
   const cutHeightPx =
-    isCutAtFlowHeight && flowHeightPx !== undefined
-      ? flowHeightPx * OUTPUT_CUT_FLOW_SHARE
-      : undefined;
+    isCutAtFlowHeight && flowHeightPx !== undefined ? flowCutHeightPx(flowHeightPx) : undefined;
   const isArmed = cutHeightPx !== undefined;
 
   useLayoutEffect(() => {

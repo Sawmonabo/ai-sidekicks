@@ -16,6 +16,10 @@ import { DraftStore } from "#renderer/store/drafts.js";
 import type { ComposerRunTarget } from "#renderer/features/composer/target.js";
 import { composerDraftKey } from "../../draft-key.js";
 import type { DraftLineCaret, SendController } from "../controller-contract.js";
+import {
+  useSendControllerReading,
+  type SendControllerReading,
+} from "../../hooks/useSendControllerReading.js";
 import { useSendController } from "./useSendController.js";
 import { ComposerHeldDraft } from "#renderer/features/composer/held-draft/holder.js";
 import { useServeComposerRequests } from "#renderer/features/composer/hooks/useServeComposerRequests.js";
@@ -33,13 +37,16 @@ function runTargetIn(sessionId: string): ComposerRunTarget {
   return { ...RUN_TARGET, sessionId };
 }
 
+/** The controller with what the bar reads of it, as Send takes both. */
+type ReadController = SendController & SendControllerReading;
+
 function AddressableProbe(props: {
   readonly bridge: PlatformBridge;
   readonly calls: ComposerSendCalls;
   readonly draftStore: DraftStore;
   readonly target: ComposerRunTarget;
   readonly sessionStore: SessionStore;
-  readonly onController: (controller: SendController) => void;
+  readonly onController: (controller: ReadController) => void;
 }): null {
   const heldDraft = useMemo(
     () =>
@@ -54,23 +61,24 @@ function AddressableProbe(props: {
   const controller = useSendController({
     bridge: props.bridge,
     calls: props.calls,
-    target: props.target,
+    readTarget: () => props.target,
     draftStore: props.draftStore,
     heldDraft,
     sessionStore,
     clock,
-    providerName: undefined,
+    readProviderName: () => undefined,
     lineCaret: NO_LINE_CARET,
     raiseRefusalBanner: () => undefined,
   });
   useServeComposerRequests(sessionStore, props.draftStore, heldDraft, async () => undefined);
-  props.onController(controller);
+  const reading = useSendControllerReading(controller.readings);
+  props.onController({ ...controller, ...reading });
   return null;
 }
 
 interface DrivenComposer {
   readonly calls: ParkedDaemonCalls;
-  latest(): SendController;
+  latest(): ReadController;
   draftAt(sessionId: string): string | undefined;
   beginSend(body: string): Promise<void>;
   reAddressTo(sessionId: string): void;
@@ -82,7 +90,7 @@ function driveAddressableComposer(initialSessionId: string = SESSION_A): DrivenC
     maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT,
   });
   const sessionStores = new Map<string, SessionStore>();
-  let latest: SendController | undefined;
+  let latest: ReadController | undefined;
   const renderAt = (sessionId: string): React.JSX.Element => (
     <AddressableProbe
       bridge={calls.bridge}
@@ -97,7 +105,7 @@ function driveAddressableComposer(initialSessionId: string = SESSION_A): DrivenC
   );
   let currentSessionId = initialSessionId;
   const view = render(renderAt(initialSessionId));
-  const latestController = (): SendController => {
+  const latestController = (): ReadController => {
     if (latest === undefined) {
       throw new Error("the probe reported no controller");
     }

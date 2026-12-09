@@ -78,7 +78,8 @@ const COMPOSER_REPLIES: readonly ScenarioReply[] = [
     // under, so an entry is offered only under its own binding. `runId` is the one live run on
     // this binding, the arm the contract answers with that run rather than `null`.
     //
-    // The first command carries a description and the second a scope and an `enabled` flag, so
+    // The first command is a word the console runs itself, so the list offers the console's row
+    // alone; of the other two one carries a description and one a scope and an `enabled` flag, so
     // rows with and without a provider description are both reachable. A provider's skill is
     // not one of them: the list offers skills from the service's own skill list.
     call: "provider.command.list",
@@ -92,6 +93,12 @@ const COMPOSER_REPLIES: readonly ScenarioReply[] = [
               name: "compact",
               kind: "command",
               description: "Compact the conversation context.",
+              binding: LEAD_BINDING,
+            },
+            {
+              name: "init",
+              kind: "command",
+              description: "Write a memory file for this project.",
               binding: LEAD_BINDING,
             },
             {

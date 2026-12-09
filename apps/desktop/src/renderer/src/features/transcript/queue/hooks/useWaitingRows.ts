@@ -18,6 +18,7 @@ import { selectTranscript } from "#renderer/store/session/selectors.js";
 import type { SentMessageEntry } from "#renderer/store/session/sent-messages.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
+import { drawsWaitingRow, waitingRowNounOf } from "../item-words.js";
 import { reorderedQueueItemIds, type QueueMoveAnchor } from "../order.js";
 import { HANDED_BACK_LABEL, handedBackItemIdOf, type WaitingRow } from "../placement.js";
 import type { QueueFeed } from "../reading.js";
@@ -64,9 +65,16 @@ export function useWaitingRows(input: WaitingRowsInput): WaitingRows {
   const { items, reorderItems } = queue;
   const move = useCallback(
     async (rowKey: string, anchorKey: string, side: keyof QueueMoveAnchor): Promise<boolean> => {
-      const movedItemId = waitingRowByKey.get(rowKey)?.queueItemId;
+      const moved = waitingRowByKey.get(rowKey);
+      const movedItem = moved?.item;
+      const movedItemId = moved?.queueItemId;
       const anchorItemId = waitingRowByKey.get(anchorKey)?.queueItemId;
-      if (movedItemId === undefined || anchorItemId === undefined) {
+      if (
+        movedItem === undefined ||
+        !drawsWaitingRow(movedItem) ||
+        movedItemId === undefined ||
+        anchorItemId === undefined
+      ) {
         return false;
       }
       setMoveRefusal(undefined);
@@ -83,8 +91,8 @@ export function useWaitingRows(input: WaitingRowsInput): WaitingRows {
       setLastMove({
         rowKey,
         sentence:
-          `Moved message to position ${String(order.indexOf(movedItemId) + 1)} of ` +
-          `${String(order.length)}.`,
+          `Moved ${waitingRowNounOf(movedItem)} to position ` +
+          `${String(order.indexOf(movedItemId) + 1)} of ${String(order.length)}.`,
       });
       return true;
     },

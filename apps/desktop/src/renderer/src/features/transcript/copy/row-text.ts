@@ -2,7 +2,7 @@
 // a selection copies the rows the window let go between its ends. Each kind gives what its card
 // draws: a message row its body alone; a tool row and a system message their author, time and
 // line, as their layout lays them out, a system message with any last lines a process printed
-// under it; a run group header its line.
+// under it and its summary while it is open; a run group header its line.
 //   - A reply's body is its live lane, else what it drew while the log held it, else the body the
 //     log stores for it; an open tool row's output is its live lane, else its stored body.
 //   - A body the log holds as its size alone is copied whole, as a copy reads it in full before it
@@ -29,6 +29,7 @@ import { reasoningTailOf } from "../rows/thinking/reasoning-reading.js";
 import { toolRowHeadingOf, toolRowHeadingText } from "../rows/tool-heading.js";
 import { userMessageTextOf } from "../rows/user-message.js";
 import { runGroupHeadingOf, runGroupHeadingText } from "../runs/heading.js";
+import { systemMessageLinesOf } from "../system-messages/classifier.js";
 import { type TranscriptWindowModel } from "../window/transcript-window.js";
 import { type CopyFlavor } from "#renderer/components/Markdown/drawn-text.js";
 import { type SelectedPart } from "./conversation-selection.js";
@@ -56,6 +57,8 @@ export interface RowTextSources extends RowBodySources {
   readonly fullBodyOf: (rowId: string) => ProjectedFullBody | undefined;
   /** The locale a row's time is written in. */
   readonly clockLocale: string;
+  /** The system messages whose summary is open, which copy it under their line. */
+  readonly openedSummaryRowIds: ReadonlySet<string>;
   /** The window a long output is stripped of its escape sequences in, a slice at a time. */
   readonly view: Window;
 }
@@ -153,9 +156,9 @@ function readRowTextAtOnce(rowKey: string, sources: RowTextSources): SelectedPar
     return plainPart([
       clockTimeOf(systemMessage.timestamp, sources),
       ...supersededMark(transcriptWindow.supersededRowIds.has(row.id)),
-      systemMessage.label,
-      // The last lines a dead provider process printed are part of the row as it is drawn.
-      ...(systemMessage.lastLines === undefined ? [] : [systemMessage.lastLines]),
+      // The last lines a dead provider process printed, and an open summary, are part of the row
+      // as it is drawn.
+      ...systemMessageLinesOf(systemMessage, sources.openedSummaryRowIds.has(row.id)),
     ]);
   }
   switch (classifyTranscriptRow(row)?.kind) {

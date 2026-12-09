@@ -61,6 +61,7 @@ describe("a copy over a long run's window", () => {
         densityOf: () => "collapsed",
         fullBodyOf: () => undefined,
         clockLocale: "en-US",
+        openedSummaryRowIds: new Set(),
         view: TASKS_AT_ONCE,
       });
       const text = part instanceof Promise ? expect.fail(`${event.id} reads at once`) : part?.text;

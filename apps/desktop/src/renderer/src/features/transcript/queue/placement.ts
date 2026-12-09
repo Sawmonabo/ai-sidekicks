@@ -7,7 +7,9 @@
 // long for the context window, leaves the flow the same way. Only the messages this window sent
 // and the queue items its queue reading reports move; every other message stands at its place. A
 // row keeps its key from its first drawing on: across the reply that ties a send to its item, the
-// logged message that ties a waiting item to the log, and a retry that queues it again.
+// logged message that ties a waiting item to the log, and a retry that queues it again. A
+// compaction the person asked for while a turn ran waits in the same stack as their own row,
+// reading `/compact`; the log records no message for it, so once taken it leaves no row.
 //
 // The waiting rows are handed back apart from the log, so a log that grew only at its end reaches
 // the transcript's derivation as an appended stretch, and a stretch that names no message, no
@@ -27,6 +29,7 @@ import {
 } from "#renderer/store/session/sent-messages.js";
 import { appendedStretchOf } from "../window/row-positions.js";
 import { SEND_FAILED_ROW_TYPE } from "../system-messages/kinds.js";
+import { drawsWaitingRow, waitingRowWordsOf } from "./item-words.js";
 
 /** A row waiting to be taken: the queue item it is, once known, as the queue reading read it. */
 export interface WaitingRow {
@@ -288,7 +291,7 @@ export class SentMessagePlacement {
     });
     if (isTailLive) {
       for (const item of items) {
-        if (sentItemIds.has(item.id) || item.kind !== "message") {
+        if (sentItemIds.has(item.id) || !drawsWaitingRow(item)) {
           continue;
         }
         if (item.state !== "queued" && item.state !== "notDelivered") {
@@ -300,7 +303,7 @@ export class SentMessagePlacement {
           this.#madeEvent(
             madeEvents,
             rowKey,
-            waitingMessageEvent(this.#sessionId, rowKey, item.content, item.createdAt),
+            waitingMessageEvent(this.#sessionId, rowKey, waitingRowWordsOf(item), item.createdAt),
           );
         tail.push({
           event,

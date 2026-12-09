@@ -19,6 +19,8 @@ export interface SystemMessageReading {
   readonly label: string;
   /** The last lines a dead provider process printed, verbatim, on a turn it ended. */
   readonly lastLines?: string;
+  /** The summary a compaction kept, in the provider's words, which the row opens to. */
+  readonly summary?: string;
   readonly rowId: string;
   readonly timestamp: string;
 }
@@ -65,12 +67,29 @@ export class SystemMessageClassifier {
       return undefined;
     }
     const lastLines = binding.lastLinesOf?.(row);
+    const summary = binding.summaryOf?.(row);
     return {
       kind,
       label,
       ...(lastLines === undefined ? {} : { lastLines }),
+      ...(summary === undefined ? {} : { summary }),
       rowId: row.id,
       timestamp: row.timestamp,
     };
   }
+}
+
+/**
+ * The lines a system message draws, which copy and find read: its label, the last lines a process
+ * printed under it, and its summary while `isSummaryOpen`.
+ */
+export function systemMessageLinesOf(
+  systemMessage: SystemMessageReading,
+  isSummaryOpen: boolean,
+): readonly string[] {
+  return [
+    systemMessage.label,
+    ...(systemMessage.lastLines === undefined ? [] : [systemMessage.lastLines]),
+    ...(isSummaryOpen && systemMessage.summary !== undefined ? [systemMessage.summary] : []),
+  ];
 }

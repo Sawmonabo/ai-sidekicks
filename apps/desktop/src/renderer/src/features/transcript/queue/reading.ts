@@ -21,6 +21,7 @@ import { ReadScope } from "#renderer/lib/reads/scope.js";
 import { RefreshScheduler, type RefreshReason } from "#renderer/lib/reads/refresh/scheduler.js";
 import { PendingItemCalls, type QueueItemCall } from "./pending-calls.js";
 import { QueueOrder } from "./order.js";
+import { drawsWaitingRow, waitingRowWordsOf } from "./item-words.js";
 import { type Clock } from "#renderer/lib/clock.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
@@ -43,8 +44,8 @@ export type QueueTailCall = (
 ) => () => void;
 
 /**
- * Sends a not-delivered message again through `agent.queueItem.create`, the request replacing it
- * in its own words, answering the item it queued. Rejects where the daemon refuses or cannot be
+ * Sends a not-delivered item again through `agent.queueItem.create`, the request replacing it with
+ * the same content, answering the item it queued. Rejects where the daemon refuses or cannot be
  * reached.
  */
 export type QueueRetryCall = (
@@ -248,17 +249,18 @@ export class SessionQueueReading implements ReadTriggerTarget {
     });
   }
 
-  // Replaces the row's message with its own words, keyed by its id, so a second press answers as
-  // the first did. Only a message carries words to send again.
+  // Replaces the row's item with the same content, keyed by its id, so a second press answers as
+  // the first did. A message goes again in its own words; the service sends a held compaction
+  // again as a compaction and reads none of its content.
   async #retry(queueItemId: string): Promise<void> {
     const item = this.#items.find((held) => held.id === queueItemId);
-    if (item?.kind !== "message") {
+    if (item === undefined || !drawsWaitingRow(item)) {
       throw new Error(`Queue item ${queueItemId} could not be sent again from this queue`);
     }
     const request: AgentQueueItemCreateRequest = {
       sessionId: heldIdAsWireId(this.#sessionId),
       clientIdempotencyKey: item.id,
-      content: item.content,
+      content: waitingRowWordsOf(item),
       replacesQueueItemId: item.id,
     };
     const queued = await this.#calls.retry(request);

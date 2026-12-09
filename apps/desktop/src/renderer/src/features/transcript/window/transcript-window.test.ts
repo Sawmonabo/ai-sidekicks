@@ -89,6 +89,8 @@ class HeldWindows {
   readonly #changingRowIndex = new ChangingRowIndex();
   /** The keys of the folded runs' groups, one set object while no group joins or leaves it. */
   #foldedRunGroupKeys: ReadonlySet<string> = new Set<string>();
+  /** The system messages opened to their summary: none, one set object, as the folds hold it. */
+  readonly #openedSummaryRowIds: ReadonlySet<string> = new Set<string>();
   readonly #finds = FIND_QUERIES.map((query) => ({ query, matchList: new FindMatchList() }));
 
   public constructor(runWindowInputs: RunWindowInputs) {
@@ -121,7 +123,12 @@ class HeldWindows {
       drawn,
       changingRowIds: this.#changingRowIndex.changingRowIdsOf(unfurled, waitingOnPerson),
       finds: this.#finds.map(({ query, matchList }) =>
-        matchList.resultOf(drawn.rows, query, unfurled.systemMessageByRowId),
+        matchList.resultOf(
+          drawn.rows,
+          query,
+          unfurled.systemMessageByRowId,
+          this.#openedSummaryRowIds,
+        ),
       ),
     };
   }

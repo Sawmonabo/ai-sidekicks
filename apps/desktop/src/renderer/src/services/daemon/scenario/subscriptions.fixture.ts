@@ -59,7 +59,8 @@ const NO_HELD_DRAFT: HeldSessionDraft = { draft: { text: "", extras: {} }, revis
  * notices its settled replies push, live, with no catch-up. The shell streams deliver the
  * scenario's scripted shells (`shells.fixture.ts`), the only frames here that carry bytes. The
  * draft stream delivers the empty draft at revision 0 on open, as the daemon does for a session no
- * one has typed in; the agent, skill and running-command streams are accepted and deliver nothing.
+ * one has typed in; the agent, skill, running-command and context-reading streams are accepted and
+ * deliver nothing.
  */
 export function subscribeToScenario(
   engine: ScenarioEngine,

@@ -34,6 +34,10 @@ import { composerDraftKey } from "../../draft-key.js";
 import type { ComposerSendCalls } from "../dispatch.js";
 import type { DraftLineCaret, SendController } from "../controller-contract.js";
 import { SessionStore } from "#renderer/store/session/store.js";
+import {
+  useSendControllerReading,
+  type SendControllerReading,
+} from "../../hooks/useSendControllerReading.js";
 import { useSendController } from "./useSendController.js";
 import { ManualClock } from "#renderer/lib/clock.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
@@ -67,30 +71,34 @@ const NO_LINE_CARET: DraftLineCaret = { read: () => undefined, place: () => unde
 const SESSION_STORE = new SessionStore({ sessionId: SESSION_ID });
 const CLOCK = new ManualClock();
 
+/** The controller with what the bar reads of it, as Send takes both. */
+type ReadController = SendController & SendControllerReading;
+
 /** Reports the controller out of the tree, so a case drives the real hook. */
 function ControllerProbe(props: {
   readonly draftStore: DraftStore;
   readonly heldDraft: ComposerHeldDraft;
   readonly calls: ComposerSendCalls;
   readonly commandExecutor: CommandExecutor | undefined;
-  readonly onController: (controller: SendController) => void;
+  readonly onController: (controller: ReadController) => void;
 }): null {
   const controller = useSendController({
     bridge: BRIDGE,
     calls: props.calls,
-    target: SESSION_TARGET,
+    readTarget: () => SESSION_TARGET,
     draftStore: props.draftStore,
     heldDraft: props.heldDraft,
     sessionStore: SESSION_STORE,
     clock: CLOCK,
-    providerName: undefined,
+    readProviderName: () => undefined,
     lineCaret: NO_LINE_CARET,
     raiseRefusalBanner: () => undefined,
     recognizeConsoleCommand: (commandName) =>
       commandName === "clear" || commandName === WORKFLOW_COMMAND_ROOT,
     commandExecutor: props.commandExecutor,
   });
-  props.onController(controller);
+  const reading = useSendControllerReading(controller.readings);
+  props.onController({ ...controller, ...reading });
   return null;
 }
 
@@ -98,7 +106,7 @@ interface DrivenController {
   readonly draftStore: DraftStore;
   readonly draftKey: string;
   readonly heldDraft: ComposerHeldDraft;
-  latest(): SendController;
+  latest(): ReadController;
 }
 
 function driveController(
@@ -115,7 +123,7 @@ function driveController(
     draftKey,
     ...(saving === undefined ? {} : { saving }),
   });
-  let latest: SendController | undefined;
+  let latest: ReadController | undefined;
   render(
     <ControllerProbe
       draftStore={draftStore}

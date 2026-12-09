@@ -16,10 +16,11 @@
 //
 // A console command keeps its line until it acts, so its run holds the in-flight latch, claimed
 // under `(bridge, visitOperationKey(draftKey, visit, operation))` before the await and released in
-// `finally`, and the `sending` status. The visit (`useSettlementIdentities.ts`) is carried by the
-// latch claim, the attempt register and the settlement identity, so a return to an earlier
-// session does not find a latch held by a parked call. The history walk is held here, and the
-// unsent body lives only in the supplied `DraftStore`.
+// `finally`, and the `sending` status. One whose answer comes after its line cleared draws that
+// answer's line once it comes, held for its session. The visit (`useSettlementIdentities.ts`) is
+// carried by the latch claim, the attempt register and the settlement identity, so a return to an
+// earlier session does not find a latch held by a parked call. The history walk is held here, and
+// the unsent body lives only in the supplied `DraftStore`.
 
 import { useCallback, useMemo } from "react";
 
@@ -37,6 +38,7 @@ import { selectTranscript } from "#renderer/store/session/selectors.js";
 import { composerDraftKey } from "../../draft-key.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import type { DraftEdit, SentDraftExtras } from "#renderer/store/session/composer-requests.js";
+import type { ComposerTarget } from "#renderer/features/composer/target.js";
 import { useComposerActState } from "../../hooks/useComposerActState.js";
 import { useSettlementIdentities } from "../../hooks/useSettlementIdentities.js";
 import { composerRefusal, DAEMON_REFUSAL_ORIGIN, sendFailedLabel } from "../refusals.js";
@@ -56,12 +58,12 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
   const {
     bridge,
     calls,
-    target,
+    readTarget,
     draftStore,
     heldDraft,
     sessionStore,
     clock,
-    providerName,
+    readProviderName,
     lineCaret,
     raiseRefusalBanner,
     commandExecutor,
@@ -80,7 +82,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
   const operationLatch = useGenerationLatch();
   const ownerDocument = useOwnerWindow().document;
 
-  const draftKey = composerDraftKey(target.sessionId);
+  const draftKey = composerDraftKey(sessionStore.sessionId);
   // Which stay at this session the composer is on, and the newest attempt of each act.
   const {
     visit,
@@ -88,12 +90,8 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     isCurrent,
   } = useSettlementIdentities(bridge, draftKey);
   // What the button renders while an act travels, held under the draft it was issued from.
-  const { status, refusal, publishStatus, settle, clearSentDraft } = useComposerActState(
-    bridge,
-    draftKey,
-    draftStore,
-    isCurrent,
-  );
+  const { readings, publishStatus, settle, clearSentDraft, postLateRefusal, dismissLateRefusal } =
+    useComposerActState(bridge, draftKey, draftStore, sessionStore.composerRequests, isCurrent);
 
   // A send handed off from this visit takes its window's transcript to the bottom and pins the
   // follow there. A late settlement leaves the session now in view where its reader is, and a
@@ -191,7 +189,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
           rejection,
           CALL_REJECTED_FALLBACK,
         );
-        const label = sendFailedLabel(refusal, providerName);
+        const label = sendFailedLabel(refusal, readProviderName());
         if (undoEdit === undefined) {
           sentMessages.fail({
             key,
@@ -227,7 +225,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       heldDraft,
       sessionStore,
       clock,
-      providerName,
+      readProviderName,
       lineCaret,
       raiseRefusalBanner,
       history,
@@ -240,7 +238,12 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
 
   // A console command keeps its line until it acts, so a second press while it runs is silent.
   const runCommand = useCallback(
-    async (body: string, commandName: string, extras: SessionDraftExtras): Promise<void> => {
+    async (
+      body: string,
+      commandName: string,
+      extras: SessionDraftExtras,
+      target: ComposerTarget,
+    ): Promise<void> => {
       const latchKey = visitOperationKey(draftKey, visit, "send");
       const claim = operationLatch.claim(bridge, latchKey);
       if (claim === undefined) {
@@ -269,6 +272,12 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
             clearSentDraft(identity, draftKey);
             settle(identity, undefined);
             pinFollow(identity);
+            // Drawn after the clear and the settlement above, which would otherwise wipe it.
+            void settled.lateRefusal?.then((lateRefusal) => {
+              if (lateRefusal !== undefined) {
+                postLateRefusal(lateRefusal);
+              }
+            });
             return;
           case "send-as-typed": {
             // A line its command did not act on goes out untrimmed, as any other message does.
@@ -300,7 +309,6 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     [
       bridge,
       router,
-      target,
       draftKey,
       heldDraft,
       visit,
@@ -309,6 +317,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       issueSettlementIdentity,
       operationLatch,
       pinFollow,
+      postLateRefusal,
       publishStatus,
       sendMessage,
       settle,
@@ -322,10 +331,12 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     const copies = heldDraft.copiesInFlight();
     const draftExtras = heldDraft.extrasFor(body);
     const extras = extrasWithEdit(draftExtras, sessionStore.composerRequests.editSnapshot());
+    // Where the composer is addressed at the press is where this message goes.
+    const target = readTarget();
     const resolution = router.resolve(body, target, extras);
     switch (resolution.outcome) {
       case "console-command":
-        await runCommand(body, resolution.commandName, draftExtras);
+        await runCommand(body, resolution.commandName, draftExtras, target);
         return;
       case "refused":
         settle(issueSettlementIdentity("send"), resolution.refusal);
@@ -351,7 +362,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     heldDraft,
     sessionStore,
     router,
-    target,
+    readTarget,
     readDraftText,
     runCommand,
     sendMessage,
@@ -360,9 +371,9 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
   ]);
 
   return {
-    status,
-    refusal,
+    readings,
     send,
+    dismissLateRefusal,
     recallOlder,
     recallNewer,
   };

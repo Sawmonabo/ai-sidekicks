@@ -25,6 +25,8 @@ export interface DrawnHeightInputs {
   readonly foldedCallRowIds: ReadonlySet<string>;
   /** The calls whose output the reader opened whole; every other open call's output draws cut. */
   readonly openedOutputRowIds: ReadonlySet<string>;
+  /** The system messages whose summary the reader opened; every other one draws closed. */
+  readonly openedSummaryRowIds: ReadonlySet<string>;
 }
 
 /** The estimated height, in pixels, of the rows the feed would draw for an unfurled window. */
@@ -38,6 +40,7 @@ export function estimateDrawnHeightPx(
     screenHeightPx: inputs.screenHeightPx,
     foldedCallRowIds: inputs.foldedCallRowIds,
     openedOutputRowIds: inputs.openedOutputRowIds,
+    openedSummaryRowIds: inputs.openedSummaryRowIds,
     isRevealing: isNeverRevealing,
   };
   // A long run draws its newest calls, as the feed's window opens on a run it has not windowed

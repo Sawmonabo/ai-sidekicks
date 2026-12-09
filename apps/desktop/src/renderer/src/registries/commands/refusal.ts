@@ -55,6 +55,18 @@ export function commandFailedLine(
 }
 
 /**
+ * The refusal a command that ran and failed is drawn as, under `origin`: its failure line as the
+ * sentence, under a code the app wrote, so the line is drawn as it reads and nothing beside it.
+ */
+export function commandFailedRefusal(
+  origin: string,
+  command: Pick<CommandDefinition, "title" | "name" | "isTitleVerbPhrase">,
+  cause: string | undefined,
+): Refusal {
+  return refuse(origin, "command-failed", commandFailedLine(command, cause));
+}
+
+/**
  * States a command's own failure on the window's banner, wherever it ran from, under `origin`. A
  * refusal it threw gives the line its cause, in its code's words; any other failure, and any
  * failure while no window draws refusals, goes to the diagnostic capture. Reads the failure
@@ -75,7 +87,7 @@ export function stateCommandFailure(
     thrownRefusal === undefined
       ? undefined
       : refusalCause(thrownRefusal.code, thrownRefusal.reason, thrownRefusal.detail);
-  sink?.(refuse(origin, "command-failed", commandFailedLine(command, cause)));
+  sink?.(commandFailedRefusal(origin, command, cause));
 }
 
 /**

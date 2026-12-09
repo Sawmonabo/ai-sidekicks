@@ -20,12 +20,15 @@ export const COMPOSER_FOCUS_COMMAND_ID = "frame.focusComposer";
 /** Id of the move-to-background command, shared by the command and its keybinding. */
 export const MOVE_TO_BACKGROUND_COMMAND_ID = "composer.moveCommandToBackground";
 
+/** The palette category the composer's own commands sit under. */
+export const COMPOSE_COMMAND_GROUP = "Compose";
+
 const COMPOSER_COMMAND_OWNER = "composer-commands";
 
 const FOCUS_COMPOSER_COMMAND: CommandDefinition = {
   id: COMPOSER_FOCUS_COMMAND_ID,
   title: "Focus the composer",
-  group: "Compose",
+  group: COMPOSE_COMMAND_GROUP,
   keywords: ["message", "type", "prompt", "input"],
   run: () => {
     requestComposerFocus();
@@ -35,7 +38,7 @@ const FOCUS_COMPOSER_COMMAND: CommandDefinition = {
 const MOVE_TO_BACKGROUND_COMMAND: CommandDefinition = {
   id: MOVE_TO_BACKGROUND_COMMAND_ID,
   title: "Move to background",
-  group: "Compose",
+  group: COMPOSE_COMMAND_GROUP,
   keywords: ["command", "background", "running"],
   run: () => {
     requestMoveToBackground();

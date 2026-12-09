@@ -80,3 +80,15 @@
 .meridian-composer__send-refusal {
   flex-basis: 100%;
 }
+
+/* A command's late answer is held to the row's width, so words longer than the row end in an
+   ellipsis instead of widening the card. */
+.meridian-composer__send-refusal--late {
+  --meridian-refusal-inline-flex-wrap: nowrap;
+  --meridian-refusal-inline-max-inline-size: 100%;
+  --meridian-refusal-inline-message-min-inline-size: 0;
+  --meridian-refusal-inline-message-overflow: hidden;
+  --meridian-refusal-inline-message-text-overflow: ellipsis;
+  --meridian-refusal-inline-message-white-space: nowrap;
+  min-inline-size: 0;
+}

@@ -6,6 +6,10 @@
 
 import { createContext, type Context } from "react";
 
+import type { QueueItemNotDeliveredReason } from "@ai-sidekicks/contracts/run/queue";
+
+import { codeWords } from "#renderer/lib/code-words.js";
+import { readCompactionNotApplied } from "#renderer/lib/compaction.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import type { ReorderDrag } from "#renderer/lib/reorder-drag.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
@@ -25,7 +29,7 @@ export interface WaitingRows {
   readonly editingRowKey: string | undefined;
   /** Whether the lead has a turn running, which `Send now` interrupts. */
   readonly hasActiveTurn: boolean;
-  /** Whether the service is out of reach, so each waiting row says it is not delivered yet. */
+  /** Whether the service is out of reach, so each waiting row reads `Queued` under it. */
   readonly isServiceUnreachable: boolean;
   /** The pointer drag that moves a waiting row within the stack. */
   readonly drag: ReorderDrag<string>;
@@ -65,7 +69,26 @@ export class WaitingRowsChannel {
 
 /** The line that names the words of the person's own prompt hook, which blocked a message. */
 export function blockedByHookLine(hookWords: string): string {
-  return `Blocked by your UserPromptSubmit hook: ${hookWords}`;
+  return `Blocked by hook · ${hookWords}`;
+}
+
+/**
+ * The reason line under a waiting row whose delivery failed, the same for every kind of item: the
+ * hook's own words for one the person's prompt hook blocked, the cause for a compaction that did
+ * not compact where one is known, `Timed out` past the delivery timeout, and no line for an
+ * outright failure, whose wire carries no cause.
+ */
+export function notDeliveredReasonLine(reason: QueueItemNotDeliveredReason): string | undefined {
+  switch (reason.kind) {
+    case "refusedByHook":
+      return blockedByHookLine(reason.words);
+    case "notCompacted":
+      return readCompactionNotApplied(reason.compaction).cause;
+    case "timedOut":
+      return codeWords(reason.kind);
+    case "failed":
+      return undefined;
+  }
 }
 
 /** The feed's waiting rows channel; `undefined` outside a feed, where no row waits. */

@@ -3,7 +3,9 @@
 // The React half of the rule. What a held value may do (discard, which publisher may write,
 // late settlements) is in `lib/subject-scoped/holder.ts`, which has no renderer. This file
 // addresses the holder during the render, so the pass that first sees a new subject reads its
-// own seed, and subscribes React to what the holder publishes.
+// own seed, and subscribes React to what the holder publishes. A component that only writes the
+// value can leave the subscription to a child that draws it (`useSubjectScopedWriters`), so a
+// publish re-renders only that child.
 //
 // A subject compared by value derives its key: the caller passes a string built from the
 // fields that make up the subject. A holder drops a value and does not dispose it; a value
@@ -52,6 +54,17 @@ export interface SubjectScopedState<TValue> {
   readonly settle: () => SubjectScopedPublish<TValue>;
 }
 
+/** What a reader in another component takes of a held value: the value and word of each change. */
+export type SubjectScopedSource<TValue> = Pick<SubjectScopedHolder<TValue>, "value" | "subscribe">;
+
+/** A held value's two write moments, with its value read elsewhere through `source`. */
+export interface SubjectScopedWriters<TValue> {
+  /** Read with `useSubjectScopedSourceValue` in the component that draws the value. */
+  readonly source: SubjectScopedSource<TValue>;
+  readonly publish: SubjectScopedPublish<TValue>;
+  readonly settle: () => SubjectScopedPublish<TValue>;
+}
+
 /**
  * Hold one value per `(subject, key)`, reset during the render that re-addresses.
  *
@@ -74,6 +87,29 @@ export function useSubjectScopedState<TValue>(
 }
 
 /**
+ * `useSubjectScopedState` without the read: this component addresses and writes the value, and
+ * the component that draws it subscribes through `source`, rendered under this one so its pass
+ * reads what this pass addressed.
+ */
+export function useSubjectScopedWriters<TValue>(
+  subject: object,
+  key: SubjectKey,
+  initial: () => TValue,
+): SubjectScopedWriters<TValue> {
+  const [holder] = useState(() => new SubjectScopedHolder<TValue>());
+  holder.address(subject, key, initial);
+  const { publish, settle } = useHeldSubjectWrites(holder, subject, key);
+  return useMemo(() => ({ source: holder, publish, settle }), [holder, publish, settle]);
+}
+
+/** Subscribe React to a held value addressed elsewhere, and read it. */
+export function useSubjectScopedSourceValue<TValue>(source: SubjectScopedSource<TValue>): TValue {
+  const subscribe = useCallback((onChange: () => void) => source.subscribe(onChange), [source]);
+  const read = useCallback(() => source.value, [source]);
+  return useSyncExternalStore(subscribe, read, read);
+}
+
+/**
  * Subscribe React to an already-addressed holder, and hand back its two write moments.
  *
  * Split out of `useSubjectScopedState` so `useSubjectScopedResource` shares one subscription
@@ -85,10 +121,17 @@ export function useHeldSubjectValue<TValue>(
   subject: object,
   key: SubjectKey,
 ): SubjectScopedState<TValue> {
-  const subscribe = useCallback((onChange: () => void) => holder.subscribe(onChange), [holder]);
-  const read = useCallback(() => holder.value, [holder]);
-  const value = useSyncExternalStore(subscribe, read, read);
+  const value = useSubjectScopedSourceValue(holder);
+  const { publish, settle } = useHeldSubjectWrites(holder, subject, key);
+  return useMemo(() => ({ value, publish, settle }), [value, publish, settle]);
+}
 
+/** Confirm an addressed holder's commits, end its mount, and hand back its two write moments. */
+function useHeldSubjectWrites<TValue>(
+  holder: SubjectScopedHolder<TValue>,
+  subject: object,
+  key: SubjectKey,
+): Omit<SubjectScopedState<TValue>, "value"> {
   // A layout effect: the earliest point where it is known whether the addressing pass became
   // a frame, and it runs before paint, so no frame shows a seed that is not yet the visit on
   // screen. Keyed on the pair: a pass that addressed the pair the last commit holds proposed
@@ -109,6 +152,5 @@ export function useHeldSubjectValue<TValue>(
   );
   // Stable for the mount; the capture happens when it is called.
   const settle = useCallback(() => holder.settle(), [holder]);
-
-  return useMemo(() => ({ value, publish, settle }), [value, publish, settle]);
+  return { publish, settle };
 }

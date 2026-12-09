@@ -17,7 +17,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { applyAppearance, installMeridianTokens } from "#renderer/app/token-installation.js";
 import { openPagedSessionStore } from "#renderer/features/transcript/logs.test-support.js";
 import { PreparedBodiesContext } from "#renderer/features/transcript/rows/prepared-bodies.js";
-import { OUTPUT_CUT_FLOW_SHARE } from "#renderer/features/transcript/rows/bodies/hooks/useOutputHeightCut.js";
+import { OUTPUT_CUT_FLOW_SHARE } from "#renderer/features/transcript/rows/bodies/flow-cut.js";
 import { type OutputOpening } from "#renderer/features/transcript/rows/bodies/OutputHeightCut.js";
 import { ToolOutput } from "#renderer/features/transcript/rows/bodies/ToolOutput.js";
 import {

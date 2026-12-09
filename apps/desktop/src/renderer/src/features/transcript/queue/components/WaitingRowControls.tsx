@@ -1,13 +1,16 @@
-// What a waiting message's row carries beyond its words: the line saying it is not delivered yet,
-// or not delivered at all with its try-again words, and the acts on it. While it waits it offers
-// a grip that moves it, `Edit`, `Remove` and, while a turn runs, `Send now`; once its delivery
-// failed the row is red and reads `Not delivered · Retry · Edit` on one line. A send the service
-// has not answered yet has no item to act on, so it carries none of them.
+// What a waiting row carries beyond its words, for a message or a held compaction alike: `Queued`
+// while the service is out of reach, or not delivered at all with its try-again words and its
+// reason, and the acts on it. While it waits it offers a grip that moves it, `Edit` on a message,
+// `Remove` and, while a turn runs, `Send now`; once its delivery failed its outline turns red and
+// it reads `Not delivered · Retry · Edit` on one line, only `Not delivered` in red, without `Edit`
+// on a compaction, which carries no words, and its reason under it. A send the service has not
+// answered yet has no item to act on, so it carries none of them.
 
 import { useState } from "react";
 
 import type { QueueItemState } from "@ai-sidekicks/contracts/run/queue";
 
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
@@ -15,14 +18,14 @@ import { refusalCause } from "#renderer/lib/code-words.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { WaitingRow } from "../placement.js";
-import { NOT_DELIVERED_WORDS, blockedByHookLine, type WaitingRows } from "../waiting-rows.js";
+import { NOT_DELIVERED_WORDS, notDeliveredReasonLine, type WaitingRows } from "../waiting-rows.js";
 
 import "./WaitingRowControls.css";
 
 /** The one state a queue item can still be moved, edited, taken back or sent now from. */
 const WAITING_STATE = "queued" satisfies QueueItemState;
 
-/** The one state a message can be sent again from; its literal type narrows the item to it. */
+/** The one state an item can be sent again from; its literal type narrows the item to it. */
 const RETRYABLE_STATE = "notDelivered" satisfies QueueItemState;
 
 /** What a waiting row's line and acts read: the row, its key, and the feed's acts. */
@@ -33,9 +36,9 @@ export interface WaitingRowControlsProps {
 }
 
 /**
- * The line under a waiting message's words: `Not delivered · Retry · Edit` once its delivery
- * failed, with the hook's own words under it when the person's prompt hook blocked it, and while
- * the service is out of reach `Waiting to be delivered`; nothing otherwise.
+ * The line under a waiting row's words: `Not delivered · Retry · Edit` once its delivery failed,
+ * with its reason on one line under it where it has one, and `Queued` while the service is out of
+ * reach; nothing otherwise.
  */
 export function WaitingRowNotice(props: WaitingRowControlsProps): React.JSX.Element | null {
   const { item } = props.waitingRow;
@@ -44,6 +47,12 @@ export function WaitingRowNotice(props: WaitingRowControlsProps): React.JSX.Elem
   if (item?.state === RETRYABLE_STATE) {
     const queueItemId = item.id;
     const words = item.kind === "message" ? item.content : undefined;
+    const reason = item.notDeliveredReason;
+    // A retry the hook blocks again says the hook's words in the window's note alone.
+    const reasonLine =
+      reason.kind === "refusedByHook" && queue.retriedItemFrom.has(item.id)
+        ? undefined
+        : notDeliveredReasonLine(reason);
     const run = (origin: string, call: () => Promise<void>): void => {
       setRefusal(undefined);
       call().catch((rejection: unknown) => {
@@ -79,12 +88,15 @@ export function WaitingRowNotice(props: WaitingRowControlsProps): React.JSX.Elem
             </>
           )}
         </p>
-        {item.notDeliveredReason.kind === "refusedByHook" && !queue.retriedItemFrom.has(item.id) ? (
-          // A retry the hook blocks again says the hook's words in the window's note alone.
-          <p className="meridian-waiting-row__notice meridian-waiting-row__notice--failed">
-            {blockedByHookLine(item.notDeliveredReason.words)}
-          </p>
-        ) : null}
+        {reasonLine === undefined ? null : (
+          // Cut to one line; the app's hover label holds the whole reason, and a tab stop lets a
+          // keyboard open it too.
+          <HoverLabel text={reasonLine} textRole="visible-text">
+            <p className="meridian-waiting-row__notice meridian-waiting-row__reason" tabIndex={0}>
+              {reasonLine}
+            </p>
+          </HoverLabel>
+        )}
         {refusal === undefined ? null : (
           // A refused retry sent nothing: the row stays as it was and says why in the code's words.
           <InlineRefusal
@@ -96,13 +108,14 @@ export function WaitingRowNotice(props: WaitingRowControlsProps): React.JSX.Elem
     );
   }
   return props.waitingRows.isServiceUnreachable ? (
-    <p className="meridian-waiting-row__notice">Waiting to be delivered</p>
+    <p className="meridian-waiting-row__notice">Queued</p>
   ) : null;
 }
 
 /**
- * The acts on a message still waiting: the grip that moves it, `Edit`, `Remove` and, while a turn
- * runs, `Send now`. A row the draft is editing offers none, since its words are in the draft.
+ * The acts on an item still waiting: the grip that moves it, `Edit` on a message, `Remove` and,
+ * while a turn runs, `Send now`. A row the draft is editing offers none, since its words are in the
+ * draft.
  */
 export function WaitingRowControls(props: WaitingRowControlsProps): React.JSX.Element | null {
   const { rowKey, waitingRow, waitingRows } = props;

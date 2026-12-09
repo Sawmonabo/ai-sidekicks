@@ -40,8 +40,8 @@ export interface ContextWindowReading {
 /**
  * The newest reading for one run among `events`, or `undefined` when no run is addressed or no
  * row qualifies. Newest by `sequence`, not `occurredAt`: two rows can share a millisecond. A
- * newer compaction boundary supersedes the last update, and a row with no readable
- * `runId` belongs to no run.
+ * newer compaction boundary supersedes the last update: the run's own, or one no run held, which
+ * is the session's. An update row with no readable `runId` belongs to no run.
  */
 export function newestContextWindowReading(
   events: readonly ProjectedSessionEvent[],
@@ -136,7 +136,9 @@ function newestCompactionBoundary(
     if (event.kind !== CONTEXT_COMPACTED_EVENT_KIND) {
       continue;
     }
-    if (readWireString(event.payload?.["runId"]) !== addressedRunId) {
+    // A compaction no run held, such as one asked at rest, compacted the session's conversation.
+    const compactedRunId = readWireString(event.payload?.["runId"]);
+    if (compactedRunId !== undefined && compactedRunId !== addressedRunId) {
       continue;
     }
     if (newest === undefined || event.sequence > newest.sequence) {

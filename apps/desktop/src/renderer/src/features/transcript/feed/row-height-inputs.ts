@@ -18,6 +18,8 @@ export interface RowDrawing {
   readonly foldedCallRowIds: ReadonlySet<string>;
   /** The calls whose output the reader opened whole; every other open call's output draws cut. */
   readonly openedOutputRowIds: ReadonlySet<string>;
+  /** The system messages whose summary the reader opened; every other one draws closed. */
+  readonly openedSummaryRowIds: ReadonlySet<string>;
   /** Whether a row's output is still streaming in. */
   readonly isRevealing: (rowId: string) => boolean;
 }
@@ -63,6 +65,10 @@ export class RenderedRowDrawing implements RowDrawing {
     return this.#drawing.openedOutputRowIds;
   }
 
+  public get openedSummaryRowIds(): ReadonlySet<string> {
+    return this.#drawing.openedSummaryRowIds;
+  }
+
   /** Takes the window and folds a render draws, before the viewport's pass in it reads them. */
   public adopt(transcriptWindow: TranscriptWindowModel, drawing: RowDrawing): void {
     this.#transcriptWindow = transcriptWindow;
@@ -97,7 +103,11 @@ export function rowHeightKindOf(
   }
   const systemMessage = transcriptWindow.systemMessageByRowId.get(row.id);
   if (systemMessage !== undefined) {
-    // The last lines a dead process printed draw under the line, so the row starts taller.
+    // The last lines a dead process printed, or a summary the reader opened, draw under the line,
+    // so the row starts taller.
+    if (systemMessage.summary !== undefined && drawing.openedSummaryRowIds.has(row.id)) {
+      return "system-message-summary-opened";
+    }
     return systemMessage.lastLines === undefined ? "system-message" : "system-message-last-lines";
   }
   const kind = classifyTranscriptRow(row)?.kind;

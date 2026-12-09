@@ -1,7 +1,7 @@
 // The matcher behind the find field. It runs over every row the window holds, folded away or not,
 // and searches the text a row draws, read on demand from what the window already holds: a
 // person's whole message, a tool row's heading with its result chip, and a system message's line
-// with the last lines a process printed under it.
+// with the last lines a process printed under it, or the summary it was opened to.
 // Every match is counted, and a window of them around the selection is held for the walk, which
 // moves with the selection, so a step reaches every match however many there are. While a query is
 // set the log moves under it on every admitted event, so a held search reads only the rows that
@@ -10,7 +10,7 @@
 import { classifyTranscriptRow } from "../rows/kind.js";
 import { toolRowHeadingOf, toolRowHeadingText } from "../rows/tool-heading.js";
 import { userMessageTextOf } from "../rows/user-message.js";
-import { type SystemMessageReading } from "../system-messages/classifier.js";
+import { systemMessageLinesOf, type SystemMessageReading } from "../system-messages/classifier.js";
 import { rowGrowthOf } from "../window/row-positions.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 
@@ -59,6 +59,7 @@ export interface FindResult {
 export class FindMatchList {
   #rows: readonly ProjectedTranscriptRow[] = [];
   #systemMessageByRowId: ReadonlyMap<string, SystemMessageReading> = new Map();
+  #openedSummaryRowIds: ReadonlySet<string> = new Set();
   #result: FindResult = EMPTY_FIND_RESULT;
 
   /**
@@ -66,36 +67,41 @@ export class FindMatchList {
    * lands on. It counts what `findInTranscript` counts; its held matches may stand elsewhere,
    * since a list that grew keeps the window it held. A row both lists hold is read against the
    * system messages of the pass that last read it, so an append reads only the rows it added or
-   * replaced.
+   * replaced; a summary opened or closed since reads every row again.
    */
   public resultOf(
     rows: readonly ProjectedTranscriptRow[],
     query: string,
     systemMessageByRowId: ReadonlyMap<string, SystemMessageReading>,
+    openedSummaryRowIds: ReadonlySet<string>,
     selected?: FindMatch,
   ): FindResult {
     const trimmedQuery = query.trim();
-    const isSameQuery = trimmedQuery === this.#result.query;
-    if (isSameQuery && rows === this.#rows && holdsStepsFrom(this.#result, selected)) {
+    const isSameSearch =
+      trimmedQuery === this.#result.query && openedSummaryRowIds === this.#openedSummaryRowIds;
+    if (isSameSearch && rows === this.#rows && holdsStepsFrom(this.#result, selected)) {
       return this.#result;
     }
     const grown =
-      isSameQuery && trimmedQuery.length > 0 && rows !== this.#rows
+      isSameSearch && trimmedQuery.length > 0 && rows !== this.#rows
         ? this.#grownResult(rows, systemMessageByRowId)
         : undefined;
     this.#rows = rows;
     this.#systemMessageByRowId = systemMessageByRowId;
+    this.#openedSummaryRowIds = openedSummaryRowIds;
     this.#result =
       grown !== undefined && holdsStepsFrom(grown, selected)
         ? grown
-        : findInTranscript(rows, query, systemMessageByRowId, selected);
+        : findInTranscript(rows, query, systemMessageByRowId, openedSummaryRowIds, selected);
     return this.#result;
   }
 
+  // Read with the opened summaries of the pass before, which a grown list keeps.
   #grownResult(
     rows: readonly ProjectedTranscriptRow[],
     systemMessageByRowId: ReadonlyMap<string, SystemMessageReading>,
   ): FindResult | undefined {
+    const openedSummaryRowIds = this.#openedSummaryRowIds;
     const growth = rowGrowthOf(this.#rows, rows);
     if (growth === undefined) {
       return undefined;
@@ -107,8 +113,8 @@ export class FindMatchList {
       const nextRow = rows[position] as ProjectedTranscriptRow;
       if (
         previousRow.sequence !== nextRow.sequence ||
-        rowMatches(previousRow, needle, this.#systemMessageByRowId) !==
-          rowMatches(nextRow, needle, systemMessageByRowId)
+        rowMatches(previousRow, needle, this.#systemMessageByRowId, openedSummaryRowIds) !==
+          rowMatches(nextRow, needle, systemMessageByRowId, openedSummaryRowIds)
       ) {
         return undefined;
       }
@@ -119,7 +125,7 @@ export class FindMatchList {
     let { totalMatchCount, firstMatch, lastMatch } = held;
     for (let position = growth.appendedFrom; position < rows.length; position += 1) {
       const row = rows[position] as ProjectedTranscriptRow;
-      if (!rowMatches(row, needle, systemMessageByRowId)) {
+      if (!rowMatches(row, needle, systemMessageByRowId, openedSummaryRowIds)) {
         continue;
       }
       const match = matchOf(row);
@@ -154,6 +160,7 @@ export function findInTranscript(
   rows: readonly ProjectedTranscriptRow[],
   query: string,
   systemMessageByRowId: ReadonlyMap<string, SystemMessageReading>,
+  openedSummaryRowIds: ReadonlySet<string>,
   selected?: FindMatch,
 ): FindResult {
   const trimmedQuery = query.trim();
@@ -177,7 +184,7 @@ export function findInTranscript(
 
   for (const row of rows) {
     isPastSelection ||= row.id === selected?.rowId;
-    if (!rowMatches(row, needle, systemMessageByRowId)) {
+    if (!rowMatches(row, needle, systemMessageByRowId, openedSummaryRowIds)) {
       continue;
     }
     totalMatchCount += 1;
@@ -258,8 +265,12 @@ function rowMatches(
   row: ProjectedTranscriptRow,
   needle: string,
   systemMessageByRowId: ReadonlyMap<string, SystemMessageReading>,
+  openedSummaryRowIds: ReadonlySet<string>,
 ): boolean {
-  return drawnTextOf(row, systemMessageByRowId)?.toLowerCase().includes(needle) === true;
+  return (
+    drawnTextOf(row, systemMessageByRowId, openedSummaryRowIds)?.toLowerCase().includes(needle) ===
+    true
+  );
 }
 
 /**
@@ -269,13 +280,13 @@ function rowMatches(
 function drawnTextOf(
   row: ProjectedTranscriptRow,
   systemMessageByRowId: ReadonlyMap<string, SystemMessageReading>,
+  openedSummaryRowIds: ReadonlySet<string>,
 ): string | undefined {
   const systemMessage = systemMessageByRowId.get(row.id);
   if (systemMessage !== undefined) {
-    // A system message as it is drawn: its line, and under it any last lines a process printed.
-    return systemMessage.lastLines === undefined
-      ? systemMessage.label
-      : `${systemMessage.label}\n${systemMessage.lastLines}`;
+    // A system message as it is drawn: its line, and under it any last lines a process printed
+    // and its summary while it is open.
+    return systemMessageLinesOf(systemMessage, openedSummaryRowIds.has(row.id)).join("\n");
   }
   switch (classifyTranscriptRow(row)?.kind) {
     case "user-message":

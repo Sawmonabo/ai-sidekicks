@@ -1,18 +1,20 @@
-// Which run groups and which calls a person folded, and which calls' output they opened whole.
-// Nothing here reads whether a run is still going: every group and every call is open until a
-// press, or `Fold every run`, folds it, a run that ends stays as the person left it, and an output
-// opened whole stays whole through a fold and back.
+// Which run groups and which calls a person folded, which calls' output they opened whole, and
+// which system messages they opened to the summary under them. Nothing here reads whether a run is
+// still going: every group and every call is open until a press, or `Fold every run`, folds it, a
+// run that ends stays as the person left it, and an output opened whole stays whole through a fold
+// and back. A system message's summary is closed until a press opens it.
 
 import { type TranscriptRowDensity } from "../rows/renderer.js";
 
 /**
- * The run groups and calls one session's reader folded, everything else being open, and the calls
- * whose output they opened whole.
+ * The run groups and calls one session's reader folded, everything else being open, the calls
+ * whose output they opened whole, and the system messages whose summary they opened.
  */
 export class TranscriptFoldState {
   readonly #foldedRunGroupKeys = new Set<string>();
   readonly #foldedCallRowIds = new Set<string>();
   readonly #openedOutputRowIds = new Set<string>();
+  readonly #openedSummaryRowIds = new Set<string>();
 
   /** Fold an open run group, or open a folded one: what a press on its header does. */
   public toggleRunGroup(runGroupKey: string): void {
@@ -63,6 +65,13 @@ export class TranscriptFoldState {
     return true;
   }
 
+  /** Open a system message's summary, or close an open one: what a press on its row does. */
+  public toggleSummary(rowId: string): void {
+    if (!this.#openedSummaryRowIds.delete(rowId)) {
+      this.#openedSummaryRowIds.add(rowId);
+    }
+  }
+
   /** The run groups a person folded, by key. */
   public get foldedRunGroupKeys(): ReadonlySet<string> {
     return this.#foldedRunGroupKeys;
@@ -76,6 +85,11 @@ export class TranscriptFoldState {
   /** The calls whose output a person opened whole, by row id. */
   public get openedOutputRowIds(): ReadonlySet<string> {
     return this.#openedOutputRowIds;
+  }
+
+  /** The system messages whose summary a person opened, by row id. */
+  public get openedSummaryRowIds(): ReadonlySet<string> {
+    return this.#openedSummaryRowIds;
   }
 }
 

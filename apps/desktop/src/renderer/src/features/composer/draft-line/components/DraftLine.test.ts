@@ -1,10 +1,18 @@
 // The message line, Send, and the draft beneath them: an unsent body lives in the supplied
 // draft store, and a send that fails puts what the person wrote back into it (a line with its own
 // copy would lose it). Two presses inside one frame send once, since the first takes the draft,
-// and a line-reading command sent with Send runs instead of going out as a message.
+// and a line-reading command sent with Send runs instead of going out as a message. `/compact`
+// clears the line once its compaction starts, is held or is answered, and a compaction that did
+// not compact says why on the line beside the message box until the next keystroke.
 
 import { act, fireEvent } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { SessionContextCompactResponse } from "@ai-sidekicks/contracts/provider/driver/compaction";
+import type { QueueItemId } from "@ai-sidekicks/contracts/run/queue";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { SessionContextReading } from "@ai-sidekicks/contracts/session/inspector";
+import { SESSION_CONTEXT_STREAM } from "#shared/daemon/streams.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import { MAXIMUM_LIVE_DRAFT_COUNT } from "#renderer/store/persistence/caps.js";
 import { DraftStore } from "#renderer/store/drafts.js";
@@ -24,6 +32,12 @@ import {
   openSessionStore,
   pressSend,
 } from "./DraftLine.test-support.js";
+import {
+  bridgeAnswering,
+  withDaemonSubscribe,
+  type RecordedDaemonCall,
+} from "#test/helpers/fixture/bridge.js";
+import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 
 describe("DraftLine — the unsent body lives in the supplied draft store", () => {
   it("restores each session's draft after visiting the other", () => {
@@ -261,3 +275,183 @@ describe("DraftLine — Send runs a line-reading command", () => {
     expect(sentBodies).toStrictEqual(ordinaryLines);
   });
 });
+
+describe("DraftLine — `/compact` compacts the session", () => {
+  it("says why a compaction did not compact on the line, until the next keystroke", async () => {
+    // The line clears either way; what was not compacted reads its cause, or none where no plain
+    // words are known.
+    const answers: readonly (readonly [SessionContextCompactResponse, string])[] = [
+      [
+        { status: "refused", reason: "noConversation" },
+        "Couldn't compact · Conversation too short",
+      ],
+      [
+        { status: "failed", reason: "nothingToCompact", detail: "No messages to compact" },
+        "Couldn't compact · Conversation too short",
+      ],
+      [{ status: "failed", reason: "notCompacted" }, "Couldn't compact"],
+    ];
+    for (const [answer, drawnLine] of answers) {
+      const compaction = compactionBridge(async () => answer);
+      const { line, result } = mountDraftLine({
+        calls: NO_MESSAGE_SENT,
+        draftStore: new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT }),
+        sessionStore: openSessionStore(),
+        bridge: compaction.bridge,
+      });
+
+      await sendLine(line, result.container, "/compact");
+
+      expect(compaction.compactions()).toHaveLength(1);
+      expect(line.value).toBe("");
+      expect(answerLine(result.container)).toBe(drawnLine);
+      fireEvent.keyDown(line, { key: "a" });
+      expect(answerLine(result.container)).toBeUndefined();
+      result.unmount();
+    }
+  });
+
+  it("clears the line once the compaction is held or starts, and draws a later failure", async () => {
+    let answerStarted: (answer: SessionContextCompactResponse) => void = () => undefined;
+    const compaction = compactionBridge(async (nth) =>
+      nth === 0
+        ? { status: "held", queueItemId: "6f7a8b9c-0d1e-4f2a-8b3c-4d5e6f7a8b9c" as QueueItemId }
+        : await new Promise<SessionContextCompactResponse>((resolve) => {
+            answerStarted = resolve;
+          }),
+    );
+    const { line, result } = mountDraftLine({
+      calls: NO_MESSAGE_SENT,
+      draftStore: new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT }),
+      sessionStore: openSessionStore(),
+      bridge: compaction.bridge,
+    });
+    await compaction.deliverReading(IDLE_READING);
+
+    // Held behind the running turn: the line clears and draws nothing.
+    await sendLine(line, result.container, "/compact");
+    expect(line.value).toBe("");
+    expect(answerLine(result.container)).toBeUndefined();
+
+    // Asked and not yet started: the line holds its word until the reading says it started.
+    await sendLine(line, result.container, "/compact");
+    expect(line.value).toBe("/compact");
+    await compaction.deliverReading({ ...IDLE_READING, isCompacting: true });
+    expect(line.value).toBe("");
+    expect(answerLine(result.container)).toBeUndefined();
+
+    await act(async () => {
+      answerStarted({
+        status: "failed",
+        reason: "notCompacted",
+        detail: "Request was aborted.",
+      });
+      await crossMacrotaskBoundary();
+    });
+    expect(compaction.compactions()).toHaveLength(2);
+    expect(answerLine(result.container)).toBe("Couldn't compact · Request was aborted");
+  });
+
+  it("asks the compaction for `/compact` alone and sends it with words as typed", async () => {
+    const sentBodies: string[] = [];
+    const compaction = compactionBridge(async () => ({ status: "applied" }));
+    const { line, result } = mountDraftLine({
+      calls: sendCallsAnswering(async ({ params }) => {
+        sentBodies.push((params as { readonly content: string }).content);
+        return QUEUE_CREATED;
+      }),
+      draftStore: new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT }),
+      sessionStore: openSessionStore(),
+      bridge: compaction.bridge,
+    });
+
+    await sendLine(line, result.container, "/compact");
+    expect(compaction.compactions()).toHaveLength(1);
+    expect(line.value).toBe("");
+
+    await sendLine(line, result.container, "/compact keep the parser decisions");
+    expect(sentBodies).toStrictEqual(["/compact keep the parser decisions"]);
+    expect(compaction.compactions()).toHaveLength(1);
+  });
+});
+
+/** Calls that fail the case if a line reaches the queue as a message. */
+const NO_MESSAGE_SENT = sendCallsAnswering(async () => {
+  throw new Error("a compaction must send no message");
+});
+
+/** The session's reading at rest, before any compaction. */
+const IDLE_READING: SessionContextReading = {
+  sessionId: SESSION_ID as SessionId,
+  windowTokens: 200_000,
+  compaction: {
+    boundPercent: 80,
+    topStopPercent: 95,
+    bottomStopPercent: null,
+    sessionOverride: false,
+  },
+  usage: null,
+  isCompacting: false,
+};
+
+/** A session bridge that answers the compaction call as the case says. */
+interface CompactionBridge {
+  readonly bridge: PlatformBridge;
+  /** Every `session.context.compact` the composer asked. */
+  compactions(): readonly RecordedDaemonCall[];
+  /** Hand the composer's context follow one reading, as the service sends it. */
+  deliverReading(reading: SessionContextReading): Promise<void>;
+}
+
+/** `answer` is handed how many compactions were asked before this one. */
+function compactionBridge(
+  answer: (nth: number) => Promise<SessionContextCompactResponse>,
+): CompactionBridge {
+  let askedCount = 0;
+  const answering = bridgeAnswering(async (call, passThrough) => {
+    if (call.method !== "session.context.compact") {
+      return await passThrough();
+    }
+    askedCount += 1;
+    return await answer(askedCount - 1);
+  });
+  let deliver: (payload: unknown) => void = () => undefined;
+  const bridge = withDaemonSubscribe(
+    answering.bridge,
+    (passThrough, handler, _request, _onEnded, event) => {
+      if (event !== SESSION_CONTEXT_STREAM) {
+        return passThrough();
+      }
+      deliver = handler;
+      return () => undefined;
+    },
+  );
+  return {
+    bridge,
+    compactions: () => answering.calls.filter((call) => call.method === "session.context.compact"),
+    deliverReading: async (reading) => {
+      await act(async () => {
+        deliver(reading);
+        await crossMacrotaskBoundary();
+      });
+    },
+  };
+}
+
+/** Type `text` into the line and press Send, letting the act settle. */
+async function sendLine(
+  line: HTMLTextAreaElement,
+  container: HTMLElement,
+  text: string,
+): Promise<void> {
+  fireEvent.change(line, { target: { value: text } });
+  await act(async () => {
+    pressSend(container);
+    await crossMacrotaskBoundary();
+  });
+}
+
+/** The words of the one line beside the message box, or `undefined` while none is drawn. */
+function answerLine(container: HTMLElement): string | undefined {
+  return container.querySelector(".meridian-composer__send-refusal")?.textContent ?? undefined;
+}

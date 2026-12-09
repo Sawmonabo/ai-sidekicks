@@ -22,7 +22,7 @@ import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import { registerTranscriptCommands } from "../../contributions/commands.js";
 import { TRANSCRIPT_OWNER } from "../../contributions/screens.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
-import { type TranscriptRowProps } from "../../rows/renderer.js";
+import { type TranscriptRowPreparer, type TranscriptRowProps } from "../../rows/renderer.js";
 import { type TranscriptPageRead } from "#renderer/services/daemon/transcript/page.js";
 import { ViewportController } from "../../viewport/controller.js";
 import { TranscriptFeed } from "./TranscriptFeed.js";
@@ -43,10 +43,12 @@ export const LONG_LOG_EVENT_COUNT = 450;
  * arguments and never as markup. `messageAnchorCursor` opens the feed at that message,
  * `readTranscriptPage` is the `transcript.read` the feed reads its history with, `drawsBody` is
  * the row renderer's answer to which rows it draws, every row unless a case says otherwise,
- * `fixture` the bridge whose frozen clock a case advances, a fresh one unless it says otherwise,
- * and `onCommit` reads the feed as each commit anywhere in it leaves it. happy-dom schedules no
- * tasks, so the case's window runs each queued task at once until the case finishes, or hands it
- * to `scheduler` when a case runs the tasks itself.
+ * `prepareRow` its preparation of a row's body, none unless a case says otherwise,
+ * `isServiceUnreachable` whether the service is out of reach, `fixture` the bridge whose frozen
+ * clock a case advances, a fresh one unless it says otherwise, and `onCommit` reads the feed as
+ * each commit anywhere in it leaves it. happy-dom schedules no tasks, so the case's window runs
+ * each queued task at once until the case finishes, or hands it to `scheduler` when a case runs
+ * the tasks itself; it grants no idle time either, so a real body's idle work waits for good.
  */
 export function renderFeed(
   sessionStore: SessionStore,
@@ -56,12 +58,17 @@ export function renderFeed(
     readonly messageAnchorCursor?: string;
     readonly readTranscriptPage?: TranscriptPageRead;
     readonly drawsBody?: (row: ProjectedTranscriptRow) => boolean;
+    readonly prepareRow?: TranscriptRowPreparer;
+    readonly isServiceUnreachable?: boolean;
     readonly fixture?: FixtureBridge;
     readonly onCommit?: (feed: HTMLElement) => void;
     readonly scheduler?: Scheduler;
   } = {},
 ): HTMLElement {
   vi.stubGlobal("scheduler", options.scheduler ?? TASKS_AT_ONCE.scheduler);
+  // A markdown body drawn in the feed opens the ideograph fallback in idle time; happy-dom has no
+  // idle callback, so one that never fires stands in, as on a page granting no idle.
+  vi.stubGlobal("requestIdleCallback", () => 0);
   onTestFinished(() => {
     vi.unstubAllGlobals();
   });
@@ -79,11 +86,12 @@ export function renderFeed(
                 return renderRowBody === undefined ? <p>{mount.row.type}</p> : renderRowBody(mount);
               },
               drawsBody: options.drawsBody ?? (() => true),
-              prepareRow: () => undefined,
+              prepareRow: options.prepareRow ?? (() => undefined),
             }}
             feedLabel="Transcript"
             messageAnchorCursor={options.messageAnchorCursor}
             readTranscriptPage={options.readTranscriptPage}
+            isServiceUnreachable={options.isServiceUnreachable}
           />
         </CommitProbe>
       </LiveAnnouncerProvider>

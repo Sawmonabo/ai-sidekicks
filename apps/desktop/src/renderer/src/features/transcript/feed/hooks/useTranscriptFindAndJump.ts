@@ -25,6 +25,8 @@ export interface TranscriptFindAndJump {
 export function useTranscriptFindAndJump(inputs: {
   /** The unfurled window's system messages, whose line a match in one reads. */
   readonly systemMessageByRowId: ReadonlyMap<string, SystemMessageReading>;
+  /** The system messages whose summary is open, which a match reads too. */
+  readonly openedSummaryRowIds: ReadonlySet<string>;
   /** Every row the window holds, in log order, folded away or not. */
   readonly rows: readonly ProjectedTranscriptRow[];
   /** Whether the feed shows its rows. Until it does, nothing is found and no count is claimed. */
@@ -35,12 +37,13 @@ export function useTranscriptFindAndJump(inputs: {
   readonly jumpToRow: (rowId: string) => void;
   readonly focusTranscriptViewport: () => void;
 }): TranscriptFindAndJump {
-  const { systemMessageByRowId, areRowsShown } = inputs;
+  const { systemMessageByRowId, openedSummaryRowIds, areRowsShown } = inputs;
   const { unfoldRow, jumpToRow, focusTranscriptViewport } = inputs;
 
   const find = useTranscriptFind({
     rows: areRowsShown ? inputs.rows : NO_ROWS,
     systemMessageByRowId,
+    openedSummaryRowIds,
   });
 
   // A match a fold hid is landed on in the commit of the step that opened it, the first whose

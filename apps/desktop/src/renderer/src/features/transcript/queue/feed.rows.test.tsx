@@ -1,30 +1,47 @@
 // What the feed does with the rows themselves: one cancel, one retry in the row's own words, a
 // retry the prompt hook blocks again handed back with the window's note, the order the list is
-// kept in, a move and an edit, a sent message's row from the press to the agent taking it, and a
-// send that failed or settled never drawn as waiting again.
+// kept in, a move and an edit, a sent message's row from the press to the agent taking it, a
+// send that failed or settled never drawn as waiting again, and a held compaction's row as the
+// mounted feed draws it.
 
 import { useEffect } from "react";
-import { act, render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 
+import { encodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
 import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
 
+import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";
+import { RUN_QUEUE_EVENT_STREAM } from "#shared/daemon/streams.js";
 import { bridgeWrapper } from "#test/helpers/app/frame-fixtures.js";
+import { withDaemonCall, withDaemonSubscribe } from "#test/helpers/fixture/bridge.js";
 import { settleScheduledRead } from "#test/helpers/scheduled-read.js";
+import { settle } from "#test/helpers/settle.js";
 import { spiedAnnouncer } from "#test/helpers/spied-announcer.js";
-import type { QueueItemId, QueueItemSummary } from "@ai-sidekicks/contracts/run/queue";
+import type {
+  QueueItemId,
+  QueueItemNotDeliveredReason,
+  QueueItemSummary,
+} from "@ai-sidekicks/contracts/run/queue";
 
 import { FadingNote } from "#renderer/components/FadingNote/FadingNote.js";
+import { HOVER_LABEL_TEXT_ATTRIBUTE } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
 import type { DraftHandBack } from "#renderer/store/session/composer-requests.js";
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { SessionStore } from "#renderer/store/session/store.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { WindowStore } from "#renderer/store/window/store.js";
+import { renderFeed } from "../feed/components/TranscriptFeed.test-support.js";
+import { prepareTranscriptRow } from "../rows/preparation.js";
+import { TranscriptRow, drawsTranscriptRowBody } from "../rows/TranscriptRow.js";
+import { openSessionStoreWithSystemMessage } from "../runs/groups.logs.test-support.js";
 import { SEND_FAILED_ROW_TYPE } from "../system-messages/kinds.js";
+import { withLaidOutViewport } from "../viewport/controller.test-support.js";
 import { useQueueFeed } from "./feed.js";
 import { useWaitingRows } from "./hooks/useWaitingRows.js";
 import { reorderedQueueItemIds } from "./order.js";
@@ -144,7 +161,7 @@ describe("a retry the person's prompt hook blocks again", () => {
 
     expect(handBacks).toStrictEqual([{ words: "Also run the linter" }]);
     expect(canceledItemIds).toStrictEqual([QUEUE_ITEM_B]);
-    const noteWords = `Blocked by your UserPromptSubmit hook: ${HOOK_WORDS}`;
+    const noteWords = `Blocked by hook · ${HOOK_WORDS}`;
     // The live region says the words too, so the note is read by its own element.
     const onNote = { selector: ".meridian-fading-note" };
     expect(screen.getByText(noteWords, onNote)).not.toBeNull();
@@ -357,6 +374,131 @@ describe("a send that failed or settled never draws as a waiting message again",
   });
 });
 
+describe("a held compaction waits as the person's own row", () => {
+  it("draws /compact outlined with its acts, Queued out of reach, each failure's reason, Retry, until taken", async () => {
+    // Mutations: a placement that draws only messages draws no row for the compaction; `Queued`
+    // drawn whatever the service's reach; `Edit` on a row with no words of its own; a reason line
+    // read for messages alone draws nothing under a timed-out row or a compaction that did not
+    // compact; a reason cut to one line with its whole words nowhere; a retry with no words is
+    // refused by the service; a taken compaction left drawn.
+    withLaidOutViewport();
+    onTestFinished(() => {
+      vi.restoreAllMocks();
+    });
+    const fixture = createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO });
+    // Each retry's answer names the item that replaces the failed one, in turn.
+    const replacements = [QUEUE_ITEM_B, QUEUE_ITEM_C];
+    const answered = withDaemonCall(fixture.bridge, async (call, passThrough) => {
+      switch (call.method) {
+        case "agent.queueItem.list":
+          return { items: [heldCompaction(QUEUE_ITEM_A, AT, "queued")] };
+        case "agent.queueItem.create":
+          return { state: "queued", queueItemId: replacements.shift(), createdAt: AT };
+        default:
+          return await passThrough();
+      }
+    });
+    // The open queue tails, each handed the frames a case delivers until it closes.
+    const queueTails = new Set<(payload: unknown) => void>();
+    const bridge = withDaemonSubscribe(answered.bridge, (passThrough, handler, _, _end, event) => {
+      if (event !== RUN_QUEUE_EVENT_STREAM) {
+        return passThrough();
+      }
+      queueTails.add(handler);
+      return () => {
+        queueTails.delete(handler);
+      };
+    });
+    const deliver = (...items: readonly QueueItemSummary[]): void => {
+      act(() => {
+        for (const item of items) {
+          for (const onFrame of queueTails) {
+            onFrame({ changes: [{ cursor: encodeEventCursor(0), item }] });
+          }
+        }
+      });
+    };
+    // A turn runs, so the compaction the person asked for is held behind it.
+    const sessionStore = openSessionStoreWithSystemMessage();
+    const mount = async (isServiceUnreachable: boolean): Promise<HTMLElement> => {
+      const feed = renderFeed(sessionStore, undefined, TranscriptRow, {
+        drawsBody: drawsTranscriptRowBody,
+        prepareRow: prepareTranscriptRow,
+        isServiceUnreachable,
+        fixture: { ...fixture, bridge },
+      });
+      await settleScheduledRead(fixture.scenarioEngine.clock);
+      return feed;
+    };
+    const waiting = {
+      words: "/compact",
+      isUndelivered: false,
+      lines: [],
+      reasonHoverLabel: undefined,
+      acts: ["Copy", "Move", "Remove", "Send now"],
+    };
+    expect(heldRowOf(await mount(true))).toStrictEqual({ ...waiting, lines: ["Queued"] });
+    cleanup();
+    const feed = await mount(false);
+    expect(heldRowOf(feed)).toStrictEqual(waiting);
+
+    deliver(heldCompaction(QUEUE_ITEM_A, "2026-09-02T09:00:01.000Z", { kind: "timedOut" }));
+    expect(heldRowOf(feed)).toStrictEqual({
+      ...waiting,
+      isUndelivered: true,
+      lines: ["Not delivered · Retry", "Timed out"],
+      reasonHoverLabel: "Timed out",
+      acts: ["Retry", "Copy"],
+    });
+    await settle(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    });
+    // The retry's item takes the failed one's row, which waits again as one row.
+    deliver(
+      heldCompaction(QUEUE_ITEM_A, "2026-09-02T09:00:02.000Z", "superseded"),
+      heldCompaction(QUEUE_ITEM_B, "2026-09-02T09:00:02.000Z", "queued"),
+    );
+    expect(heldRowOf(feed)).toStrictEqual(waiting);
+
+    deliver(
+      heldCompaction(QUEUE_ITEM_B, "2026-09-02T09:00:03.000Z", {
+        kind: "notCompacted",
+        compaction: { status: "failed", reason: "providerError", detail: "Request was aborted." },
+      }),
+    );
+    expect(heldRowOf(feed)).toStrictEqual({
+      ...waiting,
+      isUndelivered: true,
+      lines: ["Not delivered · Retry", "Request was aborted"],
+      reasonHoverLabel: "Request was aborted",
+      acts: ["Retry", "Copy"],
+    });
+    await settle(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    });
+    expect(
+      answered.calls
+        .filter((call) => call.method === "agent.queueItem.create")
+        .map((call) => call.params),
+    ).toStrictEqual(
+      [QUEUE_ITEM_A, QUEUE_ITEM_B].map((queueItemId) => ({
+        sessionId: sessionStore.sessionId,
+        clientIdempotencyKey: queueItemId,
+        content: "/compact",
+        replacesQueueItemId: queueItemId,
+      })),
+    );
+
+    // Taken, the log records its admission and no message, so no row of the person's is left.
+    deliver(
+      heldCompaction(QUEUE_ITEM_B, "2026-09-02T09:00:04.000Z", "superseded"),
+      heldCompaction(QUEUE_ITEM_C, "2026-09-02T09:00:04.000Z", "queued"),
+    );
+    deliver(heldCompaction(QUEUE_ITEM_C, "2026-09-02T09:00:05.000Z", "admitted"));
+    expect(screen.queryByText("/compact")).toBeNull();
+  });
+});
+
 /** When the cases' messages were sent. */
 const AT = "2026-09-02T09:00:00.000Z";
 
@@ -415,6 +557,67 @@ function BlockedRetryProbe(props: {
       }}
     />
   );
+}
+
+/** A third queue item, the second retry's replacement. */
+const QUEUE_ITEM_C = "3c4d5e6f-7081-4293-a4b5-b6c7d8e9f0c3";
+
+/**
+ * A compaction the person asked for while a turn ran, as the queue reports it at `updatedAt`: in
+ * the state named, or not delivered for the reason given in its place.
+ */
+function heldCompaction(
+  id: string,
+  updatedAt: string,
+  stateOrReason: "queued" | "admitted" | "superseded" | QueueItemNotDeliveredReason,
+): QueueItemSummary {
+  const compaction = {
+    kind: "compaction",
+    id: id as QueueItemId,
+    position: 0,
+    isSentNow: false,
+    createdAt: AT,
+    updatedAt,
+  } as const;
+  return typeof stateOrReason === "string"
+    ? { ...compaction, state: stateOrReason }
+    : { ...compaction, state: "notDelivered", notDeliveredReason: stateOrReason };
+}
+
+interface HeldRowDrawing {
+  readonly words: string | undefined;
+  readonly isUndelivered: boolean;
+  readonly lines: readonly (string | null)[];
+  readonly reasonHoverLabel: string | undefined;
+  readonly acts: readonly (string | null)[];
+}
+
+/**
+ * The one waiting row a feed draws, as the person reads it: its words, whether its outline says it
+ * was not delivered, the lines under its words, the whole reason its hover label holds, and every
+ * act in the row. Throws unless the feed draws exactly one.
+ */
+function heldRowOf(feed: HTMLElement): HeldRowDrawing {
+  const cards = [...feed.querySelectorAll<HTMLElement>(".meridian-message-card--waiting")];
+  const [card] = cards;
+  if (card === undefined || cards.length > 1) {
+    throw new Error(`the feed drew ${String(cards.length)} waiting rows, not one`);
+  }
+  const row = card.closest(".meridian-transcript-row-layout") ?? card;
+  return {
+    words: card.querySelector(".meridian-message-card__body")?.textContent ?? undefined,
+    isUndelivered: card.classList.contains("meridian-message-card--undelivered"),
+    lines: [...card.querySelectorAll(".meridian-waiting-row__notice")].map(
+      (line) => line.textContent,
+    ),
+    reasonHoverLabel:
+      card
+        .querySelector(".meridian-waiting-row__reason")
+        ?.getAttribute(HOVER_LABEL_TEXT_ATTRIBUTE) ?? undefined,
+    acts: [...row.querySelectorAll("button")].map(
+      (button) => button.getAttribute("aria-label") ?? button.textContent,
+    ),
+  };
 }
 
 /** The queue reading as the placement reads it, with no retry. */

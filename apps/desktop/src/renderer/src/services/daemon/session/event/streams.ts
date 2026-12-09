@@ -12,13 +12,13 @@
 // and `mcp.subscribe`, `provider.account.subscribe`, `provider.subscribe`, `workflow.subscribe`,
 // `session.subscribe` and `project.subscribe` (the machine's notices), `terminal.subscribe` and
 // `terminal.output.subscribe` (a session's shells), `agent.subscribe` (a session's agents),
-// `session.draft.subscribe` (a session's unsent draft), and `skill.subscribe`,
+// `session.draft.subscribe` (a session's unsent draft), `skill.subscribe`,
 // `agent.command.subscribe` and `session.mcpServer.subscribe` (the skills, a session's running
-// commands and its tool servers). Only the session log and its two narrowed projections are
-// session-event streams; every other row is still a `daemon.subscribe` name. The machine settings
-// feed has no row: the settings page reads it through the bridge's own `machineSettings` member.
-// The table and each row are frozen because a mutation would re-route every subscription in the
-// renderer.
+// commands and its tool servers), and `session.context.subscribe` (a session's context reading).
+// Only the session log and its two narrowed projections are session-event streams; every other row
+// is still a `daemon.subscribe` name. The machine settings feed has no row: the settings page reads
+// it through the bridge's own `machineSettings` member. The table and each row are frozen because a
+// mutation would re-route every subscription in the renderer.
 
 import { readFrozenRecord } from "#renderer/lib/frozen-record.js";
 import {
@@ -31,6 +31,7 @@ import {
   RUN_QUEUE_EVENT_STREAM,
   RUN_STATE_EVENT_STREAM,
   RUNNING_COMMAND_STREAM,
+  SESSION_CONTEXT_STREAM,
   SESSION_DRAFT_STREAM,
   SESSION_EVENT_STREAM,
   SESSION_MCP_SERVER_STREAM,
@@ -112,6 +113,14 @@ export interface ComposerOfferStream {
   readonly scope: "composer-offers";
 }
 
+/**
+ * A stream of a session's context reading: the reading now, then each new one. It carries no
+ * session-event kind, and the fixture scripts no reading, so it delivers nothing there.
+ */
+export interface SessionContextStream {
+  readonly scope: "session-context";
+}
+
 /** One registered subscription this app opens. */
 export type SessionEventStream =
   | WholeSessionEventStream
@@ -121,7 +130,8 @@ export type SessionEventStream =
   | ShellStream
   | SessionAgentsStream
   | SessionDraftStream
-  | ComposerOfferStream;
+  | ComposerOfferStream
+  | SessionContextStream;
 
 /** A stream that delivers the machine's notices. */
 export type MachineNoticeStreamName =
@@ -194,6 +204,9 @@ export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, Sess
     [SESSION_MCP_SERVER_STREAM]: Object.freeze({
       scope: "composer-offers",
     } satisfies SessionEventStream),
+    [SESSION_CONTEXT_STREAM]: Object.freeze({
+      scope: "session-context",
+    } satisfies SessionEventStream),
   });
 
 /** The registered stream this subscription name is, or `undefined` if it is not one. */
@@ -206,8 +219,8 @@ export function sessionEventStreamFor(subscriptionName: string): SessionEventStr
  *
  * A registered stream delivers what its row carries and any other name is an event type that
  * delivers only itself. A name that is neither, such as a typo, matches nothing, as with the
- * daemon. The presence, notice, shell, agent, draft and composer streams carry no session-event
- * kind.
+ * daemon. The presence, notice, shell, agent, draft, composer and context streams carry no
+ * session-event kind.
  */
 export function subscriptionDeliversEventKind(
   subscriptionName: string,

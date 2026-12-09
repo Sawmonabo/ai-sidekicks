@@ -11,6 +11,7 @@ import { DraftStore } from "#renderer/store/drafts.js";
 import { WindowStore } from "#renderer/store/window/store.js";
 import { SessionStore } from "#renderer/store/session/store.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { RUN_LIFECYCLE_PROJECTORS } from "#renderer/store/session/events/run/lifecycle-projector.js";
 import { type ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import { SESSION_ID } from "../send/router.test-support.js";
@@ -27,7 +28,10 @@ import {
 import { composeScriptBeats, createRunEntryBuilders } from "#fixtures/data/script-entries.js";
 import { SendButton } from "./SendButton.js";
 import { ComposerHeldDraft } from "../../held-draft/holder.js";
+import { useComposerCommandLineHandlers } from "../../command-list/hooks/useComposerCommandLineHandlers.js";
+import { useFollowedSessionContext } from "../../hooks/useFollowedSessionContext.js";
 import { useServeComposerRequests } from "../../hooks/useServeComposerRequests.js";
+import { useComposerSendController } from "../hooks/useComposerSendController.js";
 import { composerDraftKey } from "../draft-key.js";
 import type { ComposerSendCalls } from "../send/dispatch.js";
 import type { WorkflowStartOperations } from "../../command-list/workflow/start-from-line.js";
@@ -52,13 +56,15 @@ export function mountDraftLine(options: {
   readonly sessionStore: SessionStore;
   /** The workflow calls a typed `/workflow run <name>` makes; an empty catalog by default. */
   readonly workflowStartOperations?: WorkflowStartOperations;
+  /** The bridge the session's own calls and streams go through; one nothing answers by default. */
+  readonly bridge?: PlatformBridge;
 }): MountedDraftLine {
   const frameStore = new WindowStore();
   const result = render(
     <LineAndSend
       composerProps={{
         sessionStore: options.sessionStore,
-        bridge: inertBridge(),
+        bridge: options.bridge ?? inertBridge(),
         draftStore: options.draftStore,
         frameStore,
         route: DEFAULT_ROUTE,
@@ -105,17 +111,31 @@ function sendButton(container: HTMLElement): HTMLButtonElement {
   return button;
 }
 
-/** The line beside Send, over one draft store. */
+/** The line beside Send, over one draft store, with the line commands the composer builds. */
 function LineAndSend(props: {
   readonly composerProps: ComposerProps;
   readonly calls: ComposerSendCalls;
   readonly workflowStartOperations: WorkflowStartOperations;
 }): React.JSX.Element {
-  const { draftStore, sessionStore } = props.composerProps;
+  const { bridge, draftStore, sessionStore } = props.composerProps;
+  const sessionContext = useFollowedSessionContext(bridge, sessionStore.sessionId);
+  const commandLineHandlers = useComposerCommandLineHandlers({
+    bridge,
+    sessionId: sessionStore.sessionId,
+    workflowStartOperations: props.workflowStartOperations,
+    sessionContext,
+  });
   const region = useRef<HTMLElement | null>(null);
   const [heldDraft] = useState(
     () => new ComposerHeldDraft({ draftStore, draftKey: composerDraftKey(sessionStore.sessionId) }),
   );
+  const controller = useComposerSendController({
+    ...props.composerProps,
+    calls: props.calls,
+    commandLineHandlers,
+    heldDraft,
+    region,
+  });
   useServeComposerRequests(sessionStore, draftStore, heldDraft, async () => undefined);
   return (
     <section ref={region}>
@@ -124,8 +144,7 @@ function LineAndSend(props: {
         send={
           <SendButton
             {...props.composerProps}
-            calls={props.calls}
-            workflowStartOperations={props.workflowStartOperations}
+            controller={controller}
             heldDraft={heldDraft}
             region={region}
           />

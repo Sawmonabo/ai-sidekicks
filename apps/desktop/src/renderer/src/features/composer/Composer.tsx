@@ -3,8 +3,10 @@
 // under it, mounted in that order. It owns the provider-command enumeration holder and hands it to
 // the command list, whose enumeration is read live and never cached; it follows and saves the
 // session's held draft, whose words land in the line and whose skill picks and staged files ride
-// with them; it contributes the lead's run controls to the palette; and it answers Ctrl+B for its
-// session.
+// with them; it follows the session's context reading, which `/compact` waits on; it holds the one
+// send controller, with the commands the line runs, which Send draws and the command list sends a
+// picked row's line through; it contributes the lead's run controls to the palette; and it
+// answers Ctrl+B for its session.
 
 import { useMemo, useRef } from "react";
 
@@ -24,16 +26,19 @@ import { readComposerCommands } from "./command-list/registry-view.js";
 import { ComposerStrip } from "./strip/components/ComposerStrip.js";
 import { ComposerToolbar } from "./components/ComposerToolbar.js";
 import { CommandList } from "./command-list/components/CommandList.js";
+import { useComposerCommandLineHandlers } from "./command-list/hooks/useComposerCommandLineHandlers.js";
 import { ProviderCommandEnumeration } from "./command-list/provider/enumeration.js";
 import { WorkflowStartPrefillQuestion } from "./command-list/workflow/components/WorkflowStartPrefillQuestion.js";
 import { useWorkflowStartPrefill } from "./command-list/workflow/hooks/useWorkflowStartPrefill.js";
 import { workflowStartOperationsOver } from "./command-list/workflow/start-from-line.js";
 import { composerDraftKey } from "./draft-line/draft-key.js";
 import { useCarryComposerChromeHeight } from "./hooks/useCarryComposerChromeHeight.js";
+import { useFollowedSessionContext } from "./hooks/useFollowedSessionContext.js";
 import { useHeldDraft } from "./hooks/useHeldDraft.js";
 import { useMoveToBackground } from "./hooks/useMoveToBackground.js";
 import { DraftLine } from "./draft-line/components/DraftLine.js";
 import { SendButton } from "./draft-line/components/SendButton.js";
+import { useComposerSendController } from "./draft-line/hooks/useComposerSendController.js";
 import type { ComposerSendCalls } from "./draft-line/send/dispatch.js";
 import { useLeadRunControlCommands } from "./run/controls/hooks/useLeadRunControlCommands.js";
 import { useServeComposerRequests } from "./hooks/useServeComposerRequests.js";
@@ -81,6 +86,8 @@ export function MessageComposer(props: ComposerProps): React.JSX.Element {
     props.draftStore,
   );
   const backgroundRefusal = useMoveToBackground(props.bridge, props.sessionStore.sessionId);
+  // One follow of the session's context reading for every part of the composer that reads it.
+  const sessionContext = useFollowedSessionContext(props.bridge, props.sessionStore.sessionId);
   const { sendNow } = useLeadRunControlCommands(props.bridge, props.sessionStore);
   useServeComposerRequests(props.sessionStore, props.draftStore, heldDraft, sendNow);
   const sendCalls = useMemo(() => sendCallsOver(props.bridge), [props.bridge]);
@@ -88,8 +95,21 @@ export function MessageComposer(props: ComposerProps): React.JSX.Element {
     () => workflowStartOperationsOver(props.bridge),
     [props.bridge],
   );
+  const commandLineHandlers = useComposerCommandLineHandlers({
+    bridge: props.bridge,
+    sessionId: props.sessionStore.sessionId,
+    workflowStartOperations,
+    sessionContext,
+  });
   const wireSessionId = readSessionId(props.sessionStore.sessionId);
   const staging = useComposerStaging(props.bridge, wireSessionId, regionRef, heldDraft);
+  const sendController = useComposerSendController({
+    ...props,
+    calls: sendCalls,
+    commandLineHandlers,
+    heldDraft,
+    region: regionRef,
+  });
   return (
     <section className="meridian-composer" aria-label="Message composer" ref={regionRef}>
       <WorkflowStartPrefillQuestion prompt={prefillPrompt} />
@@ -108,8 +128,7 @@ export function MessageComposer(props: ComposerProps): React.JSX.Element {
         send={
           <SendButton
             {...props}
-            calls={sendCalls}
-            workflowStartOperations={workflowStartOperations}
+            controller={sendController}
             heldDraft={heldDraft}
             region={regionRef}
           />
@@ -122,6 +141,8 @@ export function MessageComposer(props: ComposerProps): React.JSX.Element {
         region={regionRef}
         commandEnumeration={commandEnumeration}
         heldDraft={heldDraft}
+        commandLineHandlers={commandLineHandlers}
+        sendLine={sendController.send}
       />
       {wireSessionId === undefined || staging === undefined ? (
         <ComposerToolbar {...props} />

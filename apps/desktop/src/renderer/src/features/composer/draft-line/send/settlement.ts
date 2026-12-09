@@ -113,7 +113,7 @@ export function withSettledRefusal(
 
 /**
  * The refusal the bar renders, or `undefined`. There is no draft-key guard here on purpose: the
- * refusals live in `useSubjectScopedState` under `(bridge, draftKey)`, which re-seeds on the
+ * refusals live in `useSubjectScopedWriters` under `(bridge, draftKey)`, which re-seeds on the
  * render that first sees a new subject.
  */
 export function renderableRefusal(

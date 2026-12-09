@@ -2,11 +2,11 @@
 // height each kind starts from. A kind splits the row kinds `kind.ts` names where cards of one
 // kind differ in height by more than their text (a tool row by its density, an open one by whether
 // its output was opened whole), and adds the rows the feed draws itself: a run group's header, the
-// line at an edge of a long run's window, a system message alone or over the last lines a process
-// printed, and the line a row the window no longer holds draws. Each seed is built from the type
-// and space scales, so it moves with them, and so is the height an open call with its output cut
-// is drawn at: no estimate of such a call passes it, and none of a call whose output was opened,
-// which was cut before it was opened, falls short.
+// line at an edge of a long run's window, a system message alone, over the last lines a process
+// printed or over the summary a press opened, and the line a row the window no longer holds
+// draws. Each seed is built from the type and space scales, so it moves with them, and so is the
+// height an open call with its output cut is drawn at: no estimate of such a call passes it, and
+// none of a call whose output was opened, which was cut before it was opened, falls short.
 
 import {
   BODY_LINE_HEIGHT,
@@ -14,7 +14,7 @@ import {
   TYPE_SCALE_REM,
 } from "#renderer/styles/typography.js";
 import { SPACE_SCALE_REM, TRANSCRIPT_ROW_GAP_REM, scaleStep } from "#renderer/styles/palette.js";
-import { OUTPUT_CUT_FLOW_SHARE } from "./bodies/hooks/useOutputHeightCut.js";
+import { flowCutHeightPx } from "./bodies/flow-cut.js";
 
 /** Every kind of height a transcript list row can take. Closed. */
 export const ROW_HEIGHT_KINDS = [
@@ -26,6 +26,7 @@ export const ROW_HEIGHT_KINDS = [
   "tool-call-output-opened",
   "system-message",
   "system-message-last-lines",
+  "system-message-summary-opened",
   "run-group-header",
   "run-window-edge",
   "not-loaded",
@@ -76,6 +77,15 @@ export const ROW_HEIGHT_SEED_REM: Readonly<Record<RowHeightKind, number>> = {
   // by lines, so ten is a start the measured height replaces.
   "system-message-last-lines":
     Math.max(FIGURE_LINE_REM, READING_LINE_REM) + 10 * PRINTED_LINE_REM + TRANSCRIPT_ROW_GAP_REM,
+  // The line naming the act over the summary it opened to, padded by `space-2` and a `space-1`
+  // apart; the panel is cut at a share of the flow, so six lines is a start the measured height
+  // replaces.
+  "system-message-summary-opened":
+    Math.max(FIGURE_LINE_REM, READING_LINE_REM) +
+    scaleStep(SPACE_SCALE_REM, "space-1") +
+    2 * scaleStep(SPACE_SCALE_REM, "space-2") +
+    6 * READING_LINE_REM +
+    TRANSCRIPT_ROW_GAP_REM,
   // One line of header, padded by half a gap above and below.
   "run-group-header": AUTHOR_LINE_REM + TRANSCRIPT_ROW_GAP_REM,
   // One line of figure text, padded by `space-1` above and below.
@@ -105,9 +115,7 @@ const CUT_CALL_SURROUND_REM =
  */
 export function cutCallHeightPx(flowHeightPx: number, rootFontSizePx: number): number {
   return (
-    flowHeightPx * OUTPUT_CUT_FLOW_SHARE +
-    CUT_CALL_SURROUND_REM * rootFontSizePx +
-    2 * OUTPUT_BOX_EDGE_PX
+    flowCutHeightPx(flowHeightPx) + CUT_CALL_SURROUND_REM * rootFontSizePx + 2 * OUTPUT_BOX_EDGE_PX
   );
 }
 

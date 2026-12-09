@@ -148,6 +148,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   // Find counts every row the window holds, and a step opens the fold that hides its match.
   const findAndJump = useTranscriptFindAndJump({
     systemMessageByRowId: windows.unfurledWindow.systemMessageByRowId,
+    openedSummaryRowIds: folds.openedSummaryRowIds,
     rows: windows.unfurledWindow.rows,
     areRowsShown: isDrawable,
     unfoldRow: windows.unfoldRow,
@@ -173,6 +174,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     toggleCall,
     openedOutputRowIds,
     openOutput,
+    openedSummaryRowIds,
     foldEveryRunGroup,
     unfoldEveryRunGroup,
   } = folds;
@@ -184,6 +186,14 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
       toggleFoldedRunGroup(runGroupKey);
     },
     [holdRowInPlace, toggleFoldedRunGroup],
+  );
+  const toggleOpenedSummary = folds.toggleSummary;
+  const toggleSummary = useCallback(
+    (rowId: string) => {
+      holdRowInPlace(rowId);
+      toggleOpenedSummary(rowId);
+    },
+    [holdRowInPlace, toggleOpenedSummary],
   );
   // The row beside the pressed edge holds where it stands while the next stretch lands past it.
   const runCallWindows = folds.runCallWindows;
@@ -226,8 +236,10 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     foldedRunGroupKeys,
     foldedCallRowIds,
     openedOutputRowIds,
+    openedSummaryRowIds,
     hueForAgent,
     toggleRunGroup,
+    toggleSummary,
     runCallWindows,
     openRunStretch,
     renderTranscriptRow,
@@ -283,9 +295,10 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
       densityOf: (rowId) => densityFor(rowId, foldedCallRowIds),
       fullBodyOf,
       clockLocale,
+      openedSummaryRowIds,
       view: ownerWindow,
     }),
-    [revealChannel, foldedCallRowIds, clockLocale, ownerWindow],
+    [revealChannel, foldedCallRowIds, clockLocale, openedSummaryRowIds, ownerWindow],
   );
   const rowText = useCallback(
     (

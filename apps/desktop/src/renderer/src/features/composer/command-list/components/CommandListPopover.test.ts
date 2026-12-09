@@ -1,8 +1,9 @@
 // What the popover draws and what a press on it does: a closed console command is not drawn, a
 // provider row writes its word into the line and runs nothing, a console row runs, a row the
 // provider declared disabled takes neither the cursor nor a press, the list is open only while a
-// row matches what is typed, and the skills the service lists are offered and picked into the
-// line, on `/` or `$`.
+// row matches what is typed, the skills the service lists are offered and picked into the line, on
+// `/` or `$`, and `/compact` is the console's row alone, under its own description, which a press
+// sends as the line.
 // Driven through the whole composer, because that is where an open popover exists.
 
 import { act, fireEvent } from "@testing-library/react";
@@ -20,6 +21,7 @@ import {
   typeIntoLine,
 } from "./CommandListPopover.test-support.js";
 import { bridgeAnswering, type RecordedDaemonCall } from "#test/helpers/fixture/bridge.js";
+import { WAITING_FOR_INPUT_SCENARIO } from "#fixtures/scenarios/waiting-for-input.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { recordingBridge } from "../provider/enumeration.test-support.js";
 
@@ -44,6 +46,42 @@ describe("CommandList — the service's skills", () => {
     await typeIntoLine(mounted.line, "/codem the tree");
     await pressEnterInLine(mounted.line);
     expect(sentMethods).toContain("agent.queueItem.create");
+  });
+});
+
+describe("CommandList — `/compact`", () => {
+  it("lists the console's row once over the provider's word, and a press compacts", async () => {
+    // The provider also publishes `compact`; typed, the word runs the console's act, so the list
+    // offers that act alone.
+    const answering = bridgeAnswering(
+      async (call, forward) =>
+        call.method === "session.context.compact" ? { status: "applied" } : await forward(),
+      WAITING_FOR_INPUT_SCENARIO,
+    );
+    const mounted = await mountComposer({ bridge: answering.bridge });
+    await typeIntoLine(mounted.line, "/comp");
+
+    const compactRows = [
+      ...mounted.container.querySelectorAll<HTMLElement>('[role="option"]'),
+    ].filter(
+      (row) => row.querySelector(".meridian-command-discovery__name")?.textContent === "compact",
+    );
+    expect(
+      compactRows.map((row) => ({
+        description: row.querySelector(".meridian-command-discovery__description")?.textContent,
+        isProviderRow: row.querySelector(".meridian-command-discovery__origin") !== null,
+      })),
+    ).toStrictEqual([{ description: "Summarize and free up context", isProviderRow: false }]);
+
+    // Sent as the line is: the compaction is asked and the line clears.
+    await act(async () => {
+      fireEvent.click(compactRows[0] as HTMLElement);
+      await crossMacrotaskBoundary();
+    });
+    expect(
+      answering.calls.filter((call) => call.method === "session.context.compact"),
+    ).toHaveLength(1);
+    expect(mounted.line.value).toBe("");
   });
 });
 
@@ -128,10 +166,6 @@ describe("CommandList — the list activates its active row", () => {
   });
 });
 
-/**
- * Steps the active row to the first provider entry, the one kind of row that carries an origin
- * mark. Bounded by the option count so a list of only console rows fails instead of looping.
- */
 /** Step the active row down until it is the row named `name`. */
 async function stepToRowNamed(
   mounted: MountedComposer,
@@ -149,6 +183,10 @@ async function stepToRowNamed(
   throw new Error(`the list holds no ${name} row`);
 }
 
+/**
+ * Steps the active row to the first provider entry, the one kind of row that carries an origin
+ * mark. Bounded by the option count so a list of only console rows fails instead of looping.
+ */
 async function stepToFirstProviderRow(mounted: MountedComposer, list: HTMLElement): Promise<void> {
   const optionCount = optionNames(mounted.container).length;
   for (let step = 0; step < optionCount; step += 1) {

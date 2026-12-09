@@ -4,7 +4,9 @@
 // composer serves these requests here, on the session store both read, and the transcript reads
 // back which waiting message is being edited. A hand-back made while no composer of the session is
 // mounted waits here and reaches the next composer that mounts, once, so it lands whole in its own
-// session's draft whichever session is in view.
+// session's draft whichever session is in view. A refusal a command's answer brings after its line
+// cleared waits here the same way, so the session's composer draws it whenever it is in view,
+// until the person's next key or edit in its line or its next act.
 
 import type { AttachmentReferenceList } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
 import type {
@@ -61,11 +63,15 @@ export interface ComposerRequestHandlers {
   readonly sendNow: (queueItemId: string) => Promise<void>;
 }
 
-/** One session's requests to its composer, and the waiting message the draft is editing. */
+/**
+ * One session's requests to its composer, the waiting message the draft is editing, and the late
+ * refusal its line draws.
+ */
 export class ComposerRequests {
   readonly #changes = new Emitter<void>("composer requests");
   #handlers: ComposerRequestHandlers | undefined = undefined;
   #edit: DraftEdit | undefined = undefined;
+  #lateRefusal: ExtendedRefusal | undefined = undefined;
   /** Hand-backs made while no composer was mounted, in the order made, each with its answer. */
   #waitingHandBacks: {
     readonly handBack: DraftHandBack;
@@ -75,7 +81,10 @@ export class ComposerRequests {
   /** The waiting message the draft is editing, or `undefined`. */
   public editSnapshot = (): DraftEdit | undefined => this.#edit;
 
-  /** Watch which waiting message the draft is editing. */
+  /** The refusal a command's answer brought after its line cleared, or `undefined`. */
+  public lateRefusalSnapshot = (): ExtendedRefusal | undefined => this.#lateRefusal;
+
+  /** Watch which waiting message the draft is editing, and the late refusal. */
   public subscribe = (listener: () => void): (() => void) => this.#changes.subscribe(listener);
 
   /**
@@ -123,6 +132,22 @@ export class ComposerRequests {
   /** The composer's record of the edit it holds: `undefined` once it is sent or left. */
   public publishEdit(edit: DraftEdit | undefined): void {
     this.#edit = edit;
+    this.#changes.emit();
+  }
+
+  /** Draw `refusal` beside the session's line: a command's answer that came after it cleared. */
+  public postLateRefusal(refusal: ExtendedRefusal): void {
+    this.#lateRefusal = refusal;
+    this.#changes.emit();
+  }
+
+  /** Clear the late refusal: the next key or edit in the line, or the next act settled. */
+  public dismissLateRefusal(): void {
+    // Every key and edit asks, so one with nothing to clear wakes nobody.
+    if (this.#lateRefusal === undefined) {
+      return;
+    }
+    this.#lateRefusal = undefined;
     this.#changes.emit();
   }
 

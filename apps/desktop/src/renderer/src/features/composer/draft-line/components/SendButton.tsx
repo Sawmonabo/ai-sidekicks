@@ -1,92 +1,50 @@
-// The composer's one Send: the round control, its dispatch, and the refusal under the line. It
-// takes the daemon call a send makes, and the two a typed `/workflow run <name>` makes, as
-// arguments. A press, or Enter in the line, is `useSendController.ts`'s; Send dims while the
+// The composer's one Send: the round control, Enter in the line, and the refusal under the line,
+// drawn from the composer's send controller (`useComposerSendController.ts`). Send dims while the
 // message carries no words, no staged file and no composed notes, but derives no eligibility, and
-// the daemon refuses. A message that fails says so in the transcript, not under the line.
+// the daemon refuses. A message that fails says so in the transcript, not under the line. A
+// command's answer that came after its line cleared is held to one line, its whole words on the
+// hover label, and the next key or edit in the line clears it.
 //
 // The disabled button covers only the pointer path: a second press in the same frame reaches
 // the handler. A message's press takes the draft at once, so the second finds it empty; a console
 // command keeps its line until it acts, so the controller's latch drops the second.
 
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
-import type { Clock } from "#renderer/lib/clock.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
-import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { refusalCause } from "#renderer/lib/code-words.js";
+import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 
 import { RefusalWithRemedy } from "../../components/RefusalWithRemedy/RefusalWithRemedy.js";
-import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { useRefusalBannerEscalation } from "../../hooks/useRefusalBannerEscalation.js";
-import { useLeadProviderName } from "../../hooks/useLeadProviderName.js";
-import { isBannerClass } from "../../refusal-banner-selection.js";
-import { useComposerAddress } from "../../hooks/useComposerAddress.js";
-import { useCommandHandling } from "../../command-list/hooks/useCommandHandling.js";
-import { useWorkflowStartHandlers } from "../../command-list/workflow/hooks/useWorkflowStartHandlers.js";
-import { type WorkflowStartOperations } from "../../command-list/workflow/start-from-line.js";
 import type { ComposerHeldDraft } from "../../held-draft/holder.js";
-import type { ComposerSendCalls } from "../send/dispatch.js";
-import { useSendController } from "../send/hooks/useSendController.js";
 import { carriesNothing } from "../send/router.js";
 import { composerDraftKey } from "../draft-key.js";
 import { useComposerDraftText } from "../../hooks/useComposerDraftText.js";
 import { SendIconButton } from "../../components/SendIconButton.js";
-import type { DraftLineCaret } from "../send/controller-contract.js";
-import { draftLineIn, isCaretFreeFor } from "../caret.js";
+import type { SendController } from "../send/controller-contract.js";
+import { useSendControllerReading } from "../hooks/useSendControllerReading.js";
+import { draftLineIn } from "../caret.js";
 
 /** What Send is handed beyond the composer's own props. */
 export type SendButtonProps = ComposerProps & {
-  /** The daemon call a send makes. */
-  readonly calls: ComposerSendCalls;
-  /** The two calls a typed `/workflow run <name>` makes: the definition read and the start. */
-  readonly workflowStartOperations: WorkflowStartOperations;
-  /** What rides with the words, which the send carries. */
+  /** The composer's send controller, which the command list sends a picked row through too. */
+  readonly controller: SendController;
+  /** What rides with the words, which the dimmed circle reads. */
   readonly heldDraft: ComposerHeldDraft;
   /** The composer region whose line sends on Enter. */
   readonly region: React.RefObject<HTMLElement | null>;
 };
 
-/** Send for the addressed draft, resolving to the wire call the addressed target admits. */
+/** The round Send control, Enter in the line and the refusal under it, for one controller. */
 export function SendButton(props: SendButtonProps): React.JSX.Element {
-  const target = useComposerAddress(props.sessionStore);
-  // The handler a command that reads its arguments off the line runs with, so `/workflow run
-  // <name>` starts the named workflow in this composer's session.
-  const commandLineHandlers = useWorkflowStartHandlers({
-    operations: props.workflowStartOperations,
-    sessionId: props.sessionStore.sessionId,
-  });
-  // Recognizer and executor are supplied together by the zone that owns both.
-  const commandZone = useCommandHandling({ route: props.route, commandLineHandlers });
-  const clock = useClock();
-  const providerName = useLeadProviderName(props.sessionStore);
-  const { region, frameStore } = props;
-  const lineCaret = useMemo(() => draftLineCaretIn(region, clock), [region, clock]);
-  // A failed send whose refusal changes what the whole session can do raises the frame's banner.
-  const raiseRefusalBanner = useCallback(
-    (refusal: Refusal) => {
-      if (isBannerClass(refusal)) {
-        frameStore.raiseRefusalBanner(refusal);
-      }
-    },
-    [frameStore],
-  );
-  const controller = useSendController({
-    bridge: props.bridge,
-    calls: props.calls,
-    target,
-    draftStore: props.draftStore,
-    heldDraft: props.heldDraft,
-    sessionStore: props.sessionStore,
-    clock,
-    providerName,
-    lineCaret,
-    raiseRefusalBanner,
-    recognizeConsoleCommand: commandZone.recognizeConsoleCommand,
-    commandExecutor: commandZone.commandExecutor,
-  });
+  const { controller } = props;
+  // Read here, where it is drawn, so an act's change re-renders Send alone.
+  const { status, refusal, lateRefusal } = useSendControllerReading(controller.readings);
   // A send that learned the session is gone also escalates to a frame banner; the hook decides
   // which codes qualify and raises each condition once.
-  useRefusalBannerEscalation(props.frameStore, controller.refusal);
-  const isSending = controller.status === "sending";
+  useRefusalBannerEscalation(props.frameStore, refusal);
+  const isSending = status === "sending";
   // Subscribed so the circle dims and lights as the line empties and fills.
   const draft = useComposerDraftText(
     props.draftStore,
@@ -94,6 +52,7 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
   );
   const held = useSyncExternalStore(props.heldDraft.subscribe, props.heldDraft.snapshot);
   useSendOnEnter(props.region, controller.send);
+  useDismissLateRefusalOnEdit(props.region, controller.dismissLateRefusal);
 
   return (
     <>
@@ -106,50 +65,26 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
           void controller.send();
         }}
       />
-      {controller.refusal === undefined ? null : (
+      {lateRefusal === undefined ? null : (
+        // Cut to the row, so its whole words are the hover label of the line they draw.
+        <HoverLabel
+          text={refusalCause(lateRefusal.code, lateRefusal.reason, lateRefusal.detail)}
+          textRole="visible-text"
+        >
+          <div className="meridian-composer__send-refusal meridian-composer__send-refusal--late">
+            <RefusalWithRemedy refusal={lateRefusal} />
+          </div>
+        </HoverLabel>
+      )}
+      {lateRefusal !== undefined || refusal === undefined ? null : (
         // Through the remedy join: a refusal such as `session.notFound` has a next move the
         // daemon's sentence lacks.
         <div className="meridian-composer__send-refusal">
-          <RefusalWithRemedy refusal={controller.refusal} />
+          <RefusalWithRemedy refusal={refusal} />
         </div>
       )}
     </>
   );
-}
-
-/**
- * The caret of the message line in `region`. It is put back on the frame after the words are
- * written back, once the line has drawn them, since a line drawing new words moves its caret, and
- * only while no field outside the region takes typing.
- */
-function draftLineCaretIn(
-  region: React.RefObject<HTMLElement | null>,
-  clock: Clock,
-): DraftLineCaret {
-  const lineOf = (): HTMLTextAreaElement | null =>
-    region.current === null ? null : draftLineIn(region.current);
-  return {
-    read: () => {
-      const line = lineOf();
-      return line === null
-        ? undefined
-        : {
-            selectionStart: line.selectionStart,
-            selectionEnd: line.selectionEnd,
-            textLength: line.value.length,
-          };
-    },
-    place: (caret) => {
-      clock.scheduleFrame(() => {
-        const line = lineOf();
-        if (line === null || region.current === null || !isCaretFreeFor(region.current)) {
-          return;
-        }
-        line.focus();
-        line.setSelectionRange(caret.selectionStart, caret.selectionEnd);
-      });
-    },
-  };
 }
 
 /**
@@ -183,4 +118,32 @@ function useSendOnEnter(
       element.removeEventListener("keydown", onKeyDown);
     };
   }, [region, send]);
+}
+
+/**
+ * Clear a command's late answer under the line at the person's next key or edit in the region's
+ * line: read on capture, so a key the command list stops (Escape, the arrows) clears it too, and on
+ * `input`, so a paste or a drop does. A line a send raises comes after the key that sent it.
+ */
+function useDismissLateRefusalOnEdit(
+  region: React.RefObject<HTMLElement | null>,
+  dismissLateRefusal: () => void,
+): void {
+  useEffect(() => {
+    const element = region.current;
+    if (element === null) {
+      return undefined;
+    }
+    const onLineEvent = (event: Event): void => {
+      if (event.target === draftLineIn(element)) {
+        dismissLateRefusal();
+      }
+    };
+    element.addEventListener("keydown", onLineEvent, { capture: true });
+    element.addEventListener("input", onLineEvent);
+    return () => {
+      element.removeEventListener("keydown", onLineEvent, { capture: true });
+      element.removeEventListener("input", onLineEvent);
+    };
+  }, [region, dismissLateRefusal]);
 }

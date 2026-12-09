@@ -1,4 +1,4 @@
-/* A waiting message's line and acts. The acts are quiet clickable words
+/* A waiting row's line and acts. The acts are quiet clickable words
    (`meridian-clickable-word`); this sheet adds their row, the grip, the pending state and the line
    under the words. */
 
@@ -33,7 +33,17 @@
   font-size: var(--meridian-text-xs);
 }
 
-/* A failed delivery: the row's line and the hook's words turn red. */
+/* A failed delivery: only the row's `Not delivered` line turns red. */
 .meridian-waiting-row__notice--failed {
   color: var(--meridian-red-text);
+}
+
+/* Why it was not delivered, in the secondary ink on one line, a longer reason cut with `…` and
+   whole in its hover label. */
+.meridian-waiting-row__reason {
+  max-inline-size: 100%;
+  overflow: hidden;
+  color: var(--meridian-text-muted);
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }

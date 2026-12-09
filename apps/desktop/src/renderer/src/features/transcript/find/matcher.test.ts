@@ -8,6 +8,9 @@ import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vo
 /** A window with no system message in it. */
 const NO_SYSTEM_MESSAGES: ReadonlyMap<string, SystemMessageReading> = new Map();
 
+/** No summary opened, held as one set so a held search reads its rows as unchanged. */
+const NO_OPENED_SUMMARIES: ReadonlySet<string> = new Set();
+
 /** The system message a rollback row draws, keyed by its row. */
 function rollbackLine(): ReadonlyMap<string, SystemMessageReading> {
   return new Map([
@@ -39,7 +42,7 @@ function searchWindow(): readonly ProjectedTranscriptRow[] {
 
 /** The ids of the rows `query` matches in the search window. */
 function matchedRowIds(query: string): readonly string[] {
-  return findInTranscript(searchWindow(), query, rollbackLine()).matches.map(
+  return findInTranscript(searchWindow(), query, rollbackLine(), new Set()).matches.map(
     (match) => match.rowId,
   );
 }
@@ -64,7 +67,7 @@ describe("find — the cap bounds what is held and never the count", () => {
   }
 
   it("holds at most the cap and reports the true total", () => {
-    const result = findInTranscript(oversizedWindow(), "recurring", new Map());
+    const result = findInTranscript(oversizedWindow(), "recurring", new Map(), new Set());
     expect(result.matches).toHaveLength(FIND_MATCH_CAP);
     expect(result.totalMatchCount).toBe(FIND_MATCH_CAP + 5);
   });
@@ -84,9 +87,13 @@ describe("find — the cap bounds what is held and never the count", () => {
     let rows: readonly ProjectedTranscriptRow[] = [];
     for (const row of grown) {
       rows = [...rows, row];
-      const result = held.resultOf(rows, " Recurring ", NO_SYSTEM_MESSAGES);
+      const result = held.resultOf(rows, " Recurring ", NO_SYSTEM_MESSAGES, NO_OPENED_SUMMARIES);
       const text = JSON.stringify(result);
-      expect(text).toBe(JSON.stringify(findInTranscript(rows, " Recurring ", NO_SYSTEM_MESSAGES)));
+      expect(text).toBe(
+        JSON.stringify(
+          findInTranscript(rows, " Recurring ", NO_SYSTEM_MESSAGES, NO_OPENED_SUMMARIES),
+        ),
+      );
       published.push({ result, text });
     }
     expect(published.at(-1)?.result.matches).toHaveLength(FIND_MATCH_CAP);
@@ -96,8 +103,10 @@ describe("find — the cap bounds what is held and never the count", () => {
         ? userMessageRow({ id: row.id, sequence: row.sequence, message: "quiet" })
         : row,
     );
-    expect(held.resultOf(reworded, " Recurring ", NO_SYSTEM_MESSAGES)).toStrictEqual(
-      findInTranscript(reworded, " Recurring ", NO_SYSTEM_MESSAGES),
+    expect(
+      held.resultOf(reworded, " Recurring ", NO_SYSTEM_MESSAGES, NO_OPENED_SUMMARIES),
+    ).toStrictEqual(
+      findInTranscript(reworded, " Recurring ", NO_SYSTEM_MESSAGES, NO_OPENED_SUMMARIES),
     );
     // Nothing a step published changed under a later one.
     expect(published.filter(({ result, text }) => JSON.stringify(result) !== text)).toStrictEqual(
@@ -129,11 +138,11 @@ describe("find — a held search over a growing log", () => {
       new Map(rows.map((row) => [row.id, countedLine(row.id)]));
     const held = new FindMatchList();
     const first = rowsAt(20);
-    held.resultOf(first, "rolled", linesAt(first));
+    held.resultOf(first, "rolled", linesAt(first), NO_OPENED_SUMMARIES);
     labelReads = 0;
 
     const grown = [...first, ...rowsAt(21).slice(20)];
-    const result = held.resultOf(grown, "rolled", linesAt(grown));
+    const result = held.resultOf(grown, "rolled", linesAt(grown), NO_OPENED_SUMMARIES);
 
     expect(result.totalMatchCount).toBe(21);
     expect(labelReads).toBe(1);

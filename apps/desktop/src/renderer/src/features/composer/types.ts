@@ -1,11 +1,13 @@
 // The port between recognizing a console command and running one.
 //
 // The router intercepts a leading slash whose name a recognizer knows, carrying the name and
-// no request. The outcome is a value, not a void, so a controller never clears the line for
-// work nothing performed: it clears on `applied` only, `refused` renders beside the input,
+// no request. The outcome is a value, not a void, so a controller clears the line only once the
+// act is under way or has answered: it clears on `applied` only, `refused` renders beside the
+// input, an answer `applied` carries that says nothing was done renders there once it comes,
 // `not-run` leaves the line as typed, and `send-as-typed` sends the line to the provider.
 
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 
 /**
  * The line an executor is handed. The name is what a registry is keyed by; the text is what
@@ -19,13 +21,15 @@ export interface ComposerCommandLine {
 }
 
 /**
- * What running one console command settled as. `not-run` leaves the line as typed and draws
- * nothing. `send-as-typed` is a line the console does not act on: a command that does not run
- * here, or an argument its control cannot take. It goes to the provider exactly as typed, so
- * the provider's own answer shows and the console adds none.
+ * What running one console command settled as. `applied` clears the line once the act is under
+ * way or has answered; its `lateRefusal`, which never rejects, settles on the line beside the
+ * message box an answer that says nothing was done draws, or `undefined` for none. `not-run`
+ * leaves the line as typed and draws nothing. `send-as-typed` is a line the console does not act
+ * on: a command that does not run here, or an argument its control cannot take. It goes to the
+ * provider exactly as typed, so the provider's own answer shows and the console adds none.
  */
 export type CommandOutcome =
-  | { readonly status: "applied" }
+  | { readonly status: "applied"; readonly lateRefusal?: Promise<ExtendedRefusal | undefined> }
   | { readonly status: "not-run" }
   | { readonly status: "send-as-typed" }
   | { readonly status: "refused"; readonly refusal: Refusal };

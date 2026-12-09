@@ -49,6 +49,8 @@ export interface TranscriptFindInputs {
   readonly rows: readonly ProjectedTranscriptRow[];
   /** The system message behind each row of the unfurled window, whose line a match reads. */
   readonly systemMessageByRowId: ReadonlyMap<string, SystemMessageReading>;
+  /** The system messages whose summary is open, which a match reads too. */
+  readonly openedSummaryRowIds: ReadonlySet<string>;
 }
 
 /**
@@ -56,7 +58,7 @@ export interface TranscriptFindInputs {
  * recomputes as the log moves.
  */
 export function useTranscriptFind(inputs: TranscriptFindInputs): TranscriptFindState {
-  const { rows, systemMessageByRowId } = inputs;
+  const { rows, systemMessageByRowId, openedSummaryRowIds } = inputs;
   const [findMatchList] = useState(() => new FindMatchList());
   const [isOpen, setIsOpen] = useState(false);
   const [openRequestCount, setOpenRequestCount] = useState(0);
@@ -67,8 +69,9 @@ export function useTranscriptFind(inputs: TranscriptFindInputs): TranscriptFindS
 
   // Held around the selection, so a step either way lands on a match the result holds.
   const result = useMemo(
-    () => findMatchList.resultOf(rows, query, systemMessageByRowId, selectedMatch),
-    [findMatchList, rows, query, systemMessageByRowId, selectedMatch],
+    () =>
+      findMatchList.resultOf(rows, query, systemMessageByRowId, openedSummaryRowIds, selectedMatch),
+    [findMatchList, rows, query, systemMessageByRowId, openedSummaryRowIds, selectedMatch],
   );
 
   // Looked up, not remembered, so a recomputed result reports where the walk actually is.

@@ -30,6 +30,10 @@ export interface TranscriptFolds {
   readonly openedOutputRowIds: ReadonlySet<string>;
   /** Draw one call's output whole. */
   readonly openOutput: (rowId: string) => void;
+  /** The system messages whose summary was opened, by row id; every other one is closed. */
+  readonly openedSummaryRowIds: ReadonlySet<string>;
+  /** Open a system message's summary, or close an open one. */
+  readonly toggleSummary: (rowId: string) => void;
   /** The windows of the session's long runs. The same object for the session's lifetime. */
   readonly runCallWindows: RunCallWindows;
   /** How many times a reader moved a run's window: a new number repaints. */
@@ -54,7 +58,7 @@ export interface TranscriptFolds {
 
 /**
  * Hold one session's folds and long-run windows. `TranscriptFoldState` owns the folds and
- * `RunCallWindows` the windows; this hook publishes copies of the three fold sets, and a count of
+ * `RunCallWindows` the windows; this hook publishes copies of the four fold sets, and a count of
  * the window moves, so a press repaints. Both are held per bridge for the feed's mount, which is
  * one session's: the feed mounts again for another session.
  */
@@ -72,6 +76,11 @@ export function useTranscriptFolds(): TranscriptFolds {
     () => new Set<string>(),
   );
   const openedOutputRowIdsState = useSubjectScopedState<ReadonlySet<string>>(
+    bridge,
+    undefined,
+    () => new Set<string>(),
+  );
+  const openedSummaryRowIdsState = useSubjectScopedState<ReadonlySet<string>>(
     bridge,
     undefined,
     () => new Set<string>(),
@@ -132,6 +141,14 @@ export function useTranscriptFolds(): TranscriptFolds {
     },
     [foldState, publishOpenedOutputRowIds],
   );
+  const publishOpenedSummaryRowIds = openedSummaryRowIdsState.publish;
+  const toggleSummary = useCallback(
+    (rowId: string) => {
+      foldState.toggleSummary(rowId);
+      publishOpenedSummaryRowIds(new Set(foldState.openedSummaryRowIds));
+    },
+    [foldState, publishOpenedSummaryRowIds],
+  );
 
   const publishRunWindowMoveCount = runWindowMoveCountState.publish;
   const runWindowMoveCount = runWindowMoveCountState.value;
@@ -161,6 +178,7 @@ export function useTranscriptFolds(): TranscriptFolds {
   const foldedRunGroupKeys = foldedRunGroupKeysState.value;
   const foldedCallRowIds = foldedCallRowIdsState.value;
   const openedOutputRowIds = openedOutputRowIdsState.value;
+  const openedSummaryRowIds = openedSummaryRowIdsState.value;
   return useMemo(
     () => ({
       foldedRunGroupKeys,
@@ -172,6 +190,8 @@ export function useTranscriptFolds(): TranscriptFolds {
       toggleCall,
       openedOutputRowIds,
       openOutput,
+      openedSummaryRowIds,
+      toggleSummary,
       runCallWindows,
       runWindowMoveCount,
       openRunStretch,
@@ -188,6 +208,8 @@ export function useTranscriptFolds(): TranscriptFolds {
       toggleCall,
       openedOutputRowIds,
       openOutput,
+      openedSummaryRowIds,
+      toggleSummary,
       runCallWindows,
       runWindowMoveCount,
       openRunStretch,

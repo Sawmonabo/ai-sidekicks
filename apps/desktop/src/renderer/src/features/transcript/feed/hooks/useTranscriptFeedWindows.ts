@@ -177,12 +177,15 @@ export function useTranscriptFeedWindows(
   // is minted, so they arrive from the layout effect below. Until then every call reads zero
   // high and a window holds one call; the fold cuts it again once they land, which is before any
   // frame paints, and the first rows stay hidden until their faces settle besides.
-  // The calls a reader folded and the outputs they opened are read when the fold runs, so a press
-  // on a call re-folds nothing.
+  // The calls a reader folded and the outputs and summaries they opened are read when the fold
+  // runs, so a press on a call re-folds nothing.
   const [runWindowEstimates, setRunWindowEstimates] =
-    useState<Omit<RunWindowEstimates, "foldedCallRowIds" | "openedOutputRowIds">>();
+    useState<
+      Omit<RunWindowEstimates, "foldedCallRowIds" | "openedOutputRowIds" | "openedSummaryRowIds">
+    >();
   const committedFoldedCallRowIds = useLatestRef(folds.foldedCallRowIds);
   const committedOpenedOutputRowIds = useLatestRef(folds.openedOutputRowIds);
+  const committedOpenedSummaryRowIds = useLatestRef(folds.openedSummaryRowIds);
   const { runCallWindows, runWindowMoveCount } = folds;
   const runWindowInputs = useMemo<RunWindowInputs>(
     () => ({
@@ -194,6 +197,7 @@ export function useTranscriptFeedWindows(
               ...runWindowEstimates,
               foldedCallRowIds: committedFoldedCallRowIds.current,
               openedOutputRowIds: committedOpenedOutputRowIds.current,
+              openedSummaryRowIds: committedOpenedSummaryRowIds.current,
             }),
       moveCount: runWindowMoveCount,
     }),
@@ -202,6 +206,7 @@ export function useTranscriptFeedWindows(
       runWindowEstimates,
       committedFoldedCallRowIds,
       committedOpenedOutputRowIds,
+      committedOpenedSummaryRowIds,
       runWindowMoveCount,
     ],
   );
@@ -299,6 +304,7 @@ export function useTranscriptFeedWindows(
   const rowDrawing: RowDrawing = {
     foldedCallRowIds: folds.foldedCallRowIds,
     openedOutputRowIds: folds.openedOutputRowIds,
+    openedSummaryRowIds: folds.openedSummaryRowIds,
     isRevealing: reveal.isRevealing,
   };
   const [renderedRowDrawing] = useState(() => new RenderedRowDrawing(transcriptWindow, rowDrawing));
@@ -412,6 +418,7 @@ export function useTranscriptFeedWindows(
     foldedRunGroupKeys: folds.foldedRunGroupKeys,
     foldedCallRowIds: folds.foldedCallRowIds,
     openedOutputRowIds: folds.openedOutputRowIds,
+    openedSummaryRowIds: folds.openedSummaryRowIds,
   });
   const { estimatedRowHeightPx } = viewport;
   const screenHeightPx = stretchMeasure.screenHeightPx;

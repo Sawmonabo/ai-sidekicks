@@ -1,6 +1,7 @@
 // The system message vocabulary: which system messages the transcript draws, what each reads, and
 // how it is marked. A system message is one line, never a message row or block, with only the last
-// lines a dead provider process printed under it. Each binding carries its wire types verbatim.
+// lines a dead provider process printed under it, or the summary a compaction kept, which it
+// opens to. Each binding carries its wire types verbatim.
 // Classification is in `classifier.ts`, which takes this table as its closed input.
 
 import {
@@ -9,6 +10,7 @@ import {
   type AgentProviderBindingChangeFailedPayload,
 } from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
+import type { SessionContextCompactedPayload } from "@ai-sidekicks/contracts/event/usage";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProcessExit } from "@ai-sidekicks/contracts/run/control";
 import type { AgentRunFailedPayload } from "@ai-sidekicks/contracts/run/events";
@@ -62,6 +64,8 @@ export interface SystemMessageBinding {
   ) => string | undefined;
   /** The last lines a process printed, drawn verbatim under the label, on a kind that has them. */
   readonly lastLinesOf?: (row: ProjectedTranscriptRow) => string | undefined;
+  /** What the row opens to, in the provider's own words, on a kind that has it. */
+  readonly summaryOf?: (row: ProjectedTranscriptRow) => string | undefined;
   /** The wire event types that produce this system message, verbatim; none for a window's own. */
   readonly wireTypes: readonly SessionEventType[];
   /** Whether the system message is drawn as a caution: a failed switch and a turn a crash ended. */
@@ -88,6 +92,8 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
   compaction: {
     kind: "compaction",
     labelOf: () => "Context compacted",
+    // The row's payload is its event's, read as the type the service checked it as.
+    summaryOf: (row) => (row.payload as unknown as SessionContextCompactedPayload).summary,
     wireTypes: ["session.context.compacted"],
     isCaution: false,
   },

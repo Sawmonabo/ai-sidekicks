@@ -26,9 +26,13 @@ export interface TranscriptRowDispatchOptions {
   readonly foldedCallRowIds: ReadonlySet<string>;
   /** The calls whose output a person opened whole. */
   readonly openedOutputRowIds: ReadonlySet<string>;
+  /** The system messages whose summary a person opened. */
+  readonly openedSummaryRowIds: ReadonlySet<string>;
   readonly hueForAgent: (actorId: string) => AgentHueAssignment | undefined;
   /** Fold or open a run group, holding its header where it stands. */
   readonly toggleRunGroup: (runGroupKey: string) => void;
+  /** Open or close a system message's summary, holding its row where it stands. */
+  readonly toggleSummary: (rowId: string) => void;
   /** The windows of the session's long runs, which an edge line counts the calls beyond. */
   readonly runCallWindows: RunCallWindows;
   /** Open the next stretch of a long run beyond `edge`, holding the reading position. */
@@ -89,6 +93,10 @@ export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.
         systemMessage={systemMessage}
         agentHue={agentHue}
         isSuperseded={isSuperseded}
+        // Read from the session's folds, not the row, so an opened summary stays open when its
+        // row scrolls out of the drawn window and back.
+        isSummaryOpen={props.openedSummaryRowIds.has(projected.id)}
+        onToggleSummary={props.toggleSummary}
       />
     );
   }

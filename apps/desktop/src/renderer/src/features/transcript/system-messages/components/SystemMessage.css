@@ -1,5 +1,6 @@
 /* The system message (`SystemMessage`): one line marking a provider switch, compaction, rollback
- * or a turn a provider process's end cut, with the last lines that process printed under it.
+ * or a turn a provider process's end cut, with the last lines that process printed under it, or
+ * the summary a compaction kept once the line is pressed open.
  */
 
 .meridian-system-message {
@@ -15,12 +16,53 @@
   color: var(--meridian-red-text);
 }
 
+/* The label and the chevron before it are the button that opens and closes the summary. */
+.meridian-system-message__disclosure {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--meridian-space-1);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--meridian-text-muted);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
 /* The last lines a dead provider process printed, verbatim, in the mono face. */
 .meridian-system-message__last-lines {
   margin: 0;
   font-family: var(--meridian-font-mono);
   font-size: var(--meridian-text-xs);
   color: var(--meridian-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/*
+ * The summary in the provider's own words, in the text face with its line breaks kept. Cut at
+ * whole lines of its own type, at the share of the visible flow the component sets, or at the
+ * bounded list's height before the flow is measured, and scrolled inside itself past that, a
+ * scroll that reaches its end never carrying on into the conversation; content-box, so the
+ * padding is drawn around whole lines.
+ */
+.meridian-system-message__summary {
+  box-sizing: content-box;
+  max-block-size: round(
+    down,
+    var(--meridian-system-message-summary-height, var(--meridian-enumeration-max-height)),
+    1lh
+  );
+  margin-block-start: var(--meridian-space-1);
+  padding: var(--meridian-space-2);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-sm);
+  background: var(--meridian-surface-sunken);
+  color: var(--meridian-text);
+  font-size: var(--meridian-text-sm);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }

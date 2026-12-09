@@ -16,16 +16,23 @@
 /* inline: nothing changed; it sits beside the control. */
 .meridian-refusal--inline {
   display: inline-flex;
-  flex-wrap: wrap;
+  flex-wrap: var(--meridian-refusal-inline-flex-wrap, wrap);
   align-items: center;
   gap: var(--meridian-space-2);
   /* A refusal after prose needs the leading; a container zeroes it through this property. */
   margin-block-start: var(--meridian-refusal-inline-margin-block-start, var(--meridian-space-2));
   font-size: var(--meridian-text-sm);
+  /* A container that keeps the line to one row sets this, the wrap above and the message's four
+     below, so words longer than the row end in an ellipsis. */
+  max-inline-size: var(--meridian-refusal-inline-max-inline-size, none);
 }
 
 .meridian-refusal--inline .meridian-refusal__message {
+  min-inline-size: var(--meridian-refusal-inline-message-min-inline-size, auto);
+  overflow: var(--meridian-refusal-inline-message-overflow, visible);
   color: var(--meridian-text-muted);
+  text-overflow: var(--meridian-refusal-inline-message-text-overflow, clip);
+  white-space: var(--meridian-refusal-inline-message-white-space, normal);
 }
 
 /* strip: a page's failed write or read, the control as it was. No box and no mark, so the words
