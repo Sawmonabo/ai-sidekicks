@@ -228,7 +228,7 @@ impl ClaudeCodeProcess {
     /// alone inherits. Fails with `TelemetryBearer` as the telemetry token cannot be minted, with
     /// `SettingsFile` as the file cannot be written, and with `Spawn` carrying the record's error,
     /// the spawn's, the spawner's when its thread has ended, or `Unsupported` for a token on a
-    /// system with no such pipe.
+    /// system with no such pipe; a spawn whose working folder is gone fails `WorkingFolderGone`.
     #[expect(
         clippy::too_many_arguments,
         reason = "the spawn's handles, its launch and settings folder, and what its reader hands on"
@@ -304,9 +304,12 @@ impl ClaudeCodeProcess {
             .transpose()
             .map_err(ClaudeLaunchError::Spawn)?;
         let RecordedChild { mut child, record } =
-            spawn_recorded_child(spawner, child_records, command, secret)
-                .await
-                .map_err(ClaudeLaunchError::Spawn)?;
+            match spawn_recorded_child(spawner, child_records, command, secret).await {
+                Ok(spawned) => spawned,
+                Err(error) => {
+                    return Err(compose_spawn_failure(error, &launch.working_folder).await);
+                }
+            };
         let identity = ProviderProcessIdentity {
             process_id: child.id().ok_or_else(|| {
                 ClaudeLaunchError::Spawn(io::Error::other(
@@ -541,6 +544,20 @@ impl ClaudeProcessChannel for ClaudeCodeProcess {
 
     fn close(&self) -> BoxFuture<'_, ()> {
         self.stop(CLAUDE_REQUEST_DEADLINE, None).boxed()
+    }
+}
+
+// The failure of a spawn that failed with `error`: `WorkingFolderGone` where `working_folder` is
+// gone, since no start can succeed there and the system's error names no folder, and `Spawn`
+// otherwise.
+async fn compose_spawn_failure(error: io::Error, working_folder: &Path) -> ClaudeLaunchError {
+    if matches!(tokio::fs::try_exists(working_folder).await, Ok(false)) {
+        ClaudeLaunchError::WorkingFolderGone {
+            folder: working_folder.to_owned(),
+            source: error,
+        }
+    } else {
+        ClaudeLaunchError::Spawn(error)
     }
 }
 

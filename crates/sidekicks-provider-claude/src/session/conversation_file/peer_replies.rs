@@ -3,33 +3,36 @@
 //! transcript holds the message's record, and at the receiver's idle notice the answer of the turn
 //! the message started, nothing more for one that joined a turn under way, or not delivered where
 //! no record of it came. One watch per transcript follows its appends while a message is awaited
-//! in it, or waits for it to appear in its project folder, for that folder to appear in the config
-//! folder's `projects` folder, and for that to appear in the config folder; where none runs, the
-//! transcript is read once at the notice.
+//! in it, or waits for it to appear in any project folder of the config folder's `projects` folder,
+//! through the shared file watch over that folder and each project folder in it, rooted at the
+//! config folder where `projects` is yet to be made; where none runs, the transcript is read once
+//! at the notice.
 
 use std::collections::HashMap;
 use std::error::Error;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
-use sidekicks_platforms::{FileAppendWatch, FolderArrivalWatch};
+use sidekicks_platforms::FileAppendWatch;
 use sidekicks_provider::port::session_message_reading_publisher::{
     SessionMessageReading, SessionMessageReadingPublisher,
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
+use sidekicks_workspace::file_watch::{
+    FileWatch, FileWatchError, FileWatchNotice, WalkFilter, WatchedRoot,
+};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio::sync::{mpsc, oneshot};
 
 use self::fold::{AwaitedMessage, take_transcript_lines};
-use self::project_key::claude_project_key;
 use crate::live_sessions::ClaudeLiveSession;
 use crate::session::conversation_file::find_claude_conversation_file;
 use crate::session::conversation_file::lines::ConversationLines;
 
 mod fold;
-mod project_key;
 
 /// The size of each chunk a read of the transcript at a notice takes, so a long transcript is read
 /// in bounded pieces.
@@ -72,21 +75,18 @@ pub(crate) struct ClaudePeerReplyWait {
     notice_id: String,
 }
 
-// Where a watch starts: the transcript, or the project folder it is yet to appear in, inside the
-// config folder's `projects` folder, either of which may be yet to appear too.
+// Where a watch starts: the transcript, or the config folder's `projects` folder, in any project
+// folder of which the transcript is yet to appear, and which may be yet to be made too.
 enum TranscriptSource {
     File(PathBuf),
-    Folder {
-        projects: PathBuf,
-        folder: PathBuf,
-        file: PathBuf,
-    },
+    Folder(PathBuf),
 }
 
-// How a wait for a folder or the transcript to appear ended: it came, with the drain asked as a
+// How a wait for the transcript to appear ended: it came, at `path`, with the drain asked as a
 // look found it, or no message is awaited in the transcript any more.
 enum Arrival {
     Arrived {
+        path: PathBuf,
         drained: Option<oneshot::Sender<()>>,
     },
     Unawaited,
@@ -141,19 +141,10 @@ impl ClaudePeerReplies {
             if let Some(file) = find_claude_conversation_file(&config_folder, &session_id).await? {
                 (
                     tokio::fs::metadata(&file).await?.len(),
-                    Some(TranscriptSource::File(file)),
+                    TranscriptSource::File(file),
                 )
             } else {
-                let source = receiver.working_folder.as_deref().map(|working_folder| {
-                    let projects = config_folder.join("projects");
-                    let folder = projects.join(claude_project_key(working_folder));
-                    TranscriptSource::Folder {
-                        file: folder.join(format!("{session_id}.jsonl")),
-                        folder,
-                        projects,
-                    }
-                });
-                (0, source)
+                (0, TranscriptSource::Folder(config_folder.join("projects")))
             };
         let key = TranscriptKey {
             config_folder,
@@ -175,7 +166,6 @@ impl ClaudePeerReplies {
             .drains
             .as_ref()
             .is_none_or(mpsc::Sender::is_closed)
-            && let Some(source) = source
         {
             // The new watch reads every message's lines again from the lowest start, the bytes
             // before it never read.
@@ -372,9 +362,9 @@ async fn drain_watch(drains: Option<mpsc::Sender<oneshot::Sender<()>>>) -> bool 
     drains.send(drained).await.is_ok() && answer.await.is_ok()
 }
 
-// Follows one transcript from byte `start` while a message is awaited in it. A missing config
-// folder and a platform with no watch end it quietly, any other failure is logged; its messages
-// are then read once at their notices.
+// Follows one transcript from byte `start` while a message is awaited in it. A transcript or
+// config folder not there when its watch is set and a platform with no append watch end it
+// quietly, any other failure is logged; its messages are then read once at their notices.
 async fn watch_transcript(
     replies: Weak<ClaudePeerReplies>,
     key: TranscriptKey,
@@ -399,7 +389,7 @@ async fn watch_transcript(
 
 // Folds each chunk appended to the transcript from byte `start`, waiting for it to appear first
 // where it is not there yet, and at each drain asked folds everything appended so far before
-// answering. Ends once no message is awaited in it; fails as the folder or the file cannot be
+// answering. Ends once no message is awaited in it; fails as a folder or the file cannot be
 // watched or read.
 async fn follow_transcript(
     replies: &Weak<ClaudePeerReplies>,
@@ -410,19 +400,13 @@ async fn follow_transcript(
 ) -> io::Result<()> {
     let (file, mut pending) = match source {
         TranscriptSource::File(file) => (file, None),
-        TranscriptSource::Folder {
-            projects,
-            folder,
-            file,
-        } => match await_transcript(
-            [&key.config_folder, &projects, &folder, &file],
-            drain_requests,
-        )
-        .await?
-        {
-            Arrival::Arrived { drained } => (file, drained),
-            Arrival::Unawaited => return Ok(()),
-        },
+        TranscriptSource::Folder(projects) => {
+            let arrival = await_transcript(key, &projects, drain_requests).await?;
+            match arrival {
+                Arrival::Arrived { path, drained } => (path, drained),
+                Arrival::Unawaited => return Ok(()),
+            }
+        }
     };
     let mut watch = FileAppendWatch::watch_from(&file, start).await?;
     let mut lines = ConversationLines::new(&file, start);
@@ -457,63 +441,97 @@ async fn follow_transcript(
     }
 }
 
-// Waits for the transcript to appear, `path` naming the config folder, its `projects` folder, the
-// project folder and the transcript, each inside the one before: each missing entry is awaited in
-// its parent, the outermost first. Fails as a folder cannot be watched or listed.
+// Waits for the transcript to appear in any project folder of `projects`, the config folder's
+// `projects` folder, through one watch over that folder and each project folder in it, which
+// watches a project folder made meanwhile and looks in it at once; where `projects` is yet to be
+// made, the watch is rooted at the config folder and covers only `projects` inside it, so one made
+// in place is watched and looked in the same way. The transcript is looked for once the watch is
+// set, as it may have come since the last look, and at each drain asked, as a change the watch has
+// yet to tell would otherwise wait for the notice; a drain asked while it is still missing is
+// dropped unanswered, so the notice reads the transcript once itself. Fails as the root cannot be
+// watched or listed, a root not found failing with its resolve's kind, or the watch fails.
 async fn await_transcript(
-    path: [&Path; 4],
+    key: &TranscriptKey,
+    projects: &Path,
     drain_requests: &mut mpsc::Receiver<oneshot::Sender<()>>,
 ) -> io::Result<Arrival> {
-    let mut drained = None;
-    for [watched, wanted] in path.array_windows() {
-        if tokio::fs::try_exists(wanted).await? {
-            continue;
-        }
-        match await_arrival(watched, wanted, drained.take(), drain_requests).await? {
-            Arrival::Arrived {
-                drained: arrival_drained,
-            } => drained = arrival_drained,
-            Arrival::Unawaited => return Ok(Arrival::Unawaited),
-        }
+    let file_name = format!("{}.jsonl", key.session_id);
+    let (root, projects_name) = if tokio::fs::try_exists(projects).await? {
+        (projects, None)
+    } else {
+        (key.config_folder.as_path(), projects.file_name())
+    };
+    let root = WatchedRoot {
+        path: root.to_path_buf(),
+        filter: transcript_filter(projects_name.map(OsStr::to_os_string), file_name.clone()),
+    };
+    let (mut watch, _) = <FileWatch>::start(vec![root]).await.map_err(|error| {
+        let kind = if let FileWatchError::RootUnresolved { source, .. } = &error {
+            source.kind()
+        } else {
+            io::ErrorKind::Other
+        };
+        io::Error::new(kind, error)
+    })?;
+    if let Some(path) = find_claude_conversation_file(&key.config_folder, &key.session_id).await? {
+        return Ok(Arrival::Arrived {
+            path,
+            drained: None,
+        });
     }
-    Ok(Arrival::Arrived { drained })
-}
-
-// Waits for `wanted` to appear in the folder `watched`, `drained` handed on where it is already
-// there. It is looked for once the watch is set, as it may have come since the last look, and at
-// each drain asked, since on Linux an entry created in place rather than renamed in wakes no folder
-// watch. A drain asked while it is still missing is dropped unanswered, so the notice searches
-// every project folder for the transcript, as it may sit in another. Fails as the folder cannot be
-// watched or listed.
-async fn await_arrival(
-    watched: &Path,
-    wanted: &Path,
-    drained: Option<oneshot::Sender<()>>,
-    drain_requests: &mut mpsc::Receiver<oneshot::Sender<()>>,
-) -> io::Result<Arrival> {
-    let mut arrivals = FolderArrivalWatch::watch(watched).await?;
-    if tokio::fs::try_exists(wanted).await? {
-        return Ok(Arrival::Arrived { drained });
-    }
-    drop(drained);
     loop {
         tokio::select! {
             request = drain_requests.recv() => {
                 let Some(drained) = request else {
                     return Ok(Arrival::Unawaited);
                 };
-                if tokio::fs::try_exists(wanted).await? {
-                    return Ok(Arrival::Arrived { drained: Some(drained) });
+                if let Some(path) =
+                    find_claude_conversation_file(&key.config_folder, &key.session_id).await?
+                {
+                    return Ok(Arrival::Arrived { path, drained: Some(drained) });
                 }
                 drop(drained);
             }
-            arrived = arrivals.next_arrivals() => {
-                if arrived?.iter().any(|arrival| arrival == wanted) {
-                    return Ok(Arrival::Arrived { drained: None });
+            notice = watch.next_notice() => match notice {
+                // The watch names the transcript by its real path; the search names it as the
+                // notice's read does.
+                Some(FileWatchNotice::Changed(paths)) => {
+                    if paths.iter().any(|path| path.file_name() == Some(OsStr::new(&file_name)))
+                        && let Some(path) =
+                            find_claude_conversation_file(&key.config_folder, &key.session_id)
+                                .await?
+                    {
+                        return Ok(Arrival::Arrived { path, drained: None });
+                    }
                 }
-            }
+                // The watch logged each folder the system's ceiling left unwatched, which each
+                // drain's search still looks in.
+                Some(FileWatchNotice::Incomplete) => {}
+                Some(FileWatchNotice::Failed(error)) => return Err(io::Error::other(error)),
+                None => return Err(io::Error::other("the project folders' watch ended")),
+            },
         }
     }
+}
+
+// What the transcript's watch covers, each path read from its root: every project folder, and
+// inside one only the transcript `file_name`, so a session's own folder beside its transcript takes
+// no watch. Where the root is the config folder, `projects_name` names its `projects` folder, the
+// one entry of the root covered.
+fn transcript_filter(projects_name: Option<OsString>, file_name: String) -> WalkFilter {
+    WalkFilter::new(move |relative_path: &Path| {
+        let mut components = relative_path.components();
+        if let Some(projects_name) = &projects_name
+            && components
+                .next()
+                .is_some_and(|first| first.as_os_str() != projects_name.as_os_str())
+        {
+            return false;
+        }
+        let in_projects = components.as_path();
+        let depth = in_projects.components().count();
+        depth < 2 || (depth == 2 && in_projects.file_name() == Some(OsStr::new(&file_name)))
+    })
 }
 
 // Folds the lines `chunk` completes into each message awaited in the transcript and publishes the

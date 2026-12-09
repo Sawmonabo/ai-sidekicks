@@ -2,6 +2,7 @@
 //! no hooks and no conversation kept, for the sign-in probe, the model catalog and the build's
 //! version, an account's MCP servers and the MCP server probe, each in the daemon's own empty
 //! folder unless a read needs another. Each is closed once its reads are done, as a session closes.
+//! A stopped conversation's rename starts the same short process, resuming that conversation.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,16 +34,30 @@ use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 use crate::spawn::settings::ClaudeSpawnSettings;
 use crate::spawn::system_prompt::claude_appended_system_prompt_arguments;
 
-/// The command line of a process that keeps nothing.
-pub(crate) const CLAUDE_CONTROL_ONLY_ARGUMENTS: [&str; 7] = [
+/// The command line every short process starts with: stream-json both ways, each frame written.
+pub(crate) const CLAUDE_SHORT_PROCESS_ARGUMENTS: [&str; 6] = [
     "-p",
     "--input-format",
     "stream-json",
     "--output-format",
     "stream-json",
     "--verbose",
-    "--no-session-persistence",
 ];
+
+/// The command line of a process that keeps nothing.
+pub(crate) const CLAUDE_CONTROL_ONLY_ARGUMENTS: [&str; 7] = {
+    let [print, input, input_format, output, output_format, verbose] =
+        CLAUDE_SHORT_PROCESS_ARGUMENTS;
+    [
+        print,
+        input,
+        input_format,
+        output,
+        output_format,
+        verbose,
+        "--no-session-persistence",
+    ]
+};
 
 // The source an `initialize` reply names for a sign-in it does not have.
 const CLAUDE_NO_SIGN_IN_SOURCE: &str = "none";
@@ -184,24 +199,54 @@ impl ClaudeShortProcess {
         token: Option<SecretString>,
         are_hooks_off: bool,
     ) -> Result<Self, ClaudeLaunchError> {
+        let launch = ClaudeProcessLaunch {
+            start: executable.start.clone(),
+            arguments,
+            settings: ClaudeSpawnSettings::short_process(are_hooks_off),
+            environment: executable.environment.clone(),
+            working_folder,
+            provider_session_id: mint_uuid_v7().to_string(),
+            account: ClaudeProcessAccount::new(provider_account_id),
+            token,
+            telemetry_target: None,
+        };
+        Self::launch(launcher, launch).await
+    }
+
+    /// Starts `executable` with `arguments` in `working_folder`, resuming the conversation
+    /// `provider_session_id`, which names the process in its diagnostics, with a short process's
+    /// settings and every hook of the person's off. It reads no account's sealed token, since
+    /// Claude Code answers a resumed conversation's requests without a sign-in. Fails as the
+    /// launcher's start does.
+    pub(crate) async fn resume(
+        launcher: &ClaudeProcessLauncher,
+        executable: &ResolvedProviderExecutable,
+        mut arguments: Vec<String>,
+        working_folder: PathBuf,
+        provider_session_id: String,
+    ) -> Result<Self, ClaudeLaunchError> {
+        arguments.extend(["--resume".to_owned(), provider_session_id.clone()]);
+        let launch = ClaudeProcessLaunch {
+            start: executable.start.clone(),
+            arguments,
+            settings: ClaudeSpawnSettings::short_process(true),
+            environment: executable.environment.clone(),
+            working_folder,
+            provider_session_id,
+            account: ClaudeProcessAccount::new(None),
+            token: None,
+            telemetry_target: None,
+        };
+        Self::launch(launcher, launch).await
+    }
+
+    // Starts `launch`, its stream's frames kept for the reads that wait on them.
+    async fn launch(
+        launcher: &ClaudeProcessLauncher,
+        launch: ClaudeProcessLaunch,
+    ) -> Result<Self, ClaudeLaunchError> {
         let (listener, arrivals) = ForwardedArrivals::open();
-        let process = launcher
-            .start(
-                ClaudeProcessLaunch {
-                    start: executable.start.clone(),
-                    arguments,
-                    settings: ClaudeSpawnSettings::short_process(are_hooks_off),
-                    environment: executable.environment.clone(),
-                    working_folder,
-                    provider_session_id: mint_uuid_v7().to_string(),
-                    account: ClaudeProcessAccount::new(provider_account_id),
-                    token,
-                    telemetry_target: None,
-                },
-                listener,
-                None,
-            )
-            .await?;
+        let process = launcher.start(launch, listener, None).await?;
         Ok(Self {
             process,
             arrivals: Mutex::new(arrivals),

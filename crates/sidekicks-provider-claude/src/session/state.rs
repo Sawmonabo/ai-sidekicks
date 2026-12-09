@@ -250,6 +250,12 @@ pub(crate) enum ClaudeSessionSlot {
         /// turn Claude Code starts on the predecessor takes that turn again.
         is_predecessor_released: bool,
     },
+    /// Work on the conversation at rest, such as a rename, holds the slot: no process runs, and
+    /// none comes up on the conversation until the hold drops.
+    Resting {
+        /// The hold.
+        settled: ClaudeSlotSettled,
+    },
     /// A process is up; the only state a run starts in.
     Live {
         /// The session.
@@ -335,9 +341,10 @@ impl ClaudeSessionSlot {
             Self::Establishing {
                 predecessor: None, ..
             } => None,
-            slot @ (Self::Live { .. } | Self::Closing { .. } | Self::Quarantined { .. }) => {
-                Some(slot)
-            }
+            slot @ (Self::Resting { .. }
+            | Self::Live { .. }
+            | Self::Closing { .. }
+            | Self::Quarantined { .. }) => Some(slot),
         }
     }
 }

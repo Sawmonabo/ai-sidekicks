@@ -3,52 +3,32 @@
 //! the source conversation, so the one file the SDK writes there is the fork, which is copied
 //! beside its source once the fork answers and is otherwise removed with that folder.
 
-use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use sidekicks_platforms::{PathRules, Spawner};
-use sidekicks_provider::program_run::{ProgramRunRequest, run_program_to_end};
-use sidekicks_provider::spawn_environment::remove_environment_prefixes;
-use sidekicks_std::child_run::ChildRunError;
+use sidekicks_platforms::Spawner;
 use sidekicks_std::file::clone_or_copy::clone_or_copy;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
-use super::{AgentSdkModule, SDK_FILE_NAME};
+use super::AgentSdkModule;
+use super::call::{
+    AGENT_SDK_CALL_DEADLINE, AgentSdkCall, AgentSdkRunError, agent_sdk_script, run_agent_sdk_call,
+};
 
-// Takes every input from its arguments, so none is ever read as code; sets the config folder
-// before the SDK loads, and imports the SDK by file URL, since an absolute Windows path is no
-// module specifier. A refusal exits 1 with its message alone on standard error.
-const FORK_SCRIPT: &str = concat!(
-    "try { const [sdk, configFolder, sessionId, upToMessageId, title] = process.argv.slice(1); ",
-    "process.env.CLAUDE_CONFIG_DIR = configFolder; ",
-    r#"const { pathToFileURL } = await import("node:url"); "#,
-    "const { forkSession } = await import(pathToFileURL(sdk).href); ",
-    "const forked = await forkSession(sessionId, { upToMessageId, title }); ",
-    "process.stdout.write(JSON.stringify({ sessionId: forked.sessionId })); ",
-    "} catch (error) { process.stderr.write(String(error?.message ?? error)); process.exit(1); }",
+// Forks the conversation its inputs name up to their entry, under their title, and prints the
+// fork's id.
+const FORK_SCRIPT: &str = agent_sdk_script!(
+    "const [sessionId, upToMessageId, title] = inputs; \
+     const forked = await sdk.forkSession(sessionId, { upToMessageId, title }); \
+     process.stdout.write(JSON.stringify({ sessionId: forked.sessionId }));"
 );
-
-// A small conversation's fork answers in well under a second, and a hung bun is still ended.
-const FORK_DEADLINE_FLOOR: Duration = Duration::from_secs(60);
 
 // The SDK reads the whole conversation file; this allows several times its read rate on a busy
 // machine, so no healthy fork of a large conversation is cut.
 const FORK_DEADLINE_PER_MIB: Duration = Duration::from_millis(500);
-
-// The answer is one short line, a refusal one message.
-const FORK_OUTPUT_BOUND: usize = 64 * 1024;
-
-// The fork needs no bun or Node setting of the person's, and such settings run code, connect out
-// to a debugger or write a cache.
-const WITHHELD_PREFIXES: &[&str] = &["BUN_", "NODE_"];
-
-// Turned off, so importing the SDK's file writes no transpiler cache in the home.
-const TRANSPILER_CACHE_VARIABLE: &str = "BUN_RUNTIME_TRANSPILER_CACHE_PATH";
-const TRANSPILER_CACHE_OFF: &str = "0";
 
 // The extension of a conversation's file, which the fork's file shares.
 const CONVERSATION_FILE_EXTENSION: &str = "jsonl";
@@ -92,16 +72,9 @@ pub(crate) enum ClaudeForkError {
     /// The fork's file could not be copied beside its source; nothing is left there.
     #[error("the fork's conversation file could not be put beside its source")]
     Publishing(#[source] io::Error),
-    /// bun could not be started, its output could not be read or passed its bound, or it did not
-    /// exit within the fork's deadline.
-    #[error("the Agent SDK's fork did not run to its end")]
-    Run(#[source] ChildRunError),
-    /// bun exited with a failure; `message` is its standard error, the SDK's refusal.
-    #[error("the Agent SDK refused the fork: {message}")]
-    Refused {
-        /// What bun wrote on standard error, read as UTF-8 with replacement.
-        message: String,
-    },
+    /// bun did not run the fork to its end within its deadline, or the SDK refused the fork.
+    #[error("the Agent SDK's fork answered nothing")]
+    Run(#[source] AgentSdkRunError),
     /// bun exited 0 without answering a conversation id in the form the SDK names a fork's file.
     #[error("the Agent SDK's fork answered no conversation id")]
     UnreadableAnswer,
@@ -130,6 +103,13 @@ struct WorkFolderRemoval {
 /// its own waits for both. That folder is removed once the fork's processes have ended, whatever
 /// the fork answered and also when the caller drops the fork's future, so a fork that fails leaves
 /// no file, and no file of the project folder is touched but the new one.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the undo's fork before Claude Code's last compaction runs it"
+    )
+)]
 pub(crate) async fn fork_claude_conversation(
     spawner: &Spawner,
     bun: &Path,
@@ -242,7 +222,6 @@ async fn fork_in_work_folder(
     request: ClaudeForkRequest,
     tree_ends: &TaskTracker,
 ) -> Result<String, ClaudeForkError> {
-    let deadline = fork_deadline(request.source_bytes);
     let fork_project = request
         .work_folder
         .join(PROJECTS_FOLDER_NAME)
@@ -255,17 +234,10 @@ async fn fork_in_work_folder(
     )
     .await
     .map_err(ClaudeForkError::Staging)?;
-    let forked = run_fork(
-        spawner,
-        fork_run_request(bun, module, request),
-        deadline,
-        tree_ends,
-    )
-    .await;
-    // A failed run's processes are ended on a task of their own; none writes once it is done.
-    tree_ends.close();
-    tree_ends.wait().await;
-    let fork_id = forked?;
+    let answer = run_agent_sdk_call(spawner, bun, module, fork_call(request), tree_ends)
+        .await
+        .map_err(ClaudeForkError::Run)?;
+    let fork_id = read_fork_answer(&answer).ok_or(ClaudeForkError::UnreadableAnswer)?;
     let file_name = conversation_file_name(&fork_id);
     let (forked_file, placed_file) = (
         fork_project.join(&file_name),
@@ -312,63 +284,27 @@ fn conversation_file_name(conversation_id: &str) -> String {
     format!("{conversation_id}.{CONVERSATION_FILE_EXTENSION}")
 }
 
-// The fork run to its end and its answer read.
-async fn run_fork(
-    spawner: &Spawner,
-    run: ProgramRunRequest,
-    deadline: Duration,
-    tree_ends: &TaskTracker,
-) -> Result<String, ClaudeForkError> {
-    let output = run_program_to_end(spawner, run, deadline, FORK_OUTPUT_BOUND, Some(tree_ends))
-        .await
-        .map_err(ClaudeForkError::Run)?;
-    if !output.status.success() {
-        return Err(ClaudeForkError::Refused {
-            message: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
-    }
-    read_fork_answer(&output.stdout).ok_or(ClaudeForkError::UnreadableAnswer)
-}
-
-// bun with every input an argument after `--`, the work folder as Claude Code's config folder, run
-// in the SDK's own folder, which holds no `bunfig.toml` or `.env`, with every bun and Node setting
-// withheld and the transpiler cache off.
-fn fork_run_request(
-    bun: &Path,
-    module: &AgentSdkModule,
-    request: ClaudeForkRequest,
-) -> ProgramRunRequest {
-    let mut environment = request.environment;
-    remove_environment_prefixes(&mut environment, WITHHELD_PREFIXES, PathRules::NATIVE);
-    environment.push((
-        TRANSPILER_CACHE_VARIABLE.to_owned(),
-        TRANSPILER_CACHE_OFF.to_owned(),
-    ));
-    // The two inputs bun may drop a `--` in place of are paths the daemon makes.
-    let arguments: Vec<OsString> = vec![
-        "--no-env-file".into(),
-        "--no-install".into(),
-        "-e".into(),
-        FORK_SCRIPT.into(),
-        "--".into(),
-        module.folder.join(SDK_FILE_NAME).into_os_string(),
-        request.work_folder.into_os_string(),
-        request.source_conversation_id.into(),
-        request.entry_id.into(),
-        request.title.into(),
-    ];
-    ProgramRunRequest {
-        program: bun.to_path_buf(),
-        arguments,
-        environment,
-        working_folder: Some(module.folder.clone()),
+// The fork's call: the work folder as Claude Code's config folder, and the source conversation,
+// the last entry kept and the title as its inputs.
+fn fork_call(request: ClaudeForkRequest) -> AgentSdkCall {
+    AgentSdkCall {
+        script: FORK_SCRIPT,
+        config_folder: request.work_folder,
+        inputs: vec![
+            request.source_conversation_id.into(),
+            request.entry_id.into(),
+            request.title.into(),
+        ],
+        environment: request.environment,
+        deadline: fork_deadline(request.source_bytes),
     }
 }
 
-// The floor and the allowance for each MiB of the source file, a part MiB counted whole.
+// A call's own deadline and the allowance for each MiB of the source file, a part MiB counted
+// whole.
 fn fork_deadline(source_bytes: u64) -> Duration {
     let mebibytes = u32::try_from(source_bytes.div_ceil(1024 * 1024)).unwrap_or(u32::MAX);
-    FORK_DEADLINE_FLOOR.saturating_add(FORK_DEADLINE_PER_MIB.saturating_mul(mebibytes))
+    AGENT_SDK_CALL_DEADLINE.saturating_add(FORK_DEADLINE_PER_MIB.saturating_mul(mebibytes))
 }
 
 // The fork's id when the script printed one in the hyphenated lowercase form `randomUUID` gives,
@@ -389,9 +325,10 @@ mod tests {
     use sidekicks_platforms::{Spawner, StandInAnswer, StandInProgram, write_stand_in_program};
 
     use super::{
-        AgentSdkModule, ClaudeForkError, ClaudeForkRequest, FORK_SCRIPT, fork_claude_conversation,
-        fork_run_request,
+        AgentSdkModule, AgentSdkRunError, ClaudeForkError, ClaudeForkRequest, FORK_SCRIPT,
+        fork_call, fork_claude_conversation,
     };
+    use crate::agent_sdk::call::agent_sdk_run_request;
 
     const SOURCE_ID: &str = "5b0c5a0e-6f2a-4d47-9a8e-0f6c2d1e3b4a";
     const FORK_ID: &str = "084ec445-d4d4-48cc-a100-566217f0a468";
@@ -431,7 +368,7 @@ mod tests {
             source_bytes: 0,
         };
 
-        let run = fork_run_request(Path::new("/opt/bun/bun"), &module, request);
+        let run = agent_sdk_run_request(Path::new("/opt/bun/bun"), &module, fork_call(request));
 
         assert_eq!(run.program, Path::new("/opt/bun/bun"));
         let expected: Vec<OsString> = vec![
@@ -567,7 +504,7 @@ mod tests {
                 );
                 expected_files.insert(placed);
             }
-            (ForkOutcome::Refused, Err(ClaudeForkError::Refused { .. }))
+            (ForkOutcome::Refused, Err(ClaudeForkError::Run(AgentSdkRunError::Refused { .. })))
             | (ForkOutcome::UnreadableAnswer, Err(ClaudeForkError::UnreadableAnswer)) => {}
             _ => panic!("expected {expected:?}, got {forked:?}"),
         }

@@ -28,6 +28,7 @@ use tokio_util::task::TaskTracker;
 use crate::DESCRIPTOR;
 use crate::account::ClaudeAccountLegs;
 use crate::account::credentials::ClaudeSignInReader;
+use crate::agent_sdk::call::ClaudeAgentSdkCalls;
 use crate::delivery::commands::{ClaudeCommandChannels, ClaudeCommandPrograms};
 use crate::delivery::dialogs::ClaudeProviderDialogs;
 use crate::delivery::requests::answers::ClaudeAnswerRules;
@@ -116,6 +117,9 @@ pub(crate) struct ClaudeDriver {
     /// Each session process's telemetry export, read for price, and the live pricing every
     /// request is priced through.
     pub(crate) exports: Arc<ClaudeExports>,
+    /// The Agent SDK's calls, on the SDK fetched for the installed version the driver's reads
+    /// report.
+    pub(crate) agent_sdk: Arc<ClaudeAgentSdkCalls>,
     // The windows and notes of every session's commands, which the command channels pair each
     // line with and every compose of the session pieces shares.
     command_windows: Arc<ClaudeCommandWindows>,
@@ -160,13 +164,16 @@ pub(crate) fn compose_claude_launcher(services: &DriverServices) -> Arc<ClaudePr
 
 impl ClaudeDriver {
     /// The driver over the shared services, starting every process from the installed build the
-    /// command names. Stores handles and does no I/O.
+    /// command names, whose reported versions the Agent SDK is fetched for. Stores handles and
+    /// does no I/O.
     pub(crate) fn new(services: &DriverServices) -> Self {
         let launcher = compose_claude_launcher(services);
+        let agent_sdk = Arc::new(ClaudeAgentSdkCalls::new(services));
         let starts = Arc::new(ClaudeInstalledBuild::new(
             Arc::clone(&launcher),
             Arc::clone(&services.command_search),
             services.home_folder.clone(),
+            Arc::clone(&agent_sdk),
         ));
         Self::with_sign_in(
             services,
@@ -174,6 +181,7 @@ impl ClaudeDriver {
             launcher,
             ClaudeSignInReader::new(sign_in_move(), &services.spawner, &services.keychain_turn),
             check_claude_command_sandbox,
+            agent_sdk,
         )
     }
 
@@ -204,18 +212,20 @@ impl ClaudeDriver {
             compose_claude_launcher(services),
             ClaudeSignInReader::new(keychain, &services.spawner, &services.keychain_turn),
             command_sandbox_check,
+            Arc::new(ClaudeAgentSdkCalls::new(services)),
         )
     }
 
     // The driver over the shared services, starting every process through `starts`, reading each
-    // account's claude.ai sign-in through `sign_in` and checking the command sandbox with
-    // `command_sandbox_check`.
+    // account's claude.ai sign-in through `sign_in`, checking the command sandbox with
+    // `command_sandbox_check` and calling the Agent SDK through `agent_sdk`.
     fn with_sign_in(
         services: &DriverServices,
         starts: Arc<dyn ClaudeProcessStarts>,
         launcher: Arc<ClaudeProcessLauncher>,
         sign_in: ClaudeSignInReader,
         command_sandbox_check: ClaudeCommandSandboxCheck,
+        agent_sdk: Arc<ClaudeAgentSdkCalls>,
     ) -> Self {
         let usage_probe_models: Arc<ClaudeUsageProbeModels> = Arc::default();
         let link_folder = program_link_folder(&services.data_folder);
@@ -289,6 +299,7 @@ impl ClaudeDriver {
                     &services.ports,
                 )),
             )),
+            agent_sdk,
             command_windows,
             parts: OnceLock::new(),
         }

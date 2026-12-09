@@ -80,7 +80,7 @@ impl PathRules {
 
     /// Whether `path` is a drive alone (`C:`) naming the drive `base` starts with, compared without
     /// case; never on macOS and Linux, which have no drives.
-    pub fn is_drive_of(self, path: &str, base: &str) -> bool {
+    pub(crate) fn is_drive_of(self, path: &str, base: &str) -> bool {
         match self {
             Self::Posix => false,
             Self::Windows => windows::is_drive_of(path, base),

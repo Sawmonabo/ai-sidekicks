@@ -242,7 +242,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     }),
     // Large pastes, shell snapshots, feedback bundles and drafts, and `/insights` reports: Claude
     // Code's own age-swept folders that hold no session's files. `debug/` is not among them: it
-    // holds one log per session, which `delete_claude_conversations` deletes with its session.
+    // holds one log per session, which `delete_claude_side_files` deletes with its session.
     account_home_diagnostic_folders: &[
         &["paste-cache"],
         &["shell-snapshots"],

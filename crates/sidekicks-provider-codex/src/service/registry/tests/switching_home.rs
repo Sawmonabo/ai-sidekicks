@@ -78,6 +78,7 @@ async fn a_purge_deletes_an_unpinned_conversation_from_the_switching_home_alone(
             provider_account_id: test_provider_account_id(),
             runtime_metadata,
         }],
+        plan_file_paths: Vec::new(),
     };
 
     let purged = purge_codex_conversations(

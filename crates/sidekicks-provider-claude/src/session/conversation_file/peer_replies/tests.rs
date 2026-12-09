@@ -1,10 +1,7 @@
-//! A terminal session's replies read from its transcript: each awaited message delivered as its
-//! record lands, and at its idle notice answered by the turn it started, given nothing more where
-//! it joined a turn under way, or not delivered where it left no record; a transcript yet to be
-//! written is followed from its project folder, a project folder yet to be made from the
-//! `projects` folder, a `projects` folder yet to be made from the config folder, and the transcript
-//! read once at the notice where no config folder is.
-//! Each case follows a transcript through the system's watches, so it runs only where they are.
+//! A terminal session's replies read from a transcript its watch follows as it is written: each
+//! awaited message delivered as its record lands, and at its idle notice answered by the turn it
+//! started, given nothing more where it joined a turn under way, or not delivered where it left no
+//! record. The case runs only where the system's watches report arrivals and appends.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};

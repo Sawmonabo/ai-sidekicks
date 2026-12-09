@@ -1,14 +1,7 @@
 //! The Agent SDK's one file, fetched for a Claude Code version from the npm registry on a task of
-//! its own and checked by the registry's SHA-512 before it is unpacked, and the fork of a Claude
-//! Code conversation its `forkSession` makes under bun.
-
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the undo's fork before Claude Code's last compaction runs it"
-    )
-)]
+//! its own and checked by the registry's SHA-512 before it is unpacked, and the calls the driver
+//! makes of it under bun: the fork of a Claude Code conversation its `forkSession` makes, and the
+//! delete its `deleteSession` makes.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -39,9 +32,11 @@ use sidekicks_std::outbound_http::download::{
 };
 use sidekicks_std::outbound_http::{CappedBodyError, outbound_client_builder, read_capped_body};
 use sidekicks_std::retry::waits::retry_wait;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, OnceCell, watch};
 use tokio_util::task::AbortOnDropHandle;
 
+pub(crate) mod call;
+pub(crate) mod delete;
 mod fork;
 
 // The registry's full record of the SDK's releases, the one form that names each release's
@@ -72,17 +67,13 @@ const SHA512_MEMBER_PREFIX: &str = "sha512-";
 // What an unpacking failure says it was doing.
 const UNPACKING: &str = "unpacking the Agent SDK's file";
 
-/// The Agent SDK's files a driver fetches through, or why their client could not be built, which
-/// the fork that needs the file answers with.
-pub(crate) type ClaudeAgentSdkClient = Result<Arc<ClaudeAgentSdk>, Arc<reqwest::Error>>;
-
 /// The Agent SDK's file for each Claude Code version asked since the daemon started, fetched on a
 /// task of its own per version and kept in `tools/claude-agent-sdk/<version>/`.
 pub(crate) struct ClaudeAgentSdk {
     /// `tools/claude-agent-sdk/`, which holds one folder per Claude Code version.
     sdk_folder: PathBuf,
-    /// The client the record and the tarballs are read through.
-    client: Client,
+    /// The client the record and the tarballs are read through, built on the first download.
+    client: Arc<OnceCell<Client>>,
     /// The registry's record of the SDK's releases.
     record_url: Url,
     /// Each version asked since the daemon started, with its last fetch; the sweep holds it from
@@ -96,22 +87,24 @@ struct AgentSdkFetch {
     task: AbortOnDropHandle<()>,
 }
 
-// Where one fetch stands.
+// Where one fetch stands: a try in flight, the file, a refusal, or a passing failure whose next try
+// waits on the retry schedule.
 enum AgentSdkFetchState {
     Fetching,
     Fetched(AgentSdkModule),
     Failed(Arc<AgentSdkFetchError>),
+    Retrying(Arc<AgentSdkFetchError>),
 }
 
-// What a fetch asked for finds of a refused fetch: kept for a session start's fetch, which only
-// readies the file, or fetched again for the undo, which needs it.
+// What a fetch asked for finds of a refused fetch: kept for the fetch a version's read starts,
+// which only readies the file, or fetched again for a call, which needs it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettledRefusal {
     Kept,
     FetchedAgain,
 }
 
-/// The version folder holding `sdk.mjs`; the fork runs bun in this folder and imports `sdk.mjs`
+/// The version folder holding `sdk.mjs`; a call runs bun in this folder and imports `sdk.mjs`
 /// from it by path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentSdkModule {
@@ -119,9 +112,20 @@ pub(crate) struct AgentSdkModule {
     folder: PathBuf,
 }
 
+#[cfg(test)]
+impl AgentSdkModule {
+    /// The module at `folder`, as a test's stand-in bun runs in it.
+    pub(crate) fn at(folder: PathBuf) -> Self {
+        Self { folder }
+    }
+}
+
 /// Why a fetch of the Agent SDK's file failed.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum AgentSdkFetchError {
+    /// The client the record and the tarballs are read through could not be built.
+    #[error("the Agent SDK's client could not be built")]
+    Client(#[source] reqwest::Error),
     /// The registry's record could not be requested, or it answered something other than success.
     #[error("the Agent SDK's registry record could not be fetched")]
     Record(#[source] CheckedDownloadError),
@@ -180,7 +184,7 @@ pub(crate) enum AgentSdkFetchError {
 
 // What one version's fetch task holds: no table, so its tasks keep none alive.
 struct AgentSdkAttempt {
-    client: Client,
+    client: Arc<OnceCell<Client>>,
     record_url: Url,
     sdk_folder: PathBuf,
     claude_code_version: Version,
@@ -214,42 +218,30 @@ struct ReleaseDist {
 }
 
 impl ClaudeAgentSdk {
-    /// The SDK's files under `tools_folder`, fetched from the npm registry over `https` alone, or
-    /// the failure to build their client.
-    #[expect(
-        dead_code,
-        reason = "the undo's fork before Claude Code's last compaction runs it"
-    )]
-    pub(crate) fn for_registry(tools_folder: &Path) -> ClaudeAgentSdkClient {
-        let client = outbound_client_builder(IDLE_CONNECTIONS_PER_HOST)
-            .https_only(true)
-            .redirect(Policy::none())
-            .read_timeout(READ_TIMEOUT)
-            .build()
-            .map_err(Arc::new)?;
+    /// The SDK's files under `tools_folder`, fetched from the npm registry over `https` alone
+    /// through a client built on the first download.
+    pub(crate) fn for_registry(tools_folder: &Path) -> Self {
         let record_url =
             Url::parse(AGENT_SDK_RECORD_URL).expect("the registry's record address parses");
-        Ok(Arc::new(Self::new(tools_folder, client, record_url)))
+        Self::new(tools_folder, None, record_url)
     }
 
-    /// The SDK's files under `tools_folder`, the record read through `client` from `record_url`
-    /// and each tarball from the same origin; nothing is fetched until a version is asked.
-    pub(crate) fn new(tools_folder: &Path, client: Client, record_url: Url) -> Self {
+    /// The SDK's files under `tools_folder`, the record read from `record_url` and each tarball
+    /// from the same origin, through `client`, else the registry's client built on the first
+    /// download; nothing is fetched until a version is asked.
+    pub(crate) fn new(tools_folder: &Path, client: Option<Client>, record_url: Url) -> Self {
         Self {
             sdk_folder: tools_folder.join(AGENT_SDK_FOLDER_NAME),
-            client,
+            client: Arc::new(OnceCell::new_with(client)),
             record_url,
             fetches: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Starts the fetch for `claude_code_version` unless one is live or one was refused, and
-    /// answers once it is started, without waiting on it; a refusal stands for the daemon's run,
-    /// so each session start does not fetch the record again for the same refusal.
-    #[expect(
-        dead_code,
-        reason = "the undo's fork before Claude Code's last compaction runs it"
-    )]
+    /// Starts the fetch for `claude_code_version` unless one is live, fetched it or was refused,
+    /// and answers once it is started, without waiting on it; a refusal stands for the daemon's
+    /// run, so each read of the installed version does not fetch the record again for the same
+    /// refusal.
     pub(crate) async fn start_fetch(&self, claude_code_version: &Version) {
         drop(
             self.fetch_for(claude_code_version, SettledRefusal::Kept)
@@ -258,8 +250,9 @@ impl ClaudeAgentSdk {
     }
 
     /// The SDK's file for `claude_code_version`, from a live fetch, a new one, or the folder
-    /// already holding it; a passing failure is tried again until it ends, so the caller bounds
-    /// the wait. Fails with the fetch's refusal, or with `Ended` when its task ended unanswered.
+    /// already holding it, waiting only while a try is in flight. Fails with the fetch's refusal,
+    /// at once with a passing failure while its next try waits on the retry schedule, which goes
+    /// on in the background, and with `Ended` when the fetch's task ended unanswered.
     pub(crate) async fn ensure_for(
         &self,
         claude_code_version: &Version,
@@ -280,8 +273,8 @@ impl ClaudeAgentSdk {
         settled.unwrap_or_else(|| Err(Arc::new(AgentSdkFetchError::Ended)))
     }
 
-    // The live fetch for `claude_code_version`, a refused one where `refusal` keeps it, or a new
-    // one in place of a settled one.
+    // The live fetch for `claude_code_version`, one that fetched it, a refused one where `refusal`
+    // keeps it, or a new one in place of a failed one.
     async fn fetch_for(
         &self,
         claude_code_version: &Version,
@@ -290,14 +283,17 @@ impl ClaudeAgentSdk {
         let mut fetches = self.fetches.lock().await;
         if let Some(fetch) = fetches.get(claude_code_version)
             && (!fetch.task.is_finished()
-                || (refusal == SettledRefusal::Kept
-                    && matches!(*fetch.state.borrow(), AgentSdkFetchState::Failed(_))))
+                || match &*fetch.state.borrow() {
+                    AgentSdkFetchState::Fetched(_) => true,
+                    AgentSdkFetchState::Failed(_) => refusal == SettledRefusal::Kept,
+                    AgentSdkFetchState::Fetching | AgentSdkFetchState::Retrying(_) => false,
+                })
         {
             return fetch.state.clone();
         }
         let (sender, state) = watch::channel(AgentSdkFetchState::Fetching);
         let attempt = AgentSdkAttempt {
-            client: self.client.clone(),
+            client: Arc::clone(&self.client),
             record_url: self.record_url.clone(),
             sdk_folder: self.sdk_folder.clone(),
             claude_code_version: claude_code_version.clone(),
@@ -321,7 +317,7 @@ impl AgentSdkFetchState {
         match self {
             Self::Fetching => None,
             Self::Fetched(module) => Some(Ok(module.clone())),
-            Self::Failed(failure) => Some(Err(Arc::clone(failure))),
+            Self::Failed(failure) | Self::Retrying(failure) => Some(Err(Arc::clone(failure))),
         }
     }
 }
@@ -338,7 +334,8 @@ impl AgentSdkFetchError {
             },
             Self::Download(failure) => failure.original().is_passing(),
             Self::Folder(_) | Self::TemporaryName(_) | Self::Unpack(_) | Self::Publish(_) => true,
-            Self::RecordParse(_)
+            Self::Client(_)
+            | Self::RecordParse(_)
             | Self::NoPairedRelease { .. }
             | Self::Integrity
             | Self::ForeignTarball
@@ -353,7 +350,7 @@ impl AgentSdkFetchError {
 }
 
 // Runs tries until one answers or is refused, waiting on the retry schedule after each passing
-// failure.
+// failure, which a call asking meanwhile is answered with.
 async fn run_fetch(attempt: AgentSdkAttempt, state: watch::Sender<AgentSdkFetchState>) {
     let mut failed_tries = 0;
     loop {
@@ -378,8 +375,10 @@ async fn run_fetch(attempt: AgentSdkAttempt, state: watch::Sender<AgentSdkFetchS
             claude_code_version = %attempt.claude_code_version,
             "the Agent SDK's fetch failed and will be tried again"
         );
+        state.send_replace(AgentSdkFetchState::Retrying(Arc::new(failure)));
         tokio::time::sleep(retry_wait(failed_tries)).await;
         failed_tries += 1;
+        state.send_replace(AgentSdkFetchState::Fetching);
     }
 }
 
@@ -406,8 +405,8 @@ impl AgentSdkAttempt {
     // Reads the record, downloads the paired release's tarball into `folder` and names its
     // `package/sdk.mjs` `sdk_file`.
     async fn download(&self, folder: &Path, sdk_file: &Path) -> Result<(), AgentSdkFetchError> {
-        let response = self
-            .client
+        let client = self.client().await?;
+        let response = client
             .get(self.record_url.clone())
             .send()
             .await
@@ -439,7 +438,7 @@ impl AgentSdkAttempt {
         };
         let (tarball, unpacked) = (name(".tgz")?, name("")?);
         download_checked(
-            &self.client,
+            &client,
             release.tarball_url.as_str(),
             &ExpectedDigest::Sha512(release.digest),
             TARBALL_SIZE_CAP,
@@ -461,6 +460,24 @@ impl AgentSdkAttempt {
             .await
             .map_err(AgentSdkFetchError::Publish)?;
         Ok(())
+    }
+
+    // The client the record and the tarballs are read through, the registry's built off the async
+    // workers on first use, since building it reads the system's certificate store.
+    async fn client(&self) -> Result<Client, AgentSdkFetchError> {
+        let built = self.client.get_or_try_init(|| async {
+            tokio::task::spawn_blocking(|| {
+                outbound_client_builder(IDLE_CONNECTIONS_PER_HOST)
+                    .https_only(true)
+                    .redirect(Policy::none())
+                    .read_timeout(READ_TIMEOUT)
+                    .build()
+            })
+            .await
+            .map_err(AgentSdkFetchError::Task)?
+            .map_err(AgentSdkFetchError::Client)
+        });
+        built.await.cloned()
     }
 
     // Removes every version folder whose version no call has asked for since the daemon started,

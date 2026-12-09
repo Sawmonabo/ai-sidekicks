@@ -54,12 +54,13 @@ impl ConversationPurge {
         &self,
         session_id: SessionId,
     ) -> Result<(), ConversationPurgeError> {
-        let conversations = self
+        let (conversations, plan_file_paths) = self
             .reads
             .read(ReadLength::Long, move |reader| {
-                Ok::<_, ConversationPurgeError>(super::read_session_conversations(
-                    reader, session_id,
-                )?)
+                Ok::<_, ConversationPurgeError>((
+                    super::read_session_conversations(reader, session_id)?,
+                    super::read_session_plan_file_paths(reader, session_id)?,
+                ))
             })
             .await?;
         let mut purges = Vec::with_capacity(conversations.len());
@@ -73,6 +74,7 @@ impl ConversationPurge {
                 PurgeSessionParams {
                     session_id,
                     conversations,
+                    plan_file_paths: plan_file_paths.clone(),
                 },
             ));
         }

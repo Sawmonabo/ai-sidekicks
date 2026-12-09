@@ -2,6 +2,7 @@
 //! crosses the wire with.
 
 use std::error::Error;
+use std::path::PathBuf;
 
 use sidekicks_contracts::command::ExitCode;
 use sidekicks_contracts::run::control::{ProcessExit, ProcessExitWithCode};
@@ -19,6 +20,8 @@ pub(crate) struct ClaudeEndedConversation {
     pub(crate) provider_session_id: String,
     /// The environment the process ran in, which names its Claude Code home.
     pub(crate) spawn_environment: Vec<(String, String)>,
+    /// The folder the process ran in, where a resume finds the conversation again.
+    pub(crate) working_directory: PathBuf,
 }
 
 /// Where the file of the conversation `live`'s process wrote is found again.
@@ -26,6 +29,7 @@ pub(crate) fn ended_conversation_of(live: &LiveClaudeSession) -> ClaudeEndedConv
     ClaudeEndedConversation {
         provider_session_id: live.provider_session_id.clone(),
         spawn_environment: live.spawn_bound_legs.spawn_environment.clone(),
+        working_directory: live.spawn_bound_legs.working_directory.clone(),
     }
 }
 

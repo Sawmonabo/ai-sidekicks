@@ -59,6 +59,7 @@ async fn a_missed_delete_restarts_its_service_once_and_no_purge_sends_it_more_me
     let params = PurgeSessionParams {
         session_id: new_session_id(),
         conversations: vec![conversation(MISSED_THREAD), conversation(LATER_THREAD)],
+        plan_file_paths: Vec::new(),
     };
     let roles = folder.path().join("roles");
     let began = Instant::now();
@@ -86,6 +87,7 @@ async fn a_missed_delete_restarts_its_service_once_and_no_purge_sends_it_more_me
     let other_session = PurgeSessionParams {
         session_id: new_session_id(),
         conversations: vec![conversation(OTHER_SESSION_THREAD)],
+        plan_file_paths: Vec::new(),
     };
     let other_began = Instant::now();
     let other_purged = purge_codex_conversations(

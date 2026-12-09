@@ -1,33 +1,36 @@
 //! The purge of Claude Code's own copy of a session's conversations, from the home each one is
 //! kept in: the conversations of one home are deleted together, every home is tried, and the homes
-//! that failed are returned together after.
+//! that failed are returned together after. Claude Code's own delete removes each conversation's
+//! file; the daemon removes what Claude Code keeps beside it and what that delete leaves.
 
 use std::error::Error;
 use std::future::Future;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::session_control::PurgeSessionParams;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 
+use crate::agent_sdk::call::{AgentSdkReady, AgentSdkReadyError, AgentSdkRunError};
+use crate::agent_sdk::delete::{ClaudeConversationDelete, delete_claude_conversations};
+use crate::session::conversation_file::plans::{
+    ClaudeConversationPlans, read_claude_conversation_plans,
+};
 use crate::session::conversation_file::{
-    ClaudeConversation, ClaudeConversationFolders, delete_claude_conversations,
+    ClaudeConversationFolders, delete_claude_side_files, list_claude_conversation_files,
 };
 use crate::session::conversation_home::read_claude_conversation_home;
-use crate::session::rules::ClaudeProjectFolder;
 
-/// Where a session's conversations ran, the same for each of its homes.
+/// What every home's purge runs with.
 pub(crate) struct ClaudePurgePlace<'a> {
-    /// The session's working folder, with what Claude Code reads to place its local settings.
-    pub(crate) project_folder: &'a ClaudeProjectFolder<'a>,
-    /// The home folder of the place the conversations ran in.
-    pub(crate) home_folder: &'a Path,
-    /// How that place spells paths.
-    pub(crate) path_rules: PathRules,
     /// The daemon's data folder, which holds each home's scratch folder.
     pub(crate) data_folder: &'a str,
+    /// The thread Claude Code's delete is started from.
+    pub(crate) spawner: &'a Spawner,
+    /// The environment Claude Code's delete runs in.
+    pub(crate) environment: &'a [(String, String)],
 }
 
 /// Why the conversations of one home were not deleted, named by the account a conversation in it
@@ -46,7 +49,7 @@ pub(crate) enum ClaudePurgeError {
         #[source]
         source: Box<dyn Error + Send + Sync>,
     },
-    /// Claude Code's files of the home's conversations could not all be deleted.
+    /// Claude Code's files of the home's conversations could not all be read or removed.
     #[error(
         "deleting the Claude Code conversations of account {} failed",
         .provider_account_id.as_str()
@@ -57,6 +60,31 @@ pub(crate) enum ClaudePurgeError {
         /// The first read or removal that failed.
         #[source]
         source: io::Error,
+    },
+    /// Claude Code's own delete could not be run.
+    #[error(
+        "Claude Code's delete of the conversations of account {} could not run",
+        .provider_account_id.as_str()
+    )]
+    DeleteUnready {
+        /// The account.
+        provider_account_id: ProviderAccountId,
+        /// Why bun or the Agent SDK was not ready.
+        #[source]
+        source: AgentSdkReadyError,
+    },
+    /// Claude Code's own delete did not finish: its run never started or passed its deadline, or
+    /// the SDK refused, in its words.
+    #[error(
+        "Claude Code's delete of the conversations of account {} failed",
+        .provider_account_id.as_str()
+    )]
+    DeleteFailed {
+        /// The account.
+        provider_account_id: ProviderAccountId,
+        /// The run's failure or the SDK's refusal.
+        #[source]
+        source: AgentSdkRunError,
     },
 }
 
@@ -70,16 +98,25 @@ struct ClaudeHomeConversations<'a> {
 
 /// Deletes every file Claude Code keeps for each of the session's conversations from the home that
 /// holds it: the home its binding's recovery data names, which a switch left apart from the
-/// account's, else the configuration home of the account it ran on, `resolve_account_home`. Every
-/// home is tried; fails after with each home that failed.
-pub(crate) async fn purge_claude_conversations<ResolveHome, HomeResolution>(
+/// account's, else the configuration home of the account it ran on, `resolve_account_home`. bun
+/// and the Agent SDK, `ready_sdk`, are waited for once, when a home holds a conversation's file.
+/// Every home is tried; fails after with each home that failed.
+pub(crate) async fn purge_claude_conversations<
+    ResolveHome,
+    HomeResolution,
+    ReadySdk,
+    SdkReadiness,
+>(
     params: &PurgeSessionParams,
     place: &ClaudePurgePlace<'_>,
     resolve_account_home: ResolveHome,
+    ready_sdk: ReadySdk,
 ) -> Result<(), SettleFailures<ClaudePurgeError>>
 where
     ResolveHome: Fn(ProviderAccountId) -> HomeResolution,
     HomeResolution: Future<Output = Result<PathBuf, Box<dyn Error + Send + Sync>>>,
+    ReadySdk: Fn() -> SdkReadiness,
+    SdkReadiness: Future<Output = Result<AgentSdkReady, AgentSdkReadyError>>,
 {
     // Each home's conversations in the order the params list them, the homes in the order first
     // met, so a fork still goes before the conversation it was forked from.
@@ -128,113 +165,339 @@ where
             }),
         }
     }
+    let mut ready = None;
     for home in homes {
-        outcomes.push(delete_home_conversations(place, home).await);
+        let deleted = delete_home_conversations(params, place, &home, &ready_sdk, &mut ready).await;
+        outcomes.push(deleted);
     }
     settle_all(outcomes, "deleting the session's Claude Code conversations")?;
     Ok(())
 }
 
-// Deletes one home's conversations.
-async fn delete_home_conversations(
+// Deletes one home's conversations: every id is checked and the project folders listed first, the
+// plans read from the conversations' files, which name them for a purge that fails and runs
+// again; then what Claude Code keeps beside those files goes, then the files by Claude Code's own
+// delete, each id asked once for each of its non-empty files, then what that delete leaves.
+async fn delete_home_conversations<ReadySdk, SdkReadiness>(
+    params: &PurgeSessionParams,
     place: &ClaudePurgePlace<'_>,
-    home: ClaudeHomeConversations<'_>,
-) -> Result<(), ClaudePurgeError> {
-    let conversations: Vec<ClaudeConversation<'_>> = home
-        .handles
-        .iter()
-        .map(|handle| ClaudeConversation {
-            provider_session_id: handle,
-            project_folder: place.project_folder,
-        })
-        .collect();
-    let deleted = delete_claude_conversations(
-        &ClaudeConversationFolders {
-            config_folder: &home.home,
-            home_folder: place.home_folder,
-            path_rules: place.path_rules,
-            data_folder: place.data_folder,
-        },
-        &conversations,
-    )
-    .await;
-    deleted.map_err(|source| ClaudePurgeError::Delete {
-        provider_account_id: home.provider_account_id,
+    home: &ClaudeHomeConversations<'_>,
+    ready_sdk: &ReadySdk,
+    ready: &mut Option<AgentSdkReady>,
+) -> Result<(), ClaudePurgeError>
+where
+    ReadySdk: Fn() -> SdkReadiness,
+    SdkReadiness: Future<Output = Result<AgentSdkReady, AgentSdkReadyError>>,
+{
+    let provider_account_id = || home.provider_account_id.clone();
+    let delete_failed = |source| ClaudePurgeError::Delete {
+        provider_account_id: provider_account_id(),
         source,
-    })
+    };
+    let files = list_claude_conversation_files(&home.home, &home.handles)
+        .await
+        .map_err(delete_failed)?;
+    let mut plans = ClaudeConversationPlans::default();
+    for plan_file_path in &params.plan_file_paths {
+        plans.add_recorded_plan_file_path(plan_file_path);
+    }
+    for (_, transcript) in &files.transcripts {
+        read_claude_conversation_plans(transcript, &mut plans)
+            .await
+            .map_err(delete_failed)?;
+    }
+    let has_transcripts = !files.transcripts.is_empty();
+    if has_transcripts && ready.is_none() {
+        let readied = ready_sdk()
+            .await
+            .map_err(|source| ClaudePurgeError::DeleteUnready {
+                provider_account_id: provider_account_id(),
+                source,
+            })?;
+        *ready = Some(readied);
+    }
+    let folders = ClaudeConversationFolders {
+        config_folder: &home.home,
+        data_folder: place.data_folder,
+    };
+    delete_claude_side_files(&folders, &home.handles, &plans)
+        .await
+        .map_err(delete_failed)?;
+    if has_transcripts && let Some(ready) = ready.as_ref() {
+        let delete = ClaudeConversationDelete {
+            config_folder: home.home.clone(),
+            environment: place.environment.to_vec(),
+            conversation_ids: files.transcripts.into_iter().map(|(id, _)| id).collect(),
+        };
+        delete_claude_conversations(place.spawner, ready, delete)
+            .await
+            .map_err(|source| ClaudePurgeError::DeleteFailed {
+                provider_account_id: provider_account_id(),
+                source,
+            })?;
+    }
+    for left_behind in &files.left_behind {
+        sidekicks_std::file::remove_tree_awaited(left_behind)
+            .await
+            .map_err(delete_failed)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::ErrorKind;
     use std::path::{Path, PathBuf};
 
+    use serde_json::json;
     use sidekicks_contracts::provider::account::record::ProviderAccountId;
     use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_platforms::PathRules;
+    use sidekicks_platforms::{
+        Spawner, StandInAnswer, StandInProgram, read_recorded_arguments, write_stand_in_program,
+    };
     use sidekicks_provider::driver::session_control::{PurgeSessionParams, SessionConversation};
+    use sidekicks_std::settle_all::SettleFailures;
 
-    use super::{ClaudePurgePlace, purge_claude_conversations};
+    use super::{ClaudePurgeError, ClaudePurgePlace, purge_claude_conversations};
+    use crate::agent_sdk::AgentSdkModule;
+    use crate::agent_sdk::call::AgentSdkReady;
     use crate::session::conversation_home::claude_conversation_home_metadata;
-    use crate::session::rules::ClaudeProjectFolder;
+    use crate::spawn::environment::compose_claude_scratch_folder;
 
     const CONVERSATION: &str = "3f1c0d4e-0000-4000-8000-000000000001";
+    // A conversation whose file Claude Code left empty, which its own delete refuses.
+    const EMPTY_CONVERSATION: &str = "3f1c0d4e-0000-4000-8000-000000000002";
 
-    fn write(path: &Path) {
+    fn write(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().expect("the path has a folder")).expect("the folder");
-        fs::write(path, "x").expect("the file is written");
+        fs::write(path, text).expect("the file is written");
     }
 
-    // A conversation a switch moved from account A onto account B stays in A's home, which its
-    // binding names: the purge deletes it there and resolves no account's home for it. Killed by
-    // the purge resolving the home of the account the binding names now, which fails here and
-    // leaves A's files.
-    #[tokio::test]
-    async fn a_purge_after_a_switch_deletes_the_conversation_from_the_home_that_holds_it() {
-        let folder = tempfile::tempdir().expect("a scratch folder");
-        let home_a = folder.path().join("a").join("home");
-        let work = folder.path().join("work");
-        let held = [
-            home_a
-                .join("projects")
-                .join("-work")
-                .join(format!("{CONVERSATION}.jsonl")),
-            home_a.join("file-history").join(CONVERSATION).join("v1"),
-            home_a.join("session-env").join(CONVERSATION).join("e"),
-        ];
-        for path in &held {
-            write(path);
+    // Every path under `folder`, folders included, at any depth.
+    fn list_paths(folder: &Path) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        let mut folders = vec![folder.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder).expect("the folder lists") {
+                let path = entry.expect("the entry reads").path();
+                if path.is_dir() {
+                    folders.push(path.clone());
+                }
+                paths.push(path);
+            }
         }
-        let to = ProviderAccountId::new("account-b".to_owned()).expect("an account id fits");
-        let params = PurgeSessionParams {
+        paths
+    }
+
+    // Conversations a switch left in account A's home, which their binding names, purged three
+    // times: once with an id that is no plain name, once with a file held, then whole. The
+    // stand-in bun records its arguments and deletes nothing, so the non-empty transcripts it was
+    // asked to delete stay. Killed by resolving the account's home in place of the binding's, by
+    // a bad id or a failed removal reaching Claude Code's delete, by asking it for an empty file
+    // or once per conversation rather than once per file, by a plan removed by a reported path's
+    // own name, by a recorded plan or its helper's kept because no transcript names it, by an
+    // empty slug naming every helper's plan, and by anything the delete leaves kept, a set-aside
+    // copy among them.
+    #[tokio::test]
+    async fn a_purge_asks_claude_codes_delete_once_per_transcript_and_removes_the_rest_itself() {
+        let folder = tempfile::tempdir().expect("a scratch folder");
+        let home = folder.path().join("a").join("home");
+        let work = folder.path().join("work");
+        let elsewhere = folder.path().join("elsewhere");
+        let data = folder.path().join("data");
+        let data_text = data.to_str().expect("the folder is UTF-8");
+        let projects = home.join("projects");
+        // A plan the daemon recorded under a name no transcript gives.
+        let recorded_plan = work.join("plans").join("calm-heron.md");
+        let rows = [
+            json!({ "slug": "" }),
+            json!({ "slug": "brave-otter" }),
+            json!({ "type": "attachment", "attachment": {
+                "type": "plan_file_reference",
+                "planFilePath": elsewhere.join("notes.md"),
+            }}),
+        ]
+        .map(|row| format!("{row}\n"))
+        .concat();
+        let transcripts = [
+            projects.join("-work").join(format!("{CONVERSATION}.jsonl")),
+            projects
+                .join("-elsewhere")
+                .join(format!("{CONVERSATION}.jsonl")),
+        ];
+        for transcript in &transcripts {
+            write(transcript, &rows);
+        }
+        let held_file_history = home.join("file-history").join(CONVERSATION);
+        let deleted = [
+            recorded_plan.clone(),
+            work.join("plans").join("calm-heron-agent-b2.md"),
+            work.join("plans").join("brave-otter-agent-a1.md"),
+            home.join("plans").join("brave-otter.md"),
+            projects
+                .join("-work")
+                .join(format!("{CONVERSATION}.jsonl.superseded-1")),
+            projects
+                .join("-elsewhere")
+                .join(format!("{CONVERSATION}.orphaned-1-x.jsonl")),
+            projects
+                .join("-work")
+                .join(CONVERSATION)
+                .join("subagents")
+                .join("a.jsonl"),
+            held_file_history.join("v1"),
+            home.join("session-env").join(CONVERSATION).join("e"),
+            home.join("debug").join(format!("{CONVERSATION}.txt")),
+            home.join("uploads").join(CONVERSATION).join("a.png"),
+            home.join("dev-mods").join(CONVERSATION).join("m"),
+            home.join("image-cache").join(CONVERSATION).join("i"),
+            compose_claude_scratch_folder(data_text, &home)
+                .join("claude-501")
+                .join("-work")
+                .join(CONVERSATION)
+                .join("a.png"),
+            home.join("tasks").join(EMPTY_CONVERSATION).join("t"),
+        ];
+        let kept = [
+            home.join("plans").join("-agent-a1.md"),
+            elsewhere.join("notes.md"),
+            work.join("plans").join("other.md"),
+            projects.join("-work").join("other.jsonl"),
+            home.join("uploads").join("other").join("a.png"),
+        ];
+        for path in deleted.iter().chain(&kept) {
+            write(path, "x");
+        }
+        let empty_transcript = projects
+            .join("-work")
+            .join(format!("{EMPTY_CONVERSATION}.jsonl"));
+        write(&empty_transcript, "");
+        let programs = tempfile::tempdir().expect("the programs folder is made");
+        let record = programs.path().join("arguments");
+        let bun = write_stand_in_program(
+            programs.path(),
+            "bun",
+            &StandInProgram {
+                answers_by_argument: Vec::new(),
+                otherwise: StandInAnswer {
+                    argument_record: Some(record.clone()),
+                    ..StandInAnswer::default()
+                },
+                first_call_wait: None,
+            },
+        )
+        .expect("the stand-in bun is written");
+        // bun runs in the SDK's folder.
+        let module = programs.path().join("sdk");
+        fs::create_dir(&module).expect("the module folder is made");
+        let spawner =
+            Spawner::new(tokio::runtime::Handle::current()).expect("the spawner thread starts");
+        let environment = [(
+            "PATH".to_owned(),
+            std::env::var("PATH").expect("the test runs with a search path"),
+        )];
+        let place = ClaudePurgePlace {
+            data_folder: data_text,
+            spawner: &spawner,
+            environment: &environment,
+        };
+        let params = |handles: &[&str]| PurgeSessionParams {
             session_id: SessionId::try_from(sidekicks_contracts::wire::id::mint_uuid_v7())
                 .expect("a minted UUID is a session id"),
-            conversations: vec![SessionConversation {
-                resume_handle: CONVERSATION.to_owned(),
-                provider_account_id: to,
-                runtime_metadata: claude_conversation_home_metadata(&home_a),
-            }],
+            conversations: handles
+                .iter()
+                .map(|handle| SessionConversation {
+                    resume_handle: (*handle).to_owned(),
+                    provider_account_id: ProviderAccountId::new("account-b".to_owned())
+                        .expect("an account id fits"),
+                    runtime_metadata: claude_conversation_home_metadata(&home),
+                })
+                .collect(),
+            plan_file_paths: vec![recorded_plan.clone()],
         };
-        let project_folder = ClaudeProjectFolder {
-            working_folder: &work,
-            repository: None,
-        };
-        let data = folder.path().join("data");
-        let place = ClaudePurgePlace {
-            project_folder: &project_folder,
-            home_folder: folder.path(),
-            path_rules: PathRules::Posix,
-            data_folder: data.to_str().expect("the folder is UTF-8"),
+        let purge = |params: PurgeSessionParams| {
+            let place = &place;
+            let (bun, module) = (bun.clone(), module.clone());
+            async move {
+                purge_claude_conversations(
+                    &params,
+                    place,
+                    |_account| async {
+                        Err::<PathBuf, _>("a binding that names its home resolves none".into())
+                    },
+                    || {
+                        let ready = AgentSdkReady {
+                            bun: bun.clone(),
+                            module: AgentSdkModule::at(module.clone()),
+                        };
+                        async move { Ok(ready) }
+                    },
+                )
+                .await
+            }
         };
 
-        purge_claude_conversations(&params, &place, |_account| async {
-            Err::<PathBuf, _>("a conversation whose binding names its home resolves none".into())
-        })
-        .await
-        .expect("the purge deletes the conversation");
+        let refused = purge(params(&[CONVERSATION, ".."])).await;
+        assert!(
+            matches!(&refused, Err(SettleFailures::One(ClaudePurgeError::Delete { source, .. }))
+                if source.kind() == ErrorKind::InvalidInput),
+            "{refused:?}"
+        );
+        for path in deleted.iter().chain(&transcripts) {
+            assert!(path.exists(), "{} is kept on a refused id", path.display());
+        }
+        // Root removes a held file, so that purge would succeed and prove nothing.
+        if !sidekicks_platforms::is_superuser() {
+            let held = sidekicks_platforms::UnremovableFile::create_in(&held_file_history, "held")
+                .expect("a held file is made");
+            let failed = purge(params(&[CONVERSATION, EMPTY_CONVERSATION])).await;
+            drop(held);
+            assert!(failed.is_err());
+            for transcript in &transcripts {
+                assert!(transcript.exists(), "a failed purge keeps the transcript");
+            }
+        }
+        assert!(
+            !record.exists(),
+            "a failed purge never asks Claude Code to delete"
+        );
 
-        for path in &held {
+        purge(params(&[CONVERSATION, EMPTY_CONVERSATION]))
+            .await
+            .expect("the purge deletes the conversations");
+
+        for path in deleted.iter().chain([&empty_transcript]) {
             assert!(!path.exists(), "{} is left", path.display());
         }
+        for path in &kept {
+            assert!(path.exists(), "{} is kept", path.display());
+        }
+        let mut naming_the_ids: Vec<PathBuf> = list_paths(folder.path())
+            .into_iter()
+            .filter(|path| {
+                let path = path.to_string_lossy();
+                path.contains(CONVERSATION) || path.contains(EMPTY_CONVERSATION)
+            })
+            .collect();
+        naming_the_ids.sort();
+        let mut asked = transcripts.to_vec();
+        asked.sort();
+        assert_eq!(naming_the_ids, asked);
+        let arguments = read_recorded_arguments(&record).expect("the stand-in recorded");
+        let count = |wanted: &str| {
+            arguments
+                .iter()
+                .filter(|argument| *argument == wanted)
+                .count()
+        };
+        assert_eq!(count("--no-env-file"), 1, "one run for the home");
+        assert_eq!(count(home.to_str().expect("the folder is UTF-8")), 1);
+        assert_eq!(
+            count(CONVERSATION),
+            2,
+            "the id once per non-empty transcript"
+        );
+        assert_eq!(count(EMPTY_CONVERSATION), 0);
     }
 }

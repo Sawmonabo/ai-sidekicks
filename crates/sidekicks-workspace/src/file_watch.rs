@@ -73,11 +73,11 @@ const PENDING_WALK_LIMIT: usize = 256;
 type NetworkFileSystemCheck = fn(&Path) -> io::Result<bool>;
 
 /// A root a watch covers, with the filter deciding which entries under it are covered.
-pub(crate) struct WatchedRoot {
+pub struct WatchedRoot {
     /// The root as the owner names it.
-    pub(crate) path: PathBuf,
+    pub path: PathBuf,
     /// Which entries under the root are covered.
-    pub(crate) filter: WalkFilter,
+    pub filter: WalkFilter,
 }
 
 /// Which entries under a watched root the watch covers, asked with each entry's path relative to
@@ -85,13 +85,13 @@ pub(crate) struct WatchedRoot {
 /// refuses, since a walk never enters that folder while a change inside it is asked about by its
 /// whole path.
 #[derive(Clone)]
-pub(crate) struct WalkFilter {
+pub struct WalkFilter {
     keeps: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
 }
 
 impl WalkFilter {
     /// A filter keeping each root-relative path `keeps` answers true for.
-    pub(crate) fn new(keeps: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
+    pub fn new(keeps: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
         Self {
             keeps: Arc::new(keeps),
         }
@@ -104,7 +104,7 @@ impl WalkFilter {
 
 /// What the watch tells its owner.
 #[derive(Debug)]
-pub(crate) enum FileWatchNotice {
+pub enum FileWatchNotice {
     /// Entries that may have changed, each an absolute path under one of the watch's roots that the
     /// filter keeps; one may name an entry since removed, and none names a root itself.
     Changed(Vec<PathBuf>),
@@ -154,14 +154,14 @@ pub enum FileWatchError {
 /// The handler the system's watch calls on its own thread: it never waits and never reads a file,
 /// and a full channel marks the feed lost instead of blocking.
 #[derive(Clone)]
-pub(crate) struct ChangeFeed {
+pub struct ChangeFeed {
     events: mpsc::Sender<notify::Result<Event>>,
     has_lost_events: Arc<AtomicBool>,
 }
 
 /// One watch over a set of roots, read by its owner one notice at a time; dropping it ends the
 /// system's watch, any walk under way and any retry after the ceiling.
-pub(crate) struct FileWatch<W = RecommendedWatcher> {
+pub struct FileWatch<W = RecommendedWatcher> {
     // A watcher whose holder panicked is still whole, since each call on it stands alone.
     watcher: Arc<Mutex<RootWatchers<W>>>,
     roots: Vec<PathBuf>,
@@ -210,9 +210,7 @@ impl<W: Watcher + Send + 'static> FileWatch<W> {
     /// test tells changes without the system's own feed. A changed path is read against the first
     /// root holding it. Fails when a root cannot be resolved or watched for a reason other than
     /// the system's ceiling, or the backend's watch cannot be made.
-    pub(crate) async fn start(
-        roots: Vec<WatchedRoot>,
-    ) -> Result<(Self, ChangeFeed), FileWatchError> {
+    pub async fn start(roots: Vec<WatchedRoot>) -> Result<(Self, ChangeFeed), FileWatchError> {
         Self::start_checking(roots, is_on_network_file_system).await
     }
 
@@ -342,7 +340,7 @@ impl<W: Watcher + Send + 'static> FileWatch<W> {
 
     /// The next thing the watch has to tell, waiting for the system's feed or a walk; `None` once
     /// the watch has failed and told it.
-    pub(crate) async fn next_notice(&mut self) -> Option<FileWatchNotice> {
+    pub async fn next_notice(&mut self) -> Option<FileWatchNotice> {
         loop {
             if self.has_ended {
                 return None;

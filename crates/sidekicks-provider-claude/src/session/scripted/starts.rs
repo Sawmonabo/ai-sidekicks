@@ -43,6 +43,7 @@ use crate::session::answered_commands::ClaudeAttachedAdvisor;
 use crate::session::ignored_settings::ClaudeSettingsReport;
 use crate::session::process::ClaudeProcessListener;
 use crate::session::process::account::ClaudeProcessAccount;
+use crate::session::restart::ended_process::ClaudeEndedConversation;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudePermissionMode;
 use crate::session::transport::declarations::ClaudeInitializeDeclaration;
@@ -403,6 +404,14 @@ impl ClaudeProcessStarts for ScriptedStarts {
         _definitions: Vec<SubagentDefinition>,
     ) -> BoxFuture<'static, Result<ClaudeSessionListing, ClaudeLaunchError>> {
         async { Err(spawn_failure("no session listing scripted")) }.boxed()
+    }
+
+    fn rename_conversation(
+        &self,
+        _conversation: ClaudeEndedConversation,
+        _title: String,
+    ) -> BoxFuture<'_, Result<(), ClaudeLaunchError>> {
+        async { Err(spawn_failure("no rename scripted")) }.boxed()
     }
 
     fn read_model_catalog(

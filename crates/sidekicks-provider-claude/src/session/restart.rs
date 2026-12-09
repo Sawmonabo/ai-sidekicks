@@ -48,7 +48,9 @@ use crate::delivery::claude_delivery_origin;
 use crate::run::routes::ClaudeRunRoutes;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::establishment::{ClaudeResumeAnswer, ClaudeSessionEstablishment};
-use crate::session::slots::{ClaudeCloseStart, ClaudeSessionSlots, ClaudeSlotClose};
+use crate::session::slots::{
+    ClaudeCloseStart, ClaudeSessionSlots, ClaudeSlotClose, ClaudeSlotReading,
+};
 use crate::session::state::{ClaudeLiveSettings, ClaudeSlotSettled, LiveClaudeSession};
 
 pub(crate) mod account_move;
@@ -392,9 +394,11 @@ impl ClaudeSessionRestarts {
         if let Some(live) = self.slots.live_session(session_id) {
             return ClaudeSessionStanding::Live(live);
         }
-        match self.slots.establishing_settled(session_id) {
-            Some(settled) => ClaudeSessionStanding::Settling(settled),
-            None => ClaudeSessionStanding::Down,
+        match self.slots.read_slot(session_id) {
+            ClaudeSlotReading::Establishing(settled) => ClaudeSessionStanding::Settling(settled),
+            ClaudeSlotReading::Empty
+            | ClaudeSlotReading::Resting(_)
+            | ClaudeSlotReading::Process => ClaudeSessionStanding::Down,
         }
     }
 
@@ -596,7 +600,9 @@ impl ClaudeSessionRestarts {
         match self.slots.begin_close(live.session_id) {
             ClaudeCloseStart::Closing(close) => Some(close),
             // A create, resume or close took the session first and owns it now.
-            ClaudeCloseStart::Empty | ClaudeCloseStart::Wait(_) => None,
+            ClaudeCloseStart::Empty | ClaudeCloseStart::Wait(_) | ClaudeCloseStart::Resting(_) => {
+                None
+            }
         }
     }
 
@@ -609,30 +615,51 @@ impl ClaudeSessionRestarts {
     }
 
     // The wait passed: the session resumes from the settings held for it unless a create, resume
-    // or close reached it meanwhile.
+    // or close reached it meanwhile; work on its conversation at rest is waited out first.
     async fn restart(&self, live: Arc<LiveClaudeSession>) {
         let session_id = live.session_id;
         // Its own wait is taken out with its stage and kept to the end, so dropping it aborts
         // nothing of this restart.
-        let (_own_wait, relaunching) = {
-            let mut table = lock(&self.table);
-            let (wait, left) = match table.restarting.remove(&session_id) {
-                Some(ClaudeRestartStage::Held {
-                    ended, wait, left, ..
-                }) if Arc::ptr_eq(&ended, &live) => (wait, left),
-                Some(stage) => {
-                    table.restarting.insert(session_id, stage);
+        let (_own_wait, relaunching) = loop {
+            let resting = {
+                let mut table = lock(&self.table);
+                let (wait, left) = match table.restarting.remove(&session_id) {
+                    Some(ClaudeRestartStage::Held {
+                        ended, wait, left, ..
+                    }) if Arc::ptr_eq(&ended, &live) => (wait, left),
+                    Some(stage) => {
+                        table.restarting.insert(session_id, stage);
+                        return;
+                    }
+                    None => return,
+                };
+                if table.is_stopped {
                     return;
                 }
-                None => return,
+                // One read of the slot, so work at rest taken after it cannot cost the relaunch.
+                match self.slots.read_slot(session_id) {
+                    ClaudeSlotReading::Empty => {
+                        let relaunching = self.mark_relaunching_in(&mut table, session_id);
+                        // Whoever waited on the held stage now waits on the relaunch.
+                        drop(left);
+                        break (wait, relaunching);
+                    }
+                    ClaudeSlotReading::Resting(resting) => {
+                        // Held again meanwhile, so a close or the daemon's stop still drops it.
+                        table.restarting.insert(
+                            session_id,
+                            ClaudeRestartStage::Held {
+                                ended: Arc::clone(&live),
+                                wait,
+                                left,
+                            },
+                        );
+                        resting
+                    }
+                    ClaudeSlotReading::Establishing(_) | ClaudeSlotReading::Process => return,
+                }
             };
-            if table.is_stopped || self.slots.holds_slot(session_id) {
-                return;
-            }
-            let relaunching = self.mark_relaunching_in(&mut table, session_id);
-            // Whoever waited on the held stage now waits on the relaunch.
-            drop(left);
-            (wait, relaunching)
+            resting.wait().await;
         };
         let answer = self.resume(compose_claude_relaunch(&live), true).await;
         let is_resumed = matches!(answer.result, DriverResumeResult::Resumed { .. });

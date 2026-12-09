@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use futures::future::join_all;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::daemon_stop::{DaemonStopIntent, run_until};
@@ -29,19 +28,18 @@ use tokio::time::{Instant, timeout_at};
 use super::held_calls::{HELD_TASK_STOP_BOUND, stop_held_tasks};
 use super::{ClaudeDriver, ClaudeSessionParts, internal};
 use crate::delivery::mcp_tasks::restore::ClaudeHeldCallSettle;
-use crate::delivery::requests::answers::claude_project_folder;
 use crate::run::rewind::read_claude_rewind_target;
 use crate::session::conversation_file::{conversation_file_of, find_claude_taken_messages};
 use crate::session::conversation_home::read_claude_conversation_home;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::establishment::ClaudeResumeAnswer;
 use crate::session::naming::{
-    name_claude_session, stored_claude_conversation, tell_claude_session_name,
+    name_claude_session, stored_claude_conversation, tell_live_claude_session_name,
 };
 use crate::session::purge::{ClaudePurgePlace, purge_claude_conversations};
 use crate::session::restart::ClaudeSessionStanding;
 use crate::session::restart::ended_process::{ClaudeEndedConversation, ended_conversation_of};
-use crate::session::slots::{ClaudeCloseStart, ClaudeSlotClose};
+use crate::session::slots::{ClaudeCloseStart, ClaudeRestSlot, ClaudeSlotClose};
 use crate::session::state::{ClaudeSlotSettled, LiveClaudeSession};
 
 /// A session's close once what it held besides its process is forgotten: its process's slot, the
@@ -467,22 +465,52 @@ impl ClaudeDriver {
 
     /// Tells Claude Code the session's name, on its live process or in its conversation at rest:
     /// the one its last process here wrote, else the one its stored leg names, which outlives a
-    /// restart of the daemon. A session that never ran has nothing to rename and answers `Ok`.
+    /// restart of the daemon. A restart held or relaunching is waited out first, so the name goes
+    /// to the process it brings up; the rename at rest holds the session's slot until its process
+    /// ends, so no start of the session resumes the conversation beside it. A session that never
+    /// ran has nothing to rename and answers `Ok`. Fails as the session pieces cannot be composed,
+    /// as Claude Code refuses the rename or the resume, as the process cannot start or ends before
+    /// it answers, and `SessionAlreadyLive` while a process that refused to die holds the session.
     pub(crate) async fn tell_session_name(
         &self,
         session_id: SessionId,
         name: String,
     ) -> Result<(), DriverError> {
-        let parts = self.composed_parts();
-        let live = parts.and_then(|parts| parts.slots().live_session(session_id));
-        let mut ended = parts.and_then(|parts| parts.restarts.ended_conversation(session_id));
-        if live.is_none() && ended.is_none() {
-            let Some(stored) = self.stored_conversation(session_id).await? else {
-                return Ok(());
-            };
-            ended = Some(stored);
+        let parts = self.parts()?;
+        loop {
+            match parts.restarts.standing(session_id) {
+                ClaudeSessionStanding::Live(live) => {
+                    return tell_live_claude_session_name(&live, name).await;
+                }
+                ClaudeSessionStanding::Held { left, .. } => {
+                    left.wait().await;
+                }
+                ClaudeSessionStanding::Settling(settled) => {
+                    settled.wait().await;
+                }
+                ClaudeSessionStanding::Down => break,
+            }
         }
-        tell_claude_session_name(session_id, live.as_deref(), ended, name).await
+        // Found before the hold, so a session that never ran holds no slot its create would find.
+        let known = match parts.restarts.ended_conversation(session_id) {
+            Some(ended) => ended,
+            None => match self.stored_conversation(session_id).await? {
+                Some(stored) => stored,
+                None => return Ok(()),
+            },
+        };
+        let hold = match parts.slots().hold_at_rest(session_id).await? {
+            ClaudeRestSlot::Live(live) => return tell_live_claude_session_name(&live, name).await,
+            ClaudeRestSlot::Reserved(hold) => hold,
+        };
+        // Read again under the hold, since a process that ended while it waited wrote last.
+        let ended = parts
+            .restarts
+            .ended_conversation(session_id)
+            .unwrap_or(known);
+        let renamed = self.starts.rename_conversation(ended, name).await;
+        drop(hold);
+        renamed.map_err(DriverError::from)
     }
 
     /// The conversation the session's stored leg names, at rest on the account the leg ran on,
@@ -556,8 +584,10 @@ impl ClaudeDriver {
     }
 
     /// Deletes Claude Code's own copy of each of the session's conversations from the home that
-    /// holds it, its command channel removed first; see the conversation purge. A session with no
-    /// conversation has nothing to delete.
+    /// holds it, its command channel removed first and its slot held, once any rename at rest has
+    /// ended, until the delete ends; see the conversation purge. A session with no conversation
+    /// has nothing to delete. Fails `SessionAlreadyLive` while a process that refused to die holds
+    /// the session.
     pub(crate) async fn purge_session(
         &self,
         params: PurgeSessionParams,
@@ -571,32 +601,34 @@ impl ClaudeDriver {
                 .inspector_reads
                 .forget_session(session_id);
         }
-        // The session's folder is the same on every account it ran on.
-        let Some(first) = params.conversations.first() else {
+        if params.conversations.is_empty() {
             return Ok(());
+        }
+        // Held across the purge, so no rename at rest resumes the conversation while it goes.
+        let hold = match self.composed_parts() {
+            Some(parts) => match parts.slots().hold_at_rest(session_id).await? {
+                ClaudeRestSlot::Reserved(hold) => Some(hold),
+                ClaudeRestSlot::Live(_) => None,
+            },
+            None => None,
         };
-        let context = sources
-            .ports
-            .spawn_contexts
-            .require_port()
-            .map_err(internal)?
-            .resolve_spawn_context(session_id, first.provider_account_id.clone())
-            .await
-            .map_err(DriverError::Internal)?;
-        let repository = sources.read_repository(&context.working_directory).await?;
-        let project_folder = claude_project_folder(&context.working_directory, repository.as_ref());
+        // Claude Code's delete reads no account's settings, and its script names the home itself.
+        let environment = sources.environment_without_home(&[], &[])?;
         let data_folder = sources.data_folder.to_string_lossy();
         let place = ClaudePurgePlace {
-            project_folder: &project_folder,
-            home_folder: &sources.home_folder,
-            path_rules: PathRules::NATIVE,
             data_folder: &data_folder,
+            spawner: &sources.spawner,
+            environment: &environment,
         };
-        purge_claude_conversations(&params, &place, |provider_account_id| {
-            self.account_home(session_id, provider_account_id)
-        })
-        .await
-        .map_err(internal)
+        let purged = purge_claude_conversations(
+            &params,
+            &place,
+            |provider_account_id| self.account_home(session_id, provider_account_id),
+            || self.agent_sdk.ready(),
+        )
+        .await;
+        drop(hold);
+        purged.map_err(internal)
     }
 
     // The configuration home of `provider_account_id`'s account, as the session resolves it.
@@ -633,12 +665,17 @@ impl ClaudeDriver {
 
 impl ClaudeSessionClose {
     // Takes the session's slot for the close, answering the settle cell of a transition that holds
-    // it, to wait on and take it again. Once the slot is the close's, a `result` read from then on
-    // ends its turn as the daemon's intended close, unless the daemon stops.
+    // it, or of work at rest unless the daemon stops, to wait on and take it again. Once the slot
+    // is the close's, a `result` read from then on ends its turn as the daemon's intended close,
+    // unless the daemon stops.
     fn take_slot(&mut self, parts: &ClaudeSessionParts) -> Option<ClaudeSlotSettled> {
         match parts.slots().begin_close(self.session_id) {
             ClaudeCloseStart::Empty => None,
             ClaudeCloseStart::Wait(settled) => Some(settled),
+            // The daemon's stop ends the work's process with every other, inside its own bound.
+            ClaudeCloseStart::Resting(settled) => {
+                (self.cause != SessionCloseCause::DaemonStop).then_some(settled)
+            }
             ClaudeCloseStart::Closing(slot) => {
                 if self.cause != SessionCloseCause::DaemonStop
                     && let Some(stream) = parts.establishment.streams.get(self.session_id)

@@ -61,11 +61,14 @@ pub(crate) enum ClaudeSessionUnavailableReason {
 }
 
 /// Which state holds a session's slot when a create or resume is refused, since a second process
-/// would orphan the first; a resume waits out a bring-up or close in flight instead.
+/// would orphan the first; a resume waits out a bring-up, a close or work at rest in flight
+/// instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClaudeSessionSlotState {
     /// A create or resume is in flight.
     Establishing,
+    /// Work on the conversation at rest, such as a rename, holds the slot.
+    Resting,
     /// A live session holds the slot.
     Live,
     /// The session is still being torn down.

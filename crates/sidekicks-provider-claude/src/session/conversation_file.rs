@@ -1,12 +1,12 @@
 //! Claude Code's own record of one conversation, `<config folder>/projects/<project>/<id>.jsonl`:
 //! one JSON entry per line, each with its own `uuid`. Read to find where a resume lands, which
 //! message a fork keeps up to, which messages an ended process took, which command holds a
-//! message merged into it and whether a cut Claude Code made took a message; titled anew at rest;
-//! deleted on a purge with every other file Claude Code keeps for the conversation under the same
-//! config folder and the daemon's scratch folder, a batch of conversations of one home listing
-//! each folder it searches once.
+//! message merged into it and whether a cut Claude Code made took a message. On a purge its copies
+//! are listed for Claude Code's own delete, and the daemon removes what that delete leaves: the
+//! files Claude Code keeps for the conversation under the same config folder and the daemon's
+//! scratch folder, a batch of conversations of one home listing each folder it searches once.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::io;
 use std::ops::ControlFlow;
@@ -21,15 +21,15 @@ use sidekicks_provider::{lenient_object, skip_other_shapes};
 use sidekicks_std::missing_entry::MissingEntry;
 
 use crate::session::conversation_file::lines::read_conversation_lines;
-use crate::session::plan_files::{ClaudePlan, find_claude_plan_files};
-use crate::session::rules::{ClaudeProjectFolder, resolve_claude_local_settings_file};
+use crate::session::conversation_file::plans::ClaudeConversationPlans;
+use crate::session::plan_files::find_claude_plan_files;
 use crate::spawn::environment::{claude_config_folder, compose_claude_scratch_folder};
 
 pub(crate) mod cut_rows;
 pub(crate) mod forks;
 pub(crate) mod lines;
 pub(crate) mod peer_replies;
-pub(crate) mod title;
+pub(crate) mod plans;
 
 /// The turns one conversation file holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,20 +44,20 @@ pub(crate) struct ClaudeConversationOutline {
 pub(crate) struct ClaudeConversationFolders<'a> {
     /// The configuration folder of the Claude Code home the conversations ran on.
     pub(crate) config_folder: &'a Path,
-    /// The home folder of the place the conversations ran in.
-    pub(crate) home_folder: &'a Path,
-    /// How that place spells paths.
-    pub(crate) path_rules: PathRules,
     /// The daemon's data folder, which holds the home's scratch folder.
     pub(crate) data_folder: &'a str,
 }
 
-/// One conversation a purge deletes.
-pub(crate) struct ClaudeConversation<'a> {
-    /// Claude Code's id for it, which names its files.
-    pub(crate) provider_session_id: &'a str,
-    /// The folder it started in, with what Claude Code reads to place its local settings.
-    pub(crate) project_folder: &'a ClaudeProjectFolder<'a>,
+/// A home's files of a batch of conversations in its project folders, as a purge lists them.
+#[derive(Default)]
+pub(crate) struct ClaudeConversationFiles {
+    /// Each non-empty `<id>.jsonl`, with its conversation's id: the files Claude Code's own delete
+    /// removes, one each time it is asked.
+    pub(crate) transcripts: Vec<(String, PathBuf)>,
+    /// What Claude Code's own delete leaves: an empty `<id>.jsonl`, each
+    /// `<id>.jsonl.superseded-<when>` and each `<id>/` folder of helper transcripts and tool
+    /// results.
+    pub(crate) left_behind: Vec<PathBuf>,
 }
 
 // What an entry of a project folder is to one conversation.
@@ -69,9 +69,9 @@ enum ProjectEntry {
     SetAside,
 }
 
-// The members of an entry the outline, the taken read, the merged-command read, the purge and the
-// fork reads read, each read leniently: a member of another type reads as absent rather than
-// dropping the line, and nothing else is kept.
+// The members of an entry the outline, the taken read, the merged-command read and the fork reads
+// read, each read leniently: a member of another type reads as absent rather than dropping the
+// line, and nothing else is kept.
 #[derive(Deserialize)]
 struct ConversationEntry {
     #[serde(rename = "type", default, deserialize_with = "read_lenient")]
@@ -80,8 +80,6 @@ struct ConversationEntry {
     is_meta: Option<bool>,
     #[serde(default, deserialize_with = "read_lenient")]
     uuid: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    slug: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     message: Option<ConversationMessage>,
     #[serde(rename = "parentUuid", default, deserialize_with = "read_lenient")]
@@ -238,31 +236,17 @@ pub(crate) async fn find_claude_command_holding(
     Ok(found)
 }
 
-/// Deletes every file Claude Code keeps for each of `conversations`, where each exists: under the
-/// config folder its file history, session environment, task list, debug log, uploads, dev mods,
-/// image cache and plan files (in the plans folder the settings of the config folder and of the
-/// project name, the local settings of the starting folder and of the repository's root among
-/// them), and in every project folder the conversation's files, the copies set aside and its folder
-/// of helper transcripts and tool results; under the home's scratch folder, the daemon's
-/// `CLAUDE_CODE_TMPDIR`, the conversation's folder in each project. Each project folder, scratch
-/// folder and plans folder is listed once for the whole batch. The conversations' files go last,
-/// since they name the plan files a purge that fails must find again. Fails with `InvalidInput`,
-/// before anything is listed or removed, for an id that is not one plain path component, else with
-/// the first read or removal failure.
-pub(crate) async fn delete_claude_conversations(
-    folders: &ClaudeConversationFolders<'_>,
-    conversations: &[ClaudeConversation<'_>],
-) -> io::Result<()> {
-    for conversation in conversations {
-        check_session_id(conversation.provider_session_id)?;
+/// Lists the project folders of `config_folder` for the files of each of `session_ids`. Fails with
+/// `InvalidInput`, before anything is listed, for an id that is not one plain path component,
+/// else with the first read failure.
+pub(crate) async fn list_claude_conversation_files(
+    config_folder: &Path,
+    session_ids: &[&str],
+) -> io::Result<ClaudeConversationFiles> {
+    for session_id in session_ids {
+        check_session_id(session_id)?;
     }
-    let config_folder = folders.config_folder;
-    let session_ids: Vec<&str> = conversations
-        .iter()
-        .map(|conversation| conversation.provider_session_id)
-        .collect();
-    let mut conversation_files = vec![Vec::new(); conversations.len()];
-    let mut removed = Vec::new();
+    let mut files = ClaudeConversationFiles::default();
     for project_folder in list_project_folders(config_folder).await? {
         let mut entries = tokio::fs::read_dir(&project_folder).await?;
         while let Some(entry) = entries.next_entry().await? {
@@ -270,25 +254,45 @@ pub(crate) async fn delete_claude_conversations(
             let Some(name) = name.to_str() else {
                 continue;
             };
-            for (index, session_id) in session_ids.iter().enumerate() {
+            for session_id in session_ids {
                 match read_project_entry(name, session_id) {
-                    Some(ProjectEntry::Conversation) => {
-                        conversation_files[index].push(entry.path());
+                    // Claude Code's delete refuses an empty one as no conversation.
+                    Some(ProjectEntry::Conversation) if entry.metadata().await?.len() > 0 => {
+                        files
+                            .transcripts
+                            .push(((*session_id).to_owned(), entry.path()));
                     }
-                    Some(ProjectEntry::SetAside) => removed.push(entry.path()),
+                    Some(ProjectEntry::Conversation | ProjectEntry::SetAside) => {
+                        files.left_behind.push(entry.path());
+                    }
                     None => {}
                 }
             }
         }
     }
+    Ok(files)
+}
+
+/// Removes, for each of `session_ids`, which [`list_claude_conversation_files`] checked, what
+/// Claude Code keeps beside its conversation file and its own delete leaves: under the config
+/// folder its file history, session environment, task list, debug log, uploads, dev mods and
+/// image cache; under the home's scratch folder, the daemon's `CLAUDE_CODE_TMPDIR`, its folder in
+/// each project; and the plan files `plans` names, in the default plans folder and the folder of
+/// each plan path. Each scratch and plans folder is listed once. Fails with the first read or
+/// removal failure.
+pub(crate) async fn delete_claude_side_files(
+    folders: &ClaudeConversationFolders<'_>,
+    session_ids: &[&str],
+    plans: &ClaudeConversationPlans,
+) -> io::Result<()> {
+    let config_folder = folders.config_folder;
     let scratch_projects = list_scratch_projects(&compose_claude_scratch_folder(
         folders.data_folder,
         config_folder,
     ))
     .await?;
-    let mut plans = Vec::new();
-    for (conversation, files) in conversations.iter().zip(&conversation_files) {
-        let session_id = conversation.provider_session_id;
+    let mut removed = Vec::new();
+    for session_id in session_ids {
         removed.extend([
             config_folder.join("file-history").join(session_id),
             config_folder.join("session-env").join(session_id),
@@ -305,28 +309,16 @@ pub(crate) async fn delete_claude_conversations(
                 .iter()
                 .map(|scratch_project| scratch_project.join(session_id)),
         );
-        let mut plan_slug = None;
-        for file in files {
-            plan_slug = read_claude_plan_slug(file).await?;
-            if plan_slug.is_some() {
-                break;
-            }
-        }
-        if let Some(plan_slug) = plan_slug {
-            plans.push(ClaudePlan {
-                project_folder: conversation.project_folder.working_folder,
-                root_local_settings: resolve_claude_local_settings_file(
-                    conversation.project_folder,
-                    folders.home_folder,
-                    folders.path_rules,
-                )
-                .path,
-                plan_slug,
-            });
-        }
     }
-    removed.extend(find_claude_plan_files(config_folder, &plans).await?);
-    removed.extend(conversation_files.into_iter().flatten());
+    let plan_folders: BTreeSet<PathBuf> = std::iter::once(config_folder.join("plans"))
+        .chain(
+            plans
+                .plan_file_paths
+                .iter()
+                .filter_map(|path| path.parent().map(Path::to_path_buf)),
+        )
+        .collect();
+    removed.extend(find_claude_plan_files(&plan_folders, &plans.plan_slugs).await?);
     for path in removed {
         sidekicks_std::file::remove_tree_awaited(&path).await?;
     }
@@ -456,23 +448,6 @@ async fn list_scratch_projects(scratch_folder: &Path) -> io::Result<Vec<PathBuf>
     Ok(found)
 }
 
-// The name of the conversation's plan file, the first `slug` its entries carry that is not empty,
-// since an empty one would name every helper's plan file.
-async fn read_claude_plan_slug(file: &Path) -> io::Result<Option<String>> {
-    let mut found = None;
-    read_entries(file, |entry| {
-        match entry.slug.filter(|slug| !slug.is_empty()) {
-            Some(slug) => {
-                found = Some(slug);
-                ControlFlow::Break(())
-            }
-            None => ControlFlow::Continue(()),
-        }
-    })
-    .await?;
-    Ok(found)
-}
-
 // Hands each line of `file` that is a JSON object to `visit` until it breaks; fails as the file
 // cannot be opened or read.
 async fn read_entries(
@@ -558,207 +533,3 @@ lenient_object!(
     ConversationForkSource,
     ConversationAttachment
 );
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::path::Path;
-
-    use sidekicks_platforms::PathRules;
-
-    use super::{ClaudeConversation, ClaudeConversationFolders, delete_claude_conversations};
-    use crate::session::rules::{
-        CLAUDE_USER_SETTINGS_FILE, ClaudeProjectFolder, ClaudeRepository, local_settings_path,
-    };
-    use crate::spawn::environment::compose_claude_scratch_folder;
-
-    const SESSION_ID: &str = "3f1c0d4e-0000-4000-8000-000000000001";
-    const OTHER_SESSION_ID: &str = "3f1c0d4e-0000-4000-8000-000000000002";
-
-    fn write(path: &Path, text: &str) {
-        fs::create_dir_all(path.parent().expect("the path has a folder"))
-            .expect("the folder is made");
-        fs::write(path, text).expect("the file is written");
-    }
-
-    #[tokio::test]
-    async fn a_purge_deletes_the_conversations_files_and_its_plan_where_the_root_names_the_folder()
-    {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let config = scratch.path().join("config");
-        let root = scratch.path().join("root");
-        let worktree = scratch.path().join("worktree");
-        let data = scratch.path().join("data");
-        let data_text = data.to_str().expect("the scratch folder is UTF-8");
-        let common_git_folder = root.join(".git");
-        let project_folder = ClaudeProjectFolder {
-            working_folder: &worktree,
-            repository: Some(ClaudeRepository {
-                root: &root,
-                common_git_folder: &common_git_folder,
-                is_owned_by_user: true,
-            }),
-        };
-        let project_files = config.join("projects").join("-worktree");
-        // A project folder after `/cd` holds only copies set aside.
-        let other_project_files = config.join("projects").join("-elsewhere");
-        let conversation = project_files.join(format!("{SESSION_ID}.jsonl"));
-        // An empty slug would name every helper's plan file.
-        write(
-            &conversation,
-            concat!(r#"{"slug":""}"#, "\n", r#"{"slug":"brave-otter"}"#, "\n"),
-        );
-        write(
-            &local_settings_path(&root),
-            r#"{"plansDirectory":"my-plans"}"#,
-        );
-        let kept = [
-            config.join("plans").join("-agent-a1.md"),
-            project_files.join("other.jsonl"),
-            config.join("uploads").join("other").join("a.png"),
-        ];
-        let deleted = [
-            worktree.join("my-plans").join("brave-otter.md"),
-            other_project_files.join(format!("{SESSION_ID}.orphaned-2-y.jsonl")),
-            project_files
-                .join(SESSION_ID)
-                .join("subagents")
-                .join("a.jsonl"),
-            project_files.join(format!("{SESSION_ID}.orphaned-1-x.jsonl")),
-            project_files.join(format!("{SESSION_ID}.jsonl.superseded-1")),
-            config.join("file-history").join(SESSION_ID).join("v1"),
-            config.join("debug").join(format!("{SESSION_ID}.txt")),
-            config.join("uploads").join(SESSION_ID).join("a.png"),
-            config.join("dev-mods").join(SESSION_ID).join("m"),
-            compose_claude_scratch_folder(data_text, &config)
-                .join("claude-501")
-                .join("-worktree")
-                .join(SESSION_ID)
-                .join("images")
-                .join("a.png"),
-            // A second conversation of the batch, found in the same listings.
-            other_project_files.join(format!("{OTHER_SESSION_ID}.jsonl")),
-            config.join("tasks").join(OTHER_SESSION_ID).join("t"),
-        ];
-        for path in kept.iter().chain(&deleted) {
-            write(path, "x");
-        }
-
-        delete_claude_conversations(
-            &ClaudeConversationFolders {
-                config_folder: &config,
-                home_folder: scratch.path(),
-                // The repository's root keeps the local settings, as on macOS and Linux.
-                path_rules: PathRules::Posix,
-                data_folder: data_text,
-            },
-            &[SESSION_ID, OTHER_SESSION_ID].map(|provider_session_id| ClaudeConversation {
-                provider_session_id,
-                project_folder: &project_folder,
-            }),
-        )
-        .await
-        .expect("the purge succeeds");
-
-        for path in &kept {
-            assert!(path.exists(), "{} is kept", path.display());
-        }
-        for path in deleted.iter().chain([&conversation]) {
-            assert!(!path.exists(), "{} is deleted", path.display());
-        }
-    }
-
-    #[tokio::test]
-    async fn a_failed_purge_keeps_the_conversation_file_for_the_next_one() {
-        // Root removes a held file, so the purge would succeed and prove nothing.
-        if sidekicks_platforms::is_superuser() {
-            return;
-        }
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let config = scratch.path().join("config");
-        let conversation = config
-            .join("projects")
-            .join("-project")
-            .join(format!("{SESSION_ID}.jsonl"));
-        write(&conversation, "{\"slug\":\"brave-otter\"}\n");
-        let history = config.join("file-history").join(SESSION_ID);
-        fs::create_dir_all(&history).expect("the history folder is made");
-        let held = sidekicks_platforms::UnremovableFile::create_in(&history, "v1")
-            .expect("a held file is made");
-
-        let project = scratch.path().join("project");
-        let outcome = delete_claude_conversations(
-            &ClaudeConversationFolders {
-                config_folder: &config,
-                home_folder: scratch.path(),
-                path_rules: PathRules::NATIVE,
-                data_folder: scratch
-                    .path()
-                    .to_str()
-                    .expect("the scratch folder is UTF-8"),
-            },
-            &[ClaudeConversation {
-                provider_session_id: SESSION_ID,
-                project_folder: &ClaudeProjectFolder {
-                    working_folder: &project,
-                    repository: None,
-                },
-            }],
-        )
-        .await;
-
-        drop(held);
-        assert!(outcome.is_err());
-        assert!(conversation.exists());
-    }
-
-    #[rstest::rstest]
-    #[case::the_parent_folder("..")]
-    #[tokio::test]
-    async fn an_id_that_is_no_plain_name_deletes_nothing(#[case] provider_session_id: &str) {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let config = scratch.path().join("config");
-        let data = scratch.path().join("data");
-        let kept = [
-            config.join("file-history").join(SESSION_ID).join("v1"),
-            config.join("projects").join("-project").join("a.jsonl"),
-            compose_claude_scratch_folder(
-                data.to_str().expect("the scratch folder is UTF-8"),
-                &config,
-            )
-            .join("claude-501")
-            .join("-project")
-            .join("a"),
-            config.join(CLAUDE_USER_SETTINGS_FILE),
-        ];
-        for path in &kept {
-            write(path, "x");
-        }
-        let project = scratch.path().join("project");
-
-        let outcome = delete_claude_conversations(
-            &ClaudeConversationFolders {
-                config_folder: &config,
-                home_folder: scratch.path(),
-                path_rules: PathRules::Posix,
-                data_folder: data.to_str().expect("the scratch folder is UTF-8"),
-            },
-            &[ClaudeConversation {
-                provider_session_id,
-                project_folder: &ClaudeProjectFolder {
-                    working_folder: &project,
-                    repository: None,
-                },
-            }],
-        )
-        .await;
-
-        assert_eq!(
-            outcome.map_err(|failure| failure.kind()),
-            Err(std::io::ErrorKind::InvalidInput)
-        );
-        for path in &kept {
-            assert!(path.exists(), "{} is kept", path.display());
-        }
-    }
-}

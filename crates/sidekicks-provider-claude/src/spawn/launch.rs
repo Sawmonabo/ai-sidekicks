@@ -2,7 +2,7 @@
 //! started so the daemon's stop reaches them all and none starts once that stop began: a session's
 //! process brought up with its hooks and settings, the processes that keep nothing (the sign-in
 //! probe, the model catalog, the build's version, a session's figures, a resting session's commands
-//! and agents) and the one-turn process.
+//! and agents), the one-turn process and the process that renames a stopped conversation.
 //! A process on a token account is handed that account's token there, on a pipe only it reads, and
 //! every process its telemetry switches, in the settings file it reads by path.
 
@@ -34,6 +34,7 @@ use crate::spawn::settings::private_file::compose_claude_settings_folder;
 
 pub(crate) mod bring_up;
 pub(crate) mod control_only;
+pub(crate) mod conversation_rename;
 pub(crate) mod figures;
 pub(crate) mod initialize_reply;
 pub(crate) mod installed_build;
@@ -56,6 +57,15 @@ pub(crate) enum ClaudeLaunchError {
     /// The process could not be started.
     #[error("the Claude Code process could not be started")]
     Spawn(#[source] io::Error),
+    /// The folder the process starts in is gone, which the system's own error does not name.
+    #[error("Claude Code could not start, since its folder {} is gone", .folder.display())]
+    WorkingFolderGone {
+        /// The folder.
+        folder: PathBuf,
+        /// The spawn's error.
+        #[source]
+        source: io::Error,
+    },
     /// The file the process reads its settings from could not be written.
     #[error("the Claude Code process's settings file could not be written")]
     SettingsFile(#[source] io::Error),
@@ -252,6 +262,7 @@ impl From<ClaudeLaunchError> for DriverError {
             error @ (ClaudeLaunchError::Stopping
             | ClaudeLaunchError::SealedToken(_)
             | ClaudeLaunchError::Spawn(_)
+            | ClaudeLaunchError::WorkingFolderGone { .. }
             | ClaudeLaunchError::SettingsFile(_)
             | ClaudeLaunchError::TelemetryBearer(_)
             | ClaudeLaunchError::ControlOnlyFolder(_)

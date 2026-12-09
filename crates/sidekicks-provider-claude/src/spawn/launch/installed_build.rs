@@ -4,6 +4,7 @@
 //! very process.
 
 use std::collections::HashSet;
+use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -28,6 +29,7 @@ use sidekicks_provider::spawned_version::{
 use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
+use crate::agent_sdk::call::ClaudeAgentSdkCalls;
 use crate::capabilities::read_claude_capabilities;
 use crate::mcp::ClaudeMcpProcess;
 use crate::mcp::connectors::ClaudeAccountServersReadRequest;
@@ -35,6 +37,7 @@ use crate::mcp::machine_probe::ClaudeMcpProbeProcessRequest;
 use crate::mcp::organization::has_readable_managed_mcp_file;
 use crate::mcp::sign_in::ClaudeMcpSignInStart;
 use crate::session::errors::ClaudeSessionError;
+use crate::session::restart::ended_process::ClaudeEndedConversation;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::session::transport::declarations::ClaudeInitializeDeclaration;
@@ -49,6 +52,7 @@ use crate::spawn::launch::control_only::{
     CLAUDE_CONTROL_ONLY_ARGUMENTS, ClaudeShortProcess, probe_claude_sign_in,
     read_claude_model_catalog,
 };
+use crate::spawn::launch::conversation_rename::rename_claude_conversation;
 use crate::spawn::launch::figures::{read_claude_creation_figures, read_claude_reply_reserve};
 use crate::spawn::launch::one_turn::{
     ClaudeOneTurnOutcome, ClaudeOneTurnRequest, run_claude_one_turn,
@@ -128,6 +132,15 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
         definitions: Vec<SubagentDefinition>,
     ) -> BoxFuture<'static, Result<ClaudeSessionListing, ClaudeLaunchError>>;
 
+    /// Renames the stopped `conversation` to `title` through Claude Code's own rename, on one
+    /// process that resumes it in its environment and folder. Fails as the command's resolution or
+    /// the start fails, and in Claude Code's words as it refuses the resume or the rename.
+    fn rename_conversation(
+        &self,
+        conversation: ClaudeEndedConversation,
+        title: String,
+    ) -> BoxFuture<'_, Result<(), ClaudeLaunchError>>;
+
     /// Reads the model catalog from a process that keeps nothing, started in `environment` on
     /// `provider_account_id`'s account.
     fn read_model_catalog(
@@ -173,26 +186,36 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
     fn stop_every_process(&self, deadline: Instant) -> BoxFuture<'_, ()>;
 }
 
-/// The build the configured command names, resolved at every start, run through one launcher.
+/// The build the configured command names, resolved at every start, run through one launcher, how
+/// each read of its version ends noted for the Agent SDK's calls.
 pub(crate) struct ClaudeInstalledBuild {
     launcher: Arc<ClaudeProcessLauncher>,
     command_search: Arc<ProviderCommandSearch>,
     home_folder: PathBuf,
+    agent_sdk: Arc<ClaudeAgentSdkCalls>,
 }
 
 impl ClaudeInstalledBuild {
     /// The build `command_search` finds below `home_folder` when the environment's `PATH` holds
-    /// none, started through `launcher`.
+    /// none, started through `launcher`, how each read of its version ends noted to `agent_sdk`.
     pub(crate) fn new(
         launcher: Arc<ClaudeProcessLauncher>,
         command_search: Arc<ProviderCommandSearch>,
         home_folder: PathBuf,
+        agent_sdk: Arc<ClaudeAgentSdkCalls>,
     ) -> Self {
         Self {
             launcher,
             command_search,
             home_folder,
+            agent_sdk,
         }
+    }
+
+    // Hands `step`, a step of a read of the build's version, back, noting its failure to the Agent
+    // SDK's calls.
+    fn note_failed_version_read<T, E: Error + 'static>(&self, step: Result<T, E>) -> Result<T, E> {
+        step.inspect_err(|failure| self.agent_sdk.note_version_read_failure(failure))
     }
 
     // Starts `executable` with `arguments` in `working_folder` for `provider_account_id` and sends
@@ -263,8 +286,9 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
     ) -> BoxFuture<'a, Result<ClaudeStartedSession, ClaudeLaunchError>> {
         async move {
             let environment = request.spawn.legs.spawn_environment.clone();
-            let executable =
-                resolve_claude_build(&self.command_search, &self.home_folder, environment).await?;
+            let executable = self.note_failed_version_read(
+                resolve_claude_build(&self.command_search, &self.home_folder, environment).await,
+            )?;
             let brought_up = bring_up_claude_process(&self.launcher, &executable, request).await?;
             let process = brought_up.process;
             let handshake_process = Arc::clone(&process);
@@ -281,15 +305,19 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
             )
             .await;
             match version {
-                Ok(version) => Ok(ClaudeStartedSession {
-                    identity: process.identity(),
-                    channel: process,
-                    initialize: brought_up.initialize,
-                    settings_readback: brought_up.settings_readback,
-                    spawned_version: to_binding_version_carriers(&version),
-                    executable: handshake.executable,
-                }),
+                Ok(version) => {
+                    self.agent_sdk.note_installed_version(&version.report).await;
+                    Ok(ClaudeStartedSession {
+                        identity: process.identity(),
+                        channel: process,
+                        initialize: brought_up.initialize,
+                        settings_readback: brought_up.settings_readback,
+                        spawned_version: to_binding_version_carriers(&version),
+                        executable: handshake.executable,
+                    })
+                }
                 Err(error) => {
+                    self.agent_sdk.note_version_read_failure(&error);
                     process.terminate().await;
                     Err(error.into())
                 }
@@ -398,6 +426,33 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
         .boxed()
     }
 
+    fn rename_conversation(
+        &self,
+        conversation: ClaudeEndedConversation,
+        title: String,
+    ) -> BoxFuture<'_, Result<(), ClaudeLaunchError>> {
+        async move {
+            let executable = resolve_claude_build(
+                &self.command_search,
+                &self.home_folder,
+                conversation.spawn_environment.clone(),
+            )
+            .await?;
+            let has_managed_mcp_file =
+                has_readable_managed_mcp_file(DESCRIPTOR.managed_settings_folder().as_deref())
+                    .await;
+            rename_claude_conversation(
+                &self.launcher,
+                &executable,
+                has_managed_mcp_file,
+                conversation,
+                title,
+            )
+            .await
+        }
+        .boxed()
+    }
+
     fn read_model_catalog(
         &self,
         environment: Vec<(String, String)>,
@@ -416,32 +471,40 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
         environment: Vec<(String, String)>,
     ) -> BoxFuture<'_, Result<GetCapabilitiesResult, DriverError>> {
         async move {
-            let executable =
-                resolve_claude_build(&self.command_search, &self.home_folder, environment).await?;
+            let executable = self.note_failed_version_read(
+                resolve_claude_build(&self.command_search, &self.home_folder, environment).await,
+            )?;
             let request = ProviderVersionHandshakeRequest {
                 provider: DESCRIPTOR.provider_id(),
                 client_name: DESCRIPTOR.id,
                 executable,
             };
-            let short = ClaudeShortProcess::start_control_only(
-                &self.launcher,
-                &request.executable,
-                None,
-                None,
-                None,
-                None,
-            )
-            .await?;
-            let read = async {
-                short.initialize().await.map_err(ClaudeLaunchError::from)?;
-                let process = Arc::clone(&short.process);
-                let version = read_spawned_version(
-                    &request,
-                    async move |_request: &ProviderVersionHandshakeRequest| {
-                        read_version_text(&*process).await
-                    },
+            let short = self.note_failed_version_read(
+                ClaudeShortProcess::start_control_only(
+                    &self.launcher,
+                    &request.executable,
+                    None,
+                    None,
+                    None,
+                    None,
                 )
-                .await?;
+                .await,
+            )?;
+            let read = async {
+                self.note_failed_version_read(
+                    short.initialize().await.map_err(ClaudeLaunchError::from),
+                )?;
+                let process = Arc::clone(&short.process);
+                let version = self.note_failed_version_read(
+                    read_spawned_version(
+                        &request,
+                        async move |_request: &ProviderVersionHandshakeRequest| {
+                            read_version_text(&*process).await
+                        },
+                    )
+                    .await,
+                )?;
+                self.agent_sdk.note_installed_version(&version.report).await;
                 read_claude_capabilities(
                     &version,
                     &mut ClaudeProbeExchange {

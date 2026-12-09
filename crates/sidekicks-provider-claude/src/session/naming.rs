@@ -1,8 +1,8 @@
 //! A session's name on Claude Code: one asked of Claude Code from the session's first exchange,
 //! through `generate_session_title` on its live process, else in a one-turn process that keeps
 //! nothing, whose spend is recorded and priced as the session's own, counted toward no run; and the
-//! name the session goes by, told to its live process with `rename_session` or, at rest, appended
-//! to its conversation file as the entry Claude Code's own rename writes.
+//! name the session goes by, told with `rename_session` to its live process or, at rest, to a short
+//! process that resumes its conversation.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -25,9 +25,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::pricing::ClaudeOneTurnCharge;
 use crate::session::controls::ClaudeSessionControls;
-use crate::session::conversation_file::conversation_file_of;
-use crate::session::conversation_file::title::append_claude_custom_title;
-use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
 use crate::session::establishment::context::resolve_claude_spawn_context;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::restart::ended_process::ClaudeEndedConversation;
@@ -144,49 +141,27 @@ async fn draw_claude_title(
     }
 }
 
-/// Tells Claude Code the name the session goes by: through `rename_session` on `live`, else, at
-/// rest, as a `custom-title` entry in the conversation `ended` wrote. Fails as Claude Code refuses
-/// the rename, as the file cannot be found or written, and `NoLiveSession` when the driver knows
-/// no conversation of the session.
-pub(crate) async fn tell_claude_session_name(
-    session_id: SessionId,
-    live: Option<&LiveClaudeSession>,
-    ended: Option<ClaudeEndedConversation>,
+/// Tells Claude Code the name the session goes by through `rename_session` on its live process
+/// `live`. Fails as Claude Code refuses the rename or the process does not answer it.
+pub(crate) async fn tell_live_claude_session_name(
+    live: &LiveClaudeSession,
     name: String,
 ) -> Result<(), DriverError> {
-    if let Some(live) = live {
-        live.channel
-            .send_control_request(ClaudeControlRequest::RenameSession {
-                title: name,
-                source: ClaudeTitleSource::Host,
-                session_id: live.provider_session_id.clone(),
-            })
-            .await?;
-        return Ok(());
-    }
-    let unknown = || -> DriverError {
-        ClaudeSessionError::Unavailable {
-            reason: ClaudeSessionUnavailableReason::NoLiveSession,
-            detail: Some("The driver knows no conversation of the session to rename.".to_owned()),
-            session_id: Some(session_id),
-            run_id: None,
-        }
-        .into()
-    };
-    let ended = ended.ok_or_else(unknown)?;
-    let file = conversation_file_of(&ended.spawn_environment, &ended.provider_session_id)
-        .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))?
-        .ok_or_else(unknown)?;
-    append_claude_custom_title(&file, &ended.provider_session_id, &name)
-        .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))
+    live.channel
+        .send_control_request(ClaudeControlRequest::RenameSession {
+            title: name,
+            source: ClaudeTitleSource::Host,
+            session_id: live.provider_session_id.clone(),
+        })
+        .await?;
+    Ok(())
 }
 
 /// The conversation `provider_session_id` a session's stored leg names, at rest on
 /// `provider_account_id`'s account, where its file is found: the environment that account's
 /// process runs in, in `conversation_home` where the leg names the home a switch left the
-/// conversation in. Fails as the session's folder or stored settings cannot be read.
+/// conversation in, and the session's folder. Fails as the session's folder or stored settings
+/// cannot be read.
 pub(crate) async fn stored_claude_conversation(
     sources: &ClaudeSpawnSources,
     session_id: SessionId,
@@ -206,6 +181,7 @@ pub(crate) async fn stored_claude_conversation(
     Ok(ClaudeEndedConversation {
         provider_session_id,
         spawn_environment: legs.spawn_environment,
+        working_directory: legs.working_directory,
     })
 }
 

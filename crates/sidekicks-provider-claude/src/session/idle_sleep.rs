@@ -27,6 +27,7 @@ use sidekicks_std::port_registration::PortRegistration;
 
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::lifecycle::ClaudeDriver;
+use crate::session::slots::ClaudeSlotReading;
 use crate::session::transport::channel::ClaudeProcessChannel;
 
 /// Claude Code's tool that schedules the session's next wake-up, which its process loses when it
@@ -680,35 +681,43 @@ impl ClaudeDriver {
     /// measures spend from what the conversation already reported. A session this daemon put to
     /// sleep resumes as it ran; one found asleep after a restart of the daemon resumes from its
     /// stored binding, and stays `Asleep` where every run in progress waits on the person, is
-    /// pausing, or stops, so no process is started. A session with a live process, or one that
-    /// never ran, answers `Awake` at once. Fails with the resume's failure, the session left
-    /// asleep.
+    /// pausing, or stops, so no process is started. A session with a process, or one that never
+    /// ran, answers `Awake` at once, once any work on its conversation at rest has ended. Fails
+    /// with the resume's failure, the session left asleep.
     pub(crate) async fn wake_session(
         &self,
         session_id: SessionId,
     ) -> Result<SessionSleepState, DriverError> {
         let parts = self.parts()?;
         let idle_sleep = &parts.establishment.task_services.idle_sleep;
-        let resume = match idle_sleep.resume_for_wake(session_id) {
-            Some(resume) => resume,
-            None if parts.slots().holds_slot(session_id) => return Ok(SessionSleepState::Awake),
-            None => {
-                let stored = self
-                    .sources
-                    .ports
-                    .session_resumes
-                    .require_port()
-                    .map_err(|error| DriverError::Internal(Box::new(error)))?
-                    .read_resume(session_id)
-                    .await
-                    .map_err(DriverError::Internal)?;
-                let Some(stored) = stored else {
+        if let Some(resume) = idle_sleep.resume_for_wake(session_id) {
+            return parts.restarts.wake(resume).await;
+        }
+        loop {
+            match parts.slots().read_slot(session_id) {
+                ClaudeSlotReading::Empty => break,
+                // Work at rest, such as a rename, holds the slot with no process coming.
+                ClaudeSlotReading::Resting(resting) => {
+                    resting.wait().await;
+                }
+                ClaudeSlotReading::Establishing(_) | ClaudeSlotReading::Process => {
                     return Ok(SessionSleepState::Awake);
-                };
-                stored
+                }
             }
+        }
+        let stored = self
+            .sources
+            .ports
+            .session_resumes
+            .require_port()
+            .map_err(|error| DriverError::Internal(Box::new(error)))?
+            .read_resume(session_id)
+            .await
+            .map_err(DriverError::Internal)?;
+        let Some(stored) = stored else {
+            return Ok(SessionSleepState::Awake);
         };
-        parts.restarts.wake(resume).await
+        parts.restarts.wake(stored).await
     }
 }
 

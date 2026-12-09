@@ -100,7 +100,11 @@ async fn an_sdk_tarball_the_record_does_not_vouch_for_is_refused_and_nothing_is_
         }
     })
     .await;
-    let sdk = ClaudeAgentSdk::new(tools.path(), reqwest::Client::new(), server.record_url());
+    let sdk = ClaudeAgentSdk::new(
+        tools.path(),
+        Some(reqwest::Client::new()),
+        server.record_url(),
+    );
 
     let refusal = ensure_bounded(&sdk, "2.1.318")
         .await

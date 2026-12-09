@@ -1,10 +1,11 @@
 //! Every Claude Code session's slot: whether its process is coming up, live, going down or
-//! refusing to die. A transition takes its slot synchronously, under a lock never held across an
-//! await, so no caller sees a free slot while a process spawns or dies; its slow work then runs on
-//! a task that holds the transition's guard, which settles the slot on every exit path, an aborted
-//! task included: a bring-up that installs nothing restores what was there, and a close whose
-//! disposal never finished leaves the process quarantined. A waiter waits on the transition's
-//! settle cell, then reads the slot again.
+//! refusing to die, or no process runs while work on its conversation at rest holds the slot, so
+//! none comes up on that conversation meanwhile. A transition takes its slot synchronously, under
+//! a lock never held across an await, so no caller sees a free slot while a process spawns or
+//! dies; its slow work then runs on a task that holds the transition's guard, which settles the
+//! slot on every exit path, an aborted task included: a bring-up that installs nothing restores
+//! what was there, and a close whose disposal never finished leaves the process quarantined. A
+//! waiter waits on the transition's settle cell, then reads the slot again.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -43,6 +44,9 @@ pub(crate) enum ClaudeCloseStart {
     Empty,
     /// Another transition is in flight; wait on it, then try again.
     Wait(ClaudeSlotSettled),
+    /// Work on the conversation at rest holds the slot, with no process to close: wait on it,
+    /// then try again, unless the daemon stops, whose process stop ends the work's process.
+    Resting(ClaudeSlotSettled),
     /// The slot is the close's: dispose of the process, then finish the close.
     Closing(ClaudeSlotClose),
 }
@@ -53,6 +57,42 @@ pub(crate) enum ClaudeResumeSlot {
     Claimed(ClaudeSlotClaim),
     /// This process is live, left by a transition the resume waited out or already up.
     CameUp(Arc<LiveClaudeSession>),
+}
+
+/// What work on the conversation at rest found once no transition held the session's slot.
+pub(crate) enum ClaudeRestSlot {
+    /// The slot was empty and is reserved for the work now.
+    Reserved(ClaudeSlotRestHold),
+    /// This process is live, so the work goes to it.
+    Live(Arc<LiveClaudeSession>),
+}
+
+/// What a session's slot holds at one read.
+pub(crate) enum ClaudeSlotReading {
+    /// No slot: no process runs and no work holds the conversation.
+    Empty,
+    /// A create, resume or rewind brings a process up; its cell is set once that settles.
+    Establishing(ClaudeSlotSettled),
+    /// Work on the conversation at rest holds the slot; its cell is set once the work ends.
+    Resting(ClaudeSlotSettled),
+    /// A process is live, going down or refusing to die.
+    Process,
+}
+
+// What a slot held once no transition held it.
+enum SettledSlot<Taken> {
+    // It was empty, and what the caller took it with.
+    Taken(Taken),
+    // This process is live.
+    Live(Arc<LiveClaudeSession>),
+}
+
+/// A hold on an empty slot while work on the conversation at rest runs, so no process comes up
+/// on it meanwhile; dropped, it empties the slot again.
+pub(crate) struct ClaudeSlotRestHold {
+    table: Arc<Mutex<SlotTable>>,
+    session_id: SessionId,
+    settled: ClaudeSlotSettled,
 }
 
 /// A bring-up's hold on its slot. Installing a live session settles it; dropped without one, it
@@ -91,6 +131,7 @@ impl ClaudeSessionSlots {
         match lock(&self.table).by_session.get(&session_id)? {
             ClaudeSessionSlot::Live { session } => Some(Arc::clone(session)),
             ClaudeSessionSlot::Establishing { .. }
+            | ClaudeSessionSlot::Resting { .. }
             | ClaudeSessionSlot::Closing { .. }
             | ClaudeSessionSlot::Quarantined { .. } => None,
         }
@@ -106,6 +147,7 @@ impl ClaudeSessionSlots {
             let settled = match lock(&self.table).by_session.get(&session_id)? {
                 ClaudeSessionSlot::Live { session } => return Some(Arc::clone(session)),
                 ClaudeSessionSlot::Establishing { settled, .. }
+                | ClaudeSessionSlot::Resting { settled }
                 | ClaudeSessionSlot::Closing { settled, .. } => Arc::clone(settled),
                 ClaudeSessionSlot::Quarantined { .. } => return None,
             };
@@ -121,6 +163,7 @@ impl ClaudeSessionSlots {
             .filter_map(|slot| match slot {
                 ClaudeSessionSlot::Live { session } => Some(Arc::clone(session)),
                 ClaudeSessionSlot::Establishing { .. }
+                | ClaudeSessionSlot::Resting { .. }
                 | ClaudeSessionSlot::Closing { .. }
                 | ClaudeSessionSlot::Quarantined { .. } => None,
             })
@@ -132,19 +175,22 @@ impl ClaudeSessionSlots {
         lock(&self.table).by_session.keys().copied().collect()
     }
 
-    /// The settle cell of the bring-up holding the session's slot; `None` unless one is in flight.
-    pub(crate) fn establishing_settled(&self, session_id: SessionId) -> Option<ClaudeSlotSettled> {
-        match lock(&self.table).by_session.get(&session_id)? {
-            ClaudeSessionSlot::Establishing { settled, .. } => Some(Arc::clone(settled)),
-            ClaudeSessionSlot::Live { .. }
-            | ClaudeSessionSlot::Closing { .. }
-            | ClaudeSessionSlot::Quarantined { .. } => None,
+    /// What the session's slot holds now, in one read.
+    pub(crate) fn read_slot(&self, session_id: SessionId) -> ClaudeSlotReading {
+        match lock(&self.table).by_session.get(&session_id) {
+            None => ClaudeSlotReading::Empty,
+            Some(ClaudeSessionSlot::Establishing { settled, .. }) => {
+                ClaudeSlotReading::Establishing(Arc::clone(settled))
+            }
+            Some(ClaudeSessionSlot::Resting { settled }) => {
+                ClaudeSlotReading::Resting(Arc::clone(settled))
+            }
+            Some(
+                ClaudeSessionSlot::Live { .. }
+                | ClaudeSessionSlot::Closing { .. }
+                | ClaudeSessionSlot::Quarantined { .. },
+            ) => ClaudeSlotReading::Process,
         }
-    }
-
-    /// Whether the session holds a slot, in any state.
-    pub(crate) fn holds_slot(&self, session_id: SessionId) -> bool {
-        lock(&self.table).by_session.contains_key(&session_id)
     }
 
     /// Whether `channel` still writes this session's transcript: its live process, a rewind's
@@ -171,6 +217,7 @@ impl ClaudeSessionSlots {
                 ClaudeSessionSlot::Establishing {
                     predecessor: None, ..
                 }
+                | ClaudeSessionSlot::Resting { .. }
                 | ClaudeSessionSlot::Closing { reading: None, .. }
                 | ClaudeSessionSlot::Quarantined { .. },
             )
@@ -229,20 +276,65 @@ impl ClaudeSessionSlots {
         &self,
         session_id: SessionId,
     ) -> Result<ClaudeResumeSlot, ClaudeSessionError> {
+        let settled = self
+            .wait_for_settled_slot(session_id, |table| self.claim(table, session_id, None))
+            .await?;
+        Ok(match settled {
+            SettledSlot::Taken(claim) => ClaudeResumeSlot::Claimed(claim),
+            SettledSlot::Live(live) => ClaudeResumeSlot::CameUp(live),
+        })
+    }
+
+    /// Holds the slot for work on the conversation at rest, such as a rename, once no transition
+    /// holds it, waiting out each one in flight, so no process comes up on the conversation until
+    /// the hold drops; a live process is answered instead. Refuses `SessionAlreadyLive` when the
+    /// slot holds a quarantined process.
+    pub(crate) async fn hold_at_rest(
+        &self,
+        session_id: SessionId,
+    ) -> Result<ClaudeRestSlot, ClaudeSessionError> {
+        let settled = self
+            .wait_for_settled_slot(session_id, |table| {
+                let settled: ClaudeSlotSettled = Arc::new(SetOnce::new());
+                table.by_session.insert(
+                    session_id,
+                    ClaudeSessionSlot::Resting {
+                        settled: Arc::clone(&settled),
+                    },
+                );
+                ClaudeSlotRestHold {
+                    table: Arc::clone(&self.table),
+                    session_id,
+                    settled,
+                }
+            })
+            .await?;
+        Ok(match settled {
+            SettledSlot::Taken(hold) => ClaudeRestSlot::Reserved(hold),
+            SettledSlot::Live(live) => ClaudeRestSlot::Live(live),
+        })
+    }
+
+    // Waits out each transition holding the session's slot, one that settles into another
+    // included, then, under the lock, takes an empty slot with `take` or answers the live process.
+    // Refuses `SessionAlreadyLive` when the slot holds a quarantined process.
+    async fn wait_for_settled_slot<Taken>(
+        &self,
+        session_id: SessionId,
+        take: impl Fn(&mut SlotTable) -> Taken,
+    ) -> Result<SettledSlot<Taken>, ClaudeSessionError> {
         loop {
             let settled = {
                 let mut table = lock(&self.table);
                 match table.by_session.get(&session_id) {
-                    None => {
-                        let claim = self.claim(&mut table, session_id, None);
-                        return Ok(ClaudeResumeSlot::Claimed(claim));
-                    }
+                    None => return Ok(SettledSlot::Taken(take(&mut table))),
                     Some(
                         ClaudeSessionSlot::Establishing { settled, .. }
+                        | ClaudeSessionSlot::Resting { settled }
                         | ClaudeSessionSlot::Closing { settled, .. },
                     ) => Arc::clone(settled),
                     Some(ClaudeSessionSlot::Live { session }) => {
-                        return Ok(ClaudeResumeSlot::CameUp(Arc::clone(session)));
+                        return Ok(SettledSlot::Live(Arc::clone(session)));
                     }
                     Some(slot @ ClaudeSessionSlot::Quarantined { .. }) => {
                         return Err(ClaudeSessionError::SessionAlreadyLive {
@@ -271,7 +363,7 @@ impl ClaudeSessionSlots {
     }
 
     /// Starts a close: a live or quarantined process is the close's to dispose of, a transition
-    /// in flight is waited out first, and an empty slot needs nothing.
+    /// in flight or work at rest is waited out first, and an empty slot needs nothing.
     pub(crate) fn begin_close(&self, session_id: SessionId) -> ClaudeCloseStart {
         let mut table = lock(&self.table);
         let session = match table.by_session.get(&session_id) {
@@ -280,6 +372,9 @@ impl ClaudeSessionSlots {
                 ClaudeSessionSlot::Establishing { settled, .. }
                 | ClaudeSessionSlot::Closing { settled, .. },
             ) => return ClaudeCloseStart::Wait(Arc::clone(settled)),
+            Some(ClaudeSessionSlot::Resting { settled }) => {
+                return ClaudeCloseStart::Resting(Arc::clone(settled));
+            }
             Some(
                 ClaudeSessionSlot::Live { session } | ClaudeSessionSlot::Quarantined { session },
             ) => Arc::clone(session),
@@ -397,6 +492,22 @@ impl ClaudeSlotClaim {
     }
 }
 
+impl Drop for ClaudeSlotRestHold {
+    fn drop(&mut self) {
+        {
+            let mut table = lock(&self.table);
+            let is_own = matches!(
+                table.by_session.get(&self.session_id),
+                Some(ClaudeSessionSlot::Resting { settled }) if Arc::ptr_eq(settled, &self.settled)
+            );
+            if is_own {
+                table.by_session.remove(&self.session_id);
+            }
+        }
+        settle(&self.settled);
+    }
+}
+
 impl Drop for ClaudeSlotClaim {
     fn drop(&mut self) {
         if !self.is_installed {
@@ -504,6 +615,7 @@ impl Drop for ClaudeSlotClose {
 fn state_of(slot: &ClaudeSessionSlot) -> ClaudeSessionSlotState {
     match slot {
         ClaudeSessionSlot::Establishing { .. } => ClaudeSessionSlotState::Establishing,
+        ClaudeSessionSlot::Resting { .. } => ClaudeSessionSlotState::Resting,
         ClaudeSessionSlot::Live { .. } => ClaudeSessionSlotState::Live,
         ClaudeSessionSlot::Closing { .. } => ClaudeSessionSlotState::Closing,
         ClaudeSessionSlot::Quarantined { .. } => ClaudeSessionSlotState::Quarantined,
