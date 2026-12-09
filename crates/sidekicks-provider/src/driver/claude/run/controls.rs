@@ -692,43 +692,9 @@ impl ClaudeRunControls {
 }
 
 impl ClaudeDriver {
-    /// Stops a running command once Claude Code acknowledges its `stop_task`, then through its
-    /// wrapper, as [`ClaudeRunControls::stop_command`] does. Fails `NoLiveSession` and as the
-    /// stop fails.
-    pub(crate) async fn stop_command(
-        &self,
-        params: StopCommandParams,
-    ) -> Result<StoppedCommandParties, DriverError> {
-        self.live_run_controls(params.command.session_id)?
-            .stop_command(&params)
-            .await
-    }
-
-    /// Moves a running command to the background, answering whether it moved. Fails
-    /// `NoLiveSession` and as the request fails.
-    pub(crate) async fn move_command_to_background(
-        &self,
-        params: RunningCommandParams,
-    ) -> Result<bool, DriverError> {
-        self.live_run_controls(params.session_id)?
-            .move_command_to_background(&params)
-            .await
-    }
-
-    /// Moves a helper the session waits on to the background, answering whether it moved. Fails
-    /// `NoLiveSession` and as the request fails.
-    pub(crate) async fn move_helper_to_background(
-        &self,
-        params: HelperBackgroundParams,
-    ) -> Result<bool, DriverError> {
-        self.live_run_controls(params.session_id)?
-            .move_helper_to_background(&params)
-            .await
-    }
-
     /// The run controls of a session that may be live; none are composed before any session is.
     /// Fails `NoLiveSession` while none are.
-    pub(super) fn live_run_controls(
+    pub(in crate::driver::claude) fn live_run_controls(
         &self,
         session_id: SessionId,
     ) -> Result<&ClaudeRunControls, DriverError> {

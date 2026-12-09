@@ -1,7 +1,7 @@
 //! A session's controls and the reads of Claude Code itself: the starting level and a level move,
 //! a revoked rule, the models, modes, capabilities and sign-in, the Settings rows and the session
-//! options, the mode, the commands the daemon answers, a review, the command list a screen
-//! follows, and each session's inbox addresser.
+//! options, the mode, the commands the daemon answers, a review, and the command list a screen
+//! follows.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -9,9 +9,7 @@ use std::sync::Arc;
 
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::declaration::{
-    ObservedProviderOptions, ProviderRow, ProviderSessionOption,
-};
+use sidekicks_contracts::provider::declaration::{ObservedProviderOptions, ProviderRow};
 use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -46,7 +44,7 @@ use crate::driver::claude::session::restart::ClaudeSessionStanding;
 use crate::driver::claude::session::settings_file::read_claude_settings_file;
 use crate::driver::claude::session::state::LiveClaudeSession;
 use crate::driver::claude::session::transport::readings::ClaudeSessionFolderReadRequest;
-use crate::driver::claude::session::ultracode::{claude_session_options, observe_claude_options};
+use crate::driver::claude::session::ultracode::observe_claude_options;
 use crate::driver::claude::settings_rows::compose_claude_rows;
 use crate::driver::claude::spawn::environment::ClaudeProcessHome;
 use crate::driver::claude::spawn::launch::{
@@ -67,7 +65,6 @@ use crate::driver::session_control::{
     StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
     UpdatePermissionLevelParams, UpdateSessionModeParams, permission_level_not_offered,
 };
-use crate::port::session_inbox_address::SessionInboxAddresser;
 
 mod mcp_sign_in;
 
@@ -601,11 +598,6 @@ impl ClaudeDriver {
         ))
     }
 
-    /// The Ultracode switch, in the effort menu.
-    pub(crate) fn session_options() -> Vec<ProviderSessionOption> {
-        claude_session_options()
-    }
-
     /// Ultracode as the live process last read it back.
     pub(crate) fn observed_options_for(
         &self,
@@ -701,17 +693,6 @@ impl ClaudeDriver {
                 ProviderCommandsSubscription::new(|| {})
             }
         }
-    }
-
-    /// Each session's inbox address in every place the daemon runs sessions in, which Claude
-    /// Code's sessions always answer: composed from the places the daemon's start registers, and
-    /// until it does, every place answered as one the start did not list.
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "the driver interface answers an option, none for a provider with no session inbox"
-    )]
-    pub(crate) fn session_inbox_addresser(&self) -> Option<Arc<dyn SessionInboxAddresser>> {
-        Some(Arc::clone(&self.inbox_addresser) as Arc<dyn SessionInboxAddresser>)
     }
 }
 

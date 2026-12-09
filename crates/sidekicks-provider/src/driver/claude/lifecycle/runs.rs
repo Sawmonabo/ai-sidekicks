@@ -1,6 +1,6 @@
-//! A run on Claude Code: its start, the person's controls on it, the requests and choices it
-//! raises, the session goal, the context compaction, and the command list and the agents the
-//! session offers, a live session's as its process declared them and a resting one's read afresh.
+//! A run on Claude Code: its start, the answer to a plan's verdict, the session goal's send, the
+//! context compaction, and the command list and the agents the session offers, a live session's as
+//! its process declared them and a resting one's read afresh.
 
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBinding, ProviderCommandBindingGroup,
@@ -19,30 +19,16 @@ use crate::driver::claude::session::ultracode::{
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::known_names::{KnownNamesParams, ProviderAgent, ProviderKnownNames};
 use crate::driver::contract::params_and_results::{
-    CompactContextParams, ListProviderCommandsParams, RespondToRequestParams, RunOpeningItem,
-    StartRunParams,
+    CompactContextParams, ListProviderCommandsParams, RunOpeningItem, StartRunParams,
 };
 use crate::driver::contract::plan_verdict::{
     AnswerPlanParams, PlanVerdictAnswer, answer_plan_holding_no_request,
 };
 use crate::driver::ports::resolve_run_folder;
-use crate::driver::run_control::{
-    AnswerProviderChoiceParams, AnswerProviderChoiceResult, ApplyInterventionParams,
-    ApplyInterventionResponse, InterruptRunRequest, OverrideDenialParams, PauseRunParams,
-    ResumeRunOutcome, ResumeRunParams, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
-};
-use crate::driver::session_control::{
-    ClearSessionGoalParams, DriverGoalResult, SetSessionGoalParams, SubagentDefinition,
-};
+use crate::driver::session_control::{DriverGoalResult, SubagentDefinition};
 use crate::outbound_text::{OutboundText, OutboundTextOrigin};
 
 impl ClaudeDriver {
-    /// Waits until the session's process no longer comes back on its own; see the restarts'
-    /// settle.
-    pub(crate) async fn settle_session(&self, session_id: SessionId) -> Result<(), DriverError> {
-        self.parts()?.restarts.settle(session_id).await
-    }
-
     /// Starts one run's turn on the session's live process: a message's words as typed with its
     /// files, or Claude Code's own review of the changes the item names. A process started with
     /// another step bound than the session's is relaunched on its conversation, and an Ultracode
@@ -93,33 +79,6 @@ impl ClaudeDriver {
         }
     }
 
-    /// Interrupts one run.
-    pub(crate) async fn interrupt_run(
-        &self,
-        params: InterruptRunRequest,
-    ) -> Result<(), DriverError> {
-        self.parts()?
-            .run_controls
-            .interrupt_run(params.run_id)
-            .await
-    }
-
-    /// Delivers a steer or carries out an interrupt on a live run.
-    pub(crate) async fn apply_intervention(
-        &self,
-        params: ApplyInterventionParams,
-    ) -> Result<ApplyInterventionResponse, DriverError> {
-        self.parts()?.interventions.apply_intervention(params).await
-    }
-
-    /// Answers one request the run raised.
-    pub(crate) async fn respond_to_request(
-        &self,
-        params: RespondToRequestParams,
-    ) -> Result<(), DriverError> {
-        self.parts()?.run_controls.respond_to_request(params).await
-    }
-
     /// Answers the person's verdict on a plan: the request Claude Code holds open for it with the
     /// verdict's answer, `NotHeld` once it was answered or withdrawn, and a plan holding no request
     /// as every provider answers one. Fails `NoLiveSession` for a held request no live process
@@ -145,49 +104,6 @@ impl ClaudeDriver {
         Ok(PlanVerdictAnswer::Answered {
             follow_up_message: None,
         })
-    }
-
-    /// `Allow once` on a block Claude Code's own reviewer made.
-    pub(crate) async fn override_denial(
-        &self,
-        params: OverrideDenialParams,
-    ) -> Result<(), DriverError> {
-        self.parts()?.run_controls.override_denial(&params).await
-    }
-
-    /// Stops the run after the step in flight.
-    pub(crate) fn pause_run(&self, params: &PauseRunParams) -> Result<(), DriverError> {
-        self.parts()?.run_controls.pause_run(params)
-    }
-
-    /// Continues a paused or pausing run with its waiting messages.
-    pub(crate) async fn resume_run(
-        &self,
-        params: ResumeRunParams,
-    ) -> Result<ResumeRunOutcome, DriverError> {
-        self.parts()?.run_controls.resume_run(params).await
-    }
-
-    /// Takes back a steer Claude Code has not read yet.
-    pub(crate) async fn withdraw_queued_message(
-        &self,
-        params: WithdrawQueuedMessageParams,
-    ) -> Result<WithdrawQueuedMessageResult, DriverError> {
-        self.parts()?
-            .run_controls
-            .withdraw_queued_message(&params)
-            .await
-    }
-
-    /// Answers a choice Claude Code holds the run on.
-    pub(crate) async fn answer_provider_choice(
-        &self,
-        params: AnswerProviderChoiceParams,
-    ) -> Result<AnswerProviderChoiceResult, DriverError> {
-        self.parts()?
-            .run_controls
-            .answer_provider_choice(&params)
-            .await
     }
 
     /// Compacts the live session's context with Claude Code's own `/compact`.
@@ -281,29 +197,10 @@ impl ClaudeDriver {
         Ok((group, listing.agents))
     }
 
-    /// Sets the session goal with Claude Code's own `/goal`, at once even while the lead's run
-    /// works, where Claude Code runs it when that turn ends; a session with no live process has
-    /// its process opened for it.
-    pub(crate) async fn set_session_goal(
-        &self,
-        params: SetSessionGoalParams,
-    ) -> Result<DriverGoalResult, DriverError> {
-        self.send_goal(params.session_id, Some(&params.goal_text))
-            .await
-    }
-
-    /// Clears the session goal, at once even while the lead's run works; a session with no live
-    /// process has its process opened for it.
-    pub(crate) async fn clear_session_goal(
-        &self,
-        params: ClearSessionGoalParams,
-    ) -> Result<DriverGoalResult, DriverError> {
-        self.send_goal(params.session_id, None).await
-    }
-
-    // Sends `/goal` with `goal_text`, or its clear with none: as the session's own run, which opens
-    // its process where none is live, or onto the lead's run that holds its turn.
-    async fn send_goal(
+    /// Sends `/goal` with `goal_text`, or its clear with none: as the session's own run, which
+    /// opens its process where none is live, or onto the lead's run that holds its turn. Fails as
+    /// the session pieces cannot be composed or the send fails.
+    pub(in crate::driver::claude) async fn send_goal(
         &self,
         session_id: SessionId,
         goal_text: Option<&str>,

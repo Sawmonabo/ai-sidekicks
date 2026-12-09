@@ -110,7 +110,8 @@ pub(crate) struct ClaudeDriver {
     scheduler: Arc<Scheduler>,
     /// The model each account's latest limits read named for its weekly window over one model.
     pub(crate) usage_probe_models: Arc<ClaudeUsageProbeModels>,
-    inbox_addresser: Arc<ClaudeRegisteredPlacesAddresser>,
+    /// Each session's inbox addresses over the places the daemon's start registers.
+    pub(super) inbox_addresser: Arc<ClaudeRegisteredPlacesAddresser>,
     /// Claude Code's own acts on one account's home, which the account plane runs.
     pub(crate) account_legs: Arc<ClaudeAccountLegs>,
     // One capability read at a time, since each makes and removes the same folder.

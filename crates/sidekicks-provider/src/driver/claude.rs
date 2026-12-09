@@ -42,6 +42,7 @@ use crate::driver::claude::session::establishment::context::{
     CLAUDE_ADVISOR_ROW_ID, read_claude_row_choice,
 };
 use crate::driver::claude::session::state::ClaudeToolCallThread;
+use crate::driver::claude::session::ultracode::claude_session_options;
 use crate::driver::claude::spawn::settings::private_file::{
     compose_claude_settings_folder, remove_left_claude_settings_files,
 };
@@ -182,7 +183,7 @@ impl ProviderDriver for ClaudeDriver {
         &self,
         params: CreateSessionParams,
     ) -> BoxFuture<'_, Result<ProviderSessionHandle, DriverError>> {
-        self.create_session(params).boxed()
+        async move { self.parts()?.establishment.create(params).await }.boxed()
     }
 
     fn resume_session(
@@ -201,7 +202,7 @@ impl ProviderDriver for ClaudeDriver {
     }
 
     fn settle_session(&self, session_id: SessionId) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.settle_session(session_id).boxed()
+        async move { self.parts()?.restarts.settle(session_id).await }.boxed()
     }
 
     fn start_run(&self, params: StartRunParams) -> BoxFuture<'_, Result<(), DriverError>> {
@@ -209,14 +210,20 @@ impl ProviderDriver for ClaudeDriver {
     }
 
     fn interrupt_run(&self, params: InterruptRunRequest) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.interrupt_run(params).boxed()
+        async move {
+            self.parts()?
+                .run_controls
+                .interrupt_run(params.run_id)
+                .await
+        }
+        .boxed()
     }
 
     fn apply_intervention(
         &self,
         params: ApplyInterventionParams,
     ) -> BoxFuture<'_, Result<ApplyInterventionResponse, DriverError>> {
-        self.apply_intervention(params).boxed()
+        async move { self.parts()?.interventions.apply_intervention(params).await }.boxed()
     }
 
     fn move_session_to_fork(
@@ -257,7 +264,7 @@ impl ProviderDriver for ClaudeDriver {
         &self,
         params: RespondToRequestParams,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.respond_to_request(params).boxed()
+        async move { self.parts()?.run_controls.respond_to_request(params).await }.boxed()
     }
 
     fn answer_plan(
@@ -271,18 +278,22 @@ impl ProviderDriver for ClaudeDriver {
         &self,
         params: OverrideDenialParams,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.override_denial(params).boxed()
+        async move { self.parts()?.run_controls.override_denial(&params).await }.boxed()
     }
 
     fn pause_run(&self, params: PauseRunParams) -> BoxFuture<'_, Result<(), DriverError>> {
-        ready(self.pause_run(&params)).boxed()
+        ready(
+            self.parts()
+                .and_then(|parts| parts.run_controls.pause_run(&params)),
+        )
+        .boxed()
     }
 
     fn resume_run(
         &self,
         params: ResumeRunParams,
     ) -> BoxFuture<'_, Result<ResumeRunOutcome, DriverError>> {
-        self.resume_run(params).boxed()
+        async move { self.parts()?.run_controls.resume_run(params).await }.boxed()
     }
 
     fn find_taken_messages(
@@ -296,7 +307,13 @@ impl ProviderDriver for ClaudeDriver {
         &self,
         params: WithdrawQueuedMessageParams,
     ) -> BoxFuture<'_, Result<WithdrawQueuedMessageResult, DriverError>> {
-        self.withdraw_queued_message(params).boxed()
+        async move {
+            self.parts()?
+                .run_controls
+                .withdraw_queued_message(&params)
+                .await
+        }
+        .boxed()
     }
 
     fn message_handing(&self) -> MessageHanding {
@@ -340,7 +357,13 @@ impl ProviderDriver for ClaudeDriver {
         &self,
         params: AnswerProviderChoiceParams,
     ) -> BoxFuture<'_, Result<AnswerProviderChoiceResult, DriverError>> {
-        self.answer_provider_choice(params).boxed()
+        async move {
+            self.parts()?
+                .run_controls
+                .answer_provider_choice(&params)
+                .await
+        }
+        .boxed()
     }
 
     fn retry_turn_on_faster_model(
@@ -389,18 +412,26 @@ impl ProviderDriver for ClaudeDriver {
         self.purge_session(params).boxed()
     }
 
+    // Sent as Claude Code's own `/goal` at once, even while the lead's run works, and Claude Code
+    // runs it when that turn ends; a session with no live process has one opened for it.
     fn set_session_goal(
         &self,
         params: SetSessionGoalParams,
     ) -> BoxFuture<'_, Result<DriverGoalResult, DriverError>> {
-        self.set_session_goal(params).boxed()
+        async move {
+            self.send_goal(params.session_id, Some(&params.goal_text))
+                .await
+        }
+        .boxed()
     }
 
+    // Cleared at once, even while the lead's run works; a session with no live process has one
+    // opened for it.
     fn clear_session_goal(
         &self,
         params: ClearSessionGoalParams,
     ) -> BoxFuture<'_, Result<DriverGoalResult, DriverError>> {
-        self.clear_session_goal(params).boxed()
+        self.send_goal(params.session_id, None).boxed()
     }
 
     fn close_session(&self, params: CloseSessionParams) -> BoxFuture<'_, Result<(), DriverError>> {
@@ -443,7 +474,7 @@ impl ProviderDriver for ClaudeDriver {
         ProviderAxisInvalid::check_options(
             params.agent_id,
             params.options.as_ref(),
-            &Self::session_options(),
+            &claude_session_options(),
         )
         .map_err(DriverError::from)
     }
@@ -548,21 +579,36 @@ impl ProviderDriver for ClaudeDriver {
         &self,
         params: StopCommandParams,
     ) -> BoxFuture<'_, Result<StoppedCommandParties, DriverError>> {
-        self.stop_command(params).boxed()
+        async move {
+            self.live_run_controls(params.command.session_id)?
+                .stop_command(&params)
+                .await
+        }
+        .boxed()
     }
 
     fn move_command_to_background(
         &self,
         params: RunningCommandParams,
     ) -> BoxFuture<'_, Result<bool, DriverError>> {
-        self.move_command_to_background(params).boxed()
+        async move {
+            self.live_run_controls(params.session_id)?
+                .move_command_to_background(&params)
+                .await
+        }
+        .boxed()
     }
 
     fn move_helper_to_background(
         &self,
         params: HelperBackgroundParams,
     ) -> BoxFuture<'_, Result<bool, DriverError>> {
-        self.move_helper_to_background(params).boxed()
+        async move {
+            self.live_run_controls(params.session_id)?
+                .move_helper_to_background(&params)
+                .await
+        }
+        .boxed()
     }
 
     fn write_command_input(
@@ -602,7 +648,11 @@ impl ProviderDriver for ClaudeDriver {
         &self,
         params: HelperStopParams,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        ready(self.stop_helper_at_token_limit(&params)).boxed()
+        ready(
+            self.live_run_controls(params.session_id)
+                .and_then(|controls| controls.stop_helper_at_token_limit(&params)),
+        )
+        .boxed()
     }
 
     fn stop_child_run(
@@ -644,7 +694,7 @@ impl ProviderDriver for ClaudeDriver {
     }
 
     fn session_options(&self) -> BoxFuture<'_, Result<Vec<ProviderSessionOption>, DriverError>> {
-        ready(Ok(Self::session_options())).boxed()
+        ready(Ok(claude_session_options())).boxed()
     }
 
     fn observed_options_for(&self, session_id: &SessionId) -> Option<ObservedProviderOptions> {
@@ -699,8 +749,9 @@ impl ProviderDriver for ClaudeDriver {
         self.shutdown(intent, deadline).boxed()
     }
 
+    // Until the daemon's start registers its places, each place is answered as an unlisted one.
     fn session_inbox_addresser(&self) -> Option<Arc<dyn SessionInboxAddresser>> {
-        self.session_inbox_addresser()
+        Some(Arc::clone(&self.inbox_addresser) as _)
     }
 
     fn deliver_session_message(

@@ -73,16 +73,6 @@ impl ClaudeRunControls {
 }
 
 impl ClaudeDriver {
-    /// Stops a helper at its token limit by denying its tool uses from the next on. Fails
-    /// `NoLiveSession`.
-    pub(crate) fn stop_helper_at_token_limit(
-        &self,
-        params: &HelperStopParams,
-    ) -> Result<(), DriverError> {
-        self.live_run_controls(params.session_id)?
-            .stop_helper_at_token_limit(params)
-    }
-
     /// Stops a helper for good from the console, answering how Claude Code took it. Fails as the
     /// stop request fails.
     pub(crate) async fn stop_child_run(

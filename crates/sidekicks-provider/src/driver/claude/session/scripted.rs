@@ -62,6 +62,7 @@ use crate::driver::claude::session::transport::inbound::{
 };
 use crate::driver::claude::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::driver::claude::spawn::settings::ClaudeSessionAdvisor;
+use crate::driver::contract::ProviderDriver;
 use crate::driver::session_control::CreateSessionParams;
 use crate::driver::test_registry::{new_agent_id, new_run_id, new_session_id};
 use crate::driver::{DriverServices, PROVIDERS};

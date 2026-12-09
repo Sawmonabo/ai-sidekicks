@@ -51,6 +51,7 @@ use crate::driver::claude::DESCRIPTOR;
 use crate::driver::claude::lifecycle::ClaudeDriver;
 use crate::driver::claude::session::permission_level::ClaudeCommandSandboxCheck;
 use crate::driver::command_sandbox::{CommandSandboxAvailability, MissingSandboxPrerequisite};
+use crate::driver::contract::ProviderDriver;
 use crate::driver::contract::params_and_results::DriverCliVersionReport;
 use crate::driver::mcp_server::status::McpServerStatusProducer;
 use crate::driver::ports::SessionRelaunchListener;

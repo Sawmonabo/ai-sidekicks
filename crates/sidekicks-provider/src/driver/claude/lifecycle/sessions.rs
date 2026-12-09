@@ -1,6 +1,6 @@
-//! A session's life on Claude Code: its create, resume and the person's restart, a fork or a cut of
-//! its conversation, a move to a new build, its close and the daemon's stop, its name, the purge
-//! of its conversations, and the messages its process took.
+//! A session's life on Claude Code: its resume and the person's restart, a fork or a cut of its
+//! conversation, a move to a new build, its close and the daemon's stop, its name, the purge of
+//! its conversations, and the messages its process took.
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -42,9 +42,9 @@ use crate::driver::rewind::{
 };
 use crate::driver::run_control::{FindTakenMessagesParams, TakenMessages};
 use crate::driver::session_control::{
-    CloseSessionParams, CreateSessionParams, DriverResumeResult, MoveSessionToForkParams,
-    MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderSessionHandle,
-    PurgeSessionParams, ResumeSessionParams, SessionCloseCause,
+    CloseSessionParams, DriverResumeResult, MoveSessionToForkParams, MoveSessionToForkResult,
+    NameSessionParams, ProviderBuildChange, PurgeSessionParams, ResumeSessionParams,
+    SessionCloseCause,
 };
 use crate::runtime_binding::store::RuntimeBinding;
 
@@ -58,14 +58,6 @@ struct ClaudeSessionClose {
 }
 
 impl ClaudeDriver {
-    /// Opens a session on a new conversation; see the establishment's create.
-    pub(crate) async fn create_session(
-        &self,
-        params: CreateSessionParams,
-    ) -> Result<ProviderSessionHandle, DriverError> {
-        self.parts()?.establishment.create(params).await
-    }
-
     /// Resumes a session's conversation in a fresh process, every failure on the `Failed` arm and
     /// a resume whose runs in progress all wait on the person, are pausing, or stop on the
     /// `Deferred` one; a live process that answers it is sent the person's answers on the held

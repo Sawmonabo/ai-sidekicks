@@ -14,6 +14,7 @@ use crate::driver::claude::session::scripted::channel::{ScriptedChannel, Scripte
 use crate::driver::claude::session::scripted::driver::{ScriptedDriver, create_params};
 use crate::driver::claude::session::scripted::settle;
 use crate::driver::claude::spawn::launch::ClaudeLaunchError;
+use crate::driver::contract::ProviderDriver;
 use crate::driver::contract::error::DriverError;
 use crate::driver::session_control::{CloseSessionParams, CreateSessionParams, SessionCloseCause};
 use crate::driver::test_registry::new_session_id;
