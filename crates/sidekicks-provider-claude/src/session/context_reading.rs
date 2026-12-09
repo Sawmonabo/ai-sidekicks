@@ -490,6 +490,8 @@ pub(crate) fn compose_claude_context_read(
                 session_override: false,
             },
             usage,
+            // The readings' intake stamps the session's compacting state over it.
+            is_compacting: false,
         },
         model: reply.model.filter(|model| !model.is_empty()),
         memory_files,

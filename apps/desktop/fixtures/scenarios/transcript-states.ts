@@ -298,7 +298,7 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
   }),
   {
     atMs: 2_100,
-    kind: "agent.run.context.compacted",
+    kind: "session.context.compacted",
     // The compaction seam, with no token counts or summary, so the seam draws its bare form.
     payload: { sessionId: SESSION_ID, runId: RUN_IMPLEMENTER, provider: "claude" },
   },
@@ -399,7 +399,7 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
     atMs: 2_860,
     // The compaction inside the child folds the provider's context, not the session's log, so
     // the child's summary stays whole across it.
-    kind: "agent.run.context.compacted",
+    kind: "session.context.compacted",
     payload: { sessionId: SESSION_ID, runId: RUN_ARCHITECT_CHILD, provider: "claude" },
   },
   lane.tool(RUN_IMPLEMENTER, {

@@ -1,12 +1,13 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// A session's own controls and the reads behind its composer chips. Every method names the session it acts on, and every setting it changes belongs to that session alone.
+// A session's own controls and the reads behind its composer chips, the compaction of its conversation among them. Every method names the session it acts on, and every setting it changes belongs to that session alone.
 
 import type { SubscribeAcknowledgmentResponse } from "../../jsonrpc/streaming.js";
 import type { McpServerStatus } from "../../mcp/server.js";
 import type { EmptyPayload } from "../../method-descriptor.js";
 import type { ProviderCommandEntry } from "../../provider/driver/commands.js";
+import type { SessionContextCompactResponse } from "../../provider/driver/compaction.js";
 import type { ProviderId } from "../../provider/id.js";
 import type { AgentQueueItemCreateResponse } from "../../run/queue.js";
 import type { SessionBudgetState, TokensPerRun, UsdMicros } from "../cost.js";
@@ -349,6 +350,21 @@ export interface SessionSideQuestionAskResponse {
   sideQuestionId: SideQuestionId;
 }
 /**
+ * Asks the provider to compact the session's conversation, whether a run is live or the session
+ * is at rest. The answer's `refused` and `failed` arms are data a caller branches on, never a
+ * refusal.
+ */
+export interface SessionContextCompactRequest {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The caller's own key for this compaction.
+   */
+  clientIdempotencyKey: string;
+}
+/**
  * Starts the provider's own review as the session's next queued item: admitted at once on an
  * idle session, behind a running turn otherwise, and waking a session with no process as a
  * message does. Answers the queued item as a send answers it; its report lands as the agent's
@@ -542,6 +558,11 @@ export interface SessionControlMethodDescriptors {
     readonly procedureType: "mutation";
     readonly mutating: true;
   };
+  readonly "session.context.compact": {
+    readonly method: "session.context.compact";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+  };
   readonly "session.codeReview.start": {
     readonly method: "session.codeReview.start";
     readonly procedureType: "mutation";
@@ -609,6 +630,10 @@ export interface SessionControlMethodTypes {
     readonly params: SessionSideQuestionAskRequest;
     readonly result: SessionSideQuestionAskResponse;
   };
+  readonly "session.context.compact": {
+    readonly params: SessionContextCompactRequest;
+    readonly result: SessionContextCompactResponse;
+  };
   readonly "session.codeReview.start": {
     readonly params: SessionCodeReviewStartRequest;
     readonly result: AgentQueueItemCreateResponse;
@@ -674,6 +699,11 @@ export const SESSION_CONTROL_METHOD_DESCRIPTORS: SessionControlMethodDescriptors
     }),
     "session.sideQuestion.ask": /* @__PURE__ */ Object.freeze({
       method: "session.sideQuestion.ask",
+      procedureType: "mutation",
+      mutating: true,
+    }),
+    "session.context.compact": /* @__PURE__ */ Object.freeze({
+      method: "session.context.compact",
       procedureType: "mutation",
       mutating: true,
     }),

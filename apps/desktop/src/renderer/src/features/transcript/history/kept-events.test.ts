@@ -136,7 +136,7 @@ describe("letting go of the calls a long run's window leaves out", () => {
     // Five calls, a notice that the context was compacted, four more calls.
     const runEvents = runBetweenMessages(10).map((event) =>
       event.sequence === 6
-        ? { ...event, kind: "agent.run.context.compacted", payload: { ...event.payload } }
+        ? { ...event, kind: "session.context.compacted", payload: { ...event.payload } }
         : event,
     );
     const [message, ...rest] = runEvents;

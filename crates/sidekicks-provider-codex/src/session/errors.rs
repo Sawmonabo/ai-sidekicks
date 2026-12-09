@@ -18,6 +18,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::error::{
     DriverError, PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE, bound_failure_detail,
+    session_turn_in_flight_refusal,
 };
 use sidekicks_provider::driver::error_causes::{
     RequestUnanswered, UNSPECIFIED_PROVIDER_FAILURE_DETAIL, provider_failure_refusal,
@@ -72,9 +73,6 @@ const CODEX_TURN_NOT_FOUND_MESSAGE: &str = "turn not found: ";
 /// The words of Codex's refusal to read a thread it holds neither loaded nor stored: an internal
 /// worker's, or an ephemeral one's once it is unloaded.
 const CODEX_THREAD_NOT_LOADED_MESSAGE: &str = "thread not loaded";
-
-/// The `data.reason` a turn refused while another of the session's turns is in flight carries.
-const SESSION_TURN_IN_FLIGHT_REASON: &str = "sessionTurnInFlight";
 
 /// Which state holds a session's slot when a create is refused; a create is refused in all three,
 /// since a second start would orphan a process.
@@ -558,11 +556,7 @@ impl From<CodexError> for DriverError {
             CodexError::SessionTurnInFlight { session_id } => {
                 let session_id = *session_id;
                 Self::from(
-                    DomainError::new(error.to_string(), RefusalCode::ProviderUnavailable)
-                        .with_detail(json!({
-                            "sessionId": session_id,
-                            "reason": SESSION_TURN_IN_FLIGHT_REASON,
-                        }))
+                    session_turn_in_flight_refusal(error.to_string(), session_id)
                         .with_source(error),
                 )
             }

@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use sidekicks_contracts::provider::driver::compaction::AgentRunContextCompactResponse;
+use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_provider::driver::contract::params_and_results::CompactContextParams;
 
@@ -57,11 +57,10 @@ async fn an_executor_s_end_restarts_its_service_under_the_recovery_s_mark() {
     );
 }
 
-// A compaction ends applied, with no boundary position, once Codex completes its compaction item.
-// The compaction's turn opens a run of its own, which takes the turn's end, so the turn's end
-// settles nothing and only the item's completion ends the wait. Killed by waiting on any frame
-// Codex does not send, which leaves the wait unsettled until the timeout fails it, or by answering
-// a boundary position the item never states.
+// A compaction ends applied once Codex completes its compaction item. The compaction's turn opens
+// a run of its own, which takes the turn's end, so the turn's end settles nothing and only the
+// item's completion ends the wait. Killed by waiting on any frame Codex does not send, which
+// leaves the wait unsettled until the timeout fails it.
 #[tokio::test]
 async fn a_compaction_ends_applied_on_codexs_compaction_item() {
     let LiveCodexSession {
@@ -74,11 +73,8 @@ async fn a_compaction_ends_applied_on_codexs_compaction_item() {
     } = LiveCodexSession::idle().await;
     // The daemon gives a turn Codex starts on an idle session a run of its own, as it does the
     // compaction's turn.
-    daemon_turn_bindings.open_on(binding_id.clone());
-    let compacting = driver.compact_context(CompactContextParams {
-        session_id,
-        binding_id,
-    });
+    daemon_turn_bindings.open_on(binding_id);
+    let compacting = driver.compact_context(CompactContextParams { session_id });
     let answering = async {
         let request = scripted.next_request("thread/compact/start").await;
         let script = &scripted.script;
@@ -100,9 +96,7 @@ async fn a_compaction_ends_applied_on_codexs_compaction_item() {
 
     assert_eq!(
         compacted.expect("the compaction is answered"),
-        AgentRunContextCompactResponse::Applied {
-            boundary_position: None,
-        }
+        SessionContextCompactResponse::Applied {}
     );
 }
 

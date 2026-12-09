@@ -13,6 +13,7 @@ use sidekicks_contracts::session::controls::events::RunSafetyBufferingUpdatedPay
 use sidekicks_contracts::turn::{ProviderTurnId, TurnTasksUpdate};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::scrub_credentials;
+use sidekicks_provider::compaction_wait::CompactionTurnEnd;
 use sidekicks_provider::driver::contract::error::read_provider_words;
 use sidekicks_provider::driver::run_control::SteerTurnEndedError;
 use sidekicks_provider::record_readers::read_non_empty_string;
@@ -214,9 +215,10 @@ impl CodexFrameDelivery {
             None => {
                 // A turn no run holds ends any compaction wait still armed on its conversation; a
                 // compaction that ran completed its item before its turn's end.
-                self.dependencies
-                    .pending_compactions
-                    .observe_turn_end(&codex_compaction_wait_key(record, &thread_id));
+                self.dependencies.pending_compactions.observe_turn_end(
+                    &codex_compaction_wait_key(record, &thread_id),
+                    CompactionTurnEnd::default(),
+                );
                 report_unattributed(TURN_COMPLETED_METHOD, Some(&turn_id));
             }
             Some(turn_run) => {

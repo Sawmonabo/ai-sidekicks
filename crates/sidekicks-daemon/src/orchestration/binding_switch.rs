@@ -28,6 +28,7 @@ pub(crate) fn account_state_of(error: &DriverError) -> AgentBindingSwitchAccount
         | DriverError::SkillNotListed(_)
         | DriverError::NoPersonServerEntry(_)
         | DriverError::SignInFailed(_)
+        | DriverError::SessionTurnInFlight { .. }
         | DriverError::Internal(_) => None,
     };
     match code {

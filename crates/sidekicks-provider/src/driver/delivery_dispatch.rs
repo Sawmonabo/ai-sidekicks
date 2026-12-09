@@ -110,5 +110,6 @@ fn scoped_row_session(row: &SessionScopedRow) -> SessionId {
         SessionScopedRow::OutputStyleChanged(payload) => payload.session_id,
         SessionScopedRow::GoalUpdated(payload) => payload.session_id,
         SessionScopedRow::GoalCleared(payload) => payload.session_id,
+        SessionScopedRow::ContextCompacted(payload) => payload.session_id,
     }
 }

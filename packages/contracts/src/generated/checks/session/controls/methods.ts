@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// A session's own controls and the reads behind its composer chips. Every method names the session it acts on, and every setting it changes belongs to that session alone.
+// A session's own controls and the reads behind its composer chips, the compaction of its conversation among them. Every method names the session it acts on, and every setting it changes belongs to that session alone.
 
 import { type CompiledSchemaCheck, ucs2length } from "../../../../schema-check.js";
 import type {

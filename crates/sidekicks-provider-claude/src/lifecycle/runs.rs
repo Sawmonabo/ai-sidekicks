@@ -5,7 +5,7 @@
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBinding, ProviderCommandBindingGroup,
 };
-use sidekicks_contracts::provider::driver::compaction::AgentRunContextCompactResponse;
+use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -106,14 +106,15 @@ impl ClaudeDriver {
         })
     }
 
-    /// Compacts the live session's context with Claude Code's own `/compact`.
+    /// Compacts the live session's conversation with Claude Code's own `/compact`. Fails with
+    /// `DriverError::SessionTurnInFlight`, nothing sent, while a turn of the session is held.
     pub(crate) async fn compact_context(
         &self,
         params: CompactContextParams,
-    ) -> Result<AgentRunContextCompactResponse, DriverError> {
+    ) -> Result<SessionContextCompactResponse, DriverError> {
         let parts = self.parts()?;
         let live = parts.run_start.live_session(params.session_id)?;
-        Ok(compact_claude_context(&live, &parts.run_start, &self.pending_compactions).await?)
+        compact_claude_context(&live, &parts.run_start, &self.pending_compactions).await
     }
 
     /// The session's commands, as one group carrying the params' run and binding: a live session's

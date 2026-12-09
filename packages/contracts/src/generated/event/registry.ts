@@ -127,7 +127,7 @@ export type SessionEventType =
   | "usage.contextWindow.updated"
   | "usage.rateLimit.updated"
   | "usage.apiRequest.retried"
-  | "agent.run.context.compacted"
+  | "session.context.compacted"
   | "agent.turn.rerouted"
   | "daemon.recovery.attempted"
   | "daemon.recovery.succeeded"

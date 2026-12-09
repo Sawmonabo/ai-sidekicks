@@ -549,13 +549,17 @@ impl CodexSessionIntake {
                 let asked = parts.side_questions.ask(record, &params).await;
                 let _unheard = reply.send(asked);
             }
+            CodexLifecycleCall::BeginCompaction { reply } => {
+                // The turn check and the conversation's reading are made together on the task.
+                let begun = if record.is_turn_in_flight(None) {
+                    None
+                } else {
+                    Some(read_conversation(record))
+                };
+                let _unheard = reply.send(begun);
+            }
             CodexLifecycleCall::ReadConversation { reply } => {
-                let _unheard = reply.send(CodexConversationReading {
-                    connection: record.service.connection(),
-                    provider_account_id: record.provider_account_id.clone(),
-                    thread_id: record.thread_id.clone(),
-                    wait_key: codex_compaction_wait_key(record, &record.thread_id),
-                });
+                let _unheard = reply.send(read_conversation(record));
             }
             CodexLifecycleCall::ReadRunningCommand { item_id, reply } => {
                 let reading = record
@@ -808,6 +812,16 @@ fn read_held_runs(record: &CodexSessionRecord) -> Vec<RunId> {
         }
     }
     runs
+}
+
+// The record's live conversation, with the key its compaction waits on.
+fn read_conversation(record: &CodexSessionRecord) -> CodexConversationReading {
+    CodexConversationReading {
+        connection: record.service.connection(),
+        provider_account_id: record.provider_account_id.clone(),
+        thread_id: record.thread_id.clone(),
+        wait_key: codex_compaction_wait_key(record, &record.thread_id),
+    }
 }
 
 // The turn a `turn/completed` of the session's own conversation ended.

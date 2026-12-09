@@ -221,13 +221,11 @@ pub struct GetCapabilitiesResult {
     pub output_speed_levels: Option<Vec<ProviderToken>>,
 }
 
-/// Params of `compact_context` (gated on `contextCompaction`); addresses one binding.
+/// Params of `compact_context` (gated on `contextCompaction`); addresses the session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompactContextParams {
     /// The session.
     pub session_id: SessionId,
-    /// The binding.
-    pub binding_id: RuntimeBindingId,
 }
 
 /// Params of `list_provider_commands` (gated on `providerCommands`); addresses one binding, with

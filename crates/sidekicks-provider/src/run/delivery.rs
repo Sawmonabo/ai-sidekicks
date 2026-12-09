@@ -17,7 +17,7 @@ use sidekicks_contracts::event::envelope::{
 };
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::event::usage::{
-    AgentRunContextCompactedPayload, AgentTurnReroutedPayload, UsageApiRequestRetriedPayload,
+    AgentTurnReroutedPayload, SessionContextCompactedPayload, UsageApiRequestRetriedPayload,
     UsageContextWindowUpdatedPayload, UsageCostUpdatedPayload, UsageRateLimitUpdatedPayload,
     UsageTokenCountRecordedPayload,
 };
@@ -400,9 +400,9 @@ late_appendable_rows! {
         SessionEvent::UsageContextWindowUpdated,
     /// `usage.apiRequest.retried`.
     UsageApiRequestRetried(UsageApiRequestRetriedPayload) => SessionEvent::UsageApiRequestRetried,
-    /// `agent.run.context.compacted`.
-    AgentRunContextCompacted(AgentRunContextCompactedPayload) =>
-        SessionEvent::AgentRunContextCompacted,
+    /// `session.context.compacted` of a compaction that ran in a live run's turn.
+    SessionContextCompacted(SessionContextCompactedPayload) =>
+        SessionEvent::SessionContextCompacted,
     /// `agent.turn.rerouted`.
     AgentTurnRerouted(AgentTurnReroutedPayload) => SessionEvent::AgentTurnRerouted,
 }
@@ -456,7 +456,7 @@ unstamped_rows! {
 /// A row about the session as a whole, on no binding: a side question's answer, which never
 /// enters the conversation, and its usage, which no run counts, a priced request's costs, which
 /// may come after its run's binding closed, a change of the session's own advisor or output
-/// style, and a change of an agent's goal, which outlives any one run.
+/// style, a change of an agent's goal, which outlives any one run, and a compaction no run holds.
 #[derive(Debug)]
 pub enum SessionScopedRow {
     /// `session.sideQuestion.answered`.
@@ -475,6 +475,8 @@ pub enum SessionScopedRow {
     GoalUpdated(SessionGoalUpdatedPayload),
     /// `session.goal.cleared`.
     GoalCleared(SessionGoalClearedPayload),
+    /// `session.context.compacted` of a compaction no run holds.
+    ContextCompacted(SessionContextCompactedPayload),
 }
 
 /// A row about the machine rather than a session, on no binding: an account's quota reading, which
@@ -598,6 +600,11 @@ impl SessionScopedRow {
                 payload.session_id,
                 Vec::new(),
                 SessionEvent::SessionGoalCleared(payload),
+            ),
+            Self::ContextCompacted(payload) => (
+                payload.session_id,
+                Vec::new(),
+                SessionEvent::SessionContextCompacted(payload),
             ),
         }
     }

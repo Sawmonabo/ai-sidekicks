@@ -76,7 +76,7 @@ describe("the transcript feed — find reaches a match a fold hides", () => {
         sessionId: SESSION_ID,
         sequence: 3,
         cursor: transcriptFixtureStreamCursor(3),
-        kind: "agent.run.context.compacted",
+        kind: "session.context.compacted",
         occurredAt: transcriptFixtureStampAt(3),
         payload: { sessionId: SESSION_ID, runId: LIVE_RUN_ID },
         runStamp: { position: 3, epoch: 0 },

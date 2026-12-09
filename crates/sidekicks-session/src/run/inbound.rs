@@ -704,7 +704,8 @@ fn session_row_statements(row: &SessionScopedRow) -> Vec<WriteStatement> {
         | SessionScopedRow::UsageCostUpdated(_)
         | SessionScopedRow::OutputStyleChanged(_)
         | SessionScopedRow::GoalUpdated(_)
-        | SessionScopedRow::GoalCleared(_) => Vec::new(),
+        | SessionScopedRow::GoalCleared(_)
+        | SessionScopedRow::ContextCompacted(_) => Vec::new(),
     }
 }
 
@@ -725,7 +726,7 @@ fn late_row_statements(row: &LateAppendableRow) -> Vec<WriteStatement> {
         | LateAppendableRow::SessionProviderStatusReported(_)
         | LateAppendableRow::UsageContextWindowUpdated(_)
         | LateAppendableRow::UsageApiRequestRetried(_)
-        | LateAppendableRow::AgentRunContextCompacted(_)
+        | LateAppendableRow::SessionContextCompacted(_)
         | LateAppendableRow::AgentTurnRerouted(_) => Vec::new(),
     }
 }
@@ -783,7 +784,7 @@ fn tool_call_opening_of(row: &LateAppendableRow) -> Option<(RunId, String)> {
         | LateAppendableRow::UsageTokenCountRecorded(_)
         | LateAppendableRow::UsageContextWindowUpdated(_)
         | LateAppendableRow::UsageApiRequestRetried(_)
-        | LateAppendableRow::AgentRunContextCompacted(_)
+        | LateAppendableRow::SessionContextCompacted(_)
         | LateAppendableRow::AgentTurnRerouted(_) => return None,
     };
     Some((run_id, tool_call_id?.as_str().to_owned()))

@@ -440,5 +440,7 @@ fn compose_context_reading(
             session_override: false,
         },
         usage,
+        // The readings' intake stamps the session's compacting state over it.
+        is_compacting: false,
     })
 }

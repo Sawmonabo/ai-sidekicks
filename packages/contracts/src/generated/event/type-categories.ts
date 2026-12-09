@@ -123,7 +123,7 @@ export const SESSION_EVENT_CATEGORY_RECORD = {
   "usage.contextWindow.updated": "usageTelemetry",
   "usage.rateLimit.updated": "usageTelemetry",
   "usage.apiRequest.retried": "usageTelemetry",
-  "agent.run.context.compacted": "usageTelemetry",
+  "session.context.compacted": "usageTelemetry",
   "agent.turn.rerouted": "usageTelemetry",
   "daemon.recovery.attempted": "recoveryEvents",
   "daemon.recovery.succeeded": "recoveryEvents",

@@ -176,8 +176,8 @@ import type {
   ToolCallFailedPayload,
 } from "./declared-variants.js";
 import type {
-  AgentRunContextCompactedPayload,
   AgentTurnReroutedPayload,
+  SessionContextCompactedPayload,
   UsageApiRequestRetriedPayload,
   UsageContextWindowUpdatedPayload,
   UsageCostUpdatedPayload,
@@ -255,7 +255,7 @@ export const SESSION_EVENT_TYPES = [
   "usage.contextWindow.updated",
   "usage.rateLimit.updated",
   "usage.apiRequest.retried",
-  "agent.run.context.compacted",
+  "session.context.compacted",
   "agent.turn.rerouted",
   "session.activated",
   "session.archived",
@@ -635,8 +635,8 @@ export type SessionEvent =
       payload: UsageApiRequestRetriedPayload;
     }
   | {
-      type: "agent.run.context.compacted";
-      payload: AgentRunContextCompactedPayload;
+      type: "session.context.compacted";
+      payload: SessionContextCompactedPayload;
     }
   | {
       type: "agent.turn.rerouted";

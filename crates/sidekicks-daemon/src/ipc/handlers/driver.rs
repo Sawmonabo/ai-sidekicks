@@ -1,9 +1,8 @@
-//! The driver methods a client calls: each installed provider's models and modes, the compaction
-//! of one run's context, the commands an agent's providers publish, and the provider sessions
-//! typed in a terminal that a provider's shared service holds, with each one's provider words. A
-//! call that names a session is refused by the session first, then the run or agent it names, then
-//! the binding, and only then by a driver; the terminal sessions' list names none and is refused by
-//! none but a driver.
+//! The driver methods a client calls: each installed provider's models and modes, the commands an
+//! agent's providers publish, and the provider sessions typed in a terminal that a provider's
+//! shared service holds, with each one's provider words. A call that names a session is refused by
+//! the session first, then the agent it names, then the binding, and only then by a driver; the
+//! terminal sessions' list names none and is refused by none but a driver.
 
 use std::sync::Arc;
 
@@ -18,13 +17,11 @@ use sidekicks_contracts::provider::driver::capabilities::{ProviderModel, find_pr
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBinding, ProviderCommandListResponse,
 };
-use sidekicks_contracts::provider::driver::compaction::AgentRunContextCompactResponse;
 use sidekicks_contracts::provider::driver::methods::{
-    AgentRunContextCompact, AgentRunContextCompactRequest, ProviderAccountReadFailure,
-    ProviderCommandList, ProviderCommandListRequest, ProviderModeList, ProviderModeListResponse,
-    ProviderModeReport, ProviderModelList, ProviderModelListResponse, ProviderModelReport,
-    ProviderModelsFailed, ProviderModelsListed, ProviderModesFailed, ProviderModesListed,
-    ProviderReadFailure,
+    ProviderAccountReadFailure, ProviderCommandList, ProviderCommandListRequest, ProviderModeList,
+    ProviderModeListResponse, ProviderModeReport, ProviderModelList, ProviderModelListResponse,
+    ProviderModelReport, ProviderModelsFailed, ProviderModelsListed, ProviderModesFailed,
+    ProviderModesListed, ProviderReadFailure,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::{
@@ -44,7 +41,7 @@ use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
-    CompactContextParams, ListModelsParams, ListModesParams, ListProviderCommandsParams,
+    ListModelsParams, ListModesParams, ListProviderCommandsParams,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::pricing::rule::RequestPricer;
@@ -52,10 +49,7 @@ use sidekicks_provider::pricing::store::HeldPriceList;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::driver_resolution::read_session_driver;
 use sidekicks_session::run::agent::{SessionLead, read_session_lead};
-use sidekicks_session::run::live_bindings::{
-    AgentBindingResolution, RunBindingResolution, resolve_agent_bindings, resolve_run_binding,
-};
-use sidekicks_session::run::refusals::RunRefusal;
+use sidekicks_session::run::live_bindings::{AgentBindingResolution, resolve_agent_bindings};
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -64,10 +58,9 @@ use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_
 
 use crate::orchestration::session_directory::SessionDirectory;
 
-/// The statements the driver methods prepare on a read connection: the session's row, the lead's
-/// binding, the run's row, its bindings and its provider, the session's live runs, a binding's row,
-/// and whether the log names an agent.
-pub(crate) const DRIVER_METHODS_STATEMENT_CAPACITY: usize = 8;
+/// The statements the driver methods prepare on a read connection themselves: the session's row
+/// and the lead's binding. An agent's live bindings are read through the live-binding set.
+pub(crate) const DRIVER_METHODS_STATEMENT_CAPACITY: usize = 2;
 
 /// What the driver methods read and act through.
 pub(crate) struct DriverMethodSources {
@@ -110,9 +103,8 @@ struct CatalogRead {
 // What one read of a provider's models answered.
 type ModelsRead = Result<Vec<ProviderModel>, DriverError>;
 
-/// Registers `provider.model.list`, `provider.mode.list`, `agent.run.context.compact`,
-/// `provider.command.list` and `provider.terminalSession.list` over `sources`. Fails the start
-/// when one is already registered.
+/// Registers `provider.model.list`, `provider.mode.list`, `provider.command.list` and
+/// `provider.terminalSession.list` over `sources`. Fails the start when one is already registered.
 pub(crate) fn register_driver_methods(
     registry: &mut MethodRegistryBuilder,
     sources: &Arc<DriverMethodSources>,
@@ -126,11 +118,6 @@ pub(crate) fn register_driver_methods(
     registry.register::<ProviderModeList, _>(move |request, _context: HandlerContext| {
         let sources = Arc::clone(&mode_sources);
         async move { list_modes(&sources, request.session_id).await }.boxed()
-    })?;
-    let compact_sources = Arc::clone(sources);
-    registry.register::<AgentRunContextCompact, _>(move |request, _context: HandlerContext| {
-        let sources = Arc::clone(&compact_sources);
-        async move { compact_context(&sources, request).await }.boxed()
     })?;
     let command_sources = Arc::clone(sources);
     registry.register::<ProviderCommandList, _>(move |request, _context: HandlerContext| {
@@ -291,50 +278,6 @@ async fn list_modes(
         })
         .collect();
     Ok(ProviderModeListResponse { providers })
-}
-
-// Refused in order: the session, then the run, then a run with no live binding, then a provider
-// no driver answers, then a driver without the flag; the driver's answer is data.
-async fn compact_context(
-    sources: &DriverMethodSources,
-    request: AgentRunContextCompactRequest,
-) -> Result<AgentRunContextCompactResponse, HandlerError> {
-    let AgentRunContextCompactRequest { session_id, run_id } = request;
-    let resolution = sources
-        .pool
-        .read(
-            ReadLength::Short,
-            move |reader| -> Result<_, DriverMethodReadError> {
-                if !session_exists(reader, &session_id)? {
-                    return Ok(None);
-                }
-                Ok(Some(resolve_run_binding(reader, &session_id, &run_id)?))
-            },
-        )
-        .await?;
-    let (provider, binding_id) = match resolution {
-        None => return Err(session_not_found(&session_id).into()),
-        Some(RunBindingResolution::UnknownRun {}) => {
-            return Err(DomainError::from(RunRefusal::NotFound { run_id }).into());
-        }
-        Some(RunBindingResolution::NoLiveBinding {}) => {
-            return Err(no_live_binding(json!({ "runId": run_id })).into());
-        }
-        Some(RunBindingResolution::Bound {
-            provider_name,
-            binding_id,
-        }) => (provider_name, binding_id),
-    };
-    let driver = sources.providers.lookup(&provider)?;
-    sources
-        .providers
-        .check_capability(&provider, DriverCapabilityFlag::ContextCompaction)?;
-    Ok(driver
-        .compact_context(CompactContextParams {
-            session_id,
-            binding_id,
-        })
-        .await?)
 }
 
 // Refused in order: the session, then an agent the log names nowhere, then an agent with no live
@@ -645,6 +588,7 @@ fn provider_outcome<Read, Report>(
             | DriverError::SkillNotListed(_)
             | DriverError::NoPersonServerEntry(_)
             | DriverError::SignInFailed(_)
+            | DriverError::SessionTurnInFlight { .. }
             | DriverError::Internal(_)),
         ) => {
             let failure = read_failure(&provider_name, failure);
@@ -688,8 +632,8 @@ fn declaration_text(text: &'static str) -> ProviderDeclarationText {
         .expect("the provider table's build check holds a descriptor's words")
 }
 
-// The refusal of a call whose run or agent has no live binding: none was started, or its process
-// is gone.
+// The refusal of a call whose agent has no live binding: none was started, or its process is
+// gone.
 fn no_live_binding(detail: Value) -> DomainError {
     DomainError::new(
         "No live provider binding serves that request",

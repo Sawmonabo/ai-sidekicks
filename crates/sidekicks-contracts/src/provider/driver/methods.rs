@@ -1,8 +1,8 @@
-//! The driver methods a client calls (`provider.model.list`, `provider.mode.list`,
-//! `provider.command.list` and `agent.run.context.compact`), their requests and replies. Every
-//! list answers for every provider as a list grouped by `providerName`, never a merged array:
-//! model and mode ids collide across providers, so grouping keeps one provider's value from being
-//! sent through an agent bound to another.
+//! The driver methods a client calls (`provider.model.list`, `provider.mode.list` and
+//! `provider.command.list`), their requests and replies. Every list answers for every provider as
+//! a list grouped by `providerName`, never a merged array: model and mode ids collide across
+//! providers, so grouping keeps one provider's value from being sent through an agent bound to
+//! another.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -13,10 +13,8 @@ use crate::method::methods;
 use crate::provider::account::record::ProviderAccountId;
 use crate::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use crate::provider::driver::commands::ProviderCommandListResponse;
-use crate::provider::driver::compaction::AgentRunContextCompactResponse;
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::id::ProviderId;
-use crate::run::id::RunId;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::Never;
@@ -227,18 +225,6 @@ pub struct ProviderModeListResponse {
     pub providers: Vec<ProviderModeReport>,
 }
 
-/// The request of `agent.run.context.compact`, the person's compaction of one run's context. The
-/// reply's `refused` and `failed` arms are data a caller branches on, never a refusal.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct AgentRunContextCompactRequest {
-    /// The session, the scope checked first.
-    pub session_id: SessionId,
-    /// The run within it.
-    pub run_id: RunId,
-}
-
 /// The request of `provider.command.list`: the commands and skills one agent's providers
 /// publish, one group per live binding the agent holds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -269,20 +255,6 @@ methods! {
             result: ProviderModeListResponse,
             refusals: [SessionNotFound, ProviderUnavailable, ProviderTimeout],
         },
-        /// Compacts one run's provider-side context.
-        AgentRunContextCompact = mutation "agent.run.context.compact" {
-            mutating: true,
-            params: AgentRunContextCompactRequest,
-            result: AgentRunContextCompactResponse,
-            refusals: [
-                SessionNotFound,
-                AgentRunNotFound,
-                ProviderNotFound,
-                ProviderUnavailable,
-                ProviderCapabilityUnsupported,
-                ProviderTimeout,
-            ],
-        },
         /// Lists the commands and skills an agent's providers publish.
         ProviderCommandList = query "provider.command.list" {
             mutating: false,
@@ -304,8 +276,7 @@ methods! {
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "provider/driver/methods",
     doc: "The driver methods a client calls (`provider.model.list`, `provider.mode.list`, \
-          `provider.command.list`, `agent.run.context.compact`), their requests and replies, \
-          grouped by provider.",
+          `provider.command.list`), their requests and replies, grouped by provider.",
     definitions: &[
         Definition::read::<ProviderModelListRequest>(),
         Definition::read::<ProviderModeListRequest>(),
@@ -319,7 +290,6 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProviderModesFailed>(),
         Definition::read::<ProviderModeReport>(),
         Definition::read::<ProviderModeListResponse>(),
-        Definition::read::<AgentRunContextCompactRequest>(),
         Definition::read::<ProviderCommandListRequest>(),
     ],
     constants: TS_CONSTANTS,

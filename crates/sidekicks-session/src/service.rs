@@ -91,8 +91,9 @@ const SELECT_TAGS_SQL: &str =
 // agent in and each agent's newest binding switch read the type index. `UNION ALL`, since the arms
 // name different events and a sorting `UNION` would trade the type index for a walk of the whole
 // log in sequence order; the envelope read orders them. A live run with no such row answers NULL,
-// which the outer select drops. Each newest pick takes the newest readable row, so a damaged or
-// skipped newer one never hides the fact before it.
+// which the outer select drops; a compaction no run held names none, so no live run's arm picks
+// it. Each newest pick takes the newest readable row, so a damaged or skipped newer one never
+// hides the fact before it.
 //
 // The notices that stand: each provider's crash loop until the person's restart, a build move or a
 // new start's reading of that provider ends it; the newest ignored-settings notice per provider and
@@ -103,7 +104,7 @@ const SELECT_TAGS_SQL: &str =
 // warning, whose count the session keeps.
 static SELECT_STANDING_SEQUENCES_SQL: LazyLock<String> = LazyLock::new(|| {
     let window_update = SessionEventType::UsageContextWindowUpdated.as_str();
-    let compacted = SessionEventType::AgentRunContextCompacted.as_str();
+    let compacted = SessionEventType::SessionContextCompacted.as_str();
     let control_changed = SessionEventType::TerminalControlChanged.as_str();
     let session_created = SessionEventType::SessionCreated.as_str();
     let run_queued = SessionEventType::AgentRunQueued.as_str();

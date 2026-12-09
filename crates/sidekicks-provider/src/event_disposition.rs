@@ -164,7 +164,7 @@ impl NormalizedEventKind {
             Self::Notification => Adopt(SessionEventType::SessionNoticePosted),
             Self::ApiRetry => Adopt(SessionEventType::UsageApiRequestRetried),
             // The provider's compaction, apart from the daemon's own event compaction.
-            Self::CompactBoundary => Adopt(SessionEventType::AgentRunContextCompacted),
+            Self::CompactBoundary => Adopt(SessionEventType::SessionContextCompacted),
             Self::RateLimits => Adopt(SessionEventType::UsageRateLimitUpdated),
             Self::ModelRerouted => Adopt(SessionEventType::AgentTurnRerouted),
             Self::ThreadRenamed => Adopt(SessionEventType::SessionRenamed),

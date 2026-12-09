@@ -67,7 +67,7 @@ const FIND_QUERIES = ["read", "4 ms"] as const;
 
 /** A stand-in renderer that draws nothing for two wire types, one of them a system message. */
 function drawsBody(row: ProjectedTranscriptRow): boolean {
-  return row.type !== "agent.run.starting" && row.type !== "agent.run.context.compacted";
+  return row.type !== "agent.run.starting" && row.type !== "session.context.compacted";
 }
 
 /** Every window the feed derives from one log, the rows still changing in it, and each find. */
@@ -630,7 +630,7 @@ function longRunScript(): readonly ScriptEntry[] {
     });
   const compacted = (runId: string): ScriptEntry => ({
     atMs: nextAtMs(),
-    kind: "agent.run.context.compacted",
+    kind: "session.context.compacted",
     payload: { sessionId: SESSION_ID, runId },
   });
   const personSays = (message: string): ScriptEntry => ({

@@ -148,14 +148,14 @@ describe("run groups — one unbroken stretch of a run under each header", () =>
     const runGroups = groupRowsByRun(
       [
         // Before the run has a call, so it stands on its own.
-        generalRow({ id: "early-notice", sequence: 1, type: "agent.run.context.compacted" }),
+        generalRow({ id: "early-notice", sequence: 1, type: "session.context.compacted" }),
         ...callPair("run-a", 2),
-        generalRow({ id: "session-notice", sequence: 4, type: "agent.run.context.compacted" }),
+        generalRow({ id: "session-notice", sequence: 4, type: "session.context.compacted" }),
         // Another run's notification is not run a's, so it neither joins nor breaks run a.
         runRow({
           id: "b-notice",
           sequence: 5,
-          type: "agent.run.context.compacted",
+          type: "session.context.compacted",
           runId: "run-b",
           position: 1,
         }),

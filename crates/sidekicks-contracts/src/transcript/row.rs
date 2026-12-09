@@ -77,10 +77,8 @@ const INTERACTIVE_REQUEST_TYPES_WITHOUT_REQUIRED_RUN: [SessionEventType; 10] = [
 
 /// The `usageTelemetry` types whose payload requires `runId`, listed positively because the
 /// category's shared shape leaves it optional: a session-scoped budget warning is a real row.
-const USAGE_TELEMETRY_TYPES_WITH_REQUIRED_RUN: [SessionEventType; 2] = [
-    SessionEventType::AgentRunContextCompacted,
-    SessionEventType::AgentTurnRerouted,
-];
+const USAGE_TELEMETRY_TYPES_WITH_REQUIRED_RUN: [SessionEventType; 1] =
+    [SessionEventType::AgentTurnRerouted];
 
 /// The `approvalFlow` types whose payload requires `runId`: an ask, its answer and its end belong
 /// to the run that raised it. `approval.rule.revoked` is decided per row by its payload.

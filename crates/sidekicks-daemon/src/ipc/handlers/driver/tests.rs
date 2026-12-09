@@ -24,6 +24,7 @@ use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
 use sidekicks_provider::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_descriptor_of};
 use sidekicks_provider::driver::test_registry::registry_of_first_providers;
 use sidekicks_session::run::engine::test_fixture::insert_run;
+use sidekicks_session::run::live_bindings::LIVE_RUN_BINDINGS_STATEMENT_CAPACITY;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
@@ -229,7 +230,7 @@ async fn fixture(drivers: Vec<MockProviderDriver>) -> Fixture {
     let sources = DriverMethodSources {
         pool: Arc::new(DatabaseReadPool::new(
             database.path(),
-            DRIVER_METHODS_STATEMENT_CAPACITY,
+            DRIVER_METHODS_STATEMENT_CAPACITY + LIVE_RUN_BINDINGS_STATEMENT_CAPACITY,
         )),
         providers: Arc::new(registry_of_first_providers(drivers)),
         read_damaged_from_sequence: Arc::new(|_: &SessionId| None),

@@ -1,14 +1,13 @@
 //! Codex compaction: `thread/compact/start` sent on a session's conversation, `applied` only once
-//! the compaction item's `item/completed` proves the compacted history replaced the old one. The
-//! item states no boundary position, so `applied` carries none.
+//! the compaction item's `item/completed` proves the compacted history replaced the old one.
 
 use serde_json::{Map, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::compaction::{
-    AgentRunContextCompactResponse, CompactionFailure,
+    CompactionFailure, SessionContextCompactResponse,
 };
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::compaction_wait::{CompactionWaitTerminal, PendingCompactionRegistry};
+use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
@@ -31,13 +30,13 @@ pub(crate) struct CodexCompactionTarget<'target> {
 }
 
 /// Sends `thread/compact/start` on `connection` with the wait armed first, so an early frame is
-/// seen, and answers `applied`, with no boundary position, only on the compaction item's
-/// completion; every other end is `failed` with its reason, reported as a diagnostic.
+/// seen, and answers `applied` only on the compaction item's completion; every other end is
+/// `failed` with its reason, reported as a diagnostic.
 pub(crate) async fn dispatch_codex_compaction(
     connection: &CodexAppServerConnection,
     pending_compactions: &PendingCompactionRegistry,
     target: CodexCompactionTarget<'_>,
-) -> AgentRunContextCompactResponse {
+) -> SessionContextCompactResponse {
     let wait = pending_compactions.arm(target.wait_key);
     // Codex answers the request before the compaction runs, so only the wait settles it.
     let sent = connection
@@ -50,30 +49,33 @@ pub(crate) async fn dispatch_codex_compaction(
         .await;
     if let Err(error) = sent {
         drop(wait);
-        report_compaction_end(&target, &describe_error(&error), "providerError");
-        return AgentRunContextCompactResponse::Failed {
+        report_compaction_end(
+            &target,
+            &describe_error(&error),
+            CompactionFailure::ProviderError,
+        );
+        return SessionContextCompactResponse::Failed {
             reason: CompactionFailure::ProviderError,
+            detail: None,
         };
     }
-    let settlement = wait.settled().await;
-    let (reason, terminal) = match settlement.terminal {
-        CompactionWaitTerminal::Observed => {
-            return AgentRunContextCompactResponse::Applied {
-                boundary_position: None,
-            };
-        }
-        CompactionWaitTerminal::NotCompacted => (CompactionFailure::NotCompacted, "notCompacted"),
-        CompactionWaitTerminal::BindingLost => (CompactionFailure::BindingLost, "bindingLost"),
-    };
-    let detail = settlement
-        .terminal
-        .failure_detail()
-        .expect("only an observed compaction has no failure detail");
-    report_compaction_end(&target, detail, terminal);
-    AgentRunContextCompactResponse::Failed { reason }
+    let terminal = wait.settled().await;
+    let failure_detail = terminal.failure_detail();
+    let answer = terminal.into_response();
+    if let (Some(failure_detail), SessionContextCompactResponse::Failed { reason, .. }) =
+        (failure_detail, &answer)
+    {
+        report_compaction_end(&target, failure_detail, *reason);
+    }
+    answer
 }
 
-fn report_compaction_end(target: &CodexCompactionTarget<'_>, detail: &str, terminal: &str) {
+// Records a compaction that did not apply under its failure's wire word.
+fn report_compaction_end(
+    target: &CodexCompactionTarget<'_>,
+    detail: &str,
+    failure: CompactionFailure,
+) {
     emit_driver_diagnostic(&DriverDiagnosticRecord {
         provider: DESCRIPTOR.provider_id(),
         provider_account_id: Some(target.provider_account_id.clone()),
@@ -82,7 +84,7 @@ fn report_compaction_end(target: &CodexCompactionTarget<'_>, detail: &str, termi
         disposition_reason: detail.to_owned(),
         details: Map::from_iter([
             ("sessionId".to_owned(), json!(target.session_id.to_string())),
-            ("terminal".to_owned(), json!(terminal)),
+            ("terminal".to_owned(), json!(failure)),
         ]),
     });
 }

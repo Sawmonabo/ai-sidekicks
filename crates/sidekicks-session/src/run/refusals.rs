@@ -10,6 +10,7 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::contract::error::session_turn_in_flight_refusal;
 
 use crate::run::read::RunRead;
 
@@ -163,12 +164,7 @@ impl From<RunRefusal> for DomainError {
             } => transition_refusal(message, &run_id, from_state, to_state)
                 .with_optional_source(source),
             RunRefusal::SessionTurnHeld { session_id, source } => {
-                DomainError::new(message, RefusalCode::ProviderUnavailable)
-                    .with_detail(json!({
-                        "sessionId": session_id,
-                        "reason": "sessionTurnInFlight",
-                    }))
-                    .with_source(source)
+                session_turn_in_flight_refusal(message, session_id).with_source(source)
             }
         }
     }

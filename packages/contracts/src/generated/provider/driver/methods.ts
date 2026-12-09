@@ -1,16 +1,14 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The driver methods a client calls (`provider.model.list`, `provider.mode.list`, `provider.command.list`, `agent.run.context.compact`), their requests and replies, grouped by provider.
+// The driver methods a client calls (`provider.model.list`, `provider.mode.list`, `provider.command.list`), their requests and replies, grouped by provider.
 
 import type { AgentId } from "../../agent/definition.js";
-import type { RunId } from "../../run/id.js";
 import type { SessionId } from "../../session/id.js";
 import type { ProviderAccountId } from "../account/record.js";
 import type { ProviderId } from "../id.js";
 import type { ProviderMode, ProviderModel } from "./capabilities.js";
 import type { ProviderCommandListResponse } from "./commands.js";
-import type { AgentRunContextCompactResponse } from "./compaction.js";
 
 /**
  * The longest short identifier or label: a model's and a mode's id and name, and the words
@@ -256,20 +254,6 @@ export interface ProviderModeListResponse {
   providers: ProviderModeReport[];
 }
 /**
- * The request of `agent.run.context.compact`, the person's compaction of one run's context. The
- * reply's `refused` and `failed` arms are data a caller branches on, never a refusal.
- */
-export interface AgentRunContextCompactRequest {
-  /**
-   * The session, the scope checked first.
-   */
-  sessionId: SessionId;
-  /**
-   * The run within it.
-   */
-  runId: RunId;
-}
-/**
  * The request of `provider.command.list`: the commands and skills one agent's providers
  * publish, one group per live binding the agent holds.
  */
@@ -296,11 +280,6 @@ export interface ProviderDriverMethodDescriptors {
     readonly procedureType: "query";
     readonly mutating: false;
   };
-  readonly "agent.run.context.compact": {
-    readonly method: "agent.run.context.compact";
-    readonly procedureType: "mutation";
-    readonly mutating: true;
-  };
   readonly "provider.command.list": {
     readonly method: "provider.command.list";
     readonly procedureType: "query";
@@ -316,10 +295,6 @@ export interface ProviderDriverMethodTypes {
   readonly "provider.mode.list": {
     readonly params: ProviderModeListRequest;
     readonly result: ProviderModeListResponse;
-  };
-  readonly "agent.run.context.compact": {
-    readonly params: AgentRunContextCompactRequest;
-    readonly result: AgentRunContextCompactResponse;
   };
   readonly "provider.command.list": {
     readonly params: ProviderCommandListRequest;
@@ -338,11 +313,6 @@ export const PROVIDER_DRIVER_METHOD_DESCRIPTORS: ProviderDriverMethodDescriptors
       method: "provider.mode.list",
       procedureType: "query",
       mutating: false,
-    }),
-    "agent.run.context.compact": /* @__PURE__ */ Object.freeze({
-      method: "agent.run.context.compact",
-      procedureType: "mutation",
-      mutating: true,
     }),
     "provider.command.list": /* @__PURE__ */ Object.freeze({
       method: "provider.command.list",

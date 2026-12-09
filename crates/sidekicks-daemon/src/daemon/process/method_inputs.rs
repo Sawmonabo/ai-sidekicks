@@ -803,6 +803,7 @@ pub(crate) async fn register_method_inputs(
                 provider_sessions: Arc::clone(&session.provider_sessions),
                 run_queue: Arc::clone(&session.queue),
                 binding_cursors: Arc::clone(&session.binding_cursors),
+                idle_sleep: Arc::clone(&session.idle_sleep),
             },
             session_max_steps: Arc::clone(&database.writer),
             branches: Arc::clone(&repo.branches),

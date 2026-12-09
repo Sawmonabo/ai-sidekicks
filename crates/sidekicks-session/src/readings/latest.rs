@@ -53,6 +53,20 @@ impl<Key: Copy + Eq + Hash + Send + 'static, Reading: Clone + Send + 'static>
         held_reading.latest = Some(reading);
     }
 
+    /// Changes `key`'s held reading in place with `change` and hands it to every subscriber of
+    /// `key`; a no-op where `key` holds no reading.
+    pub(crate) fn update_latest(&self, key: Key, change: impl FnOnce(&mut Reading)) {
+        let mut held = self.lock();
+        let Some(held_reading) = held.by_key.get_mut(&key) else {
+            return;
+        };
+        let Some(latest) = &mut held_reading.latest else {
+            return;
+        };
+        change(latest);
+        held_reading.readers.send(latest);
+    }
+
     /// Sends `key`'s held reading through `outlet` at once, if there is one, then each later
     /// one, until the answered detach runs or `key` is released.
     pub(crate) fn follow(

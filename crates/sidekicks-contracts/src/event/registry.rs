@@ -223,7 +223,7 @@ session_event_types! {
         UsageContextWindowUpdated = "usage.contextWindow.updated",
         UsageRateLimitUpdated = "usage.rateLimit.updated",
         UsageApiRequestRetried = "usage.apiRequest.retried",
-        AgentRunContextCompacted = "agent.run.context.compacted",
+        SessionContextCompacted = "session.context.compacted",
         AgentTurnRerouted = "agent.turn.rerouted",
     ]
     /// The event types of the `recoveryEvents` category.

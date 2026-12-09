@@ -570,8 +570,7 @@ impl CodexSessionRouting {
 
     // Settles a compaction wait on its compaction item's `item/completed`, which Codex sends only
     // once the compacted history has replaced the old one. Keyed on the frame's own conversation,
-    // since the record's has moved on at a rewind; an unarmed key settles nothing. The item states
-    // no boundary position.
+    // since the record's has moved on at a rewind; an unarmed key settles nothing.
     fn observe_compaction_item(&self, record: &CodexSessionRecord, frame: &CodexRoutableFrame) {
         if frame.method != ITEM_COMPLETED_METHOD {
             return;
@@ -586,7 +585,7 @@ impl CodexSessionRouting {
             return;
         }
         self.pending_compactions
-            .observe_boundary(&codex_compaction_wait_key(record, thread_id), None);
+            .observe_boundary(&codex_compaction_wait_key(record, thread_id));
     }
 
     // Lets go of a helper whose turn ended: its router entry and usage base, and for a subagent

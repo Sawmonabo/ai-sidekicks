@@ -88,6 +88,21 @@ impl DomainError {
             None => self,
         }
     }
+
+    /// A copy of the refusal's words, code and detail, for a refusal several callers share and
+    /// none owns: it keeps `underneath()` as its failure only where this refusal keeps one.
+    #[must_use]
+    pub fn copy_with_source(
+        &self,
+        underneath: impl FnOnce() -> Box<dyn Error + Send + Sync>,
+    ) -> Self {
+        Self {
+            message: self.message.clone(),
+            code: self.code,
+            detail: self.detail.clone(),
+            source: self.source.is_some().then(underneath),
+        }
+    }
 }
 
 impl From<SessionAppendRefusal> for DomainError {

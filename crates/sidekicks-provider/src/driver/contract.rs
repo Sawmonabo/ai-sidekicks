@@ -23,7 +23,7 @@ use sidekicks_contracts::provider::declaration::{
 };
 use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
-use sidekicks_contracts::provider::driver::compaction::AgentRunContextCompactResponse;
+use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
@@ -522,16 +522,18 @@ pub trait ProviderDriver: Send + Sync {
         tool_servers: Vec<SessionToolServer>,
     ) -> BoxFuture<'_, Result<McpSessionSwitch, DriverError>>;
 
-    /// Compacts the bound session's provider-side context on the person's request (gated on
-    /// `contextCompaction`), settling on the provider's own compaction evidence, never on the
-    /// request being accepted. The wait has no time limit of the driver's own: it settles on the
-    /// provider's compaction frame, `notCompacted` when the provider ends the compaction's turn
-    /// without one, or `bindingLost` when the binding stops being live; a later frame normalizes
-    /// as an unrequested one.
+    /// Compacts the session's conversation on the person's request (gated on
+    /// `contextCompaction`), whether a run is live or the session is at rest. Fails with
+    /// [`DriverError::SessionTurnInFlight`], sending nothing, while a turn of the session runs.
+    /// The wait has no time limit of the driver's own: it ends `applied` on the provider's own
+    /// compaction evidence, never on the request being accepted; `failed` with `notCompacted` or
+    /// `nothingToCompact`, and the provider's words where it gave any, when the compaction's own
+    /// turn or command ends without it; or `bindingLost` when the session's process ends. A later
+    /// compaction normalizes as an unrequested one.
     fn compact_context(
         &self,
         params: CompactContextParams,
-    ) -> BoxFuture<'_, Result<AgentRunContextCompactResponse, DriverError>>;
+    ) -> BoxFuture<'_, Result<SessionContextCompactResponse, DriverError>>;
 
     /// The provider's own commands and skills for the bound session (gated on `providerCommands`):
     /// one group carrying the params' run and binding, every entry stamped with that binding. A

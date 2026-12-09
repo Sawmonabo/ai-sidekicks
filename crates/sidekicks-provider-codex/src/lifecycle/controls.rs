@@ -18,7 +18,7 @@ use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBindingGroup, ProviderCommandEntry,
 };
-use sidekicks_contracts::provider::driver::compaction::AgentRunContextCompactResponse;
+use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
@@ -193,21 +193,27 @@ impl CodexDriver {
     }
 
     /// Compacts the live conversation, settling on the completion of Codex's compaction item.
+    /// Fails with `DriverError::SessionTurnInFlight`, nothing sent, while a turn of the session is
+    /// in flight.
     pub(crate) async fn compact_context(
         &self,
         params: CompactContextParams,
-    ) -> Result<AgentRunContextCompactResponse, DriverError> {
-        let inbound = self.slots.require_live(params.session_id)?;
-        let reading = call_codex_lifecycle(&inbound, |reply| {
-            CodexLifecycleCall::ReadConversation { reply }
+    ) -> Result<SessionContextCompactResponse, DriverError> {
+        let session_id = params.session_id;
+        let inbound = self.slots.require_live(session_id)?;
+        let begun = call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::BeginCompaction {
+            reply,
         })
         .await?;
+        let Some(reading) = begun else {
+            return Err(DriverError::SessionTurnInFlight { session_id });
+        };
         let connection = reading.connection?;
         Ok(dispatch_codex_compaction(
             &connection,
             &self.pending_compactions,
             CodexCompactionTarget {
-                session_id: params.session_id,
+                session_id,
                 provider_account_id: &reading.provider_account_id,
                 thread_id: &reading.thread_id,
                 wait_key: &reading.wait_key,

@@ -88,7 +88,7 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
   compaction: {
     kind: "compaction",
     labelOf: () => "Context compacted",
-    wireTypes: ["agent.run.context.compacted"],
+    wireTypes: ["session.context.compacted"],
     isCaution: false,
   },
   rollback: {

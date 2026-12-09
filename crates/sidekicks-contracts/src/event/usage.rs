@@ -1,10 +1,11 @@
 //! The payloads of the usage telemetry events: a turn's tokens, a priced request and the context
 //! window (the three metered readings), an account's quota snapshot, a provider's retry, the
-//! provider's compaction of a run's context, and its move of a turn onto another model.
+//! provider's compaction of a session's conversation, and its move of a turn onto another model.
 //!
 //! The metered readings share the members the session, the run, the model and the subagent the
 //! provider attributes a reading to; each adds its own. Every payload that names a run takes the
-//! epoch stamp; the quota snapshot belongs to an account, names no run and takes none.
+//! epoch stamp, and only with its run; the quota snapshot belongs to an account, names no run and
+//! takes none.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -617,18 +618,25 @@ pub struct UsageApiRequestRetriedPayload {
     pub source_position: Option<SourcePosition>,
 }
 
-/// The `agent.run.context.compacted` payload: the provider shrank the run's own conversation
-/// context, and no stored event changed. `summary` is the summary the provider kept, in its own
-/// words and unchanged. It takes the epoch stamp.
+/// The `session.context.compacted` payload: the provider shrank the session's conversation
+/// context, and no stored event changed. `runId` names the run where one held the turn the
+/// compaction ran in; `summary` is the summary the provider kept, in its own words and unchanged.
+/// It takes the epoch stamp only with its run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 #[schemars(extend("dependentRequired" = epoch_stamp_dependent_required()))]
-pub struct AgentRunContextCompactedPayload {
+pub struct SessionContextCompactedPayload {
     /// The session.
     pub session_id: SessionId,
-    /// The run whose context was compacted.
-    pub run_id: RunId,
+    /// The run whose turn the compaction ran in, absent where no run held it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "RunId")]
+    pub run_id: Option<RunId>,
     /// The provider.
     pub provider: ProviderId,
     /// The tokens the context held before the compaction.
@@ -639,8 +647,8 @@ pub struct AgentRunContextCompactedPayload {
     )]
     #[schemars(with = "SafeInt<0>")]
     pub pre_compaction_tokens: Option<SafeInt<0>>,
-    /// The tokens the context holds after it; when present it replaces the run's last used-tokens
-    /// reading.
+    /// The tokens the context holds after it; when present it replaces the session's last
+    /// used-tokens reading.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -656,7 +664,7 @@ pub struct AgentRunContextCompactedPayload {
     )]
     #[schemars(with = "FreeFormText<{ usize::MAX }>")]
     pub summary: Option<FreeFormText<{ usize::MAX }>>,
-    /// The execution epoch a late row is attributed to; comes with `sourcePosition`.
+    /// The execution epoch a late row is attributed to; comes with `sourcePosition` and `runId`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -664,7 +672,7 @@ pub struct AgentRunContextCompactedPayload {
     )]
     #[schemars(with = "SourceEpoch")]
     #[garde(custom(|epoch: &Option<SourceEpoch>, (): &()| {
-        check_epoch_stamp(*epoch, self.source_position, true)
+        check_epoch_stamp(*epoch, self.source_position, self.run_id.is_some())
     }))]
     pub source_epoch: Option<SourceEpoch>,
     /// The run position the row occupies within its epoch; comes with `sourceEpoch`.
@@ -808,8 +816,8 @@ fn window_dependent_required() -> Value {
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "event/usage",
     doc: "The payloads of the usage telemetry events: the three metered readings, an account's \
-          quota snapshot, a provider's retry, a compaction of a run's context, and the provider's \
-          move of a turn onto another model.",
+          quota snapshot, a provider's retry, a compaction of a session's conversation, and the \
+          provider's move of a turn onto another model.",
     definitions: &[
         Definition::read::<UsageContainment>(),
         Definition::read::<UsageTokenCountRecordedPayload>(),
@@ -823,7 +831,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<UsageRateLimitUpdatedPayload>(),
         Definition::read::<ApiRetryErrorKind>(),
         Definition::read::<UsageApiRequestRetriedPayload>(),
-        Definition::read::<AgentRunContextCompactedPayload>(),
+        Definition::read::<SessionContextCompactedPayload>(),
         Definition::read::<ModelRerouteScope>(),
         Definition::read::<ModelRerouteCause>(),
         Definition::read::<AgentTurnReroutedPayload>(),

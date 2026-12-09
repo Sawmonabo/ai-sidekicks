@@ -2,6 +2,7 @@
 //! mode not moved, and the refusal or fault each failure answers a caller with.
 
 use std::error::Error;
+use std::sync::Arc;
 
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -282,67 +283,80 @@ pub enum ProviderSessionError {
     Pool(#[from] DatabaseReadError),
 }
 
+impl ProviderSessionError {
+    /// How a caller is answered for this failure, built by reference so a failure several callers
+    /// share answers each alike: no driver for the session's provider answers its refusal, a
+    /// driver's failure answers as the driver's own, a closed or purging session answers
+    /// `session.alreadyClosed` or `session.changeRefused`, a level or mode store refused for a
+    /// session gone meanwhile answers `session.notFound`, or by its history's own code while that
+    /// is rebuilt or damaged, a level whose posture's folder does not resolve answers
+    /// `workspace.rootUnavailable`, and anything else, a resume refused among them, is a fault.
+    /// `underneath` makes the failure a fault, the posture refusal and a refusal that kept a
+    /// failure of its own keep; every other refusal goes out bare.
+    pub fn answer(&self, underneath: impl Fn() -> Box<dyn Error + Send + Sync>) -> HandlerError {
+        let refusal = match self {
+            Self::Provider(refusal) => refusal.copy_with_source(underneath),
+            Self::LevelNotStored {
+                cause: NoticeWriteError::Refused(refusal),
+                ..
+            }
+            | Self::ModeNotStored {
+                cause: NoticeWriteError::Refused(refusal),
+                ..
+            } => refusal.copy_with_source(underneath),
+            Self::Driver(driver) => return driver.copy_with_source(underneath).into(),
+            Self::Closed { session_id } => {
+                unchangeable_session_refusal(session_id, SessionState::Closed)
+            }
+            Self::BeingDeleted { session_id } => {
+                unchangeable_session_refusal(session_id, SessionState::PurgeRequested)
+            }
+            Self::PostureRefused { session_id, .. } => {
+                posture_refusal(session_id).with_source(underneath())
+            }
+            Self::Compose { .. }
+            | Self::GitFolder { .. }
+            | Self::AdmittedAccount(_)
+            | Self::NoPosture { .. }
+            | Self::NoContractVersion { .. }
+            | Self::ResumeRefused { .. }
+            | Self::NotResumable(_)
+            | Self::NotOpen { .. }
+            | Self::HeldCallsOpen { .. }
+            | Self::NoConversation { .. }
+            | Self::Cursor(_)
+            | Self::ResumedRuns { .. }
+            | Self::OrphanedAnswers { .. }
+            | Self::ContinueNotReleased { .. }
+            | Self::AfterCarriedContinue { .. }
+            | Self::Port(_)
+            | Self::UnrecordedNotClosed { .. }
+            | Self::UnclosedFork { .. }
+            | Self::ProviderMissingNotPosted { .. }
+            | Self::Store(_)
+            | Self::LevelNotStored {
+                cause: NoticeWriteError::Emit(_),
+                ..
+            }
+            | Self::LevelNotMovedBack { .. }
+            | Self::ModeNotStored {
+                cause: NoticeWriteError::Emit(_),
+                ..
+            }
+            | Self::ModeNotMovedBack { .. }
+            | Self::Read(_)
+            | Self::Pool(_) => return HandlerError::Internal(underneath()),
+        };
+        HandlerError::Refused(refusal)
+    }
+}
+
 impl From<ProviderSessionError> for HandlerError {
-    /// No driver for the session's provider answers its refusal, a driver's failure answers as the
-    /// driver's own, a closed or purging session answers `session.alreadyClosed` or
-    /// `session.changeRefused`, and a level or mode store refused for a session gone meanwhile
-    /// answers `session.notFound`, or by its history's own code while that is rebuilt or damaged,
-    /// a level whose posture's folder does not resolve answers `workspace.rootUnavailable`;
-    /// anything else, a resume refused among them, is a fault.
+    /// Answered as [`ProviderSessionError::answer`] answers it, the failure kept as its source
+    /// wherever that answer keeps one.
     fn from(error: ProviderSessionError) -> Self {
-        match error {
-            ProviderSessionError::Provider(refusal) => Self::Refused(refusal),
-            ProviderSessionError::LevelNotStored {
-                cause: NoticeWriteError::Refused(refusal),
-                ..
-            }
-            | ProviderSessionError::ModeNotStored {
-                cause: NoticeWriteError::Refused(refusal),
-                ..
-            } => Self::Refused(*refusal),
-            ProviderSessionError::Driver(driver) => driver.into(),
-            ProviderSessionError::Closed { session_id } => Self::Refused(
-                unchangeable_session_refusal(&session_id, SessionState::Closed),
-            ),
-            ProviderSessionError::BeingDeleted { session_id } => Self::Refused(
-                unchangeable_session_refusal(&session_id, SessionState::PurgeRequested),
-            ),
-            ProviderSessionError::PostureRefused { session_id, cause } => {
-                Self::Refused(posture_refusal(&session_id, cause))
-            }
-            fault @ (ProviderSessionError::Compose { .. }
-            | ProviderSessionError::GitFolder { .. }
-            | ProviderSessionError::AdmittedAccount(_)
-            | ProviderSessionError::NoPosture { .. }
-            | ProviderSessionError::NoContractVersion { .. }
-            | ProviderSessionError::ResumeRefused { .. }
-            | ProviderSessionError::NotResumable(_)
-            | ProviderSessionError::NotOpen { .. }
-            | ProviderSessionError::HeldCallsOpen { .. }
-            | ProviderSessionError::NoConversation { .. }
-            | ProviderSessionError::Cursor(_)
-            | ProviderSessionError::ResumedRuns { .. }
-            | ProviderSessionError::OrphanedAnswers { .. }
-            | ProviderSessionError::ContinueNotReleased { .. }
-            | ProviderSessionError::AfterCarriedContinue { .. }
-            | ProviderSessionError::Port(_)
-            | ProviderSessionError::UnrecordedNotClosed { .. }
-            | ProviderSessionError::UnclosedFork { .. }
-            | ProviderSessionError::ProviderMissingNotPosted { .. }
-            | ProviderSessionError::Store(_)
-            | ProviderSessionError::LevelNotStored {
-                cause: NoticeWriteError::Emit(_),
-                ..
-            }
-            | ProviderSessionError::LevelNotMovedBack { .. }
-            | ProviderSessionError::ModeNotStored {
-                cause: NoticeWriteError::Emit(_),
-                ..
-            }
-            | ProviderSessionError::ModeNotMovedBack { .. }
-            | ProviderSessionError::Read(_)
-            | ProviderSessionError::Pool(_)) => Self::Internal(Box::new(fault)),
-        }
+        let failure = Arc::new(error);
+        failure.answer(|| -> Box<dyn Error + Send + Sync> { Box::new(Arc::clone(&failure)) })
     }
 }
 
@@ -352,14 +366,13 @@ fn unchangeable_session_refusal(session_id: &SessionId, state: SessionState) -> 
         .expect_err("a closed or purging session takes no change")
 }
 
-// The refusal a level move answers whose posture's folder no longer resolves, keeping the
-// rejection as its cause; its message names no path, since a refusal can reach a remote caller.
-fn posture_refusal(session_id: &SessionId, cause: ExecutionPostureRejection) -> DomainError {
+// The refusal a level move answers whose posture's folder no longer resolves; its message names
+// no path, since a refusal can reach a remote caller.
+fn posture_refusal(session_id: &SessionId) -> DomainError {
     DomainError::new(
         "The folder this level lets the session write to is unreachable, so the level did not \
          move.",
         RefusalCode::WorkspaceRootUnavailable,
     )
     .with_detail(json!({ "sessionId": session_id }))
-    .with_source(cause)
 }

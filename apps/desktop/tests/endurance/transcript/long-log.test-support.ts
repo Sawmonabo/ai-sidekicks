@@ -287,7 +287,7 @@ function enduranceBodyEntry(
     default:
       return {
         atMs,
-        kind: "agent.run.context.compacted",
+        kind: "session.context.compacted",
         // The bare seam: no token counts and no summary.
         payload: { sessionId: SESSION_ID, runId, provider },
       };

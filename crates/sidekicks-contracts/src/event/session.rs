@@ -33,7 +33,7 @@ use crate::event::declared_variants::{
 use crate::event::envelope::{EventCategory, EventEnvelope};
 use crate::event::registry::SessionEventType;
 use crate::event::usage::{
-    AgentRunContextCompactedPayload, AgentTurnReroutedPayload, UsageApiRequestRetriedPayload,
+    AgentTurnReroutedPayload, SessionContextCompactedPayload, UsageApiRequestRetriedPayload,
     UsageContextWindowUpdatedPayload, UsageCostUpdatedPayload, UsageRateLimitUpdatedPayload,
     UsageTokenCountRecordedPayload,
 };
@@ -402,9 +402,9 @@ session_events! {
     /// Emitted when the provider retries a request mid-run; it takes the epoch stamp.
     UsageApiRequestRetried(#[garde(dive)] UsageApiRequestRetriedPayload)
         = "usage.apiRequest.retried" => optional,
-    /// Emitted when the provider compacts a run's context; it takes the epoch stamp.
-    AgentRunContextCompacted(#[garde(dive)] AgentRunContextCompactedPayload)
-        = "agent.run.context.compacted" => required,
+    /// Emitted when the provider compacts the session's conversation; it takes the epoch stamp.
+    SessionContextCompacted(#[garde(dive)] SessionContextCompactedPayload)
+        = "session.context.compacted" => optional,
     /// Emitted when the provider moves a turn onto another model; it takes the epoch stamp.
     AgentTurnRerouted(#[garde(dive)] AgentTurnReroutedPayload) = "agent.turn.rerouted" => required,
     /// Emitted when a new session's storage is ready and it moves from provisioning to active.

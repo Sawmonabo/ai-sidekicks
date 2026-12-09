@@ -174,9 +174,9 @@ impl ClaudeFrameRouting {
                     handshake.clone(),
                 );
             }
-            if let Some(boundary) = observation.compaction_boundary {
+            if observation.compaction_boundary.is_some() {
                 self.pending_compactions
-                    .observe_boundary(&session_id.to_string(), boundary.boundary_position);
+                    .observe_boundary(&session_id.to_string());
             }
         }
         let mut routed = route_in_band(band, session_id, provider_session_id, frame);

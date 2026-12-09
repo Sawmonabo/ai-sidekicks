@@ -164,7 +164,7 @@ pub(crate) fn run_outcome_of(
         | SessionEventType::UsageContextWindowUpdated
         | SessionEventType::UsageRateLimitUpdated
         | SessionEventType::UsageApiRequestRetried
-        | SessionEventType::AgentRunContextCompacted
+        | SessionEventType::SessionContextCompacted
         | SessionEventType::AgentTurnRerouted
         | SessionEventType::DaemonRecoveryAttempted
         | SessionEventType::DaemonRecoverySucceeded

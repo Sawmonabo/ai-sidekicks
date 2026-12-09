@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
+use sidekicks_provider::compaction_wait::{CompactionTurnEnd, PendingCompactionRegistry};
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_std::mutex_lock::lock;
 
@@ -52,7 +52,7 @@ impl ClaudeTurnSettlement {
         // A compaction holds the turn while it waits, so a turn ending under a wait is the
         // compaction's own, whose frame came first if it compacted.
         self.pending_compactions
-            .observe_turn_end(&session_id.to_string());
+            .observe_turn_end(&session_id.to_string(), CompactionTurnEnd::default());
         let admitted = lock(&self.helpers).turn_ended(&session_id);
         answer_admitted_starts(&session_id, admitted).await;
         !self.routes.is_turn_held(session_id)

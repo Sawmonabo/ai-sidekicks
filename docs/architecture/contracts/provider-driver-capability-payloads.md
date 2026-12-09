@@ -335,9 +335,10 @@ interface GetCapabilitiesResult {
   // "unknown provenance" — a consumer that needs provenance re-reads the driver. Daemon-side only,
   // like the whole wrapper: no client reads capability flags. The client-facing driver methods are
   // the method table in `crates/sidekicks-contracts/src/provider/driver/methods.rs`:
-  // `provider.mode.list`, `provider.model.list`, `agent.run.context.compact` and
-  // `provider.command.list` (`{sessionId, agentId}` → `ProviderCommandListResponse`, an agent's `/`
-  // list read once), registered under Plan-005's CP-005-4. Each reads the driver or acts on an
+  // `provider.mode.list`, `provider.model.list` and `provider.command.list` (`{sessionId,
+  // agentId}` → `ProviderCommandListResponse`, an agent's `/` list read once), registered under
+  // Plan-005's CP-005-4, beside the session control `session.context.compact` in
+  // `crates/sidekicks-contracts/src/session/controls/methods.rs`. Each reads the driver or acts on an
   // already-existing session, and none establishes, restores, starts, or tears a session down.
   // `interruptRun` and `applyIntervention` are the driver's internal calls, never on the client
   // table: a client interrupts only through `agent.run.intervene`, and a steer reaches a driver

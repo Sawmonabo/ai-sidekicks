@@ -9,6 +9,7 @@ use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::{FreeFormText, is_ecmascript_whitespace};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::redaction::scrub_credentials;
@@ -28,10 +29,27 @@ use crate::runtime_binding::store::RuntimeBindingStoreError;
 pub const PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE: &str =
     "Requested capability is not supported by the driver";
 
+// The `reason` a `provider.unavailable` refusal names when a running turn of the session kept the
+// call from being sent.
+const SESSION_TURN_IN_FLIGHT_REASON: &str = "sessionTurnInFlight";
+
+/// The `provider.unavailable` refusal of a call a running turn of `session_id` kept from being
+/// sent, in `message`'s words, naming the session and the reason `sessionTurnInFlight`.
+pub fn session_turn_in_flight_refusal(
+    message: impl Into<String>,
+    session_id: SessionId,
+) -> DomainError {
+    DomainError::new(message, RefusalCode::ProviderUnavailable).with_detail(json!({
+        "sessionId": session_id,
+        "reason": SESSION_TURN_IN_FLIGHT_REASON,
+    }))
+}
+
 /// Why a driver operation did not answer: a refusal a client reads by its code, a request the
 /// provider got with no answer back, a steer whose turn ended before it was sent (the message
-/// waits for the next turn), a run start the driver refused, a provider command that names no
-/// runnable build, or a failure inside the driver, keeping its cause.
+/// waits for the next turn), a run start the driver refused, a call a running turn of the session
+/// kept from being sent, a provider command that names no runnable build, or a failure inside the
+/// driver, keeping its cause.
 #[derive(Debug, thiserror::Error)]
 pub enum DriverError {
     /// A refusal a client reads by its code.
@@ -73,6 +91,12 @@ pub enum DriverError {
     /// reason.
     #[error("the provider's own MCP sign-in did not sign in")]
     SignInFailed(#[source] ProviderSignInFailure),
+    /// A turn of the session runs, so the call sent nothing.
+    #[error("A turn of session \"{session_id}\" is running, so the call sent nothing")]
+    SessionTurnInFlight {
+        /// The session whose turn runs.
+        session_id: SessionId,
+    },
     /// The driver or its provider failed.
     #[error("the provider driver failed")]
     Internal(#[source] Box<dyn Error + Send + Sync>),
@@ -87,17 +111,17 @@ const _: () = assert!(size_of::<DriverError>() <= 64);
 struct SharedDriverFailure(Arc<DriverError>);
 
 impl DriverError {
-    /// `failure`, which several waiters share, as one of them answers it: a refusal, a request
-    /// with no answer and a command that names no runnable build under their own code, words and
-    /// detail, any other failure as the driver's own, each with the shared failure underneath.
-    pub fn shared(failure: &Arc<DriverError>) -> Self {
-        let underneath = || -> Box<dyn Error + Send + Sync> {
-            Box::new(SharedDriverFailure(Arc::clone(failure)))
-        };
-        match &**failure {
-            Self::Refused(refusal) => Self::from(copy_refusal(refusal).with_source(underneath())),
+    /// A copy of this failure, built by reference, that a handler answers as it answers the failure
+    /// itself: every failure answered by a refusal as that refusal, under the same code, words and
+    /// detail, a command that names no runnable build and a running turn as themselves, and any
+    /// other failure as the driver's own. `underneath` makes the failure a copy keeps wherever the
+    /// answer to the failure itself keeps one.
+    #[must_use]
+    pub fn copy_with_source(&self, underneath: impl Fn() -> Box<dyn Error + Send + Sync>) -> Self {
+        match self {
+            Self::Refused(refusal) => Self::from(refusal.copy_with_source(&underneath)),
             Self::Unanswered(unanswered) => Self::from(RequestUnanswered {
-                refusal: copy_refusal(&unanswered.refusal).with_source(underneath()),
+                refusal: unanswered.refusal.copy_with_source(&underneath),
             }),
             Self::ExecutableUnresolvable(unresolvable) => Self::from(ExecutableUnresolvable {
                 provider: unresolvable.provider.clone(),
@@ -106,11 +130,18 @@ impl DriverError {
                 is_build_found: unresolvable.is_build_found,
                 cause: io::Error::new(unresolvable.cause.kind(), underneath()),
             }),
+            Self::SessionTurnInFlight { session_id } => Self::SessionTurnInFlight {
+                session_id: *session_id,
+            },
+            Self::CapabilityProbe(probe) => {
+                Self::from(capability_probe_refusal(probe).with_source(underneath()))
+            }
+            Self::ModelCatalogUnreadable(unreadable) => {
+                Self::from(model_catalog_refusal(unreadable).with_source(underneath()))
+            }
+            Self::ProviderAxisInvalid(invalid) => Self::from(provider_axis_refusal(invalid)),
             Self::SteerTurnEnded(_)
             | Self::RunRefused(_)
-            | Self::CapabilityProbe(_)
-            | Self::ModelCatalogUnreadable(_)
-            | Self::ProviderAxisInvalid(_)
             | Self::RuleNotKept(_)
             | Self::SkillNotListed(_)
             | Self::NoPersonServerEntry(_)
@@ -118,13 +149,63 @@ impl DriverError {
             | Self::Internal(_) => Self::Internal(underneath()),
         }
     }
+
+    /// `failure`, which several waiters share, as one of them answers it: copied as
+    /// [`DriverError::copy_with_source`] copies it, every copy with the shared failure underneath.
+    pub fn shared(failure: &Arc<DriverError>) -> Self {
+        let underneath = || -> Box<dyn Error + Send + Sync> {
+            Box::new(SharedDriverFailure(Arc::clone(failure)))
+        };
+        let mut copy = failure.copy_with_source(underneath);
+        // A waiter's refusal names the shared failure even where the refusal kept none.
+        if let Self::Refused(refusal) = &mut copy
+            && refusal.source.is_none()
+        {
+            refusal.source = Some(underneath());
+        }
+        if let Self::Unanswered(unanswered) = &mut copy
+            && unanswered.refusal.source.is_none()
+        {
+            unanswered.refusal.source = Some(underneath());
+        }
+        copy
+    }
 }
 
-// `refusal`'s words, code and detail, with no failure underneath.
-fn copy_refusal(refusal: &DomainError) -> DomainError {
-    let mut copy = DomainError::new(refusal.message.clone(), refusal.code);
-    copy.detail.clone_from(&refusal.detail);
-    copy
+// The refusal a failed capability probe answers, with no failure underneath.
+fn capability_probe_refusal(probe: &CapabilityProbeError) -> DomainError {
+    DomainError::new(
+        "The provider's capabilities could not be read",
+        RefusalCode::ProviderUnavailable,
+    )
+    .with_detail(json!({ "providerFailureDetail": probe.to_string() }))
+}
+
+// The refusal an unreadable model catalog answers, its bounded fault as the provider failure's
+// detail, with no failure underneath.
+fn model_catalog_refusal(unreadable: &ModelCatalogUnreadable) -> DomainError {
+    DomainError::new(
+        "The provider's model catalog could not be read",
+        RefusalCode::ProviderUnavailable,
+    )
+    .with_detail(json!({
+        "providerId": unreadable.provider.as_str(),
+        "providerFailureDetail": unreadable.detail.as_str(),
+    }))
+}
+
+// The refusal of a provider axis the provider does not offer, naming the agent, the axis and the
+// value.
+fn provider_axis_refusal(invalid: &ProviderAxisInvalid) -> DomainError {
+    DomainError::new(
+        "The provider does not offer this value now",
+        RefusalCode::AgentProviderAxisInvalid,
+    )
+    .with_detail(json!({
+        "agentId": invalid.agent_id,
+        "axis": <&str>::from(invalid.axis),
+        "value": invalid.value,
+    }))
 }
 
 impl From<DomainError> for DriverError {
@@ -179,49 +260,34 @@ impl From<RuntimeBindingStoreError> for DriverError {
 impl From<DriverError> for HandlerError {
     /// A driver's refusal, and a request that got no answer, answer the call by the refusal's
     /// code; a failed capability probe and an unreadable model catalog answer
-    /// `provider.unavailable`, the catalog's bounded fault as the provider failure's detail, and a
-    /// command that names no runnable build as `ExecutableUnresolvable::into_refusal` says; a
-    /// provider axis the provider does not offer answers `agent.providerAxisInvalid` naming the
-    /// agent, the axis and the value; a steer whose turn ended, a refused run start, a rule the
-    /// provider could not keep, a skill pick it does not list, an MCP sign-in binding with no entry
-    /// of the person's or a provider's own MCP sign-in that did not sign in, reaching a handler, is
-    /// a fault in the daemon, as is the driver's own failure.
+    /// `provider.unavailable`, the catalog's bounded fault as the provider failure's detail; a
+    /// running turn of the session answers `provider.unavailable` with the session and the reason
+    /// `sessionTurnInFlight`; a command that names no runnable build answers as
+    /// `ExecutableUnresolvable::into_refusal` says; a provider axis the provider does not offer
+    /// answers `agent.providerAxisInvalid` naming the agent, the axis and the value; a steer whose
+    /// turn ended, a refused run start, a rule the provider could not keep, a skill pick it does
+    /// not list, an MCP sign-in binding with no entry of the person's or a provider's own MCP
+    /// sign-in that did not sign in, reaching a handler, is a fault in the daemon, as is the
+    /// driver's own failure.
     fn from(error: DriverError) -> Self {
         match error {
             DriverError::Refused(refusal) => Self::Refused(*refusal),
             DriverError::Unanswered(unanswered) => Self::Refused(unanswered.refusal),
-            DriverError::CapabilityProbe(probe) => Self::Refused(
-                DomainError::new(
-                    "The provider's capabilities could not be read",
-                    RefusalCode::ProviderUnavailable,
-                )
-                .with_detail(json!({ "providerFailureDetail": probe.to_string() }))
-                .with_source(probe),
-            ),
+            DriverError::CapabilityProbe(probe) => {
+                Self::Refused(capability_probe_refusal(&probe).with_source(probe))
+            }
             DriverError::ExecutableUnresolvable(unresolvable) => {
                 Self::Refused((*unresolvable).into_refusal())
             }
-            DriverError::ModelCatalogUnreadable(unreadable) => Self::Refused(
-                DomainError::new(
-                    "The provider's model catalog could not be read",
-                    RefusalCode::ProviderUnavailable,
-                )
-                .with_detail(json!({
-                    "providerId": unreadable.provider.as_str(),
-                    "providerFailureDetail": unreadable.detail.as_str(),
-                }))
-                .with_source(*unreadable),
-            ),
-            DriverError::ProviderAxisInvalid(invalid) => Self::Refused(
-                DomainError::new(
-                    "The provider does not offer this value now",
-                    RefusalCode::AgentProviderAxisInvalid,
-                )
-                .with_detail(json!({
-                    "agentId": invalid.agent_id,
-                    "axis": <&str>::from(invalid.axis),
-                    "value": invalid.value,
-                })),
+            DriverError::ModelCatalogUnreadable(unreadable) => {
+                Self::Refused(model_catalog_refusal(&unreadable).with_source(*unreadable))
+            }
+            DriverError::ProviderAxisInvalid(invalid) => {
+                Self::Refused(provider_axis_refusal(&invalid))
+            }
+            // Only the copied id is bound, so the error itself is still whole here.
+            DriverError::SessionTurnInFlight { session_id } => Self::Refused(
+                session_turn_in_flight_refusal(error.to_string(), session_id),
             ),
             DriverError::SteerTurnEnded(steer) => Self::Internal(Box::new(steer)),
             DriverError::RuleNotKept(not_kept) => Self::Internal(Box::new(not_kept)),

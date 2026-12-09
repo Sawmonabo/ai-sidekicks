@@ -95,22 +95,24 @@ interface ProviderDriver {
   // unchanged. The brief starts no turn of its own on the new provider: the daemon puts it at the
   // head of the person's next message, or sends it alone at an `interruptAndSwitch`.
   exportHandoverBrief(params: ExportHandoverBriefParams): Promise<DriverHandoverBriefResult>;
-  // Ask the provider to compact the bound session's OWN context, on a user's explicit
-  // request and never on a threshold, timer, or heuristic (Spec-004 §User-
-  // triggered context compaction). Gated on `contextCompaction`. It SETTLES on the provider's
-  // typed compaction evidence — the frame that already produces agent.run.context.compacted — and
-  // NEVER on the request being accepted: the Codex method answers an empty ack and the Claude leg
-  // is a driver_command frame that only settles, so acceptance is evidence of delivery and of
-  // nothing else. There is deliberately NO prompt-injected emulation arm; a driver that cannot
-  // compact declares the flag false and the call refuses as provider.capability.unsupported.
-  // The driver keeps no wait limit of its own: the call settles on the provider's own frame, or
-  // `failed` with `notCompacted` when the provider ends the compaction's own turn without the
-  // frame, `bindingLost` when the run's runtime binding stops being live (a provider that exits
-  // mid-compaction) or `providerError`; never `applied` without the frame. A compaction
-  // frame the call did not ask for normalizes into agent.run.context.compacted exactly as an
-  // unsolicited provider-initiated compaction does, so no boundary escapes Spec-003's rewind
-  // classifier.
-  compactContext(params: CompactContextParams): Promise<AgentRunContextCompactResponse>;
+  // Ask the provider to compact the session's OWN conversation, on a person's explicit request
+  // (`/compact`) and never on a threshold, timer, or heuristic (Spec-004 §User-triggered context
+  // compaction). Gated on `contextCompaction`. The params name the session alone, so the call
+  // reaches the provider whether a run is live or the session is at rest; while a turn of the
+  // session runs the driver sends nothing and fails with the one provider-neutral turn-in-flight
+  // error, `DriverError::SessionTurnInFlight`. It SETTLES on the provider's typed compaction
+  // evidence — the frame that already produces session.context.compacted — and NEVER on the
+  // request being accepted: the Codex method answers an empty ack and the Claude leg is a
+  // driver_command frame that only settles, so acceptance is evidence of delivery and of nothing
+  // else. There is deliberately NO prompt-injected emulation arm; a driver that cannot compact
+  // declares the flag false and the call refuses as provider.capability.unsupported. The driver
+  // keeps no wait limit of its own: the call settles on the provider's own frame, or `failed`
+  // with `notCompacted` or `nothingToCompact` when the compaction's own turn or command ends
+  // without the frame, `bindingLost` when the session's process ends (a provider that exits
+  // mid-compaction) or `providerError`; never `applied` without the frame. A compaction frame
+  // the call did not ask for normalizes into session.context.compacted exactly as an unsolicited
+  // provider-initiated compaction does, so no boundary escapes Spec-003's rewind classifier.
+  compactContext(params: CompactContextParams): Promise<SessionContextCompactResponse>;
   // Read the provider's own enumeration of native slash-commands and skills for the bound
   // session (Spec-004 §The provider command and skill surface). Gated on
   // `providerCommands`. A LIVE read held as driver-session state and discarded with it: not
@@ -144,78 +146,91 @@ type RunOutputSpeedSettledListener = (
 
 // Console-parity shapes (Spec-004 §Desktop Console Parity Surfaces).
 //
-// AUTHORIZATION (both client-facing operations, `agent.run.context.compact` and
+// AUTHORIZATION (both client-facing operations, `session.context.compact` and
 // `session.providerCommand.subscribe`, at the wire boundary — before the capability gate and before
 // any driver dispatch). Neither mints a Cedar action and neither mints an error code.
 //   * A session that does not exist is refused the already-registered `session.notFound`.
 //   * Any connection that reaches the session may call either one; nothing checks who the caller
 //     is (api-payload-contracts.md §Authenticated Principal And Authorization Model, run control).
 //
-// WIRE ADDRESSING. Neither client-facing operation takes a `bindingId`, and the daemon resolves the
-// live runtime binding at dispatch. This is not stylistic: no client-facing read publishes a
+// WIRE ADDRESSING. Neither client-facing operation takes a `bindingId`, and the daemon reaches the
+// session's live provider process itself. This is not stylistic: no client-facing read publishes a
 // `bindingId` anywhere, so a binding-addressed wire request would be unconstructible from every
 // response a client can obtain, and a client that somehow held one would be holding a
 // daemon-internal lifecycle identifier whose liveness it cannot check.
 //
-// Each takes the identifier its own authorization and its own consumer already use:
-//   * `agent.run.context.compact` takes a RUN. It mutates that run's provider context, so the run
-//     is what it acts on.
-//   * `session.providerCommand.subscribe` takes a SESSION. The `/` list is bound to the session's
-//     live provider process, so the daemon follows that process and a new process brings a new
-//     list; the client never names an agent, a run or a binding to get it. Every entry still
-//     carries the `(providerName, providerAccountId)` it was read under ([Spec-004 §The provider
-//     command and skill
+// Both take the SESSION, the identifier their own consumers already use:
+//   * `session.context.compact` compacts the session's conversation, whether a run is live or the
+//     session is at rest, so it names no run.
+//   * `session.providerCommand.subscribe`: the `/` list is bound to the session's live provider
+//     process, so the daemon follows that process and a new process brings a new list; the client
+//     never names an agent, a run or a binding to get it. Every entry still carries the
+//     `(providerName, providerAccountId)` it was read under ([Spec-004 §The provider command and
+//     skill
 // surface](../../specs/004-provider-driver-contract-and-capabilities.md#the-provider-command-and-skill-surface)).
 //
-// `agent.run.context.compact` refuses in a FIXED ORDER, each on an ALREADY-REGISTERED code, so this
-// addressing mints none: `session.notFound` (unknown session), then `agent.run.notFound` (no such
-// run, or not one of that session), then `provider.unavailable` (no live runtime binding: one was
-// never started, or the process is gone). A live binding whose driver lacks the flag still refuses
-// at the capability gate with `provider.capability.unsupported`. A caller therefore cannot name
-// another leg's binding at all: the class of request the driver-side dispatch check exists to
-// reject is unrepresentable on the wire, and that check remains as the daemon-interior backstop
-// rather than as the only one.
-interface AgentRunContextCompactRequest {
+// `session.context.compact` (`register_session_controls`, crates/sidekicks-daemon/src/ipc/
+// handlers/session/controls.rs) answers in a FIXED ORDER, each refusal on an ALREADY-REGISTERED
+// code, so this addressing mints none: `session.notFound` (unknown session), then
+// `provider.notFound` (no driver answers the session's provider), then
+// `provider.capability.unsupported` (the provider's `contextCompaction` flag is false), then
+// `refused` with `noConversation` for a session that never ran, read from the session's stored leg
+// (`read_session_leg`) with no provider process started, closed or not. Only then does the daemon
+// hold the session's process up through the idle sleep for the whole call, waking a sleeping
+// session first, and call the driver; a wake that fails answers as opening the process answers
+// (Spec-004 §User-triggered context compaction lists the codes). The driver's turn-in-flight
+// error reaches the client as `provider.unavailable` with the reason `sessionTurnInFlight`. A
+// caller therefore cannot name another leg's binding at all: the class of request the driver-side
+// dispatch check exists to reject is unrepresentable on the wire, and that check remains as the
+// daemon-interior backstop rather than as the only one.
+interface SessionContextCompactRequest {
   sessionId: SessionId;
-  runId: RunId;
+  clientIdempotencyKey: string; // the caller's own UUID for this compaction
 }
 
 interface SessionAddressedRequest {
   sessionId: SessionId;
 }
 
-// The DRIVER-FACING params, composed by the daemon AFTER that resolution. They stay binding-
-// addressed because run -> bindings is 1:many and the operation acts on exactly one leg; they
-// cross no wire, and no client constructs one.
+// The DRIVER-FACING params, composed by the daemon after those checks. They cross no wire, and no
+// client constructs one. They name the session alone: the driver reaches the session's own live
+// provider process, at rest or mid-run.
 interface CompactContextParams {
   sessionId: SessionId;
-  // Daemon-resolved at dispatch, the same per-binding addressing goal delivery uses: run ->
-  // bindings is 1:many, so the operation names the leg it acts on.
-  bindingId: string;
 }
 
 // The result of a compaction ATTEMPT, not of the request — a DISCRIMINATED UNION on `status`, so no
 // arm can carry a member another arm's state makes meaningless and no consumer has to guess which
 // optional members its arm implies. `applied` is reachable only after the provider's typed
-// compaction frame is observed, and `boundaryPosition` is REQUIRED there, typed `number | null` so
-// a frame carrying no position is representable without being synthesized. `refused` means NOTHING
-// WAS SENT; `failed` means something was sent and no boundary was witnessed. There is deliberately
-// no `capabilityUndeclared` reason: an undeclared flag refuses at the static capability gate with
-// `provider.capability.unsupported` BEFORE the driver is called ([Spec-004 §Required
+// compaction frame is observed, and carries no member: neither provider's frame states a boundary
+// position. `refused` means NOTHING WAS SENT; `failed` means something was sent and no compaction
+// was witnessed. There is deliberately no `capabilityUndeclared` reason: an undeclared flag refuses
+// at the static capability gate with `provider.capability.unsupported` BEFORE the driver is called
+// ([Spec-004 §Required
 // Behavior](../../specs/004-provider-driver-contract-and-capabilities.md#required-behavior)), so an
-// arm for it would be a second, contradictory encoding of one refusal.
-type AgentRunContextCompactResponse =
-  | { status: "applied"; boundaryPosition: number | null }
+// arm for it would be a second, contradictory encoding of one refusal. No arm says a turn runs:
+// that is the driver's turn-in-flight error, a refusal of the call.
+type SessionContextCompactResponse =
+  | { status: "applied" }
   // `commandAbsent`: the pre-dispatch presence check on the emulated leg did not find the command
-  // in the provider's own enumeration for this binding. A person's compaction is accepted from any
-  // connection the transport admits, so no arm refuses a caller.
-  | { status: "refused"; reason: "commandAbsent" }
-  // `bindingLost`: the run's runtime binding stopped being live (process exit or disposal) before
-  // the provider's compaction frame arrived. `providerError`: the mechanism itself errored.
-  // `notCompacted`: the provider ended the compaction's own turn with no compaction frame, as
-  // Claude Code does with `Not enough messages to compact.` and Codex with a compaction that
-  // failed. Every arm records a diagnostic; none is silent, and none can settle `applied`.
-  | { status: "failed"; reason: "bindingLost" | "providerError" | "notCompacted" };
+  // in the provider's own enumeration for this session. `noConversation`: the session never ran,
+  // so no provider conversation exists; the daemon answers it before any provider process starts.
+  // A person's compaction is accepted from any connection the transport admits, so no arm refuses
+  // a caller.
+  | { status: "refused"; reason: "commandAbsent" | "noConversation" }
+  // `bindingLost`: the session's process ended (process exit or disposal) before the provider's
+  // compaction frame arrived. `providerError`: the mechanism itself errored. `notCompacted`: the
+  // compaction's own turn or command ended with no compaction frame, as Codex does with a
+  // compaction that failed. `nothingToCompact`: the provider ran the command and found nothing to
+  // compact, as Claude Code answers `No messages to compact` or `Not enough messages to compact.`.
+  // `detail`: the provider's own words where it gave a reason, the driver taking off only its
+  // provider's framing (Codex's `Error running remote compact task: `, Claude Code's `Error: ` and
+  // `API Error: `). Every arm records a diagnostic; none is silent, and none can settle `applied`.
+  | {
+      status: "failed";
+      reason: "bindingLost" | "providerError" | "notCompacted" | "nothingToCompact";
+      detail?: string;
+    };
 
 interface ListProviderCommandsParams {
   sessionId: SessionId;
@@ -329,12 +344,12 @@ interface ProviderModeListResponse {
 // A word the person types is sent as typed whether or not an entry matches it: a word on no list
 // reaches the provider, which answers it as it does in its own terminal, so nothing here refuses
 // text for starting with `/` and there is no literal-slash escape. The app's own words never reach
-// a provider as text: most press a control the app already has, and six — `/goal`, `/review`,
-// `/reload`, `/btw`, `/voice` and `/daybreak` — the daemon carries out itself through the
-// provider's own feature (`/review` starts Codex's own review, or Claude Code's bundled code-review
-// skill). The compaction command is one more the driver sends on its own, composed by the driver's
-// emulated leg and reached through `compactContext`, which checks presence against this same
-// enumeration and settles on typed evidence ([Spec-004 §Required
+// a provider as text: most press a control the app already has, and seven — `/compact`, `/goal`,
+// `/review`, `/reload`, `/btw`, `/voice` and `/daybreak` — the daemon carries out itself through
+// the provider's own feature (`/review` starts Codex's own review, or Claude Code's bundled
+// code-review skill). On Claude Code the compaction command is one the driver sends on its own,
+// composed by the driver's emulated leg and reached through `compactContext`, which checks
+// presence against this same enumeration and settles on typed evidence ([Spec-004 §Required
 // Behavior](../../specs/004-provider-driver-contract-and-capabilities.md#required-behavior)).
 //
 // CHECKED AT THE NORMALIZE BOUNDARY. Every entry is assembled from provider-, skill- and

@@ -110,7 +110,7 @@ interface SessionReadResponse {
   // The newest event of each kind a reader keeps a standing fact from, whole, at the cursor the
   // stream delivers it at, in sequence order, so a window opened below them still reads those
   // facts: for each run not yet ended, its newest `usage.contextWindow.updated` that measures the
-  // window (both counts, a window above zero) and its newest `agent.run.context.compacted`; for
+  // window (both counts, a window above zero) and its newest `session.context.compacted`; for
   // each shell, its newest `terminal.control.changed`, and the newest naming no shell; every event
   // that brought an agent into the session, `session.created` and each `agent.run.queued` carrying
   // `resolvedAgent`; and for each agent, its newest `agent.providerBinding.changed`. A reader holds

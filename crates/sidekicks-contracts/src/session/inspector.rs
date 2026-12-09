@@ -167,8 +167,9 @@ pub struct SessionContextUsage {
 
 /// One reading of the session's context, which feeds the ring and the inspector's `Context`
 /// section alike so the two never disagree. Every figure is the provider's own, read at creation,
-/// on every model change and on each usage report. `usage` is `null` until the provider has
-/// reported one, which on some providers is the first turn's report.
+/// on every model change and on each usage report; it is sent again when a compaction starts or
+/// ends. `usage` is `null` until the provider has reported one, which on some providers is the
+/// first turn's report.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -183,6 +184,8 @@ pub struct SessionContextReading {
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<SessionContextUsage>")]
     pub usage: Option<SessionContextUsage>,
+    /// Whether a compaction of the session's conversation runs now; live only, never stored.
+    pub is_compacting: bool,
 }
 
 /// Whether a memory path is a file or a folder.

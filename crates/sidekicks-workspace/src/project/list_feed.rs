@@ -524,7 +524,7 @@ fn sessions_named(event: &CommittedEvent) -> Result<Vec<SessionId>, serde_json::
         | SessionEventType::UsageContextWindowUpdated
         | SessionEventType::UsageRateLimitUpdated
         | SessionEventType::UsageApiRequestRetried
-        | SessionEventType::AgentRunContextCompacted
+        | SessionEventType::SessionContextCompacted
         | SessionEventType::AgentTurnRerouted
         | SessionEventType::DaemonRecoveryAttempted
         | SessionEventType::DaemonRecoverySucceeded

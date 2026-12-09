@@ -50,9 +50,9 @@ use crate::output_validation::{
     ProviderOutputValidationError, check_contract_version, check_resume_handle,
 };
 
-/// The statements the binding reads prepare on a read connection: one binding, a run's, many
-/// runs', the newest resumable one of many runs, and every resumable one.
-pub const RUNTIME_BINDING_STORE_STATEMENT_CAPACITY: usize = 5;
+/// The statements the binding reads prepare on a read connection: one binding, many runs', the
+/// newest resumable one of many runs, and every resumable one.
+pub const RUNTIME_BINDING_STORE_STATEMENT_CAPACITY: usize = 4;
 
 // The stored spawn record's member naming the build that ran: written from the spawned build's
 // reading, kept apart from the legs a resume reads.
@@ -74,9 +74,6 @@ macro_rules! select_bindings {
 const SPAWN_CONFIG_COLUMN: usize = 7;
 
 const SELECT_BINDING_SQL: &str = select_bindings!("WHERE id = ?");
-
-// The run index serves it; the order is stable across a run's many bindings.
-const SELECT_RUN_BINDINGS_SQL: &str = select_bindings!("WHERE run_id = ? ORDER BY created_at, id");
 
 // One statement for any number of runs: the ids arrive as one JSON array, so no list of
 // placeholders is built per count or reaches SQLite's bound on them.
@@ -619,17 +616,6 @@ pub fn read_binding(
         .prepare_cached(SELECT_BINDING_SQL)?
         .query_row([id.as_str()], binding_from_row)
         .optional()
-}
-
-/// A run's bindings, oldest first; empty when it has none. Fails on a database error or a stored
-/// row that does not read.
-pub fn read_run_bindings(
-    reader: &Connection,
-    run_id: &RunId,
-) -> rusqlite::Result<Vec<RuntimeBinding>> {
-    let mut statement = reader.prepare_cached(SELECT_RUN_BINDINGS_SQL)?;
-    let rows = statement.query_map([run_id.text().as_str()], binding_from_row)?;
-    rows.collect()
 }
 
 /// Every binding of `run_ids` in one read, superseded ones included, ordered by run, then oldest

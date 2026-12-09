@@ -17,7 +17,7 @@ use sidekicks_contracts::provider::declaration::{
 };
 use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
-use sidekicks_contracts::provider::driver::compaction::AgentRunContextCompactResponse;
+use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
@@ -554,7 +554,7 @@ impl ProviderDriver for ClaudeDriver {
     fn compact_context(
         &self,
         params: CompactContextParams,
-    ) -> BoxFuture<'_, Result<AgentRunContextCompactResponse, DriverError>> {
+    ) -> BoxFuture<'_, Result<SessionContextCompactResponse, DriverError>> {
         self.compact_context(params).boxed()
     }
 

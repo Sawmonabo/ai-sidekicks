@@ -517,8 +517,9 @@ export interface SessionContextUsage {
 /**
  * One reading of the session's context, which feeds the ring and the inspector's `Context`
  * section alike so the two never disagree. Every figure is the provider's own, read at creation,
- * on every model change and on each usage report. `usage` is `null` until the provider has
- * reported one, which on some providers is the first turn's report.
+ * on every model change and on each usage report; it is sent again when a compaction starts or
+ * ends. `usage` is `null` until the provider has reported one, which on some providers is the
+ * first turn's report.
  */
 export interface SessionContextReading {
   /**
@@ -537,6 +538,10 @@ export interface SessionContextReading {
    * The usage, `null` until the provider has reported one.
    */
   usage: SessionContextUsage | null;
+  /**
+   * Whether a compaction of the session's conversation runs now; live only, never stored.
+   */
+  isCompacting: boolean;
 }
 /**
  * One memory file or folder the provider reported for this session.

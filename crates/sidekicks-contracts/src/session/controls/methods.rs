@@ -1,7 +1,8 @@
 //! A session's own controls and the reads behind its composer chips: the permission level and the
 //! Build or Plan mode, the auto-compact bound, the tool servers and their resources, the live `/`
-//! list, the side question, the review, the definitions reload, the step bound, the spend and token
-//! limits, and the provider sessions typed in a terminal.
+//! list, the side question, the compaction of the session's conversation, the review, the
+//! definitions reload, the step bound, the spend and token limits, and the provider sessions typed
+//! in a terminal.
 //!
 //! Every method here names the session it acts on, and every setting it changes belongs to that
 //! session alone: Settings, other sessions and future sessions are untouched.
@@ -19,6 +20,7 @@ use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::provider::declaration::ProviderDeclarationText;
 use crate::provider::driver::commands::ProviderCommandEntry;
+use crate::provider::driver::compaction::SessionContextCompactResponse;
 use crate::provider::id::ProviderId;
 use crate::run::queue::AgentQueueItemCreateResponse;
 use crate::session::cost::{SessionBudgetState, TokensPerRun, UsdMicros};
@@ -387,6 +389,19 @@ pub struct SessionSideQuestionAskResponse {
     pub side_question_id: SideQuestionId,
 }
 
+/// Asks the provider to compact the session's conversation, whether a run is live or the session
+/// is at rest. The answer's `refused` and `failed` arms are data a caller branches on, never a
+/// refusal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct SessionContextCompactRequest {
+    /// The session.
+    pub session_id: SessionId,
+    /// The caller's own key for this compaction.
+    pub client_idempotency_key: ClientUuid,
+}
+
 /// What a review covers: the working tree, the staged set, or the branch against its base.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -637,6 +652,26 @@ methods! {
                 SessionSideQuestionRefused,
             ],
         },
+        /// The person's compaction of the session's conversation.
+        SessionContextCompact = mutation "session.context.compact" {
+            mutating: true,
+            params: SessionContextCompactRequest,
+            result: SessionContextCompactResponse,
+            refusals: [
+                SessionNotFound,
+                SessionAlreadyClosed,
+                SessionChangeRefused,
+                ProviderNotFound,
+                ProviderUnavailable,
+                ProviderTimeout,
+                ProviderCommandPathNotRunnable,
+                ProviderAccountNotFound,
+                ProviderAccountNotAuthenticated,
+                ProviderAccountCredentialHomeUnavailable,
+                ProviderCapabilityUnsupported,
+                AgentProviderAxisInvalid,
+            ],
+        },
         /// Queues the provider's own review and answers the queued item.
         SessionCodeReviewStart = mutation "session.codeReview.start" {
             mutating: true,
@@ -692,8 +727,9 @@ methods! {
 /// The module's TypeScript face.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "session/controls/methods",
-    doc: "A session's own controls and the reads behind its composer chips. Every method names the \
-          session it acts on, and every setting it changes belongs to that session alone.",
+    doc: "A session's own controls and the reads behind its composer chips, the compaction of its \
+          conversation among them. Every method names the session it acts on, and every setting \
+          it changes belongs to that session alone.",
     definitions: &[
         Definition::read::<SessionAddressedRequest>(),
         Definition::read::<SessionAcknowledgment>(),
@@ -718,6 +754,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SideQuestionText>(),
         Definition::read::<SessionSideQuestionAskRequest>(),
         Definition::read::<SessionSideQuestionAskResponse>(),
+        Definition::read::<SessionContextCompactRequest>(),
         Definition::read::<SessionReviewTarget>(),
         Definition::read::<SessionCodeReviewStartRequest>(),
         Definition::read::<SessionMaxStepsUpdateRequest>(),

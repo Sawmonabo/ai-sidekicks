@@ -531,7 +531,7 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::UsageContextWindowUpdated(_)
         | SessionEvent::UsageRateLimitUpdated(_)
         | SessionEvent::UsageApiRequestRetried(_)
-        | SessionEvent::AgentRunContextCompacted(_)
+        | SessionEvent::SessionContextCompacted(_)
         | SessionEvent::AgentTurnRerouted(_)
         | SessionEvent::SessionActivated(_)
         | SessionEvent::SessionArchived(_)

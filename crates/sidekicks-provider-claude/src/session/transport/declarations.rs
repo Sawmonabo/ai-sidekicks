@@ -93,13 +93,9 @@ pub(crate) struct ClaudeCumulativeUsageObservation {
     pub(crate) declared_per_turn: Option<UsageAxisCounts>,
 }
 
-/// A compaction boundary, the only evidence that a compaction applied; `boundary_position` is
-/// `None` where the frame names none.
+/// A compaction boundary, the only evidence that a compaction applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ClaudeCompactionBoundaryObservation {
-    /// The position the boundary names.
-    pub(crate) boundary_position: Option<u64>,
-}
+pub(crate) struct ClaudeCompactionBoundaryObservation;
 
 /// One assistant message's usage: its id and its counts so far, which a later reading of the
 /// same message raises.

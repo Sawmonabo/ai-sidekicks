@@ -262,6 +262,7 @@ pub(crate) fn driver_failure_text(error: &DriverError) -> String {
         | DriverError::SkillNotListed(_)
         | DriverError::NoPersonServerEntry(_)
         | DriverError::SignInFailed(_)
+        | DriverError::SessionTurnInFlight { .. }
         | DriverError::Internal(_) => describe_error(error),
     }
 }

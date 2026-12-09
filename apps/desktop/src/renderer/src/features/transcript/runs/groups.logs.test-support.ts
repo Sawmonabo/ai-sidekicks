@@ -115,7 +115,7 @@ export function openSessionStoreWithSystemMessage(): SessionStore {
       sessionId: SESSION_ID,
       sequence: 1,
       cursor: transcriptFixtureStreamCursor(1),
-      kind: "agent.run.context.compacted",
+      kind: "session.context.compacted",
       occurredAt: transcriptFixtureStampAt(1),
       payload: { sessionId: SESSION_ID, runId: LIVE_RUN_ID },
       runStamp: { position: 1, epoch: 0 },

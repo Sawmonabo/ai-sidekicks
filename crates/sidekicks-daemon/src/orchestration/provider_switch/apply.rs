@@ -290,6 +290,7 @@ fn failure_of(
         | DriverError::SkillNotListed(_)
         | DriverError::NoPersonServerEntry(_)
         | DriverError::SignInFailed(_)
+        | DriverError::SessionTurnInFlight { .. }
         | DriverError::Internal(_) => None,
     }
 }

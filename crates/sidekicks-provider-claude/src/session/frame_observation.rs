@@ -374,9 +374,7 @@ impl ClaudeStreamFrameRead {
                 .compact_metadata
                 .as_deref()
                 .is_some_and(|metadata| metadata.get().starts_with('{')))
-        .then_some(ClaudeCompactionBoundaryObservation {
-            boundary_position: None,
-        });
+        .then_some(ClaudeCompactionBoundaryObservation);
         let model_costs = is_claude_result_frame_kind(&frame_kind)
             .then_some(self.model_usage_since_last_result)
             .flatten()

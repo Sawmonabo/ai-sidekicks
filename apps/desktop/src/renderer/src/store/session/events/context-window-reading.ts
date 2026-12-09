@@ -1,7 +1,8 @@
-// Narrows `usage.contextWindow.updated` and `agent.run.context.compacted` rows into a per-run
+// Narrows `usage.contextWindow.updated` and `session.context.compacted` rows into a per-run
 // context-window reading. Both payloads reach the store as open records, so this is the one place
-// one becomes a figure; a payload missing a member yields no reading, never a partial one. Pure fold over the rows it is given: no bridge, clock or store. The store keeps the
-// rows it folds among its standing events, which measure the window by the same reader.
+// one becomes a figure; a payload missing a member yields no reading, never a partial one. Pure
+// fold over the rows it is given: no bridge, clock or store. The store keeps the rows it folds
+// among its standing events, which measure the window by the same reader.
 
 import {
   CONTEXT_WINDOW_SOURCES,
@@ -16,10 +17,8 @@ export const CONTEXT_WINDOW_EVENT_KIND: Extract<SessionEventType, "usage.context
   "usage.contextWindow.updated";
 
 /** Event type of a compaction row, the only evidence that a compaction happened. */
-export const CONTEXT_COMPACTED_EVENT_KIND: Extract<
-  SessionEventType,
-  "agent.run.context.compacted"
-> = "agent.run.context.compacted";
+export const CONTEXT_COMPACTED_EVENT_KIND: Extract<SessionEventType, "session.context.compacted"> =
+  "session.context.compacted";
 
 /** How full one run's conversation is, as the daemon last reported it. */
 export interface ContextWindowReading {

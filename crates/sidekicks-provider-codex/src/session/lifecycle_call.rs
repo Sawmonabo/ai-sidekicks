@@ -1,6 +1,6 @@
 //! The driver's own calls on a Codex session's record, which its task takes in place among the
-//! frames, how one is made, and the readings a compaction's call and a running command's read
-//! answer.
+//! frames, how one is made, and the readings a compaction's start, a conversation's read and a
+//! running command's read answer.
 
 use std::sync::Arc;
 
@@ -65,7 +65,13 @@ pub(crate) enum CodexLifecycleCall {
         /// failure.
         reply: oneshot::Sender<Result<CodexSideQuestionAnswer, CodexError>>,
     },
-    /// Reads the session's live conversation, which a compaction and a resource list run on.
+    /// Begins a compaction of the session's live conversation: reads it only while no turn of the
+    /// session is in flight, since Codex's compaction aborts a running turn.
+    BeginCompaction {
+        /// Where the reading goes, `None` while a turn is in flight, so nothing is sent.
+        reply: oneshot::Sender<Option<CodexConversationReading>>,
+    },
+    /// Reads the session's live conversation, which a resource list runs on.
     ReadConversation {
         /// Where the reading goes.
         reply: oneshot::Sender<CodexConversationReading>,

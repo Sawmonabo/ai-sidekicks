@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The payloads of the usage telemetry events: the three metered readings, an account's quota snapshot, a provider's retry, a compaction of a run's context, and the provider's move of a turn onto another model.
+// The payloads of the usage telemetry events: the three metered readings, an account's quota snapshot, a provider's retry, a compaction of a session's conversation, and the provider's move of a turn onto another model.
 
 import type { AgentId } from "../agent/definition.js";
 import type { ContextWindowSource } from "../context-window.js";
@@ -402,19 +402,20 @@ export interface UsageApiRequestRetriedPayload {
   sourcePosition?: SourcePosition;
 }
 /**
- * The `agent.run.context.compacted` payload: the provider shrank the run's own conversation
- * context, and no stored event changed. `summary` is the summary the provider kept, in its own
- * words and unchanged. It takes the epoch stamp.
+ * The `session.context.compacted` payload: the provider shrank the session's conversation
+ * context, and no stored event changed. `runId` names the run where one held the turn the
+ * compaction ran in; `summary` is the summary the provider kept, in its own words and unchanged.
+ * It takes the epoch stamp only with its run.
  */
-export interface AgentRunContextCompactedPayload {
+export interface SessionContextCompactedPayload {
   /**
    * The session.
    */
   sessionId: SessionId;
   /**
-   * The run whose context was compacted.
+   * The run whose turn the compaction ran in, absent where no run held it.
    */
-  runId: RunId;
+  runId?: RunId;
   /**
    * The provider.
    */
@@ -424,8 +425,8 @@ export interface AgentRunContextCompactedPayload {
    */
   preCompactionTokens?: number;
   /**
-   * The tokens the context holds after it; when present it replaces the run's last used-tokens
-   * reading.
+   * The tokens the context holds after it; when present it replaces the session's last
+   * used-tokens reading.
    */
   postCompactionTokens?: number;
   /**
@@ -433,7 +434,7 @@ export interface AgentRunContextCompactedPayload {
    */
   summary?: string;
   /**
-   * The execution epoch a late row is attributed to; comes with `sourcePosition`.
+   * The execution epoch a late row is attributed to; comes with `sourcePosition` and `runId`.
    */
   sourceEpoch?: SourceEpoch;
   /**
@@ -499,11 +500,11 @@ export interface AgentTurnReroutedPayload {
 }
 
 export {
-  validateAgentRunContextCompactedPayload,
   validateAgentTurnReroutedPayload,
   validateApiRetryErrorKind,
   validateModelRerouteCause,
   validateModelRerouteScope,
+  validateSessionContextCompactedPayload,
   validateUsageApiRequestRetriedPayload,
   validateUsageContainment,
   validateUsageContextWindowUpdatedPayload,

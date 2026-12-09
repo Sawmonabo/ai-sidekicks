@@ -384,7 +384,7 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         | SessionEventType::UsageContextWindowUpdated
         | SessionEventType::UsageRateLimitUpdated
         | SessionEventType::UsageApiRequestRetried
-        | SessionEventType::AgentRunContextCompacted
+        | SessionEventType::SessionContextCompacted
         | SessionEventType::AgentTurnRerouted
         | SessionEventType::DaemonRecoveryAttempted
         | SessionEventType::DaemonRecoverySucceeded
