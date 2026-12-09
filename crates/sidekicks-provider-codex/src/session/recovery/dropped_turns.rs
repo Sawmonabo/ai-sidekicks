@@ -4,6 +4,7 @@
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 
+use crate::compaction::forget_codex_compaction;
 use crate::delivery::frames::turns::codex_compaction_wait_key;
 use crate::run::turn_end_waiters::CodexRecordExit;
 use crate::session::calls::{CodexSessionCallDependencies, CodexSessionTask};
@@ -21,9 +22,10 @@ pub(crate) struct CodexDroppedTurns {
 
 /// Drops every turn the session held on a service whose process ended, on the session's task: the
 /// live, interrupted, paused and retried turns with their routes, pauses and continues, the
-/// helpers' child runs, the marks of the turns held on the person, the compaction wait on the
-/// conversation and the waits on its turns, which no turn ends now. Answers each run those turns
-/// belonged to, then each helper's child run, once.
+/// helpers' child runs, the marks of the turns held on the person, the person's compaction, the
+/// compaction item open and the compaction wait on the conversation, and the waits on its turns,
+/// which no turn ends now. Answers each run those turns belonged to, then each helper's child run,
+/// once.
 pub(crate) fn drop_codex_turns(
     task: &mut CodexSessionTask<'_>,
     dependencies: &CodexSessionCallDependencies,
@@ -62,6 +64,7 @@ pub(crate) fn drop_codex_turns(
     record.turn_input_by_turn_id.clear();
     record.delivery.unowned_turn_ids.clear();
     record.delivery.turn_opening_by_turn_id.clear();
+    forget_codex_compaction(&mut record.delivery);
     dependencies
         .runs
         .run_routes

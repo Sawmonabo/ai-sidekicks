@@ -92,7 +92,7 @@ pub(crate) enum CodexSessionInbound {
     /// among the frames.
     Call(CodexSessionCall),
     /// A call of the driver's own on the record: its close and let-go, a level or mode move, a
-    /// side question, and the reads its compaction needs.
+    /// side question, and its compaction's mark, withdrawal and reads.
     Lifecycle(CodexLifecycleCall),
     /// The session moved onto another account where the switching service acknowledged it among
     /// the frames, so the spend metered before it stays on the account it left.

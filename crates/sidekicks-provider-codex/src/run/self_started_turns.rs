@@ -8,7 +8,9 @@
 //! exists. The open runs on the conversation as it stands and waits for no config fork, whose call
 //! sits behind it in the same queue. A turn whose run cannot open, such as one Codex starts while a
 //! lead run waits to start, is interrupted, so no turn runs with no run, and a start waits for its
-//! end.
+//! end. The first turn Codex starts by itself once the person's compaction is asked for is that
+//! compaction's, which no run takes; Codex answers the compaction's request before that turn
+//! starts, and the turn is awaited no longer than the request deadline after the answer.
 
 use std::error::Error;
 use std::sync::{Arc, Mutex};
@@ -27,6 +29,7 @@ use sidekicks_std::mutex_lock::lock;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::TURN_STARTED_METHOD;
+use crate::compaction::turn::take_codex_compaction_turn;
 use crate::run::routes::CodexRunBinding;
 use crate::run::start::record::{CodexRunCallDependencies, route_accepted_turn};
 use crate::run::turn_interrupt::{CodexTurnInterrupt, interrupt_codex_turn};
@@ -62,8 +65,9 @@ struct StartedTurn {
 /// Opens the session's own run for a turn Codex started by itself on the session's conversation,
 /// on the session's task before the frame `method` with `params` is delivered: the run takes the
 /// turn, so the frame and those behind it reach it. A turn a goal's run claimed routes to that run
-/// instead, and no run opens. A turn whose run does not open is kept as one no run holds and
-/// interrupted; each failure is reported. Any other frame passes untouched.
+/// instead, and one the person's compaction waits for is that compaction's, and no run opens. A
+/// turn whose run does not open is kept as one no run holds and interrupted; each failure is
+/// reported. Any other frame passes untouched.
 pub(crate) async fn open_codex_self_started_turn(
     task: &mut CodexSessionTask<'_>,
     runs: &CodexRunCallDependencies,
@@ -283,9 +287,9 @@ async fn interrupt_unowned_turn(record: &CodexSessionRecord, turn_id: &str) {
 
 // The turn a `turn/started` names on the session's own conversation when no run started it: no
 // turn of the session's runs in flight, nothing starting, and not one whose run already failed to
-// open or that already ended.
+// open or that already ended. A turn the person's compaction waits for is taken as its own here.
 fn read_self_started_turn_id(
-    record: &CodexSessionRecord,
+    record: &mut CodexSessionRecord,
     method: &str,
     params: &RawValue,
 ) -> Option<String> {
@@ -297,6 +301,9 @@ fn read_self_started_turn_id(
         return None;
     }
     let turn_id = frame.turn?.id.filter(|id| !id.is_empty())?;
+    if take_codex_compaction_turn(record, &turn_id) {
+        return None;
+    }
     let is_taken = record.is_turn_in_flight(None)
         || record.is_turn_settled(&turn_id)
         || record.delivery.unowned_turn_ids.contains(&turn_id);

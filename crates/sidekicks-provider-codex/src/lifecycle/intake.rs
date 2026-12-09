@@ -6,13 +6,14 @@
 //! route retired, its end recorded where no run moved, its pause or continue acted on and its owed
 //! fork let go, each turn's readings and the session's context reading published, and the spend it
 //! metered recorded in metering order. Each settled step publishes the session's context reading
-//! again with no usage when its model or window changed. The driver's own calls on the record take
-//! their place among the frames too. Each completed response the export or a rollout file states
-//! is priced as it arrives, with its sighting, which the usage record passes over where another
-//! sighting of the same request was priced first; one the session cannot file, its record let go
-//! or no run's binding to file on, is charged as its account's spend outside any session through
-//! the session's recorder, after the spend metered before it, at the region its rows are stamped
-//! with, read before the charge goes out.
+//! again with no usage when its model or window changed, and whether a compaction item is open on
+//! its conversation when that changed. The driver's own calls on the record take their place among
+//! the frames too. Each completed response the export or a rollout file states is priced as it
+//! arrives, with its sighting, which the usage record passes over where another sighting of the
+//! same request was priced first; one the session cannot file, its record let go or no run's
+//! binding to file on, is charged as its account's spend outside any session through the session's
+//! recorder, after the spend metered before it, at the region its rows are stamped with, read
+//! before the charge goes out.
 //!
 //! A full usage queue holds the task until the sink takes a batch, so no spend is lost: while the
 //! database writer stalls, this session's frames, asks and calls wait behind it, as every other
@@ -40,6 +41,7 @@ use crate::app_server_protocol::{
     ITEM_COMPLETED_METHOD, SKILLS_CHANGED_METHOD, THREAD_SETTINGS_UPDATED_METHOD,
     TURN_COMPLETED_METHOD, TURN_STARTED_METHOD,
 };
+use crate::compaction::turn::{CodexCompaction, withdraw_codex_compaction};
 use crate::delivery::frames::turns::codex_compaction_wait_key;
 use crate::lifecycle::CodexDriverParts;
 use crate::lifecycle::account_move::CodexBindingMove;
@@ -385,6 +387,8 @@ impl CodexSessionIntake {
             self.parts.views.show(record);
             self.context_readings
                 .publish_settings_change(&self.parts, record);
+            self.context_readings
+                .publish_compacting(&self.parts, record.delivery.compaction_item.is_some());
         }
     }
 
@@ -549,14 +553,29 @@ impl CodexSessionIntake {
                 let asked = parts.side_questions.ask(record, &params).await;
                 let _unheard = reply.send(asked);
             }
-            CodexLifecycleCall::BeginCompaction { reply } => {
-                // The turn check and the conversation's reading are made together on the task.
+            CodexLifecycleCall::BeginCompaction {
+                compaction_id,
+                reply,
+            } => {
+                // The turn check, the conversation's reading and the mark are made together.
                 let begun = if record.is_turn_in_flight(None) {
                     None
                 } else {
-                    Some(read_conversation(record))
+                    let reading = read_conversation(record);
+                    if reading.connection.is_ok() {
+                        record.delivery.compaction =
+                            Some(CodexCompaction::Requested { compaction_id });
+                    }
+                    Some(reading)
                 };
                 let _unheard = reply.send(begun);
+            }
+            CodexLifecycleCall::WithdrawCompaction {
+                compaction_id,
+                reply,
+            } => {
+                let withdrawn = withdraw_codex_compaction(&mut record.delivery, compaction_id);
+                let _unheard = reply.send(withdrawn);
             }
             CodexLifecycleCall::ReadConversation { reply } => {
                 let _unheard = reply.send(read_conversation(record));
@@ -609,8 +628,9 @@ impl CodexSessionIntake {
         for service in parts.registry.services() {
             service.detach_session(&self.session_id);
         }
-        // No turn of a record that left will end, so nothing waits on one.
+        // No turn of a record that left will end, so nothing waits on one, nor its compaction.
         self.waiters.abandon(self.session_id, exit);
+        self.context_readings.publish_compacting(parts, false);
         parts.views.remove(self.session_id);
     }
 }

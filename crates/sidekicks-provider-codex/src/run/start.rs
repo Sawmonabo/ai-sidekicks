@@ -4,10 +4,10 @@
 //! checks and records the start and reads Codex's answer; the request goes between, off the task,
 //! one turn start per session at a time. Codex runs a turn the daemon stopped until its end
 //! arrives and folds a turn sent onto a busy conversation into the running one, so no turn starts
-//! before every stopped turn ended, and every wait and the request of one start share the start's
-//! own deadline. A conversation that owes a fork onto a changed config forks before the turn, once
-//! its turns settled, and no turn starts on the switching service while an account switch waits
-//! there for the running turns to end.
+//! before every stopped turn and the person's compaction ended, and every wait and the request of
+//! one start share the start's own deadline. A conversation that owes a fork onto a changed config
+//! forks before the turn, once its turns settled, and no turn starts on the switching service
+//! while an account switch waits there for the running turns to end.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -297,9 +297,10 @@ impl CodexRunStart {
     }
 
     // Takes the turn's start on the session's task once nothing holds it back: a turn the daemon
-    // is stopping is waited out, and a config fork the conversation owes runs once the session is
-    // idle, each within `deadline`, and an account switch held on the service lands with no bound,
-    // since it waits only for the turns running there; the start is taken again after each.
+    // is stopping and the person's compaction are waited out, and a config fork the conversation
+    // owes runs once the session is idle, each within `deadline`, and an account switch held on
+    // the service lands with no bound, since it waits only for the turns running there; the start
+    // is taken again after each.
     async fn begin_turn(
         &self,
         _hold: &KeyHold<'_, SessionId>,
@@ -379,7 +380,8 @@ impl CodexRunStart {
     }
 }
 
-// Waits for every turn the daemon is stopping to end within `deadline`, or refuses the turn.
+// Waits for every turn the daemon is stopping, and the person's compaction, to end within
+// `deadline`, or refuses the turn.
 async fn wait_out_stopped_turns(
     inbound: &CodexSessionInboundSender,
     deadline: &CodexTurnEndDeadline,

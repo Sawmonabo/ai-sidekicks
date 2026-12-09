@@ -66,10 +66,23 @@ pub(crate) enum CodexLifecycleCall {
         reply: oneshot::Sender<Result<CodexSideQuestionAnswer, CodexError>>,
     },
     /// Begins a compaction of the session's live conversation: reads it only while no turn of the
-    /// session is in flight, since Codex's compaction aborts a running turn.
+    /// session is in flight, since Codex's compaction aborts a running turn, and marks the
+    /// compaction asked for where the reading has a connection to send on, so no turn the daemon
+    /// starts goes out before it ends.
     BeginCompaction {
+        /// The id the mark carries, which the call chose.
+        compaction_id: u64,
         /// Where the reading goes, `None` while a turn is in flight, so nothing is sent.
         reply: oneshot::Sender<Option<CodexConversationReading>>,
+    },
+    /// Withdraws the compaction asked for while Codex has not started its turn: its call ended
+    /// before its wait settled, or no turn of it started within the request deadline after
+    /// Codex's answer. Another call's mark stays.
+    WithdrawCompaction {
+        /// The id of the mark to withdraw.
+        compaction_id: u64,
+        /// Whether it was withdrawn, `false` once its turn started or for another call's mark.
+        reply: oneshot::Sender<bool>,
     },
     /// Reads the session's live conversation, which a resource list runs on.
     ReadConversation {

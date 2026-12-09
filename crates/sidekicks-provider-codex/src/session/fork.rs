@@ -28,6 +28,7 @@ use sidekicks_std::port_registration::PortRegistration;
 
 use crate::app_server_protocol::THREAD_FORK_METHOD;
 use crate::capabilities::read_codex_service_model_catalog;
+use crate::compaction::forget_codex_compaction;
 use crate::delivery::frames::CodexFrameDelivery;
 use crate::delivery::frames::turns::codex_compaction_wait_key;
 use crate::hooks::tools::CodexHookTools;
@@ -508,6 +509,7 @@ async fn move_record_to_fork(
     dependencies
         .pending_compactions
         .release_binding(&codex_compaction_wait_key(task.record, &pre_fork_thread_id));
+    forget_codex_compaction(&mut task.record.delivery);
     // The helpers of the conversation the session leaves go with it, those whose commands still
     // run excepted; a side question's copy is no helper and stays.
     let routing = &*task.routing;

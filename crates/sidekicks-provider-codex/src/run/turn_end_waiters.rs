@@ -1,6 +1,7 @@
 //! Waiting on a session's turns: an undo, a faster-model retry, a start, a goal set or clear and
 //! `Allow once` wait, after the daemon sent `turn/interrupt`, which Codex answers on acceptance,
-//! for the turn's `turn/completed`, and a fork onto a changed config for the session to go idle.
+//! for the turn's `turn/completed`, a start also for the person's compaction to end, and a fork
+//! onto a changed config for the session to go idle.
 //! The waits live beside the record on the session's task, which settles them after each frame;
 //! each is bound by a deadline, so a turn that never ends or starts cannot hold anything forever.
 //! A turn its service dropped ends the wait as not ended, and a session's close refuses it.
@@ -20,14 +21,15 @@ use crate::transport::connection::CODEX_REQUEST_TIMEOUT;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CodexTurnWait {
     /// The turn `turn_id` to end: neither live, nor stopped by the daemon and still ending, nor
-    /// started by Codex with no run.
+    /// started by Codex with no run, nor running the person's compaction.
     End {
         /// The turn.
         turn_id: String,
     },
-    /// No turn the daemon is stopping still ending, and none Codex started running with no run.
+    /// No turn the daemon is stopping still ending, none Codex started running with no run, and no
+    /// compaction of the person's asked for or running.
     StoppedTurns,
-    /// A turn to run, start or open its run.
+    /// A turn other than the person's compaction's to run, start or open its run.
     TurnInFlight,
     /// No turn to run, start, still end or open its run, so the session is idle.
     Idle,
@@ -153,11 +155,14 @@ impl CodexTurnWait {
                 record.active_turn_run(turn_id).is_some()
                     || record.ending_turn_ids().contains(&turn_id.as_str())
                     || record.delivery.unowned_turn_ids.contains(turn_id)
+                    || record.delivery.is_compaction_turn(turn_id)
             }
             Self::StoppedTurns => {
-                !record.ending_turn_ids().is_empty() || !record.delivery.unowned_turn_ids.is_empty()
+                !record.ending_turn_ids().is_empty()
+                    || !record.delivery.unowned_turn_ids.is_empty()
+                    || record.delivery.compaction.is_some()
             }
-            Self::TurnInFlight => !record.is_turn_in_flight(None),
+            Self::TurnInFlight => !record.is_turn_besides_compaction_in_flight(None),
             Self::Idle => record.is_turn_in_flight(None),
         }
     }

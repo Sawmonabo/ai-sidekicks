@@ -27,6 +27,7 @@ use sidekicks_provider::terminal_emission_gate::{
 use sidekicks_provider::thread_frame_router::ThreadFrameRoute;
 
 use crate::app_server_protocol::TURN_COMPLETED_METHOD;
+use crate::delivery::memory::read_codex_error_message;
 
 /// The detail of a failed turn whose error message is blank and for which Codex said nothing else.
 static BLANK_TURN_ERROR_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> =
@@ -200,9 +201,7 @@ pub(crate) fn compose_codex_child_terminal(
 impl CompletedTurn {
     // The error's message where it carries one as text, any credential it quotes masked.
     fn error_message(&self) -> Option<String> {
-        Some(scrub_credentials(
-            self.error.as_ref()?.get("message")?.as_str()?,
-        ))
+        read_codex_error_message(self.error.as_ref()).map(scrub_credentials)
     }
 
     // The turn's status, a word Codex does not send reported once on the connection as unmapped.

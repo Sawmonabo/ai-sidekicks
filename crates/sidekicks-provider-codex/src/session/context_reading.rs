@@ -76,6 +76,8 @@ pub(crate) struct CodexSessionContextReadings {
     // What was published, so a reading composed off the session's task is dropped once another
     // was published after it began, or a later settings change began.
     published: Arc<Mutex<PublishedReadings>>,
+    // Whether the session was last published compacting.
+    is_compacting: bool,
 }
 
 /// The readings one session published and the settings changes it saw.
@@ -132,6 +134,7 @@ impl CodexSessionContextReadings {
             fixed_start_kept_on: Arc::default(),
             published_for: None,
             published: Arc::default(),
+            is_compacting: false,
         }
     }
 
@@ -198,6 +201,20 @@ impl CodexSessionContextReadings {
         if let Some(composed) = compose_report_reading(self.session_id, reading, stops) {
             publish_counted(&self.published, None, publisher.as_ref(), composed);
         }
+    }
+
+    /// Publishes whether a compaction runs on the session's conversation, `is_compacting`, where
+    /// it is not what was last published.
+    pub(crate) fn publish_compacting(&mut self, parts: &CodexDriverParts, is_compacting: bool) {
+        if self.is_compacting == is_compacting {
+            return;
+        }
+        // Before the reading's owner registers there is no one to tell.
+        let Some(publisher) = parts.ports.context_readings.port() else {
+            return;
+        };
+        publisher.publish_compacting(self.session_id, is_compacting);
+        self.is_compacting = is_compacting;
     }
 
     /// Publishes a reading with no usage when the session's model or window is not the one its

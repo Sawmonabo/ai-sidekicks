@@ -81,7 +81,8 @@ pub(crate) struct CodexTurnBegin {
 pub(crate) enum CodexTurnBeginAnswer {
     /// The turn goes now: the run waits as the turn starting next.
     Ready(Box<CodexTurnSend>),
-    /// A turn the daemon is stopping, or one Codex started that no run holds, ends first.
+    /// A turn the daemon is stopping, one Codex started that no run holds, or the person's
+    /// compaction ends first.
     WaitForStoppedTurns,
     /// The account switch held on the service lands first: the turn goes once this reads
     /// `false`.
@@ -178,9 +179,9 @@ pub(crate) struct CodexRunCallDependencies {
 /// other once the session's close began, so no turn starts between the close's interrupts and its
 /// let-go, one while a turn Codex started by itself runs as a run's, and a turn the daemon starts
 /// while any turn is in flight, since Codex would fold it in; owes a wait for a held account switch
-/// to land, whose login would cut the turn, a wait or a fork first where one is owed; else adopts
-/// the run's binding, resolves the turn's output speed against the model's tier list and puts the
-/// run first among the runs whose turn is starting.
+/// to land, whose login would cut the turn, a wait for the person's compaction to end, a wait or
+/// a fork first where one is owed; else adopts the run's binding, resolves the turn's output speed
+/// against the model's tier list and puts the run first among the runs whose turn is starting.
 pub(crate) async fn begin_codex_turn_start(
     task: &mut CodexSessionTask<'_>,
     dependencies: &CodexRunCallDependencies,
@@ -209,6 +210,10 @@ pub(crate) async fn begin_codex_turn_start(
         .held_switch_on(&record.service)
     {
         return CodexTurnBeginAnswer::WaitForAccountSwitch(is_held);
+    }
+    // The compaction's turn runs with no run, so a turn sent before its end would fold into it.
+    if record.delivery.compaction.is_some() {
+        return CodexTurnBeginAnswer::WaitForStoppedTurns;
     }
     // Codex would fold a turn the daemon starts into one in flight, which the queue holds it for.
     if begin.turn.is_none() && record.is_turn_in_flight(None) {

@@ -111,8 +111,8 @@ pub(crate) struct CodexFrameDeliveryDependencies {
     pub(crate) reviewer_denials: Arc<PortRegistration<Arc<dyn ReviewerDenialPort>>>,
     /// The running commands of every session; absent, a command's output is dropped.
     pub(crate) command_output: Arc<PortRegistration<Arc<RunningCommandSets>>>,
-    /// The compaction waits, each ended by its compaction item's end or, failing that, by the end
-    /// of a turn no run holds.
+    /// The compaction waits, each ended by its compaction item's end or, failing that, by Codex's
+    /// refusal to start the compaction or the end of the compaction's own turn.
     pub(crate) pending_compactions: PendingCompactionRegistry,
     /// The helpers stopped alone, whose later turns are interrupted at their start.
     pub(crate) stopped_helpers: Arc<CodexStoppedHelpers>,
@@ -227,7 +227,8 @@ struct CodexItemRun {
 /// Turns every frame the routing keeps for a session into its deliveries, for every session of
 /// one Codex driver.
 pub(crate) struct CodexFrameDelivery {
-    pub(super) dependencies: CodexFrameDeliveryDependencies,
+    /// What the delivery reads and acts through.
+    pub(crate) dependencies: CodexFrameDeliveryDependencies,
     /// The gate's run versions, counted for the whole driver so no two turns of a run share one.
     next_turn_epoch: AtomicU64,
     /// The diagnostics already logged, so a frame that keeps arriving is logged once.
@@ -265,6 +266,9 @@ impl CodexFrameDelivery {
         // what it lacks.
         let members: Map<String, Value> = serde_json::from_str(params.get()).unwrap_or_default();
         let mut dispatch = CodexFrameDispatch::default();
+        if self.take_compaction_frame(record, method, &members) {
+            return dispatch;
+        }
         match method {
             TURN_STARTED_METHOD => {
                 self.deliver_turn_started(record, &members).await;
@@ -409,6 +413,15 @@ impl CodexFrameDelivery {
             binding,
             ending,
         })
+    }
+
+    /// The run holding the turn `turn_id`, as rows name it; `None` when no run holds it.
+    pub(crate) fn turn_row_run(
+        &self,
+        record: &CodexSessionRecord,
+        turn_id: &str,
+    ) -> Option<CodexRowRun> {
+        Some(self.turn_run_for(record, turn_id)?.row_run())
     }
 
     // The run a turn-scoped frame of the session's own thread belongs to, as rows name it.

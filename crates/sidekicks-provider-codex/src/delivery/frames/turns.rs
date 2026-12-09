@@ -3,7 +3,8 @@
 //! held helper's as the daemon's with its run left live, and empties an interrupted turn's task
 //! list; its errors, which the end's failure reads and whose retries file a retried request's row;
 //! the safety hold Codex keeps on it until its answer starts; the hook runs that block its prompt;
-//! and the asks it held, which its end or Codex's own settle withdraws.
+//! the asks it held, which its end or Codex's own settle withdraws; and the person's compaction,
+//! which its own turn's start, taken by no run, and end carry.
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::usage::{ApiRetryErrorKind, UsageApiRequestRetriedPayload};
@@ -13,7 +14,6 @@ use sidekicks_contracts::session::controls::events::RunSafetyBufferingUpdatedPay
 use sidekicks_contracts::turn::{ProviderTurnId, TurnTasksUpdate};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::scrub_credentials;
-use sidekicks_provider::compaction_wait::CompactionTurnEnd;
 use sidekicks_provider::driver::contract::error::read_provider_words;
 use sidekicks_provider::driver::run_control::SteerTurnEndedError;
 use sidekicks_provider::record_readers::read_non_empty_string;
@@ -36,7 +36,9 @@ use crate::delivery::frames::{
     CodexFrameDelivery, CodexFrameDispatch, CodexPromptHookRun, CodexRunMove, CodexTurnEnding,
     CodexTurnMove, CodexTurnRun, read_turn_ending, report_unattributed,
 };
-use crate::delivery::memory::{CodexTurnErrorReading, read_codex_error_kind};
+use crate::delivery::memory::{
+    CodexTurnErrorReading, read_codex_error_kind, read_codex_error_message,
+};
 use crate::delivery::notices::release_reroute;
 use crate::delivery::reviewer::end_codex_review_turn;
 use crate::delivery::rows::{CodexRow, CodexRowDelivery, CodexRowRun};
@@ -120,10 +122,13 @@ impl CodexFrameDelivery {
     }
 
     /// Opens the started turn `turn_id` on the run that holds it: its run epoch given, then its
-    /// execution and its numbered turn opened, once. A turn no run holds is reported unattributed.
+    /// execution and its numbered turn opened, once. A turn no run holds is reported unattributed,
+    /// but for the person's compaction's, which no run takes.
     pub(crate) async fn open_started_turn(&self, record: &mut CodexSessionRecord, turn_id: &str) {
         let Some(turn_run) = self.turn_run_for(record, turn_id) else {
-            report_unattributed(TURN_STARTED_METHOD, Some(turn_id));
+            if !record.delivery.is_compaction_turn(turn_id) {
+                report_unattributed(TURN_STARTED_METHOD, Some(turn_id));
+            }
             return;
         };
         record
@@ -137,7 +142,7 @@ impl CodexFrameDelivery {
     // live turn's run ends through the terminal gate, as does a pause's turn that failed by itself.
     // A held continuation's end is written as the daemon's, its run left live. An interrupted
     // turn's end is written by the run engine, a paused one's by run control, and a retried one's
-    // run goes on in the turn the retry sends.
+    // run goes on in the turn the retry sends. The person's compaction's turn ends the compaction.
     pub(super) async fn deliver_turn_completed(
         &self,
         record: &mut CodexSessionRecord,
@@ -213,13 +218,11 @@ impl CodexFrameDelivery {
         }
         match turn_run {
             None => {
-                // A turn no run holds ends any compaction wait still armed on its conversation; a
-                // compaction that ran completed its item before its turn's end.
-                self.dependencies.pending_compactions.observe_turn_end(
-                    &codex_compaction_wait_key(record, &thread_id),
-                    CompactionTurnEnd::default(),
-                );
-                report_unattributed(TURN_COMPLETED_METHOD, Some(&turn_id));
+                // The compaction's turn is held by no run; its words are read before the turn's
+                // memory is forgotten below.
+                if !self.end_compaction_turn(record, &turn_id, members) {
+                    report_unattributed(TURN_COMPLETED_METHOD, Some(&turn_id));
+                }
             }
             Some(turn_run) => {
                 let answer_steer = record.answer_steer_by_turn_id.remove(&turn_id);
@@ -747,10 +750,7 @@ fn note_turn_error(record: &mut CodexSessionRecord, members: &Map<String, Value>
         record.delivery.retried_turn_ids.insert(turn_id.to_owned());
         return true;
     }
-    let message = error
-        .and_then(Value::as_object)
-        .and_then(|error| read_non_empty_string(error, "message"))
-        .unwrap_or_default();
+    let message = read_codex_error_message(error).unwrap_or_default();
     record.delivery.final_error_by_turn_id.insert(
         turn_id.to_owned(),
         CodexTurnErrorReading {

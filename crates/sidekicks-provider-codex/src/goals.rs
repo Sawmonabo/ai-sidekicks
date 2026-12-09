@@ -396,7 +396,8 @@ impl CodexSessionGoals {
         let answered_goal =
             read_codex_object::<ThreadGoalSetAnswer>(answer.get()).and_then(|answer| answer.goal);
         // A turn sent before the goal's own turn starts would fold into it or race it; a turn
-        // already running answers at once.
+        // already running answers at once, but not the compaction's, which takes no goal, so the
+        // goal's own turn starts once it ends.
         let waited = wait_for_codex_turns(
             &inbound,
             CodexTurnWait::TurnInFlight,

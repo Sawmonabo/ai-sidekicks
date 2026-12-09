@@ -1,16 +1,28 @@
 //! A live session's service restarted after the executor's end, and a compaction the person
-//! asked for settled on Codex's compaction item, through the driver.
+//! asked for, run in a turn of Codex's own that holds back the session's turns, settled on Codex's
+//! compaction item or failed in Codex's words, through the driver.
 
+use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::{Arc, OnceLock};
+use std::task::Poll;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
+use sidekicks_contracts::event::usage::SessionContextCompactedPayload;
+use sidekicks_contracts::provider::driver::compaction::{
+    CompactionFailure, SessionContextCompactResponse,
+};
 use sidekicks_contracts::run::control::ProcessExit;
+use sidekicks_provider::driver::contract::error::read_provider_words;
 use sidekicks_provider::driver::contract::params_and_results::CompactContextParams;
+use sidekicks_provider::port::run_host::test_host::EngineCall;
 
 use super::super::service_events::CodexDriverServiceEvents;
 use super::LiveCodexSession;
+use super::sessions::turn_request;
+use crate::run::start::CODEX_TURN_START_TIMEOUT;
+use crate::run::turn_end_waiters::CodexTurnEndDeadline;
 use crate::service::supervisor::{
     CodexService,
     events::{CodexServiceEvents, CodexServiceRecoveryCause},
@@ -18,10 +30,13 @@ use crate::service::supervisor::{
     test_service::start_scripted_account_service_reporting_to,
 };
 use crate::session::errors::CodexError;
-use crate::session::test_fixture::{TEST_THREAD, turn_completed, turn_started};
+use crate::session::test_fixture::{TEST_THREAD, turn_completed, turn_reply, turn_started};
 
 /// The turn Codex runs a compaction in.
 const COMPACTION_TURN: &str = "turn-compaction";
+
+/// How long a test watches for a turn start the compaction holds back.
+const HELD_START_WATCH: Duration = Duration::from_millis(300);
 
 // A service's events that reach the driver's only for an executor's end, once the driver is
 // built on the service.
@@ -57,23 +72,20 @@ async fn an_executor_s_end_restarts_its_service_under_the_recovery_s_mark() {
     );
 }
 
-// A compaction ends applied once Codex completes its compaction item. The compaction's turn opens
-// a run of its own, which takes the turn's end, so the turn's end settles nothing and only the
-// item's completion ends the wait. Killed by waiting on any frame Codex does not send, which
-// leaves the wait unsettled until the timeout fails it.
+// A compaction ends applied once Codex completes its compaction item, which lands the session's
+// compacted row on the session itself, since no run takes the compaction's turn. Killed by waiting
+// on any frame Codex does not send, which leaves the wait unsettled until the timeout fails it, and
+// by opening a run for the compaction's turn, which fails on this session with no binding to open
+// and stops the turn, holding its task on Codex's answer.
 #[tokio::test]
 async fn a_compaction_ends_applied_on_codexs_compaction_item() {
     let LiveCodexSession {
         driver,
         session_id,
-        binding_id,
         mut scripted,
-        daemon_turn_bindings,
+        engine,
         ..
     } = LiveCodexSession::idle().await;
-    // The daemon gives a turn Codex starts on an idle session a run of its own, as it does the
-    // compaction's turn.
-    daemon_turn_bindings.open_on(binding_id);
     let compacting = driver.compact_context(CompactContextParams { session_id });
     let answering = async {
         let request = scripted.next_request("thread/compact/start").await;
@@ -97,6 +109,121 @@ async fn a_compaction_ends_applied_on_codexs_compaction_item() {
     assert_eq!(
         compacted.expect("the compaction is answered"),
         SessionContextCompactResponse::Applied {}
+    );
+    // The wait settles before the item's row goes out, so the row is waited for.
+    let compacted_row = tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.wait_until(|calls| {
+            calls.iter().find_map(|call| {
+                let EngineCall::Deliver(delivery) = call else {
+                    return None;
+                };
+                let payload = delivery.payload.as_ref()?;
+                // Only the compacted row reads as one, its members closed to any other's.
+                let is_compacted_row = delivery.kind == "sessionEvent"
+                    && serde_json::from_value::<SessionContextCompactedPayload>(payload.clone())
+                        .is_ok();
+                is_compacted_row.then(|| payload.clone())
+            })
+        }),
+    )
+    .await
+    .expect("the compacted row goes out");
+    assert_eq!(compacted_row["provider"], "codex");
+    assert!(compacted_row.get("runId").is_none(), "{compacted_row}");
+}
+
+// A compaction whose turn fails ends `failed {notCompacted}` with Codex's reason, its framing
+// taken off, and a run's turn start asked for meanwhile waits until the compaction's turn ends
+// before it goes out. Killed by settling on a turn the compaction does not run in, by keeping
+// Codex's framing, and by sending the turn while the compaction is marked: the start's begin call
+// reaches the session's task ahead of Codex's compaction frames, so a start that does not wait
+// sends its turn before those frames are read, which the watch sees.
+#[tokio::test]
+async fn a_failed_codex_compaction_ends_not_compacted_with_codexs_words() {
+    let LiveCodexSession {
+        driver,
+        session_id,
+        run_id,
+        binding_id,
+        mut scripted,
+        ..
+    } = LiveCodexSession::idle().await;
+    let parts = Arc::clone(driver.parts().expect("the driver composes"));
+    let inbound = parts
+        .slots
+        .require_live(session_id)
+        .expect("the session is live");
+    let compacting = driver.compact_context(CompactContextParams { session_id });
+    let failure = json!({
+        "message": "Error running remote compact task: You’ve hit your usage limit.",
+        "codexErrorInfo": "usageLimitExceeded",
+    });
+    let deadline = CodexTurnEndDeadline::new(CODEX_TURN_START_TIMEOUT);
+    let answering = async {
+        let request = scripted.next_request("thread/compact/start").await;
+        let start = parts.run_start.start_turn(
+            &inbound,
+            run_id,
+            binding_id,
+            turn_request(),
+            None,
+            &deadline,
+        );
+        let mut start = pin!(start);
+        // Polled once with the compaction marked, before Codex answers, so its begin call is
+        // queued on the session's task ahead of every compaction frame below.
+        poll_fn(|context| {
+            assert!(
+                start.as_mut().poll(context).is_pending(),
+                "the start waits on its task"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        let compaction_turn = async {
+            let script = &scripted.script;
+            script.answer(&request, &json!({}));
+            script.send(&turn_started(COMPACTION_TURN));
+            script.send(&compaction_item_frame("item/started"));
+            script.send(&compaction_frame(
+                "error",
+                json!({"error": failure, "willRetry": false}),
+            ));
+            assert!(
+                scripted
+                    .script
+                    .next_sent_within(HELD_START_WATCH)
+                    .await
+                    .is_none(),
+                "no turn starts while the compaction is marked"
+            );
+            let turn_end = json!({
+                "turn": {"id": COMPACTION_TURN, "items": [], "status": "failed", "error": failure},
+            });
+            scripted
+                .script
+                .send(&compaction_frame("turn/completed", turn_end));
+            let turn_start = scripted.next_request("turn/start").await;
+            scripted.script.answer(&turn_start, &turn_reply("turn-2"));
+        };
+        let (started, ()) = tokio::join!(start, compaction_turn);
+        started
+    };
+
+    let (compacted, started) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(compacting, answering)
+    })
+    .await
+    .expect("the compaction settles");
+
+    started.expect("the run's turn starts once the compaction's turn ended");
+    assert_eq!(
+        compacted.expect("the compaction is answered"),
+        SessionContextCompactResponse::Failed {
+            reason: CompactionFailure::NotCompacted,
+            detail: read_provider_words("You’ve hit your usage limit."),
+        }
     );
 }
 
@@ -122,13 +249,15 @@ impl CodexServiceEvents for DriverExecutorEnds {
 
 // One `method` frame of the compaction turn's compaction item, as Codex sends it.
 fn compaction_item_frame(method: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "method": method,
-        "params": {
-            "threadId": TEST_THREAD,
-            "turnId": COMPACTION_TURN,
-            "item": { "type": "contextCompaction", "id": "compaction-1" },
-        },
-    })
+    compaction_frame(
+        method,
+        json!({"item": {"type": "contextCompaction", "id": "compaction-1"}}),
+    )
+}
+
+// One `method` frame of the compaction's turn on the session's conversation, carrying `members`.
+fn compaction_frame(method: &str, mut members: Value) -> Value {
+    members["threadId"] = json!(TEST_THREAD);
+    members["turnId"] = json!(COMPACTION_TURN);
+    json!({"jsonrpc": "2.0", "method": method, "params": members})
 }

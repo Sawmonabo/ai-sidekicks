@@ -1,7 +1,8 @@
 //! What one Codex session's deliveries remember between frames: each turn's run epoch for the
 //! session's terminal gate, the turn its run opened and the messages it opened on, the runs whose
 //! turn is starting, a turn's last error, the reviewer's and the reroute's pending halves, the
-//! helpers' child runs, the prose being streamed, and the reorder buffer rows pass.
+//! helpers' child runs, the person's compaction and the compaction item open, the prose being
+//! streamed, and the reorder buffer rows pass.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
@@ -19,6 +20,8 @@ use sidekicks_provider::driver::streamed_text::StreamedText;
 use sidekicks_provider::run::turn_end::StartedTurn;
 
 use crate::DESCRIPTOR;
+use crate::compaction::item::CodexCompactionItem;
+use crate::compaction::turn::CodexCompaction;
 use crate::delivery::rows::{CodexProseRowType, CodexRowDelivery, CodexRowRun};
 use crate::delivery::turn_readings::CodexTurnReadings;
 
@@ -196,6 +199,16 @@ pub(crate) struct CodexDeliveryMemory {
     pub(crate) streamed_text: StreamedText,
     /// What each streamed item's pieces go out as, by item id.
     pub(crate) streamed_prose_by_item_id: HashMap<String, CodexStreamedProse>,
+    /// The person's compaction, from its request to its turn's end; it leaves with that turn.
+    pub(crate) compaction: Option<CodexCompaction>,
+    /// The compaction item open on the session's own conversation; it leaves with its completion
+    /// or its turn's terminal.
+    pub(crate) compaction_item: Option<CodexCompactionItem>,
+}
+
+/// The `message` of an error object Codex sent, as written; `None` where it carries none as text.
+pub(crate) fn read_codex_error_message(error: Option<&Value>) -> Option<&str> {
+    error?.get("message")?.as_str()
 }
 
 /// Codex's typed reason for an error: a string arm, the object arm's one key, or `None`.
@@ -245,6 +258,8 @@ impl CodexDeliveryMemory {
             ),
             streamed_text: StreamedText::default(),
             streamed_prose_by_item_id: HashMap::new(),
+            compaction: None,
+            compaction_item: None,
         }
     }
 
@@ -273,9 +288,10 @@ impl CodexDeliveryMemory {
             .or_insert_with(mint_epoch)
     }
 
-    /// Forgets what the memory held for a turn once its terminal was handled, and for each of its
-    /// items that never ended, an item the turn's interrupt cut off among them. A command still
-    /// running keeps its row's ids, which its own end reads and lets go.
+    /// Forgets what the memory held for a turn once its terminal was handled, the person's
+    /// compaction it ran among it, and for each of its items that never ended, an item the turn's
+    /// interrupt cut off among them. A command still running keeps its row's ids, which its own
+    /// end reads and lets go.
     pub(crate) fn forget_turn(&mut self, turn_id: &str) {
         self.turn_epoch_by_turn_id.remove(turn_id);
         self.started_turn_by_turn_id.remove(turn_id);
@@ -298,13 +314,33 @@ impl CodexDeliveryMemory {
         }
         self.unowned_turn_ids.remove(turn_id);
         self.self_started_turn_ids.remove(turn_id);
+        if self.is_compaction_turn(turn_id) {
+            self.compaction = None;
+        }
+        // A compaction item its turn ended before it completed holds a reading of no history.
+        if self
+            .compaction_item
+            .as_ref()
+            .is_some_and(|item| item.turn_id == turn_id)
+        {
+            self.compaction_item = None;
+        }
     }
 
-    /// Whether a turn's start is for no run to take: its run is opening as the session's own, or
-    /// its opening failed.
+    /// Whether a turn's start is for no run to take: its run is opening as the session's own, its
+    /// opening failed, or it is the person's compaction's.
     pub(crate) fn is_turn_taken_by_no_run(&self, turn_id: &str) -> bool {
         self.self_started_turn_opening.as_deref() == Some(turn_id)
             || self.unowned_turn_ids.contains(turn_id)
+            || self.is_compaction_turn(turn_id)
+    }
+
+    /// Whether the person's compaction runs in the turn `turn_id`.
+    pub(crate) fn is_compaction_turn(&self, turn_id: &str) -> bool {
+        matches!(
+            &self.compaction,
+            Some(CodexCompaction::Running { turn_id: running }) if running == turn_id
+        )
     }
 
     /// Records a review as handled; `false` when it already was, so the repeat is dropped.

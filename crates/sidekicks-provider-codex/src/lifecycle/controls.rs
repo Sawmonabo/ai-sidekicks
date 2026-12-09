@@ -48,7 +48,7 @@ use crate::DESCRIPTOR;
 use crate::auth_status::{CODEX_AUTH_PROBE_TIMEOUT, read_codex_auth_status};
 use crate::capabilities::read_codex_service_model_catalog;
 use crate::capability_probe::probe_codex_service_capabilities;
-use crate::compaction::{CodexCompactionTarget, dispatch_codex_compaction};
+use crate::compaction::{CodexCompactionMark, CodexCompactionTarget, dispatch_codex_compaction};
 use crate::mcp::read_codex_mcp_servers;
 use crate::mcp::requirements::CodexRequirementsSources;
 use crate::model_windows::join_codex_model_windows;
@@ -192,25 +192,23 @@ impl CodexDriver {
         Ok(wait_for_side_question_answer(answer).await?)
     }
 
-    /// Compacts the live conversation, settling on the completion of Codex's compaction item.
-    /// Fails with `DriverError::SessionTurnInFlight`, nothing sent, while a turn of the session is
-    /// in flight.
+    /// Compacts the live conversation in a turn of Codex's own, which holds back every turn the
+    /// daemon starts until it ends, settling on the completion of Codex's compaction item. Fails
+    /// with `DriverError::SessionTurnInFlight`, nothing sent, while a turn of the session is in
+    /// flight.
     pub(crate) async fn compact_context(
         &self,
         params: CompactContextParams,
     ) -> Result<SessionContextCompactResponse, DriverError> {
         let session_id = params.session_id;
         let inbound = self.slots.require_live(session_id)?;
-        let begun = call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::BeginCompaction {
-            reply,
-        })
-        .await?;
-        let Some(reading) = begun else {
+        let Some((mark, reading)) = CodexCompactionMark::begin(&inbound).await? else {
             return Err(DriverError::SessionTurnInFlight { session_id });
         };
         let connection = reading.connection?;
         Ok(dispatch_codex_compaction(
             &connection,
+            mark,
             &self.pending_compactions,
             CodexCompactionTarget {
                 session_id,

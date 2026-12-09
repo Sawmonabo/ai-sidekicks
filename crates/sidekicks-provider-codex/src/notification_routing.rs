@@ -36,6 +36,7 @@ use crate::app_server_protocol::{
     CONTEXT_COMPACTION_ITEM_TYPE, ITEM_COMPLETED_METHOD, MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD,
     THREAD_TOKEN_USAGE_UPDATED_METHOD, TURN_COMPLETED_METHOD,
 };
+use crate::compaction::item::hold_codex_compaction_reading;
 use crate::delivery::children::{CodexHelperStart, read_codex_helper_thread};
 use crate::delivery::frames::turns::codex_compaction_wait_key;
 use crate::delivery::frames::{CodexFrameDelivery, CodexFrameDispatch};
@@ -425,8 +426,9 @@ impl CodexSessionRouting {
     }
 
     // Applies the router's decision to one frame: the session's own and connection-wide frames
-    // meter, settle a compaction and deliver; a helper's usage only meters; a helper's ask and
-    // rows deliver on its own identity; a held or quarantined frame the router already reported.
+    // meter, settle a compaction and deliver, the session's own compaction item drawing only its
+    // row, its readings held while it runs; a helper's usage only meters; a helper's ask and rows
+    // deliver on its own identity; a held or quarantined frame the router already reported.
     async fn route_frame(
         &mut self,
         delivery: &CodexFrameDelivery,
@@ -443,12 +445,19 @@ impl CodexSessionRouting {
                 // Only the session's own conversation fills its meter.
                 if let Some(usage) = usage
                     && route == ThreadFrameRoute::Project
+                    && let Some(reading) = read_context_window(&usage, &frame.params)
                 {
-                    routed
-                        .context_windows
-                        .extend(read_context_window(&usage, &frame.params));
+                    let unheld = hold_codex_compaction_reading(&mut record.delivery, reading);
+                    routed.context_windows.extend(unheld);
                 }
                 self.observe_compaction_item(record, frame);
+                if route == ThreadFrameRoute::Project
+                    && delivery
+                        .deliver_compaction_item(record, &frame.method, &frame.params, routed)
+                        .await
+                {
+                    return;
+                }
                 self.complete_child_on_terminal(delivery, record, frame)
                     .await;
                 self.deliver(delivery, record, frame, route, routed).await;
