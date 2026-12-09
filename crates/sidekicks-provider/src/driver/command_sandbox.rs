@@ -9,19 +9,19 @@ use crate::driver::ProviderDescriptor;
 
 /// What a provider's command sandbox needs from the computer on one operating system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CommandSandboxNeeds {
+pub struct CommandSandboxNeeds {
     /// The programs it runs from the provider's search path.
-    pub(crate) programs: &'static [&'static str],
+    pub programs: &'static [&'static str],
     /// Whether it makes a user namespace, which a computer can refuse a person.
-    pub(crate) user_namespace: bool,
+    pub user_namespace: bool,
     /// Whether the provider's own service reports whether its sandbox is set up, which the driver
     /// reads from the service before the sandbox is offered.
-    pub(crate) service_readiness: bool,
+    pub service_readiness: bool,
 }
 
 /// Whether a provider's command sandbox runs on the running system, as the computer's facts tell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CommandSandboxAvailability {
+pub enum CommandSandboxAvailability {
     /// It runs.
     Runs,
     /// It cannot run, for want of what is named.
@@ -33,7 +33,7 @@ pub(crate) enum CommandSandboxAvailability {
 
 /// What a provider's command sandbox lacks on the running system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MissingSandboxPrerequisite {
+pub enum MissingSandboxPrerequisite {
     /// The provider runs no command sandbox on this system.
     NoSandbox,
     /// A program the sandbox runs, found on none of the provider's search paths.
@@ -44,7 +44,7 @@ pub(crate) enum MissingSandboxPrerequisite {
 
 impl CommandSandboxNeeds {
     /// A sandbox that needs nothing the computer can lack.
-    pub(crate) const NOTHING: Self = Self {
+    pub const NOTHING: Self = Self {
         programs: &[],
         user_namespace: false,
         service_readiness: false,
@@ -60,7 +60,7 @@ impl ProviderDescriptor {
     /// [`CommandSandboxAvailability::AskTheService`]. It reads the file system and starts a short
     /// check process, so it runs on the daemon's spawner thread; the WSL server, a Linux build,
     /// answers Linux's. Fails with the system's error from the namespace check.
-    pub(crate) fn can_run_command_sandbox(
+    pub fn can_run_command_sandbox(
         &self,
         environment: &[(String, String)],
         working_folder: &Path,

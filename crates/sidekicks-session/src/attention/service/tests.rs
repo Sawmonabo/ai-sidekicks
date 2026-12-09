@@ -297,7 +297,7 @@ impl Fixture {
             )),
             machine_device_id: device(MACHINE_DEVICE),
             scheduler: Arc::clone(&scheduler),
-            find_descriptor: stand_in_descriptor_of,
+            find_descriptor: Arc::new(stand_in_descriptor_of),
         }));
         Self {
             log,

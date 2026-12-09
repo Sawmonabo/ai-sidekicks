@@ -147,8 +147,8 @@ impl CredentialHome {
     }
 
     /// A home at `path`, for a driver's test that runs its legs on a folder of its own.
-    #[cfg(test)]
-    pub(crate) fn at(path: PathBuf) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn at(path: PathBuf) -> Self {
         Self(path)
     }
 }
@@ -357,7 +357,7 @@ pub async fn sign_out_homes<'legs>(
 pub async fn sign_out_every_home<S: BuildHasher>(
     reads: &DatabaseReadPool,
     data_folder: &Path,
-    find_descriptor: ProviderDescriptorLookup,
+    find_descriptor: &ProviderDescriptorLookup,
     legs: &HashMap<ProviderId, Arc<dyn ProviderAccountLegs>, S>,
     bound: Duration,
 ) -> Result<HomesSignOut, AccountHomesReadError> {

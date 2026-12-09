@@ -19,7 +19,7 @@ const PROVIDER_CRASH_WINDOW: Duration = Duration::from_mins(3);
 /// What a recorded crash answers: the wait before the restart, or a crash loop that ends the
 /// restarts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CrashOutcome {
+pub enum CrashOutcome {
     /// Restart once this wait has passed.
     RestartAfter(Duration),
     /// The window already held one crash per wait, so no restart follows.
@@ -29,7 +29,7 @@ pub(crate) enum CrashOutcome {
 /// The crashes of one process over a sliding window, on the wall clock, which keeps running while
 /// the machine sleeps. It holds at most one entry per wait.
 #[derive(Debug)]
-pub(crate) struct CrashWindow {
+pub struct CrashWindow {
     window: Duration,
     restart_waits: &'static [Duration],
     // Crash times in the order they were recorded, oldest first.
@@ -38,13 +38,13 @@ pub(crate) struct CrashWindow {
 
 impl CrashWindow {
     /// The provider's window: three minutes over its four waits.
-    pub(crate) fn provider() -> Self {
+    pub fn provider() -> Self {
         Self::new(PROVIDER_CRASH_WINDOW, PROVIDER_RESTART_WAITS)
     }
 
     /// A window over `window` that answers `restart_waits`, indexed by the crashes it already
     /// holds.
-    pub(crate) fn new(window: Duration, restart_waits: &'static [Duration]) -> Self {
+    pub fn new(window: Duration, restart_waits: &'static [Duration]) -> Self {
         Self {
             window,
             restart_waits,
@@ -55,7 +55,7 @@ impl CrashWindow {
     /// Records a crash at `at` and answers the wait before restarting, or a crash loop when the
     /// window already held one crash per wait. A crash at least the window older than `at` no
     /// longer counts.
-    pub(crate) fn record_crash(&mut self, at: SystemTime) -> CrashOutcome {
+    pub fn record_crash(&mut self, at: SystemTime) -> CrashOutcome {
         while let Some(&oldest) = self.crash_times.front() {
             // A crash recorded later than `at`, by a clock set back, still counts.
             if at
@@ -75,7 +75,7 @@ impl CrashWindow {
     }
 
     /// Forgets every crash, so the next one counts from the first; a person's restart does this.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.crash_times.clear();
     }
 }

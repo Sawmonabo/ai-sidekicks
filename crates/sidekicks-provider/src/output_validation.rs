@@ -35,7 +35,7 @@ pub struct ProviderOutputValidationError {
 /// Whether `token` is a canonical, identifying semantic version: it parses, carries no build
 /// metadata (which does not identify a version), each of major, minor and patch is at most
 /// 2^53 − 1, and it prints back as itself, so `v1.2.3`, ` 1.2.3` and `1.2.3+build` are refused.
-pub(crate) fn is_canonical_semver(token: &str) -> bool {
+pub fn is_canonical_semver(token: &str) -> bool {
     semver::Version::parse(token).is_ok_and(|version| {
         version.build.is_empty()
             && [version.major, version.minor, version.patch]
@@ -79,7 +79,7 @@ pub(crate) fn check_resume_handle(
 /// off the spawned build; the stores trust the report after that. An error naming `provider_name`
 /// when the printed version is blank, holds a NUL or is too long, or the parsed one is not a
 /// canonical semantic version within its bound.
-pub(crate) fn check_cli_version_report(
+pub fn check_cli_version_report(
     provider_name: ProviderId,
     report: &DriverCliVersionReport,
 ) -> Result<(), ProviderOutputValidationError> {

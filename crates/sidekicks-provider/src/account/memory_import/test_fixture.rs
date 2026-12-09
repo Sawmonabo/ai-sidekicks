@@ -24,17 +24,20 @@ use crate::driver::schema::schema_parts;
 
 /// One person's own home and one daemon's data folder, both temporary, with a registry over a test
 /// database whose homes are minted in that data folder.
-pub(crate) struct Fixture {
-    pub(crate) own_home: TempDir,
-    pub(crate) data_folder: TempDir,
-    pub(crate) database: TestDatabase,
+pub struct Fixture {
+    /// The person's own home.
+    pub own_home: TempDir,
+    /// The daemon's data folder, where the registry mints each account's home.
+    pub data_folder: TempDir,
+    /// The test database the registry is over.
+    pub database: TestDatabase,
     registry: ProviderAccountRegistry,
     home_lock: AccountHomeLock,
 }
 
 impl Fixture {
     /// The two folders and the registry, whose homes are furnished as `find_descriptor` names.
-    pub(crate) async fn new(find_descriptor: ProviderDescriptorLookup) -> Self {
+    pub async fn new(find_descriptor: ProviderDescriptorLookup) -> Self {
         let own_home = tempfile::tempdir().expect("the person's own home is made");
         let data_folder = tempfile::tempdir().expect("the data folder is made");
         let database = TestDatabase::new(schema_parts());
@@ -50,12 +53,12 @@ impl Fixture {
     }
 
     /// The registry the fixture's accounts are in.
-    pub(crate) fn registry(&self) -> &ProviderAccountRegistry {
+    pub fn registry(&self) -> &ProviderAccountRegistry {
         &self.registry
     }
 
     /// A registered `provider` account, its home minted in the data folder.
-    pub(crate) async fn account(&self, provider: &str) -> RegisteredAccount {
+    pub async fn account(&self, provider: &str) -> RegisteredAccount {
         let provider = ProviderId::new(provider.to_owned()).expect("a provider id");
         let minted = self.registry.mint(provider).expect("the account is minted");
         self.registry
@@ -73,7 +76,7 @@ impl Fixture {
     }
 
     /// Imports the person's memory into `account`'s home through `legs`.
-    pub(crate) async fn import(
+    pub async fn import(
         &self,
         legs: &Arc<dyn ProviderMemoryImportLegs>,
         account: &RegisteredAccount,
@@ -90,7 +93,7 @@ impl Fixture {
 
 /// Every file under `folder` with its bytes, by its path under `folder`; a link reads as its
 /// target, so a changed link changes the snapshot too.
-pub(crate) fn snapshot(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+pub fn snapshot(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut files = BTreeMap::new();
     let mut pending = vec![folder.to_path_buf()];
     while let Some(next) = pending.pop() {
@@ -116,13 +119,13 @@ pub(crate) fn snapshot(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 /// Writes `bytes` at `path`, its folders made.
-pub(crate) fn write(path: &Path, bytes: &[u8]) {
+pub fn write(path: &Path, bytes: &[u8]) {
     fs::create_dir_all(path.parent().expect("a file has a folder")).expect("its folder is made");
     fs::write(path, bytes).expect("the file is written");
 }
 
 /// The count of an `imported` outcome, `None` for `nothingToImport`.
-pub(crate) fn imported_count(outcome: &ProviderAccountMemoryImportOutcome) -> Option<u64> {
+pub fn imported_count(outcome: &ProviderAccountMemoryImportOutcome) -> Option<u64> {
     match outcome {
         ProviderAccountMemoryImportOutcome::Imported { count, .. } => Some(count.get()),
         ProviderAccountMemoryImportOutcome::NothingToImport {} => None,

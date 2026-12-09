@@ -70,7 +70,7 @@ pub(crate) async fn list_session_options(
         let name = providers
             .descriptor(provider)
             .map_err(AgentToolError::failed)?
-            .name();
+            .name;
         Ok::<_, AgentToolError>(ProviderOptions {
             name: name.to_owned(),
             models: models

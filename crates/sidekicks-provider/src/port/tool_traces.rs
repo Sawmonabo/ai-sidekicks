@@ -10,8 +10,8 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::port_registration::PortRegistration;
 
-#[cfg(test)]
-pub(crate) mod test_port;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_port;
 
 /// One tool call as the provider gave it: its own arguments and result body, a superset of what
 /// the session's events carry.
@@ -46,9 +46,7 @@ pub trait ToolTraces: Send + Sync {
 }
 
 /// Whether `tool_traces` is registered and recording now, so a driver builds a call's trace.
-pub(crate) fn is_recording_tool_traces(
-    tool_traces: &PortRegistration<Arc<dyn ToolTraces>>,
-) -> bool {
+pub fn is_recording_tool_traces(tool_traces: &PortRegistration<Arc<dyn ToolTraces>>) -> bool {
     tool_traces
         .port()
         .is_some_and(|tool_traces| tool_traces.is_recording())
@@ -56,7 +54,7 @@ pub(crate) fn is_recording_tool_traces(
 
 /// Records each of `traces` in order through `tool_traces` once it is registered, resolving once
 /// each is written or, with `Record traces` off, dropped.
-pub(crate) async fn record_tool_traces(
+pub async fn record_tool_traces(
     tool_traces: &PortRegistration<Arc<dyn ToolTraces>>,
     traces: impl IntoIterator<Item = ToolTrace>,
 ) {

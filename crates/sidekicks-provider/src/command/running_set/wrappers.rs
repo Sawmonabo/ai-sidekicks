@@ -147,12 +147,8 @@ impl RunningCommandSets {
 
     /// The wrapper that runs `command_id` in `session_id`; `None` before one pairs with its row
     /// and once it ended.
-    #[cfg(test)]
-    pub(crate) fn paired_wrapper(
-        &self,
-        session_id: SessionId,
-        command_id: &CommandId,
-    ) -> Option<PartyId> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn paired_wrapper(&self, session_id: SessionId, command_id: &CommandId) -> Option<PartyId> {
         match self.lock().get(&session_id)?.row(command_id)?.wrapper {
             RowWrapper::Paired(party) => Some(party),
             RowWrapper::Waiting | RowWrapper::Ended => None,
@@ -193,7 +189,7 @@ impl RunningCommandSets {
     /// on, that of the process that runs the command's run apart from the session's own where one
     /// does; `None` before a wrapper pairs with the command's row, once it ended, and while its
     /// channel is not followed.
-    pub(crate) fn command_wrapper(
+    pub fn command_wrapper(
         &self,
         session_id: SessionId,
         command_id: &CommandId,

@@ -16,7 +16,7 @@ use super::{CommandChannel, DaemonRequest, PartyId};
 
 /// How long a command's stop waits for the parties under its wrapper to end before the wrapper is
 /// sent its own `Stop`, and on Codex for the command's end after it.
-pub(crate) const COMMAND_STOP_WAIT: Duration = Duration::from_secs(5);
+pub const COMMAND_STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// The processes of the parties a command's stop reached, its wrapper and each party under it,
 /// pinned at their admission, so a wait on their ends sees nothing of the command left running.
@@ -27,7 +27,7 @@ pub struct StoppedCommandParties {
 
 /// A command's wrapper and the parties under it, read with their processes pinned, so a party let
 /// go before its stop is still waited on.
-pub(crate) struct CommandParties {
+pub struct CommandParties {
     wrapper: PartyId,
     wrapper_process: PinnedProcess,
     /// The parties under the wrapper by level, innermost first.
@@ -44,7 +44,7 @@ struct NestedParty {
 impl CommandChannel {
     /// The wrapper `wrapper` and every party under it, their processes pinned; `None` for a
     /// wrapper not admitted.
-    pub(crate) fn read_command_parties(&self, wrapper: PartyId) -> Option<CommandParties> {
+    pub fn read_command_parties(&self, wrapper: PartyId) -> Option<CommandParties> {
         let parties = lock(&self.parties);
         let wrapper_process = parties.get(&wrapper)?.process.clone();
         let mut nested: HashMap<_, _> = parties
@@ -84,7 +84,7 @@ impl CommandChannel {
     /// ended; then the wrapper is sent its `Stop`. The waits share `wait`, past which the levels
     /// left and the wrapper are sent theirs all the same, which is logged. A party let go meanwhile
     /// is skipped. Answers every pinned process. Fails with a write's or a watch's error.
-    pub(crate) async fn stop_command_parties(
+    pub async fn stop_command_parties(
         &self,
         parties: CommandParties,
         wait: Duration,

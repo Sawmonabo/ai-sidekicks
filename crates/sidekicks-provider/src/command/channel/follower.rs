@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 use super::CommandChannel;
 
 /// Owns a running channel follower and closes its folder once the watch has stopped.
-pub(crate) struct CommandChannelFollower {
+pub struct CommandChannelFollower {
     channel: Arc<CommandChannel>,
     shutdown: Mutex<Shutdown>,
 }
@@ -21,7 +21,7 @@ struct Shutdown {
 
 impl CommandChannelFollower {
     /// Takes ownership of the channel's folder shutdown and its follower, if one has started.
-    pub(crate) fn new(channel: Arc<CommandChannel>, follower: Option<JoinHandle<()>>) -> Self {
+    pub fn new(channel: Arc<CommandChannel>, follower: Option<JoinHandle<()>>) -> Self {
         Self {
             channel,
             shutdown: Mutex::new(Shutdown {
@@ -33,7 +33,7 @@ impl CommandChannelFollower {
 
     /// Stops the follower and waits for it to release the directory before removing the channel.
     /// Concurrent closes wait for the same shutdown. Returns unexpected join or removal errors.
-    pub(crate) async fn close_channel(&self) -> io::Result<()> {
+    pub async fn close_channel(&self) -> io::Result<()> {
         let mut shutdown = self.shutdown.lock().await;
         if shutdown.is_closed {
             return Ok(());

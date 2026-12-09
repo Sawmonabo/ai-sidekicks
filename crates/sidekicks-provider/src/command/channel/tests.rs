@@ -10,7 +10,7 @@ use sidekicks_platforms::pin_running_process;
 use super::stop::COMMAND_STOP_WAIT;
 use super::test_support::{
     KeyPair, end_party, named_party_command, names_in, new_party_keys, open_channel,
-    open_channel_bound_to, party_command, ready_parties, sealed, sent_requests,
+    open_channel_bound_to, own_party_test, party_command, ready_parties, sealed, sent_requests,
 };
 use super::{
     AdmittedParty, ChannelKem, CommandChannel, DaemonRequest, Direction, InspectedParty, PartyId,
@@ -59,7 +59,7 @@ async fn hard_linked_helpers_can_only_speak_for_their_own_mode() {
         (&wrapper, starting(), asking),
     ] {
         let keys = new_party_keys();
-        let mut child = named_party_command(program, &keys, None)
+        let mut child = named_party_command(program, &keys, None, &own_party_test())
             .spawn()
             .expect("the linked helper starts");
         let mut lines = BufReader::new(child.stdout.take().expect("its output")).lines();
@@ -146,12 +146,12 @@ fn a_record_opens_only_under_its_own_context_key_and_a_rising_number() {
 async fn only_an_owned_helper_under_the_bound_provider_is_admitted() {
     let folder = tempfile::tempdir().expect("a folder");
     let keys = ChannelKem::gen_keypair();
-    let mut party = party_command(&keys, None)
+    let mut party = party_command(&keys, None, &own_party_test())
         .spawn()
         .expect("the party starts");
     let mut lines = BufReader::new(party.stdout.take().expect("its output")).lines();
     let party_id = ready_parties(&mut lines, 1)[0];
-    let outsider = party_command(&new_party_keys(), None)
+    let outsider = party_command(&new_party_keys(), None, &own_party_test())
         .spawn()
         .expect("a process outside the party's tree starts");
     for (provider, is_admitted) in [
@@ -201,7 +201,7 @@ async fn only_an_owned_helper_under_the_bound_provider_is_admitted() {
 async fn a_party_under_an_admitted_party_speaks_only_its_prompt() {
     let folder = tempfile::tempdir().expect("a folder");
     let (outer_keys, nested_keys) = (ChannelKem::gen_keypair(), ChannelKem::gen_keypair());
-    let mut outer = party_command(&outer_keys, Some(&nested_keys))
+    let mut outer = party_command(&outer_keys, Some(&nested_keys), &own_party_test())
         .spawn()
         .expect("the party starts");
     let mut lines = BufReader::new(outer.stdout.take().expect("its output")).lines();
@@ -254,7 +254,7 @@ async fn admitted_wrapper_with_nested(
     channel: &CommandChannel,
 ) -> (Child, PartyId, KeyPair, PartyId, KeyPair) {
     let (keys, nested_keys) = (new_party_keys(), new_party_keys());
-    let mut wrapper = party_command(&keys, Some(&nested_keys))
+    let mut wrapper = party_command(&keys, Some(&nested_keys), &own_party_test())
         .spawn()
         .expect("the wrapper starts");
     let mut lines = BufReader::new(wrapper.stdout.take().expect("its output")).lines();
@@ -350,7 +350,7 @@ async fn a_stop_reaches_the_wrapper_and_each_nested_party() {
 async fn a_record_that_cannot_be_read_is_dropped_and_its_batch_kept() {
     let folder = tempfile::tempdir().expect("a folder");
     let keys = ChannelKem::gen_keypair();
-    let mut party = party_command(&keys, None)
+    let mut party = party_command(&keys, None, &own_party_test())
         .spawn()
         .expect("the party starts");
     let mut lines = BufReader::new(party.stdout.take().expect("its output")).lines();
@@ -395,7 +395,7 @@ async fn a_record_that_cannot_be_read_is_dropped_and_its_batch_kept() {
 async fn a_forgotten_party_leaves_no_request_and_a_closed_channel_no_folder() {
     let folder = tempfile::tempdir().expect("a folder");
     let keys = ChannelKem::gen_keypair();
-    let mut party = party_command(&keys, None)
+    let mut party = party_command(&keys, None, &own_party_test())
         .spawn()
         .expect("the party starts");
     let mut lines = BufReader::new(party.stdout.take().expect("its output")).lines();

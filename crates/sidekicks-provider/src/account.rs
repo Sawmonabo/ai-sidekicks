@@ -16,7 +16,7 @@ pub mod homes;
 pub mod memory_import;
 pub mod observed_auth_modes;
 pub mod observer;
-pub(crate) mod read_folder;
+pub mod read_folder;
 pub mod readiness;
 pub mod registry;
 pub mod resolver;

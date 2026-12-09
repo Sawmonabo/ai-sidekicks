@@ -18,8 +18,8 @@ use crate::run::state_entry::ProviderProcessExit;
 use crate::run::turn_end::{ProviderTurnEnd, StartedTurn, TurnOutcome};
 use crate::runtime_binding::store::RuntimeBinding;
 
-#[cfg(test)]
-pub(crate) mod test_host;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_host;
 
 /// A failure the run engine reports to a driver, kept whole.
 pub type RunHostError = Box<dyn Error + Send + Sync>;

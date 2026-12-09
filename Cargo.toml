@@ -33,6 +33,8 @@ sidekicks-mcp = { path = "crates/sidekicks-mcp" }
 sidekicks-platforms = { path = "crates/sidekicks-platforms" }
 sidekicks-policy = { path = "crates/sidekicks-policy" }
 sidekicks-provider = { path = "crates/sidekicks-provider" }
+sidekicks-provider-claude = { path = "crates/sidekicks-provider-claude" }
+sidekicks-provider-codex = { path = "crates/sidekicks-provider-codex" }
 sidekicks-queue = { path = "crates/sidekicks-queue" }
 sidekicks-recovery = { path = "crates/sidekicks-recovery" }
 sidekicks-search = { path = "crates/sidekicks-search" }

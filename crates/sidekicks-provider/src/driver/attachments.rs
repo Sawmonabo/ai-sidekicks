@@ -79,7 +79,7 @@ pub async fn resolve_message_attachments(
 
 /// The line an agent reads for a file given to it by its path, which it opens itself, or for one
 /// that could not be delivered, naming why.
-pub(crate) fn compose_attachment_text(attachment: &ProviderAttachment) -> String {
+pub fn compose_attachment_text(attachment: &ProviderAttachment) -> String {
     match attachment {
         ProviderAttachment::Resolved(resolved) => format!(
             "Attached file {}: {}",

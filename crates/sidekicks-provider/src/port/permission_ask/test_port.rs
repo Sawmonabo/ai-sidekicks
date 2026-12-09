@@ -15,7 +15,7 @@ use crate::port::permission_ask::{
 
 /// Every ask the driver hands the permission pipeline and every withdrawal, in order.
 #[derive(Default)]
-pub(crate) struct RecordedAsks {
+pub struct RecordedAsks {
     taken: Mutex<Vec<ProviderPermissionAsk>>,
     withdrawn: Mutex<Vec<ProviderPermissionAskWithdrawal>>,
     changed: Notify,
@@ -23,18 +23,18 @@ pub(crate) struct RecordedAsks {
 
 impl RecordedAsks {
     /// The asks taken so far, in order.
-    pub(crate) fn taken(&self) -> Vec<ProviderPermissionAsk> {
+    pub fn taken(&self) -> Vec<ProviderPermissionAsk> {
         lock(&self.taken).clone()
     }
 
     /// The withdrawals so far, in order.
-    pub(crate) fn withdrawn(&self) -> Vec<ProviderPermissionAskWithdrawal> {
+    pub fn withdrawn(&self) -> Vec<ProviderPermissionAskWithdrawal> {
         lock(&self.withdrawn).clone()
     }
 
     /// Waits for the next ask or withdrawal, or answers at once for one recorded since the last
     /// wait.
-    pub(crate) async fn changed(&self) {
+    pub async fn changed(&self) {
         self.changed.notified().await;
     }
 }

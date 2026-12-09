@@ -140,7 +140,7 @@ mod tests {
                 None,
                 watch::channel(0).1,
             )),
-            find_descriptor: stand_in_descriptor_of,
+            find_descriptor: Arc::new(stand_in_descriptor_of),
         }));
         let mut builder = MethodRegistryBuilder::new();
         register_attention_subscribe(&mut builder, attention)

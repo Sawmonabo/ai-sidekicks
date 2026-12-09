@@ -48,7 +48,8 @@ use sidekicks_provider::driver::ports::{
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::{
-    DriverServices, ProviderAccountReader, ProviderDescriptor, ProviderRegistration,
+    DriverServices, ProviderAccountReader, ProviderDescriptor, ProviderDescriptorLookup,
+    ProviderRegistration, descriptor_in,
 };
 use sidekicks_provider::port::repository_reader::{RepositoryReader, RepositoryReading};
 use sidekicks_provider::port::server_prompts::ServerPromptPort;
@@ -174,6 +175,9 @@ pub(crate) struct Providers {
     pub(crate) reserved_names: Arc<ReservedEnvironmentNames>,
     /// Every provider's background work, which the permission check refuses too.
     pub(crate) background_work: Arc<BackgroundWorkForms>,
+    /// Finds the descriptor of a provider among the ones this start registered, by its id, for
+    /// each reader that holds no registry; it finds none of a provider the start did not register.
+    pub(crate) find_descriptor: ProviderDescriptorLookup,
     /// The staged reviews' worktrees, whose leftovers the start sweeps before the socket binds.
     staged_changes: StagedChangesWorktrees,
 }
@@ -294,9 +298,9 @@ pub(crate) enum ProvidersRegistrationStopFailure {
 }
 
 /// Builds the driver of every provider in `registrations`, in its order, over the one bundle of
-/// shared services, with every port unregistered, and starts the capability refresh over them, no
-/// pass asked yet. Builds start no process and do no I/O; called inside the daemon's runtime,
-/// which the refresh's task runs on.
+/// shared services, with every port unregistered, and the lookup of their descriptors by id, and
+/// starts the capability refresh over them, no pass asked yet. Builds start no process and do no
+/// I/O; called inside the daemon's runtime, which the refresh's task runs on.
 pub(crate) fn build_providers(
     registrations: &[ProviderRegistration],
     start: ProviderStart,
@@ -308,6 +312,8 @@ pub(crate) fn build_providers(
         .collect();
     let reserved_names = Arc::new(ReservedEnvironmentNames::of_providers(&descriptors));
     let background_work = Arc::new(BackgroundWorkForms::of_providers(&descriptors));
+    let find_descriptor: ProviderDescriptorLookup =
+        Arc::new(move |provider_id: &str| descriptor_in(&descriptors, provider_id));
     let processes = Arc::new(ProviderProcessRegistry::default());
     let provider_services = Arc::new(ProviderServiceProcesses::default());
     let staged_changes = StagedChangesWorktrees::new(&start.worktrees_folder, start.git);
@@ -383,6 +389,7 @@ pub(crate) fn build_providers(
         processes,
         reserved_names,
         background_work,
+        find_descriptor,
         staged_changes,
     }
 }

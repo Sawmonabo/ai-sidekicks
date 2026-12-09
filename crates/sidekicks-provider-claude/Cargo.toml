@@ -1,0 +1,88 @@
+[package]
+name = "sidekicks-provider-claude"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Claude Code's driver over the shared provider crate."
+license.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+base16ct.workspace = true
+base64.workspace = true
+blake3.workspace = true
+diffy.workspace = true
+# Reads the Agent SDK tarball's gzip.
+flate2.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+jiff.workspace = true
+jsonc-parser.workspace = true
+lru.workspace = true
+memchr.workspace = true
+notify.workspace = true
+opentelemetry-proto.workspace = true
+process-wrap.workspace = true
+regex.workspace = true
+# Fetches the Agent SDK tarball and the claude.ai connector list a connector's organization mark
+# is read from.
+reqwest.workspace = true
+rusqlite.workspace = true
+secrecy.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_with.workspace = true
+sha2.workspace = true
+sidekicks-contracts.workspace = true
+sidekicks-ipc.workspace = true
+sidekicks-platforms.workspace = true
+sidekicks-policy.workspace = true
+sidekicks-provider.workspace = true
+# The outbound HTTP client's shared settings, capped body reader and checked download, which the
+# Agent SDK tarball's fetch and the connector list's read build on.
+sidekicks-std = { workspace = true, features = ["outbound-http"] }
+sidekicks-store.workspace = true
+sidekicks-workspace.workspace = true
+# Reads a Claude Code conversation's chain lines for an undo's ask.
+sonic-rs.workspace = true
+strum.workspace = true
+# Reads the Agent SDK tarball's one entry, its `sdk.mjs`.
+tar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+unicode-normalization.workspace = true
+# The character classes Claude Code strips from a sender name it parses back.
+unicode-properties.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# The loopback stand-in server the Agent SDK download's tests fetch a tarball from.
+axum = { workspace = true, features = ["http1", "tokio"] }
+mockall.workspace = true
+rstest.workspace = true
+# The stand-in programs, the harness's test names and the socket folders the tests use.
+sidekicks-platforms = { workspace = true, features = ["test-support"] }
+# The drivers' test registry, the runtime binding's test store, the recording run host and the
+# other shared test helpers the driver's tests build on.
+sidekicks-provider = { workspace = true, features = ["test-support"] }
+# The test wall clock and the scheduler's waiting job names the tests read.
+sidekicks-std = { workspace = true, features = ["test-support"] }
+# The test database the tests build on.
+sidekicks-store = { workspace = true, features = ["test-support"] }
+# The scratch repository a staged review's test opens its worktree from, and the test git runner
+# the scripted sessions use.
+sidekicks-workspace = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+# The paused clock the driver's tests drive.
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

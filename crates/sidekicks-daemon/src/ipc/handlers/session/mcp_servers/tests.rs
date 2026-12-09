@@ -309,7 +309,7 @@ async fn session_reading(
                 open_test_registry(
                     &database,
                     &database.path().with_file_name("data"),
-                    stand_in_descriptor_of,
+                    Arc::new(stand_in_descriptor_of),
                 )
                 .await
                 .0,

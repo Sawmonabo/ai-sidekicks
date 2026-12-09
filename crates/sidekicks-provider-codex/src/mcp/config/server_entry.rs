@@ -1,0 +1,414 @@
+//! One server entry of Codex's config or a plugin's MCP file, read into its redacted declaration:
+//! environment and header values are skipped as they are read, the names of the variables a bearer
+//! token and a header are read from are kept, the address is stripped, the sign-in client keeps its
+//! id and callback address only, and the values it gives its tools are kept. The client's secret
+//! is read only for a sign-in, from the entry itself.
+
+use std::collections::BTreeMap;
+
+use secrecy::SecretString;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::{Map, Value};
+use sidekicks_contracts::mcp::server::config::McpServerConfigView;
+use sidekicks_contracts::mcp::server::{McpApprovalMode, McpToolName};
+use sidekicks_contracts::wire::number::PositiveNumber;
+use sidekicks_contracts::wire::record::Record;
+use sidekicks_provider::driver::mcp_server::address::read_server_address;
+use sidekicks_provider::driver::mcp_server::read::{
+    McpServerSignInSettings, McpServerToolDefaults,
+};
+use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
+
+/// The member of a server entry that names the program a stdio server runs.
+pub(crate) const COMMAND_MEMBER: &str = "command";
+/// The member of a server entry that holds a stdio server's arguments.
+pub(crate) const ARGS_MEMBER: &str = "args";
+/// The member of a server entry that holds a stdio server's environment, values included.
+pub(crate) const ENV_MEMBER: &str = "env";
+/// The member of a server entry that names the variables a stdio server inherits.
+pub(crate) const ENV_VARS_MEMBER: &str = "env_vars";
+/// The member of a server entry that names the folder a stdio server starts in.
+pub(crate) const CWD_MEMBER: &str = "cwd";
+/// The member of a server entry that names an HTTP server's address.
+pub(crate) const URL_MEMBER: &str = "url";
+/// The member of a server entry that holds an HTTP server's bearer token itself.
+pub(crate) const BEARER_TOKEN_MEMBER: &str = "bearer_token";
+/// The member of a server entry that names the variable an HTTP server's bearer token is read
+/// from.
+pub(crate) const BEARER_TOKEN_ENV_VAR_MEMBER: &str = "bearer_token_env_var";
+/// The member of a server entry that names the program an HTTP server's headers come from.
+pub(crate) const HTTP_HEADERS_HELPER_MEMBER: &str = "http_headers_helper";
+/// The member of a server entry that holds an HTTP server's headers, values included.
+pub(crate) const HTTP_HEADERS_MEMBER: &str = "http_headers";
+/// The member of a server entry that maps each header to the variable its value is read from.
+pub(crate) const ENV_HTTP_HEADERS_MEMBER: &str = "env_http_headers";
+/// The member of a server entry that holds the scopes a sign-in asks for.
+pub(crate) const SCOPES_MEMBER: &str = "scopes";
+/// The member of a server entry that holds its sign-in client.
+pub(crate) const OAUTH_MEMBER: &str = "oauth";
+/// The member of a sign-in client that names the id its owner issued.
+const OAUTH_CLIENT_ID_MEMBER: &str = "client_id";
+/// The member of a sign-in client that holds the secret its owner issued with the id.
+const OAUTH_CLIENT_SECRET_MEMBER: &str = "client_secret";
+/// The member of a server entry that names the resource a sign-in asks for.
+pub(crate) const OAUTH_RESOURCE_MEMBER: &str = "oauth_resource";
+/// The member of a server entry that names how an HTTP server is signed in to.
+pub(crate) const AUTH_MEMBER: &str = "auth";
+/// The member of a server entry that makes a session refuse to start without the server.
+pub(crate) const REQUIRED_MEMBER: &str = "required";
+/// The member of a server entry that bounds the server's start, in seconds.
+pub(crate) const STARTUP_TIMEOUT_SEC_MEMBER: &str = "startup_timeout_sec";
+/// The member of a server entry that bounds the server's start in milliseconds, which the
+/// seconds member takes the place of.
+pub(crate) const STARTUP_TIMEOUT_MS_MEMBER: &str = "startup_timeout_ms";
+/// The member of a server entry that bounds one tool call, in seconds.
+pub(crate) const TOOL_TIMEOUT_SEC_MEMBER: &str = "tool_timeout_sec";
+/// The member of a server entry that sets how its tools are approved where a tool sets nothing.
+pub(crate) const DEFAULT_TOOLS_APPROVAL_MODE_MEMBER: &str = "default_tools_approval_mode";
+/// The member of a server entry that names the model-facing surfaces its tools are kept off.
+pub(crate) const OMIT_TOOLS_FROM_MEMBER: &str = "omit_tools_from";
+/// The member of a server entry past which Codex compacts a tool's input schema, in bytes.
+pub(crate) const TOOL_INPUT_SCHEMA_MAX_BYTES_MEMBER: &str = "tool_input_schema_max_bytes";
+/// The bytes past which Codex compacts a tool's input schema where its entry sets no bound.
+pub(crate) const CODEX_DEFAULT_TOOL_INPUT_SCHEMA_MAX_BYTES: usize = 5_000;
+// The header Codex sends a bearer token in.
+const AUTHORIZATION_HEADER: &str = "Authorization";
+// The approval mode Codex gives a server's tools when its entry sets none.
+const CODEX_TOOL_APPROVAL_MODE: McpApprovalMode = McpApprovalMode::Auto;
+
+/// One server entry's redacted declaration, the sign-in settings it names and the values it gives
+/// its tools.
+pub(crate) struct CodexServerDeclaration {
+    /// The declaration, every credential-bearing value reduced to its name.
+    pub(crate) config: McpServerConfigView,
+    /// The sign-in settings the entry names, where it names a client.
+    pub(crate) sign_in_settings: Option<McpServerSignInSettings>,
+    /// The values the entry gives its tools: Codex's allow and deny lists and approval modes.
+    pub(crate) tool_defaults: McpServerToolDefaults,
+}
+
+/// How an entry's server is started or reached as Codex compares it with its requirements: the
+/// program and its arguments, or the address exactly as the entry writes it, its query and any
+/// user name or password included. Its `Debug` prints neither, since the address may carry a
+/// credential.
+#[derive(Clone)]
+pub(crate) enum CodexServerTransport {
+    /// A program and its arguments.
+    Command {
+        /// The program.
+        command: String,
+        /// Its arguments.
+        args: Vec<String>,
+    },
+    /// An address, as written.
+    Url(String),
+}
+
+// The members of a Codex server entry the read keeps. Environment and header values are skipped as
+// they are read, a bearer token and the sign-in client's secret are never read, and the address is
+// held only until it is stripped; a header read from a variable keeps the variable's name, never
+// its value. It derives no `Debug`, so nothing prints the address.
+#[derive(Deserialize)]
+#[expect(
+    clippy::zero_sized_map_values,
+    reason = "only the keys are read; each value is skipped unread so none outlives the parse"
+)]
+struct CodexServerEntry {
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    env: Option<BTreeMap<String, IgnoredAny>>,
+    #[serde(default)]
+    env_vars: Option<Vec<CodexEnvVar>>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    http_headers: Option<BTreeMap<String, IgnoredAny>>,
+    #[serde(default)]
+    env_http_headers: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    bearer_token_env_var: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    required: Option<bool>,
+    #[serde(default)]
+    startup_timeout_sec: Option<f64>,
+    #[serde(default)]
+    startup_timeout_ms: Option<f64>,
+    #[serde(default)]
+    tool_timeout_sec: Option<f64>,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+    #[serde(default)]
+    oauth: Option<CodexSignInClient>,
+    #[serde(default)]
+    oauth_resource: Option<String>,
+    #[serde(default)]
+    default_tools_approval_mode: Option<McpApprovalMode>,
+    #[serde(default)]
+    enabled_tools: Option<Vec<String>>,
+    #[serde(default)]
+    disabled_tools: Option<Vec<String>>,
+    #[serde(default)]
+    tools: Option<BTreeMap<String, CodexToolEntry>>,
+}
+
+// The members of a stdio server's entry that name the variables it reads.
+#[derive(Deserialize)]
+#[expect(
+    clippy::zero_sized_map_values,
+    reason = "only the keys are read; each value is skipped unread so none outlives the parse"
+)]
+struct CodexStdioVariables {
+    #[serde(default)]
+    env: Option<BTreeMap<String, IgnoredAny>>,
+    #[serde(default)]
+    env_vars: Option<Vec<CodexEnvVar>>,
+}
+
+// One tool's entry under a server's `tools`: its approval mode, where it sets one.
+#[derive(Deserialize)]
+struct CodexToolEntry {
+    #[serde(default)]
+    approval_mode: Option<McpApprovalMode>,
+}
+
+// One variable a stdio server inherits: its name, or its name with where it is read.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CodexEnvVar {
+    Name(String),
+    Sourced { name: String },
+}
+
+// The sign-in client's id and callback address; a plugin's file spells them in camel case.
+#[derive(Deserialize)]
+struct CodexSignInClient {
+    #[serde(default, alias = "clientId")]
+    client_id: Option<String>,
+    #[serde(default, alias = "callbackUrl")]
+    callback_url: Option<String>,
+}
+
+/// The transport `entry` declares as Codex compares it with its requirements; `None` for an entry
+/// that names none.
+pub(crate) fn read_codex_server_transport(entry: &Value) -> Option<CodexServerTransport> {
+    if let Some(command) = entry.get(COMMAND_MEMBER).and_then(Value::as_str) {
+        let args = entry
+            .get(ARGS_MEMBER)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|argument| argument.as_str().map(str::to_owned))
+            .collect();
+        return Some(CodexServerTransport::Command {
+            command: command.to_owned(),
+            args,
+        });
+    }
+    let url = entry.get(URL_MEMBER)?.as_str()?;
+    Some(CodexServerTransport::Url(url.to_owned()))
+}
+
+/// Whether `entry` names how its server is reached, so it declares a server rather than overriding
+/// members of one declared in a lower layer.
+pub(crate) fn has_transport(entry: &Value) -> bool {
+    entry.get(COMMAND_MEMBER).is_some() || entry.get(URL_MEMBER).is_some()
+}
+
+/// The switch `entry` sets for its server; `None` where it sets none.
+pub(crate) fn read_switch(entry: &Value) -> Option<bool> {
+    entry.get(ENTRY_SWITCH_MEMBER)?.as_bool()
+}
+
+/// Whether `entry` switches its server off.
+pub(crate) fn is_switched_off(entry: &Value) -> bool {
+    read_switch(entry) == Some(false)
+}
+
+/// Whether `entry` sets a member other than the switch, so it overrides a lower declaration.
+pub(crate) fn sets_other_members(entry: &Value) -> bool {
+    entry
+        .as_object()
+        .is_some_and(|members| members.keys().any(|member| member != ENTRY_SWITCH_MEMBER))
+}
+
+/// The redacted declaration of `entry`; `None` for an entry that names no transport or does not
+/// read as a server entry.
+#[expect(
+    clippy::zero_sized_map_values,
+    reason = "only the keys are read; each value is skipped unread so none outlives the parse"
+)]
+pub(crate) fn read_codex_server_entry(entry: &Value) -> Option<CodexServerDeclaration> {
+    let entry = CodexServerEntry::deserialize(entry).ok()?;
+    let sign_in_settings = entry
+        .oauth
+        .as_ref()
+        .filter(|oauth| oauth.client_id.is_some() || oauth.callback_url.is_some())
+        .map(|oauth| McpServerSignInSettings {
+            client_id: oauth.client_id.clone(),
+            callback_url: oauth.callback_url.clone(),
+            // Codex names no metadata address and asks for the entry's scopes exactly.
+            authorization_server_metadata_url: None,
+            asks_offline_access_where_listed: false,
+        });
+    let startup_timeout_sec = entry
+        .startup_timeout_sec
+        .or_else(|| {
+            entry
+                .startup_timeout_ms
+                .map(|milliseconds| milliseconds / 1000.0)
+        })
+        .and_then(PositiveNumber::new);
+    let tool_timeout_sec = entry.tool_timeout_sec.and_then(PositiveNumber::new);
+    let tool_defaults = McpServerToolDefaults {
+        approval_mode: entry
+            .default_tools_approval_mode
+            .unwrap_or(CODEX_TOOL_APPROVAL_MODE),
+        tool_approval_modes: entry
+            .tools
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, tool)| Some((McpToolName::new(name).ok()?, tool.approval_mode?)))
+            .collect(),
+        enabled_tools: entry.enabled_tools.map(read_tool_names),
+        disabled_tools: entry.disabled_tools.map_or_default(read_tool_names),
+    };
+    let config = if let Some(command) = entry.command {
+        let env_var_names = CodexStdioVariables {
+            env: entry.env,
+            env_vars: entry.env_vars,
+        }
+        .into_names();
+        McpServerConfigView::Stdio {
+            command,
+            args: entry.args,
+            env_var_names: (!env_var_names.is_empty()).then_some(env_var_names),
+            enabled: entry.enabled,
+            required: entry.required,
+            startup_timeout_sec,
+            tool_timeout_sec,
+        }
+    } else {
+        let address = read_server_address(entry.url.as_deref()?);
+        let mut header_names: Vec<String> = Vec::new();
+        let declared = entry
+            .http_headers
+            .iter()
+            .flat_map(BTreeMap::keys)
+            .chain(entry.env_http_headers.iter().flat_map(BTreeMap::keys))
+            .cloned()
+            .chain(
+                entry
+                    .bearer_token_env_var
+                    .is_some()
+                    .then(|| AUTHORIZATION_HEADER.to_owned()),
+            );
+        for name in declared {
+            if !header_names.contains(&name) {
+                header_names.push(name);
+            }
+        }
+        McpServerConfigView::Http {
+            url: address.stripped_url,
+            url_query_param_names: (!address.query_param_names.is_empty())
+                .then_some(address.query_param_names),
+            header_names: (!header_names.is_empty()).then_some(header_names),
+            bearer_token_env_var: entry.bearer_token_env_var,
+            env_http_headers: entry.env_http_headers.and_then(Record::new),
+            oauth_scopes: entry.scopes,
+            oauth_resource: entry.oauth_resource,
+            enabled: entry.enabled,
+            required: entry.required,
+            startup_timeout_sec,
+            tool_timeout_sec,
+        }
+    };
+    Some(CodexServerDeclaration {
+        config,
+        sign_in_settings,
+        tool_defaults,
+    })
+}
+
+/// The secret `entry`'s sign-in client holds, which Codex sends at the token exchange and at each
+/// renewal of a client its owner issued; `None` where the entry names no non-empty id and secret,
+/// both of which Codex requires of it. A plugin's camel-case spelling is read once its entry is
+/// composed in Codex's.
+pub(crate) fn read_owner_client_secret(entry: &Map<String, Value>) -> Option<SecretString> {
+    let oauth = entry.get(OAUTH_MEMBER)?;
+    let is_named = |member: &str| {
+        oauth
+            .get(member)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    };
+    if !is_named(OAUTH_CLIENT_ID_MEMBER) || !is_named(OAUTH_CLIENT_SECRET_MEMBER) {
+        return None;
+    }
+    oauth
+        .get(OAUTH_CLIENT_SECRET_MEMBER)
+        .and_then(Value::as_str)
+        .map(SecretString::from)
+}
+
+/// The names of the variables a stdio server reads, once each: each name its entry's `env` sets,
+/// then each its `env_vars` names; `None` where either member does not read, which Codex refuses.
+pub(crate) fn read_stdio_variable_names(entry: &Map<String, Value>) -> Option<Vec<String>> {
+    CodexStdioVariables::deserialize(entry)
+        .ok()
+        .map(CodexStdioVariables::into_names)
+}
+
+impl std::fmt::Debug for CodexServerTransport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self {
+            Self::Command { .. } => "Command",
+            Self::Url(_) => "Url",
+        };
+        formatter.debug_struct(kind).finish_non_exhaustive()
+    }
+}
+
+// A tool list's names that pass the wire bound; Codex matches a longer one against no tool.
+fn read_tool_names(names: Vec<String>) -> Vec<McpToolName> {
+    names
+        .into_iter()
+        .filter_map(|name| McpToolName::new(name).ok())
+        .collect()
+}
+
+impl CodexStdioVariables {
+    // Each name `env` sets, then each `env_vars` names, a repeat dropped.
+    #[expect(
+        clippy::zero_sized_map_values,
+        reason = "only the keys are read; each value is skipped unread so none outlives the parse"
+    )]
+    fn into_names(self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        let declared = self.env.into_iter().flat_map(BTreeMap::into_keys).chain(
+            self.env_vars
+                .into_iter()
+                .flatten()
+                .map(CodexEnvVar::into_name),
+        );
+        for name in declared {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+}
+
+impl CodexEnvVar {
+    fn into_name(self) -> String {
+        match self {
+            Self::Name(name) | Self::Sourced { name } => name,
+        }
+    }
+}

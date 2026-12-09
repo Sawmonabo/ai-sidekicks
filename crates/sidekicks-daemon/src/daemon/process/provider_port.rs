@@ -11,7 +11,7 @@ use sidekicks_mcp::binding::resolver::McpAttributionTable;
 use sidekicks_mcp::binding::session_tool_servers::McpSessionToolServers;
 use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_provider::driver::ports::{DriverPorts, SessionRelaunchListener};
-use sidekicks_provider::driver::{SessionSpawnContextResolver, descriptor_of};
+use sidekicks_provider::driver::{ProviderDescriptorLookup, SessionSpawnContextResolver};
 use sidekicks_queue::provider_session::{
     GitFolderReadError, ProviderSessionGitFolderReader, ProviderSessionOpening,
     ProviderSessionOpeningComposer,
@@ -51,6 +51,9 @@ pub(crate) struct ProviderPortStart<'start> {
     pub(crate) mcp_attribution: Arc<McpAttributionTable>,
     /// The set of tool servers each opening sends.
     pub(crate) mcp_tool_servers: Arc<McpSessionToolServers>,
+    /// Finds the descriptor of a registered provider by its id, which says whether its driver
+    /// takes a set of tool servers.
+    pub(crate) find_descriptor: ProviderDescriptorLookup,
 }
 
 /// The session directory's answers to the providers, and the project records they read.
@@ -80,6 +83,7 @@ pub(crate) fn build_provider_port(
         mcp_status,
         mcp_attribution,
         mcp_tool_servers,
+        find_descriptor,
     } = start;
     let project_records = Arc::new(ProjectRecords::new(
         Arc::clone(&reads),
@@ -97,7 +101,7 @@ pub(crate) fn build_provider_port(
             mcp_status,
             mcp_attribution,
             mcp_tool_servers,
-            find_descriptor: descriptor_of,
+            find_descriptor,
         },
     ));
     ports

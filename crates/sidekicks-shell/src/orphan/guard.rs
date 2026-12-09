@@ -140,7 +140,7 @@ mod tests {
         CAN_BIND_A_SOCKET_LISTENER, CAN_LINK_A_SOCKET, pin_running_process, short_socket_folder,
     };
     use sidekicks_provider::driver::child_records::DaemonChildRecords;
-    use sidekicks_provider::driver::test_registry::{
+    use sidekicks_provider_codex::{
         CodexServicesBeside, serve_as_codex_service_stand_in, write_codex_service_script,
     };
 

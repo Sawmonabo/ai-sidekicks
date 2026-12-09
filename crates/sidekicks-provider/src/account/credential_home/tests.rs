@@ -27,11 +27,11 @@ use crate::account::registry::{
     ProviderAccountRegistry, RegisteredAccount, open_test_registry,
 };
 use crate::account::resolver::credential_home_folders;
-use crate::driver::ProviderAccountFolders;
 use crate::driver::contract::account::ProviderAccountLegs;
 use crate::driver::schema::schema_parts;
 use crate::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_descriptor_of};
 use crate::driver::test_registry::first_provider;
+use crate::driver::{ProviderAccountFolders, ProviderDescriptorLookup};
 
 // An account of the first stand-in provider, which keeps an agent-memory folder and a credential
 // store folder in its home, admitted signed in.
@@ -64,8 +64,12 @@ async fn admit_signed_in(registry: &ProviderAccountRegistry) -> RegisteredAccoun
 async fn a_reset_leaves_a_husked_home_that_reads_signed_out_and_keeps_its_folder() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) =
-        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let (registry, _writer) = open_test_registry(
+        &database,
+        data_folder.path(),
+        Arc::new(stand_in_descriptor_of),
+    )
+    .await;
     let account = admit_signed_in(&registry).await;
     let home = account.credential_home.path();
     fs::create_dir_all(home.join("projects/a-project")).expect("a project folder is made");
@@ -152,8 +156,12 @@ fn a_home_s_agent_memory_resolves_to_the_all_projects_folder() {
 async fn every_home_the_erase_deletes_is_signed_out_and_a_refused_one_is_answered() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, writer) =
-        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let (registry, writer) = open_test_registry(
+        &database,
+        data_folder.path(),
+        Arc::new(stand_in_descriptor_of),
+    )
+    .await;
     // The workflow crate's table, cut to the columns the removal's guard reads.
     writer
         .write(vec![WriteStatement {
@@ -211,10 +219,11 @@ async fn every_home_the_erase_deletes_is_signed_out_and_a_refused_one_is_answere
         unfinished.account_id().clone(),
     ]));
 
+    let find_descriptor: ProviderDescriptorLookup = Arc::new(stand_in_descriptor_of);
     let answered = sign_out_every_home(
         &reads,
         data_folder.path(),
-        stand_in_descriptor_of,
+        &find_descriptor,
         &HashMap::from([(
             first_provider(),
             Arc::clone(&legs) as Arc<dyn ProviderAccountLegs>,

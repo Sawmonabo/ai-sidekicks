@@ -1,10 +1,11 @@
-//! The daemon's program, at the top of the daemon's crates: the start, the jobs on its one
-//! scheduler, every IPC handler on the local socket, the agent tools' handlers, the data acts, the
-//! service log, code highlighting, the planning transcript a hand-off writes, observability,
-//! orchestration, the control-plane credential, Remote Control on this machine, the helper modes it
-//! starts by name, the redial a provider's hook makes to a daemon that is away, and the price list
-//! seed the build vendored. It sits over std, store, ipc, workspace, policy, workflow, provider,
-//! shell, session, approval, queue, artifact and recovery.
+//! The daemon's program, at the top of the daemon's crates: the start, the one table of providers,
+//! the jobs on its one scheduler, every IPC handler on the local socket, the agent tools' handlers,
+//! the data acts, the service log, code highlighting, the planning transcript a hand-off writes,
+//! observability, orchestration, the control-plane credential, Remote Control on this machine, the
+//! helper modes it starts by name, the redial a provider's hook makes to a daemon that is away, and
+//! the price list seed the build vendored. It sits over std, store, ipc, workspace, policy,
+//! workflow, provider, each provider's driver, shell, session, approval, queue, artifact and
+//! recovery, and is the one crate that takes a provider's driver as a normal dependency.
 
 #[expect(
     dead_code,
@@ -31,4 +32,5 @@ pub mod program;
     )
 )]
 pub(crate) mod provider_hook_redial;
+pub(crate) mod provider_table;
 pub(crate) mod remote;

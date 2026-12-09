@@ -14,15 +14,15 @@ use tokio_util::task::TaskTracker;
 use crate::spawned_version::start_resolved_build;
 
 /// What to run: the program, its arguments, its whole environment and the folder it runs in.
-pub(crate) struct ProgramRunRequest {
+pub struct ProgramRunRequest {
     /// The program's path.
-    pub(crate) program: PathBuf,
+    pub program: PathBuf,
     /// The arguments, after any a command shim puts first.
-    pub(crate) arguments: Vec<OsString>,
+    pub arguments: Vec<OsString>,
     /// The program's whole environment, set over a cleared one.
-    pub(crate) environment: Vec<(String, String)>,
+    pub environment: Vec<(String, String)>,
     /// The folder the program runs in, or the daemon's own when `None`.
-    pub(crate) working_folder: Option<PathBuf>,
+    pub working_folder: Option<PathBuf>,
 }
 
 /// Runs `request` to its end and answers what it printed and how it exited, whatever the exit
@@ -30,7 +30,7 @@ pub(crate) struct ProgramRunRequest {
 /// within `deadline`, each output stream held to `output_bound` bytes. On any failure its whole
 /// tree is ended on a task `tree_ends` tracks, for a caller that must wait for it, or by its drop
 /// on a blocking thread when `None`, so no process holds the caller past the deadline.
-pub(crate) async fn run_program_to_end(
+pub async fn run_program_to_end(
     spawner: &Spawner,
     request: ProgramRunRequest,
     deadline: Duration,

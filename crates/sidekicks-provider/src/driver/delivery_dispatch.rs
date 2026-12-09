@@ -20,20 +20,20 @@ use crate::port::inbound_dispatch::InboundDispatch;
 use crate::run::delivery::{InboundDelivery, InboundOutcome, SessionScopedRow};
 
 /// Where a delivery came from, as a refusal's diagnostic names it.
-pub(crate) struct DeliveryOrigin<'a> {
+pub struct DeliveryOrigin<'a> {
     /// The provider whose driver produced it.
-    pub(crate) provider: ProviderId,
+    pub provider: ProviderId,
     /// The account the provider runs on; `None` where no account owns the delivery, such as one
     /// from the service on the person's own provider folder.
-    pub(crate) provider_account_id: Option<ProviderAccountId>,
+    pub provider_account_id: Option<ProviderAccountId>,
     /// The provider frame it came from; `None` for the driver's own.
-    pub(crate) raw_wire_type: Option<&'a str>,
+    pub raw_wire_type: Option<&'a str>,
 }
 
 /// Dispatches `delivery` through `dispatch` now, before the returned future is first polled, and
 /// answers its outcome, or `None` once a refusal is logged as `DeliveryDispatchFailed` naming its
 /// origin, its kind and its session or binding.
-pub(crate) fn dispatch_delivery<'d>(
+pub fn dispatch_delivery<'d>(
     dispatch: &'d dyn InboundDispatch,
     origin: DeliveryOrigin<'_>,
     delivery: InboundDelivery<'_>,

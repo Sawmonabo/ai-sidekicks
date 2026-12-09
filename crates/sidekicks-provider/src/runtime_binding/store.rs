@@ -281,11 +281,11 @@ pub struct RuntimeBindingPatch {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeBindingRebind {
     /// The binding.
-    pub(crate) binding_id: RuntimeBindingId,
+    pub binding_id: RuntimeBindingId,
     /// The conversation it runs on now.
-    pub(crate) resume_handle: String,
+    pub resume_handle: String,
     /// The conversations the session left.
-    pub(crate) left_conversations: Vec<LeftConversation>,
+    pub left_conversations: Vec<LeftConversation>,
 }
 
 /// A resume a driver started on its own, after its process ended or on a new provider build, and

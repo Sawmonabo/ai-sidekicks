@@ -18,7 +18,7 @@ struct ReadFolder(Option<PathBuf>);
 /// folder, also when the read is dropped before it answers; the read's answer stands whether or
 /// not the folder goes, and a failed removal is logged. Fails as the folder cannot be made, or as
 /// `read` fails.
-pub(crate) async fn run_in_read_folder<Answer>(
+pub async fn run_in_read_folder<Answer>(
     data_folder: &Path,
     reads_folder: &[&str],
     read: impl AsyncFnOnce(&Path) -> Result<Answer, DriverError>,
@@ -35,7 +35,7 @@ pub(crate) async fn run_in_read_folder<Answer>(
 }
 
 /// The folder in `data_folder` that holds each read's own folder under `reads_folder`.
-pub(crate) fn compose_reads_folder(data_folder: &Path, reads_folder: &[&str]) -> PathBuf {
+pub fn compose_reads_folder(data_folder: &Path, reads_folder: &[&str]) -> PathBuf {
     reads_folder
         .iter()
         .fold(data_folder.to_path_buf(), |folder, name| folder.join(name))

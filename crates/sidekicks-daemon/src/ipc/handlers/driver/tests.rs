@@ -211,8 +211,12 @@ async fn every_binding_is_admitted_before_any_command_list_is_read() {
 async fn fixture(drivers: Vec<MockProviderDriver>) -> Fixture {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("the test makes a data folder");
-    let (accounts, _writer) =
-        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let (accounts, _writer) = open_test_registry(
+        &database,
+        data_folder.path(),
+        Arc::new(stand_in_descriptor_of),
+    )
+    .await;
     let session_id = test_session_id();
     insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
     let drivers = drivers

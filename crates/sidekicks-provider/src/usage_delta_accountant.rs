@@ -89,18 +89,18 @@ pub struct UsageAxisCounts {
 /// turn the frame names, `None` where the wire names none; `declared_per_turn` is the wire's own
 /// per-turn figure, used only as a cross-check.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CumulativeUsageReading {
+pub struct CumulativeUsageReading {
     /// The provider thread the reading is for.
-    pub(crate) thread_id: String,
+    pub thread_id: String,
     /// The turn the frame itself names, if any; the consumer otherwise resolves the turn from its
     /// own dispatch scope.
-    pub(crate) named_turn_id: Option<String>,
+    pub named_turn_id: Option<String>,
     /// The cumulative counters.
-    pub(crate) cumulative: UsageAxisCounts,
+    pub cumulative: UsageAxisCounts,
     /// The wire's per-turn figure, where it declares one.
-    pub(crate) declared_per_turn: Option<UsageAxisCounts>,
+    pub declared_per_turn: Option<UsageAxisCounts>,
     /// The request the reading's change belongs to and what prices it.
-    pub(crate) request: UsageRequestFacts,
+    pub request: UsageRequestFacts,
 }
 
 /// What a later repricing needs of the request a token row belongs to, beside its counts: its key,
@@ -186,7 +186,7 @@ pub struct UsageRowFigures {
 
 /// How a thread's base registers are established.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ThreadBaseEstablishment {
+pub enum ThreadBaseEstablishment {
     /// A daemon-created session: every axis bases at zero.
     Fresh,
     /// A provider-native resume: each axis bases at the sum the daemon already emitted for it.
@@ -199,7 +199,7 @@ pub(crate) enum ThreadBaseEstablishment {
 /// Meters cumulative provider readings into per-turn deltas, one set of base registers per
 /// thread. A decrease or an inconsistent reading goes to the diagnostic channel, never to spend.
 #[derive(Debug)]
-pub(crate) struct UsageDeltaAccountant {
+pub struct UsageDeltaAccountant {
     provider: ProviderId,
     base_registers_by_thread_id: HashMap<String, UsageAxisCounts>,
     // The turn each thread last reported a failed containment identity on, so a turn's every
@@ -210,7 +210,7 @@ pub(crate) struct UsageDeltaAccountant {
 /// Window telemetry for one update. The counts travel both or neither, since a lone numerator or
 /// denominator is an emitter bug; the source and `exceeded` are on every update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WindowTelemetry {
+pub enum WindowTelemetry {
     /// The provider reported both counts.
     Counted {
         /// Where the figures came from.
@@ -233,7 +233,7 @@ pub(crate) enum WindowTelemetry {
 
 impl UsageDeltaAccountant {
     /// An accountant for one session on `provider`, with no thread established.
-    pub(crate) fn new(provider: ProviderId) -> Self {
+    pub fn new(provider: ProviderId) -> Self {
         Self {
             provider,
             base_registers_by_thread_id: HashMap::new(),
@@ -243,11 +243,7 @@ impl UsageDeltaAccountant {
 
     /// Establishes one thread's base registers, replacing any it had, which is what a resume of an
     /// already-metered thread needs.
-    pub(crate) fn establish_thread(
-        &mut self,
-        thread_id: String,
-        establishment: ThreadBaseEstablishment,
-    ) {
+    pub fn establish_thread(&mut self, thread_id: String, establishment: ThreadBaseEstablishment) {
         let base_registers = match establishment {
             ThreadBaseEstablishment::Fresh => UsageAxisCounts::default(),
             ThreadBaseEstablishment::Resume {
@@ -259,18 +255,18 @@ impl UsageDeltaAccountant {
     }
 
     /// Whether a thread's base registers have been established.
-    pub(crate) fn has_thread(&self, thread_id: &str) -> bool {
+    pub fn has_thread(&self, thread_id: &str) -> bool {
         self.base_registers_by_thread_id.contains_key(thread_id)
     }
 
     /// The base registers of `thread_id`, each axis at the cumulative count the daemon has metered
     /// up to, `None` for a thread with none; a fork bases the conversation it starts on them.
-    pub(crate) fn base_registers(&self, thread_id: &str) -> Option<UsageAxisCounts> {
+    pub fn base_registers(&self, thread_id: &str) -> Option<UsageAxisCounts> {
         self.base_registers_by_thread_id.get(thread_id).copied()
     }
 
     /// Drops a thread's registers when its provider session ends.
-    pub(crate) fn release_thread(&mut self, thread_id: &str) {
+    pub fn release_thread(&mut self, thread_id: &str) {
         self.base_registers_by_thread_id.remove(thread_id);
         self.containment_reported_turn_by_thread_id
             .remove(thread_id);
@@ -280,10 +276,7 @@ impl UsageDeltaAccountant {
     /// established base, since metering it would invent a zero base for a resume, and for a
     /// reading that changed nothing, a repeat, which records and prices nothing and is not
     /// cross-checked. The base registers advance either way.
-    pub(crate) fn meter_reading(
-        &mut self,
-        reading: CumulativeUsageReading,
-    ) -> Option<MeteredUsageDelta> {
+    pub fn meter_reading(&mut self, reading: CumulativeUsageReading) -> Option<MeteredUsageDelta> {
         let declared_per_turn = reading.declared_per_turn;
         let delta = self
             .meter_change(reading)
@@ -468,12 +461,14 @@ impl UsageAxisCounts {
     }
 
     /// Each axis summed, saturating, present where either side carries it.
-    pub(crate) fn added(self, other: Self) -> Self {
+    #[must_use]
+    pub fn added(self, other: Self) -> Self {
         self.combined(other, u64::saturating_add)
     }
 
     /// Each axis's larger count, present where either side carries it.
-    pub(crate) fn larger(self, other: Self) -> Self {
+    #[must_use]
+    pub fn larger(self, other: Self) -> Self {
         self.combined(other, u64::max)
     }
 
@@ -491,7 +486,7 @@ impl UsageAxisCounts {
 }
 
 /// One count combined by `combine`, present where either side carries it.
-pub(crate) fn combine_count(
+pub fn combine_count(
     left: Option<u64>,
     right: Option<u64>,
     combine: fn(u64, u64) -> u64,
@@ -505,7 +500,7 @@ pub(crate) fn combine_count(
 impl MeteredUsageDelta {
     /// Whether every count the row would carry is zero or absent: the axes, the longer-lifetime
     /// cache write and the searches, since a change of either of the last two alone is still spend.
-    pub(crate) fn is_unchanged(&self) -> bool {
+    pub fn is_unchanged(&self) -> bool {
         let axes = &self.axis_deltas;
         [
             axes.input,
@@ -545,7 +540,7 @@ impl MeteredUsageDelta {
 /// One reading of `counts` on `provider`'s `thread_id`, metered from a zero base with `request` as
 /// what prices it: the delta of spend no running sum holds, its input normalized as a session's
 /// usage rows are.
-pub(crate) fn meter_from_zero(
+pub fn meter_from_zero(
     provider: ProviderId,
     thread_id: String,
     counts: UsageAxisCounts,
@@ -568,7 +563,7 @@ pub(crate) fn meter_from_zero(
 /// cumulative `counts` metered from a zero base, the input normalized as a session's usage rows
 /// are, on `model_id` at `speed` as the provider names them; a request that spent nothing composes
 /// its counts as they read. Fails with `None` where a count is past the wire's integer range.
-pub(crate) fn compose_one_turn_spend(
+pub fn compose_one_turn_spend(
     provider: ProviderId,
     model_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     speed: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
@@ -653,7 +648,7 @@ fn whole_usd_micros(usd_micros: f64) -> Option<UsdMicros> {
 /// subtracted. A frame with only half the pair yields the counts-absent arm, whose `exceeded` is
 /// the caller's reading of the wire's own limit signal, since a fixed `false` would claim an
 /// unmeasured window is not exceeded.
-pub(crate) fn derive_window_telemetry(
+pub fn derive_window_telemetry(
     window_source: ContextWindowSource,
     window_used_tokens: Option<u64>,
     window_max_tokens: Option<u64>,

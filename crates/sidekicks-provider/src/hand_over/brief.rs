@@ -8,7 +8,7 @@ pub(crate) mod projection;
 
 /// The fixed template a throwaway copy answers for the brief's summary where the provider's own
 /// summary cannot be read, and where the provider takes the template as its summary.
-pub(crate) const HANDOVER_SUMMARY_TEMPLATE: &str = "Write a hand-over summary of this whole \
+pub const HANDOVER_SUMMARY_TEMPLATE: &str = "Write a hand-over summary of this whole \
 conversation for a different assistant that will pick the work up. Answer these nine parts, each \
 as its own short numbered block, and nothing else:
 1. The goal of this work.

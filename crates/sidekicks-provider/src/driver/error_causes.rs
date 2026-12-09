@@ -27,7 +27,7 @@ use crate::driver::contract::error::DriverError;
 use crate::driver::contract::error::bound_failure_detail;
 
 /// Stands in for a provider failure whose words are blank once bounded.
-pub(crate) static UNSPECIFIED_PROVIDER_FAILURE_DETAIL: LazyLock<
+pub static UNSPECIFIED_PROVIDER_FAILURE_DETAIL: LazyLock<
     FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
 > = LazyLock::new(|| {
     FreeFormText::new("The provider reported a failure with no diagnostic message.".to_owned())
@@ -61,12 +61,12 @@ pub struct ExecutableUnresolvable {
 #[error("the provider's {reply_name} reply could not be read: {}", .detail.as_str())]
 pub struct ModelCatalogUnreadable {
     /// The provider.
-    pub(crate) provider: ProviderId,
+    pub provider: ProviderId,
     /// The provider's name for the reply, as its wire spells it.
-    pub(crate) reply_name: &'static str,
+    pub reply_name: &'static str,
     /// What in the reply could not be read, naming the row, the cursor or the counts, bounded as
     /// a provider failure's detail.
-    pub(crate) detail: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+    pub detail: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
 }
 
 /// A provider axis an agent's request set to a value the provider does not offer now, naming the
@@ -75,11 +75,11 @@ pub struct ModelCatalogUnreadable {
 #[error("the provider does not offer {value} on its {axis} axis")]
 pub struct ProviderAxisInvalid {
     /// The agent whose binding set the axis.
-    pub(crate) agent_id: AgentId,
+    pub agent_id: AgentId,
     /// The request's member the value was set on.
     pub axis: ProviderAxis,
     /// The value as the request set it.
-    pub(crate) value: Value,
+    pub value: Value,
 }
 
 /// The request members that set a provider axis, named as the request names them.
@@ -114,7 +114,7 @@ pub struct RequestUnanswered {
 
 /// A provider failure's refusal with `code` and `message`: the provider and the failure's words,
 /// bounded as `providerFailureDetail`, as its fields, and the failure kept as its source.
-pub(crate) fn provider_failure_refusal(
+pub fn provider_failure_refusal(
     provider: &ProviderId,
     message: &str,
     code: RefusalCode,
@@ -144,7 +144,7 @@ pub fn session_process_unavailable(session_id: SessionId) -> DomainError {
 
 /// The refusal of a side question the model refused: `session.sideQuestion.refused`, naming the
 /// session and the question, with the refusal as the driver read it as `cause`.
-pub(crate) fn side_question_refusal(
+pub fn side_question_refusal(
     session_id: SessionId,
     side_question_id: SideQuestionId,
     cause: &RunFailureCause,
@@ -174,7 +174,7 @@ impl ProviderAxisInvalid {
     /// Checks a binding's session options against `options`, the ones its driver declares:
     /// refuses the first option the driver does not declare, or whose value its declaration
     /// refuses.
-    pub(crate) fn check_options(
+    pub fn check_options(
         agent_id: AgentId,
         option_settings: Option<&ProviderOptionSettings>,
         options: &[ProviderSessionOption],
@@ -197,7 +197,7 @@ impl ProviderAxisInvalid {
 
     /// Checks a binding's `effort` against `effort_levels`, the levels the provider lists for the
     /// binding's model, `None` for a model with no effort axis, which takes none.
-    pub(crate) fn check_effort<Level: AsRef<str>>(
+    pub fn check_effort<Level: AsRef<str>>(
         agent_id: AgentId,
         effort: &str,
         effort_levels: Option<&[Level]>,

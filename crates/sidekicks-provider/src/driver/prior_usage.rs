@@ -19,7 +19,7 @@ use crate::usage_delta_accountant::UsageAxisCounts;
 /// `session_id` of `provider`, through `usage`: the base a resumed conversation or a copy of it
 /// meters from. An unregistered usage record or a failed read is reported as a diagnostic and
 /// answers zero, so the first reading counts what came before again.
-pub(crate) async fn read_prior_emitted(
+pub async fn read_prior_emitted(
     usage: &PortRegistration<Arc<dyn UsageSink>>,
     provider: ProviderId,
     session_id: SessionId,

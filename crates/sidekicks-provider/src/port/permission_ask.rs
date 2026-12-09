@@ -13,8 +13,8 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 
-#[cfg(test)]
-pub(crate) mod test_port;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_port;
 
 /// What the held call would do, read by the driver from its provider's own ask: run a command,
 /// send input to the running command the ask's tool call names, change files, read one file or
@@ -156,7 +156,7 @@ pub enum ProviderPermissionAnswer {
 pub struct ProviderRuleNotKeptError {
     /// Why the rule could not be kept.
     #[source]
-    pub(crate) source: Box<dyn Error + Send + Sync>,
+    pub source: Box<dyn Error + Send + Sync>,
 }
 
 /// The approval pipeline's intake of admitted asks, registered through a `PortRegistration`. The

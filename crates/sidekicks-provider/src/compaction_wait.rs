@@ -12,7 +12,7 @@ use sidekicks_std::keyed_wait::{ArmedWait, KeyedWaits};
 
 /// How a compaction wait ended; only `Observed` admits `applied`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CompactionWaitTerminal {
+pub enum CompactionWaitTerminal {
     /// The provider's typed compaction frame arrived.
     Observed,
     /// The provider ended the compaction's turn without a compaction frame.
@@ -23,11 +23,11 @@ pub(crate) enum CompactionWaitTerminal {
 
 /// The settlement handed to one waiter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CompactionWaitSettlement {
+pub struct CompactionWaitSettlement {
     /// How the wait ended.
-    pub(crate) terminal: CompactionWaitTerminal,
+    pub terminal: CompactionWaitTerminal,
     /// Where the compaction's boundary sits, when the frame says; `None` unless `Observed`.
-    pub(crate) boundary_position: Option<u64>,
+    pub boundary_position: Option<u64>,
 }
 
 /// The pending compactions of one driver, keyed by the driver's address for a live binding. The
@@ -47,12 +47,12 @@ pub(crate) type ArmedCompactionWait = ArmedWait<String, CompactionWaitSettlement
 impl PendingCompactionRegistry {
     /// Arms a wait for `key`. Arm before dispatching: a frame delivered before the registration
     /// would find no waiter, and the wait would never see it.
-    pub(crate) fn arm(&self, key: &str) -> ArmedCompactionWait {
+    pub fn arm(&self, key: &str) -> ArmedCompactionWait {
         self.waits.arm(key.to_owned())
     }
 
     /// A typed compaction frame arrived on `key`: settles every waiter; a no-op with none armed.
-    pub(crate) fn observe_boundary(&self, key: &str, boundary_position: Option<u64>) {
+    pub fn observe_boundary(&self, key: &str, boundary_position: Option<u64>) {
         self.waits.settle_all(
             key,
             CompactionWaitSettlement {
@@ -64,7 +64,7 @@ impl PendingCompactionRegistry {
 
     /// The provider ended the turn that ran the compaction on `key`, which delivers its frame
     /// before that end: settles every waiter still armed. A no-op with none.
-    pub(crate) fn observe_turn_end(&self, key: &str) {
+    pub fn observe_turn_end(&self, key: &str) {
         self.waits.settle_all(
             key,
             CompactionWaitSettlement {
@@ -76,7 +76,7 @@ impl PendingCompactionRegistry {
 
     /// The binding behind `key` is gone (teardown, quarantine): settles every waiter. A no-op
     /// with none.
-    pub(crate) fn release_binding(&self, key: &str) {
+    pub fn release_binding(&self, key: &str) {
         self.waits.settle_all(
             key,
             CompactionWaitSettlement {
@@ -90,7 +90,7 @@ impl PendingCompactionRegistry {
 impl CompactionWaitTerminal {
     /// Why a wait settled with no compaction, in words for the driver's diagnostic; `None` for
     /// `Observed`.
-    pub(crate) const fn failure_detail(self) -> Option<&'static str> {
+    pub const fn failure_detail(self) -> Option<&'static str> {
         match self {
             Self::Observed => None,
             Self::NotCompacted => {

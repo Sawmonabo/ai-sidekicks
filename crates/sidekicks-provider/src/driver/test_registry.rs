@@ -4,10 +4,6 @@
 //! an accounts reader answering the current account and every account's folders it holds; the run,
 //! session and message ids the drivers' tests mint; and the run queue's intake as a driver tells
 //! it.
-//!
-//! Over the real table of providers: the session inbox addresser the table's own drivers answer,
-//! for the daemon's session read tests, and the table with Codex's driver over a scripted service.
-//! Beside the imports, the Codex service a test program runs as itself, re-exported.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -30,7 +26,6 @@ use sidekicks_contracts::provider::account::record::{
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
-#[cfg(test)]
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemNotDeliveredReason};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -48,7 +43,6 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_workspace::git::process::{GitLimits, GitRunner};
 use sidekicks_workspace::git::worktree::staged_changes::StagedChangesWorktrees;
 use tokio::runtime::Handle;
-#[cfg(test)]
 use tokio::sync::Notify;
 use tokio::sync::watch;
 
@@ -61,7 +55,6 @@ use crate::driver::attachments::{AttachmentResolver, ProviderAttachment};
 use crate::driver::child_records::UnrecordedChildren;
 use crate::driver::contract::{MockProviderDriver, ProviderDriver};
 use crate::driver::ports::DriverPorts;
-#[cfg(test)]
 use crate::driver::ports::{
     ContinueGivenBackListener, MessageGivenBackListener, MessageRefusedListener,
     MessageTakenListener,
@@ -70,11 +63,9 @@ use crate::driver::registry::ProviderRegistry;
 use crate::driver::session_control::SessionToolServer;
 use crate::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_registration};
 use crate::driver::{
-    AccountFoldersError, CurrentProviderAccount, DriverServices, PROVIDER_REGISTRATIONS, PROVIDERS,
-    ProviderAccountFolders, ProviderAccountReader, ProviderRegistration, codex,
+    AccountFoldersError, CurrentProviderAccount, DriverServices, ProviderAccountFolders,
+    ProviderAccountReader, ProviderRegistration,
 };
-use crate::port::session_inbox_address::SessionInboxAddresser;
-#[cfg(test)]
 use crate::port::session_message_reading_publisher::{
     SessionMessageReading, SessionMessageReadingPublisher,
 };
@@ -84,12 +75,6 @@ use crate::runtime_binding::store::{RuntimeBindingRebind, compose_spawn_config_t
 use crate::runtime_binding::test_store::{spawn_config_on, test_provider_account_id};
 use crate::runtime_binding::writer::RuntimeBindingWriter;
 use crate::spawn_environment::ReservedEnvironmentNames;
-
-pub use crate::driver::codex::{
-    CodexServiceScript, CodexServiceStandIn, CodexServicesBeside, RESUMED_TURN_NAME,
-    ScriptedCodexService, serve_as_codex_service_stand_in, stand_in_codex_service,
-    start_scripted_codex_service, write_codex_service_script,
-};
 
 /// The statements a test's read pool caches.
 const TEST_POOL_STATEMENT_CAPACITY: usize = 16;
@@ -114,21 +99,20 @@ pub struct NothingServed;
 
 /// What the run queue's intake and the session message readings were told, telling a waiter at
 /// each.
-#[cfg(test)]
 #[derive(Default)]
-pub(super) struct RecordedQueue {
+pub struct RecordedQueue {
     /// The messages told taken, in order.
-    pub(super) taken: Mutex<Vec<String>>,
+    pub taken: Mutex<Vec<String>>,
     /// The messages told refused, each with why, in order.
-    pub(super) refused: Mutex<Vec<(String, QueueItemNotDeliveredReason)>>,
+    pub refused: Mutex<Vec<(String, QueueItemNotDeliveredReason)>>,
     /// The messages told given back, in order.
-    pub(super) given_back: Mutex<Vec<String>>,
+    pub given_back: Mutex<Vec<String>>,
     /// The leads whose continue was told given back, in order.
-    pub(super) continues_given_back: Mutex<Vec<RunId>>,
+    pub continues_given_back: Mutex<Vec<RunId>>,
     /// The session message readings published, in order.
-    pub(super) readings: Mutex<Vec<SessionMessageReading>>,
+    pub readings: Mutex<Vec<SessionMessageReading>>,
     /// Tells a waiter at each.
-    pub(super) changed: Notify,
+    pub changed: Notify,
 }
 
 impl RuntimeBindingWriter for NothingServed {
@@ -395,28 +379,6 @@ pub fn registrations_of_mock_drivers() -> Vec<ProviderRegistration> {
         .collect()
 }
 
-/// The table's providers in its order, each built as the table builds it but Codex, whose driver's
-/// registry holds `scripted`'s service, every account resolving to its home; the next build from
-/// it takes that service, so each daemon start over it is given its service by its own call.
-pub fn registrations_over_scripted_codex(
-    scripted: &ScriptedCodexService,
-) -> &'static [ProviderRegistration] {
-    codex::hold_scripted_service(scripted);
-    // A start keeps its table for its whole life, and a test makes one or two.
-    PROVIDER_REGISTRATIONS
-        .iter()
-        .map(|registration| ProviderRegistration {
-            build: if registration.descriptor.id == codex::DESCRIPTOR.id {
-                codex::build_over_scripted_service
-            } else {
-                registration.build
-            },
-            ..*registration
-        })
-        .collect::<Vec<_>>()
-        .leak()
-}
-
 /// Binds `run_id` in `database` to the first stand-in provider, as a live runtime binding does,
 /// so a test may bind several runs, and answers the binding's id.
 pub fn bind_run_to_first_provider(database: &TestDatabase, run_id: RunId) -> RuntimeBindingId {
@@ -442,22 +404,6 @@ pub fn bind_run_to_first_provider(database: &TestDatabase, run_id: RunId) -> Run
     RuntimeBindingId::new(binding_id).expect("a minted UUID is a binding id")
 }
 
-/// The session inbox addresser of the first provider in the table whose sessions answer an inbox,
-/// its driver built on [`test_driver_services`] with the table's reserved names and background
-/// work, which registers no session place, so each POSIX inbox sits in that provider's default
-/// folder. Called on a tokio runtime, which the spawner thread starts on.
-pub fn session_inbox_addresser() -> Arc<dyn SessionInboxAddresser> {
-    let services = DriverServices {
-        reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(PROVIDERS)),
-        background_work: Arc::new(BackgroundWorkForms::of_providers(PROVIDERS)),
-        ..test_driver_services()
-    };
-    ProviderRegistry::register_from(PROVIDER_REGISTRATIONS, &services)
-        .drivers()
-        .find_map(|(_, driver)| driver.session_inbox_addresser())
-        .expect("a provider in the table answers a session inbox")
-}
-
 /// A minted agent id.
 pub fn new_agent_id() -> AgentId {
     AgentId::new(&mint_uuid_v7().to_string()).expect("a minted UUID is an agent id")
@@ -469,24 +415,20 @@ pub fn new_run_id() -> RunId {
 }
 
 /// A minted session id.
-#[cfg(test)]
-pub(crate) fn new_session_id() -> SessionId {
+pub fn new_session_id() -> SessionId {
     SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id")
 }
 
 /// One fixed session id, for a test that names its session in several places.
-#[cfg(test)]
-pub(crate) fn fixed_session_id() -> SessionId {
+pub fn fixed_session_id() -> SessionId {
     SessionId::new("0190a5d2-7c1e-7d3a-9b2f-4c8e6a1f3b5d").expect("a valid session id")
 }
 
 /// A minted id of a queued message.
-#[cfg(test)]
-pub(crate) fn new_message_id() -> QueueItemId {
+pub fn new_message_id() -> QueueItemId {
     QueueItemId::new(&mint_uuid_v7().to_string()).expect("a minted UUID is a queue item id")
 }
 
-#[cfg(test)]
 impl MessageTakenListener for RecordedQueue {
     fn message_taken(&self, _session_id: SessionId, message_id: &str, _run_id: RunId) {
         lock(&self.taken).push(message_id.to_owned());
@@ -494,7 +436,6 @@ impl MessageTakenListener for RecordedQueue {
     }
 }
 
-#[cfg(test)]
 impl MessageRefusedListener for RecordedQueue {
     fn message_refused(
         &self,
@@ -507,7 +448,6 @@ impl MessageRefusedListener for RecordedQueue {
     }
 }
 
-#[cfg(test)]
 impl MessageGivenBackListener for RecordedQueue {
     fn message_given_back(&self, _session_id: SessionId, message_id: &str) {
         lock(&self.given_back).push(message_id.to_owned());
@@ -515,7 +455,6 @@ impl MessageGivenBackListener for RecordedQueue {
     }
 }
 
-#[cfg(test)]
 impl SessionMessageReadingPublisher for RecordedQueue {
     fn publish(&self, reading: SessionMessageReading) {
         lock(&self.readings).push(reading);
@@ -523,7 +462,6 @@ impl SessionMessageReadingPublisher for RecordedQueue {
     }
 }
 
-#[cfg(test)]
 impl ContinueGivenBackListener for RecordedQueue {
     fn continue_given_back(&self, _session_id: SessionId, lead_run_id: RunId) {
         lock(&self.continues_given_back).push(lead_run_id);

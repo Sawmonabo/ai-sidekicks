@@ -2,7 +2,7 @@
 
 /// Who composed a piece of provider-bound text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OutboundTextOrigin {
+pub enum OutboundTextOrigin {
     /// A person typed it.
     HumanText,
     /// The daemon wrote it to tell the agent what happened, as a hand-over brief does.
@@ -13,9 +13,9 @@ pub(crate) enum OutboundTextOrigin {
 
 /// Text the daemon sends a provider, as typed, with who composed it.
 #[derive(Clone, Debug)]
-pub(crate) struct OutboundText {
+pub struct OutboundText {
     /// The text, unchanged.
-    pub(crate) text: String,
+    pub text: String,
     /// Who composed it.
-    pub(crate) origin: OutboundTextOrigin,
+    pub origin: OutboundTextOrigin,
 }

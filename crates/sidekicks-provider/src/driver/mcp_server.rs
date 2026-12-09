@@ -8,6 +8,6 @@ pub mod address;
 pub mod read;
 pub mod resources;
 pub mod session_switch;
-pub(crate) mod sign_in_folder;
+pub mod sign_in_folder;
 pub mod status;
 pub mod write;

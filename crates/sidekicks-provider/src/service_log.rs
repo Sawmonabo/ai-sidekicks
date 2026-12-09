@@ -32,14 +32,14 @@ const SERVICE_LOG_ENDINGS: [&str; 3] = [".previous.log.tmp", ".previous.log", ".
 /// The key a provider's home is known by in the daemon's files: the first 16 hex digits of the
 /// `blake3` hash of `home`, its path with every link resolved, so two spellings of one home share
 /// one key and nothing is written into the home itself.
-pub(crate) fn provider_home_key(home: &Path) -> String {
+pub fn provider_home_key(home: &Path) -> String {
     let hash = blake3::hash(home.as_os_str().as_encoded_bytes()).to_hex();
     hash.as_str()[..HOME_KEY_HEX_DIGITS].to_owned()
 }
 
 /// The log of `provider_id`'s lasting service on `home`, in the daemon's `logs_folder`; `home` is
 /// resolved first. Fails with the resolve's error, a missing home among them.
-pub(crate) fn provider_service_log_file(
+pub fn provider_service_log_file(
     logs_folder: &Path,
     provider_id: &ProviderId,
     home: &Path,
@@ -54,7 +54,7 @@ pub(crate) fn provider_service_log_file(
 
 /// The log of `provider_id`'s lasting service on the home whose key is `home_key`, in the daemon's
 /// `logs_folder`.
-pub(crate) fn provider_service_log_file_of_key(
+pub fn provider_service_log_file_of_key(
     logs_folder: &Path,
     provider_id: &ProviderId,
     home_key: &str,
@@ -88,7 +88,7 @@ pub fn is_provider_service_log_file_name(file_name: &str) -> bool {
 /// the log begun empty, opened in append mode so every writer, a former service still finishing
 /// among them, writes at its end and an in-place cut leaves no gap. A tail that cannot be kept is
 /// logged and the start goes on. Fails with the open's or the cut's error.
-pub(crate) async fn open_provider_service_log(log_file: &Path) -> io::Result<std::fs::File> {
+pub async fn open_provider_service_log(log_file: &Path) -> io::Result<std::fs::File> {
     if let Err(error) = keep_previous_log_tail(log_file).await {
         tracing::warn!(
             error = &error as &(dyn Error + 'static),
@@ -136,7 +136,7 @@ pub async fn cap_provider_service_log(log_file: &Path, cap_bytes: u64) -> io::Re
 
 /// The tail of what the service wrote to `log_file` since its current start, as a failure reports
 /// it; the log is then cut if it has passed its cap. Fails when the log cannot be read or cut.
-pub(crate) async fn read_provider_service_log_tail(
+pub async fn read_provider_service_log_tail(
     log_file: &Path,
 ) -> io::Result<OutputTail<PROVIDER_FAILURE_DETAIL_MAX_LEN>> {
     // At most four bytes a code point, and three more for a character the start cuts into: the

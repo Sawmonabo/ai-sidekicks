@@ -10,11 +10,9 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
-#[cfg(test)]
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
-#[cfg(test)]
 use sidekicks_contracts::{
     free_form_string::FilesystemPath,
     machine::settings::ProviderRowValues,
@@ -27,18 +25,11 @@ use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 use crate::driver::contract::params_and_results::{
     DriverCliVersionReport, SpawnedVersionBindingCarriers,
 };
-#[cfg(test)]
 use crate::driver::session_control::{LiveRunResume, ResumeSessionParams};
-use crate::driver::test_registry::first_provider;
-#[cfg(test)]
-use crate::driver::test_registry::new_agent_id;
-#[cfg(test)]
+use crate::driver::test_registry::{first_provider, new_agent_id};
 use crate::port::run_host::test_host::RecordingRunEngine;
-#[cfg(test)]
 use crate::run::posture::compose_execution_posture;
-#[cfg(test)]
 use crate::runtime_binding::resume::compose_resume_session_params;
-#[cfg(test)]
 use crate::runtime_binding::store::RuntimeBinding;
 use crate::runtime_binding::store::{
     CreateRuntimeBindingInput, RUNTIME_BINDING_STORE_STATEMENT_CAPACITY, RuntimeBindingSpawnConfig,
@@ -133,8 +124,7 @@ pub async fn bind_resumable(
 /// The params resuming `binding` for `session_id` with `live_runs`, as a build session's resume on
 /// the default model at the read-only level composes them. Panics where the binding names no
 /// conversation.
-#[cfg(test)]
-pub(crate) fn compose_test_resume_params(
+pub fn compose_test_resume_params(
     session_id: SessionId,
     binding: &RuntimeBinding,
     live_runs: Vec<LiveRunResume>,
@@ -163,8 +153,7 @@ pub(crate) fn compose_test_resume_params(
 /// Records the leg of a session that ran and now rests: a binding of a fresh run on
 /// `provider_name` naming conversation `resume_handle` on `provider_account_id`'s account, which
 /// `host` then answers as `session_id`'s stored leg.
-#[cfg(test)]
-pub(crate) async fn record_session_leg(
+pub async fn record_session_leg(
     database: &TestDatabase,
     host: &RecordingRunEngine,
     session_id: SessionId,

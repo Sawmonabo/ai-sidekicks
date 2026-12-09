@@ -91,8 +91,12 @@ async fn broker_over(
 ) {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) =
-        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let (registry, _writer) = open_test_registry(
+        &database,
+        data_folder.path(),
+        Arc::new(stand_in_descriptor_of),
+    )
+    .await;
     let (published_sender, published) = mpsc::unbounded();
     let broker = ProviderSignInBroker::new(
         Arc::new(registry),

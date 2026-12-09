@@ -374,20 +374,20 @@ pub struct RevokeRuleParams {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartingLevelParams {
     /// The folder the session starts in, its worktree's root or the project's checkout, absolute.
-    pub(crate) working_folder: PathBuf,
+    pub working_folder: PathBuf,
     /// The session's model.
-    pub(crate) model: ProviderToken,
+    pub model: ProviderToken,
     /// The account the session runs on, whose own settings the level is read from.
-    pub(crate) provider_account_id: ProviderAccountId,
+    pub provider_account_id: ProviderAccountId,
 }
 
 /// The level and mode a new session starts at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StartingLevel {
     /// The level.
-    pub(crate) level: PermissionLevel,
+    pub level: PermissionLevel,
     /// Plan where the provider itself would start planning, else Build.
-    pub(crate) session_mode: SessionMode,
+    pub session_mode: SessionMode,
 }
 
 /// What a goal operation did: the provider took it for the target agent, or it did not and the
@@ -412,9 +412,9 @@ pub enum DriverGoalResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SetSessionGoalParams {
     /// The session.
-    pub(crate) session_id: SessionId,
+    pub session_id: SessionId,
     /// The condition as typed.
-    pub(crate) goal_text: String,
+    pub goal_text: String,
 }
 
 /// Params of `clear_session_goal` (gated on `sessionGoals`): the session whose lead conversation
@@ -422,16 +422,16 @@ pub struct SetSessionGoalParams {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClearSessionGoalParams {
     /// The session.
-    pub(crate) session_id: SessionId,
+    pub session_id: SessionId,
 }
 
 /// The provider build a driver's sessions move from and to, as each build printed its version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderBuildChange {
     /// The version the sessions ran on.
-    pub(crate) from_version: String,
+    pub from_version: String,
     /// The version they move to.
-    pub(crate) to_version: String,
+    pub to_version: String,
 }
 
 /// One provider conversation a session opened, by handle and account, and the recovery data kept
@@ -538,9 +538,9 @@ pub struct DriverHandoverBriefResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnswerSessionCommandParams {
     /// The session.
-    pub(crate) session_id: SessionId,
+    pub session_id: SessionId,
     /// The text as typed.
-    pub(crate) text: String,
+    pub text: String,
 }
 
 /// What `answer_session_command` did with the text: it goes to the provider as typed, or the
@@ -565,7 +565,7 @@ pub struct SubscribeProviderCommandsParams {
 }
 
 /// Receives each new command list a session's provider and its tool servers offer.
-pub(crate) type ProviderCommandsListener = Arc<dyn Fn(ProviderCommandListResponse) + Send + Sync>;
+pub type ProviderCommandsListener = Arc<dyn Fn(ProviderCommandListResponse) + Send + Sync>;
 
 /// The provider's own ids of an opened session, built by the driver; the handle is bounded where
 /// the daemon stores it.
@@ -622,11 +622,11 @@ pub enum DriverResumeResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MoveSessionToForkParams {
     /// The session.
-    pub(crate) session_id: SessionId,
+    pub session_id: SessionId,
     /// The driver's monotonic session position to fork at.
-    pub(crate) position: SafeInt<0>,
+    pub position: SafeInt<0>,
     /// The leg to fork.
-    pub(crate) binding_id: RuntimeBindingId,
+    pub binding_id: RuntimeBindingId,
 }
 
 /// What a fork did, built by the driver from provider output. An applied fork has already moved
@@ -758,7 +758,7 @@ impl NamingFirstMessage {
 
 /// Runs a naming pass, `pass`, under a stop that fires with `cancel` or at `deadline`, and awaits
 /// the pass to its end either way, so what it started is stopped as a cancel stops it.
-pub(crate) async fn run_naming_pass_until<Pass, Named>(
+pub async fn run_naming_pass_until<Pass, Named>(
     cancel: &CancellationToken,
     deadline: Instant,
     pass: impl FnOnce(CancellationToken) -> Pass,
@@ -834,7 +834,7 @@ impl ClearSessionGoalParams {
 
 /// `session.permissionLevel.notOffered`: the session's provider, its account or its model cannot
 /// run at `level`, so nothing was changed. The level goes out as the refusal's detail.
-pub(crate) fn permission_level_not_offered(level: PermissionLevel) -> DomainError {
+pub fn permission_level_not_offered(level: PermissionLevel) -> DomainError {
     DomainError::new(
         "The session's provider cannot run at that permission level.",
         RefusalCode::SessionPermissionLevelNotOffered,
@@ -845,7 +845,7 @@ pub(crate) fn permission_level_not_offered(level: PermissionLevel) -> DomainErro
 impl DriverHandoverBriefResult {
     /// `summary` as a brief's summary of `kind`, declaring the conversation summarized and the
     /// provider's private reasoning left behind, which no summary carries.
-    pub(crate) fn summarized(summary: String, kind: HandoverSummaryKind) -> Self {
+    pub fn summarized(summary: String, kind: HandoverSummaryKind) -> Self {
         Self {
             summary,
             kind,

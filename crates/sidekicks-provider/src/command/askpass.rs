@@ -54,7 +54,7 @@ pub fn command_askpass_program_path(program_link_folder: &Path) -> PathBuf {
 
 /// The variables that send a command's git and ssh prompts to the askpass at
 /// `askpass_program`, which raises them on the command's row.
-pub(crate) fn command_prompt_environment(askpass_program: &Path) -> [(&'static str, String); 3] {
+pub fn command_prompt_environment(askpass_program: &Path) -> [(&'static str, String); 3] {
     let program = askpass_program.to_string_lossy().into_owned();
     [
         ("GIT_ASKPASS", program.clone()),

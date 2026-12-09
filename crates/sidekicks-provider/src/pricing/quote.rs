@@ -11,43 +11,43 @@ use crate::pricing::list::{PriceTable, RateBase, RegionPricing, SpeedPricing};
 const MICRO_DOLLAR_SCALE: u32 = 6;
 
 /// One request as its driver reads it: the selectors that pick its rates and the counts they price.
-pub(crate) struct RequestUsage<'a> {
+pub struct RequestUsage<'a> {
     /// The model's exact id in the table, any suffix already stripped by the driver.
-    pub(crate) model_id: &'a str,
+    pub model_id: &'a str,
     /// The speed word the row prices, `None` for the standard rates.
-    pub(crate) speed: Option<&'a str>,
+    pub speed: Option<&'a str>,
     /// The processing region, `None` for none.
-    pub(crate) region: Option<&'a str>,
+    pub region: Option<&'a str>,
     /// The driver's region names, the only provider-specific keys read as regions.
-    pub(crate) region_words: &'a [&'a str],
+    pub region_words: &'a [&'a str],
     /// The whole request's tokens, counted the driver's way, that pick a long-context threshold;
     /// the whole request's sum even when one row of several is quoted.
-    pub(crate) long_context_tokens: u64,
+    pub long_context_tokens: u64,
     /// The longer cache write's lifetime in hours, the key its rate carries.
-    pub(crate) extended_cache_lifetime_hours: u32,
+    pub extended_cache_lifetime_hours: u32,
     /// The request's token counts.
-    pub(crate) tokens: RequestTokenCounts,
+    pub tokens: RequestTokenCounts,
     /// How many web searches the request ran.
-    pub(crate) web_searches: u64,
+    pub web_searches: u64,
     /// The searches' context size (`low`, `medium`, `high`).
-    pub(crate) search_context_size: &'a str,
+    pub search_context_size: &'a str,
     /// The provider's published per-search rate the driver keeps, taken where the row carries
     /// none at the context size; `None` where the driver keeps none.
-    pub(crate) published_search_rate: Option<ExactDecimal>,
+    pub published_search_rate: Option<ExactDecimal>,
 }
 
 /// One request's token counts by the rate each takes.
-pub(crate) struct RequestTokenCounts {
+pub struct RequestTokenCounts {
     /// Input tokens.
-    pub(crate) input: u64,
+    pub input: u64,
     /// Output tokens.
-    pub(crate) output: u64,
+    pub output: u64,
     /// Input tokens read from the cache.
-    pub(crate) cache_read: u64,
+    pub cache_read: u64,
     /// Input tokens written to the cache at the shorter lifetime only.
-    pub(crate) cache_write: u64,
+    pub cache_write: u64,
     /// Input tokens written to the cache at the longer lifetime.
-    pub(crate) cache_write_extended: u64,
+    pub cache_write_extended: u64,
 }
 
 // An exact amount in dollars, `significand × 10^-scale`, the scale growing as factors multiply.
@@ -59,7 +59,7 @@ struct ScaledAmount {
 
 /// Why a request was left unpriced.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum QuoteRefusal {
+pub enum QuoteRefusal {
     /// The table has no row for the model.
     #[error("the price list has no row for the model")]
     ModelAbsent,
@@ -163,7 +163,7 @@ pub(crate) fn quote_request(
 /// and searches, shared across them by [`split_figure`] over each row's own quote. Answers one
 /// share per row, in order; refused as [`quote_request`] refuses any of those quotes, or with
 /// [`QuoteRefusal::Overflow`] when a sum passes the integers.
-pub(crate) fn quote_request_rows(
+pub fn quote_request_rows(
     table: &PriceTable,
     rows: &[RequestUsage<'_>],
 ) -> Result<Vec<UsdMicros>, QuoteRefusal> {

@@ -1,0 +1,581 @@
+//! Each session's inbox, which the driver listens on for the session's whole life under one name,
+//! and the daemon's own, which Claude Code's answers come back to. A connection to a session whose
+//! process is up is passed to that process at once; to one asleep or stopping, its first complete
+//! line is held, the session woken for it, and only then is anything passed on, so a wake that
+//! fails closes the connection having written nothing. A line the daemon's own inbox receives that
+//! answers no forwarded frame is read as a receipt: an idle notice a terminal session's reply wait
+//! awaits settles that wait, and every other receipt's readings are published to the session
+//! message readings, once registered.
+
+use std::collections::HashMap;
+use std::error::Error;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_platforms::{
+    LocalSocketListener, LocalSocketListenerExt as _, LocalSocketStream, bind_socket_listener,
+    connect_socket, create_missing_private_folders, found_no_listener,
+};
+use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
+use sidekicks_provider::port::session_inbox_address::SessionInboxAddresser;
+use sidekicks_provider::port::session_message_reading_publisher::{
+    SessionMessageReading, SessionMessageReadingPublisher,
+};
+use sidekicks_provider::port::session_wake::SessionWaker;
+use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::port_registration::PortRegistration;
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, ReadHalf};
+use tokio::task::{JoinHandle, JoinSet};
+
+use crate::inbox::address::{fresh_socket_name, is_inbox_socket_name};
+use crate::inbox::forward::ClaudeInboxForwarding;
+use crate::inbox::receipts::{ClaudeInboxReceipt, read_receipt, session_message_readings};
+use crate::session::conversation_file::peer_replies::ClaudePeerReplies;
+use crate::session::errors::record_unheard_claude_failure;
+use crate::session::idle_sleep::ClaudeIdleSleep;
+use crate::session::slots::ClaudeSessionSlots;
+use crate::session::state::LiveClaudeSession;
+
+/// How long a connection to a sleeping session has to send its first complete line, as Claude
+/// Code gives a sender.
+const FIRST_LINE_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long the accept loop waits after an accept fails for a reason other than the one
+/// connection, such as the process's open files running out, so a failing accept does not spin.
+const ACCEPT_RETRY_WAIT: Duration = Duration::from_secs(1);
+
+/// How long the sweep waits before it tries a refused socket again: macOS refuses a connect to a
+/// live listener whose queue is full, so only a socket refused twice is taken as left.
+const REFUSED_RECHECK_WAIT: Duration = Duration::from_millis(50);
+
+/// Every session's inbox and the daemon's own, each listened on until released.
+pub(crate) struct ClaudeSessionInboxes {
+    addresser: Arc<dyn SessionInboxAddresser>,
+    session_wakes: Arc<PortRegistration<Arc<dyn SessionWaker>>>,
+    slots: ClaudeSessionSlots,
+    idle_sleep: Arc<ClaudeIdleSleep>,
+    // Made with the daemon's inbox, at the first session's bind.
+    forwarding: OnceLock<Arc<ClaudeInboxForwarding>>,
+    // Where the daemon's inbox publishes what its receipts tell, read at each receipt.
+    session_message_readings: Arc<PortRegistration<Arc<dyn SessionMessageReadingPublisher>>>,
+    // The reply waits of messages sent to terminal sessions, which their idle notices settle.
+    peer_replies: Arc<ClaudePeerReplies>,
+    // Bound once, so sessions starting together share one sweep and one bind.
+    daemon_inbox: tokio::sync::OnceCell<JoinHandle<()>>,
+    session_inboxes: Mutex<HashMap<SessionId, JoinHandle<()>>>,
+}
+
+/// Why a connection to a session's inbox reached no process of the session.
+#[derive(Debug, thiserror::Error)]
+enum ClaudeInboxRefusal {
+    /// The wake answered, but no process of the session came up in time.
+    #[error("the session has no process to pass the message to")]
+    NoProcess,
+    /// The session's process was started with no socket of its own.
+    #[error("the session's process listens on no socket")]
+    NoProcessSocket,
+}
+
+impl ClaudeSessionInboxes {
+    /// The inboxes at the addresses `addresser` gives, waking a sleeping session through
+    /// `session_wakes`, passing each connection to the process `slots` holds live, and publishing
+    /// what each receipt the daemon's inbox reads tells to `session_message_readings`, as do the
+    /// reply waits of messages sent to terminal sessions; a reading made before that is registered
+    /// is dropped.
+    pub(crate) fn new(
+        addresser: Arc<dyn SessionInboxAddresser>,
+        session_wakes: Arc<PortRegistration<Arc<dyn SessionWaker>>>,
+        slots: ClaudeSessionSlots,
+        idle_sleep: Arc<ClaudeIdleSleep>,
+        session_message_readings: Arc<PortRegistration<Arc<dyn SessionMessageReadingPublisher>>>,
+    ) -> Self {
+        Self {
+            addresser,
+            session_wakes,
+            slots,
+            idle_sleep,
+            forwarding: OnceLock::new(),
+            peer_replies: Arc::new(ClaudePeerReplies::new(Arc::clone(
+                &session_message_readings,
+            ))),
+            session_message_readings,
+            daemon_inbox: tokio::sync::OnceCell::new(),
+            session_inboxes: Mutex::default(),
+        }
+    }
+
+    /// Listens on the session's inbox, and the daemon's own once, unless it already listens; held
+    /// until the session's release. A failed bind is recorded and the session runs without an
+    /// inbox, as Claude Code runs where its own socket cannot be made.
+    pub(crate) async fn bind(self: &Arc<Self>, session_id: SessionId) {
+        if lock(&self.session_inboxes).contains_key(&session_id) {
+            return;
+        }
+        if let Err(error) = self.bind_daemon_inbox().await {
+            record_inbox_failure(None, "binding the daemon's inbox", &error);
+            return;
+        }
+        let address = self.session_inbox_address(session_id);
+        let listener = match bind_inbox(Path::new(address.as_str())).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                record_inbox_failure(Some(session_id), "binding the session's inbox", &error);
+                return;
+            }
+        };
+        let serving = tokio::spawn(serve_session_inbox(
+            Arc::downgrade(self),
+            session_id,
+            address.as_str().to_owned(),
+            listener,
+        ));
+        lock(&self.session_inboxes).insert(session_id, serving);
+    }
+
+    /// A fresh path in the session inbox's folder for one process of the session to listen on, the
+    /// folder made private where it is missing, so the daemon knows the socket before the process
+    /// starts. A failure is recorded and the process starts with no socket the inbox can reach.
+    pub(crate) fn mint_process_socket(&self, session_id: SessionId) -> Option<PathBuf> {
+        let address = self.session_inbox_address(session_id);
+        let folder = Path::new(address.as_str())
+            .parent()
+            .expect("an inbox address sits in a folder");
+        let minted = create_missing_private_folders(folder)
+            .and_then(|()| fresh_socket_name().map_err(io::Error::other))
+            .map(|name| folder.join(name));
+        minted
+            .inspect_err(|error| {
+                record_inbox_failure(Some(session_id), "naming the process's socket", error);
+            })
+            .ok()
+    }
+
+    /// Removes the socket file a process of the session left at `socket` once it is gone, so the
+    /// fresh name each process takes leaves nothing behind; one already removed is no failure.
+    pub(crate) async fn remove_process_socket(session_id: SessionId, socket: &Path) {
+        match tokio::fs::remove_file(socket).await {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                record_inbox_failure(Some(session_id), "removing the process's socket", &error);
+            }
+            Ok(()) | Err(_) => {}
+        }
+    }
+
+    /// The daemon's own inbox, the address every message it delivers names as its `from`.
+    pub(crate) fn daemon_inbox_address(&self) -> FilesystemPath {
+        self.addresser.daemon_inbox_address(None)
+    }
+
+    /// The session's own inbox, which wakes the session where it sleeps and passes each frame to
+    /// its live process.
+    pub(crate) fn session_inbox_address(&self, session_id: SessionId) -> FilesystemPath {
+        self.addresser.session_inbox_address(&session_id, None)
+    }
+
+    /// The reply waits of messages sent to terminal sessions, for a send to await its reply.
+    pub(crate) fn peer_replies(&self) -> &Arc<ClaudePeerReplies> {
+        &self.peer_replies
+    }
+
+    /// Stops listening on the session's inbox, which removes its socket, for the session's close
+    /// or delete.
+    pub(crate) fn release(&self, session_id: SessionId) {
+        if let Some(serving) = lock(&self.session_inboxes).remove(&session_id) {
+            serving.abort();
+        }
+    }
+
+    /// Stops listening on every inbox, the daemon's own included, for the driver's shutdown.
+    pub(crate) fn release_all(&self) {
+        for (_, serving) in lock(&self.session_inboxes).drain() {
+            serving.abort();
+        }
+        if let Some(serving) = self.daemon_inbox.get() {
+            serving.abort();
+        }
+    }
+
+    // Listens on the daemon's inbox once; a bind running when another session's starts is waited
+    // for, and a failed one is left for the next session's to try again.
+    async fn bind_daemon_inbox(&self) -> io::Result<()> {
+        self.daemon_inbox
+            .get_or_try_init(|| async {
+                let address = self.daemon_inbox_address();
+                let path = Path::new(address.as_str());
+                if let Some(folder) = path.parent()
+                    && let Err(error) = remove_left_sockets(folder).await
+                {
+                    record_inbox_failure(None, "removing the sockets a stopped run left", &error);
+                }
+                let listener = bind_inbox(path).await?;
+                let forwarding = Arc::clone(self.forwarding.get_or_init(|| {
+                    Arc::new(ClaudeInboxForwarding::new(address.as_str().to_owned()))
+                }));
+                Ok::<_, io::Error>(tokio::spawn(serve_daemon_inbox(
+                    forwarding,
+                    Arc::clone(&self.session_message_readings),
+                    Arc::clone(&self.peer_replies),
+                    listener,
+                )))
+            })
+            .await?;
+        Ok(())
+    }
+
+    // Carries one connection to the session's process, waking the session first where it sleeps;
+    // a message the wake or the hand-off loses reads not delivered by its id.
+    async fn carry(
+        &self,
+        session_id: SessionId,
+        session_inbox: &str,
+        connection: LocalSocketStream,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let forwarding = Arc::clone(
+            self.forwarding
+                .get()
+                .expect("the daemon's inbox is bound before any session's"),
+        );
+        let (from_sender, mut to_sender) = tokio::io::split(connection);
+        let mut from_sender = BufReader::new(from_sender);
+        let awake = self
+            .slots
+            .live_session(session_id)
+            .filter(|_| !self.idle_sleep.is_asleep(session_id));
+        let (live, held_line) = if let Some(live) = awake {
+            (live, None)
+        } else {
+            let Some(first_line) = read_first_line(&mut from_sender).await? else {
+                return Ok(());
+            };
+            match self.wake_for_message(session_id).await {
+                Ok(live) => (live, Some(first_line)),
+                Err(error) => {
+                    self.publish_unhanded(&first_line);
+                    return Err(error);
+                }
+            }
+        };
+        let connected: Result<_, Box<dyn Error + Send + Sync>> =
+            match live.messaging_socket.as_deref() {
+                Some(process_socket) => connect_socket(process_socket).await.map_err(Box::from),
+                None => Err(Box::from(ClaudeInboxRefusal::NoProcessSocket)),
+            };
+        let process = match connected {
+            Ok(process) => process,
+            Err(error) => {
+                let lost = match held_line {
+                    Some(line) => Some(line),
+                    None => read_first_line(&mut from_sender).await.ok().flatten(),
+                };
+                if let Some(line) = lost {
+                    self.publish_unhanded(&line);
+                }
+                return Err(error);
+            }
+        };
+        let (mut from_process, mut to_process) = tokio::io::split(process);
+        let inbound = async {
+            let mut line = held_line.unwrap_or_default();
+            loop {
+                if line.is_empty() && from_sender.read_until(b'\n', &mut line).await? == 0 {
+                    break;
+                }
+                let text = line.strip_suffix(b"\n").unwrap_or(&line);
+                if let Some(mut forwarded) = forwarding.forward_line(text, session_inbox) {
+                    forwarded.push(b'\n');
+                    to_process.write_all(&forwarded).await?;
+                }
+                line.clear();
+            }
+            to_process.shutdown().await
+        };
+        let outbound = tokio::io::copy(&mut from_process, &mut to_sender);
+        tokio::try_join!(inbound, outbound)?;
+        Ok(())
+    }
+
+    // Wakes the sleeping session for a message and answers its live process once the wake, or a
+    // restart under way, brought it up. Fails as the wake fails, and with `NoProcess` where no
+    // process came up within the first line's bound.
+    async fn wake_for_message(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Arc<LiveClaudeSession>, Box<dyn Error + Send + Sync>> {
+        self.session_wakes
+            .require_port()?
+            .wake_for_message(session_id)
+            .await?;
+        // A restart or a wake still bringing the process up is waited out, so the line reaches
+        // the process it brings up.
+        tokio::time::timeout(
+            FIRST_LINE_LIMIT,
+            self.slots.live_after_transitions(session_id),
+        )
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| Box::from(ClaudeInboxRefusal::NoProcess))
+    }
+
+    // Reads the message the frame `line` carries as not delivered, the hand-off having lost it;
+    // a line naming no message reads nothing.
+    fn publish_unhanded(&self, line: &[u8]) {
+        let message_id = serde_json::from_slice::<serde_json::Value>(line)
+            .ok()
+            .and_then(|frame| frame.get("msg_id")?.as_str().map(str::to_owned));
+        if let (Some(message_id), Some(publisher)) =
+            (message_id, self.session_message_readings.port())
+        {
+            publisher.publish(SessionMessageReading::NotDelivered { message_id });
+        }
+    }
+}
+
+// Reads the sender's first line within its bound; `None` where none came whole in time.
+async fn read_first_line(
+    from_sender: &mut BufReader<ReadHalf<LocalSocketStream>>,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut first_line = Vec::new();
+    let Ok(read) = tokio::time::timeout(
+        FIRST_LINE_LIMIT,
+        from_sender.read_until(b'\n', &mut first_line),
+    )
+    .await
+    else {
+        return Ok(None);
+    };
+    read?;
+    Ok(first_line.ends_with(b"\n").then_some(first_line))
+}
+
+// Removes each socket named as the daemon names one in `folder` that no process listens on, as a
+// stopped run leaves it: every socket is tried once, and the refused ones are tried again together
+// after one wait, so only a socket refused twice is removed. One a live process answers stays, and
+// that connection is closed at once.
+// A socket that cannot be reached otherwise, or removed, is logged and kept. A missing folder
+// holds nothing; one that cannot be listed fails the sweep.
+async fn remove_left_sockets(folder: &Path) -> io::Result<()> {
+    let mut entries = match tokio::fs::read_dir(folder).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut refused = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        if !entry.file_name().to_str().is_some_and(is_inbox_socket_name) {
+            continue;
+        }
+        let socket = entry.path();
+        if is_refused(&socket).await {
+            refused.push(socket);
+        }
+    }
+    if refused.is_empty() {
+        return Ok(());
+    }
+    tokio::time::sleep(REFUSED_RECHECK_WAIT).await;
+    for socket in refused {
+        if !is_refused(&socket).await {
+            continue;
+        }
+        // One already removed is no failure.
+        if let Err(error) = tokio::fs::remove_file(&socket).await
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            record_inbox_failure(None, "removing a socket a run left", &error);
+        }
+    }
+    Ok(())
+}
+
+// Whether a connect to `socket` is refused; a connection made is closed at once, and any other
+// failure is logged and reads as not refused, so the socket is kept.
+async fn is_refused(socket: &Path) -> bool {
+    match connect_socket(socket).await {
+        Ok(connection) => {
+            drop(connection);
+            false
+        }
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => true,
+        Err(error) => {
+            record_inbox_failure(None, "reaching a socket a run left", &error);
+            false
+        }
+    }
+}
+
+// Binds an inbox at `path`, making its folder private where it is missing; a socket file no
+// listener serves, which a stopped daemon left, is replaced.
+async fn bind_inbox(path: &Path) -> io::Result<LocalSocketListener> {
+    if let Some(folder) = path.parent() {
+        create_missing_private_folders(folder)?;
+    }
+    match bind_socket_listener(path) {
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+            match connect_socket(path).await {
+                Err(connect_error) if found_no_listener(&connect_error) => {
+                    tokio::fs::remove_file(path).await?;
+                    bind_socket_listener(path)
+                }
+                Ok(_) | Err(_) => Err(error),
+            }
+        }
+        bound => bound,
+    }
+}
+
+// Accepts each connection to one session's inbox and carries it on its own task, until the
+// listener's task is aborted, which ends every connection with it.
+async fn serve_session_inbox(
+    inboxes: Weak<ClaudeSessionInboxes>,
+    session_id: SessionId,
+    session_inbox: String,
+    listener: LocalSocketListener,
+) {
+    let session_inbox: Arc<str> = session_inbox.into();
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let connection = match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        let step = "accepting an inbox connection";
+                        record_inbox_failure(Some(session_id), step, &error);
+                        tokio::time::sleep(ACCEPT_RETRY_WAIT).await;
+                        continue;
+                    }
+                };
+                let Some(inboxes) = inboxes.upgrade() else {
+                    return;
+                };
+                let session_inbox = Arc::clone(&session_inbox);
+                connections.spawn(async move {
+                    let carried = inboxes.carry(session_id, &session_inbox, connection).await;
+                    if let Err(error) = carried {
+                        record_inbox_failure(
+                            Some(session_id),
+                            "passing an inbox connection to the session's process",
+                            &*error,
+                        );
+                    }
+                });
+            }
+            Some(ended) = connections.join_next() => {
+                if let Err(error) = ended {
+                    record_inbox_failure(Some(session_id), "carrying an inbox connection", &error);
+                }
+            }
+        }
+    }
+}
+
+// Reads every line written to the daemon's inbox, passing each answer to a forwarded frame on to
+// that frame's sender, settling each awaited idle notice's reply wait in `peer_replies`, and
+// publishing what each other receipt tells to `readings`, once registered.
+async fn serve_daemon_inbox(
+    forwarding: Arc<ClaudeInboxForwarding>,
+    readings: Arc<PortRegistration<Arc<dyn SessionMessageReadingPublisher>>>,
+    peer_replies: Arc<ClaudePeerReplies>,
+    listener: LocalSocketListener,
+) {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let connection = match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        let step = "accepting a connection to the daemon's inbox";
+                        record_inbox_failure(None, step, &error);
+                        tokio::time::sleep(ACCEPT_RETRY_WAIT).await;
+                        continue;
+                    }
+                };
+                let forwarding = Arc::clone(&forwarding);
+                let readings = Arc::clone(&readings);
+                let peer_replies = Arc::clone(&peer_replies);
+                connections.spawn(async move {
+                    let passed = pass_answers(&forwarding, &readings, &peer_replies, connection);
+                    if let Err(error) = passed.await {
+                        record_inbox_failure(None, "reading the daemon's inbox", &error);
+                    }
+                });
+            }
+            Some(ended) = connections.join_next() => {
+                if let Err(error) = ended {
+                    record_inbox_failure(None, "reading the daemon's inbox", &error);
+                }
+            }
+        }
+    }
+}
+
+// Passes each answer one connection to the daemon's inbox carries to the sender of the frame it
+// answers. Of each other line that is a receipt, an idle notice a reply wait in `peer_replies`
+// awaits settles that wait, and any other receipt's readings are published to `readings`, read at
+// each receipt so a publisher registered after the bind still takes them; a receipt read before
+// then is dropped, and a line of neither kind has nowhere to go, logged once for the connection.
+// Fails as the connection cannot be read.
+async fn pass_answers(
+    forwarding: &ClaudeInboxForwarding,
+    readings: &PortRegistration<Arc<dyn SessionMessageReadingPublisher>>,
+    peer_replies: &ClaudePeerReplies,
+    connection: LocalSocketStream,
+) -> io::Result<()> {
+    let mut lines = BufReader::new(connection);
+    let mut line = Vec::new();
+    let mut is_unread_logged = false;
+    while lines.read_until(b'\n', &mut line).await? > 0 {
+        let text = line.strip_suffix(b"\n").unwrap_or(&line);
+        if let Some((sender_socket, mut answer)) = forwarding.route_answer(text) {
+            answer.push(b'\n');
+            // A sender that stopped listening misses its answer; the next ones still go.
+            if let Err(error) = write_answer(&sender_socket, &answer).await {
+                record_inbox_failure(None, "passing an answer to its sender", &error);
+            }
+        } else if let Some(receipt) = read_receipt(text) {
+            let is_awaited_notice = match &receipt {
+                ClaudeInboxReceipt::IdleNotice { orig_msg_id, .. } => {
+                    peer_replies.take_idle_notice(orig_msg_id).await
+                }
+                ClaudeInboxReceipt::MessageStatus { .. } | ClaudeInboxReceipt::FarReply { .. } => {
+                    false
+                }
+            };
+            if !is_awaited_notice && let Some(publisher) = readings.port() {
+                for reading in session_message_readings(receipt) {
+                    publisher.publish(reading);
+                }
+            }
+        } else if !is_unread_logged {
+            is_unread_logged = true;
+            tracing::debug!("the daemon's inbox received a line that is no answer and no receipt");
+        }
+        line.clear();
+    }
+    Ok(())
+}
+
+// Writes one answer to the sender listening at `sender_socket`.
+async fn write_answer(sender_socket: &Path, answer: &[u8]) -> io::Result<()> {
+    let mut sender = connect_socket(sender_socket).await?;
+    sender.write_all(answer).await?;
+    sender.shutdown().await
+}
+
+fn record_inbox_failure(session_id: Option<SessionId>, step: &str, error: &(dyn Error + 'static)) {
+    record_unheard_claude_failure(
+        DriverDiagnosticKind::SessionInboxFailed,
+        session_id,
+        step,
+        error,
+    );
+}
+
+#[cfg(test)]
+mod tests;

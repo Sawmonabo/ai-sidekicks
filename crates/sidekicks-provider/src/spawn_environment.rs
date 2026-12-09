@@ -67,11 +67,11 @@ pub struct ProviderEnvironmentRequest<'a> {
 /// while the base and rows are laid, so no row brings one back, and before the mandated pairs, so
 /// a pair the driver sets survives.
 #[derive(Clone, Copy)]
-pub(crate) struct WithheldEnvironmentNames<'a> {
+pub struct WithheldEnvironmentNames<'a> {
     /// The prefixes whose every name is withheld.
-    pub(crate) prefixes: &'a [&'a str],
+    pub prefixes: &'a [&'a str],
     /// The single names withheld.
-    pub(crate) names: &'a [&'a str],
+    pub names: &'a [&'a str],
 }
 
 /// Why a provider's environment could not be built. Each names the variable and never its value,
@@ -123,7 +123,7 @@ struct EnvironmentByName {
 /// the account's folders and `additional_mandated_pairs` (a pair a caller sets on this one
 /// process), which no base pair or row overrides. Fails when two mandated pairs claim one name,
 /// or when an account folder is relative or ends up empty.
-pub(crate) fn build_provider_process_environment(
+pub fn build_provider_process_environment(
     request: &ProviderEnvironmentRequest<'_>,
     additional_mandated_pairs: &[(String, String)],
     withheld: WithheldEnvironmentNames<'_>,
@@ -201,7 +201,7 @@ pub fn remove_environment_names(
 
 /// `environment` without any pair whose name, keyed under `rules`, starts with one of `prefixes`
 /// keyed the same way.
-pub(crate) fn remove_environment_prefixes(
+pub fn remove_environment_prefixes(
     environment: &mut Vec<(String, String)>,
     prefixes: &[&str],
     rules: PathRules,
@@ -236,7 +236,7 @@ impl ReservedEnvironmentNames {
 
 impl WithheldEnvironmentNames<'static> {
     /// Nothing withheld beyond the driver's list.
-    pub(crate) const NONE: Self = Self {
+    pub const NONE: Self = Self {
         prefixes: &[],
         names: &[],
     };

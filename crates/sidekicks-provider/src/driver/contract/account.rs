@@ -479,10 +479,7 @@ pub trait ProviderSwitchLegs: Send + Sync {
 impl ProviderSignInObservation {
     /// The status read taken now: signed in with `signed_in_mode`, the account named only where
     /// `is_account_named` and it is signed in, or signed out where `signed_in_mode` is `None`.
-    pub(crate) fn read_now(
-        signed_in_mode: Option<ProviderAuthMode>,
-        is_account_named: bool,
-    ) -> Self {
+    pub fn read_now(signed_in_mode: Option<ProviderAuthMode>, is_account_named: bool) -> Self {
         let (state, observed_auth_mode) = match signed_in_mode {
             Some(mode) => (ProviderAccountHealthState::Authenticated, mode),
             None => (
@@ -504,7 +501,7 @@ impl ProviderSignInObservation {
 /// `text` as a sign-in address when it parses as an `https:` address on one of `hosts` with no
 /// port of its own, else `None`, so a flow never hands the person an address its provider did not
 /// name.
-pub(crate) fn read_sign_in_address(
+pub fn read_sign_in_address(
     text: &str,
     hosts: &[&str],
 ) -> Option<HttpsAddress<PROVIDER_SIGN_IN_VERIFICATION_URI_MAX_LEN>> {
@@ -579,15 +576,17 @@ impl SessionAccountMove {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl SessionAccountMove {
-    /// The landed move's first request; a test of a move it knows landed reads it.
-    pub(crate) fn into_first_request(
+    /// The landed move's first request, for a test of a move it knows landed; panics on a move a
+    /// newer one replaced.
+    pub fn into_first_request(
         self,
     ) -> BoxFuture<'static, Result<FirstRequestAfterMove, DriverError>> {
-        let SessionAccountMoveOutcome::Landed { first_request, .. } = self.outcome else {
-            panic!("the move was replaced by a newer one");
-        };
-        first_request
+        match self.outcome {
+            SessionAccountMoveOutcome::Landed { first_request, .. } => Some(first_request),
+            SessionAccountMoveOutcome::Replaced { .. } => None,
+        }
+        .expect("the test's move landed, no newer one replacing it")
     }
 }

@@ -39,9 +39,9 @@ use crate::run::delivery::RunSetupRefusal;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PickedSkill {
     /// The skill's name.
-    pub(crate) name: NonEmptyText,
+    pub name: NonEmptyText,
     /// The file the provider loads it from.
-    pub(crate) path: NonEmptyText,
+    pub path: NonEmptyText,
 }
 
 /// Payload of a driver's steer: the queued message's content, its attachments, the skills the

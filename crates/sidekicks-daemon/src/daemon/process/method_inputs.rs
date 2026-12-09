@@ -33,7 +33,6 @@ use sidekicks_platforms::{
 };
 use sidekicks_policy::authorizer::Authorizer;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
-use sidekicks_provider::driver::descriptor_of;
 use sidekicks_provider::port::run_pause::ContinuedMessages;
 use sidekicks_provider::port::session_wake::SessionWaker;
 use sidekicks_queue::memory_gate::{
@@ -337,6 +336,7 @@ pub(crate) async fn register_method_inputs(
         mcp_status: Arc::clone(&mcp.status),
         mcp_attribution: Arc::clone(&mcp.attribution),
         mcp_tool_servers: Arc::clone(&mcp.session_tool_servers),
+        find_descriptor: Arc::clone(&providers.find_descriptor),
     })?;
     let mcp_inventory = mcp.build_governance(&McpGovernanceStart {
         providers: &registry,
@@ -371,7 +371,7 @@ pub(crate) async fn register_method_inputs(
         launcher: Arc::new(BannerLauncher::new(Arc::new(spawner.clone()))),
         machine_device_id: machine_device_id.clone(),
         scheduler: Arc::clone(&scheduler),
-        find_descriptor: descriptor_of,
+        find_descriptor: Arc::clone(&providers.find_descriptor),
     }));
     let web_address_sender = Arc::new(WebAddressSender::new(WebAddressSenderDependencies {
         writer: Arc::clone(&writer),
@@ -491,6 +491,7 @@ pub(crate) async fn register_method_inputs(
         appender: Arc::clone(&session.appender),
         read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
         request_held: Arc::clone(&providers.ports.request_held),
+        find_descriptor: Arc::clone(&providers.find_descriptor),
         daemon_started_at: WireInstant::from_timestamp(started_at)
             .expect("the clock reads after year 0000"),
     })
@@ -665,6 +666,7 @@ pub(crate) async fn register_method_inputs(
         payloads: &artifacts.payloads,
         data_folder,
         providers: &registry,
+        find_descriptor: &providers.find_descriptor,
         accounts: &accounts.methods,
         secret_items: Arc::clone(&secret_items),
         stop_work,

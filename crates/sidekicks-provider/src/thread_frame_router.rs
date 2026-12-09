@@ -43,7 +43,7 @@ use crate::driver::diagnostics::{
 /// `InteractiveRequest` are carved out ahead of suppression, while a child's `Lifecycle` and
 /// `Content` are kept out of the session transcript.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ThreadScopedFrameCapability {
+pub enum ThreadScopedFrameCapability {
     /// A usage reading.
     Usage,
     /// An approval, permission or input request.
@@ -57,7 +57,7 @@ pub(crate) enum ThreadScopedFrameCapability {
 /// One frame's family as the driver classified it; the router decides. `Unknown` is a real arm,
 /// because an unlisted family is never presumed connection-scoped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ThreadFrameFamilyClass {
+pub enum ThreadFrameFamilyClass {
     /// A connection- or account-scoped family, which carries no thread identity.
     Connection,
     /// A thread-scoped family.
@@ -71,7 +71,7 @@ pub(crate) enum ThreadFrameFamilyClass {
 
 /// One inbound frame as the router sees it; each driver's frame type states how it reads these
 /// from its own wire.
-pub(crate) trait RoutableProviderFrame {
+pub trait RoutableProviderFrame {
     /// The frame's wire kind, verbatim and untrusted; carried as data only.
     fn raw_wire_type(&self) -> &str;
 
@@ -84,7 +84,7 @@ pub(crate) trait RoutableProviderFrame {
 
 /// How a registered child's usage attributes: to its subagent, or to the parent run.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ChildSpendAttribution {
+pub enum ChildSpendAttribution {
     /// To the subagent the provider named.
     Subagent {
         /// The provider-attributed subagent identity.
@@ -96,26 +96,22 @@ pub(crate) enum ChildSpendAttribution {
 
 /// A child-thread announcement carrying the parent the provider declared, as the driver read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "each member is an id, named for what it identifies"
-)]
-pub(crate) struct ChildThreadAnnouncement {
+pub struct ChildThreadAnnouncement {
     /// The child's thread identity.
-    pub(crate) child_thread_id: String,
+    pub child_thread_id: String,
     /// The parent the provider itself declared, or `None` when it named none.
-    pub(crate) declared_parent_thread_id: Option<String>,
+    pub declared_parent_thread_id: Option<String>,
     /// The provider-attributed subagent identity, or `None` for an internal child such as a
     /// compaction thread, whose spend attributes to the parent run.
-    pub(crate) subagent_id: Option<String>,
+    pub subagent_id: Option<String>,
     /// The tool call the parent waits on until the child ends, whose result then ends it; `None`
     /// for a child that runs on past its call, or one no call started.
-    pub(crate) waiting_call_id: Option<String>,
+    pub waiting_call_id: Option<String>,
 }
 
 /// The result of admitting one child announcement.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ChildRegistrationResult<Frame> {
+pub enum ChildRegistrationResult<Frame> {
     /// The child is registered.
     Registered {
         /// The child's thread identity.
@@ -132,7 +128,7 @@ pub(crate) enum ChildRegistrationResult<Frame> {
 
 /// Which `subagent` lifecycle event a driver states for a child.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SubagentLifecycleEventType {
+pub enum SubagentLifecycleEventType {
     /// `agent.subagent.started`, when the child registers.
     Started,
     /// `agent.subagent.completed`, when the child completes.
@@ -143,18 +139,18 @@ pub(crate) enum SubagentLifecycleEventType {
 /// registers or completes; the emission pipeline mints its event. These two are the child's only
 /// transcript presence, since its own frames are kept out of the transcript.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SubagentLifecycleEmission {
+pub struct SubagentLifecycleEmission {
     /// Which event.
-    pub(crate) event_type: SubagentLifecycleEventType,
+    pub event_type: SubagentLifecycleEventType,
     /// The provider-attributed subagent identity, verbatim off the wire.
-    pub(crate) subagent_id: String,
+    pub subagent_id: String,
     /// The tool call the provider opened the subagent under, verbatim, where it names one.
-    pub(crate) parent_tool_call_id: Option<String>,
+    pub parent_tool_call_id: Option<String>,
 }
 
 /// The one routing decision for a frame, which the terminal-emission gate consumes unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ThreadFrameRoute {
+pub enum ThreadFrameRoute {
     /// The session's own thread: project into the session transcript.
     Project,
     /// A known connection- or account-scoped family: route without identity.
@@ -190,13 +186,13 @@ struct WaitingChild {
 
 /// The caps and timeout that bound the router's two held states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ThreadFrameRouterConfig {
+pub struct ThreadFrameRouterConfig {
     /// How many quarantined frames are kept before the oldest is shed.
-    pub(crate) max_quarantined_frames: usize,
+    pub max_quarantined_frames: usize,
     /// How many frames may wait for a registration before the oldest is shed.
-    pub(crate) max_pending_hold_frames: usize,
+    pub max_pending_hold_frames: usize,
     /// How long a frame waits for its thread's registration.
-    pub(crate) pending_registration_timeout: Duration,
+    pub pending_registration_timeout: Duration,
 }
 
 /// A frame held for its thread's registration, with when it arrived.
@@ -212,7 +208,7 @@ struct QuarantinedFrame {
 }
 
 /// Holds the thread registry for one session and makes the routing decision for each frame.
-pub(crate) struct ThreadFrameRouter<Frame> {
+pub struct ThreadFrameRouter<Frame> {
     /// The provider its diagnostics name.
     provider: ProviderId,
     /// The bounds on the held states.
@@ -235,7 +231,7 @@ pub(crate) struct ThreadFrameRouter<Frame> {
 
 impl<Frame: RoutableProviderFrame + Clone> ThreadFrameRouter<Frame> {
     /// An empty router for one session of `provider`, its held states bounded by `config`.
-    pub(crate) fn new(provider: ProviderId, config: ThreadFrameRouterConfig) -> Self {
+    pub fn new(provider: ProviderId, config: ThreadFrameRouterConfig) -> Self {
         Self {
             provider,
             config,
@@ -252,7 +248,7 @@ impl<Frame: RoutableProviderFrame + Clone> ThreadFrameRouter<Frame> {
     /// Registers the session's own thread at establishment and returns the frames held pending
     /// it, in arrival order. Session traffic can arrive before its identity is known, so the
     /// caller routes the returned frames again; dropping them loses session traffic for good.
-    pub(crate) fn register_session_thread(&mut self, thread_id: String) -> Vec<Frame> {
+    pub fn register_session_thread(&mut self, thread_id: String) -> Vec<Frame> {
         let released_frames = self.take_pending_holds_for(&thread_id);
         self.session_thread_id = Some(thread_id);
         released_frames
@@ -260,19 +256,19 @@ impl<Frame: RoutableProviderFrame + Clone> ThreadFrameRouter<Frame> {
 
     /// Admits a thread the session moved off while a command of it still runs, so that command's
     /// frames project as the session's own until [`Self::release_held_thread`].
-    pub(crate) fn admit_held_thread(&mut self, thread_id: String) {
+    pub fn admit_held_thread(&mut self, thread_id: String) {
         self.held_thread_ids.insert(thread_id);
     }
 
     /// Stops admitting a held thread once the session let it go.
-    pub(crate) fn release_held_thread(&mut self, thread_id: &str) {
+    pub fn release_held_thread(&mut self, thread_id: &str) {
         self.held_thread_ids.remove(thread_id);
     }
 
     /// Admits a child announcement whose declared parent is the session's own thread or a
     /// registered child, returning the frames held pending the child in arrival order for the
     /// caller to route again. Any other announcement is refused with a diagnostic.
-    pub(crate) fn register_child_thread(
+    pub fn register_child_thread(
         &mut self,
         announcement: ChildThreadAnnouncement,
     ) -> ChildRegistrationResult<Frame> {
@@ -329,15 +325,12 @@ impl<Frame: RoutableProviderFrame + Clone> ThreadFrameRouter<Frame> {
     }
 
     /// The registered attribution for one child thread, if it is registered.
-    pub(crate) fn child_attribution_for(
-        &self,
-        child_thread_id: &str,
-    ) -> Option<&ChildSpendAttribution> {
+    pub fn child_attribution_for(&self, child_thread_id: &str) -> Option<&ChildSpendAttribution> {
         self.child_attributions_by_thread_id.get(child_thread_id)
     }
 
     /// How many registered children the provider named a subagent for: the helpers running now.
-    pub(crate) fn running_subagent_count(&self) -> usize {
+    pub fn running_subagent_count(&self) -> usize {
         self.child_attributions_by_thread_id
             .values()
             .filter(|attribution| matches!(attribution, ChildSpendAttribution::Subagent { .. }))
@@ -345,14 +338,14 @@ impl<Frame: RoutableProviderFrame + Clone> ThreadFrameRouter<Frame> {
     }
 
     /// The registered child whose parent waits on `call_id`, which that call's result ends.
-    pub(crate) fn child_waiting_on_call(&self, call_id: &str) -> Option<&str> {
+    pub fn child_waiting_on_call(&self, call_id: &str) -> Option<&str> {
         self.waiting_children_by_call
             .get(call_id)
             .map(|waiting| waiting.child_thread_id.as_str())
     }
 
     /// The tool calls `parent_thread_id` waits on, each until the child it started ends.
-    pub(crate) fn calls_awaited_by(&self, parent_thread_id: &str) -> Vec<String> {
+    pub fn calls_awaited_by(&self, parent_thread_id: &str) -> Vec<String> {
         self.waiting_children_by_call
             .iter()
             .filter(|(_, waiting)| waiting.parent_thread_id == parent_thread_id)
@@ -361,7 +354,7 @@ impl<Frame: RoutableProviderFrame + Clone> ThreadFrameRouter<Frame> {
     }
 
     /// The tool call whose parent waits on the child `child_thread_id`, while it waits.
-    pub(crate) fn call_awaiting_child(&self, child_thread_id: &str) -> Option<&str> {
+    pub fn call_awaiting_child(&self, child_thread_id: &str) -> Option<&str> {
         self.waiting_children_by_call
             .iter()
             .find(|(_, waiting)| waiting.child_thread_id == child_thread_id)
@@ -369,7 +362,7 @@ impl<Frame: RoutableProviderFrame + Clone> ThreadFrameRouter<Frame> {
     }
 
     /// Stops reading a call's result as a child's end once its parent no longer waits on it.
-    pub(crate) fn stop_waiting_on_child(&mut self, child_thread_id: &str) {
+    pub fn stop_waiting_on_child(&mut self, child_thread_id: &str) {
         self.waiting_children_by_call
             .retain(|_, waiting| waiting.child_thread_id != child_thread_id);
     }
@@ -378,7 +371,7 @@ impl<Frame: RoutableProviderFrame + Clone> ThreadFrameRouter<Frame> {
     /// a long session starts, and sheds with a diagnostic each frame still held pending it.
     /// Completion is terminal for the identity: a later frame naming it waits again and ends in
     /// the timeout shed. Answers whether the child was registered.
-    pub(crate) fn complete_child_thread(&mut self, child_thread_id: &str) -> bool {
+    pub fn complete_child_thread(&mut self, child_thread_id: &str) -> bool {
         let was_registered = self
             .child_attributions_by_thread_id
             .remove(child_thread_id)
@@ -401,7 +394,7 @@ impl<Frame: RoutableProviderFrame + Clone> ThreadFrameRouter<Frame> {
 
     /// Routes one inbound frame arriving at `now`; the one decision both normalizers consult
     /// before projecting. A held frame is kept as a copy, so the caller keeps its own.
-    pub(crate) fn route_frame(&mut self, frame: &Frame, now: Instant) -> ThreadFrameRoute {
+    pub fn route_frame(&mut self, frame: &Frame, now: Instant) -> ThreadFrameRoute {
         self.expire_pending_holds(now);
 
         let capability = match frame.family_class() {

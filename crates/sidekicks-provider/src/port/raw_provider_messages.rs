@@ -23,7 +23,7 @@ pub trait RawProviderMessages: Send + Sync {
 /// Records `message`, the bytes of one message the provider `provider` names sent, as its text,
 /// once `raw_messages` is registered and recording, resolving once it is written; otherwise its
 /// text is never built and nothing is written.
-pub(crate) async fn record_raw_provider_message(
+pub async fn record_raw_provider_message(
     raw_messages: &PortRegistration<Arc<dyn RawProviderMessages>>,
     provider: impl FnOnce() -> ProviderId,
     message: &[u8],

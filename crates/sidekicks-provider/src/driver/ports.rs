@@ -318,9 +318,9 @@ pub struct DriverPorts {
     /// The places the daemon runs sessions in, which each session's inbox address is composed for.
     pub session_places: Arc<PortRegistration<Arc<[SessionPlace]>>>,
     /// The daemon's tool servers, reached in process.
-    pub(crate) in_process_tool_servers: Arc<PortRegistration<Arc<dyn InProcessToolServers>>>,
+    pub in_process_tool_servers: Arc<PortRegistration<Arc<dyn InProcessToolServers>>>,
     /// The daemon's tool servers, reached at an address.
-    pub(crate) tool_server_route: Arc<PortRegistration<Arc<dyn ToolServerRoute>>>,
+    pub tool_server_route: Arc<PortRegistration<Arc<dyn ToolServerRoute>>>,
     /// The one callback-tool dispatcher, which each spawn's callback tools are bound through.
     pub callback_tool_host: Arc<PortRegistration<Arc<CallbackToolHost>>>,
     /// The daemon's follow of a level or mode a provider reported running.
@@ -429,7 +429,7 @@ impl DriverPorts {
 
 /// The folder `session_id`'s runs work in, read through the registered spawn contexts. Fails as
 /// [`DriverError::Internal`] while the port is unregistered and as the resolution fails.
-pub(crate) async fn resolve_run_folder(
+pub async fn resolve_run_folder(
     spawn_contexts: &PortRegistration<Arc<dyn SessionSpawnContextResolver>>,
     session_id: SessionId,
 ) -> Result<PathBuf, DriverError> {

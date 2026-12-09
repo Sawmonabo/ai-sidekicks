@@ -2,15 +2,14 @@
 //! from its own settling frame.
 
 /// A settling frame the driver's classifier does not recognize.
-pub(crate) const UNRECOGNIZED_TURN_EVIDENCE: TurnEvidenceClassification =
-    TurnEvidenceClassification {
-        recognized: false,
-        observations: Vec::new(),
-    };
+pub const UNRECOGNIZED_TURN_EVIDENCE: TurnEvidenceClassification = TurnEvidenceClassification {
+    recognized: false,
+    observations: Vec::new(),
+};
 
 /// The closed set of typed evidence that a model turn happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TurnEvidenceClass {
+pub enum TurnEvidenceClass {
     /// The model wrote output.
     ModelOutput,
     /// The provider accounted the turn's usage.
@@ -22,18 +21,16 @@ pub(crate) enum TurnEvidenceClass {
 /// One driver's reading of a settling frame. `recognized: false` means the frame was not one the
 /// classifier knows, which is not the same as a turn with no evidence.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TurnEvidenceClassification {
+pub struct TurnEvidenceClassification {
     /// Whether the classifier knows the frame.
     pub(crate) recognized: bool,
     /// The evidence the frame carries, each class once, in the order first seen.
-    pub(crate) observations: Vec<TurnEvidenceClass>,
+    pub observations: Vec<TurnEvidenceClass>,
 }
 
 /// A recognized settling frame carrying `observations`, each class kept once in the order first
 /// seen.
-pub(crate) fn observed_turn_evidence(
-    observations: &[TurnEvidenceClass],
-) -> TurnEvidenceClassification {
+pub fn observed_turn_evidence(observations: &[TurnEvidenceClass]) -> TurnEvidenceClassification {
     let mut distinct = Vec::with_capacity(observations.len());
     for &observation in observations {
         if !distinct.contains(&observation) {

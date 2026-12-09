@@ -3,16 +3,16 @@
 
 /// The added and removed lines of a unified diff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct UnifiedDiffCounts {
+pub struct UnifiedDiffCounts {
     /// Lines added inside the hunks.
-    pub(crate) additions: u64,
+    pub additions: u64,
     /// Lines removed inside the hunks.
-    pub(crate) deletions: u64,
+    pub deletions: u64,
 }
 
 /// Counts the added and removed lines inside a unified diff's hunks only, so a removed line whose
 /// own text starts with `--` reads `---` and is still a removal.
-pub(crate) fn count_unified_diff(diff: &str) -> UnifiedDiffCounts {
+pub fn count_unified_diff(diff: &str) -> UnifiedDiffCounts {
     let mut counts = UnifiedDiffCounts {
         additions: 0,
         deletions: 0,
@@ -33,7 +33,7 @@ pub(crate) fn count_unified_diff(diff: &str) -> UnifiedDiffCounts {
 /// A whole file's text as patch lines, each with `mark` (`+` for a file added, `-` for one
 /// removed), and how many there are. A file that ends in a newline has no line after it, and an
 /// empty file has none at all.
-pub(crate) fn mark_every_line(text: &str, mark: char) -> (String, u64) {
+pub fn mark_every_line(text: &str, mark: char) -> (String, u64) {
     let mut patch = String::with_capacity(text.len());
     let mut count: u64 = 0;
     for line in text.split_terminator('\n') {

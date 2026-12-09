@@ -21,8 +21,8 @@ use sidekicks_contracts::daemon::data::DataEraseAccountListing;
 use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_provider::account::credential_home::{ACCOUNT_SIGN_OUT_BOUND, sign_out_homes};
+use sidekicks_provider::driver::HelperModeServices;
 use sidekicks_provider::driver::contract::account::HelperModeAccountLegs;
-use sidekicks_provider::driver::{HelperModeServices, PROVIDER_REGISTRATIONS, descriptor_of};
 use sidekicks_shell::orphan::guard::sweep_left_orphans;
 use sidekicks_shell::orphan::sweep::OrphanSweepResult;
 use sidekicks_std::error_description::describe_error;
@@ -41,6 +41,7 @@ use crate::data_acts::mode_outcome::{
 use crate::data_acts::provider_accounts::{
     ModeAccountsError, helper_mode_services, read_homes_to_erase,
 };
+use crate::provider_table::{PROVIDER_REGISTRATIONS, descriptor_of, table_descriptor_lookup};
 
 /// Runs the `data erase` mode. Writes its outcome on standard output and exits 0 once every account
 /// signed out and everything is erased; exits 1 with `daemon.dataFolder.held` while the data folder
@@ -205,6 +206,7 @@ async fn sign_out_account_homes(
             )
         })
         .collect();
+    let find_descriptor = table_descriptor_lookup();
     let mut failures = Vec::new();
     let mut accounts = Vec::new();
     for home in homes {
@@ -213,7 +215,7 @@ async fn sign_out_account_homes(
             home.home.account_id.clone(),
             home.listing,
         );
-        match home.sign_out(descriptor_of) {
+        match home.sign_out(&find_descriptor) {
             Ok(account) => accounts.push(account),
             Err(unnamed) => failures.push(left_signed_in(
                 provider_name(&provider),
@@ -241,7 +243,7 @@ async fn sign_out_account_homes(
 // The name a person reads for the provider `provider` names, the id itself where no driver
 // answers to it.
 fn provider_name(provider: &str) -> &str {
-    descriptor_of(provider).map_or(provider, |descriptor| descriptor.name())
+    descriptor_of(provider).map_or(provider, |descriptor| descriptor.name)
 }
 
 // The line naming `provider`'s account `account_id`, which stood on the list as `listing`, as left
@@ -296,7 +298,7 @@ mod tests {
     use sidekicks_platforms::{CredentialStore, Spawner, UnendedProcess};
     use sidekicks_provider::account::credential_home::marks::{mark_minted, mark_removed};
     use sidekicks_provider::command_search::ProviderCommandSearch;
-    use sidekicks_provider::driver::{HelperModeServices, PROVIDERS};
+    use sidekicks_provider::driver::HelperModeServices;
     use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
     use sidekicks_shell::orphan::sweep::OrphanSweepResult;
     use sidekicks_std::file::atomic_write::write_file_atomically;
@@ -310,6 +312,7 @@ mod tests {
     use super::{describe_sweep_failures, erase_held_data_folder};
     use crate::daemon::schema::schema_parts;
     use crate::data_acts::mode_outcome::hold_data_folder;
+    use crate::provider_table::PROVIDERS;
 
     // With two Claude Code accounts registered, a third removed from the list with its home kept
     // and a fourth minted by a sign-in that did not finish, the erase runs `claude auth logout`,

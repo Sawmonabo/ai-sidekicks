@@ -81,7 +81,7 @@ impl AccountHome {
     /// [`AccountHomesReadError::UnnamedHome`] when the row's provider is no provider id.
     pub fn folders(
         &self,
-        find_descriptor: ProviderDescriptorLookup,
+        find_descriptor: &ProviderDescriptorLookup,
     ) -> Result<ProviderAccountFolders, AccountHomesReadError> {
         let provider = ProviderId::new(self.provider.clone()).ok_or_else(|| self.unnamed())?;
         Ok(self.folders_of(find_descriptor(provider.as_str())))
@@ -148,7 +148,7 @@ impl HomeToErase {
     /// [`AccountHomesReadError::UnnamedHome`] when the row's account id or provider is no valid id.
     pub fn sign_out(
         self,
-        find_descriptor: ProviderDescriptorLookup,
+        find_descriptor: &ProviderDescriptorLookup,
     ) -> Result<HomeSignOut, AccountHomesReadError> {
         let home = &self.home;
         let (Some(account_id), Some(provider)) = (

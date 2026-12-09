@@ -17,11 +17,11 @@ use tokio::time::Instant;
 /// How many export intervals pass after a turn's settle before every export of that turn has
 /// arrived: a request turn's check waits that long, and so does a response the stream may yet
 /// state.
-pub(crate) const INTERVALS_WAITED: u32 = 2;
+pub const INTERVALS_WAITED: u32 = 2;
 
 /// What a process's exports read as, once one arrived or a request turn waited for one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExportStatus {
+pub enum ExportStatus {
     /// An export arrived, and no request turn since has gone without one.
     Arriving,
     /// A turn that made a request saw no export from its start to two intervals after its settle.
@@ -31,12 +31,12 @@ pub(crate) enum ExportStatus {
 /// What one process's export status publishes: whether its exports arrive, and the files its
 /// driver reads in their place but cannot, which the export status line names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PublishedExportStatus {
+pub struct PublishedExportStatus {
     /// `None` until an export arrives or a request turn's check finds none.
-    pub(crate) status: Option<ExportStatus>,
+    pub status: Option<ExportStatus>,
     /// How many times the status turned stopped, so a stop an export ended before a reader looked
     /// is still seen.
-    pub(crate) stops: u64,
+    pub stops: u64,
     /// The files read in the exports' place that cannot be read, by path.
     pub(crate) unreadable_files: Vec<PathBuf>,
 }
@@ -44,7 +44,7 @@ pub(crate) struct PublishedExportStatus {
 /// One provider process's export status, fed by its driver's telemetry: an export arriving, and a
 /// turn settling. Holds at most one scheduled check, canceled by an export or by the drop, and at
 /// most one wake, canceled by the next one armed or by the drop.
-pub(crate) struct ExportStatusTracker {
+pub struct ExportStatusTracker {
     scheduler: Arc<Scheduler>,
     export_interval: Duration,
     state: Arc<Mutex<TrackerState>>,
@@ -70,7 +70,7 @@ struct PendingCheck {
 impl ExportStatusTracker {
     /// A tracker for a process exporting every `export_interval`, its checks run on `scheduler`;
     /// its status reads `None` until an export arrives or a check finds none.
-    pub(crate) fn new(scheduler: Arc<Scheduler>, export_interval: Duration) -> Self {
+    pub fn new(scheduler: Arc<Scheduler>, export_interval: Duration) -> Self {
         let (sender, status) = watch::channel(PublishedExportStatus::default());
         Self {
             scheduler,
@@ -89,7 +89,7 @@ impl ExportStatusTracker {
     /// An export from the process arrived: `read` runs with the count of stops so far, under the
     /// tracker's lock, so no stop comes between it and the turn; then the armed check is canceled
     /// and the status reads `Arriving`.
-    pub(crate) fn export_arrived(&self, read: impl FnOnce(u64)) {
+    pub fn export_arrived(&self, read: impl FnOnce(u64)) {
         let mut state = lock(&self.state);
         let stops = state.status.borrow().stops;
         read(stops);
@@ -108,7 +108,7 @@ impl ExportStatusTracker {
     /// since its start arms a check two intervals out, unless one is already armed, whose earlier
     /// deadline decides first; a turn with no request changes nothing. Fails only once the
     /// scheduler has stopped.
-    pub(crate) fn turn_settled(
+    pub fn turn_settled(
         &self,
         made_request: bool,
         started_at: Instant,
@@ -159,10 +159,7 @@ impl ExportStatusTracker {
     /// Arms one wake two export intervals out, which runs `wake` and leaves the status as it is;
     /// a wake still armed is canceled, so the process holds one. Fails only once the scheduler has
     /// stopped.
-    pub(crate) fn arm_wake(
-        &self,
-        wake: impl FnOnce() + Send + 'static,
-    ) -> Result<(), ScheduleError> {
+    pub fn arm_wake(&self, wake: impl FnOnce() + Send + 'static) -> Result<(), ScheduleError> {
         let mut wake = Some(wake);
         let job = self.scheduler.schedule(
             "telemetry export wake",
@@ -182,12 +179,12 @@ impl ExportStatusTracker {
     }
 
     /// The process's published export status.
-    pub(crate) fn status(&self) -> watch::Receiver<PublishedExportStatus> {
+    pub fn status(&self) -> watch::Receiver<PublishedExportStatus> {
         self.status.clone()
     }
 
     /// Publishes `files`, by path, as the files read in the exports' place that cannot be read.
-    pub(crate) fn publish_unreadable_files(&self, files: Vec<PathBuf>) {
+    pub fn publish_unreadable_files(&self, files: Vec<PathBuf>) {
         lock(&self.state).status.send_if_modified(|published| {
             let is_changed = published.unreadable_files != files;
             if is_changed {

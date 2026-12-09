@@ -142,7 +142,12 @@ mod tests {
         Dispatch as _, DispatchError, MethodRegistry, MethodRegistryBuilder, Reply,
     };
     use sidekicks_platforms::PathRules;
-    use sidekicks_provider::driver::test_registry::session_inbox_addresser;
+    use sidekicks_provider::background_work::BackgroundWorkForms;
+    use sidekicks_provider::driver::DriverServices;
+    use sidekicks_provider::driver::registry::ProviderRegistry;
+    use sidekicks_provider::driver::test_registry::test_driver_services;
+    use sidekicks_provider::port::session_inbox_address::SessionInboxAddresser;
+    use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
     use sidekicks_session::addresses::SessionInboxAddresses;
     use sidekicks_session::draft_store::{
         SESSION_DRAFT_STORE_STATEMENT_CAPACITY, SessionDraftStore,
@@ -157,6 +162,7 @@ mod tests {
     use super::register_session_read;
     use crate::daemon::schema::schema_parts;
     use crate::ipc::handlers::session::draft::register_session_draft;
+    use crate::provider_table::{PROVIDER_REGISTRATIONS, PROVIDERS};
 
     /// A session with no files staged.
     struct NoStagedAttachments;
@@ -291,6 +297,22 @@ mod tests {
         )
         .expect("session.read registers");
         (builder.freeze(), session_id)
+    }
+
+    /// The session inbox addresser of the first provider in the table whose sessions answer an
+    /// inbox, its driver built on the test driver services with the table's reserved names and
+    /// background work, which registers no session place, so each POSIX inbox sits in that
+    /// provider's default folder. Called on a tokio runtime, which the spawner thread starts on.
+    fn session_inbox_addresser() -> Arc<dyn SessionInboxAddresser> {
+        let services = DriverServices {
+            reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(PROVIDERS)),
+            background_work: Arc::new(BackgroundWorkForms::of_providers(PROVIDERS)),
+            ..test_driver_services()
+        };
+        ProviderRegistry::register_from(PROVIDER_REGISTRATIONS, &services)
+            .drivers()
+            .find_map(|(_, driver)| driver.session_inbox_addresser())
+            .expect("a provider in the table answers a session inbox")
     }
 
     /// Saves `draft` over `expected_revision` and answers the reply.

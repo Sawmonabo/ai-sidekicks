@@ -16,13 +16,13 @@ use sidekicks_platforms::{
     BaseEnvironmentSource, PathRules, SessionCommand, Spawner, base_environment_source,
     name_as_login_shell, quote_powershell_literal, start_session_child, windows_drive_mounts,
 };
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::spawn_environment::remove_environment_names;
 use sidekicks_std::random_hex::random_hex;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon::login_shell_environment::printing::{CaptureMarkers, ENVIRONMENT_MODE};
+use crate::provider_table::PROVIDERS;
 
 pub(crate) mod printing;
 
@@ -497,7 +497,6 @@ mod tests {
         BaseEnvironmentSource, Spawner, base_environment_source, create_new_file,
         pin_running_process,
     };
-    use sidekicks_provider::driver::PROVIDERS;
     use tokio::io::AsyncReadExt as _;
     use tokio_util::sync::CancellationToken;
 
@@ -505,6 +504,7 @@ mod tests {
         CaptureMarkers, CaptureOutcome, DefaultEnvironment, MAX_CAPTURE_BYTES, capture_launch,
         capture_login_shell_environment, leave_out_host_session_names, read_capture, run_capture,
     };
+    use crate::provider_table::PROVIDERS;
 
     fn markers() -> CaptureMarkers {
         CaptureMarkers::new("0123")

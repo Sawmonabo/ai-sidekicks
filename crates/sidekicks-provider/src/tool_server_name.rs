@@ -41,7 +41,7 @@ impl McpServerNameRule {
     /// A rule taking the characters `is_allowed_character` accepts, which `allowed_characters`
     /// names in words, refusing each of `reserved_whole` matched whole and each name whose
     /// `matched_part` is one of `reserved_parts` or a daemon tool server's name.
-    pub(crate) const fn new(
+    pub const fn new(
         is_allowed_character: fn(char) -> bool,
         allowed_characters: &'static str,
         matched_part: fn(&str) -> Option<&str>,

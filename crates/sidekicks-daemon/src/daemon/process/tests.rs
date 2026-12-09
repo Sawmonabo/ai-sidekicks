@@ -33,7 +33,6 @@ use sidekicks_platforms::{
     process_identity, replace_file_atomically,
 };
 use sidekicks_provider::account::credential_home::HomesSignOut;
-use sidekicks_provider::driver::PROVIDER_REGISTRATIONS;
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::driver::registry::ProviderRegistry;
@@ -71,6 +70,7 @@ use crate::daemon::release_version::this_build_release_version;
 use crate::daemon::service_log::open_service_log;
 use crate::daemon::service_status::record_start_failure;
 use crate::data_acts::erase::{DataErase, DataEraseDeps};
+use crate::provider_table::PROVIDER_REGISTRATIONS;
 
 mod crash_monitor;
 mod diagnostic_recorders;

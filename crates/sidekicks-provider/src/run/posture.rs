@@ -40,7 +40,7 @@ const GATE_ROUNDS: usize = 3;
 
 /// Whether a denied path is a folder, covering everything under it, or one file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CredentialDenyPathKind {
+pub enum CredentialDenyPathKind {
     /// A folder and everything under it.
     Folder,
     /// One file.
@@ -49,24 +49,24 @@ pub(crate) enum CredentialDenyPathKind {
 
 /// One path the curated list denies, absolute.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CredentialDenyPath {
+pub struct CredentialDenyPath {
     /// The path: canonical where it exists, its expanded absolute form where it is missing.
-    pub(crate) path: PathBuf,
+    pub path: PathBuf,
     /// Whether it is a folder or a file.
-    pub(crate) kind: CredentialDenyPathKind,
+    pub kind: CredentialDenyPathKind,
 }
 
 /// The curated list as it resolves on this machine. Each driver hands `deny_paths` to its provider
 /// in the provider's own form; the spawn-environment builder strips `deny_env_vars` itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ResolvedCredentialPolicy {
+pub struct ResolvedCredentialPolicy {
     /// The list's reference, the curated one.
-    pub(crate) credential_policy_ref: CredentialPolicyRef,
+    pub credential_policy_ref: CredentialPolicyRef,
     /// Canonical absolute paths, symlinks resolved where the path exists; a path missing on this
     /// machine keeps its expanded absolute form.
-    pub(crate) deny_paths: Vec<CredentialDenyPath>,
+    pub deny_paths: Vec<CredentialDenyPath>,
     /// The variables removed from every provider process's environment.
-    pub(crate) deny_env_vars: &'static [&'static str],
+    pub deny_env_vars: &'static [&'static str],
 }
 
 /// Checks and resolves every run's posture as a run setup gate, keeps the resolved posture for the
@@ -140,7 +140,7 @@ pub enum ExecutionPostureRejection {
 
 /// Why the curated credential list could not be resolved.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CredentialPolicyResolveError {
+pub enum CredentialPolicyResolveError {
     /// The reference names a list other than the curated one.
     #[error(transparent)]
     Rejected(#[from] ExecutionPostureRejection),
@@ -302,7 +302,7 @@ impl ExecutionPostureService {
     /// [`CredentialPolicyResolveError::Rejected`] for any other reference, and with
     /// [`CredentialPolicyResolveError::DenyPath`] for a path read that fails for any reason but the
     /// path being absent.
-    pub(crate) async fn resolve_credential_policy(
+    pub async fn resolve_credential_policy(
         &self,
         credential_policy_ref: &str,
     ) -> Result<ResolvedCredentialPolicy, CredentialPolicyResolveError> {

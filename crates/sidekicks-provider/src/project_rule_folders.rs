@@ -15,7 +15,7 @@ use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 
 /// The edit locks of every rule file a project rule write reaches, held together for the whole
 /// write and any take-back, each file named as its caller names it.
-pub(crate) struct RuleFileHolds {
+pub struct RuleFileHolds {
     // Each file's hold by its name; names of one file share its hold.
     holds: HashMap<PathBuf, Arc<KeyHold<'static, PathBuf>>>,
 }
@@ -23,7 +23,7 @@ pub(crate) struct RuleFileHolds {
 impl RuleFileHolds {
     /// Holds `lock`'s key of each of `files`, a name and the key the lock compares, every key
     /// taken in one order as [`KeyedLock::acquire_all`] takes them.
-    pub(crate) async fn acquire(
+    pub async fn acquire(
         lock: &'static KeyedLock<PathBuf>,
         files: Vec<(PathBuf, PathBuf)>,
     ) -> Self {
@@ -44,7 +44,7 @@ impl RuleFileHolds {
     }
 
     /// The hold on the file named `name`, one of the files held.
-    pub(crate) fn hold(&self, name: &Path) -> Arc<KeyHold<'static, PathBuf>> {
+    pub fn hold(&self, name: &Path) -> Arc<KeyHold<'static, PathBuf>> {
         Arc::clone(
             self.holds
                 .get(name)
@@ -58,7 +58,7 @@ impl RuleFileHolds {
 /// folder already written, `written_already` among them (those the rule reached another way), the
 /// last written first so a file written twice ends as it began, trying each even after one removal
 /// fails; the error keeps the write's failure and each removal's.
-pub(crate) async fn write_into_project_folders<Written, Write, Remove, WriteError, RemoveError>(
+pub async fn write_into_project_folders<Written, Write, Remove, WriteError, RemoveError>(
     project_folders: &[PathBuf],
     rule: &ProviderAskRule,
     write: Write,

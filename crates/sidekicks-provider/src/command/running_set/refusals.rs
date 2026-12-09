@@ -17,7 +17,7 @@ pub(super) fn not_in_foreground(command_id: &CommandId) -> DomainError {
 
 /// The refusal of input to a command that takes none and has no prompt open,
 /// `agent.command.takesNoInput`.
-pub(crate) fn takes_no_input(command_id: &CommandId) -> DomainError {
+pub fn takes_no_input(command_id: &CommandId) -> DomainError {
     DomainError::new(
         "This command takes no input and has no prompt open.",
         RefusalCode::AgentCommandTakesNoInput,

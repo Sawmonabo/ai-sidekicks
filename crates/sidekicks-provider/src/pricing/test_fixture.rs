@@ -34,7 +34,7 @@ struct ScriptedAnswer {
 /// The list's stand-in server: it answers from its script and records each request's
 /// `If-None-Match`, whose count is the requests made.
 #[derive(Default)]
-pub(crate) struct ListServer {
+pub struct ListServer {
     answers: Mutex<VecDeque<ScriptedAnswer>>,
     if_none_match: Mutex<Vec<Option<String>>>,
 }
@@ -51,6 +51,7 @@ impl ListServer {
     }
 
     /// Each request's `If-None-Match`, in order.
+    #[cfg(test)]
     pub(crate) fn if_none_match(&self) -> Vec<Option<String>> {
         lock(&self.if_none_match).clone()
     }
@@ -95,7 +96,7 @@ pub(crate) async fn open_held(
 /// fetch task running until `stop`; answers the list and its server, which a test scripts further.
 /// `copy` must decode with rows for `m1` and `seed-only`, the models in use, or the list keeps its
 /// seed and the wait for the copy fails.
-pub(crate) async fn started_list(
+pub async fn started_list(
     folder: &Path,
     etag: &'static str,
     copy: &'static [u8],

@@ -105,7 +105,7 @@ pub trait InProcessToolServerOutbound: Send + Sync {
 /// notification or a response; a `-32601` error echoing the message's `id` (or `null` where it has
 /// none) for a server the spawn lacks, or for a message naming no server or carrying none; and a
 /// `-32603` error for a server that failed.
-pub(crate) fn compose_in_band_reply(
+pub fn compose_in_band_reply(
     message: Option<&RawValue>,
     handled: Result<Option<Box<RawValue>>, InProcessToolServerError>,
 ) -> Box<RawValue> {

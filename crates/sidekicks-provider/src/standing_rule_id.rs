@@ -11,7 +11,7 @@ use sidekicks_contracts::provider::settings::rules::{
 /// no two different sets of parts give the same bytes. The same text in two places, two files, two
 /// scopes or under two decisions names two rules, and a file read again gives the same ids; a rule
 /// of the provider's system layer holds under no scope.
-pub(crate) fn mint_standing_rule_id(
+pub fn mint_standing_rule_id(
     place: Option<&Place>,
     source_path: &FilesystemPath,
     scope: Option<&ProviderStandingRuleScope>,

@@ -39,39 +39,39 @@ pub enum SubagentPolicy {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubagentDefinition {
     /// The helper's name.
-    pub(crate) name: String,
+    pub name: String,
     /// The helper's own instructions.
-    pub(crate) prompt: String,
+    pub prompt: String,
     /// When the lead should hand work to it.
-    pub(crate) description: String,
+    pub description: String,
     /// Its model.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "sidekicks_contracts::wire::present"
     )]
-    pub(crate) model: Option<ProviderToken>,
+    pub model: Option<ProviderToken>,
     /// The tools it may use.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "sidekicks_contracts::wire::present"
     )]
-    pub(crate) tools: Option<Vec<String>>,
+    pub tools: Option<Vec<String>>,
     /// Its reasoning effort.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "sidekicks_contracts::wire::present"
     )]
-    pub(crate) effort: Option<ProviderToken>,
+    pub effort: Option<ProviderToken>,
     /// How many turns it may take.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "sidekicks_contracts::wire::present"
     )]
-    pub(crate) max_turns: Option<SafeInt<1>>,
+    pub max_turns: Option<SafeInt<1>>,
 }
 
 impl SubagentPolicy {

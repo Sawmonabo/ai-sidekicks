@@ -638,7 +638,7 @@ async fn fixture_switching_through(switch_legs: Option<Arc<dyn ProviderSwitchLeg
         Arc::clone(&reads),
         Arc::clone(&log.writer),
         data_folder.path().to_path_buf(),
-        stand_in_descriptor_of,
+        Arc::new(stand_in_descriptor_of),
     ));
     let mut driver = MockProviderDriver::new();
     driver.expect_list_modes().returning(|_params| {
@@ -671,7 +671,7 @@ async fn fixture_switching_through(switch_legs: Option<Arc<dyn ProviderSwitchLeg
             Arc::clone(&reads),
             Arc::new(NoTokens),
             accounts.observed_auth_modes(),
-            stand_in_descriptor_of,
+            Arc::new(stand_in_descriptor_of),
         )),
         switch_legs: HashMap::from([(
             first_provider(),

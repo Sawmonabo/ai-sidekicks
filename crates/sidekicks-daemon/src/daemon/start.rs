@@ -24,7 +24,6 @@ use sidekicks_platforms::{
 };
 use sidekicks_provider::command::askpass::command_askpass_program_path;
 use sidekicks_provider::command::wrapper::command_wrapper_program_path;
-use sidekicks_provider::driver::{PROVIDER_REGISTRATIONS, PROVIDERS};
 use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
 use sidekicks_recovery::database_file::repair::FRESH_FILE_SUFFIX;
 use sidekicks_recovery::database_file::{
@@ -55,6 +54,7 @@ use crate::daemon::process::stop::DaemonStopFailure;
 use crate::daemon::process::{DAEMON_STOP_DRAIN_BOUND, DaemonProcess};
 use crate::daemon::release_version::this_build_release_version;
 use crate::daemon::service_log::{ServiceLogFiles, open_service_log};
+use crate::provider_table::{PROVIDER_REGISTRATIONS, PROVIDERS};
 
 // The runtime's worker threads.
 const RUNTIME_WORKER_THREADS: usize = 2;

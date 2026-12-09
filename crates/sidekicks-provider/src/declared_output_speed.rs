@@ -18,15 +18,15 @@ use crate::driver::diagnostics::{
 /// One declaration as the provider made it: the state as the wire sent it, which may be any JSON
 /// value, and its reason, `None` if it gave none.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DeclaredOutputSpeed {
+pub struct DeclaredOutputSpeed {
     /// The provider that declared it.
-    pub(crate) provider: ProviderId,
+    pub provider: ProviderId,
     /// The session whose binding declared it.
-    pub(crate) session_id: SessionId,
+    pub session_id: SessionId,
     /// The declared level, unread.
-    pub(crate) declared: Value,
+    pub declared: Value,
     /// The provider's explanation, if it gave one.
-    pub(crate) reason: Option<String>,
+    pub reason: Option<String>,
 }
 
 /// Receives, once per run, the declared output-speed state that run runs at, read once the run's
@@ -48,7 +48,7 @@ struct RejectedLengths {
 /// The held state for one declaration, its level carried verbatim so a level no vocabulary lists
 /// is kept rather than coerced. A declaration the contract's bounds refuse reads as `None`, with an
 /// `output_speed_state_rejected` diagnostic naming the failing field and lengths, never the values.
-pub(crate) fn read_declared_output_speed(
+pub fn read_declared_output_speed(
     declaration: DeclaredOutputSpeed,
 ) -> Option<ProviderOutputSpeedState> {
     let DeclaredOutputSpeed {

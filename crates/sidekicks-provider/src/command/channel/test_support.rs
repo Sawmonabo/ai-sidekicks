@@ -1,14 +1,19 @@
-//! What tests of the command channel and of its users share: this test program started as a
-//! party, and a party's records sealed and written where the channel reads them.
+//! What tests of the command channel and of its users share: the test program started as a
+//! party, through an ignored test of its own that serves as one, and a party's records sealed and
+//! written where the channel reads them.
 
 use std::io::{BufReader, Lines};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+#[cfg(test)]
 use std::sync::Arc;
 
 use hpke::Kem as _;
+#[cfg(test)]
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
-use sidekicks_platforms::{harness_test_name, link_program, pin_process_for_inspection};
+use sidekicks_platforms::link_program;
+#[cfg(test)]
+use sidekicks_platforms::{harness_test_name, pin_process_for_inspection};
 
 use super::{
     ChannelKem, ChannelPrivateKey, ChannelPublicKey, CommandChannel, DaemonRequest, Direction,
@@ -18,23 +23,23 @@ use super::{
 use crate::command::askpass::command_askpass_program_path;
 use crate::command::wrapper::command_wrapper_program_path;
 
-/// The process a test starts as a party: it prints `ready <its id>`, starts a party of its own
-/// under it where `NESTED_KEY_VARIABLE` names that party's key, and waits for its input to end.
-const PARTY_PROCESS_TEST: &str = "a_party_process_waits_for_its_input_to_end";
+/// The name of the ignored test a test program that starts parties holds, which runs
+/// [`serve_as_party_process`].
+pub const PARTY_PROCESS_TEST: &str = "a_party_process_waits_for_its_input_to_end";
 
 /// The variable naming the key of a party the started party starts under itself.
 const NESTED_KEY_VARIABLE: &str = "SIDEKICKS_TEST_NESTED_PARTY_KEY";
 
 /// A party's private and public key.
-pub(crate) type KeyPair = (ChannelPrivateKey, ChannelPublicKey);
+pub type KeyPair = (ChannelPrivateKey, ChannelPublicKey);
 
 /// A new party's keys.
-pub(crate) fn new_party_keys() -> KeyPair {
+pub fn new_party_keys() -> KeyPair {
     ChannelKem::gen_keypair()
 }
 
 /// Links this test binary as the wrapper and askpass in `folder` and returns their paths.
-pub(crate) fn link_command_helpers(folder: &Path) -> (PathBuf, PathBuf) {
+pub fn link_command_helpers(folder: &Path) -> (PathBuf, PathBuf) {
     std::fs::create_dir_all(folder).expect("the fixture's link folder is made");
     let program = std::env::current_exe().expect("the fixture program");
     let wrapper = command_wrapper_program_path(folder);
@@ -44,18 +49,27 @@ pub(crate) fn link_command_helpers(folder: &Path) -> (PathBuf, PathBuf) {
     (wrapper, askpass)
 }
 
-/// This test binary started as a party holding `keys`, its own party under it holding `nested`
-/// where given.
-pub(crate) fn party_command(keys: &KeyPair, nested: Option<&KeyPair>) -> Command {
-    let program = std::env::current_exe().expect("the test program");
-    named_party_command(&program, keys, nested)
+/// The harness name of this crate's own party test, which its channel tests start.
+#[cfg(test)]
+pub(crate) fn own_party_test() -> String {
+    harness_test_name(module_path!(), PARTY_PROCESS_TEST)
 }
 
-/// Starts a test party through `program`, which may be a link to this test binary.
+/// This test binary started as a party holding `keys`, its own party under it holding `nested`
+/// where given, through `party_test`, the harness name of its ignored test that runs
+/// [`serve_as_party_process`].
+pub fn party_command(keys: &KeyPair, nested: Option<&KeyPair>, party_test: &str) -> Command {
+    let program = std::env::current_exe().expect("the test program");
+    named_party_command(&program, keys, nested, party_test)
+}
+
+/// Starts a test party through `program`, which may be a link to this test binary, running its
+/// test `party_test`.
 pub(crate) fn named_party_command(
     program: &Path,
     keys: &KeyPair,
     nested: Option<&KeyPair>,
+    party_test: &str,
 ) -> Command {
     let mut command = Command::new(program);
     command
@@ -63,13 +77,7 @@ pub(crate) fn named_party_command(
             "{PARTY_KEY_ARGUMENT_PREFIX}{}",
             public_key_hex(&keys.1)
         ))
-        .args([
-            "--exact",
-            &harness_test_name(module_path!(), PARTY_PROCESS_TEST),
-            "--ignored",
-            "--nocapture",
-            "--quiet",
-        ])
+        .args(["--exact", party_test, "--ignored", "--nocapture", "--quiet"])
         .env_remove(NESTED_KEY_VARIABLE)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
@@ -80,10 +88,7 @@ pub(crate) fn named_party_command(
 }
 
 /// The ids of the next `count` parties that print `ready`.
-pub(crate) fn ready_parties(
-    lines: &mut Lines<BufReader<ChildStdout>>,
-    count: usize,
-) -> Vec<PartyId> {
+pub fn ready_parties(lines: &mut Lines<BufReader<ChildStdout>>, count: usize) -> Vec<PartyId> {
     let mut ready = Vec::new();
     while ready.len() < count {
         let line = lines.next().expect("the party prints").expect("a line");
@@ -95,7 +100,7 @@ pub(crate) fn ready_parties(
 }
 
 /// Ends a party the test started, which ends any party under it.
-pub(crate) fn end_party(mut party: Child) {
+pub fn end_party(mut party: Child) {
     drop(party.stdin.take());
     party.wait().expect("the party ends once its input does");
 }
@@ -114,6 +119,7 @@ pub(crate) fn sealed(
 }
 
 /// A channel in its own folder under `folder`, bound to `provider` where one is given.
+#[cfg(test)]
 pub(crate) fn open_channel_bound_to(folder: &Path, provider: Option<u32>) -> CommandChannel {
     let name = provider.map_or_else(|| "unbound".to_owned(), |provider| provider.to_string());
     let program = std::env::current_exe().expect("the fixture's program");
@@ -135,11 +141,13 @@ pub(crate) fn open_channel_bound_to(folder: &Path, provider: Option<u32>) -> Com
 }
 
 /// A channel in its own folder under `folder`, bound to `provider`.
+#[cfg(test)]
 pub(crate) fn open_channel(folder: &Path, provider: u32) -> CommandChannel {
     open_channel_bound_to(folder, Some(provider))
 }
 
 /// The names of the entries in `folder`.
+#[cfg(test)]
 pub(crate) fn names_in(folder: &Path) -> Vec<String> {
     std::fs::read_dir(folder)
         .expect("the folder lists")
@@ -154,7 +162,7 @@ pub(crate) fn names_in(folder: &Path) -> Vec<String> {
 }
 
 /// Writes `record`, sealed by `keys`, where `channel` reads `party`'s record numbered `sequence`.
-pub(crate) fn write_party_record(
+pub fn write_party_record(
     channel: &CommandChannel,
     keys: &KeyPair,
     party: PartyId,
@@ -168,7 +176,7 @@ pub(crate) fn write_party_record(
 
 /// The requests `channel` sent `party` that it has not taken, opened with its `keys`, in the order
 /// they were sent; one removed while they are read is left out.
-pub(crate) fn sent_requests(
+pub fn sent_requests(
     channel: &CommandChannel,
     keys: &KeyPair,
     party: PartyId,
@@ -194,9 +202,10 @@ pub(crate) fn sent_requests(
         .collect()
 }
 
-#[test]
-#[ignore = "run only as the party process another test starts"]
-fn a_party_process_waits_for_its_input_to_end() {
+/// Serves as the party a test starts: prints `ready <its id>`, starts a party of its own under it
+/// where `NESTED_KEY_VARIABLE` names that party's key, and waits for its input to end. Each test
+/// program that starts parties calls it from its ignored test named [`PARTY_PROCESS_TEST`].
+pub fn serve_as_party_process() {
     let nested = std::env::var(NESTED_KEY_VARIABLE).ok().map(|key| {
         Command::new(std::env::current_exe().expect("the test program"))
             .arg(format!("{PARTY_KEY_ARGUMENT_PREFIX}{key}"))
@@ -219,4 +228,10 @@ fn a_party_process_waits_for_its_input_to_end() {
     if let Some(nested) = nested {
         end_party(nested);
     }
+}
+
+#[test]
+#[ignore = "run only as the party process another test starts"]
+fn a_party_process_waits_for_its_input_to_end() {
+    serve_as_party_process();
 }

@@ -394,11 +394,11 @@ impl AttentionService {
         request: &AttentionSubscribeRequest,
     ) -> Result<AttentionProjection, AttentionServiceError> {
         let request = request.clone();
-        let find_descriptor = self.find_descriptor;
+        let find_descriptor = Arc::clone(&self.find_descriptor);
         Ok(self
             .pool
             .read(ReadLength::Short, move |connection| {
-                read_attention_projection(connection, &request, find_descriptor)
+                read_attention_projection(connection, &request, &find_descriptor)
             })
             .await?)
     }

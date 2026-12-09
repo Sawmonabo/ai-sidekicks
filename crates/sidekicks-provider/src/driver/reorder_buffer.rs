@@ -20,7 +20,7 @@ const MAX_SEEN_INITIATION_IDS: NonZeroUsize = NonZeroUsize::new(1024).expect("10
 
 /// Where an event stands in its tool call's pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReorderPairingRole {
+pub enum ReorderPairingRole {
     /// The call's start.
     Initiation,
     /// The call's end, which never goes out before its start.
@@ -32,13 +32,13 @@ pub(crate) enum ReorderPairingRole {
 /// One normalized event offered to the buffer. `tool_call_id` is the provider's tool call id,
 /// verbatim; an event with none never waits.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ReorderBufferedEvent<Event> {
+pub struct ReorderBufferedEvent<Event> {
     /// The tool call the event belongs to.
-    pub(crate) tool_call_id: Option<String>,
+    pub tool_call_id: Option<String>,
     /// Where it stands in the call's pair.
-    pub(crate) pairing_role: ReorderPairingRole,
+    pub pairing_role: ReorderPairingRole,
     /// The event.
-    pub(crate) event: Event,
+    pub event: Event,
 }
 
 /// A completion held for its initiation, with when it arrived.
@@ -51,7 +51,7 @@ struct HeldCompletion<Event> {
 /// The bounded reorder buffer for a boundary that pairs tool events by tool call id: the only
 /// reordering is holding a completion that arrives before its initiation. Overflow and the pairing
 /// timeout flush in arrival order, each with a diagnostic; the caller supplies the clock.
-pub(crate) struct NormalizedEventReorderBuffer<Event> {
+pub struct NormalizedEventReorderBuffer<Event> {
     /// The provider its diagnostics name.
     provider: ProviderId,
     /// How many completions may wait at once before all are flushed.
@@ -68,7 +68,7 @@ pub(crate) struct NormalizedEventReorderBuffer<Event> {
 impl<Event> NormalizedEventReorderBuffer<Event> {
     /// An empty buffer for `provider` holding at most `max_buffered_events` completions, each for
     /// at most `pairing_timeout`.
-    pub(crate) fn new(
+    pub fn new(
         provider: ProviderId,
         max_buffered_events: usize,
         pairing_timeout: Duration,
@@ -83,11 +83,7 @@ impl<Event> NormalizedEventReorderBuffer<Event> {
     }
 
     /// Admits one event at `now`; returns the events it releases, in order.
-    pub(crate) fn admit(
-        &mut self,
-        buffered: ReorderBufferedEvent<Event>,
-        now: Instant,
-    ) -> Vec<Event> {
+    pub fn admit(&mut self, buffered: ReorderBufferedEvent<Event>, now: Instant) -> Vec<Event> {
         let mut released = self.flush_expired(now);
         let ReorderBufferedEvent {
             tool_call_id,
@@ -132,14 +128,14 @@ impl<Event> NormalizedEventReorderBuffer<Event> {
 
     /// Releases the held completions whose pairing timeout has passed at `now`, in arrival order,
     /// with a diagnostic for each.
-    pub(crate) fn flush_expired(&mut self, now: Instant) -> Vec<Event> {
+    pub fn flush_expired(&mut self, now: Instant) -> Vec<Event> {
         let pairing_timeout = self.pairing_timeout;
         self.release_held(now, |held_for| held_for >= pairing_timeout)
     }
 
     /// When the oldest held completion's pairing timeout runs out, for the caller's timer; `None`
     /// when none is held.
-    pub(crate) fn next_release(&self) -> Option<Instant> {
+    pub fn next_release(&self) -> Option<Instant> {
         self.held_completions
             .first()
             .map(|held| held.held_at + self.pairing_timeout)
@@ -147,13 +143,13 @@ impl<Event> NormalizedEventReorderBuffer<Event> {
 
     /// Releases every held completion, in arrival order, each with the pairing timeout's
     /// diagnostic and the time it was held until `now`; for a run that ends with some unpaired.
-    pub(crate) fn flush_all(&mut self, now: Instant) -> Vec<Event> {
+    pub fn flush_all(&mut self, now: Instant) -> Vec<Event> {
         self.release_held(now, |_held_for| true)
     }
 
     /// Forgets that the call `tool_call_id`'s initiation was seen, so a completion of it later
     /// waits for an initiation again; for a call whose own result already answered its start.
-    pub(crate) fn forget_initiation(&mut self, tool_call_id: &str) {
+    pub fn forget_initiation(&mut self, tool_call_id: &str) {
         self.seen_initiation_tool_call_ids.pop(tool_call_id);
     }
 

@@ -266,7 +266,7 @@ pub fn emit_driver_diagnostic(record: &DriverDiagnosticRecord) {
 /// arriving (an unmapped notification on every frame) is logged once, not once per frame. Past
 /// the limit one last record says later ones go unlogged.
 #[derive(Debug, Default)]
-pub(crate) struct OnceReportedDiagnostics {
+pub struct OnceReportedDiagnostics {
     /// The kind and wire type of each diagnostic logged on this connection.
     reported: HashSet<(DriverDiagnosticKind, String)>,
     /// Whether the record saying the limit was reached has been logged.
@@ -277,7 +277,7 @@ impl OnceReportedDiagnostics {
     /// Logs `record` the first time its kind arrives with its `raw_wire_type` on this connection;
     /// one already logged is not logged again. The first new one past the limit logs one record
     /// saying so, and later ones log nothing. Answers whether `record` itself was logged.
-    pub(crate) fn report(&mut self, record: &DriverDiagnosticRecord) -> bool {
+    pub fn report(&mut self, record: &DriverDiagnosticRecord) -> bool {
         let key = (
             record.kind,
             record.raw_wire_type.clone().unwrap_or_default(),
@@ -340,9 +340,8 @@ mod recorded_events {
             tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
         }
 
-        /// The counter of each diagnostic recorded, in order; only this crate's own tests read it.
-        #[cfg(test)]
-        pub(crate) fn counters(&self) -> Vec<String> {
+        /// The counter of each diagnostic recorded, in order.
+        pub fn counters(&self) -> Vec<String> {
             self.fields_where(|_fields| true, "counter")
         }
 

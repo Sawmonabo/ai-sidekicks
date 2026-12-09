@@ -49,7 +49,7 @@ struct StopFixture {
 
 async fn stop_fixture(database: &TestDatabase, data_folder: &Path) -> StopFixture {
     let (registry, _writer) =
-        open_test_registry(database, data_folder, stand_in_descriptor_of).await;
+        open_test_registry(database, data_folder, Arc::new(stand_in_descriptor_of)).await;
     let registry = Arc::new(registry);
     let (flow_sender, flows) = mpsc::unbounded();
     let legs = Arc::new(ScriptedLegs {

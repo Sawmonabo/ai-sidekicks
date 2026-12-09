@@ -59,7 +59,7 @@ pub enum PlanVerdictAnswer {
 /// `update_session_mode`, nothing for a process that is down, and answers the follow-up
 /// `Implement the plan.`. Fails as the mode's move fails while the process still reads up; a move
 /// that failed because the process went down meanwhile needs nothing.
-pub(crate) async fn answer_plan_holding_no_request<D: ProviderDriver + ?Sized>(
+pub async fn answer_plan_holding_no_request<D: ProviderDriver + ?Sized>(
     driver: &D,
     params: AnswerPlanParams,
 ) -> Result<PlanVerdictAnswer, DriverError> {

@@ -362,8 +362,12 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
 ) {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) =
-        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let (registry, _writer) = open_test_registry(
+        &database,
+        data_folder.path(),
+        Arc::new(stand_in_descriptor_of),
+    )
+    .await;
     let registry = Arc::new(registry);
     let existing = if is_registered {
         Some(register_with_kind(&registry, EARLIER_AUTH_MODE).await)
@@ -633,8 +637,12 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
 async fn a_sign_in_whose_home_changed_under_it_writes_nothing() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) =
-        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let (registry, _writer) = open_test_registry(
+        &database,
+        data_folder.path(),
+        Arc::new(stand_in_descriptor_of),
+    )
+    .await;
     let registry = Arc::new(registry);
     let account = register(&registry, first_provider()).await;
     let (flow_sender, mut flows) = mpsc::unbounded();
@@ -729,8 +737,12 @@ async fn a_sign_in_whose_home_changed_under_it_writes_nothing() {
 async fn a_cancel_while_the_flow_starts_cancels_it_once_started() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) =
-        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let (registry, _writer) = open_test_registry(
+        &database,
+        data_folder.path(),
+        Arc::new(stand_in_descriptor_of),
+    )
+    .await;
     let registry = Arc::new(registry);
     let account = register(&registry, first_provider()).await;
     let (flow_sender, _flows) = mpsc::unbounded();
@@ -799,8 +811,12 @@ async fn a_cancel_while_the_flow_starts_cancels_it_once_started() {
 async fn a_sign_in_waits_out_a_renewal_and_marks_its_home_while_the_flow_runs() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) =
-        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let (registry, _writer) = open_test_registry(
+        &database,
+        data_folder.path(),
+        Arc::new(stand_in_descriptor_of),
+    )
+    .await;
     let registry = Arc::new(registry);
     let account = register(&registry, first_provider()).await;
     let (flow_sender, mut flows) = mpsc::unbounded();

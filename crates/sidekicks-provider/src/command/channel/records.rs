@@ -80,7 +80,7 @@ type EndedParty = (PartyId, u64);
 
 /// The provider's tool calls noted before the wrapper that runs each one starts, which a line's
 /// start pairs with.
-pub(crate) trait NotedWrapperCalls: Send + Sync {
+pub trait NotedWrapperCalls: Send + Sync {
     /// Removes the session `session_id`'s oldest noted call whose line is `line` and answers its
     /// tool call; `None` where no note of the line is left.
     fn pair_started_wrapper(&self, session_id: SessionId, line: &str) -> Option<ToolCallId>;
@@ -90,11 +90,11 @@ pub(crate) trait NotedWrapperCalls: Send + Sync {
 /// registered, and the provider's noted calls each line's start pairs with, `None` where the
 /// provider notes none.
 #[derive(Clone)]
-pub(crate) struct LineCapture {
+pub struct LineCapture {
     /// The capture each line's command opens a window on.
-    pub(crate) capture: Arc<PortRegistration<Arc<dyn CommandCapture>>>,
+    pub capture: Arc<PortRegistration<Arc<dyn CommandCapture>>>,
     /// The calls each line's start pairs with.
-    pub(crate) noted_calls: Option<Arc<dyn NotedWrapperCalls>>,
+    pub noted_calls: Option<Arc<dyn NotedWrapperCalls>>,
 }
 
 /// One channel's follower: what its records reach, and the wrappers it holds.
@@ -119,7 +119,7 @@ struct RecordFollower {
 /// `session_id`'s rows in `set` of the process the channel serves, the one that runs `apart_run`
 /// alone or, for `None`, the session's own, the waiting checks reading through `waits` and each
 /// line paired and captured through `line_capture`, until the watch fails, with its error.
-pub(crate) async fn follow_channel_records(
+pub async fn follow_channel_records(
     session_id: SessionId,
     apart_run: Option<RunId>,
     channel: Arc<CommandChannel>,

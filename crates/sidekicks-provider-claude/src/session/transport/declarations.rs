@@ -1,0 +1,212 @@
+//! What a Claude Code process declares about itself, as the stream reader reads it: the
+//! `initialize` reply's models, the one match of a model against them, styles, fast mode and
+//! agents, the `system/init` handshake's commands, capabilities, MCP servers and memory stores, and
+//! the routing facts of each inbound frame.
+
+use std::collections::HashSet;
+
+use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
+use sidekicks_provider::driver::contract::known_names::ProviderAgent;
+use sidekicks_provider::driver::mcp_server::status::McpServerStatusIngestResult;
+use sidekicks_provider::record_readers::is_digits;
+use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
+
+use crate::event_normalizer::ClaudeSubagentLifecycleSignal;
+
+/// A fast-mode declaration as sent: `fast_mode_state` and `fast_mode_disabled_reason`, as the
+/// `initialize` reply and each `system/init` report them; `None` where the frame carries none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClaudeFastModeDeclaration {
+    /// The state.
+    pub(crate) fast_mode_state: Option<String>,
+    /// Why it is off, where it is.
+    pub(crate) fast_mode_disabled_reason: Option<String>,
+}
+
+/// The `system/init` declaration, as sent and whole.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClaudeHandshakeDeclaration {
+    /// The fast mode it reports.
+    pub(crate) fast_mode: ClaudeFastModeDeclaration,
+    /// `slash_commands`: invocable here, names without a leading `/`.
+    pub(crate) slash_commands: Vec<String>,
+    /// The skills.
+    pub(crate) skills: Vec<String>,
+    /// Commands run in the provider's own terminal screen, not invocable here.
+    pub(crate) terminal_slash_commands: Vec<String>,
+    /// The open `capabilities` set, each token as sent, such as `interrupt_cancel_queued_v1`.
+    pub(crate) capabilities: Vec<String>,
+    /// The readings of the MCP servers `mcp_servers` lists, with the rows refused; `None` where
+    /// the frame carries no list.
+    pub(crate) mcp_servers: Option<McpServerStatusIngestResult>,
+    /// The folders of Claude Code's auto-memory and team-memory stores `memory_paths` names, each
+    /// kept where it is an absolute path a filesystem path carries, the auto-memory store first;
+    /// empty where the frame names none, as it does with auto memory off.
+    pub(crate) memory_stores: Vec<FilesystemPath>,
+}
+
+/// One model the `initialize` reply offers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeOfferedModel {
+    /// What Claude Code takes as `--model`: a short alias or a full id.
+    pub(crate) value: String,
+    /// The full model id, where the reply resolves one.
+    pub(crate) resolved_model: Option<String>,
+    /// The name Claude Code shows for it, where the reply gives one.
+    pub(crate) display_name: Option<String>,
+    /// The effort levels it takes; `None` for a model with no effort axis.
+    pub(crate) effort_levels: Option<Vec<String>>,
+}
+
+/// What the `initialize` reply declared about the session's models, styles, commands and agents:
+/// the models it offers, in its order, which of them run in auto mode, the output styles the
+/// process offers, the commands it lists, and the agents it offers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClaudeInitializeDeclaration {
+    /// The fast mode it reports.
+    pub(crate) fast_mode: ClaudeFastModeDeclaration,
+    /// The models, in its order.
+    pub(crate) models: Vec<ClaudeOfferedModel>,
+    /// Each name, alias and full id alike, of a model that runs in auto mode, the only ones
+    /// Reviewed is offered on.
+    pub(crate) auto_mode_models: HashSet<String>,
+    /// The output styles.
+    pub(crate) output_styles: Vec<String>,
+    /// The output style the process runs with, where the reply names one.
+    pub(crate) output_style: Option<String>,
+    /// The commands it lists, by name without the `/`, in its order.
+    pub(crate) commands: Vec<String>,
+    /// The agents the process offers, in its order, each with its description.
+    pub(crate) agents: Vec<ProviderAgent>,
+}
+
+/// One frame's cumulative token readings; the driver differences them, the reader never does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeCumulativeUsageObservation {
+    /// The turn the metered frame names, or `None` where it names none.
+    pub(crate) named_turn_id: Option<String>,
+    /// The cumulative counts.
+    pub(crate) cumulative: UsageAxisCounts,
+    /// The wire's own per-turn figure where one exists; a cross-check only.
+    pub(crate) declared_per_turn: Option<UsageAxisCounts>,
+}
+
+/// A compaction boundary, the only evidence that a compaction applied; `boundary_position` is
+/// `None` where the frame names none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeCompactionBoundaryObservation {
+    /// The position the boundary names.
+    pub(crate) boundary_position: Option<u64>,
+}
+
+/// One assistant message's usage: its id and its counts so far, which a later reading of the
+/// same message raises.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeMessageUsageObservation {
+    /// The message's id.
+    pub(crate) message_id: String,
+    /// Its counts so far.
+    pub(crate) counts: UsageAxisCounts,
+    /// What prices its request, as this reading carries it.
+    pub(crate) request: ClaudeMessageRequestFacts,
+}
+
+/// What prices one assistant message's request, each absent where the message carries none or a
+/// value that does not fit: its model without the larger-window mark, its speed as given, its
+/// region (none for `global` or `not_available`), and its longer-lifetime cache write and web
+/// searches so far.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClaudeMessageRequestFacts {
+    /// The model.
+    pub(crate) model_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    /// The speed tier.
+    pub(crate) speed: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
+    /// The region it was processed in.
+    pub(crate) processing_region: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
+    /// The cache write at the longer lifetime so far.
+    pub(crate) cache_write_extended_tokens: Option<u64>,
+    /// The web searches so far.
+    pub(crate) web_search_requests: Option<u64>,
+}
+
+/// One model's usage and cost since the process's previous result, its first since the process
+/// started, as a `result`'s `model_usage_since_last_result` entry states them over every thread.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ClaudeModelCost {
+    /// The model, without the larger-window mark.
+    pub(crate) model_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
+    /// The input, cached input, cache write and output, each absent where it is no whole count.
+    pub(crate) counts: UsageAxisCounts,
+    /// `webSearchRequests`, absent where it is no whole count.
+    pub(crate) web_search_requests: Option<u64>,
+    /// `costUSD`, the spend on the model in dollars, where it is a number.
+    pub(crate) cost_usd: Option<f64>,
+    /// `costBasis`, as sent.
+    pub(crate) cost_basis: Option<String>,
+}
+
+/// The routing facts of one inbound stream frame, not the frame itself.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ClaudeInboundFrameObservation {
+    /// The `type/subtype` wire kind, as sent and untrusted.
+    pub(crate) frame_kind: String,
+    /// The helper the frame is attributed to, or `None` for the session's own thread.
+    pub(crate) subagent_id: Option<String>,
+    /// The frame's usage reading.
+    pub(crate) cumulative_usage: Option<ClaudeCumulativeUsageObservation>,
+    /// An assistant message's usage.
+    pub(crate) message_usage: Option<ClaudeMessageUsageObservation>,
+    /// The whole `/` list a `system/commands_changed` frame carries again.
+    pub(crate) commands_changed: Option<Vec<String>>,
+    /// The helper lifecycle signal it carries.
+    pub(crate) subagent_lifecycle: Option<ClaudeSubagentLifecycleSignal>,
+    /// The helper a `task_updated` frame moves to the background.
+    pub(crate) backgrounded_helper_id: Option<String>,
+    /// The tool calls a `user` frame's tool results answer.
+    pub(crate) answered_call_ids: Vec<String>,
+    /// The `SendMessage` calls an `assistant` frame makes.
+    pub(crate) message_call_ids: Vec<String>,
+    /// The calls of the daemon's own tool server an `assistant` frame makes.
+    pub(crate) daemon_tool_call_ids: Vec<String>,
+
+    /// The `system/init` declaration, which rides the observation so routing always sees it.
+    pub(crate) handshake: Option<ClaudeHandshakeDeclaration>,
+    /// The compaction boundary it carries.
+    pub(crate) compaction_boundary: Option<ClaudeCompactionBoundaryObservation>,
+    /// A `result`'s spend per model since the process's previous result; `None` on a `result`
+    /// carrying no figures and on any other frame, while an empty list states nothing spent.
+    pub(crate) model_costs: Option<Vec<ClaudeModelCost>>,
+}
+impl ClaudeInitializeDeclaration {
+    /// The offered model `model` names: compared lowercase, with a window suffix such as `-1m`
+    /// read as `[1m]` and never dropped, first against each `value`, then against each full id.
+    pub(crate) fn offered_model(&self, model: &str) -> Option<&ClaudeOfferedModel> {
+        let model = canonical_model_id(model);
+        self.models
+            .iter()
+            .find(|offered| canonical_model_id(&offered.value) == model)
+            .or_else(|| {
+                self.models.iter().find(|offered| {
+                    offered
+                        .resolved_model
+                        .as_deref()
+                        .is_some_and(|resolved| canonical_model_id(resolved) == model)
+                })
+            })
+    }
+}
+
+// `model` trimmed and lowercased, a window suffix such as `-1m` spelled `[1m]` as Claude Code's
+// own ids spell it.
+fn canonical_model_id(model: &str) -> String {
+    let model = model.trim().to_lowercase();
+    let window = model
+        .rsplit_once('-')
+        .filter(|(_, suffix)| suffix.strip_suffix('m').is_some_and(is_digits));
+    match window {
+        Some((base, suffix)) => format!("{base}[{suffix}]"),
+        None => model,
+    }
+}

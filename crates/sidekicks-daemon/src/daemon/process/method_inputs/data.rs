@@ -7,7 +7,7 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sidekicks_artifact::payload_store::PayloadStore;
 use sidekicks_provider::account::credential_home::{ACCOUNT_SIGN_OUT_BOUND, sign_out_every_home};
-use sidekicks_provider::driver::descriptor_of;
+use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_store::credential_store::items::SecretItems;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -32,6 +32,8 @@ pub(super) struct DataMethodsStart<'start> {
     pub(super) data_folder: &'start Path,
     /// The registered drivers.
     pub(super) providers: &'start Arc<ProviderRegistry>,
+    /// Finds the descriptor of a registered provider by its id, which names each home's folders.
+    pub(super) find_descriptor: &'start ProviderDescriptorLookup,
     /// The account methods' sources, whose legs sign each home out and whose broker ends the
     /// sign-ins under way.
     pub(super) accounts: &'start ProviderAccountMethodSources,
@@ -53,15 +55,17 @@ pub(super) fn build_data_methods(start: DataMethodsStart<'_>) -> DataMethodsDeps
         payloads,
         data_folder,
         providers,
+        find_descriptor,
         accounts,
         secret_items,
         stop_work,
         close_data_folder,
         accept_stop,
     } = start;
-    let (erase_reads, erase_data_folder, erase_legs, erase_sign_ins) = (
+    let (erase_reads, erase_data_folder, erase_find_descriptor, erase_legs, erase_sign_ins) = (
         Arc::clone(reads),
         data_folder.to_path_buf(),
+        Arc::clone(find_descriptor),
         accounts.account_legs.clone(),
         Arc::clone(&accounts.sign_in),
     );
@@ -80,11 +84,12 @@ pub(super) fn build_data_methods(start: DataMethodsStart<'_>) -> DataMethodsDeps
             sign_out_accounts: Arc::new(move || {
                 let (pool, legs) = (Arc::clone(&erase_reads), erase_legs.clone());
                 let folder = erase_data_folder.clone();
+                let find_descriptor = Arc::clone(&erase_find_descriptor);
                 async move {
                     sign_out_every_home(
                         &pool,
                         &folder,
-                        descriptor_of,
+                        &find_descriptor,
                         &legs,
                         ACCOUNT_SIGN_OUT_BOUND,
                     )

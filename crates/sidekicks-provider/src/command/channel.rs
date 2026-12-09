@@ -29,12 +29,12 @@ use zeroize::Zeroizing;
 use self::files::{parse_record_name, read_record, write_record};
 
 mod files;
-pub(crate) mod follower;
+pub mod follower;
 pub(crate) mod party;
-pub(crate) mod records;
+pub mod records;
 pub mod stop;
-#[cfg(test)]
-pub(crate) mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub(crate) use files::record_name;
 
@@ -55,7 +55,7 @@ pub(crate) const PARTY_SECRET_VARIABLE: &str = "SIDEKICKS_COMMAND_PARTY_SECRET";
 const PARTY_KEY_ARGUMENT_PREFIX: &str = "party-key=";
 
 /// The folder inside a channel's folder that only the daemon writes.
-pub(crate) const REQUESTS_FOLDER: &str = "requests";
+pub const REQUESTS_FOLDER: &str = "requests";
 
 /// The context string every seal and open binds, ahead of the record's own context.
 const SEALING_INFO: &[u8] = b"sidekicks command channel";
@@ -77,7 +77,7 @@ pub type PartyId = u32;
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-pub(crate) enum PartyRecord {
+pub enum PartyRecord {
     /// The wrapper is about to start `command`, whose standard output is the file at
     /// `stdout_path` where it is one; `process` is the provider's process handle where it named
     /// one.
@@ -140,7 +140,7 @@ pub(crate) enum PartyRecord {
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-pub(crate) enum DaemonRequest {
+pub enum DaemonRequest {
     /// The daemon heard the wrapper's `Starting`; its `Go` follows once what the command may
     /// change is captured, so the wrapper waits for it with no deadline of its own.
     Acknowledged {},
@@ -209,7 +209,7 @@ pub(crate) struct ReceivedRecord {
 
 /// A conversation's channel as the daemon holds it: its folder, its key pair, the provider process
 /// every party must sit under once one is bound, and the parties admitted so far.
-pub(crate) struct CommandChannel {
+pub struct CommandChannel {
     folder: PathBuf,
     keys: (ChannelPrivateKey, ChannelPublicKey),
     monitor: Option<OsString>,
@@ -260,7 +260,7 @@ pub async fn remove_channel_folders(data_folder: &Path) -> io::Result<()> {
 }
 
 /// The folder every conversation's command channel opens under, in the daemon's data folder.
-pub(crate) fn command_channel_root(data_folder: &Path) -> PathBuf {
+pub fn command_channel_root(data_folder: &Path) -> PathBuf {
     data_folder.join("command-channels")
 }
 
@@ -270,7 +270,7 @@ impl CommandChannel {
     /// names the provider's process, so it opens before the provider starts and its
     /// [`Self::environment`] goes into the provider's. Blocks; fails with the system's error when
     /// a folder cannot be made.
-    pub(crate) fn open(
+    pub fn open(
         folder: PathBuf,
         reader: Arc<dyn CallerProcessReader>,
         wrapper_program: &Path,
@@ -294,29 +294,29 @@ impl CommandChannel {
 
     /// Binds the channel to the provider's process once its spawn returned, so the parties under
     /// it are admitted; a later process of the same conversation binds in its place.
-    pub(crate) fn bind(&self, provider: PinnedProcess) {
+    pub fn bind(&self, provider: PinnedProcess) {
         *lock(&self.provider) = Some(provider);
     }
 
     /// The provider's process the channel is bound to; `None` before the first bind.
-    #[cfg(test)]
-    pub(crate) fn bound_process_id(&self) -> Option<u32> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn bound_process_id(&self) -> Option<u32> {
         lock(&self.provider).as_ref().map(PinnedProcess::id)
     }
 
     /// The channel's folder, which a provider's command sandbox lets commands write in.
-    pub(crate) fn folder(&self) -> &Path {
+    pub fn folder(&self) -> &Path {
         &self.folder
     }
 
     /// The folder inside the channel's folder that only the daemon writes, which a provider's
     /// command sandbox keeps commands from writing in.
-    pub(crate) fn requests_folder(&self) -> PathBuf {
+    pub fn requests_folder(&self) -> PathBuf {
         self.folder.join(REQUESTS_FOLDER)
     }
 
     /// The variables a provider's commands carry so their parties reach this channel.
-    pub(crate) fn environment(&self) -> Vec<(&'static str, OsString)> {
+    pub fn environment(&self) -> Vec<(&'static str, OsString)> {
         let mut environment = vec![
             (
                 COMMAND_CHANNEL_VARIABLE,
@@ -336,7 +336,7 @@ impl CommandChannel {
     /// A watch on the channel's records, made before the provider starts so no record lands
     /// before it, since the records already in the folder are no arrivals. Fails with the system's
     /// error when the folder cannot be watched.
-    pub(crate) async fn watch(&self) -> io::Result<FolderArrivalWatch> {
+    pub async fn watch(&self) -> io::Result<FolderArrivalWatch> {
         FolderArrivalWatch::watch(&self.folder).await
     }
 
@@ -467,7 +467,7 @@ impl CommandChannel {
 
     /// Removes the channel folder after the conversation ended and the folder watch has stopped.
     /// Fails with the system's error when the folder cannot be removed.
-    pub(crate) async fn close(&self) -> io::Result<()> {
+    pub async fn close(&self) -> io::Result<()> {
         tokio::fs::remove_dir_all(&self.folder).await
     }
 

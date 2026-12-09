@@ -48,7 +48,7 @@ use sidekicks_provider::driver::contract::account::{
 };
 use sidekicks_provider::driver::ports::RequestHeldListener;
 use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_provider::driver::{ProviderAccountReader, descriptor_of};
+use sidekicks_provider::driver::{ProviderAccountReader, ProviderDescriptorLookup};
 use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_recovery::account_homes::LeftoverMintedHomes;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
@@ -116,6 +116,8 @@ pub(crate) struct ProviderAccountPlaneStart<'start> {
     /// The drivers' registration of the repricing's intake, which the observer hands each
     /// window-start turn to.
     pub(crate) request_held: Arc<PortRegistration<Arc<dyn RequestHeldListener>>>,
+    /// Finds the descriptor of a registered provider by its id, which names its accounts' folders.
+    pub(crate) find_descriptor: ProviderDescriptorLookup,
     /// The daemon's start in its stored form, which the observer's window-start rows record.
     pub(crate) daemon_started_at: WireInstant,
 }
@@ -198,6 +200,7 @@ pub(crate) async fn build_provider_account_plane(
         appender,
         read_damaged_from_sequence,
         request_held,
+        find_descriptor,
         daemon_started_at,
     } = start;
     let wake_helper = wake_helper().map(|helper| {
@@ -211,13 +214,13 @@ pub(crate) async fn build_provider_account_plane(
         Arc::clone(&reads),
         Arc::clone(&writer),
         data_folder.to_path_buf(),
-        descriptor_of,
+        Arc::clone(&find_descriptor),
     ));
     let reader: Arc<dyn ProviderAccountReader> = Arc::new(ProviderAccounts::new(
         Arc::clone(&reads),
         Arc::clone(&provider_tokens),
         registry.observed_auth_modes(),
-        descriptor_of,
+        find_descriptor,
     ));
     let ProviderAccountLegSet {
         account: account_legs,

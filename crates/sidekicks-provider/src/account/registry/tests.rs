@@ -83,8 +83,12 @@ fn generation(value: u64) -> CredentialGeneration {
 async fn only_a_probe_crossing_from_the_last_told_state_moves_the_generation() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, writer) =
-        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let (registry, writer) = open_test_registry(
+        &database,
+        data_folder.path(),
+        Arc::new(stand_in_descriptor_of),
+    )
+    .await;
     let account = register(&registry, first_provider()).await;
     let id = &account.account_id;
     assert_eq!(account.credential_generation, generation(1));
@@ -185,8 +189,12 @@ fn statement(sql: &'static str) -> WriteStatement {
 async fn concurrent_handovers_leave_one_current_account() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, writer) =
-        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let (registry, writer) = open_test_registry(
+        &database,
+        data_folder.path(),
+        Arc::new(stand_in_descriptor_of),
+    )
+    .await;
     let first = register(&registry, first_provider()).await;
     let second = register(&registry, first_provider()).await;
     let third = register(&registry, first_provider()).await;
@@ -257,8 +265,12 @@ async fn concurrent_handovers_leave_one_current_account() {
 async fn every_registered_home_is_the_one_minted_under_the_data_folder() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) =
-        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let (registry, _writer) = open_test_registry(
+        &database,
+        data_folder.path(),
+        Arc::new(stand_in_descriptor_of),
+    )
+    .await;
     register(&registry, first_provider()).await;
     register(&registry, second_provider()).await;
 
@@ -282,8 +294,12 @@ async fn every_registered_home_is_the_one_minted_under_the_data_folder() {
 async fn no_refusal_or_printed_account_carries_a_home_path() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) =
-        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let (registry, _writer) = open_test_registry(
+        &database,
+        data_folder.path(),
+        Arc::new(stand_in_descriptor_of),
+    )
+    .await;
     let account = register(&registry, first_provider()).await;
     let home = account
         .credential_home
@@ -302,8 +318,12 @@ async fn no_refusal_or_printed_account_carries_a_home_path() {
         .expect_err("an unknown account is refused");
     let full_folder = tempfile::tempdir().expect("a data folder whose homes folder is a file");
     std::fs::write(full_folder.path().join("accounts"), b"").expect("the file is made");
-    let (blocked, _blocked_writer) =
-        open_test_registry(&database, full_folder.path(), stand_in_descriptor_of).await;
+    let (blocked, _blocked_writer) = open_test_registry(
+        &database,
+        full_folder.path(),
+        Arc::new(stand_in_descriptor_of),
+    )
+    .await;
     let unmade = blocked
         .mint(first_provider())
         .expect_err("a home under a file cannot be made");
@@ -354,8 +374,12 @@ fn error_chain(error: &(dyn Error + 'static)) -> Vec<String> {
 async fn a_new_account_s_home_is_signed_out_before_it_goes_and_kept_when_refused() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) =
-        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let (registry, _writer) = open_test_registry(
+        &database,
+        data_folder.path(),
+        Arc::new(stand_in_descriptor_of),
+    )
+    .await;
     let [signed_out, refused, unsigned] = [(); 3].map(|()| {
         let minted = registry
             .mint(first_provider())

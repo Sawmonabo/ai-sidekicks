@@ -1,0 +1,536 @@
+//! A Codex session's life: its create, resume and the person's restart, a fork of its conversation,
+//! a move to a new build, its close and the daemon's stop, the purge of its conversations, whether
+//! its run starts a process, its process state, the run a tool call came from, and the messages a
+//! continue sent that Codex took.
+
+use std::error::Error;
+use std::sync::Arc;
+
+use futures::future::join_all;
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::tool_call::ToolCallId;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::agent_tools::AgentToolCaller;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
+use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
+use sidekicks_provider::driver::prior_usage::read_prior_emitted;
+use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMessages};
+use sidekicks_provider::driver::session_control::{
+    CloseSessionParams, CreateSessionParams, DriverResumeResult, MoveSessionToForkParams,
+    MoveSessionToForkResult, ProviderBuildChange, ProviderSessionHandle, PurgeSessionParams,
+    ResumeSessionParams,
+};
+use sidekicks_provider::record_readers::filter_non_empty;
+use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
+use tokio::time::{Instant, timeout_at};
+
+use super::{CODEX_SERVICE_STARTUP_TIMEOUT, CodexDriver, CodexDriverParts};
+use crate::DESCRIPTOR;
+use crate::run::turn_end_waiters::{CodexRecordExit, CodexTurnWait};
+use crate::run::turn_interrupt::interrupt_codex_turn;
+use crate::service::home::CodexConversationHome;
+use crate::session::calls::{call_codex_session, wait_for_codex_turns};
+use crate::session::errors::{CodexError, CodexSessionSlotState};
+use crate::session::establishment::continuation::CodexHeldLeadContinue;
+use crate::session::history::{CodexSoughtMessage, CodexTurnListing, find_codex_turn};
+use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
+use crate::session::lifecycle_call::{
+    CodexLifecycleCall, call_codex_lifecycle, let_go_codex_session_record,
+};
+use crate::session::purge::purge_codex_conversations;
+use crate::session::slots::CODEX_LET_GO_TIMEOUT;
+
+/// The members of a tool call's `_meta` that name the conversation that made it and the call.
+#[derive(Deserialize)]
+struct CodexToolCallMeta {
+    #[serde(rename = "threadId")]
+    thread_id: Option<String>,
+    #[serde(rename = "itemId")]
+    item_id: Option<String>,
+}
+
+impl CodexDriver {
+    /// Opens a session on a fresh conversation on its account's service. Fails with
+    /// `CodexError::SessionAlreadyLive` while the session holds a live record or a transition,
+    /// and as the establishment fails, nothing left behind.
+    pub(crate) async fn create_session(
+        &self,
+        params: CreateSessionParams,
+    ) -> Result<ProviderSessionHandle, DriverError> {
+        let parts = self.parts()?;
+        let session_id = params.session_id;
+        parts.slots.check_free(session_id)?;
+        let claim = parts.slots.claim_establishing(session_id).await?;
+        // A create that claimed the slot behind another create finds its record.
+        if claim.live().is_some() {
+            return Err(CodexError::SessionAlreadyLive {
+                session_id,
+                holder_state: CodexSessionSlotState::Live,
+            }
+            .into());
+        }
+        let (handle, established) = parts.establishment.create(&params).await?;
+        let opened = parts
+            .establishment
+            .open(established, UsageAxisCounts::default())
+            .await;
+        claim.install(opened.record.inbound.clone());
+        self.spawn_session_task(parts, opened);
+        Ok(handle)
+    }
+
+    /// Reopens a session's conversation in place by its handle, the record it held let go first:
+    /// joined as it runs where its service holds it loaded, else loaded again with every setting
+    /// the session holds; every failure answers `Failed`. The held lead's continue the params
+    /// carry reaches its lead in the turn the adoption starts, or is steered into the
+    /// continuation Codex runs for it once the session's task runs. Fails with
+    /// `CodexError::SessionClosed` when the session closed while the resume waited behind the
+    /// close.
+    pub(crate) async fn resume_session(
+        &self,
+        params: ResumeSessionParams,
+    ) -> Result<DriverResumeResult, DriverError> {
+        let parts = self.parts()?;
+        let session_id = params.session_id;
+        let claim = parts.slots.claim_establishing(session_id).await?;
+        if let Some(inbound) = claim.live() {
+            let_go_codex_session_record(&inbound, CodexRecordExit::SessionContinues).await;
+            claim.vacate();
+        }
+        let resumed = parts.establishment.resume_by_handle(&params).await;
+        let Some(mut established) = resumed.established else {
+            return Ok(resumed.result);
+        };
+        let prior_emitted = read_prior_emitted(
+            &self.ports.usage,
+            DESCRIPTOR.provider_id(),
+            session_id,
+            &params.resume_handle,
+        )
+        .await;
+        for helper in established.restored_helpers_mut() {
+            helper.prior_emitted = read_prior_emitted(
+                &self.ports.usage,
+                DESCRIPTOR.provider_id(),
+                session_id,
+                &helper.thread_id,
+            )
+            .await;
+        }
+        let answer_steer = established.take_answer_steer();
+        let opened = parts.establishment.open(established, prior_emitted).await;
+        let inbound = opened.record.inbound.clone();
+        claim.install(inbound.clone());
+        self.spawn_session_task(parts, opened);
+        if let Some(answer_steer) = answer_steer {
+            parts.answer_steers.send(answer_steer, inbound);
+        }
+        Ok(resumed.result)
+    }
+
+    /// The person's restart of a session whose service stayed down: the service of the home that
+    /// holds its conversation starts again and its recovery resumes the session with the rest; a
+    /// session the service holds no record of is resumed as a resume is. Either resume carries the
+    /// person's answers the session's held lead is owed. Fails as the service's start fails.
+    pub(crate) async fn restart_session(
+        &self,
+        params: ResumeSessionParams,
+    ) -> Result<DriverResumeResult, DriverError> {
+        let parts = self.parts()?;
+        let service = parts
+            .registry
+            .service_for_conversation(
+                &params.provider_account_id,
+                CodexConversationHome::read(&params.runtime_metadata),
+            )
+            .await?;
+        let held_lead_continue =
+            params
+                .held_run_continue
+                .clone()
+                .map(|held_run_continue| CodexHeldLeadContinue {
+                    held_run_continue,
+                    live_runs: params.live_runs.clone(),
+                    agent_id: params.agent_id,
+                });
+        match parts
+            .recovery
+            .restart_for_person(&service, params.session_id, held_lead_continue)
+            .await?
+        {
+            Some(result) => Ok(result),
+            None => Box::pin(self.resume_session(params)).await,
+        }
+    }
+
+    /// Moves the live session onto a fork of its conversation after a recorded boundary. Fails
+    /// with `CodexError::Transport` with no live record, and as the fork fails.
+    pub(crate) async fn move_session_to_fork(
+        &self,
+        params: MoveSessionToForkParams,
+    ) -> Result<MoveSessionToForkResult, DriverError> {
+        let parts = self.parts()?;
+        let claim = parts.slots.claim_establishing(params.session_id).await?;
+        let Some(inbound) = claim.live() else {
+            return Err(CodexError::Transport {
+                detail: format!("No live Codex session for \"{}\".", params.session_id),
+                cause: None,
+            }
+            .into());
+        };
+        let moved = call_codex_session(&inbound, |reply| CodexSessionCall::MoveToFork {
+            params,
+            reply,
+        })
+        .await??;
+        Ok(moved)
+    }
+
+    /// Moves the sessions of each of the driver's services not serving the installed build onto
+    /// it; run at every check, so a service a failed move left behind moves at the next. None is
+    /// live before the session pieces are composed.
+    pub(crate) fn move_to_provider_build(&self, change: &ProviderBuildChange) {
+        if let Some(parts) = self.parts.get() {
+            parts.recovery.move_to_provider_build(change);
+        }
+    }
+
+    /// Deletes every conversation the session opened from its account's home, and its helpers'
+    /// role files; a service that leaves a delete unanswered is restarted through the recovery,
+    /// its other sessions' conversations resumed on the new process. Fails with every step that
+    /// failed, after the rest were tried, and as the session pieces cannot be composed.
+    pub(crate) async fn purge_session(
+        &self,
+        params: PurgeSessionParams,
+    ) -> Result<(), DriverError> {
+        purge_codex_conversations(
+            &self.registry,
+            &self.parts()?.recovery,
+            &self.helper_roles_folder,
+            CODEX_SERVICE_STARTUP_TIMEOUT,
+            &params,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Closes the session: its command list, side questions and asks go, and a live record's close
+    /// is marked, so a turn that ends now ends as closed and no turn starts, and its turns are
+    /// stopped; then, after any transition in flight settles, each run the record held ends as the
+    /// daemon's intended close, and the record is let go; the conversations it moved off are
+    /// released last. A session with no record needs nothing more.
+    pub(crate) async fn close_session(
+        &self,
+        params: CloseSessionParams,
+    ) -> Result<(), DriverError> {
+        let Some(parts) = self.parts.get() else {
+            return Ok(());
+        };
+        let session_id = params.session_id;
+        parts.provider_commands.forget_session(session_id);
+        for service in self.registry.services() {
+            service.forget_session_reading(&session_id);
+        }
+        parts.hand_off.forget_session(session_id);
+        parts.peer_delivery.forget_session(session_id);
+        // Before the claim, which refuses run control while it holds the slot; a transition in
+        // flight runs no turn. The side questions' copies are let go beside the session's own
+        // interrupts, so a wedged service holds neither behind the other.
+        let (mut runs, ()) = futures::join!(
+            async {
+                match parts.slots.require_live(session_id) {
+                    Ok(inbound) => stop_closing_turns(parts, &inbound).await,
+                    Err(_no_record) => Vec::new(),
+                }
+            },
+            parts.side_questions.forget_session(session_id),
+        );
+        let claim = parts.slots.claim_closing(session_id).await;
+        if let Some(inbound) = claim.live() {
+            // A task that let its record go first holds no run. A run whose interrupted turn
+            // already ended is held no more, and its end is the close's all the same.
+            let held =
+                call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::BeginClose { reply })
+                    .await
+                    .unwrap_or_default();
+            for run_id in held {
+                if !runs.contains(&run_id) {
+                    runs.push(run_id);
+                }
+            }
+            for run_id in runs {
+                if let Err(error) = parts.engine.end_turn_on_close(run_id).await {
+                    tracing::warn!(
+                        error = &*error as &(dyn std::error::Error + 'static),
+                        %session_id,
+                        %run_id,
+                        "the run of a closed codex session could not be ended"
+                    );
+                }
+            }
+            let_go_codex_session_record(&inbound, CodexRecordExit::SessionClosed).await;
+        }
+        claim.close();
+        drop(claim);
+        parts.release.forget_session(&session_id).await;
+        parts.adoptions.forget_session(session_id);
+        self.stopped_helpers.forget_session(session_id);
+        self.forget_relayed_commands(session_id).await;
+        Ok(())
+    }
+
+    /// Shuts the driver down as the daemon stops, every step ended by `deadline` and the first one
+    /// it cuts logged. A record let go here sends nothing, so a later daemon resumes its
+    /// conversation by its handle.
+    pub(crate) async fn shutdown(&self, intent: DaemonStopIntent, deadline: Instant) {
+        // No establishment starts from here, and the export drain ends at once, refusing what its
+        // hand-off still holds.
+        self.tasks.close();
+        self.exports.stop();
+        self.export_tasks.close();
+        self.slots.refuse_establishing();
+        let mut cut_step = None;
+        // Every side question's copy stops first, since its service may outlive the daemon: a live
+        // session's copy whose turn started is let go here, a resting session's by its own task,
+        // and one still starting its turn by its ask. A copy whose let-go the deadline cuts runs
+        // its turn on until its service's next start.
+        let copies_stopped = async {
+            if let Some(parts) = self.parts.get() {
+                parts.side_questions.stop_every_copy().await;
+            }
+        };
+        if timeout_at(deadline, copies_stopped).await.is_err() {
+            cut_step = Some("stopping the side questions' copies");
+        }
+        // A service the daemon does not own runs on, so its open turns are interrupted.
+        if intent == DaemonStopIntent::Stop {
+            self.interrupt_joined_turns(deadline).await;
+        }
+        // Every service the driver dials stops before the records go, so no record let go sends
+        // anything, no interrupt among it.
+        self.registry.shutdown(intent, deadline).await;
+        // Each transition in flight is waited out and each live record let go, so its session's
+        // task ends; a record claimed past the deadline is dropped with the driver.
+        let records_let_go = async {
+            for session_id in self.slots.held_sessions() {
+                let claim = self.slots.claim_closing(session_id).await;
+                if let Some(inbound) = claim.live() {
+                    let_go_codex_session_record(&inbound, CodexRecordExit::SessionContinues).await;
+                    claim.vacate();
+                }
+            }
+        };
+        if timeout_at(deadline, records_let_go).await.is_err() {
+            cut_step = cut_step.or(Some("letting each live record go"));
+        }
+        // The sessions' tasks first: a session still draining its queue charges what it cannot
+        // file on the export tasks, so each such write is spawned before their wait begins.
+        let tasks_ended = async {
+            self.tasks.wait().await;
+            self.export_tasks.wait().await;
+        };
+        if timeout_at(deadline, tasks_ended).await.is_err() {
+            cut_step = cut_step.or(Some("waiting for the driver's tasks"));
+        }
+        if let Some(step) = cut_step {
+            tracing::warn!(
+                step,
+                "the Codex driver's shutdown was cut at the stop's deadline"
+            );
+        }
+    }
+
+    /// The run behind a call of the daemon's tools: `_meta.threadId` names the conversation that
+    /// made it, the session's own giving its running run and a helper's giving that helper's child
+    /// run; `_meta.itemId`, where Codex knows it, is the call's own id. A `_meta` naming no
+    /// conversation, or naming it with something other than text, gives no run.
+    pub(crate) fn calling_run(
+        &self,
+        session_id: SessionId,
+        call_meta: Map<String, Value>,
+    ) -> Option<AgentToolCaller> {
+        let meta: CodexToolCallMeta = serde_json::from_value(Value::Object(call_meta)).ok()?;
+        let thread_id = filter_non_empty(meta.thread_id)?;
+        let run_id = self
+            .views
+            .lead_run_on(session_id, &thread_id)
+            .or_else(|| self.run_routes.helper_run_on(session_id, &thread_id))?;
+        Some(AgentToolCaller {
+            run_id,
+            tool_call_id: filter_non_empty(meta.item_id)
+                .and_then(|item_id| ToolCallId::new(item_id).ok()),
+        })
+    }
+
+    /// Where the session's process stands: a live record on a service that is up is `Live`; one
+    /// being established again, or whose service is on its way back, is `Restarting`; anything
+    /// else, a crash loop or a closing session included, is `Down`. A read of the driver's own
+    /// tables.
+    pub(crate) fn session_process_state(&self, session_id: SessionId) -> SessionProcessState {
+        match self.slots.describe_holder(session_id) {
+            Some(CodexSessionSlotState::Establishing) => SessionProcessState::Restarting,
+            Some(CodexSessionSlotState::Closing) | None => SessionProcessState::Down,
+            Some(CodexSessionSlotState::Live) => match self.views.service(session_id) {
+                Some(service) if service.is_coming_back() => SessionProcessState::Restarting,
+                Some(service) if service.is_serving() => SessionProcessState::Live,
+                Some(_) | None => SessionProcessState::Down,
+            },
+        }
+    }
+
+    /// Whether a run on `session_id` brings a Codex service up: `false` while the session's
+    /// conversation is loaded on a service that runs, or, with none loaded, while the service of
+    /// `provider_account_id`, the account the run is admitted against, runs. A home that cannot
+    /// be resolved reads as a start, which then fails on it.
+    pub(crate) async fn starts_process(
+        &self,
+        session_id: SessionId,
+        provider_account_id: ProviderAccountId,
+    ) -> bool {
+        let service = match self.views.service(session_id) {
+            Some(service) => service,
+            None => match self.registry.service_for(&provider_account_id).await {
+                Ok(service) => service,
+                Err(_) => return true,
+            },
+        };
+        service.connection().is_err()
+    }
+
+    /// The messages of a continue Codex holds in the session's conversation. A continue sends its
+    /// messages in one turn under the first one's id, so that id found on a listed turn means
+    /// every message was taken; a conversation Codex lists no turn of took none. Fails with
+    /// `CodexError::Transport` with no live record, and as the read fails.
+    pub(crate) async fn find_taken_messages(
+        &self,
+        params: FindTakenMessagesParams,
+    ) -> Result<TakenMessages, DriverError> {
+        let Some(first) = params.message_ids.first() else {
+            return Ok(TakenMessages { taken: Vec::new() });
+        };
+        let inbound = self.slots.require_live(params.session_id)?;
+        let reading = call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
+            thread_id: None,
+            reply,
+        })
+        .await?;
+        let first = first.to_string();
+        let listing = find_codex_turn(
+            &*reading.connection?,
+            &reading.thread_id,
+            CodexSoughtMessage {
+                message_id: &first,
+                opener_id: None,
+                turn_id: None,
+            },
+        )
+        .await?;
+        let taken: Vec<QueueItemId> = match listing {
+            CodexTurnListing::Listed { .. } => params.message_ids,
+            CodexTurnListing::Unlisted
+            | CodexTurnListing::Empty
+            | CodexTurnListing::Indeterminate => Vec::new(),
+        };
+        Ok(TakenMessages { taken })
+    }
+
+    // Sends `turn/interrupt` for every open turn of each live session on a service the daemon does
+    // not own, all at once, and waits for the answers until `deadline`. One refused, failed or
+    // still unanswered then is logged and never sent again; the next start tries again.
+    async fn interrupt_joined_turns(&self, deadline: Instant) {
+        let mut interrupts = Vec::new();
+        for session_id in self.slots.held_sessions() {
+            let Some(conversation) = self.views.conversation(session_id) else {
+                continue;
+            };
+            if conversation.service.kind().is_daemons_own() {
+                continue;
+            }
+            let turn_ids = self.views.open_turn_ids(session_id);
+            if turn_ids.is_empty() {
+                continue;
+            }
+            let connection = match conversation.service.connection() {
+                Ok(connection) => connection,
+                Err(error) => {
+                    tracing::warn!(
+                        %session_id,
+                        error = &error as &(dyn Error + 'static),
+                        "the Codex service a stopped session runs on could not be reached, so its \
+                         open turns are not interrupted"
+                    );
+                    continue;
+                }
+            };
+            for turn_id in turn_ids {
+                let connection = Arc::clone(&connection);
+                let thread_id = conversation.thread_id.clone();
+                interrupts.push(async move {
+                    if let Err(error) =
+                        interrupt_codex_turn(&connection, &thread_id, &turn_id).await
+                    {
+                        tracing::warn!(
+                            %session_id,
+                            %turn_id,
+                            error = &error as &(dyn Error + 'static),
+                            "Codex did not take the interrupt of a stopped session's open turn"
+                        );
+                    }
+                });
+            }
+        }
+        if timeout_at(deadline, join_all(interrupts)).await.is_err() {
+            tracing::warn!(
+                "Codex had not answered every interrupt of the stopped sessions' open turns by the \
+                 stop's deadline, so the ones still waiting are withdrawn"
+            );
+        }
+    }
+}
+
+// Marks the close on the live record `inbound` reaches, so a turn that ends now ends as closed and
+// a turn start is refused, then interrupts each run it holds through run control, since Codex keeps
+// a turn running once no client is subscribed: a live turn is interrupted, and a start in flight is
+// withdrawn, its turn interrupted once Codex names it. Codex answers an interrupt once the turn
+// stopped, so the close waits for each answer and for the session to go idle within the let-go's
+// bound, and past it goes on, logged. Answers the runs it interrupted.
+async fn stop_closing_turns(
+    parts: &CodexDriverParts,
+    inbound: &CodexSessionInboundSender,
+) -> Vec<RunId> {
+    let session_id = inbound.session_id();
+    // A task that let its record go first holds no run.
+    let Ok(runs) =
+        call_codex_lifecycle(inbound, |reply| CodexLifecycleCall::BeginClose { reply }).await
+    else {
+        return Vec::new();
+    };
+    let stopped = tokio::time::timeout(CODEX_LET_GO_TIMEOUT, async {
+        futures::future::join_all(runs.iter().map(|run_id| async move {
+            if let Err(error) = parts.run_control.interrupt_run(*run_id).await {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    %session_id,
+                    %run_id,
+                    "the turn of a closing codex session's run could not be interrupted"
+                );
+            }
+        }))
+        .await;
+        // A record let go meanwhile has no turn left to wait for.
+        let _idle = wait_for_codex_turns(inbound, CodexTurnWait::Idle, None).await;
+    })
+    .await;
+    if stopped.is_err() {
+        tracing::warn!(
+            %session_id,
+            "a closing codex session's turns did not stop within the close's bound"
+        );
+    }
+    runs
+}

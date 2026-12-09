@@ -426,8 +426,8 @@ async fn list_terminal_sessions(
         let descriptor = providers.descriptor(provider)?;
         terminal_providers.push(TerminalSessionProvider {
             provider: provider.clone(),
-            name: declaration_text(descriptor.name()),
-            resume_command: declaration_text(descriptor.terminal_resume_command()),
+            name: declaration_text(descriptor.name),
+            resume_command: declaration_text(descriptor.terminal_resume_command),
         });
     }
     Ok(ProviderTerminalSessionListResponse {

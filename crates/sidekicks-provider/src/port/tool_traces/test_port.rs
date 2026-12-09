@@ -12,7 +12,7 @@ use crate::port::tool_traces::{ToolTrace, ToolTraces};
 
 /// Keeps every trace it is handed; its switch, off at first, only answers `is_recording`.
 #[derive(Default)]
-pub(crate) struct KeptToolTraces {
+pub struct KeptToolTraces {
     is_recording: AtomicBool,
     traces: Mutex<Vec<ToolTrace>>,
     // Woken at each trace handed.
@@ -21,17 +21,17 @@ pub(crate) struct KeptToolTraces {
 
 impl KeptToolTraces {
     /// Turns the switch on or off.
-    pub(crate) fn set_recording(&self, is_recording: bool) {
+    pub fn set_recording(&self, is_recording: bool) {
         self.is_recording.store(is_recording, Ordering::SeqCst);
     }
 
     /// Each trace handed so far, in order.
-    pub(crate) fn traces(&self) -> Vec<ToolTrace> {
+    pub fn traces(&self) -> Vec<ToolTrace> {
         lock(&self.traces).clone()
     }
 
     /// Each trace handed, once at least `count` have been.
-    pub(crate) async fn wait_for(&self, count: usize) -> Vec<ToolTrace> {
+    pub async fn wait_for(&self, count: usize) -> Vec<ToolTrace> {
         loop {
             let handed = self.handed.notified();
             tokio::pin!(handed);

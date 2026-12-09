@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde_json::json;
 use sidekicks_contracts::attention::{
     AttentionItem, AttentionProjection, AttentionSeenSubject, AttentionSeverity,
@@ -6,6 +8,7 @@ use sidekicks_contracts::attention::{
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_provider::driver::stand_in_providers::stand_in_descriptor_of;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::events::session::appender::SessionEventLinkage;
@@ -121,7 +124,8 @@ async fn named_session_log() -> AttentionTestLog {
 }
 
 fn read(log: &AttentionTestLog, request: &AttentionSubscribeRequest) -> AttentionProjection {
-    read_attention_projection(&log.database.reader(), request, stand_in_descriptor_of)
+    let find_descriptor: ProviderDescriptorLookup = Arc::new(stand_in_descriptor_of);
+    read_attention_projection(&log.database.reader(), request, &find_descriptor)
         .expect("the projection reads")
 }
 

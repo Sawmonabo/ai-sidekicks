@@ -12,14 +12,14 @@ use crate::port::reviewer_denial::{ProviderReviewerDenial, ReviewerDenialPort};
 
 /// The approval pipeline's intake as a test sees it: each block's `is_overridable`, in order, and
 /// each release handed to `on_release`.
-pub(crate) struct RecordingReviewerDenials {
+pub struct RecordingReviewerDenials {
     overridable: Mutex<Vec<bool>>,
     on_release: Box<dyn Fn(&RuntimeBindingId) + Send + Sync>,
 }
 
 impl RecordingReviewerDenials {
     /// An intake that hands each binding whose held presses are released to `on_release`.
-    pub(crate) fn new(on_release: impl Fn(&RuntimeBindingId) + Send + Sync + 'static) -> Self {
+    pub fn new(on_release: impl Fn(&RuntimeBindingId) + Send + Sync + 'static) -> Self {
         Self {
             overridable: Mutex::default(),
             on_release: Box::new(on_release),
@@ -27,7 +27,7 @@ impl RecordingReviewerDenials {
     }
 
     /// Whether each block taken so far may be allowed once, in the order taken.
-    pub(crate) fn overridable(&self) -> Vec<bool> {
+    pub fn overridable(&self) -> Vec<bool> {
         lock(&self.overridable).clone()
     }
 }

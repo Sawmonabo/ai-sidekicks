@@ -309,7 +309,7 @@ pub enum StandaloneTerminalActivity {
 
 impl ProviderCommandsSubscription {
     /// A subscription that runs `end` once when it drops.
-    pub(crate) fn new(end: impl FnOnce() + Send + 'static) -> Self {
+    pub fn new(end: impl FnOnce() + Send + 'static) -> Self {
         Self {
             end: Some(Box::new(end)),
         }

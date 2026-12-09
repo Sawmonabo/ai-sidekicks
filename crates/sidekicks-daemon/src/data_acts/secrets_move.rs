@@ -27,7 +27,7 @@ use sidekicks_contracts::keychain::KeychainRefusalCause;
 use sidekicks_platforms::{
     KeychainItemRefusal, KeychainSignIn, SignInMoveError, Spawner, sign_in_move,
 };
-use sidekicks_provider::driver::{PROVIDER_REGISTRATIONS, ProviderDescriptor, descriptor_of};
+use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::HeldWorkEnd;
 
@@ -36,6 +36,7 @@ use crate::data_acts::mode_outcome::{
     run_data_folder_mode, store_unavailable, write_mode_outcome,
 };
 use crate::data_acts::provider_accounts::{helper_mode_services, read_account_homes};
+use crate::provider_table::{PROVIDER_REGISTRATIONS, table_descriptor_lookup};
 
 // One registered account's provider sign-in kept in the login keychain, with its provider, which
 // a refusal names.
@@ -157,6 +158,7 @@ async fn name_keychain_sign_ins(
     let services = helper_mode_services(folders)
         .await
         .map_err(|failure| DaemonModeOutcome::failed(describe_error(&failure)))?;
+    let find_descriptor = table_descriptor_lookup();
     let mut sign_ins = Vec::new();
     for registration in PROVIDER_REGISTRATIONS {
         let legs = (registration.helper_mode_account_legs)(&services);
@@ -165,7 +167,7 @@ async fn name_keychain_sign_ins(
             .filter(|home| home.provider == registration.descriptor.id)
         {
             let account_folders = home
-                .folders(descriptor_of)
+                .folders(&find_descriptor)
                 .map_err(|failure| not_started("an account's folders are not known", &failure))?;
             let sign_in = legs.keychain_sign_in(&account_folders).map_err(|failure| {
                 not_started("an account's sign-in could not be named", &failure)
@@ -220,7 +222,7 @@ where
             write!(
                 error.message,
                 "; a {} sign-in it had moved could not be put back: {}",
-                provider_sign_in.provider.name(),
+                provider_sign_in.provider.name,
                 describe_error(&failure)
             )
             .expect("a string takes every write");
@@ -239,7 +241,7 @@ fn sign_ins_refused(
         sign_in_refusal_cause(refusal),
         format!(
             "the {} sign-ins could not be moved: {}",
-            provider.name(),
+            provider.name,
             describe_error(refusal)
         ),
     )
@@ -275,10 +277,10 @@ mod tests {
     use sidekicks_contracts::daemon::secrets_place::SecretsMoveDestination;
     use sidekicks_contracts::keychain::KeychainRefusalCause;
     use sidekicks_platforms::{KeychainItemRefusal, KeychainSignIn, SignInMoveError};
-    use sidekicks_provider::driver::PROVIDER_REGISTRATIONS;
 
     use super::{ProviderSignIn, move_sign_ins_then};
     use crate::data_acts::mode_outcome::keychain_unavailable;
+    use crate::provider_table::PROVIDER_REGISTRATIONS;
 
     // Two accounts' sign-ins move toward the files and either the second's keychain read or the
     // secrets' own move after both is refused as a locked keychain: every sign-in already in its

@@ -1,0 +1,99 @@
+[package]
+name = "sidekicks-provider-codex"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Codex's driver over the shared provider crate, with its generated protocol types."
+license.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+anyhow.workspace = true
+# The loopback stand-in endpoint the compaction calibration runs a provider build against.
+axum = { workspace = true, features = ["http1", "tokio"] }
+base16ct.workspace = true
+base64.workspace = true
+blake3.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+jiff.workspace = true
+memchr.workspace = true
+notify.workspace = true
+opentelemetry-proto.workspace = true
+process-wrap.workspace = true
+regex-lite.workspace = true
+rusqlite.workspace = true
+secrecy.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+serde_with.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+shlex.workspace = true
+sidekicks-contracts.workspace = true
+sidekicks-ipc.workspace = true
+sidekicks-platforms.workspace = true
+sidekicks-policy.workspace = true
+sidekicks-provider.workspace = true
+sidekicks-std.workspace = true
+sidekicks-store.workspace = true
+sidekicks-workspace.workspace = true
+starlark.workspace = true
+strum.workspace = true
+subtle.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# The sockets served by Codex test fixtures.
+interprocess.workspace = true
+rstest.workspace = true
+# The scripted caller reader the caller check's tests use.
+sidekicks-ipc = { workspace = true, features = ["test-support"] }
+# The stand-in programs, the harness's test names and the socket folders the tests use.
+sidekicks-platforms = { workspace = true, features = ["test-support"] }
+# The stand-in providers, the test registry, the account and memory-import fixtures and the command
+# channel's parties the tests use.
+sidekicks-provider = { workspace = true, features = ["test-support"] }
+# The keyed lock's count of queued holders, which tells a rule file's second write waiting on the
+# first, and the scheduler's names of waiting jobs the export tests read.
+sidekicks-std = { workspace = true, features = ["test-support"] }
+# The test database the tests build on.
+sidekicks-store = { workspace = true, features = ["test-support"] }
+# The paused clock the drivers' and the command waits' tests drive.
+tokio = { workspace = true, features = ["test-util"] }
+
+[build-dependencies]
+# Codex's app-server protocol types, generated from the release's schema bundle after its hash is
+# checked.
+base16ct.workspace = true
+serde_json.workspace = true
+sha3.workspace = true
+typify.workspace = true
+zstd.workspace = true
+
+[features]
+# The stand-in Codex service other crates' tests run as Codex, with the two lasting services one
+# daemon starts on the stand-in.
+test-support = [
+  "sidekicks-platforms/test-support",
+  "sidekicks-provider/test-support",
+  "sidekicks-std/test-support",
+]
+
+[lints]
+workspace = true

@@ -164,7 +164,7 @@ impl From<AttentionReadError> for HandlerError {
 pub fn read_attention_projection(
     reader: &Connection,
     request: &AttentionSubscribeRequest,
-    find_descriptor: ProviderDescriptorLookup,
+    find_descriptor: &ProviderDescriptorLookup,
 ) -> Result<AttentionProjection, AttentionReadError> {
     let snapshot = reader.unchecked_transaction()?;
     let session_name = request

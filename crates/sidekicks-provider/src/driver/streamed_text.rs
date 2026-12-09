@@ -19,16 +19,16 @@ pub(crate) const STREAMED_TEXT_PIECE_INTERVAL: Duration = Duration::from_millis(
 
 /// One piece of a message, to be stored as one row of the message `key`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct StreamedTextPiece<K = String> {
+pub struct StreamedTextPiece<K = String> {
     /// The provider's key for the message.
-    pub(crate) key: K,
+    pub key: K,
     /// The text the piece carries.
-    pub(crate) text: String,
+    pub text: String,
 }
 
 /// How a message ended once its final text arrived.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum StreamedTextCompletion {
+pub enum StreamedTextCompletion {
     /// The streamed text is a prefix of the final text; the last piece carries the rest.
     Completed {
         /// The message's last piece, `None` when nothing was left to send.
@@ -57,7 +57,7 @@ struct StreamedMessage<K> {
 
 /// The messages a provider is streaming on one session, in the order they opened, each under the
 /// provider's key for it.
-pub(crate) struct StreamedText<K = String> {
+pub struct StreamedText<K = String> {
     /// The open messages, oldest first; a session streams only a few at once.
     messages: Vec<StreamedMessage<K>>,
 }
@@ -73,7 +73,7 @@ impl<K> Default for StreamedText<K> {
 impl<K: Eq + Clone> StreamedText<K> {
     /// Adds `delta` to the message `key` of `turn_id`, opening it, at `now`. Returns the deadline
     /// the delta goes out by when this delta armed it, `None` when one was already armed.
-    pub(crate) fn append<Q>(
+    pub fn append<Q>(
         &mut self,
         key: &Q,
         turn_id: &str,
@@ -110,7 +110,7 @@ impl<K: Eq + Clone> StreamedText<K> {
     }
 
     /// The earliest deadline still armed, for the driver's one timer.
-    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+    pub fn next_deadline(&self) -> Option<Instant> {
         self.messages
             .iter()
             .filter_map(|message| message.due_at)
@@ -118,7 +118,7 @@ impl<K: Eq + Clone> StreamedText<K> {
     }
 
     /// The pieces whose interval has passed by `now`, in the order their messages opened.
-    pub(crate) fn due(&mut self, now: Instant) -> Vec<StreamedTextPiece<K>> {
+    pub fn due(&mut self, now: Instant) -> Vec<StreamedTextPiece<K>> {
         self.messages
             .iter_mut()
             .filter(|message| message.due_at.is_some_and(|due_at| due_at <= now))
@@ -134,7 +134,7 @@ impl<K: Eq + Clone> StreamedText<K> {
     /// Ends the message `key` with the provider's `final_text`: what streamed and the rest of the
     /// final text go out as the last piece, or the whole text as the only one when nothing
     /// streamed.
-    pub(crate) fn complete<Q>(&mut self, key: &Q, final_text: &str) -> StreamedTextCompletion
+    pub fn complete<Q>(&mut self, key: &Q, final_text: &str) -> StreamedTextCompletion
     where
         K: Borrow<Q>,
         Q: Eq + ?Sized,
@@ -161,7 +161,7 @@ impl<K: Eq + Clone> StreamedText<K> {
 
     /// Drops the message `key` and what still waits on it, which the provider says it will never
     /// finish. Returns whether pieces of it were already handed out, which stay.
-    pub(crate) fn discard<Q>(&mut self, key: &Q) -> bool
+    pub fn discard<Q>(&mut self, key: &Q) -> bool
     where
         K: Borrow<Q>,
         Q: Eq + ?Sized,
@@ -172,7 +172,7 @@ impl<K: Eq + Clone> StreamedText<K> {
 
     /// Ends every message of `turn_id`, which ended without finishing them, and returns what still
     /// waited on each.
-    pub(crate) fn end_turn(&mut self, turn_id: &str) -> Vec<StreamedTextPiece<K>> {
+    pub fn end_turn(&mut self, turn_id: &str) -> Vec<StreamedTextPiece<K>> {
         let (ended, open) = std::mem::take(&mut self.messages)
             .into_iter()
             .partition(|message| message.turn_id == turn_id);
@@ -181,7 +181,7 @@ impl<K: Eq + Clone> StreamedText<K> {
     }
 
     /// Ends every message, once the session's stream ends, and returns what still waited on each.
-    pub(crate) fn end_all(&mut self) -> Vec<StreamedTextPiece<K>> {
+    pub fn end_all(&mut self) -> Vec<StreamedTextPiece<K>> {
         last_pieces(std::mem::take(&mut self.messages))
     }
 

@@ -50,17 +50,17 @@ pub enum McpProbeScope {
 
 /// One binding the probe starts, and what the provider must be sent to start it.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct McpProbeTarget {
+pub struct McpProbeTarget {
     /// The binding.
-    pub(crate) binding: McpServerBindingRef,
+    pub binding: McpServerBindingRef,
     /// What the provider must be sent to start it.
-    pub(crate) start: McpProbeStart,
+    pub start: McpProbeStart,
 }
 
 /// What a probe sends the provider to start one binding. The declaration never travels with it:
 /// where one is sent, the driver re-reads it from where it lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum McpProbeStart {
+pub enum McpProbeStart {
     /// The provider loads it by its own config at the binding's root; nothing is sent.
     LoadedByProvider,
     /// Its entry in the person's config is off by default and is switched on by its name.
@@ -209,7 +209,7 @@ pub struct McpProbeReading {
 
 impl McpProbeScope {
     /// Whether the scope takes `binding`.
-    pub(crate) fn contains(&self, binding: &McpServerBindingRef) -> bool {
+    pub fn contains(&self, binding: &McpServerBindingRef) -> bool {
         match self {
             Self::None => false,
             Self::EveryBinding => true,

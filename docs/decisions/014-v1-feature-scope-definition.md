@@ -65,7 +65,7 @@ Two behaviors inside V1 features ship whole in V1:
 
 ### Out of Scope
 
-The product has one user, so what exists only to sell to or govern an organization of other people is out of scope: enterprise sign-on (OIDC and SAML), compliance mappings (SOC 2, ISO 27001, HIPAA, FedRAMP), HSM custody, WAF guidance, Helm charts, SLA support, multi-region sign-up discovery, and server-side telemetry. The app collects no usage analytics. The product builds no agent runtime of its own and no provider marketplace: V1 is Claude Code and Codex, and a later provider is one more driver behind [Spec-004 §Scope](../specs/004-provider-driver-contract-and-capabilities.md#scope)'s driver interface: its own folder and one registration line, with nothing outside them naming it.
+The product has one user, so what exists only to sell to or govern an organization of other people is out of scope: enterprise sign-on (OIDC and SAML), compliance mappings (SOC 2, ISO 27001, HIPAA, FedRAMP), HSM custody, WAF guidance, Helm charts, SLA support, multi-region sign-up discovery, and server-side telemetry. The app collects no usage analytics. The product builds no agent runtime of its own and no provider marketplace: V1 is Claude Code and Codex, and a later provider is one more driver behind [Spec-004 §Scope](../specs/004-provider-driver-contract-and-capabilities.md#scope)'s driver interface: its own crate and one registration line, with nothing outside them naming it.
 
 ### Thesis — Why This Option
 

@@ -6,18 +6,18 @@
 use std::error::Error;
 
 pub mod decimal;
-pub(crate) mod export_status;
+pub mod export_status;
 mod fetch;
 pub mod held;
 pub mod list;
-pub(crate) mod live;
-pub(crate) mod quote;
+pub mod live;
+pub mod quote;
 pub mod receiver;
 pub mod rule;
 pub mod store;
-#[cfg(test)]
-pub(crate) mod test_fixture;
-pub(crate) mod usage_files;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_fixture;
+pub mod usage_files;
 
 /// A failure a pricing port or store answers, boxed so each port keeps its own error type.
-pub(crate) type BoxedError = Box<dyn Error + Send + Sync>;
+pub type BoxedError = Box<dyn Error + Send + Sync>;

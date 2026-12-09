@@ -46,7 +46,7 @@ pub struct RecordedServices {
 
 /// Runs `future` to its end, or until `deadline` where the daemon's stop gives one. Fails with
 /// `Elapsed` once the deadline cut it.
-pub(crate) async fn run_until<F: Future>(
+pub async fn run_until<F: Future>(
     deadline: Option<Instant>,
     future: F,
 ) -> Result<F::Output, Elapsed> {
@@ -58,7 +58,7 @@ pub(crate) async fn run_until<F: Future>(
 
 /// The deadline of a daemon stop begun now: the daemon's whole stop bound from this instant.
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn daemon_stop_deadline() -> Instant {
+pub fn daemon_stop_deadline() -> Instant {
     Instant::now()
         + std::time::Duration::from_millis(
             sidekicks_contracts::daemon::lifecycle::DAEMON_STOP_DRAIN_BOUND_MS,

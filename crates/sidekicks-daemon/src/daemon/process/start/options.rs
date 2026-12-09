@@ -47,7 +47,7 @@ pub(crate) struct DaemonStartOptions {
     /// The service log's files, which the diagnostic-log expiry leaves the live one of alone.
     pub(crate) service_log_files: ServiceLogFiles,
     /// The providers whose drivers the start builds, in their order: the one table of providers,
-    /// or in a test a table whose drivers run over services the test scripts.
+    /// or none for the isolated program.
     pub(crate) provider_registrations: &'static [ProviderRegistration],
 }
 

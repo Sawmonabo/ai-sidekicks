@@ -157,7 +157,7 @@ impl Fixture {
             Arc::clone(&reads),
             Arc::clone(&writer),
             data_folder.to_owned(),
-            stand_in_descriptor_of,
+            Arc::new(stand_in_descriptor_of),
         ));
         let home_lock = Arc::new(AccountHomeLock::default());
         let accounts_in_flight = Arc::new(AccountsInFlight::default());

@@ -12,7 +12,7 @@ const PROVIDER_AUTH_DETAIL_MAX_LEN: usize = 512;
 /// admission, yet stays apart from a signed-out one, so a person can tell probe health from
 /// credential state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DriverAuthProbeStatus {
+pub enum DriverAuthProbeStatus {
     /// Signed in.
     Authenticated,
     /// Signed out.
@@ -26,7 +26,7 @@ pub(crate) enum DriverAuthProbeStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DriverAuthProbeResult {
     /// What the probe found.
-    pub(crate) status: DriverAuthProbeStatus,
+    pub status: DriverAuthProbeStatus,
     /// The provider's account or plan descriptor, which can hold an email address: shown to the
     /// person and never stored or carried on an event.
     pub(crate) detail: Option<FreeFormText<PROVIDER_AUTH_DETAIL_MAX_LEN>>,
@@ -34,7 +34,7 @@ pub struct DriverAuthProbeResult {
 
 /// A probe's answer with `detail` cut to its cap, and dropped where it is still not valid text,
 /// since `status` alone carries the decision.
-pub(crate) fn build_auth_probe_result(
+pub fn build_auth_probe_result(
     status: DriverAuthProbeStatus,
     detail: &str,
 ) -> DriverAuthProbeResult {

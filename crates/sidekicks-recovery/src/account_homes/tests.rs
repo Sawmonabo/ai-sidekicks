@@ -33,8 +33,12 @@ use super::LeftoverMintedHomes;
 async fn a_start_removes_only_the_homes_minted_for_accounts_no_row_took() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) =
-        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let (registry, _writer) = open_test_registry(
+        &database,
+        data_folder.path(),
+        Arc::new(stand_in_descriptor_of),
+    )
+    .await;
     let stranded = registry
         .mint(first_provider())
         .expect("a stranded account is minted");

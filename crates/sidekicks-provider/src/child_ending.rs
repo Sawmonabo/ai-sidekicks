@@ -12,10 +12,10 @@ use tokio::time::{Instant, Sleep, timeout_at};
 
 /// The ends asked of one child, sent to the task that owns it; a kill is never replaced by a stop.
 /// Dropped, its owner kills the child.
-pub(crate) struct ChildEnds(watch::Sender<Option<ChildEnd>>);
+pub struct ChildEnds(watch::Sender<Option<ChildEnd>>);
 
 /// The end asked of one child so far, with the kill a stop arms once its grace passes.
-pub(crate) struct ChildEnding {
+pub struct ChildEnding {
     grace: Duration,
     kill_due: Pin<Box<Sleep>>,
     is_kill_armed: bool,
@@ -24,14 +24,14 @@ pub(crate) struct ChildEnding {
 
 impl ChildEnds {
     /// Nothing asked yet, with the receiver the child's owner reads each end from.
-    pub(crate) fn new() -> (Self, watch::Receiver<Option<ChildEnd>>) {
+    pub fn new() -> (Self, watch::Receiver<Option<ChildEnd>>) {
         let (sender, receiver) = watch::channel(None);
         (Self(sender), receiver)
     }
 
     /// Asks the child to end as `end`; the same end asked again or a stop after a kill changes
     /// nothing.
-    pub(crate) fn ask(&self, end: ChildEnd) {
+    pub fn ask(&self, end: ChildEnd) {
         self.0.send_if_modified(|asked| {
             let is_changed = *asked != Some(ChildEnd::Kill) && *asked != Some(end);
             if is_changed {
@@ -44,7 +44,7 @@ impl ChildEnds {
     /// Asks the child to stop and waits for `exited` until `kill_at`, asking a kill once it passes
     /// with the child still running. Answers `exited`'s output, or `None` once the kill was asked;
     /// the child's owner reaps a killed child.
-    pub(crate) async fn stop_until<Exit: Future>(
+    pub async fn stop_until<Exit: Future>(
         &self,
         exited: Exit,
         kill_at: Instant,
@@ -60,7 +60,7 @@ impl ChildEnds {
 
 impl ChildEnding {
     /// Nothing asked yet; a stop asked later arms a kill `grace` after it.
-    pub(crate) fn new(grace: Duration) -> Self {
+    pub fn new(grace: Duration) -> Self {
         Self {
             grace,
             kill_due: Box::pin(tokio::time::sleep(grace)),
@@ -70,7 +70,7 @@ impl ChildEnding {
     }
 
     /// The end asked last, `None` before any.
-    pub(crate) fn asked(&self) -> Option<ChildEnd> {
+    pub fn asked(&self) -> Option<ChildEnd> {
         self.asked
     }
 
@@ -78,7 +78,7 @@ impl ChildEnding {
     /// same end asked again or a stop after a kill changes nothing. Fails as the platform's ask
     /// fails, the end still counted as asked, so a stop that failed is still killed past its grace,
     /// as a canceled sign-in whose stop failed is.
-    pub(crate) fn ask(&mut self, child: &mut dyn ChildWrapper, end: ChildEnd) -> io::Result<()> {
+    pub fn ask(&mut self, child: &mut dyn ChildWrapper, end: ChildEnd) -> io::Result<()> {
         if self.asked == Some(ChildEnd::Kill) || self.asked == Some(end) {
             return Ok(());
         }
@@ -97,7 +97,7 @@ impl ChildEnding {
     }
 
     /// Settles once a stop's grace has passed with no kill asked since; never before a stop.
-    pub(crate) async fn kill_due(&mut self) {
+    pub async fn kill_due(&mut self) {
         if !self.is_kill_armed {
             return std::future::pending().await;
         }
@@ -107,7 +107,7 @@ impl ChildEnding {
 
 /// Asks `child` to stop and waits out `grace`, killing it past that; settles once it exited or
 /// was killed. A failed ask is logged, since the caller has nothing left to do with the child.
-pub(crate) async fn stop_child(child: &mut dyn ChildWrapper, grace: Duration) {
+pub async fn stop_child(child: &mut dyn ChildWrapper, grace: Duration) {
     let mut ending = ChildEnding::new(grace);
     let mut end = ChildEnd::Stop;
     loop {

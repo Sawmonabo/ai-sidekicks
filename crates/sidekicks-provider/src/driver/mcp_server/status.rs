@@ -14,7 +14,7 @@ use sidekicks_ipc::redaction::sanitize_failure_reason;
 
 /// The most code points of a provider's error text a reading keeps: room past the error-message
 /// cap a notice applies when it sends the text.
-pub(crate) const FAILURE_TEXT_MAX_CODE_POINTS: usize = 4 * ERROR_MESSAGE_MAX_LEN;
+pub const FAILURE_TEXT_MAX_CODE_POINTS: usize = 4 * ERROR_MESSAGE_MAX_LEN;
 
 /// What a provider reported about one MCP server for a session: a status it observed, or that it
 /// switched the server off for this conversation or project.
@@ -33,15 +33,15 @@ pub enum McpServerReading {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpServerStatusEmission {
     /// The server's name.
-    pub(crate) server_name: McpServerName,
+    pub server_name: McpServerName,
     /// What the provider reported.
-    pub(crate) reading: McpServerReading,
+    pub reading: McpServerReading,
     /// The provider's error text for the server, untrusted, sanitized before it was cut to a
     /// bound: its credentials, URL queries and paths outside a web address replaced.
-    pub(crate) failure_text: Option<String>,
+    pub failure_text: Option<String>,
     /// The names of the server's tools; `None` where the report carries no list, which is no
     /// claim that the server has none.
-    pub(crate) tool_names: Option<Vec<McpToolName>>,
+    pub tool_names: Option<Vec<McpToolName>>,
 }
 
 /// One server's reading as the daemon reads it, stamped with the leg the producer was bound to.
@@ -80,19 +80,19 @@ pub type McpServerStatusProducer = Arc<dyn McpServerStatusSink>;
 /// A raw row, line or notification a driver's status reader could not turn into a bounded
 /// emission. It is returned, never dropped, so a malformed row shows as a visible gap.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct McpServerStatusIngestRejection {
+pub struct McpServerStatusIngestRejection {
     /// Why the row was refused.
-    pub(crate) reason: String,
+    pub reason: String,
 }
 
 /// What a driver's status reader made of one raw payload: the bounded emissions and the rows it
 /// refused.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct McpServerStatusIngestResult {
+pub struct McpServerStatusIngestResult {
     /// The rows that passed the bound.
-    pub(crate) emissions: Vec<McpServerStatusEmission>,
+    pub emissions: Vec<McpServerStatusEmission>,
     /// The rows refused, each with its reason.
-    pub(crate) rejections: Vec<McpServerStatusIngestRejection>,
+    pub rejections: Vec<McpServerStatusIngestRejection>,
 }
 
 impl McpServerStatusEmission {
@@ -145,7 +145,7 @@ impl McpServerStatusUpdate {
 /// queries stripped and its paths outside a web address redacted whole, so a cut cannot split one
 /// past the sanitizer's reach, and is then capped in code points; one that is absent, not text or
 /// blank after the cap reads `None`.
-pub(crate) fn bound_mcp_server_status_emission(
+pub fn bound_mcp_server_status_emission(
     server_name: &Value,
     reading: McpServerReading,
     raw_failure_text: &Value,

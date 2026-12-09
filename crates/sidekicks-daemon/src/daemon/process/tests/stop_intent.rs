@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use rstest::rstest;
 use rusqlite::Connection;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_provider::driver::test_registry::stand_in_codex_service;
+use sidekicks_provider_codex::stand_in_codex_service;
 use sidekicks_recovery::stop_intent::StopIntent;
 use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
 use tokio_util::sync::CancellationToken;

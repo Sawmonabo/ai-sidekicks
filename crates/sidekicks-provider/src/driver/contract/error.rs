@@ -25,7 +25,7 @@ use crate::port::permission_ask::ProviderRuleNotKeptError;
 use crate::runtime_binding::store::RuntimeBindingStoreError;
 
 /// The fixed sentence every `provider.capability.unsupported` refusal carries.
-pub(crate) const PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE: &str =
+pub const PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE: &str =
     "Requested capability is not supported by the driver";
 
 /// Why a driver operation did not answer: a refusal a client reads by its code, a request the
@@ -90,7 +90,7 @@ impl DriverError {
     /// `failure`, which several waiters share, as one of them answers it: a refusal, a request
     /// with no answer and a command that names no runnable build under their own code, words and
     /// detail, any other failure as the driver's own, each with the shared failure underneath.
-    pub(crate) fn shared(failure: &Arc<DriverError>) -> Self {
+    pub fn shared(failure: &Arc<DriverError>) -> Self {
         let underneath = || -> Box<dyn Error + Send + Sync> {
             Box::new(SharedDriverFailure(Arc::clone(failure)))
         };
@@ -246,9 +246,7 @@ pub fn bound_failure_detail(
 /// A provider's own words as a notice's or a row's text: any credential they quote masked, then
 /// fitted to the failure-detail cap as [`bound_provider_words`] fits them; `None` where nothing is
 /// left.
-pub(crate) fn read_provider_words(
-    words: &str,
-) -> Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> {
+pub fn read_provider_words(words: &str) -> Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> {
     bound_provider_words(&scrub_credentials(words))
 }
 

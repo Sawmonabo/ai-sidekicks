@@ -28,8 +28,8 @@ use crate::account::home_lock::AccountHomeLock;
 use crate::account::registry::ProviderAccountRegistry;
 use crate::driver::contract::account::{MemoryImportStore, ProviderMemoryImportLegs};
 
-#[cfg(test)]
-pub(crate) mod test_fixture;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_fixture;
 
 /// Why a memory import did not run or did not finish. A copy that failed partway keeps what it
 /// copied and records no outcome, so the import can run again and copies only what is missing.

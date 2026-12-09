@@ -1,6 +1,6 @@
-//! The driver every provider implements, the table of providers, their registry and the shared turn
-//! machinery. A provider's code stays in its own folder below; this file is the one other place
-//! that names one, in its table entry.
+//! The driver every provider implements, the facts each one declares about itself, their registry
+//! and the shared turn machinery. Each provider's driver is a crate of its own over this one, and
+//! the daemon holds the table that joins them.
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -62,75 +62,41 @@ pub mod binding_switch;
 pub mod callback_tool;
 pub mod capabilities;
 pub mod child_records;
-mod claude;
-mod codex;
-pub(crate) mod command_sandbox;
-pub(crate) mod context_window;
+pub mod command_sandbox;
+pub mod context_window;
 pub mod contract;
 pub mod daemon_stop;
 pub mod default_model;
-pub(crate) mod delivery_dispatch;
+pub mod delivery_dispatch;
 pub mod diagnostics;
 pub mod error_causes;
-pub(crate) mod hook_pauses;
+pub mod hook_pauses;
 pub mod idle_sleep;
 pub mod mcp_server;
 pub mod message_handing;
 pub mod ports;
-pub(crate) mod prior_usage;
-pub(crate) mod question_answers;
+pub mod prior_usage;
+pub mod question_answers;
 pub mod registry;
-pub(crate) mod reorder_buffer;
+pub mod reorder_buffer;
 pub mod rewind;
 pub mod run_control;
-pub(crate) mod saved_secret;
+pub mod saved_secret;
 pub mod schema;
 pub mod session_control;
 pub mod session_inspector;
 pub mod session_messages;
 #[cfg(any(test, feature = "test-support"))]
 pub mod stand_in_providers;
-pub(crate) mod streamed_text;
-mod table_checks;
+pub mod streamed_text;
 pub mod task_list;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_registry;
-pub(crate) mod unified_diff;
+pub mod unified_diff;
 pub mod written_name;
 
 /// The longest version text a provider's reply is read as a version from, in characters.
 const VERSION_TOKEN_MAX_LEN: usize = 256;
-
-/// The one table of providers: each provider's registration, in the order the providers are listed
-/// and their drivers registered, which the daemon's start builds the registry from once, and the
-/// test registry in test builds.
-pub const PROVIDER_REGISTRATIONS: &[ProviderRegistration] = &[
-    ProviderRegistration {
-        descriptor: &claude::DESCRIPTOR,
-        build: claude::build,
-        helper_mode_account_legs: claude::helper_mode_account_legs,
-        // Claude Code runs only as the daemon's child and keeps no lasting service.
-        recorded_services: None,
-    },
-    ProviderRegistration {
-        descriptor: &codex::DESCRIPTOR,
-        build: codex::build,
-        helper_mode_account_legs: codex::helper_mode_account_legs,
-        recorded_services: Some(RecordedServices {
-            has_records: codex::has_recorded_services,
-            stop: codex::stop_recorded_services,
-        }),
-    },
-];
-
-/// Every provider's descriptor, in the table's order.
-pub const PROVIDERS: &[&ProviderDescriptor] =
-    &descriptors_of::<{ PROVIDER_REGISTRATIONS.len() }>(PROVIDER_REGISTRATIONS);
-
-/// The statements the drivers keep prepared on a read connection of the daemon's pool, which the
-/// pool's capacity counts.
-pub const DRIVERS_STATEMENT_CAPACITY: usize =
-    codex::calibration::store::CODEX_CALIBRATION_STATEMENT_CAPACITY;
 
 /// The fixed facts a provider's driver declares about itself, the same for every installed build,
 /// account, model and session; what depends on those comes from the driver's methods.
@@ -142,26 +108,24 @@ pub struct ProviderDescriptor {
     /// The provider's id: a lowercase letter, then up to 31 lowercase letters, digits or hyphens.
     pub id: &'static str,
     /// The provider's name as a person reads it.
-    pub(crate) name: &'static str,
+    pub name: &'static str,
     /// The address of the provider's official release notes for a version as its command printed
     /// it: that version's own notes where it is a canonical semantic version, else the notes' first
     /// page.
     pub release_notes_address: fn(&str) -> String,
     /// Each plan id the provider sends and the word a person reads it as.
-    #[expect(dead_code, reason = "the provider list's section reads it")]
-    pub(crate) plan_words: &'static [(&'static str, &'static str)],
+    pub plan_words: &'static [(&'static str, &'static str)],
     /// The provider's built-in tools in its own spelling, each with the words the picker draws.
-    #[expect(dead_code, reason = "the provider list's section reads it")]
-    pub(crate) built_in_tools: &'static [(&'static str, &'static str)],
+    pub built_in_tools: &'static [(&'static str, &'static str)],
     /// How the provider's command is found on each kind of operating system.
-    pub(crate) command: ProviderCommand,
+    pub command: ProviderCommand,
     /// The folder on each operating system the provider reads the settings an administrator
     /// manages for everyone on the computer from; `None` where its documentation names none.
-    pub(crate) managed_settings_folders: SystemFolders,
+    pub managed_settings_folders: SystemFolders,
     /// Whether the provider runs its commands in a kernel sandbox on each operating system.
-    pub(crate) command_sandbox: PerSystem<bool>,
+    pub command_sandbox: PerSystem<bool>,
     /// What the provider's command sandbox needs from the computer on each operating system.
-    pub(crate) command_sandbox_needs: PerSystem<CommandSandboxNeeds>,
+    pub command_sandbox_needs: PerSystem<CommandSandboxNeeds>,
     /// What one start of the provider costs in memory before this machine has measured it.
     pub memory: ProviderMemoryEstimates,
     /// The provider's own word for standard output speed, as its declared state reads it; a run
@@ -173,35 +137,34 @@ pub struct ProviderDescriptor {
     /// The output-speed levels a person may request, for a provider that lists none per model;
     /// `None` where the provider lists them on each model of its catalog, so the two never both
     /// apply.
-    pub(crate) output_speed_levels: Option<&'static [&'static str]>,
+    pub output_speed_levels: Option<&'static [&'static str]>,
     /// Where a switch of each axis that settles in place applies on the provider: the next turn,
     /// or the end of the run in flight where the axis takes a new process.
-    pub(crate) switch_boundaries: ProviderSwitchBoundaries,
+    pub switch_boundaries: ProviderSwitchBoundaries,
     /// The variables the app sets inside every one of the provider's processes, each with its
     /// value, which its driver hands over in the settings each process starts with, so neither the
     /// person's own settings files nor their environment override them; the auto-update opt-out is
     /// among them.
-    pub(crate) settings_environment: &'static [(&'static str, &'static str)],
+    pub settings_environment: &'static [(&'static str, &'static str)],
     /// The variables the daemon sets on the provider's launch alone, their values per launch.
-    pub(crate) launch_environment_names: &'static [&'static str],
+    pub launch_environment_names: &'static [&'static str],
     /// The variables that point the provider at one account's own folders, which only the daemon
     /// sets.
-    pub(crate) credential_home_environment_names: &'static [&'static str],
+    pub credential_home_environment_names: &'static [&'static str],
     /// The variables taken off the provider's processes even when the person's shell sets them; a
     /// command the person's project runs keeps them.
-    pub(crate) withheld_environment_names: &'static [&'static str],
+    pub withheld_environment_names: &'static [&'static str],
     /// The variables a host app that runs the provider sets about its own session, which the
     /// daemon drops from the environment every process it starts is built on.
-    pub(crate) host_session_environment_names: &'static [&'static str],
+    pub host_session_environment_names: &'static [&'static str],
     /// The variables a Terminal pane's shell is given while `Simplify for a screen reader` is on.
-    pub(crate) screen_reader_environment_names: &'static [&'static str],
+    pub screen_reader_environment_names: &'static [&'static str],
     /// The voice kinds the provider offers, each at most once.
-    #[expect(dead_code, reason = "the provider list's section reads it")]
-    pub(crate) voice_kinds: &'static [VoiceKind],
+    pub voice_kinds: &'static [VoiceKind],
     /// The transports its tool servers are reached over, at least one, each once.
-    pub(crate) mcp_transports: &'static [McpTransport],
+    pub mcp_transports: &'static [McpTransport],
     /// The tool-server declaration members it reads beyond the shared ones, each once.
-    pub(crate) mcp_config_members: &'static [McpDeclaredConfigMember],
+    pub mcp_config_members: &'static [McpDeclaredConfigMember],
     /// Which tool-server names a person may write for it, and which it and the daemon keep.
     pub mcp_server_names: McpServerNameRule,
     /// Whether a project's `local` server is an entry in the person's user file that the daemon
@@ -211,8 +174,7 @@ pub struct ProviderDescriptor {
     /// switched as the person set it; where it does not, no set is composed for its sessions.
     pub takes_session_tool_servers: bool,
     /// The most characters it takes in a skill's name, where it sets a limit of its own.
-    #[expect(dead_code, reason = "the provider list's section reads it")]
-    pub(crate) skill_name_max_length: Option<u64>,
+    pub skill_name_max_length: Option<u64>,
     /// Every form the provider writes a name of each kind in when it writes text; a kind with no
     /// form is one it never writes.
     pub written_name_forms: &'static [written_name::WrittenNameForm],
@@ -246,56 +208,56 @@ pub struct ProviderDescriptor {
     /// The folders, as components under an account home, the provider keeps its conversations
     /// and their files in, which hold no credential; a backup keeps them in each account home the
     /// app manages.
-    pub(crate) account_home_conversation_folders: &'static [&'static [&'static str]],
+    pub account_home_conversation_folders: &'static [&'static [&'static str]],
     /// The folder, as components under an account home, the provider keeps its agents' memory in
     /// across every project, which each home the app manages links to the daemon's own
     /// agent-memory folder; `None` where the provider keeps no such folder in its home.
-    pub(crate) account_home_memory_folder: Option<&'static [&'static str]>,
+    pub account_home_memory_folder: Option<&'static [&'static str]>,
     /// The folder under the daemon's data folder of the home the provider's one switching service
     /// runs in, apart from every account home, carrying every session that follows the current
     /// account; `None` where the provider runs no such service. A backup and the diagnostic expiry
     /// treat it as they treat an account home.
-    pub(crate) switching_home_folder: Option<&'static str>,
+    pub switching_home_folder: Option<&'static str>,
     /// The folder, as components under an account home, the provider keeps the account's sign-in
     /// in, apart from the configuration folder a session reads; empty where the home is both.
-    pub(crate) account_home_credential_store_folder: &'static [&'static str],
+    pub account_home_credential_store_folder: &'static [&'static str],
     /// How the provider runs every shell command through the command wrapper's link, as one line
     /// handed over as the link's one argument; `None` where the provider starts its commands
     /// through the daemon's relay instead.
-    pub(crate) shell_prefix_command: Option<ShellPrefixCommand>,
+    pub shell_prefix_command: Option<ShellPrefixCommand>,
     /// The command a person types in a terminal to pick up one of the provider's sessions typed
     /// there again.
-    pub(crate) terminal_resume_command: &'static str,
+    pub terminal_resume_command: &'static str,
 }
 
 /// Where a switch of each in-place axis applies on one provider, as its driver takes the axis; a
 /// provider move is not among them, since it always starts a different program.
-pub(crate) struct ProviderSwitchBoundaries {
+pub struct ProviderSwitchBoundaries {
     /// The model.
-    pub(crate) model_id: AgentBindingSwitchBoundary,
+    pub model_id: AgentBindingSwitchBoundary,
     /// The reasoning effort.
-    pub(crate) effort: AgentBindingSwitchBoundary,
+    pub effort: AgentBindingSwitchBoundary,
     /// The output speed.
-    pub(crate) output_speed: AgentBindingSwitchBoundary,
+    pub output_speed: AgentBindingSwitchBoundary,
     /// The session options.
-    pub(crate) options: AgentBindingSwitchBoundary,
+    pub options: AgentBindingSwitchBoundary,
     /// The model's larger context window.
-    pub(crate) larger_window: AgentBindingSwitchBoundary,
+    pub larger_window: AgentBindingSwitchBoundary,
 }
 
 /// A provider's contract with the command wrapper's link when it prefixes every shell command it
 /// runs with it: the variable it reads the link's path from, the variable it names the shell an
 /// agent's line was written for in, and how a line it hands the link tells an agent's command from
 /// its hooks', status line's and tool servers' starts.
-pub(crate) struct ShellPrefixCommand {
+pub struct ShellPrefixCommand {
     /// The variable the provider reads the link's absolute path from.
-    pub(crate) variable: &'static str,
+    pub variable: &'static str,
     /// The variable the provider sets, in an agent's command's environment, to the absolute path
     /// of the shell it wrote the command's line for, which runs the line.
-    pub(crate) shell_variable: &'static str,
+    pub shell_variable: &'static str,
     /// The command an agent ran that `line` runs, as the line runs it; `None` for a line that is no
     /// agent's command, which the wrapper runs as it is at once.
-    pub(crate) read_agent_command: fn(&str) -> Option<String>,
+    pub read_agent_command: fn(&str) -> Option<String>,
 }
 
 /// The forms of a provider's own command that start work outside the session that runs them:
@@ -303,46 +265,46 @@ pub(crate) struct ShellPrefixCommand {
 /// receipt never shows.
 pub struct BackgroundWork {
     /// The subcommands whose work outlives the call, whatever follows them.
-    pub(crate) subcommands: &'static [&'static str],
+    pub subcommands: &'static [&'static str],
     /// The options, alone or with `=<value>`, that send a prompt to the background.
-    pub(crate) flags: &'static [&'static str],
+    pub flags: &'static [&'static str],
     /// The reason an agent reads when one of these commands is refused.
     pub refusal: &'static str,
     /// The variable and value that turn the provider's background work off, set on every
     /// provider's process and on the commands its conversation runs, so a nested run inherits it.
-    pub(crate) off_switch: (&'static str, &'static str),
+    pub off_switch: (&'static str, &'static str),
 }
 
 /// How a provider's command is found on each kind of operating system: Windows, and macOS and
 /// Linux together. `None` where the provider ships no build for that system.
-pub(crate) struct ProviderCommand {
+pub struct ProviderCommand {
     /// On Windows.
-    pub(crate) windows: Option<ProviderCommandLookup>,
+    pub windows: Option<ProviderCommandLookup>,
     /// On macOS and Linux.
-    pub(crate) unix: Option<ProviderCommandLookup>,
+    pub unix: Option<ProviderCommandLookup>,
 }
 
 /// Where a provider's command is looked for on one kind of operating system once the search paths
 /// hold none: the names it starts by and the folders its own installer puts it in.
-pub(crate) struct ProviderCommandLookup {
+pub struct ProviderCommandLookup {
     /// The command's names, tried in order.
-    pub(crate) names: &'static [&'static str],
+    pub names: &'static [&'static str],
     /// The folders the provider's own installer puts its command in, searched in order.
-    pub(crate) install_folders: &'static [InstallFolder],
+    pub install_folders: &'static [InstallFolder],
 }
 
 /// A folder a provider's installer puts its command in: path components under a base folder the
 /// platforms crate finds for the person, so no descriptor holds a separator.
-pub(crate) struct InstallFolder {
+pub struct InstallFolder {
     /// The folder the components are under.
-    pub(crate) base: InstallFolderBase,
+    pub base: InstallFolderBase,
     /// The components below `base`, outermost first.
-    pub(crate) components: &'static [&'static str],
+    pub components: &'static [&'static str],
 }
 
 /// The folder an install folder sits under, which the platforms crate finds for the person.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum InstallFolderBase {
+pub enum InstallFolderBase {
     /// The person's home folder.
     Home,
     /// The person's own programs folder, which Windows has and macOS and Linux do not.
@@ -363,7 +325,7 @@ pub struct ProviderMemoryEstimates {
 /// What a provider's version reply says: its canonical version, or the reply text that carried
 /// none, which the version gate keeps as the printed version with no parse.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ReportedVersionReading {
+pub enum ReportedVersionReading {
     /// The version, a canonical semantic version.
     Version(String),
     /// The reply's text, empty where the reply held none.
@@ -589,12 +551,14 @@ pub struct ProviderRegistration {
 }
 
 /// Finds the descriptor of the provider whose id it is given, `None` for an id it does not hold:
-/// what a reader of a provider's fixed facts that holds no registry is handed by its caller.
-pub type ProviderDescriptorLookup = fn(&str) -> Option<&'static ProviderDescriptor>;
+/// what a reader of a provider's fixed facts that holds no registry is handed by its caller, built
+/// over the table of providers its caller was given.
+pub type ProviderDescriptorLookup =
+    Arc<dyn Fn(&str) -> Option<&'static ProviderDescriptor> + Send + Sync>;
 
 /// The bundle a helper mode builds, over the handles a driver's `services` hold, for code that
 /// serves both; it clones handles and does no I/O.
-pub(crate) fn helper_mode_services_over(services: &DriverServices) -> HelperModeServices {
+pub fn helper_mode_services_over(services: &DriverServices) -> HelperModeServices {
     HelperModeServices {
         spawner: services.spawner.clone(),
         data_folder: services.data_folder.clone(),
@@ -605,15 +569,8 @@ pub(crate) fn helper_mode_services_over(services: &DriverServices) -> HelperMode
     }
 }
 
-/// The descriptor in the table of the provider whose id is `provider_id`; `None` for an id no
-/// provider has. The daemon hands it to each reader that holds no registry, as its
-/// [`ProviderDescriptorLookup`].
-pub fn descriptor_of(provider_id: &str) -> Option<&'static ProviderDescriptor> {
-    descriptor_in(PROVIDERS, provider_id)
-}
-
 /// The descriptor among `providers` whose id is `provider_id`; `None` where none has it.
-pub(crate) fn descriptor_in(
+pub fn descriptor_in(
     providers: &[&'static ProviderDescriptor],
     provider_id: &str,
 ) -> Option<&'static ProviderDescriptor> {
@@ -624,17 +581,6 @@ pub(crate) fn descriptor_in(
 }
 
 impl ProviderDescriptor {
-    /// The provider's name as a person reads it, which a session's lead agent is named.
-    pub fn name(&self) -> &'static str {
-        self.name
-    }
-
-    /// The command a person types in a terminal to pick up one of the provider's sessions typed
-    /// there again.
-    pub fn terminal_resume_command(&self) -> &'static str {
-        self.terminal_resume_command
-    }
-
     /// The word a person types to run the provider, its command's first name; the table's build
     /// check holds that every provider has one.
     pub fn command_word(&self) -> &'static str {
@@ -644,7 +590,7 @@ impl ProviderDescriptor {
 
     /// The first name the provider's command starts by, on macOS and Linux before Windows; `None`
     /// where it names none on either.
-    pub(crate) const fn first_command_name(&self) -> Option<&'static str> {
+    pub const fn first_command_name(&self) -> Option<&'static str> {
         if let Some(ProviderCommandLookup {
             names: [first, ..], ..
         }) = &self.command.unix
@@ -690,7 +636,7 @@ impl ProviderDescriptor {
 
     /// How the provider's command is found on a system that follows `rules`; `None` where the
     /// provider ships no build for that system.
-    pub(crate) fn command_lookup(&self, rules: PathRules) -> Option<&ProviderCommandLookup> {
+    pub fn command_lookup(&self, rules: PathRules) -> Option<&ProviderCommandLookup> {
         match rules {
             PathRules::Posix => self.command.unix.as_ref(),
             PathRules::Windows => self.command.windows.as_ref(),
@@ -699,7 +645,7 @@ impl ProviderDescriptor {
 
     /// The folder on the running system the provider reads its administrator-managed settings
     /// from, `None` where it names none there; the WSL server, a Linux build, answers Linux's.
-    pub(crate) fn managed_settings_folder(&self) -> Option<PathBuf> {
+    pub fn managed_settings_folder(&self) -> Option<PathBuf> {
         self.managed_settings_folders.native_path()
     }
 
@@ -748,7 +694,7 @@ impl ReportedVersionReading {
     /// `token` as the version where it is a canonical semantic version of at most
     /// [`VERSION_TOKEN_MAX_LEN`] characters, else `reply`, the text
     /// that carried it, as unreadable; every driver's version reader decides through this one rule.
-    pub(crate) fn from_token(token: &str, reply: &str) -> Self {
+    pub fn from_token(token: &str, reply: &str) -> Self {
         if token.chars().count() <= VERSION_TOKEN_MAX_LEN && is_canonical_semver(token) {
             Self::Version(token.to_owned())
         } else {
@@ -810,21 +756,8 @@ impl From<AccountFoldersError> for DriverError {
     }
 }
 
-/// The descriptors of the first `N` of `registrations`, in their order; `N` is at least one.
-const fn descriptors_of<const N: usize>(
-    registrations: &[ProviderRegistration],
-) -> [&'static ProviderDescriptor; N] {
-    let mut descriptors = [registrations[0].descriptor; N];
-    let mut i = 1;
-    while i < N {
-        descriptors[i] = registrations[i].descriptor;
-        i += 1;
-    }
-    descriptors
-}
-
 /// Whether two texts hold the same bytes, in a form a constant can call.
-pub(crate) const fn is_same_text(left: &str, right: &str) -> bool {
+pub const fn is_same_text(left: &str, right: &str) -> bool {
     let (left, right) = (left.as_bytes(), right.as_bytes());
     if left.len() != right.len() {
         return false;

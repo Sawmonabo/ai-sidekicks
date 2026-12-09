@@ -9,8 +9,8 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 
-#[cfg(test)]
-pub(crate) mod recording;
+#[cfg(any(test, feature = "test-support"))]
+pub mod recording;
 
 /// One action the provider's reviewer blocked: the tool call it blocked (absent for an action that
 /// is no call, such as a network request), the reviewer's reason (absent where it gave none),

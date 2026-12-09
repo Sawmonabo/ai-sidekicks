@@ -52,7 +52,7 @@ impl BuildRecordReaders for AttentionChanges {
 /// or when a listed version is one the wire cannot carry.
 pub(crate) fn provider_build_items(
     reader: &Connection,
-    find_descriptor: ProviderDescriptorLookup,
+    find_descriptor: &ProviderDescriptorLookup,
 ) -> Result<Vec<AttentionProviderBuildItem>, AttentionReadError> {
     listed_builds(reader)?
         .into_iter()
@@ -101,7 +101,7 @@ fn provider_build_item(
         moment_id: id,
         trigger: ProviderBuildTrigger::Value,
         severity: InformationalSeverity::Value,
-        display_name: NonEmptyText::new(descriptor.name().to_owned())
+        display_name: NonEmptyText::new(descriptor.name.to_owned())
             .expect("a provider's name is not empty"),
         state_word: NonEmptyText::new(state_word).expect("a build's state word is not empty"),
         provider_build: AttentionProviderBuild {

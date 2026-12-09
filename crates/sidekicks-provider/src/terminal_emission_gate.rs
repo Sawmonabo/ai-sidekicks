@@ -17,18 +17,18 @@ const SETTLED_EPOCH_MEMORY: NonZeroUsize = NonZeroUsize::new(256).expect("256 is
 
 /// One terminal frame of a run as the emission boundary sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TerminalRunFrame {
+pub struct TerminalRunFrame {
     /// The run the frame ends.
-    pub(crate) run_id: RunId,
+    pub run_id: RunId,
     /// The run's version, supplied by the caller since no provider frame carries one.
-    pub(crate) run_version: u64,
+    pub run_version: u64,
     /// The router's decision for the frame, read unchanged.
-    pub(crate) route: ThreadFrameRoute,
+    pub route: ThreadFrameRoute,
 }
 
 /// The gate's decision for one terminal frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TerminalEmissionDecision {
+pub enum TerminalEmissionDecision {
     /// The terminal goes out.
     Emit {
         /// Whether a close the daemon asked for came before it.
@@ -41,7 +41,7 @@ pub(crate) enum TerminalEmissionDecision {
 
 /// The gate of one provider session, held by its driver. It is per session because a close covers
 /// whichever run is in flight at teardown, which the closing code does not know.
-pub(crate) struct TerminalEmissionGate {
+pub struct TerminalEmissionGate {
     /// The run versions a terminal settled, oldest first.
     settled_epochs: LruCache<(RunId, u64), ()>,
     /// Whether the daemon asked to close the session.
@@ -50,7 +50,7 @@ pub(crate) struct TerminalEmissionGate {
 
 impl TerminalEmissionGate {
     /// A gate with nothing settled and no close asked for.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             settled_epochs: LruCache::new(SETTLED_EPOCH_MEMORY),
             is_intended_close_signaled: false,
@@ -59,21 +59,18 @@ impl TerminalEmissionGate {
 
     /// Marks a close the daemon asked for. Called first in a session's close, before the provider
     /// is asked to stop, so the terminal the stop provokes carries it.
-    pub(crate) fn signal_intended_close(&mut self) {
+    pub fn signal_intended_close(&mut self) {
         self.is_intended_close_signaled = true;
     }
 
     /// Whether the daemon asked to close the session.
-    pub(crate) fn is_intended_close_signaled(&self) -> bool {
+    pub fn is_intended_close_signaled(&self) -> bool {
         self.is_intended_close_signaled
     }
 
     /// Whether `frame` may go out and, if so, whether a close the daemon asked for came first. A
     /// suppressed frame is a decision, never an error.
-    pub(crate) fn admit_terminal_frame(
-        &mut self,
-        frame: &TerminalRunFrame,
-    ) -> TerminalEmissionDecision {
+    pub fn admit_terminal_frame(&mut self, frame: &TerminalRunFrame) -> TerminalEmissionDecision {
         if frame.route != ThreadFrameRoute::Project {
             return TerminalEmissionDecision::Suppressed {};
         }
@@ -86,6 +83,12 @@ impl TerminalEmissionGate {
         TerminalEmissionDecision::Emit {
             intended_close: self.is_intended_close_signaled,
         }
+    }
+}
+
+impl Default for TerminalEmissionGate {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

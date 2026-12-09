@@ -11,7 +11,6 @@ use sidekicks_mcp::mutation::service::MCP_MUTATION_SERVICE_STATEMENT_CAPACITY;
 use sidekicks_mcp::sign_in::admitted_client::MCP_ADMITTED_CLIENT_STATEMENT_CAPACITY;
 use sidekicks_mcp::sign_in::sign_out::owed::MCP_OWED_SIGN_OUT_STATEMENT_CAPACITY;
 use sidekicks_provider::account::resolver::PROVIDER_ACCOUNTS_STATEMENT_CAPACITY;
-use sidekicks_provider::driver::DRIVERS_STATEMENT_CAPACITY;
 use sidekicks_provider::driver::capabilities::writer::DRIVER_CAPABILITIES_WRITER_STATEMENT_CAPACITY;
 use sidekicks_provider::pricing::held::HELD_REQUEST_REPRICING_STATEMENT_CAPACITY;
 use sidekicks_provider::runtime_binding::store::RUNTIME_BINDING_STORE_STATEMENT_CAPACITY;
@@ -103,6 +102,7 @@ use crate::data_acts::purge::rows::SESSION_PURGE_STATEMENT_CAPACITY;
 use crate::ipc::handlers::approval::APPROVAL_METHODS_STATEMENT_CAPACITY;
 use crate::ipc::handlers::driver::DRIVER_METHODS_STATEMENT_CAPACITY;
 use crate::ipc::handlers::session::snapshots::SESSION_SNAPSHOTS_STATEMENT_CAPACITY;
+use crate::provider_table::DRIVERS_STATEMENT_CAPACITY;
 
 /// The statements each read connection keeps prepared: every reading service's set, summed, so a
 /// statement stays prepared on whichever connection a read borrows. A statement another set in the

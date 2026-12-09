@@ -56,7 +56,7 @@ pub fn helper_not_in_foreground(run_id: RunId, child_handle: &ChildHandle) -> Do
 
 /// The refusal of a move of the helper `params` names on a provider that moves no helper
 /// (`provider.capability.unsupported`).
-pub(crate) fn helper_move_unsupported(params: &HelperBackgroundParams) -> DomainError {
+pub fn helper_move_unsupported(params: &HelperBackgroundParams) -> DomainError {
     DomainError::new(
         PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE,
         RefusalCode::ProviderCapabilityUnsupported,

@@ -14,18 +14,18 @@ use crate::driver::diagnostics::{
 use crate::record_readers::is_digits;
 
 /// Why a record or span of an export was refused, by the attribute that failed.
-pub(crate) struct RecordRefusal {
+pub struct RecordRefusal {
     /// The attribute's name, the one thing the report carries from the record.
-    pub(crate) field: &'static str,
+    pub field: &'static str,
     /// Why it failed, completing "because".
-    pub(crate) reason: &'static str,
+    pub reason: &'static str,
 }
 
 impl RecordRefusal {
     /// Reports the refusal once as `provider`'s, under `provider_account_id`, for a record of
     /// `wire_type` read from `source` (completing "a record in"), naming the attribute, never its
     /// value, beside `details`, the ids that tell the record apart.
-    pub(crate) fn report(
+    pub fn report(
         &self,
         provider: ProviderId,
         provider_account_id: Option<&ProviderAccountId>,
@@ -50,7 +50,7 @@ impl RecordRefusal {
 
 /// The value of the attribute `key` among `attributes`, a record's, a span's or a resource's;
 /// `None` where it is absent or carries no value.
-pub(crate) fn find_attribute<'attributes>(
+pub fn find_attribute<'attributes>(
     attributes: &'attributes [KeyValue],
     key: &str,
 ) -> Option<&'attributes Value> {
@@ -62,7 +62,7 @@ pub(crate) fn find_attribute<'attributes>(
 }
 
 /// Whether the attribute `key` among `attributes` is the string `expected`.
-pub(crate) fn is_text(attributes: &[KeyValue], key: &str, expected: &str) -> bool {
+pub fn is_text(attributes: &[KeyValue], key: &str, expected: &str) -> bool {
     matches!(
         find_attribute(attributes, key),
         Some(Value::StringValue(text)) if text == expected
@@ -71,7 +71,7 @@ pub(crate) fn is_text(attributes: &[KeyValue], key: &str, expected: &str) -> boo
 
 /// The attribute `key` among `attributes` as a string, `None` where it is absent; refused in any
 /// other form.
-pub(crate) fn read_text<'attributes>(
+pub fn read_text<'attributes>(
     attributes: &'attributes [KeyValue],
     key: &'static str,
 ) -> Result<Option<&'attributes str>, RecordRefusal> {
@@ -95,7 +95,7 @@ pub(crate) fn read_text<'attributes>(
 
 /// The count `key` among `attributes`, `None` where it is absent: an integer from 0, or a string
 /// of ASCII digits alone, at most the wire's integer bound; refused in any other form.
-pub(crate) fn read_count(
+pub fn read_count(
     attributes: &[KeyValue],
     key: &'static str,
 ) -> Result<Option<u64>, RecordRefusal> {

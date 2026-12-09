@@ -244,7 +244,7 @@ pub(crate) async fn read_listed_sessions(
             let provider = providers
                 .descriptor(&entry.provider)
                 .map_err(AgentToolError::failed)?
-                .name();
+                .name;
             let facts = facts.remove(&entry.id);
             let group = facts.as_ref().and_then(|facts| facts.group.clone());
             let line = line_of(&entry, provider, facts);

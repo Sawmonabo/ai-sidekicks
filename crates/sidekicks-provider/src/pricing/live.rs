@@ -38,7 +38,7 @@ use crate::usage_delta_accountant::{MeteredUsageDelta, resolve_cost_update_prove
 
 /// One provider's live pricing: its pricer and the ports it marks models in use on, records costs
 /// through and hands held requests to.
-pub(crate) struct LivePricing {
+pub struct LivePricing {
     provider: ProviderId,
     pricer: Arc<dyn RequestPricer>,
     usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
@@ -49,7 +49,7 @@ pub(crate) struct LivePricing {
 
 /// A recorded usage row and what prices it: the key a price list prices it by, its request's key
 /// and its counts as the stored row carries them.
-pub(crate) struct LiveUsageRow {
+pub struct LiveUsageRow {
     key: UnpricedUsageKey,
     request_key: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
     row: UnpricedUsageRow,
@@ -79,11 +79,7 @@ struct KeyRequests<'a> {
 impl LivePricing {
     /// The live pricing of `provider` through `pricer`, over the usage record, the price list, the
     /// repricing's intake and the accounts' reads in `ports`.
-    pub(crate) fn new(
-        provider: ProviderId,
-        pricer: Arc<dyn RequestPricer>,
-        ports: &DriverPorts,
-    ) -> Self {
+    pub fn new(provider: ProviderId, pricer: Arc<dyn RequestPricer>, ports: &DriverPorts) -> Self {
         Self {
             provider,
             pricer,
@@ -95,7 +91,7 @@ impl LivePricing {
     }
 
     /// Adds `model_ids` to the price list's models in use; nothing while no list is registered.
-    pub(crate) async fn mark_in_use(&self, model_ids: &[&str]) {
+    pub async fn mark_in_use(&self, model_ids: &[&str]) {
         if let Some(price_list) = self.price_list.port() {
             price_list.mark_in_use(model_ids).await;
         }
@@ -104,7 +100,7 @@ impl LivePricing {
     /// Prices `rows`, all of `session_id` and on `model_id`, with the provider's own figure in
     /// micro-dollars where it reported one: one priced request recorded for what is priced, and one
     /// held request handed over per key left unpriced. A failure is logged, its rows held.
-    pub(crate) async fn price(
+    pub async fn price(
         &self,
         session_id: SessionId,
         model_id: &FreeFormText<EVENT_FIELD_MAX_LEN>,
@@ -195,7 +191,7 @@ impl LivePricing {
 
     /// The sign-in kind the accounts' reads observed for `account_id`, `None` where none is read
     /// yet. Fails as no accounts' reads are registered or the read fails.
-    pub(crate) async fn read_sign_in_kind(
+    pub async fn read_sign_in_kind(
         &self,
         account_id: &ProviderAccountId,
     ) -> Result<Option<ProviderAuthMode>, BoxedError> {
@@ -300,11 +296,7 @@ impl LivePricing {
 impl LiveUsageRow {
     /// The row `recorded` wrote on `session_id` from `delta`, keyed by the delta's model, speed and
     /// region exactly as the stored token row keeps them, so a live key and a repriced one are one.
-    pub(crate) fn new(
-        recorded: &RecordedUsage,
-        session_id: SessionId,
-        delta: &MeteredUsageDelta,
-    ) -> Self {
+    pub fn new(recorded: &RecordedUsage, session_id: SessionId, delta: &MeteredUsageDelta) -> Self {
         let figures = delta
             .row_figures()
             .expect("the record wrote the row from these figures, so each is in range");

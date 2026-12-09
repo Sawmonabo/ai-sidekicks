@@ -53,7 +53,7 @@ mod wrappers;
 pub(crate) use feed::RunningCommandFeed;
 #[cfg(test)]
 pub(crate) use feed::{next_sent_frame, next_sent_set_where};
-pub(crate) use refusals::takes_no_input;
+pub use refusals::takes_no_input;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_support::{
     TEST_COMMAND_BINDING, TestCommandStart, test_bound_running_command_sets,
@@ -451,7 +451,7 @@ impl RunningCommandSets {
 
     /// Marks `run_id` as a process of `session_id` apart from its own, whose rows the session's
     /// own whole list and process end leave alone until `apart_run_ended`.
-    pub(crate) fn apart_run_started(&self, session_id: SessionId, run_id: RunId) {
+    pub fn apart_run_started(&self, session_id: SessionId, run_id: RunId) {
         self.lock()
             .entry(session_id)
             .or_default()
@@ -460,7 +460,7 @@ impl RunningCommandSets {
     }
 
     /// Clears the mark `apart_run_started` set, once the apart process ended its rows.
-    pub(crate) fn apart_run_ended(&self, session_id: SessionId, run_id: RunId) {
+    pub fn apart_run_ended(&self, session_id: SessionId, run_id: RunId) {
         if let Some(commands) = self.lock().get_mut(&session_id) {
             commands.apart_runs.remove(&run_id);
             commands.channels.remove(&Some(run_id));

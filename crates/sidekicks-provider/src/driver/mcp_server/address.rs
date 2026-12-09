@@ -9,15 +9,15 @@ use url::{Position, Url};
 
 /// A remote server's address read from a config: the stripped address a reading carries, the
 /// names of the query parameters stripped from it, and its folded whole form where it parses.
-pub(crate) struct ServerAddressReading {
+pub struct ServerAddressReading {
     /// The address as the config writes it, with its user name, password, query and fragment
     /// removed and any credential in it scrubbed.
-    pub(crate) stripped_url: String,
+    pub stripped_url: String,
     /// The names of the query's parameters, each once, in the order the address gives them.
-    pub(crate) query_param_names: Vec<String>,
+    pub query_param_names: Vec<String>,
     /// The whole address, folded; `None` where it does not parse as an address with a host, as
     /// one holding a `${VAR}` reference does.
-    pub(crate) identity: Option<ServerAddressIdentity>,
+    pub identity: Option<ServerAddressIdentity>,
 }
 
 /// A remote server's whole address folded so two spellings of one server compare equal: the case
@@ -25,11 +25,11 @@ pub(crate) struct ServerAddressReading {
 /// its user name, password, path, query and any other port stay apart. It holds credentials, so it
 /// lives only in memory, is never stored, and its `Debug` prints none of it.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct ServerAddressIdentity(String);
+pub struct ServerAddressIdentity(String);
 
 /// Reads `address`, a remote server's address as a config writes it, into its stripped form and
 /// its folded identity. An address that does not parse is scrubbed as text and gets no identity.
-pub(crate) fn read_server_address(address: &str) -> ServerAddressReading {
+pub fn read_server_address(address: &str) -> ServerAddressReading {
     let Some(url) = Url::parse(address).ok().filter(Url::has_host) else {
         return ServerAddressReading {
             stripped_url: strip_url_queries(&scrub_credentials(address)),
@@ -63,7 +63,7 @@ pub fn fold_server_address(address: &McpServerAddress) -> String {
 /// Whether `written`, a remote server's address as a config or a saved sign-in writes it, names
 /// the server at `address`: both fold to one identity. An address that does not parse names no
 /// server, so two such addresses never match.
-pub(crate) fn names_server_at(written: &str, address: &McpServerAddress) -> bool {
+pub fn names_server_at(written: &str, address: &McpServerAddress) -> bool {
     read_server_address(written)
         .identity
         .is_some_and(|identity| {

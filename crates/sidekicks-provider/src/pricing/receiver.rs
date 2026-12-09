@@ -36,7 +36,7 @@ use crate::port::raw_provider_messages::RawProviderMessages;
 use crate::pricing::receiver::bearers::{TelemetryBearers, TelemetryHolderId};
 
 pub mod bearers;
-pub(crate) mod records;
+pub mod records;
 
 /// What every provider's telemetry path starts with.
 const TELEMETRY_PATH_PREFIX: &str = "/telemetry";

@@ -310,7 +310,7 @@ impl SessionDirectory {
             .providers
             .descriptor(provider)
             .expect("each listed driver's provider is registered")
-            .name();
+            .name;
         UnreadTerminalSessions {
             cause: format!(
                 "{name}'s sessions typed in a terminal could not be read: {}",
@@ -722,7 +722,7 @@ mod tests {
                 cause: format!(
                     "{}'s sessions typed in a terminal could not be read: the provider driver \
                      failed: starting",
-                    STAND_IN_PROVIDERS[0].name()
+                    STAND_IN_PROVIDERS[0].name
                 ),
             }]
         );

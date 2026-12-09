@@ -13,13 +13,13 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::{create_missing_private_folders, short_socket_folder};
-use sidekicks_provider::driver::test_registry::{
-    CodexServiceStandIn, RESUMED_TURN_NAME, serve_as_codex_service_stand_in, stand_in_codex_service,
-};
 use sidekicks_provider::runtime_binding::store::{
     RUNTIME_BINDING_STORE_STATEMENT_CAPACITY, RuntimeBindingStore, mint_runtime_binding_id,
 };
 use sidekicks_provider::runtime_binding::test_store::{bind_resumable, test_provider_account_id};
+use sidekicks_provider_codex::{
+    CodexServiceStandIn, RESUMED_TURN_NAME, serve_as_codex_service_stand_in, stand_in_codex_service,
+};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::connection::writer_open::{
     DAEMON_DATABASE_FILE_NAME, open_database,

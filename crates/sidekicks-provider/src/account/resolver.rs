@@ -156,7 +156,7 @@ impl ProviderAccountReader for ProviderAccounts {
         &self,
         provider_account_id: ProviderAccountId,
     ) -> BoxFuture<'_, Result<ProviderAccountFolders, AccountFoldersError>> {
-        let find_descriptor = self.find_descriptor;
+        let find_descriptor = Arc::clone(&self.find_descriptor);
         async move {
             self.reads
                 .read(ReadLength::Short, move |connection| {
@@ -303,7 +303,7 @@ mod tests {
             )),
             keychain,
             registry.observed_auth_modes(),
-            stand_in_descriptor_of,
+            Arc::new(stand_in_descriptor_of),
         );
         (keychain_folder, accounts)
     }
@@ -315,8 +315,12 @@ mod tests {
     async fn a_default_marked_for_removal_is_not_current_for_create_and_admission_alike() {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
-        let (registry, _writer) =
-            open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+        let (registry, _writer) = open_test_registry(
+            &database,
+            data_folder.path(),
+            Arc::new(stand_in_descriptor_of),
+        )
+        .await;
         let marked = register(&registry, first_provider()).await;
         register(&registry, first_provider()).await;
         assert!(marked.is_default, "the first account is current");
@@ -354,8 +358,12 @@ mod tests {
     async fn folders_resolve_for_a_registered_account_with_its_home_whatever_its_sign_in() {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
-        let (registry, _writer) =
-            open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+        let (registry, _writer) = open_test_registry(
+            &database,
+            data_folder.path(),
+            Arc::new(stand_in_descriptor_of),
+        )
+        .await;
         let current = register(&registry, first_provider()).await;
         let removed_home = register(&registry, first_provider()).await;
         registry
@@ -412,8 +420,12 @@ mod tests {
     ) {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
-        let (registry, _writer) =
-            open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+        let (registry, _writer) = open_test_registry(
+            &database,
+            data_folder.path(),
+            Arc::new(stand_in_descriptor_of),
+        )
+        .await;
         let account = register(&registry, provider).await;
         let home = account.credential_home.path();
 
@@ -439,8 +451,12 @@ mod tests {
     async fn two_accounts_of_one_provider_resolved_at_once_each_answer_their_own_folders() {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
-        let (registry, _writer) =
-            open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+        let (registry, _writer) = open_test_registry(
+            &database,
+            data_folder.path(),
+            Arc::new(stand_in_descriptor_of),
+        )
+        .await;
         let first = register(&registry, first_provider()).await;
         let second = register(&registry, first_provider()).await;
         let (_keychain_folder, accounts) = accounts_over(&database, &registry);
@@ -469,8 +485,12 @@ mod tests {
     async fn registry_changes_invalidate_the_cached_sign_in_mode() {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
-        let (registry, _writer) =
-            open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+        let (registry, _writer) = open_test_registry(
+            &database,
+            data_folder.path(),
+            Arc::new(stand_in_descriptor_of),
+        )
+        .await;
         let account = register(&registry, second_provider()).await;
         let (_keychain_folder, accounts) = accounts_over(&database, &registry);
         let account_id = &account.account_id;

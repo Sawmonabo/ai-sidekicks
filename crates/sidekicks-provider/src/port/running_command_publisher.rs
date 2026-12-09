@@ -18,80 +18,68 @@ use crate::driver::contract::error::PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE;
 
 /// A command the provider reports running, from its start or from a list that names it.
 #[derive(Clone)]
-pub(crate) struct CommandStart {
+pub struct CommandStart {
     /// The session.
-    pub(crate) session_id: SessionId,
+    pub session_id: SessionId,
     /// The provider's own id for the command.
-    pub(crate) command_id: CommandId,
+    pub command_id: CommandId,
     /// The run that started it.
-    pub(crate) run_id: RunId,
+    pub run_id: RunId,
     /// The tool call that started it, where the provider named one, which its ending carries so
     /// the ending finds its opening.
-    pub(crate) tool_call_id: Option<ToolCallId>,
+    pub tool_call_id: Option<ToolCallId>,
     /// The binding of the run that started the command, which its ending is appended on.
-    pub(crate) binding_id: RuntimeBindingId,
+    pub binding_id: RuntimeBindingId,
     /// The command as the agent ran it.
-    pub(crate) name: NonEmptyText,
+    pub name: NonEmptyText,
     /// When it started.
-    pub(crate) started_at: WireInstant,
+    pub started_at: WireInstant,
     /// The text the provider's shell line runs for it, which its wrapper names at its start, where
     /// the provider runs it through a shell prefix.
-    pub(crate) line: Option<String>,
+    pub line: Option<String>,
     /// The process the provider's executor names it by, where the provider runs it through one.
-    pub(crate) process_id: Option<String>,
+    pub process_id: Option<String>,
     /// Whether it runs in the background from its start.
-    pub(crate) is_backgrounded: bool,
+    pub is_backgrounded: bool,
     /// Whether the provider can move it to the background while the agent waits on it.
-    pub(crate) can_move_to_background: bool,
+    pub can_move_to_background: bool,
     /// Whether it takes typed input for its whole run.
-    pub(crate) accepts_input: bool,
+    pub accepts_input: bool,
 }
 
 /// How the provider reports a command ended: its exit code where it gave one, whether the
 /// provider stopped it itself, and its summary of that stop.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ProviderCommandEnd {
+pub struct ProviderCommandEnd {
     /// The process's exit code.
-    pub(crate) exit_code: Option<ExitCode>,
+    pub exit_code: Option<ExitCode>,
     /// Whether the provider stopped the command itself, as a time limit does, which fails it
     /// whatever its code.
-    pub(crate) is_stopped_by_provider: bool,
+    pub is_stopped_by_provider: bool,
     /// The provider's summary of a command it stopped itself, stored as the ending's body.
-    pub(crate) summary: Option<String>,
+    pub summary: Option<String>,
 }
 
 /// Which commands a provider's list of its running commands covers: a command it covers and does
 /// not list has ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReseedScope {
+pub enum ReseedScope {
     /// Only the commands running in the background.
     BackgroundCommands,
     /// Every command.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the Codex attach that seeds the running commands from the provider's \
-                      full list"
-        )
-    )]
     EveryCommand,
 }
 
 /// The running command one of the person's acts addresses: its session, the binding the session
 /// runs on now and the provider's own id for the command.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "each member is an id, named for what it identifies"
-)]
 pub struct RunningCommandParams {
     /// The session.
-    pub(crate) session_id: SessionId,
+    pub session_id: SessionId,
     /// The binding.
-    pub(crate) binding_id: RuntimeBindingId,
+    pub binding_id: RuntimeBindingId,
     /// The provider's own id for the command.
-    pub(crate) command_id: CommandId,
+    pub command_id: CommandId,
 }
 
 /// Why a running command is stopped: the person's stop, whose run is told it, or an undo's, which
@@ -109,9 +97,9 @@ pub enum CommandStopCause {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StopCommandParams {
     /// The command.
-    pub(crate) command: RunningCommandParams,
+    pub command: RunningCommandParams,
     /// Why it is stopped.
-    pub(crate) cause: CommandStopCause,
+    pub cause: CommandStopCause,
 }
 
 /// A running command as a reader of the set sees it: its id, the run and tool call that started
@@ -133,17 +121,17 @@ pub struct RunningCommandStart {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriteCommandInputParams {
     /// The command.
-    pub(crate) command: RunningCommandParams,
+    pub command: RunningCommandParams,
     /// The typed text.
-    pub(crate) text: Option<String>,
+    pub text: Option<String>,
     /// Whether the input ends after the text.
-    pub(crate) is_end_of_input: bool,
+    pub is_end_of_input: bool,
 }
 
 /// The running-commands intake, registered through a `PortRegistration`. It never blocks or fails
 /// back into the provider's stream; a fact about a command the set holds no row for is dropped,
 /// except where it adds the row.
-pub(crate) trait RunningCommandPublisher: Send + Sync {
+pub trait RunningCommandPublisher: Send + Sync {
     /// Publishes `data`, a piece of `command_id`'s output in `session_id` as it printed, as the
     /// stream's output frame.
     fn publish_output(&self, session_id: SessionId, command_id: CommandId, data: String);
@@ -181,7 +169,7 @@ impl StopCommandParams {
 
 /// The refusal of an act on `command_id` the provider cannot carry out
 /// (`provider.capability.unsupported`).
-pub(crate) fn command_act_unsupported(command_id: &CommandId) -> DomainError {
+pub fn command_act_unsupported(command_id: &CommandId) -> DomainError {
     DomainError::new(
         PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE,
         RefusalCode::ProviderCapabilityUnsupported,

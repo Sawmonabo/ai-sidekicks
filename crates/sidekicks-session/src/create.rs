@@ -449,7 +449,7 @@ impl SessionCreation {
             effort: lead.effort.clone(),
             options: lead.options.clone(),
         })?;
-        let agent_name = self.providers.descriptor(&lead.provider_name)?.name();
+        let agent_name = self.providers.descriptor(&lead.provider_name)?.name;
         let account = self.resolve_account(&lead.provider_name).await?;
         let settings = self
             .settings

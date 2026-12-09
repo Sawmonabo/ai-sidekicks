@@ -38,7 +38,7 @@ impl CallbackToolSpawnBinding {
 
     /// Undoes the spawn's registry after the spawn failed, restoring the one it replaced, which a
     /// driver may still be using; with none replaced it is the same as dropping the binding.
-    pub(crate) fn rollback(mut self) {
+    pub fn rollback(mut self) {
         self.host
             .end_installation(self.session_id, &self.token, true);
         self.is_rolled_back = true;

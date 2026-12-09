@@ -31,27 +31,27 @@ const TOOL_CALL_ARGUMENTS_FILE_MODE: u32 = 0o600;
 
 /// How many calls' arguments, and how many of their bytes, one process keeps in memory.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ToolCallArgumentBounds {
+pub struct ToolCallArgumentBounds {
     /// The most calls.
-    pub(crate) calls: usize,
+    pub calls: usize,
     /// The most bytes.
-    pub(crate) bytes: usize,
+    pub bytes: usize,
 }
 
 /// The bounds every process keeps its calls' arguments in memory within: 256 calls and 16 MiB.
-pub(crate) const TOOL_CALL_ARGUMENT_BOUNDS: ToolCallArgumentBounds = ToolCallArgumentBounds {
+pub const TOOL_CALL_ARGUMENT_BOUNDS: ToolCallArgumentBounds = ToolCallArgumentBounds {
     calls: 256,
     bytes: 16 * 1024 * 1024,
 };
 
 /// One process's kept arguments; a clone is another handle on the same store.
 #[derive(Clone)]
-pub(crate) struct ToolCallArgumentStore {
+pub struct ToolCallArgumentStore {
     shelf: Arc<Mutex<ArgumentShelf>>,
 }
 
 /// One call's kept arguments, in memory or on disk; dropped, they are forgotten.
-pub(crate) struct KeptToolCallArguments {
+pub struct KeptToolCallArguments {
     key: u64,
     shelf: Arc<Mutex<ArgumentShelf>>,
 }
@@ -156,7 +156,7 @@ pub async fn remove_left_tool_call_arguments(data_folder: &Path) -> io::Result<(
 }
 
 /// The folder in `data_folder` that holds each process's file of arguments past the bounds.
-pub(crate) fn tool_call_arguments_folder(data_folder: &Path) -> PathBuf {
+pub fn tool_call_arguments_folder(data_folder: &Path) -> PathBuf {
     data_folder.join(TOOL_CALL_ARGUMENTS_FOLDER_NAME)
 }
 
@@ -164,7 +164,7 @@ impl ToolCallArgumentStore {
     /// The store of a process of `session_id`, whose file goes under a name of its own in the
     /// data folder `data_folder`, made only once arguments pass the bounds. Panics outside a Tokio
     /// runtime, whose blocking threads remove the file.
-    pub(crate) fn new(data_folder: &Path, session_id: SessionId) -> Self {
+    pub fn new(data_folder: &Path, session_id: SessionId) -> Self {
         Self::with_bounds(data_folder, session_id, TOOL_CALL_ARGUMENT_BOUNDS)
     }
 
@@ -193,7 +193,7 @@ impl ToolCallArgumentStore {
 
     /// Keeps a call's `arguments` in memory, until [`Self::spill_past_bounds`] writes the oldest
     /// past the bounds to the file.
-    pub(crate) fn keep(&self, arguments: Box<RawValue>) -> KeptToolCallArguments {
+    pub fn keep(&self, arguments: Box<RawValue>) -> KeptToolCallArguments {
         let mut shelf = lock(&self.shelf);
         let key = shelf.next_key;
         shelf.next_key += 1;
@@ -208,7 +208,7 @@ impl ToolCallArgumentStore {
     /// Writes the oldest arguments in memory past the bounds to the process's file, on a blocking
     /// thread, logged at debug; what a failed write could not take stays in memory, logged. The
     /// write and its bookkeeping run in a task of their own, so a canceled caller strands neither.
-    pub(crate) async fn spill_past_bounds(&self) {
+    pub async fn spill_past_bounds(&self) {
         let Some(write) = lock(&self.shelf).take_write() else {
             return;
         };
@@ -233,7 +233,7 @@ impl KeptToolCallArguments {
     /// The arguments, word for word, read back from the file on a blocking thread where they were
     /// written there. Fails with the system's error from the file, or `NotFound` for arguments a
     /// write lost to a panic.
-    pub(crate) async fn read(self) -> io::Result<Box<RawValue>> {
+    pub async fn read(self) -> io::Result<Box<RawValue>> {
         let (reader, range) = {
             let mut shelf = lock(&self.shelf);
             if let Some(arguments) = shelf.in_memory.remove(&self.key) {

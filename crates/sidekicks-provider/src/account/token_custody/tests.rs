@@ -81,8 +81,12 @@ impl Fixture {
     async fn new() -> Self {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
-        let (registry, writer) =
-            open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+        let (registry, writer) = open_test_registry(
+            &database,
+            data_folder.path(),
+            Arc::new(stand_in_descriptor_of),
+        )
+        .await;
         let registry = Arc::new(registry);
         let (keychain_folder, _, keychain) = test_keychain(KeychainService::ProviderTokens);
         let keychain = Arc::new(CountingKeychain::new(keychain));

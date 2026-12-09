@@ -21,18 +21,18 @@ pub struct ProviderProcessRegistry {
 
 impl ProviderProcessRegistry {
     /// The next spawn's place in the daemon's one count, which no later spawn repeats.
-    pub(crate) fn mint_spawn_sequence(&self) -> u64 {
+    pub fn mint_spawn_sequence(&self) -> u64 {
         self.spawn_count.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Records `identity` as the process now running `session_id`, replacing the one before.
-    pub(crate) fn record(&self, session_id: SessionId, identity: ProviderProcessIdentity) {
+    pub fn record(&self, session_id: SessionId, identity: ProviderProcessIdentity) {
         lock(&self.processes).insert(session_id, identity);
     }
 
     /// Removes `session_id`'s entry when its process, `identity`, has exited; a later process's
     /// entry stays, so a replaced process's late exit never removes its successor.
-    pub(crate) fn remove_exited(&self, session_id: SessionId, identity: ProviderProcessIdentity) {
+    pub fn remove_exited(&self, session_id: SessionId, identity: ProviderProcessIdentity) {
         let mut processes = lock(&self.processes);
         if processes
             .get(&session_id)

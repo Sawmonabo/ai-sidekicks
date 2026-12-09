@@ -41,7 +41,7 @@ pub const COMMAND_WRAPPER_PROGRAM_NAME: &str = "sidekicks-command-wrapper";
 
 /// The variable naming the provider whose shell prefix the wrapper serves, so it reads that
 /// provider's line shape.
-pub(crate) const COMMAND_PROVIDER_VARIABLE: &str = "SIDEKICKS_COMMAND_PROVIDER";
+pub const COMMAND_PROVIDER_VARIABLE: &str = "SIDEKICKS_COMMAND_PROVIDER";
 
 /// How long the wrapper waits for the daemon's acknowledgment of its `Starting` before it runs the
 /// command uncovered: ten seconds, and four in a test build, so a test outwaits it.
@@ -113,7 +113,7 @@ pub fn command_wrapper_program_path(program_link_folder: &Path) -> PathBuf {
 
 /// Runs the wrapper with this process's own arguments, reading a line's provider through
 /// `find_descriptor`, answering the exit code its command ended with.
-pub fn run_command_wrapper(find_descriptor: ProviderDescriptorLookup) -> ExitCode {
+pub fn run_command_wrapper(find_descriptor: &ProviderDescriptorLookup) -> ExitCode {
     let process_arguments: Vec<OsString> = std::env::args_os().collect();
     run_command_wrapper_with(
         &process_arguments,
@@ -132,7 +132,7 @@ pub(crate) fn run_command_wrapper_with(
     process_arguments: &[OsString],
     own_arguments: &[OsString],
     inner_program: fn() -> io::Result<PathBuf>,
-    find_descriptor: ProviderDescriptorLookup,
+    find_descriptor: &ProviderDescriptorLookup,
 ) -> ExitCode {
     let Some(form) = read_form(own_arguments) else {
         write_error_line(

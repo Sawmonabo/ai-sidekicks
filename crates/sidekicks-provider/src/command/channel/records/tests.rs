@@ -24,8 +24,8 @@ use tokio::sync::watch;
 
 use super::{LineCapture, NotedWrapperCalls, RecordFollower, follow_channel_records, tail_output};
 use crate::command::channel::test_support::{
-    KeyPair, end_party, names_in, open_channel, party_command, ready_parties, sealed,
-    sent_requests, write_party_record,
+    KeyPair, end_party, names_in, open_channel, own_party_test, party_command, ready_parties,
+    sealed, sent_requests, write_party_record,
 };
 use crate::command::channel::{
     ChannelKem, DaemonRequest, PartyId, PartyRecord, REQUESTS_FOLDER, record_name, write_record,
@@ -101,7 +101,7 @@ fn acknowledged_and_go() -> Vec<DaemonRequest> {
 /// given.
 fn started_party(nested: Option<&KeyPair>) -> (Child, KeyPair, Vec<PartyId>) {
     let keys = ChannelKem::gen_keypair();
-    let mut party = party_command(&keys, nested)
+    let mut party = party_command(&keys, nested, &own_party_test())
         .spawn()
         .expect("the party starts");
     let mut lines = BufReader::new(party.stdout.take().expect("its output")).lines();
@@ -261,7 +261,7 @@ async fn the_output_tail_reads_every_byte_written_before_the_exit() {
 async fn a_wrapper_killed_after_its_start_is_let_go() {
     let folder = tempfile::tempdir().expect("a folder");
     let keys = ChannelKem::gen_keypair();
-    let mut party = party_command(&keys, None)
+    let mut party = party_command(&keys, None, &own_party_test())
         .spawn()
         .expect("the party starts");
     let mut lines = BufReader::new(party.stdout.take().expect("its output")).lines();
@@ -308,7 +308,7 @@ async fn a_wrapper_killed_after_its_start_is_let_go() {
 async fn a_nested_wrapper_is_answered_go_and_let_go_at_its_end() {
     let folder = tempfile::tempdir().expect("a folder");
     let (outer_keys, nested_keys) = (ChannelKem::gen_keypair(), ChannelKem::gen_keypair());
-    let mut outer = party_command(&outer_keys, Some(&nested_keys))
+    let mut outer = party_command(&outer_keys, Some(&nested_keys), &own_party_test())
         .spawn()
         .expect("the party starts");
     let mut lines = BufReader::new(outer.stdout.take().expect("its output")).lines();
@@ -389,7 +389,7 @@ async fn an_askpass_s_answer_waits_for_it_and_its_end_closes_its_prompt() {
     for (row, is_answered) in [("git push", true), ("git fetch", false)] {
         sets.command_started(row_start(row));
         let (outer_keys, askpass_keys) = (ChannelKem::gen_keypair(), ChannelKem::gen_keypair());
-        let mut outer = party_command(&outer_keys, Some(&askpass_keys))
+        let mut outer = party_command(&outer_keys, Some(&askpass_keys), &own_party_test())
             .spawn()
             .expect("the party starts");
         let mut lines = BufReader::new(outer.stdout.take().expect("its output")).lines();
@@ -465,7 +465,7 @@ async fn an_askpass_s_answer_waits_for_it_and_its_end_closes_its_prompt() {
 async fn a_wrapper_s_exit_written_just_before_its_end_settles_its_row() {
     let folder = tempfile::tempdir().expect("a folder");
     let keys = ChannelKem::gen_keypair();
-    let mut party = party_command(&keys, None)
+    let mut party = party_command(&keys, None, &own_party_test())
         .spawn()
         .expect("the party starts");
     let mut lines = BufReader::new(party.stdout.take().expect("its output")).lines();

@@ -23,7 +23,6 @@ use sidekicks_platforms::ISOLATED_HOME_OPTION;
 use sidekicks_platforms::{DaemonInstance, ISOLATED_SERVICE_MODE, run_command_console_helper};
 use sidekicks_provider::command::askpass::{COMMAND_ASKPASS_PROGRAM_NAME, run_command_askpass};
 use sidekicks_provider::command::wrapper::{COMMAND_WRAPPER_PROGRAM_NAME, run_command_wrapper};
-use sidekicks_provider::driver::descriptor_of;
 use sidekicks_recovery::database_file::copy::{DATABASE_COPY_MODE, run_database_copy};
 use sidekicks_recovery::database_file::restore::run_database_restore;
 use sidekicks_recovery::database_file::sqlite_shell::DATABASE_SHELL_MODE;
@@ -43,6 +42,7 @@ use crate::daemon::start::check_isolated_data_folder;
 use crate::daemon::start::{ServiceStart, run_service};
 use crate::data_acts::erase::mode::run_data_erase_mode;
 use crate::data_acts::secrets_move::{run_keychain_check_mode, run_secrets_move_mode};
+use crate::provider_table::table_descriptor_lookup;
 
 /// SQLite's own shell, run with C arguments, its first the program's name; it answers the shell's
 /// exit code. `main` supplies it, since the shell is a C function only `main` may call.
@@ -66,7 +66,7 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
         return exit;
     }
     if program_stem.is_some_and(|stem| stem == COMMAND_WRAPPER_PROGRAM_NAME) {
-        return run_command_wrapper(descriptor_of);
+        return run_command_wrapper(&table_descriptor_lookup());
     }
     if let [mode, home] = arguments.as_slice()
         && mode == ISOLATED_SERVICE_MODE

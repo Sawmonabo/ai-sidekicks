@@ -45,45 +45,45 @@ struct DaemonTurnsRefused {
 
 /// One delivery as the recording engine kept it.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct RecordedDelivery {
+pub struct RecordedDelivery {
     /// The delivery's kind, as the run engine names it.
-    pub(crate) kind: &'static str,
+    pub kind: &'static str,
     /// The binding it was attributed on, where it names one.
-    pub(crate) binding_id: Option<RuntimeBindingId>,
+    pub binding_id: Option<RuntimeBindingId>,
     /// A run's move, for a run lifecycle delivery.
-    pub(crate) change: Option<RunStateReport>,
+    pub change: Option<RunStateReport>,
     /// The turn's end a run lifecycle delivery carries.
-    pub(crate) turn_end: Option<TurnOutcome>,
+    pub turn_end: Option<TurnOutcome>,
     /// The number of the turn a run lifecycle delivery ends.
-    pub(crate) ended_turn_number: Option<SafeInt<1>>,
+    pub ended_turn_number: Option<SafeInt<1>>,
     /// Whether it is the end of the daemon's own interrupt.
-    pub(crate) is_daemon_interrupt_end: bool,
+    pub is_daemon_interrupt_end: bool,
     /// The turn a steer delivery's message joined.
-    pub(crate) steered_turn_number: Option<SafeInt<1>>,
+    pub steered_turn_number: Option<SafeInt<1>>,
     /// The queue item whose message a steer delivery says the provider took.
-    pub(crate) message_id: Option<QueueItemId>,
+    pub message_id: Option<QueueItemId>,
     /// Where a steer delivery says its message's cut group begins.
-    pub(crate) cut_group_start: Option<CutGroupStart>,
+    pub cut_group_start: Option<CutGroupStart>,
     /// The run the delivery names.
-    pub(crate) run_id: Option<RunId>,
+    pub run_id: Option<RunId>,
     /// The run a child run delivery starts beneath, or a parent correction moves its run under.
-    pub(crate) parent_run_id: Option<RunId>,
+    pub parent_run_id: Option<RunId>,
     /// The helper a child run delivery is for.
-    pub(crate) subagent: Option<crate::run::delivery::ChildRunSubagent>,
+    pub subagent: Option<crate::run::delivery::ChildRunSubagent>,
     /// The row a session row or after-run row delivery appends.
-    pub(crate) row: Option<LateAppendableRow>,
+    pub row: Option<LateAppendableRow>,
     /// The prose a session row or after-run row delivery stores beside its row.
-    pub(crate) content: Option<String>,
+    pub content: Option<String>,
     /// The session a notice names.
-    pub(crate) session_id: Option<SessionId>,
+    pub session_id: Option<SessionId>,
     /// The payload of a notice, a row on no binding or a row that takes no stamp, as its event
     /// would carry it.
-    pub(crate) payload: Option<Value>,
+    pub payload: Option<Value>,
 }
 
 /// One call the driver made on the run engine, in order.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum EngineCall {
+pub enum EngineCall {
     /// A delivery.
     Deliver(Box<RecordedDelivery>),
     /// A turn opened on the run, with the queue item whose message opened it.
@@ -106,7 +106,7 @@ pub(crate) enum EngineCall {
 /// delivery with the outcome its kind gets, every ask admitted, every child run started unless a
 /// test asked it refused, every turn opened and numbered within its run.
 #[derive(Default)]
-pub(crate) struct RecordingRunEngine {
+pub struct RecordingRunEngine {
     calls: Mutex<Vec<EngineCall>>,
     delivery_holds: Mutex<VecDeque<oneshot::Receiver<()>>>,
     ask_holds: Mutex<VecDeque<oneshot::Receiver<()>>>,
@@ -125,12 +125,12 @@ pub(crate) struct RecordingRunEngine {
 
 impl RecordingRunEngine {
     /// Every call so far, in order.
-    pub(crate) fn calls(&self) -> Vec<EngineCall> {
+    pub fn calls(&self) -> Vec<EngineCall> {
         lock(&self.calls).clone()
     }
 
     /// The deliveries so far, in order.
-    pub(crate) fn deliveries(&self) -> Vec<RecordedDelivery> {
+    pub fn deliveries(&self) -> Vec<RecordedDelivery> {
         self.calls()
             .into_iter()
             .filter_map(|call| match call {
@@ -147,7 +147,7 @@ impl RecordingRunEngine {
     }
 
     /// The run moves delivered so far, on every run, in order.
-    pub(crate) fn run_moves(&self) -> Vec<RunStateReport> {
+    pub fn run_moves(&self) -> Vec<RunStateReport> {
         self.deliveries()
             .into_iter()
             .filter_map(|delivery| delivery.change)
@@ -155,7 +155,7 @@ impl RecordingRunEngine {
     }
 
     /// The state entries delivered so far for `run_id`, in order.
-    pub(crate) fn moves_of_run(&self, run_id: RunId) -> Vec<RunStateEntry> {
+    pub fn moves_of_run(&self, run_id: RunId) -> Vec<RunStateEntry> {
         self.run_moves()
             .into_iter()
             .filter(|change| change.run_id == run_id)
@@ -165,7 +165,7 @@ impl RecordingRunEngine {
 
     /// Whether each run lifecycle delivery for `run_id` so far ends the daemon's own interrupt, in
     /// order.
-    pub(crate) fn daemon_interrupt_ends_of_run(&self, run_id: RunId) -> Vec<bool> {
+    pub fn daemon_interrupt_ends_of_run(&self, run_id: RunId) -> Vec<bool> {
         self.deliveries()
             .into_iter()
             .filter(|delivery| {
@@ -177,7 +177,7 @@ impl RecordingRunEngine {
     }
 
     /// The run of the first turn the daemon or the provider started on a session itself, if any.
-    pub(crate) fn first_daemon_turn_run(&self) -> Option<RunId> {
+    pub fn first_daemon_turn_run(&self) -> Option<RunId> {
         self.calls().into_iter().find_map(|call| match call {
             EngineCall::StartDaemonTurn(run_id) => Some(run_id),
             EngineCall::Deliver(_)
@@ -192,7 +192,7 @@ impl RecordingRunEngine {
 
     /// The turns ended through the engine as their process exited or their session closed, in
     /// order.
-    pub(crate) fn turn_ends(&self) -> Vec<EngineCall> {
+    pub fn turn_ends(&self) -> Vec<EngineCall> {
         self.calls()
             .into_iter()
             .filter(|call| {
@@ -206,17 +206,17 @@ impl RecordingRunEngine {
 
     /// Holds the next delivery's outcome, recorded at once, until the returned sender fires or
     /// drops.
-    pub(crate) fn hold_next_delivery(&self) -> oneshot::Sender<()> {
+    pub fn hold_next_delivery(&self) -> oneshot::Sender<()> {
         hold_next(&self.delivery_holds)
     }
 
     /// Holds the next ask's admission until the returned sender fires or drops.
-    pub(crate) fn hold_next_ask(&self) -> oneshot::Sender<()> {
+    pub fn hold_next_ask(&self) -> oneshot::Sender<()> {
         hold_next(&self.ask_holds)
     }
 
     /// Refuses the next child run at its setup for `reason`, answering the returned run as ended.
-    pub(crate) fn refuse_next_child_run(&self, reason: RunSetupRefusal) -> RunId {
+    pub fn refuse_next_child_run(&self, reason: RunSetupRefusal) -> RunId {
         let run_id = new_run_id();
         lock(&self.refused_child_runs).push_back((run_id, reason));
         run_id
@@ -224,18 +224,18 @@ impl RecordingRunEngine {
 
     /// Refuses the next `count` daemon turns' starts with [`DaemonTurnHeld`], before any run
     /// exists, as the engine refuses one while the session's turn is held for another run.
-    pub(crate) fn refuse_next_daemon_turns_held(&self, count: usize) {
+    pub fn refuse_next_daemon_turns_held(&self, count: usize) {
         self.daemon_turns_held.store(count, Ordering::SeqCst);
     }
 
     /// Makes `leg` the stored leg `session_id`'s reads answer; a session with none never ran.
-    pub(crate) fn set_session_leg(&self, session_id: SessionId, leg: RuntimeBinding) {
+    pub fn set_session_leg(&self, session_id: SessionId, leg: RuntimeBinding) {
         lock(&self.session_legs).insert(session_id, leg);
     }
 
     /// Waits until `found` finds what it looks for in the calls so far, checked again at each new
     /// call, and answers it.
-    pub(crate) async fn wait_until<Found>(
+    pub async fn wait_until<Found>(
         &self,
         mut found: impl FnMut(&[EngineCall]) -> Option<Found>,
     ) -> Found {

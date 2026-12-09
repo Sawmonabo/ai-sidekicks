@@ -15,7 +15,7 @@ pub(crate) const USAGE_FILE_LINE_MAX: usize = 1 << 20;
 /// handed on or skipped, where the next read resumes. A line past `USAGE_FILE_LINE_MAX` is
 /// skipped, logged with its offset; a last line with no newline yet is left for the next read.
 /// Blocking. Fails as the file cannot be opened or read.
-pub(crate) fn read_usage_file_lines(
+pub fn read_usage_file_lines(
     path: &Path,
     offset: u64,
     mut read_line: impl FnMut(&[u8]) -> ControlFlow<()>,

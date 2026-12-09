@@ -15,7 +15,7 @@ use sidekicks_std::random_hex::random_hex;
 /// One sign-in's own folder, removed off the runtime's workers by [`SignInFolder::remove`] when
 /// the sign-in ends, and in place when dropped before that, so a sign-in dropped mid-flow leaves
 /// no token behind.
-pub(crate) struct SignInFolder {
+pub struct SignInFolder {
     path: PathBuf,
     is_removed: bool,
 }
@@ -25,7 +25,7 @@ impl SignInFolder {
     /// person alone, holding `file_name` with `contents` readable by the person alone, since a
     /// server's entry can hold header values. Fails as the name, the folder or the file cannot be
     /// made; a folder made before the file failed is removed.
-    pub(crate) async fn make(
+    pub async fn make(
         parent: &Path,
         name_bytes: usize,
         file_name: &'static str,
@@ -51,13 +51,13 @@ impl SignInFolder {
     }
 
     /// The folder.
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// Removes the folder now, off the runtime's workers; a folder already gone counts as removed.
     /// Fails with the system's error, the folder then still removed when this drops.
-    pub(crate) async fn remove(mut self) -> io::Result<()> {
+    pub async fn remove(mut self) -> io::Result<()> {
         remove_tree_awaited(&self.path).await?;
         self.is_removed = true;
         Ok(())

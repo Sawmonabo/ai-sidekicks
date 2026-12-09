@@ -30,8 +30,12 @@ use crate::driver::test_registry::first_provider;
 async fn a_sign_in_on_a_pasted_credential_account_is_refused_before_anything_starts() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) =
-        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let (registry, _writer) = open_test_registry(
+        &database,
+        data_folder.path(),
+        Arc::new(stand_in_descriptor_of),
+    )
+    .await;
     let registry = Arc::new(registry);
     let signed_in = register(&registry, first_provider()).await;
     let (flow_sender, mut flows) = mpsc::unbounded();

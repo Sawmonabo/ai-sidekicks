@@ -3,11 +3,11 @@
 use std::error::Error;
 use std::path::Path;
 
-use sidekicks_provider::driver::PROVIDER_REGISTRATIONS;
 use sidekicks_shell::orphan::guard::has_orphan_records;
 
 use crate::data_acts::erase::read_volume_folders;
 use crate::data_acts::provider_accounts::read_homes_to_erase;
+use crate::provider_table::PROVIDER_REGISTRATIONS;
 
 /// Refuses a fixture that names accounts, processes or session folders on other volumes.
 /// Fails when those records cannot be read.

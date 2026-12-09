@@ -8,17 +8,17 @@ use std::hash::Hash;
 use sidekicks_contracts::session::id::SessionId;
 
 /// The reason a paused lead's denied tool call gives the model, which it reads.
-pub(crate) const PAUSED_REASON: &str = "Paused by you";
+pub const PAUSED_REASON: &str = "Paused by you";
 
 /// The reason a tool call aimed at a helper the person paused or interrupted is denied with, which
 /// the calling agent reads.
-pub(crate) const HELD_TARGET_REASON: &str = "The person paused this agent from the console. It \
+pub const HELD_TARGET_REASON: &str = "The person paused this agent from the console. It \
     will not take messages on any channel until they resume it. Do not retry another way; \
     continue with what you can, or wait.";
 
 /// Whose conversation a pause is on: the session's lead or one of its helpers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PausedRole {
+pub enum PausedRole {
     /// The session's own conversation.
     Lead,
     /// A helper's conversation.
@@ -28,7 +28,7 @@ pub(crate) enum PausedRole {
 /// One pause in force on a conversation: its session, its role, what the driver keeps of it, the
 /// calls it holds, whether it took effect and that was reported, and whether it lost a held call.
 #[derive(Debug)]
-pub(crate) struct HookPause<Detail, Held> {
+pub struct HookPause<Detail, Held> {
     /// The session the conversation belongs to.
     session_id: SessionId,
     /// Whose conversation it is.
@@ -48,20 +48,20 @@ pub(crate) struct HookPause<Detail, Held> {
 /// A pause that ended by a continue or a let-go: what the driver kept of it, the calls it held,
 /// which the driver answers, whether it had taken effect, and whether it had lost a held call.
 #[derive(Debug)]
-pub(crate) struct EndedHookPause<Detail, Held> {
+pub struct EndedHookPause<Detail, Held> {
     /// What the driver kept of the pause.
-    pub(crate) detail: Detail,
+    pub detail: Detail,
     /// The calls it held, in the order they arrived.
-    pub(crate) held: Vec<Held>,
+    pub held: Vec<Held>,
     /// Whether the pause had stopped the conversation.
-    pub(crate) had_taken_effect: bool,
+    pub had_taken_effect: bool,
     /// Whether a call it held was withdrawn while it held, so the hold was lost, not released.
-    pub(crate) had_lost_hold: bool,
+    pub had_lost_hold: bool,
 }
 
 /// Every conversation's pause, keyed by how the driver names a conversation.
 #[derive(Debug)]
-pub(crate) struct HookPauses<Conversation, Detail, Held> {
+pub struct HookPauses<Conversation, Detail, Held> {
     /// The pauses in force.
     pauses: HashMap<Conversation, HookPause<Detail, Held>>,
 }
@@ -76,7 +76,7 @@ impl<Conversation, Detail, Held> Default for HookPauses<Conversation, Detail, He
 
 impl<Conversation: Eq + Hash, Detail, Held> HookPauses<Conversation, Detail, Held> {
     /// Pauses `conversation` from its next hook on; a pause already in place is kept as it is.
-    pub(crate) fn pause(
+    pub fn pause(
         &mut self,
         conversation: Conversation,
         session_id: SessionId,
@@ -95,12 +95,12 @@ impl<Conversation: Eq + Hash, Detail, Held> HookPauses<Conversation, Detail, Hel
     }
 
     /// The pause in force on `conversation`, or `None`.
-    pub(crate) fn get(&self, conversation: &Conversation) -> Option<&HookPause<Detail, Held>> {
+    pub fn get(&self, conversation: &Conversation) -> Option<&HookPause<Detail, Held>> {
         self.pauses.get(conversation)
     }
 
     /// The conversation whose pause `is_sought` picks, or `None`.
-    pub(crate) fn find(
+    pub fn find(
         &self,
         is_sought: impl Fn(&HookPause<Detail, Held>) -> bool,
     ) -> Option<&Conversation> {
@@ -111,7 +111,7 @@ impl<Conversation: Eq + Hash, Detail, Held> HookPauses<Conversation, Detail, Hel
 
     /// Holds `held` on `conversation`'s pause until it continues. `None` when the conversation is
     /// not paused, which holds nothing; else whether this hold is the pause taking effect.
-    pub(crate) fn hold(&mut self, conversation: &Conversation, held: Held) -> Option<bool> {
+    pub fn hold(&mut self, conversation: &Conversation, held: Held) -> Option<bool> {
         let pause = self.pauses.get_mut(conversation)?;
         pause.held.push(held);
         let is_taking_effect = !pause.has_taken_effect;
@@ -121,7 +121,7 @@ impl<Conversation: Eq + Hash, Detail, Held> HookPauses<Conversation, Detail, Hel
 
     /// Marks `conversation`'s pause as having stopped it, where the driver stops a conversation
     /// with no held call. Answers whether the conversation is paused.
-    pub(crate) fn mark_taken_effect(&mut self, conversation: &Conversation) -> bool {
+    pub fn mark_taken_effect(&mut self, conversation: &Conversation) -> bool {
         let Some(pause) = self.pauses.get_mut(conversation) else {
             return false;
         };
@@ -132,7 +132,7 @@ impl<Conversation: Eq + Hash, Detail, Held> HookPauses<Conversation, Detail, Hel
     /// The detail of `conversation`'s pause the first time it is asked after the pause took
     /// effect, so the effect is reported once; `None` before it took effect and after it was
     /// reported.
-    pub(crate) fn report_effect(&mut self, conversation: &Conversation) -> Option<&Detail> {
+    pub fn report_effect(&mut self, conversation: &Conversation) -> Option<&Detail> {
         let pause = self.pauses.get_mut(conversation)?;
         if !pause.has_taken_effect || pause.is_effect_reported {
             return None;
@@ -143,7 +143,7 @@ impl<Conversation: Eq + Hash, Detail, Held> HookPauses<Conversation, Detail, Hel
 
     /// The detail of `conversation`'s pause once its effect was reported, while it holds; `None`
     /// otherwise.
-    pub(crate) fn reported(&self, conversation: &Conversation) -> Option<&Detail> {
+    pub fn reported(&self, conversation: &Conversation) -> Option<&Detail> {
         self.pauses
             .get(conversation)
             .filter(|pause| pause.is_effect_reported)
@@ -152,7 +152,7 @@ impl<Conversation: Eq + Hash, Detail, Held> HookPauses<Conversation, Detail, Hel
 
     /// Takes the calls `conversation`'s pause holds, which the driver answers now, the pause
     /// staying in force; none when it is not paused.
-    pub(crate) fn take_held(&mut self, conversation: &Conversation) -> Vec<Held> {
+    pub fn take_held(&mut self, conversation: &Conversation) -> Vec<Held> {
         self.pauses
             .get_mut(conversation)
             .map_or_default(|pause| std::mem::take(&mut pause.held))
@@ -160,21 +160,14 @@ impl<Conversation: Eq + Hash, Detail, Held> HookPauses<Conversation, Detail, Hel
 
     /// Ends `conversation`'s pause, handing back what it held for the driver to answer; `None`
     /// when it was not paused.
-    pub(crate) fn resume(
-        &mut self,
-        conversation: &Conversation,
-    ) -> Option<EndedHookPause<Detail, Held>> {
+    pub fn resume(&mut self, conversation: &Conversation) -> Option<EndedHookPause<Detail, Held>> {
         self.pauses.remove(conversation).map(HookPause::end)
     }
 
     /// Drops every held call of `session_id` that `is_withdrawn` picks, one the provider withdrew
     /// or that no longer waits; it is not answered, and each pause it is dropped from has lost its
     /// hold.
-    pub(crate) fn withdraw_held(
-        &mut self,
-        session_id: &SessionId,
-        is_withdrawn: impl Fn(&Held) -> bool,
-    ) {
+    pub fn withdraw_held(&mut self, session_id: &SessionId, is_withdrawn: impl Fn(&Held) -> bool) {
         for pause in self
             .pauses
             .values_mut()
@@ -188,7 +181,7 @@ impl<Conversation: Eq + Hash, Detail, Held> HookPauses<Conversation, Detail, Hel
 
     /// Ends every pause of `session_id`, whose conversations are gone, handing back each one's
     /// conversation and what it held.
-    pub(crate) fn forget_session(
+    pub fn forget_session(
         &mut self,
         session_id: &SessionId,
     ) -> Vec<(Conversation, EndedHookPause<Detail, Held>)> {
@@ -209,17 +202,17 @@ impl<Conversation: Eq + Hash, Detail, Held> HookPauses<Conversation, Detail, Hel
 
 impl<Detail, Held> HookPause<Detail, Held> {
     /// The session the paused conversation belongs to.
-    pub(crate) fn session_id(&self) -> &SessionId {
+    pub fn session_id(&self) -> &SessionId {
         &self.session_id
     }
 
     /// Whose conversation is paused.
-    pub(crate) fn role(&self) -> PausedRole {
+    pub fn role(&self) -> PausedRole {
         self.role
     }
 
     /// What the driver keeps of the pause.
-    pub(crate) fn detail(&self) -> &Detail {
+    pub fn detail(&self) -> &Detail {
         &self.detail
     }
 

@@ -17,6 +17,7 @@ use super::{COMMAND_PROVIDER_VARIABLE, GO_WAIT, run_command_wrapper_with};
 use crate::command::channel::{
     CommandChannel, DaemonRequest, PartyId, PartyRecord, ReceivedRecord, record_name,
 };
+use crate::driver::ProviderDescriptorLookup;
 use crate::driver::stand_in_providers::{
     STAND_IN_AGENT_LINE_START, STAND_IN_PROVIDERS, stand_in_descriptor_of,
 };
@@ -72,13 +73,9 @@ fn a_wrapper_process_runs_its_arguments() {
         .filter(|argument| !argument.is_empty())
         .map(OsString::from)
         .collect();
+    let find_descriptor: ProviderDescriptorLookup = Arc::new(stand_in_descriptor_of);
     assert_eq!(
-        run_command_wrapper_with(
-            &process_arguments,
-            &own,
-            stand_in_program,
-            stand_in_descriptor_of,
-        ),
+        run_command_wrapper_with(&process_arguments, &own, stand_in_program, &find_descriptor,),
         ExitCode::SUCCESS
     );
 }

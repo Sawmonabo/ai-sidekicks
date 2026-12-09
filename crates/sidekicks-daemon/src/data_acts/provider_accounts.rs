@@ -12,7 +12,7 @@ use sidekicks_provider::account::homes::{
     AccountHome, HomeToErase, homes_to_erase, query_account_homes,
 };
 use sidekicks_provider::command_search::ProviderCommandSearch;
-use sidekicks_provider::driver::{HelperModeServices, PROVIDERS};
+use sidekicks_provider::driver::HelperModeServices;
 use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
 use sidekicks_store::database::connection::setup::open_database_reader;
 use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::daemon::login_shell_environment::capture_provider_base_environment;
 use crate::data_acts::mode_outcome::ModeFolders;
+use crate::provider_table::PROVIDERS;
 
 // The one statement the read of the account homes prepares.
 const ACCOUNT_HOMES_STATEMENTS: usize = 1;

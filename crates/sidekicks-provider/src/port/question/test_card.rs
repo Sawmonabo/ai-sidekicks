@@ -102,14 +102,12 @@ impl QuestionCard {
 
     /// Holds back each later record write, the question not yet on the card, until
     /// [`Self::land_records`], as a write queued behind another.
-    #[cfg(test)]
-    pub(crate) fn hold_records(&self) {
+    pub fn hold_records(&self) {
         *self.record_gate.lock().expect("never poisoned") = Some(Arc::new(Semaphore::new(0)));
     }
 
     /// Lets every record write held back land.
-    #[cfg(test)]
-    pub(crate) fn land_records(&self) {
+    pub fn land_records(&self) {
         if let Some(gate) = self.record_gate.lock().expect("never poisoned").take() {
             gate.close();
         }
@@ -117,8 +115,7 @@ impl QuestionCard {
 
     /// Records each later question waiting for its run, as one asked while its run waits on
     /// something else, and fails the write that would open it.
-    #[cfg(test)]
-    pub(crate) fn fail_waiting_opens(&self) {
+    pub fn fail_waiting_opens(&self) {
         self.is_waiting_open_failing.store(true, Ordering::SeqCst);
     }
 
@@ -129,15 +126,13 @@ impl QuestionCard {
     }
 
     /// Waits until `count` record writes wait at the gate of [`Self::hold_records`].
-    #[cfg(test)]
-    pub(crate) async fn wait_until_records_held(&self, count: usize) {
+    pub async fn wait_until_records_held(&self, count: usize) {
         self.wait_until(|card| *card.held_records.lock().expect("never poisoned") >= count)
             .await;
     }
 
     /// Waits until the card took `count` withdrawals, of questions it held or not.
-    #[cfg(test)]
-    pub(crate) async fn wait_until_withdrawals(&self, count: usize) {
+    pub async fn wait_until_withdrawals(&self, count: usize) {
         self.wait_until(|card| card.withdrawals().len() >= count)
             .await;
     }

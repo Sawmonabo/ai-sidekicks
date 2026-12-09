@@ -67,7 +67,7 @@ pub fn refuse_background_work(
 /// Each of `forms`' background-work forms written plainly, `<program> <subcommand or flag>`, once
 /// each, for a provider's own deny rules at the levels that never ask; every other spelling is
 /// read by [`refuse_background_work`] in the provider's pre-tool hook.
-pub(crate) fn plain_background_work_forms(forms: &BackgroundWorkForms) -> Vec<String> {
+pub fn plain_background_work_forms(forms: &BackgroundWorkForms) -> Vec<String> {
     let mut plain: Vec<String> = Vec::new();
     for provider in &forms.providers {
         let work = provider.work;

@@ -1,0 +1,154 @@
+//! The `hooks` table a Codex conversation's `config` carries: each hook row, and the trust record
+//! that lets it run. A start's `config` is the conversation's session-flags layer, so each row is
+//! keyed by that layer, its event and its position, and trusted under the hash Codex takes of it,
+//! with nothing written to the home's own config. The daemon's own rows call the tools on its
+//! hooks entry, one per event it answers.
+
+use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
+use sidekicks_provider::port::tool_server_route::OpenedToolServerRoute;
+use sidekicks_provider::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
+
+use crate::hooks::server::CodexHookEvent;
+use crate::service::command_line::CODEX_HOOK_TIMEOUT;
+
+/// The config key of a conversation's hook rows and their trust records.
+pub(crate) const HOOKS_KEY: &str = "hooks";
+
+/// Where in the `hooks` table each row's trust record sits, by the row's key.
+const HOOK_STATE_MEMBER: &str = "state";
+
+/// How Codex names the session-flags layer in a hook's key on macOS and Linux.
+const SESSION_FLAGS_KEY_SOURCE: &str = "/<session-flags>/config.toml";
+
+/// The members of a tool event every row's template fills, each from the event member of its own
+/// name. Codex fails a row whose template names a member the event lacks, so these are only the
+/// ones both tool events always carry.
+const TOOL_EVENT_MEMBERS: [&str; 7] = [
+    "hook_event_name",
+    "session_id",
+    "turn_id",
+    "tool_name",
+    "tool_use_id",
+    "tool_input",
+    "cwd",
+];
+
+/// The member only the post-tool event carries.
+const TOOL_RESPONSE_MEMBER: &str = "tool_response";
+
+/// One hook row of a conversation: the event it runs on, the tools it matches and its handler as
+/// the config writes it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CodexHookRow {
+    /// The event the row runs on.
+    pub(crate) event: CodexHookEvent,
+    /// The pattern of the tool names it runs on; `None` runs it on every tool.
+    pub(crate) matcher: Option<String>,
+    /// The row's one handler, `type` among its members.
+    pub(crate) handler: Map<String, Value>,
+}
+
+/// The daemon's own rows: per event it answers, one `mcp_tool` row calling that event's tool on
+/// the hooks entry, its template naming only text placeholders, so the row's hash holds no number
+/// but its timeout, which Codex writes as the daemon does.
+pub(crate) fn codex_daemon_hook_rows() -> Vec<CodexHookRow> {
+    CodexHookEvent::ALL
+        .into_iter()
+        .map(|event| {
+            let mut input: Map<String, Value> = TOOL_EVENT_MEMBERS
+                .iter()
+                .map(|member| ((*member).to_owned(), Value::from(format!("${{{member}}}"))))
+                .collect();
+            if event == CodexHookEvent::PostToolUse {
+                input.insert(
+                    TOOL_RESPONSE_MEMBER.to_owned(),
+                    Value::from(format!("${{{TOOL_RESPONSE_MEMBER}}}")),
+                );
+            }
+            let handler = Map::from_iter([
+                ("type".to_owned(), Value::from("mcp_tool")),
+                (
+                    "server".to_owned(),
+                    Value::from(DAEMON_HOOKS_TOOL_SERVER_NAME),
+                ),
+                ("tool".to_owned(), Value::from(event.hook_tool().name)),
+                ("input".to_owned(), Value::Object(input)),
+                // Longer than any hold, since a hook that times out lets its call through.
+                (
+                    "timeout".to_owned(),
+                    Value::from(CODEX_HOOK_TIMEOUT.as_secs()),
+                ),
+            ]);
+            CodexHookRow {
+                event,
+                matcher: None,
+                handler,
+            }
+        })
+        .collect()
+}
+
+/// Whether a spawn whose daemon entries `route` opened sends the daemon's rows: only beside its
+/// hooks entry, which their calls reach.
+pub(crate) fn sends_codex_daemon_hook_rows(route: Option<&OpenedToolServerRoute>) -> bool {
+    route.is_some_and(|route| route.entry(DAEMON_HOOKS_TOOL_SERVER_NAME).is_some())
+}
+
+/// The `hooks` table for `rows`: each row in a group of its own under its event, in order, and
+/// under `state` each row's trust record by its key.
+pub(crate) fn compose_codex_hooks_config(rows: &[CodexHookRow]) -> Value {
+    let mut table = Map::new();
+    let mut state = Map::new();
+    for (row, key) in rows.iter().zip(codex_hook_row_keys(rows)) {
+        table
+            .entry(row.event.config_name())
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .expect("an event's groups are only ever a list")
+            .push(compose_group(row));
+        state.insert(key, json!({ "trusted_hash": codex_hook_row_hash(row) }));
+    }
+    table.insert(HOOK_STATE_MEMBER.to_owned(), Value::Object(state));
+    Value::Object(table)
+}
+
+/// Each of `rows`' keys as Codex keys a row of the session-flags layer, in order: the layer, the
+/// event's label, the row's group among its event's and its handler, the group's only one.
+pub(crate) fn codex_hook_row_keys(rows: &[CodexHookRow]) -> Vec<String> {
+    rows.iter()
+        .enumerate()
+        .map(|(position, row)| {
+            let group = rows[..position]
+                .iter()
+                .filter(|earlier| earlier.event == row.event)
+                .count();
+            format!(
+                "{SESSION_FLAGS_KEY_SOURCE}:{}:{group}:0",
+                row.event.key_label()
+            )
+        })
+        .collect()
+}
+
+// The row's group as the config writes it: its matcher, where set, and its one handler.
+fn compose_group(row: &CodexHookRow) -> Value {
+    let mut group = json!({ "hooks": [row.handler] });
+    if let Some(matcher) = &row.matcher {
+        group["matcher"] = Value::from(matcher.as_str());
+    }
+    group
+}
+
+// The hash Codex trusts `row` under: `sha256:` and the hex SHA-256 of the compact JSON of its
+// event's label beside its group, every object's members sorted.
+fn codex_hook_row_hash(row: &CodexHookRow) -> String {
+    let mut identity = compose_group(row);
+    identity["event_name"] = Value::from(row.event.key_label());
+    identity.sort_all_objects();
+    let canonical = serde_json::to_vec(&identity).expect("a JSON value always serializes");
+    format!(
+        "sha256:{}",
+        base16ct::lower::encode_string(&Sha256::digest(canonical))
+    )
+}

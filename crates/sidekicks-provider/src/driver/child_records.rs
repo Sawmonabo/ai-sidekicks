@@ -41,27 +41,27 @@ pub trait DaemonChildRecords: Send + Sync {
 
 /// A child of the daemon started through [`spawn_recorded_child`]: the child, leading a process
 /// group of its own, and its entry in the records, which its reap retires.
-pub(crate) struct RecordedChild {
+pub struct RecordedChild {
     /// The child.
-    pub(crate) child: Box<dyn ChildWrapper>,
+    pub child: Box<dyn ChildWrapper>,
     /// Its entry in the daemon's child records.
-    pub(crate) record: ChildRecord,
+    pub record: ChildRecord,
 }
 
 /// One child's entry in the daemon's child records.
-pub(crate) struct ChildRecord {
+pub struct ChildRecord {
     records: Arc<dyn DaemonChildRecords>,
     nonce: String,
 }
 
 /// A secret a child is handed on a pipe it inherits, which no variable and no argument carries.
-pub(crate) struct ChildSecret {
+pub struct ChildSecret {
     /// The system's pipe the secret is handed on.
-    pub(crate) pipe: SecretPipe,
+    pub pipe: SecretPipe,
     /// The variable naming the pipe's descriptor in the child's environment.
-    pub(crate) variable: &'static str,
+    pub variable: &'static str,
     /// The secret.
-    pub(crate) secret: SecretString,
+    pub secret: SecretString,
 }
 
 /// Child records that record nothing, for the tests whose drivers start no child a sweep follows.
@@ -73,7 +73,7 @@ pub struct UnrecordedChildren;
 /// daemon's own stop reaches the child alone, with `secret` handed on its pipe where given;
 /// recorded in `records` across the start. Fails with the record's error, the pipe's, the spawn's
 /// or the spawner's; a child that could not be recorded is killed and reaped first.
-pub(crate) async fn spawn_recorded_child(
+pub async fn spawn_recorded_child(
     spawner: &Spawner,
     records: &Arc<dyn DaemonChildRecords>,
     mut command: Command,
@@ -128,7 +128,7 @@ pub(crate) async fn spawn_recorded_child(
 
 impl ChildRecord {
     /// Forgets the child, once its reap saw it end.
-    pub(crate) async fn retire(self) {
+    pub async fn retire(self) {
         self.records.retire(&self.nonce).await;
     }
 }

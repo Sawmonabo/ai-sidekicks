@@ -56,7 +56,7 @@ pub struct WrittenNameForm {
 
 impl WrittenNameSpelling {
     /// `text` spelled this way, onto the end of `written`.
-    pub(crate) fn spell_onto(self, written: &mut String, text: &str) {
+    pub fn spell_onto(self, written: &mut String, text: &str) {
         match self {
             Self::Unchanged => written.push_str(text),
             Self::ToolNameSafe => push_safe_characters(written, text, true),

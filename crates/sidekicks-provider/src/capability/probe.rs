@@ -30,7 +30,7 @@ use crate::spawned_version::SpawnedProviderVersionReading;
 /// One condition a probe must meet to decide a flag; a flag read from the driver's own table names
 /// each one no probe of it meets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProbeAdmissibilityConjunct {
+pub enum ProbeAdmissibilityConjunct {
     /// The probe spends no turn.
     ZeroTurn,
     /// The probe changes nothing the session owns.
@@ -41,7 +41,7 @@ pub(crate) enum ProbeAdmissibilityConjunct {
 
 /// How one capability flag's value is reached for one driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CapabilityDetection {
+pub enum CapabilityDetection {
     /// From the driver's own table, since no admissible probe decides the flag.
     Static {
         /// The conditions no probe of the flag meets; never empty.
@@ -58,7 +58,7 @@ pub(crate) enum CapabilityDetection {
 /// What one probe's reply says about its name. `Accepted` includes a handler's own typed refusal;
 /// only a refusal of the name itself reads `UnknownName`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProbeAnswer {
+pub enum ProbeAnswer {
     /// The provider knows the name.
     Accepted,
     /// The provider refused the name itself.
@@ -68,23 +68,23 @@ pub(crate) enum ProbeAnswer {
 }
 
 /// One driver's probe rules, a constant of its own module that it hands to the read.
-pub(crate) struct CapabilityProbeRules {
+pub struct CapabilityProbeRules {
     /// How each flag is decided: a `match` over every flag.
-    pub(crate) detection: fn(DriverCapabilityFlag) -> CapabilityDetection,
+    pub detection: fn(DriverCapabilityFlag) -> CapabilityDetection,
     /// A name the probe channel must refuse; a channel that answered it would report every
     /// capability available. Sent first, and only when some flag is probed.
-    pub(crate) negative_control: &'static str,
+    pub negative_control: &'static str,
     /// Wire names no probe may send, refused at every dispatch: each would change a session or
     /// start a turn, and a probe must leave the provider as it found it.
-    pub(crate) prohibited_names: &'static [&'static str],
+    pub prohibited_names: &'static [&'static str],
     /// Reads one reply; the second argument is the name it answers.
-    pub(crate) classify_reply: fn(&Value, &str) -> ProbeAnswer,
+    pub classify_reply: fn(&Value, &str) -> ProbeAnswer,
 }
 
 /// A driver's exchange of one probe: the name sent with no payload on a connection that has never
 /// started a conversation or sent a message, and the provider's reply, untrusted. The implementer
 /// owns the deadline.
-pub(crate) trait CapabilityProbeExchange {
+pub trait CapabilityProbeExchange {
     /// Sends `probe_name` and answers its reply; an error when no reply came.
     fn exchange(
         &mut self,
@@ -233,7 +233,7 @@ pub(crate) async fn read_capability_detection(
 /// and composes `declared` narrowed by the probe, `contract_version`, `tools`, the version the
 /// build printed and the descriptor's output-speed levels where the output-speed flag resolved on.
 /// Fails with [`DriverError::CapabilityProbe`] when the probe read fails.
-pub(crate) async fn read_provider_capabilities(
+pub async fn read_provider_capabilities(
     descriptor: &ProviderDescriptor,
     rules: &CapabilityProbeRules,
     declared: &DriverCapabilityFlags,
@@ -271,7 +271,7 @@ pub(crate) async fn read_provider_capabilities(
 
 impl CapabilityDetection {
     /// The source a reading reports for a flag decided this way.
-    pub(crate) fn source(self) -> CapabilityDetectionSource {
+    pub fn source(self) -> CapabilityDetectionSource {
         match self {
             Self::Static { .. } => CapabilityDetectionSource::Static,
             Self::Probed { .. } => CapabilityDetectionSource::Probed,
@@ -357,7 +357,7 @@ async fn dispatch_probe(
 /// Whether `detection` is admissible: a static flag names at least one failing conjunct, and a
 /// probed flag sends at least one name, none empty and none of `prohibited_names`. Each driver
 /// asserts it over its whole table when it compiles.
-pub(crate) const fn is_detection_admissible(
+pub const fn is_detection_admissible(
     detection: CapabilityDetection,
     prohibited_names: &[&str],
 ) -> bool {
@@ -387,7 +387,8 @@ pub(crate) const fn is_detection_admissible(
 
 /// Fails the build when a driver's detection table probes a name that may not be sent or declares a
 /// flag static without naming a failing conjunct: its `const fn` table and its prohibited names,
-/// checked over every flag.
+/// checked over every flag. The crate that invokes it takes `strum` as a dependency.
+#[macro_export]
 macro_rules! assert_admissible_detection {
     ($detection_of:path, $prohibited_names:expr) => {
         const _: () = {
@@ -408,7 +409,6 @@ macro_rules! assert_admissible_detection {
         };
     };
 }
-pub(crate) use assert_admissible_detection;
 
 #[cfg(test)]
 mod tests {
