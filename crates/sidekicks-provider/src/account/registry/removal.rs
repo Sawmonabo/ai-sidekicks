@@ -1,9 +1,10 @@
 //! An account's removal: refused while a session runs on the account or a workflow step waits on
-//! it, naming the sessions or the workflow runs, then its intent marked, its sealed token
+//! it, naming the sessions or the workflow runs, then its intent marked, the provider's first
+//! account left made current in that same write where the account was current, its sealed token
 //! destroyed, a mark naming its provider written beside the homes, its row deleted with its quota
-//! readings and usage turns, and what each driver keeps in memory for it dropped. Its home stays on
-//! disk as it is. A crash between those writes leaves a marked row, which the start's sweep
-//! finishes.
+//! readings and usage turns, and what each driver keeps in memory for it dropped. Its home stays
+//! on disk as it is. A crash between those writes leaves a marked row holding no mark, which the
+//! start's sweep finishes.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -25,9 +26,11 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, WriteStatement, text_binding,
 };
-use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::database::stored_column::{returned_parsed, returned_text, text_column};
 
+use super::record::ACCOUNT_ORDER_SQL;
 use super::{ProviderAccountRegistry, StoredValueRefused, refusal_or_failure};
+use crate::account::credential_home::CredentialHome;
 use crate::account::credential_home::marks::{clear_minted_mark, mark_removed};
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::AccountHomeLock;
@@ -67,11 +70,35 @@ static SELECT_WAITING_WORKFLOW_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+// The row's current mark goes with it, before another row takes it, so the one-current index never
+// sees two.
 static MARK_REMOVAL_INTENT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE provider_accounts
-     SET removal_intent = 1, updated_at = {DATABASE_NOW_SQL}
-   WHERE account_id = @account_id AND removal_intent = 0"
+     SET removal_intent = 1, is_default = 0, updated_at = {DATABASE_NOW_SQL}
+   WHERE account_id = @account_id AND removal_intent = 0
+  RETURNING provider, credential_home_path"
+    )
+});
+
+// A provider left with no current account, as the mark above leaves it where the marked row held
+// it, makes its first account left current, in the order the registry lists them; none where none
+// is left.
+static MAKE_NEW_CURRENT_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE provider_accounts
+     SET is_default = 1, updated_at = {DATABASE_NOW_SQL}
+   WHERE account_id = (
+           SELECT heir.account_id FROM provider_accounts AS heir
+            WHERE heir.provider =
+                    (SELECT provider FROM provider_accounts WHERE account_id = @account_id)
+              AND heir.removal_intent = 0
+            {ACCOUNT_ORDER_SQL}
+            LIMIT 1)
+     AND NOT EXISTS (
+           SELECT 1 FROM provider_accounts AS held
+            WHERE held.provider = provider_accounts.provider AND held.is_default = 1)
+  RETURNING account_id"
     )
 });
 
@@ -83,6 +110,19 @@ pub struct AccountIdsByRemovalIntent {
     pub registered: Vec<ProviderAccountId>,
     /// Accounts marked for removal whose rows are still stored.
     pub marked: Vec<ProviderAccountId>,
+}
+
+/// What an account's removal marked: the provider whose account it removes, that account's home,
+/// which the removal leaves on disk, and the account the marking write made that provider's
+/// current one, `None` where it made none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkedRemoval {
+    /// The removed account's provider.
+    pub provider: ProviderId,
+    /// The removed account's credential home.
+    pub credential_home: CredentialHome,
+    /// The account made current.
+    pub new_current: Option<ProviderAccountId>,
 }
 
 /// Why an account's removal failed; a refusal leaves the account registered as it was.
@@ -101,17 +141,29 @@ pub enum ProviderAccountRemovalError {
     /// sweep.
     #[error(transparent)]
     TokenCustody(#[from] TokenCustodyError),
+    /// A step after the write that marked the removal failed, so the marked row is left for the
+    /// start's sweep, while the account that write made current keeps the mark.
+    #[error("the provider account's removal did not finish")]
+    Unfinished {
+        /// What the marking write marked.
+        marked: MarkedRemoval,
+        /// The step's failure.
+        #[source]
+        cause: Box<ProviderAccountRemovalError>,
+    },
 }
 
 impl ProviderAccountRegistry {
     /// Removes `account_id` holding its home in `home_lock` throughout, so no sign-in or renewal
     /// writes there meanwhile: refused while `live_turns` names a session on it, then its intent
-    /// marked, its token in `token_custody` destroyed, a mark naming its provider written beside
-    /// the homes, its row deleted with its quota readings and usage turns, and every driver in
-    /// `drivers` told to forget it; its home is left as it is.
-    /// Fails with [`ProviderAccountRemovalError::SessionsRunning`],
+    /// marked with its provider's next account made current, its token in `token_custody`
+    /// destroyed, a mark naming its provider written beside the homes, its row deleted with its
+    /// quota readings and usage turns, and every driver in `drivers` told to forget it; its home
+    /// is left as it is. Answers what it marked: the account's provider and home and the account
+    /// made current. Fails with [`ProviderAccountRemovalError::SessionsRunning`],
     /// [`ProviderAccountRemovalError::StepsWaiting`] or [`ProviderAccountRegistryError::NotFound`]
-    /// with nothing written, and when a later write fails, the marked row kept for the sweep.
+    /// with nothing written, and with [`ProviderAccountRemovalError::Unfinished`], naming what it
+    /// marked, when a later step fails, the marked row kept for the sweep.
     pub async fn remove_account(
         &self,
         account_id: &ProviderAccountId,
@@ -119,13 +171,13 @@ impl ProviderAccountRegistry {
         token_custody: &ProviderTokenCustody,
         drivers: &ProviderRegistry,
         home_lock: &AccountHomeLock,
-    ) -> Result<(), ProviderAccountRemovalError> {
+    ) -> Result<MarkedRemoval, ProviderAccountRemovalError> {
         let _home = home_lock.hold(account_id.clone()).await;
         if let Some(sessions) = BoundedVec::new(live_turns.sessions_with_live_turns(account_id)) {
             return Err(ProviderAccountRemovalError::SessionsRunning(sessions));
         }
         // The mark's guard refuses a step parked since the read, which the next read then names.
-        loop {
+        let marked = loop {
             if let Some(runs) = BoundedVec::new(self.read_waiting_workflow_runs(account_id).await?)
             {
                 return Err(ProviderAccountRemovalError::StepsWaiting(runs));
@@ -134,13 +186,22 @@ impl ProviderAccountRegistry {
                 Err(ProviderAccountRegistryError::StepWaiting) => {}
                 marked => break marked?,
             }
+        };
+        let finish = async {
+            token_custody.destroy_token(account_id).await?;
+            self.delete_marked_account(account_id).await?;
+            Ok::<_, ProviderAccountRemovalError>(())
+        };
+        if let Err(cause) = finish.await {
+            return Err(ProviderAccountRemovalError::Unfinished {
+                marked,
+                cause: Box::new(cause),
+            });
         }
-        token_custody.destroy_token(account_id).await?;
-        self.delete_marked_account(account_id).await?;
         for (_, driver) in drivers.drivers() {
             driver.forget_account(account_id);
         }
-        Ok(())
+        Ok(marked)
     }
 
     // The workflow runs with a step parked waiting on `account_id`.
@@ -241,13 +302,17 @@ impl ProviderAccountRegistry {
     }
 
     /// Marks `account_id` for removal, the first write of its removal: refused while a workflow
-    /// step waits on the account. Fails with [`ProviderAccountRegistryError::StepWaiting`] then,
-    /// and with [`ProviderAccountRegistryError::NotFound`] for an account not registered or
-    /// already marked; either way nothing is marked.
+    /// step waits on the account. Where the provider is left with no current account, the same
+    /// write makes its first account left current, in the order the registry lists them, so a
+    /// provider with accounts always has one current; answers the account's provider and home and
+    /// that account, `None` where none was made current or no account is left. Fails with
+    /// [`ProviderAccountRegistryError::StepWaiting`] then, and with
+    /// [`ProviderAccountRegistryError::NotFound`] for an account not registered or already
+    /// marked; either way nothing is marked.
     pub async fn mark_removal_intent(
         &self,
         account_id: &ProviderAccountId,
-    ) -> Result<(), ProviderAccountRegistryError> {
+    ) -> Result<MarkedRemoval, ProviderAccountRegistryError> {
         let bindings =
             StatementBindings::Named(vec![text_binding("@account_id", account_id.as_str())]);
         match self
@@ -263,14 +328,46 @@ impl ProviderAccountRegistry {
                     },
                     WriteStatement {
                         sql: Cow::Borrowed(MARK_REMOVAL_INTENT_SQL.as_str()),
-                        bindings,
+                        bindings: bindings.clone(),
                         expected_row_count: Some(1),
+                    },
+                    // One account or none is made current.
+                    WriteStatement {
+                        sql: Cow::Borrowed(MAKE_NEW_CURRENT_SQL.as_str()),
+                        bindings,
+                        expected_row_count: None,
                     },
                 ],
             )
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(results) => {
+                // The marking write matched one row, which answers its provider and its home.
+                let marked = results
+                    .get(1)
+                    .and_then(|marked| marked.rows.first())
+                    .expect("the marking write matched one row, which it returns");
+                let provider = returned_parsed(marked, 0, |text| {
+                    ProviderId::new(text.to_owned()).ok_or(StoredValueRefused("provider id"))
+                })?;
+                let credential_home =
+                    CredentialHome::from_stored(returned_text(marked, 1)?.to_owned());
+                let new_current = results
+                    .last()
+                    .and_then(|made_current| made_current.rows.first())
+                    .map(|row| {
+                        returned_parsed(row, 0, |text| {
+                            ProviderAccountId::new(text.to_owned())
+                                .ok_or(StoredValueRefused("account id"))
+                        })
+                    })
+                    .transpose()?;
+                Ok(MarkedRemoval {
+                    provider,
+                    credential_home,
+                    new_current,
+                })
+            }
             Err(error) if error.refused_statement_index() == Some(0) => {
                 Err(ProviderAccountRegistryError::StepWaiting)
             }
@@ -300,6 +397,7 @@ impl From<ProviderAccountRemovalError> for HandlerError {
             ),
             ProviderAccountRemovalError::Registry(failure) => failure.into(),
             ProviderAccountRemovalError::TokenCustody(failure) => failure.into(),
+            ProviderAccountRemovalError::Unfinished { cause, .. } => (*cause).into(),
         }
     }
 }

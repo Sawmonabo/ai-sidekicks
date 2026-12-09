@@ -12,6 +12,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     FirstRequestAfterMove, SessionAccountMove, SessionToMove, SwitchMovesAccepted,
 };
@@ -96,6 +97,24 @@ pub(super) async fn move_claude_sessions(
     .await
 }
 
+/// Records through `legs` the home on `folders`, of an account about to be removed, in the binding
+/// of each of `sessions` that names none yet, all at once, as
+/// [`sidekicks_provider::driver::contract::account::ProviderSwitchLegs::keep_conversation_homes`]
+/// says.
+pub(super) async fn keep_claude_conversation_homes(
+    legs: &ClaudeAccountLegs,
+    folders: ProviderAccountFolders,
+    sessions: Vec<SessionToMove>,
+) -> Vec<(SessionId, DriverError)> {
+    let kept = join_all(sessions.iter().map(|session| async {
+        keep_stored_home(legs, session, Some(&folders))
+            .await
+            .map_err(|error| (session.session_id, error))
+    }))
+    .await;
+    kept.into_iter().filter_map(Result::err).collect()
+}
+
 // Asks one session's move: a session with no live process moves at once, a live one's relaunch
 // is asked of the restarts.
 async fn ask_claude_move(
@@ -133,7 +152,7 @@ async fn ask_claude_move(
                 settled.wait().await;
             }
             ClaudeSessionStanding::Down => {
-                keep_stored_home(legs, &session).await?;
+                keep_stored_home(legs, &session, None).await?;
                 move_binding(&*legs.bindings, &session, &to).await?;
                 return Ok(ClaudeMoveAsked::Landed(SessionAccountMove::unobserved(
                     session.session_id,
@@ -213,8 +232,14 @@ impl ClaudeMoveWaiting {
 
 impl ClaudeHandBack {
     // Moves the session back onto the account it left the way it moved: its process started
-    // again on that account between turns, unless a person's switch waits, which stands.
+    // again on that account between turns, unless a person's switch waits, which stands. An
+    // account left that no longer resolves, as one removed, takes nothing back: the session stays
+    // on the account it moved to, failing with why.
     async fn hand_back(self) -> Result<(), DriverError> {
+        self.establishment
+            .sources
+            .account_folders(&self.previous)
+            .await?;
         let session_id = self.session_id;
         let restarts = &self.establishment.task_services.restarts;
         let live = restarts
@@ -254,12 +279,14 @@ async fn keep_process_home(
         .map_err(DriverError::Internal)
 }
 
-// Records in the lead's stored binding, for a session with no process, the home of the account it
-// names where its recovery data names no home yet: the home its conversation was written into.
-// Fails closed where the binding has no row or that account's home is gone.
+// Records in the lead's stored binding the home of the account it names where its recovery data
+// names no home yet: the home its conversation was written into, on `folders` where given, as for
+// an account about to be removed, else resolved. Fails closed where the binding has no row or
+// that account's home is gone.
 async fn keep_stored_home(
     legs: &ClaudeAccountLegs,
     session: &SessionToMove,
+    folders: Option<&ProviderAccountFolders>,
 ) -> Result<(), DriverError> {
     let binding_id = session.binding_id.clone();
     let binding = legs
@@ -273,13 +300,17 @@ async fn keep_stored_home(
     if read_claude_conversation_home(&binding.runtime_metadata).is_some() {
         return Ok(());
     }
-    let folders = legs
-        .ports
-        .provider_accounts
-        .require_port()
-        .map_err(|error| DriverError::Internal(Box::new(error)))?
-        .resolve_account_folders(binding.spawn_config.provider_account_id)
-        .await?;
+    let folders = match folders {
+        Some(folders) => folders.clone(),
+        None => {
+            legs.ports
+                .provider_accounts
+                .require_port()
+                .map_err(|error| DriverError::Internal(Box::new(error)))?
+                .resolve_account_folders(binding.spawn_config.provider_account_id)
+                .await?
+        }
+    };
     let mut runtime_metadata = binding.runtime_metadata;
     runtime_metadata.extend(claude_conversation_home_metadata(
         &folders.configuration_folder,

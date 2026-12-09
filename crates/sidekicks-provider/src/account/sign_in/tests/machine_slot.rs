@@ -1,8 +1,7 @@
-//! The machine's one sign-in slot: held by a sign-in at this machine until it ends, and freed by a
-//! start whose flow could not start.
+//! The machine's one sign-in slot: held by a sign-in at this machine until it ends or a newer start
+//! there ends it, and freed by a start whose flow could not start.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -10,10 +9,10 @@ use futures::channel::mpsc;
 use futures::future::BoxFuture;
 use futures::{FutureExt as _, StreamExt as _};
 use sidekicks_contracts::provider::account::record::{
-    ProviderAccountId, ProviderAccountNotification,
+    ProviderAccountId, ProviderAccountNotification, ProviderSignInOutcome,
 };
 use sidekicks_contracts::provider::account::sign_in::{
-    NewAccountSignIn, ProviderAccountSignInRequest, ProviderSignInArm, ProviderSignInCancelStatus,
+    NewAccountSignIn, ProviderAccountSignInRequest, ProviderSignInArm,
 };
 use sidekicks_store::database::writer::test_file::TestDatabase;
 
@@ -22,7 +21,7 @@ use super::{
 };
 use crate::account::credential_home::CredentialHome;
 use crate::account::registry::open_test_registry;
-use crate::account::sign_in::{ProviderSignInBroker, ProviderSignInError, SignInOrigin};
+use crate::account::sign_in::{ProviderSignInBroker, SignInOrigin};
 use crate::driver::contract::account::{
     ProviderSignInHandle, ProviderSignInLegs, ProviderSignInObservation,
 };
@@ -117,15 +116,14 @@ fn new_account() -> ProviderAccountSignInRequest {
     })
 }
 
-// While one account's sign-in at this machine holds the machine's one slot, another account's
-// start there is refused naming the open attempt before it mints a home, while a start from
-// another device runs; the open flow stays cancelable, and once it has ended a start at this
-// machine runs. Killed by no slot (the second start runs), by the slot not freed at the flow's
-// end (the last start is refused), by the slot checked only after the mint (the homes folder is
-// read-only, so the mint fails first), by a refused start's home left behind, and by the slot
-// applied to a start from another device.
+// While one account's sign-in at this machine holds the machine's one slot, a start from another
+// device runs beside it, and another account's start at this machine is not refused: it ends the
+// open attempt through the provider's own cancel, which settles failed with no reason, its minted
+// home removed, and then starts. Killed by no slot (the open attempt is left beside the new one),
+// by the slot applied to a start from another device, by the newer start refused, and by the
+// replaced attempt settled canceled or with a reason, or keeping its home.
 #[tokio::test]
-async fn one_sign_in_at_this_machine_holds_the_machine_s_slot_until_it_ends() {
+async fn a_start_at_this_machine_ends_the_open_one_holding_the_machine_s_slot() {
     let (legs, mut flows) = machine_slot_legs();
     let (broker, mut published, _kept) = broker_over(Arc::new(legs)).await;
 
@@ -134,60 +132,44 @@ async fn one_sign_in_at_this_machine_holds_the_machine_s_slot_until_it_ends() {
         .await
         .expect("the first sign-in at this machine starts");
     let open_flow = flows.next().await.expect("the first flow started");
-    let homes_folder = open_flow
-        .home
-        .parent()
-        .expect("a home sits in the homes folder");
-    let writable = std::fs::metadata(homes_folder)
-        .expect("the homes folder's permissions read")
-        .permissions();
-    let mut read_only = writable.clone();
-    read_only.set_readonly(true);
-    std::fs::set_permissions(homes_folder, read_only).expect("the homes folder is made read-only");
-
-    let refused = broker
-        .start(new_account(), SignInOrigin::ThisMachine)
-        .await
-        .expect_err("a second sign-in at this machine is refused");
-    std::fs::set_permissions(homes_folder, writable).expect("the homes folder is writable again");
-    assert!(
-        matches!(&refused, ProviderSignInError::AttemptOpen { account_id, attempt_id }
-            if *account_id == open_flow.account_id && *attempt_id == open.attempt_id),
-        "{refused:?}"
-    );
-    let homes: Vec<PathBuf> = std::fs::read_dir(homes_folder)
-        .expect("the homes folder reads")
-        .map(|entry| entry.expect("a home entry reads").path())
-        .collect();
-    assert_eq!(
-        homes,
-        vec![open_flow.home.clone()],
-        "the refused start's home is removed"
-    );
-
     broker
         .start(new_account(), SignInOrigin::AnotherDevice)
         .await
         .expect("a sign-in from another device starts while the slot is held");
     flows.next().await.expect("the other device's flow started");
 
-    let canceled = broker.cancel(&open.attempt_id).await.expect("a cancel");
-    assert_eq!(canceled, ProviderSignInCancelStatus::Canceled);
-    let ProviderAccountNotification::SignInCompleted { attempt_id, .. } =
-        next_notification(&mut published).await
-    else {
-        panic!("the canceled attempt reports its end");
-    };
-    assert_eq!(attempt_id, open.attempt_id);
-
-    broker
+    let newer = broker
         .start(new_account(), SignInOrigin::ThisMachine)
         .await
-        .expect("a sign-in at this machine starts once the open one has ended");
+        .expect("a newer sign-in at this machine replaces the open one");
+    let newer_flow = flows.next().await.expect("the newer flow started");
+
+    let ProviderAccountNotification::SignInCompleted {
+        attempt_id,
+        outcome,
+        failure_reason,
+        ..
+    } = next_notification(&mut published).await
+    else {
+        panic!("the replaced attempt reports its end");
+    };
+    assert_eq!(attempt_id, open.attempt_id);
+    assert_eq!(outcome, ProviderSignInOutcome::Failed);
+    assert_eq!(failure_reason, None);
+    assert!(
+        !open_flow.home.exists(),
+        "the replaced new account keeps no home"
+    );
+    assert_ne!(newer.attempt_id, open.attempt_id);
+    assert_ne!(newer_flow.account_id, open_flow.account_id);
+    assert!(
+        published.try_recv().is_err(),
+        "the other device's attempt still runs"
+    );
 }
 
 // A start at this machine whose flow could not start frees the machine's slot. Killed by a failed
-// start's attempt left listed, which refuses the next start at this machine.
+// start's attempt left listed, which the next start at this machine waits on for good.
 #[tokio::test]
 async fn a_failed_start_at_this_machine_frees_the_machine_s_slot() {
     let (inner, mut flows) = machine_slot_legs();

@@ -32,12 +32,15 @@ const ACCOUNT_COLUMNS_SQL: &str = "
     FROM provider_accounts
    WHERE removal_intent = 0";
 
-static SELECT_ACCOUNTS_SQL: LazyLock<String> =
-    LazyLock::new(|| format!("{ACCOUNT_COLUMNS_SQL} ORDER BY created_at, account_id"));
+/// The order the registry lists accounts in, oldest first, which also picks the account a removed
+/// current account's mark passes to.
+pub(super) const ACCOUNT_ORDER_SQL: &str = "ORDER BY created_at, account_id";
 
-static SELECT_PROVIDER_ACCOUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!("{ACCOUNT_COLUMNS_SQL} AND provider = ? ORDER BY created_at, account_id")
-});
+static SELECT_ACCOUNTS_SQL: LazyLock<String> =
+    LazyLock::new(|| format!("{ACCOUNT_COLUMNS_SQL} {ACCOUNT_ORDER_SQL}"));
+
+static SELECT_PROVIDER_ACCOUNTS_SQL: LazyLock<String> =
+    LazyLock::new(|| format!("{ACCOUNT_COLUMNS_SQL} AND provider = ? {ACCOUNT_ORDER_SQL}"));
 
 static SELECT_ACCOUNT_SQL: LazyLock<String> =
     LazyLock::new(|| format!("{ACCOUNT_COLUMNS_SQL} AND account_id = ?"));

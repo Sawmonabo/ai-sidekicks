@@ -116,13 +116,6 @@ struct MethodInputs {
     registry: MethodRegistry,
 }
 
-// The act a sign-in in flight refuses.
-#[derive(Clone, Copy)]
-enum ActDuringSignIn {
-    Switch,
-    Reset,
-}
-
 // The caller is untracked by the system and its parent is the daemon (the test's own process),
 // as a command an agent ran is. The real caller check refuses it whether its hello holds the
 // session token or none, and every account method on that connection is refused the same, with
@@ -357,23 +350,18 @@ async fn a_refused_token_resupply_leaves_the_label_and_token() {
     }
 }
 
-// While a sign-in is in flight on an account, a switch onto it and a reset of its home are each
-// refused as a second sign-in is, the mark and the home's generation left as they were. Killed by
-// the switch's check or the reset's check dropped, where the call is answered.
-#[rstest]
-#[case::switch(ActDuringSignIn::Switch)]
-#[case::reset(ActDuringSignIn::Reset)]
+// While a sign-in is in flight on an account, a reset of its home is refused, the home's
+// generation left as it was. Killed by the reset's check dropped, where the call is answered.
 #[tokio::test]
-async fn an_account_signing_in_is_neither_switched_to_nor_reset(#[case] act: ActDuringSignIn) {
+async fn an_account_signing_in_is_not_reset() {
     let inputs =
         MethodInputs::new(Arc::new(ScriptedWakeHelper::new(WakeHelperStatus::Missing))).await;
-    let current = inputs.register_token_account().await.account;
     // An account its provider signs in, since one with a pasted token takes no brokered sign-in.
     let minted = inputs
         .accounts
         .mint(first_provider())
         .expect("the account is minted");
-    let other = inputs
+    let account_id = inputs
         .accounts
         .admit(
             &minted,
@@ -385,8 +373,8 @@ async fn an_account_signing_in_is_neither_switched_to_nor_reset(#[case] act: Act
             },
         )
         .await
-        .expect("the account is admitted");
-    let account_id = other.account_id;
+        .expect("the account is admitted")
+        .account_id;
     let before = inputs
         .accounts
         .read(account_id.clone())
@@ -399,10 +387,7 @@ async fn an_account_signing_in_is_neither_switched_to_nor_reset(#[case] act: Act
         )
         .await;
 
-    let method = match act {
-        ActDuringSignIn::Switch => ProviderAccountCurrentUpdate::DESCRIPTOR.method,
-        ActDuringSignIn::Reset => ProviderAccountCredentialHomeReset::DESCRIPTOR.method,
-    };
+    let method = ProviderAccountCredentialHomeReset::DESCRIPTOR.method;
     let answer = inputs
         .registry
         .dispatch(
@@ -420,14 +405,7 @@ async fn an_account_signing_in_is_neither_switched_to_nor_reset(#[case] act: Act
         .read(account_id)
         .await
         .expect("the account reads");
-    assert!(!after.is_default);
     assert_eq!(after.credential_generation, before.credential_generation);
-    let still_current = inputs
-        .accounts
-        .read(current.account_id().clone())
-        .await
-        .expect("the account reads");
-    assert!(still_current.is_default);
 }
 
 // Making current the account already current moves no mark, so no change goes out: the next
@@ -567,7 +545,6 @@ impl MethodInputs {
                 accounts_in_flight,
                 token_custody,
                 observer,
-                account_reader,
                 account_legs: HashMap::new(),
                 memory_import_legs: HashMap::new(),
                 home_lock,

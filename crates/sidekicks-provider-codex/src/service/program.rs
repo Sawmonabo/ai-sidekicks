@@ -1,6 +1,7 @@
 //! The installed Codex build every service starts from: the command resolved again at each start,
 //! in the environment the home's processes take, so a restart runs what the command names now. On
-//! every home the daemon owns that environment withholds the person's telemetry settings.
+//! every home the daemon owns that environment withholds the person's telemetry settings and every
+//! variable that would sign Codex in as another account than the home's own.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,13 +23,30 @@ use crate::DESCRIPTOR;
 use crate::service::home::{CodexHomeKind, CodexServiceHome};
 use crate::service::supervisor::CodexProgramResolver;
 
-// The person's telemetry settings a service's process on a daemon-owned home never inherits, so
-// its exports reach only the daemon's receiver.
-const DAEMON_HOME_TELEMETRY_WITHHELD: WithheldEnvironmentNames<'static> =
-    WithheldEnvironmentNames {
-        prefixes: &["OTEL_"],
-        names: &[],
-    };
+// What a Codex process on a daemon-owned home never inherits from the person's shell.
+const DAEMON_HOME_WITHHELD: WithheldEnvironmentNames<'static> = WithheldEnvironmentNames {
+    // The person's telemetry settings, so the exports reach only the daemon's receiver.
+    prefixes: &["OTEL_"],
+    names: &[
+        // A token or key Codex signs in with ahead of the home's own sign-in.
+        "CODEX_ACCESS_TOKEN",
+        "CODEX_API_KEY",
+        // A workload identity, which replaces the home's sign-in and refuses a sign-in or sign-out.
+        "OPENAI_FEDERATION_RULE_ID",
+        "OPENAI_IDENTITY_TOKEN_FILE",
+        "OPENAI_IDENTITY_TOKEN_SOURCE",
+        "OPENAI_SPIFFE_AUDIENCE",
+        "OPENAI_SPIFFE_ID",
+        "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
+        "SPIFFE_ENDPOINT_SOCKET",
+        // The token Codex's built-in apps server signs in with instead of the home's account.
+        "CODEX_CONNECTORS_TOKEN",
+        // The issuer and its client id, a pair, so a sign-in and its refresh reach the issuer the
+        // home's login names.
+        "CODEX_APP_SERVER_LOGIN_ISSUER",
+        "CODEX_APP_SERVER_LOGIN_CLIENT_ID",
+    ],
+};
 
 /// The build the configured Codex command names, resolved at every start in the home's
 /// environment: the login shell's, with the home as `CODEX_HOME`.
@@ -87,7 +105,7 @@ impl CodexProgramResolver for CodexInstalledProgram {
                     credential_homes: &credential_homes,
                 },
                 &[],
-                telemetry_withheld(&home.kind),
+                withheld_on(&home.kind),
             )
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
             let command = DESCRIPTOR
@@ -109,16 +127,16 @@ impl CodexProgramResolver for CodexInstalledProgram {
     }
 }
 
-// What a service's process on a home of `kind` withholds: the person's telemetry settings on every
-// home the daemon owns, nothing on the person's own folder, which keeps theirs.
-fn telemetry_withheld(kind: &CodexHomeKind) -> WithheldEnvironmentNames<'static> {
+// What a Codex process on a home of `kind` withholds: the person's telemetry settings and sign-in
+// variables on every home the daemon owns, nothing on the person's own folder, which keeps theirs.
+fn withheld_on(kind: &CodexHomeKind) -> WithheldEnvironmentNames<'static> {
     match kind {
         CodexHomeKind::Account(_)
         | CodexHomeKind::ApiKeyAccount(_)
         | CodexHomeKind::Switching
         | CodexHomeKind::CapabilityRead
         | CodexHomeKind::McpSignIn
-        | CodexHomeKind::TokenStatusRead => DAEMON_HOME_TELEMETRY_WITHHELD,
+        | CodexHomeKind::TokenStatusRead => DAEMON_HOME_WITHHELD,
         CodexHomeKind::PersonalFolder => WithheldEnvironmentNames::NONE,
     }
 }
@@ -133,24 +151,27 @@ mod tests {
         build_provider_process_environment,
     };
 
-    use super::telemetry_withheld;
+    use super::withheld_on;
     use crate::DESCRIPTOR;
     use crate::service::home::CodexHomeKind;
 
-    // A service on an account's home loses the person's exporter settings and one on the person's
-    // own folder keeps them. Killed by withholding on the person's folder, and by withholding on no
-    // home.
+    // A service on an account's home loses the person's exporter settings and the token Codex
+    // would sign in with ahead of the home's own sign-in, and one on the person's own folder keeps
+    // both. Killed by withholding on the person's folder, and by withholding either on no home.
     #[rstest]
-    #[case::account_home(CodexHomeKind::Account(test_provider_account_id()), None)]
-    #[case::personal_folder(CodexHomeKind::PersonalFolder, Some("authorization=person"))]
-    fn a_daemon_owned_home_withholds_the_persons_telemetry(
+    #[case::account_home(CodexHomeKind::Account(test_provider_account_id()), false)]
+    #[case::personal_folder(CodexHomeKind::PersonalFolder, true)]
+    fn a_daemon_owned_home_withholds_the_persons_telemetry_and_sign_in(
         #[case] kind: CodexHomeKind,
-        #[case] kept_headers: Option<&str>,
+        #[case] is_kept: bool,
     ) {
-        let base = vec![(
-            "OTEL_EXPORTER_OTLP_HEADERS".to_owned(),
-            "authorization=person".to_owned(),
-        )];
+        let base = vec![
+            (
+                "OTEL_EXPORTER_OTLP_HEADERS".to_owned(),
+                "authorization=person".to_owned(),
+            ),
+            ("CODEX_ACCESS_TOKEN".to_owned(), "person-token".to_owned()),
+        ];
         let reserved_names = ReservedEnvironmentNames::of_providers(&[&DESCRIPTOR]);
         let request = ProviderEnvironmentRequest {
             session: SessionEnvironment {
@@ -165,13 +186,16 @@ mod tests {
             credential_homes: &[],
         };
 
-        let environment =
-            build_provider_process_environment(&request, &[], telemetry_withheld(&kind))
-                .expect("the service's environment builds");
+        let environment = build_provider_process_environment(&request, &[], withheld_on(&kind))
+            .expect("the service's environment builds");
 
         assert_eq!(
             PathRules::Posix.environment_value(&environment, "OTEL_EXPORTER_OTLP_HEADERS"),
-            kept_headers
+            is_kept.then_some("authorization=person")
+        );
+        assert_eq!(
+            PathRules::Posix.environment_value(&environment, "CODEX_ACCESS_TOKEN"),
+            is_kept.then_some("person-token")
         );
     }
 }

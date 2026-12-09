@@ -14,9 +14,9 @@
 //!   look, at the observer's start, at an account's registration, at each wake of the machine and
 //!   after each limits read.
 //! - It runs only under the observer's opt-out and the account's own switch, and never while a
-//!   turn is live on the account, a turn that starts the window itself, nor on a login gone. A
-//!   pasted token whose limits are read by a turn takes none, since each of those reads is the
-//!   turn.
+//!   turn is live on the account, a turn that starts the window itself, nor on a login or a home
+//!   gone. A pasted token whose limits are read by a turn takes none, since each of those reads
+//!   is the turn.
 //! - With the account's wake switch on, the machine's wake helper books a wake for the timer's
 //!   reset, so a machine asleep then wakes a minute before it; the booking follows the timer and
 //!   is canceled once the switch or the window start is off or the account is removed. A time
@@ -330,10 +330,13 @@ impl ObserverShared {
         let is_off = !account.probe_enabled
             || !account.window_start_enabled
             || self.token_limits_legs_of(&account).is_some()
-            || account
-                .health
-                .as_ref()
-                .is_some_and(|health| health.state == ProviderAccountHealthState::ReauthRequired);
+            || account.health.as_ref().is_some_and(|health| {
+                matches!(
+                    health.state,
+                    ProviderAccountHealthState::ReauthRequired
+                        | ProviderAccountHealthState::HomeMissing
+                )
+            });
         if is_off {
             self.window_timers.forget(&provider_account_id);
             self.window_wakes.book(&provider_account_id, None).await;

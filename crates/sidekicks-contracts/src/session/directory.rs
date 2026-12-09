@@ -685,7 +685,6 @@ methods! {
                 ProjectNotFound,
                 RepoMountNotFound,
                 SessionGroupRefused,
-                ProviderAccountCurrentNotSet,
                 ProviderAccountNotRegistered,
                 AgentProviderAxisInvalid,
                 ProviderUnavailable,

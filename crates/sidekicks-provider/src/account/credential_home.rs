@@ -32,13 +32,14 @@ use sidekicks_platforms::{
     create_missing_private_folders, create_new_private_folder, make_folder_link, remove_tree,
 };
 use sidekicks_std::file::run_on_blocking_thread;
+use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::data_folder::agent_memory_folder;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::AccountHomeLock;
 use crate::account::homes::{AccountHomesReadError, homes_to_erase, query_account_homes};
-use crate::account::registry::ProviderAccountRegistry;
+use crate::account::registry::{ProviderAccountRegistry, RegisteredAccount};
 use crate::account::resolver::credential_home_folders;
 use crate::driver::contract::account::ProviderAccountLegs;
 use crate::driver::contract::error::DriverError;
@@ -65,8 +66,10 @@ pub struct CredentialHome(PathBuf);
 /// folder and the stored health alone; no credential file is opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CredentialHomeCondition {
-    /// No folder stands at the home's path.
+    /// Nothing stands at the home's path.
     Absent,
+    /// A link or a file stands where the home's folder belongs, which is no home to run in.
+    NotAFolder,
     /// The folder is there, but its last observation found no usable sign-in, or none was made.
     Husked,
     /// The folder is there and its last observation found it signed in.
@@ -168,8 +171,7 @@ pub fn classify_credential_home(
                 CredentialHomeCondition::Husked
             },
         ),
-        // A file or a link where the folder belongs is no home to run in.
-        Ok(_) => Ok(CredentialHomeCondition::Absent),
+        Ok(_) => Ok(CredentialHomeCondition::NotAFolder),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             Ok(CredentialHomeCondition::Absent)
         }
@@ -277,16 +279,9 @@ pub async fn reset_credential_home(
     let data_folder = registry.data_folder().to_path_buf();
     let home = account.credential_home;
     let made = home.clone();
-    run_on_blocking_thread(move || {
-        create_missing_private_folders(made.path())?;
-        if fs::symlink_metadata(made.path())?.is_dir() {
-            Ok(())
-        } else {
-            Err(io::ErrorKind::NotADirectory.into())
-        }
-    })
-    .await
-    .map_err(ProviderAccountRegistryError::CredentialHome)?;
+    run_on_blocking_thread(move || make_missing_home(&made).map(drop))
+        .await
+        .map_err(ProviderAccountRegistryError::CredentialHome)?;
     legs.sign_out_home(account_id.clone(), folders)
         .await
         .map_err(CredentialHomeResetError::SignOut)?;
@@ -302,6 +297,60 @@ pub async fn reset_credential_home(
     Ok(registry
         .record_home_reset(&account_id, &WireInstant::now())
         .await?)
+}
+
+/// Makes `account`'s home again where it went missing, under its hold on `home_lock` and only
+/// while the account is still registered, as its registration made it: readable by its owner
+/// alone, with the memory link and the credential store folder its provider names; a home that
+/// stands is left as it is. Runs to its end in a task of its own, so a caller that stops waiting
+/// never frees the home while its folders are still being made. Answers the home's folders.
+/// Fails with [`ProviderAccountRegistryError::NotFound`], making nothing, for an account removed
+/// or being removed, with [`ProviderAccountRegistryError::CredentialHome`] when the home cannot be
+/// made, or a link or file stands in its place, and with
+/// [`ProviderAccountRegistryError::TaskEnded`] when its task ended before it answered.
+pub async fn restore_missing_credential_home(
+    registry: &Arc<ProviderAccountRegistry>,
+    home_lock: &Arc<AccountHomeLock>,
+    account: &RegisteredAccount,
+) -> Result<ProviderAccountFolders, ProviderAccountRegistryError> {
+    let (registry, home_lock) = (Arc::clone(registry), Arc::clone(home_lock));
+    let account_id = account.account_id.clone();
+    tokio::spawn(async move {
+        let hold = home_lock.hold(account_id.clone()).await;
+        // Read under the hold, so a removal that took the home first leaves nothing to make.
+        let account = registry.read(account_id).await?;
+        make_missing_credential_home(&registry, &account, &hold).await
+    })
+    .await
+    .map_err(ProviderAccountRegistryError::TaskEnded)?
+}
+
+/// Makes `account`'s home again where it went missing, as its registration made it, under `_hold`,
+/// the caller's hold on that home, which it keeps until this answers: readable by its owner alone,
+/// with the memory link and the credential store folder its provider names; a home that stands is
+/// left as it is. Answers the home's folders. Fails with
+/// [`ProviderAccountRegistryError::CredentialHome`] when the home cannot be made, or a link or file
+/// stands in its place.
+pub(crate) async fn make_missing_credential_home(
+    registry: &ProviderAccountRegistry,
+    account: &RegisteredAccount,
+    _hold: &KeyHold<'_, ProviderAccountId>,
+) -> Result<ProviderAccountFolders, ProviderAccountRegistryError> {
+    let descriptor = registry.provider_descriptor(&account.provider);
+    let data_folder = registry.data_folder().to_path_buf();
+    let home = account.credential_home.clone();
+    run_on_blocking_thread(move || {
+        if make_missing_home(&home)? {
+            furnish_credential_home(&data_folder, descriptor, &home)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(ProviderAccountRegistryError::CredentialHome)?;
+    Ok(credential_home_folders(
+        descriptor,
+        &account.credential_home,
+    ))
 }
 
 /// Signs every account of `accounts` out in its home through the provider's own sign-out that
@@ -406,6 +455,22 @@ impl From<CredentialHomeResetError> for HandlerError {
 impl fmt::Debug for CredentialHome {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("CredentialHome(..)")
+    }
+}
+
+// Makes `home` with the folders above it where it is missing, answering whether it was; a link or
+// file standing in its place is refused, never made into a home.
+fn make_missing_home(home: &CredentialHome) -> io::Result<bool> {
+    let is_missing = match fs::symlink_metadata(home.path()) {
+        Ok(_) => false,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error),
+    };
+    create_missing_private_folders(home.path())?;
+    if fs::symlink_metadata(home.path())?.is_dir() {
+        Ok(is_missing)
+    } else {
+        Err(io::ErrorKind::NotADirectory.into())
     }
 }
 

@@ -5,11 +5,13 @@
 //! account and leg of whatever waits, while the driver's own relaunch onto an account (a hand-back,
 //! a re-supplied token) never replaces a person's switch and lands where that switch lands.
 
+use std::error::Error;
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::AccountFoldersError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::DriverResumeResult;
@@ -215,8 +217,10 @@ impl ClaudeSessionRestarts {
     }
 
     // Relaunches `live` on `provider_account_id`'s account now, under a binding that copies
-    // `leg`'s, and answers that binding on that account; the session and `leg` stay on their
-    // account where its process is no longer its own.
+    // `leg`'s, and answers that binding on that account. A relaunch that did not land leaves the
+    // session and `leg` on an account that is still registered: back on their own account where
+    // its process is no longer its own, unless that account is gone, and back there too where the
+    // relaunch failed because `provider_account_id` is gone.
     async fn relaunch_now_on_account(
         &self,
         live: &Arc<LiveClaudeSession>,
@@ -232,10 +236,13 @@ impl ClaudeSessionRestarts {
         // The relaunch resumes on the build installed now, so a build move that waited lands here.
         let build_change = lock(&self.table).pending_build_moves.remove(&session_id);
         let Some(answer) = self.relaunch(live, true).await else {
-            live.move_admitted_account(previous.clone());
-            leg.move_to(previous).await?;
+            if !self.is_account_gone(&previous).await {
+                live.move_admitted_account(previous.clone());
+                leg.move_to(previous).await?;
+            }
             return Err(session_process_unavailable(session_id).into());
         };
+        let target = provider_account_id.clone();
         let relaunched = match &answer.result {
             DriverResumeResult::Resumed { binding_id, .. } => Ok(ClaudeAccountLanding {
                 binding_id: binding_id.clone(),
@@ -245,18 +252,29 @@ impl ClaudeSessionRestarts {
             DriverResumeResult::Failed {
                 provider_failure_detail,
                 ..
-            } => {
-                self.report_gone(session_id);
-                Err(DriverError::Internal(
-                    provider_failure_detail.as_str().into(),
-                ))
-            }
+            } => Err(DriverError::Internal(
+                provider_failure_detail.as_str().into(),
+            )),
             // The move's relaunch names no live run, so it never defers.
             DriverResumeResult::Deferred { .. } => {
-                self.report_gone(session_id);
                 Err(session_process_unavailable(session_id).into())
             }
         };
+        if relaunched.is_err() {
+            // Moved back before the session reads down, so a run waiting on it never composes
+            // on a target that is gone.
+            if self.is_account_gone(&target).await && !self.is_account_gone(&previous).await {
+                live.move_admitted_account(previous.clone());
+                if let Err(error) = leg.move_to(previous).await {
+                    tracing::warn!(
+                        %session_id,
+                        error = &error as &(dyn Error + 'static),
+                        "a session whose relaunch failed on a removed account was not moved back"
+                    );
+                }
+            }
+            self.report_gone(session_id);
+        }
         self.record_relaunch(session_id, answer).await?;
         if relaunched.is_ok()
             && let Some(change) = &build_change
@@ -284,6 +302,22 @@ impl ClaudeSessionRestarts {
             ended.move_admitted_account(provider_account_id);
         }
         is_held
+    }
+
+    // Whether `provider_account_id` is no longer registered, as an account removed or being
+    // removed; any other answer, the driver's establishment gone or a failed read included, is
+    // read as registered, which keeps the binding where the relaunch would otherwise leave it.
+    async fn is_account_gone(&self, provider_account_id: &ProviderAccountId) -> bool {
+        let Some(establishment) = self.establishment.upgrade() else {
+            return false;
+        };
+        matches!(
+            establishment
+                .sources
+                .account_folders(provider_account_id)
+                .await,
+            Err(AccountFoldersError::NotFound)
+        )
     }
 }
 

@@ -254,9 +254,8 @@ impl CodexDriver {
     /// started where it is not; with none, on the service the registry's read on an account's home
     /// takes, so a read alone leaves no Codex process running. A catalog read on a lasting service
     /// that asks for a restart starts a second service beside it on the build the program
-    /// resolves to now and reads once more there. Refused `provider.account.notRegistered` or
-    /// `provider.account.current.notSet` with no account named and none to run on; fails as the
-    /// service's start or the catalog read fails.
+    /// resolves to now and reads once more there. Refused `provider.account.notRegistered` with no
+    /// account named and none to run on; fails as the service's start or the catalog read fails.
     pub(crate) async fn list_models(
         &self,
         params: ListModelsParams,

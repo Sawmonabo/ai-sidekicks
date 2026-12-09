@@ -375,9 +375,6 @@ refusal_codes! {
         (Unavailable, 503);
     /// A concurrent `provider.account.current.update` lost the partial-unique-index race.
     ProviderAccountCurrentConflict = "provider.account.current.conflict" (Aborted, 409);
-    /// Accounts exist for the provider but none carries the current mark, so resolution is
-    /// ambiguous and refuses rather than picking one.
-    ProviderAccountCurrentNotSet = "provider.account.current.notSet" (FailedPrecondition, 409);
     /// The name given to an account added from a pasted token or API key repeats one of that
     /// provider's other account names, trimmed and compared by full Unicode case folding
     /// (`foldName`).
@@ -405,10 +402,8 @@ refusal_codes! {
     /// only an account added from a pasted token or API key is named by the person, and every other
     /// account is named by the identity its provider reports.
     ProviderAccountRenameRefused = "provider.account.renameRefused" (FailedPrecondition, 409);
-    /// A brokered sign-in, an account switch or a credential-home reset is already in flight for
-    /// this account, so another of the three is refused until it ends; or a sign-in at this machine
-    /// meets the machine's one sign-in in use, by another account's sign-in or another program on
-    /// the provider's callback port.
+    /// A credential-home reset met a sign-in, a switch or another reset in flight on the account;
+    /// or the provider's sign-in callback port is held by a program the app does not run.
     ProviderAccountSignInInFlight = "provider.account.signInInFlight" (FailedPrecondition, 409);
     /// Brokered sign-in was requested for a provider whose pinned flow emits neither an
     /// authorization URL nor a device code, so there is nothing the person could act on.

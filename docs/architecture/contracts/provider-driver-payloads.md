@@ -282,7 +282,7 @@ interface ProviderModelListRequest {
 // default account. Without it no provider is put first and no account is named: each is read once,
 // against its default account, since a generation with no session runs on that account, and its
 // entry is that read's own, its catalog with the default account's `isDefault` mark or its failure,
-// a provider with no account or no default account among the failures. Nothing is kept between
+// a provider with no account among the failures. Nothing is kept between
 // reads, so each call reads again. A provider whose bare command name no search found is not
 // installed and has no entry. Each entry is its catalog or the failure its read answered, so one
 // provider's outage never hides another's models and a failure never reads as an empty catalog. The
@@ -488,7 +488,7 @@ interface CreateSessionParams {
   // `ResumeSessionParams` re-realizes it below from the durable record rather than re-resolving
   // whichever account is current at the resume.
   // A provider with no account to resolve refuses the run before spawn
-  // (`provider.account.notRegistered`, `provider.account.current.notSet`).
+  // (`provider.account.notRegistered`).
   providerAccountId: string;
   // THIS SESSION'S OWN bound on how many steps one turn may take, carried onto the spawn because
   // one leg realizes it as a start flag (Spec-003 §The Step Bound On A Turn). Absent means the

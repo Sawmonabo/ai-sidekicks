@@ -13,7 +13,7 @@ pub(crate) fn mint_switch_id() -> SwitchId {
 
 /// The state a failed move's refusal names of the account: `reauthRequired` for a gone sign-in,
 /// `homeMissing` for a gone home, `notRegistered` for no account registered or the one named not
-/// found, and `indeterminate` for any other failure, a current account not set among them.
+/// found, and `indeterminate` for any other failure.
 pub(crate) fn account_state_of(error: &DriverError) -> AgentBindingSwitchAccountState {
     let code = match error {
         DriverError::Refused(refusal) => Some(refusal.code),

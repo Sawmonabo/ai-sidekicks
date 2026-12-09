@@ -12,7 +12,7 @@ use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::keychain::KeychainRefusalCause;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
-use crate::provider::account::record::readiness::ProviderSignInExpiredRemedy;
+use crate::provider::account::record::readiness::ProviderCredentialRemedy;
 use crate::provider::account::record::{
     BillingMode, CredentialGeneration, DisplayLabel, ProviderAccount, ProviderAccountHealthState,
     ProviderAccountId, ProviderAccountListRequest, ProviderAccountListResponse,
@@ -47,9 +47,6 @@ ts_constants! {
     PROVIDER_ACCOUNT_RENAME_REFUSED_CODE = RefusalCode::ProviderAccountRenameRefused;
     /// No account is registered for the provider a run needs, so the run is not admitted.
     PROVIDER_ACCOUNT_NOT_REGISTERED_CODE = RefusalCode::ProviderAccountNotRegistered;
-    /// The provider has accounts but none is current, so a run's account is ambiguous and it is
-    /// not admitted.
-    PROVIDER_ACCOUNT_CURRENT_NOT_SET_CODE = RefusalCode::ProviderAccountCurrentNotSet;
     /// A run bound to the account is live, or a workflow step waits on it, so it is not removed;
     /// the refusal names the sessions or the workflow runs.
     PROVIDER_ACCOUNT_IN_USE_CODE = RefusalCode::ProviderAccountInUse;
@@ -247,17 +244,20 @@ pub struct ProviderAccountCurrentUpdateResponse {
         }
     }))]
     pub account: ProviderAccount,
-    /// The sessions the switch is moving; empty when nothing ran on that provider or the account
-    /// was already current.
+    /// The sessions the switch is moving; empty where no session of the provider runs on another
+    /// account.
     pub moving_sessions: Vec<ProviderAccountMovingSession>,
 }
 
-/// The refused account's own remedy, so the refusal points at the one way back for it.
+/// The refused account's own remedy, so the refusal points at the one way back for it: carried by
+/// `provider.account.notAuthenticated` where `provider.account.current.update` refuses an account
+/// to make current, and by `provider.account.credentialHome.unavailable` where it or
+/// `provider.account.register` does.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ProviderAccountNotAuthenticatedDetails {
+pub struct ProviderAccountRemedyDetails {
     /// The remedy.
-    pub remedy: ProviderSignInExpiredRemedy,
+    pub remedy: ProviderCredentialRemedy,
 }
 
 /// Checks one account's health now.
@@ -436,7 +436,6 @@ methods! {
                 ProviderAccountDisplayLabelTaken,
                 ProviderAccountCurrentConflict,
                 ProviderAccountCredentialHomeUnavailable,
-                ProviderAccountSignInInFlight,
             ],
         },
         /// Edits an account's descriptive settings.
@@ -474,7 +473,6 @@ methods! {
                 ProviderAccountNotAuthenticated,
                 ProviderAccountCurrentConflict,
                 ProviderAccountCredentialHomeUnavailable,
-                ProviderAccountSignInInFlight,
             ],
         },
         /// Checks an account's health now.
@@ -566,7 +564,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProviderAccountCurrentUpdateRequest>(),
         Definition::read::<ProviderAccountMovingSession>(),
         Definition::read::<ProviderAccountCurrentUpdateResponse>(),
-        Definition::read::<ProviderAccountNotAuthenticatedDetails>(),
+        Definition::read::<ProviderAccountRemedyDetails>(),
         Definition::read::<ProviderAccountProbeRequest>(),
         Definition::read::<ProviderAccountProbeResponse>(),
         Definition::read::<ProviderAccountMemoryImportRequest>(),

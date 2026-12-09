@@ -315,7 +315,6 @@ methods! {
                 SessionPermissionLevelNotOffered,
                 SessionAlreadyClosed,
                 SessionChangeRefused,
-                ProviderAccountCurrentNotSet,
                 ProviderAccountNotRegistered,
                 AgentProviderAxisInvalid,
                 AgentQueueItemPersistenceUnavailable,

@@ -616,25 +616,11 @@ mod tests {
     }
 
     // A re-check refused for no account registered, or for the account named not found, fails the
-    // switch with `notRegistered`, and one refused for no current account stays undecided. Killed
-    // by either code read as undecided, and by the current account's refusal read as unregistered.
+    // switch with `notRegistered`. Killed by either code read as undecided.
     #[rstest]
-    #[case::no_account_registered(
-        RefusalCode::ProviderAccountNotRegistered,
-        AgentBindingSwitchAccountState::NotRegistered
-    )]
-    #[case::account_not_found(
-        RefusalCode::ProviderAccountNotFound,
-        AgentBindingSwitchAccountState::NotRegistered
-    )]
-    #[case::no_current_account(
-        RefusalCode::ProviderAccountCurrentNotSet,
-        AgentBindingSwitchAccountState::Indeterminate
-    )]
-    fn an_account_refusal_fails_the_switch_with_the_state_it_names(
-        #[case] code: RefusalCode,
-        #[case] account_state: AgentBindingSwitchAccountState,
-    ) {
+    #[case::no_account_registered(RefusalCode::ProviderAccountNotRegistered)]
+    #[case::account_not_found(RefusalCode::ProviderAccountNotFound)]
+    fn an_account_refusal_fails_the_switch_as_not_registered(#[case] code: RefusalCode) {
         let refusal = DriverError::from(DomainError::new("the account refused", code));
         let no_move = AgentBindingSwitchTarget {
             provider_name: None,
@@ -650,7 +636,7 @@ mod tests {
             failure_of(&refusal, &no_move),
             Some((
                 AgentBindingSwitchFailureReason::AccountUnavailable,
-                Some(account_state)
+                Some(AgentBindingSwitchAccountState::NotRegistered)
             ))
         );
     }

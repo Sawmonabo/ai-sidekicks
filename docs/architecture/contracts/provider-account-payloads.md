@@ -140,10 +140,12 @@ type ProviderReadinessState =
   // same moment — so `homeMissing` is a recorded observation, never a live stat() at read time.
   | "authenticated" // last validation said so — advisory (I-023-8)
   | "reauthRequired" // home was present but held no usable credential
-  | "homeMissing" // credential home was absent or unreadable when last observed
+  | "homeMissing" // nothing stood at the credential home's path when the observer last looked
   | "indeterminate" // probe could not decide, or none taken yet — NOT authenticated, NOT a failure
-  | "noAccount" // nothing registered for this provider; mirrors `provider.account.notRegistered`
-  | "noCurrent"; // accounts exist, none is current; mirrors `provider.account.current.notSet`
+  | "noAccount"; // nothing registered for this provider; mirrors `provider.account.notRegistered`
+// A provider with accounts always has a current one: its first account takes the mark, and removing
+// the current account hands the mark to the earliest-registered account left. So resolution reaches
+// no account only where the provider has none.
 
 interface ProviderReadiness {
   provider: ProviderId;
@@ -151,11 +153,9 @@ interface ProviderReadiness {
   resolvedAccountId?: ProviderAccountId; // present iff resolution reached exactly one account
   // RFC 3339 UTC of the STORED observation this entry's state was read from. Absent in exactly two
   // cases, both about THIS resolution rather than about the machine's probe history: resolution reached
-  // no account (`noAccount`, `noCurrent`), so there is no row to have observed — on `noCurrent`
-  // the candidates may well have been probed, and their timestamps are deliberately not summarized
-  // into one here, since averaging or picking among them would report an observation of an account
-  // this reply did not resolve — or resolution reached an account whose observation pair is still
-  // unset. Absence therefore never means "no probe has ever been taken on this machine".
+  // no account (`noAccount`), so there is no row to have observed, or resolution reached an account
+  // whose observation pair is still unset. Absence therefore never means "no probe has ever been
+  // taken on this machine".
   observedAt?: string;
   // Required on every non-authenticated arm and refused on `authenticated`: the schema checks the
   // remedy kind against the state, so a state the person must act on never parses bare. It exists because the spec REQUIRES every non-authenticated
@@ -173,20 +173,17 @@ interface ProviderReadiness {
 // Posture; enforced and tested by Plan-023 T2.4).
 //
 // A UNION rather than one shape, because the remedy is "the person's next action" and the
-// non-authenticated states have five different next actions, each with its own producible field
-// set. A single sign-in shape was unproducible on two of them: `noAccount` has no account to name
-// at all, and `noCurrent` deliberately resolved to none of several accounts, so composing either
-// reply would have required inventing an account or arbitrarily picking one — precisely the
-// arbitrary selection I-023-5's single-default rule exists to prevent. The discriminant is `kind`,
-// and it is NOT redundant with `state`: `reauthRequired` maps to `pasteToken` on a token or API-key
-// account and to `signIn` on every other, an account whose sign-in mode reads `unknown`, `none` or
-// `external` or was never observed included; `homeMissing` maps to `signIn`; and `indeterminate`
-// maps to `lookAgain`, never to a sign-in, because "cannot tell right now" means look again and
-// conflating it with a lost login walks a person through a sign-in over a passing fault. A client
-// renders off `kind` without re-deriving it.
+// non-authenticated states have four different next actions, each with its own producible field
+// set. A single sign-in shape was unproducible on `noAccount`, which has no account to name at all,
+// so composing it would have required inventing an account. The discriminant is `kind`, and it is
+// NOT redundant with `state`: `reauthRequired` and `homeMissing` map to `pasteToken` on a token or
+// API-key account and to `signIn` on every other, an account whose sign-in mode reads `unknown`,
+// `none` or `external` or was never observed included; and `indeterminate` maps to `lookAgain`,
+// never to a sign-in, because "cannot tell right now" means look again and conflating it with a
+// lost login walks a person through a sign-in over a passing fault. A client renders off `kind`
+// without re-deriving it.
 type ProviderRemedy =
   | ProviderRegisterRemedy
-  | ProviderChooseCurrentRemedy
   | ProviderSignInRemedy
   | ProviderPasteTokenRemedy
   | ProviderLookAgainRemedy;
@@ -197,16 +194,6 @@ interface ProviderRegisterRemedy {
   provider: ProviderId;
 }
 
-// `state: "noCurrent"` — accounts exist and none is current. Resolution reached no account BY
-// DESIGN, so the daemon names the candidates and refuses to choose: picking one here would bind a
-// run's spend to an account the person never selected.
-interface ProviderChooseCurrentRemedy {
-  kind: "chooseCurrent";
-  candidateAccountIds: ProviderAccountId[]; // at least one — a one-account no-current state is
-  // still `noCurrent`, and the daemon lists whatever exists
-  // and never elects one
-}
-
 // `state: "reauthRequired" | "homeMissing"` on an account that signs in through the provider's
 // own flow — resolution reached exactly one account, so the account is known and the next action is
 // the vendor's own flow.
@@ -215,9 +202,10 @@ interface ProviderSignInRemedy {
   accountId: ProviderAccountId; // REQUIRED on this arm: it is the arm where an account resolved
 }
 
-// `state: "reauthRequired"` on a token or API-key account (`observedAuthMode` `oauthToken` or
-// `apiKey`): it cannot refresh itself, so the one remedy is to mint a fresh token at the provider
-// and paste it, never a sign-in, a retry or a refresh.
+// `state: "reauthRequired" | "homeMissing"` on a token or API-key account (`observedAuthMode`
+// `oauthToken` or `apiKey`): it cannot sign in or refresh itself, so the one remedy is to mint a
+// fresh token at the provider and paste it, never a sign-in, a retry or a refresh. The paste puts
+// back a missing home before it stores the token.
 interface ProviderPasteTokenRemedy {
   kind: "pasteToken";
   accountId: ProviderAccountId;
@@ -239,7 +227,7 @@ interface ProviderAccountListRequest {
   // would necessarily describe the provider DEFAULT — a different account from the one that failed,
   // whose home and sign-in state may be entirely healthy — and the person would be handed a
   // remedy for something that is not broken. When present, resolution is pinned to this account:
-  // the two registry-shape arms cannot occur (an account was named), and the reply's single
+  // the registry-shape arm `noAccount` cannot occur (an account was named), and the reply's single
   // readiness entry carries that account's stored reading. An unknown or removed id refuses with
   // the already-registered `provider.account.notFound` rather than silently falling back to the
   // default, which would re-introduce exactly the wrong-account remedy this member removes.
@@ -388,6 +376,11 @@ interface ProviderAccountUpdateResponse {
 // `isDefault` is not updatable here either: it has its own verb, `provider.account.current.update`,
 // whose partial-unique-index race semantics this verb must not duplicate.
 
+// Removing the provider's current account hands its mark, in the write that begins the removal, to
+// the provider's earliest-registered account left, which is published as `accountChanged`; with
+// none left the provider has no account and no mark. After any removal, every unpinned running
+// session of that provider standing on another account than the current one moves onto it, after
+// the reply.
 interface ProviderAccountDeleteRequest {
   accountId: ProviderAccountId;
 }
@@ -441,12 +434,14 @@ interface ProviderAccountDeleteResponse {
 // sitting on an account the provider surface says it is not on. Nothing here copies a credential or
 // a conversation between homes, and the provider's own login in each home is left exactly as it is.
 //
-// REFUSES IN PLACE where the named account fails the fail-closed spawn validation, or where its
-// last limits read showed a dead login (Claude Code's read answering `rate_limits_available:
-// false`): the current mark does not move, no session moves, and the refusal carries that account's
-// own remedy. A sign-in in flight on the named account refuses the same way, as
-// `provider.account.signInInFlight`, since the sign-in is using its home; so does a registration
-// whose `makeDefault` names such an account.
+// REFUSES IN PLACE where the named account fails the fail-closed spawn validation
+// (`provider.account.notFound`, `provider.account.credentialHome.unavailable`), or where its last
+// limits read showed a dead login (Claude Code's read answering `rate_limits_available: false`,
+// `provider.account.notAuthenticated`): the current mark does not move, no session moves, and the
+// refusal carries that account's own remedy. A sign-in open on the named account refuses nothing:
+// the mark moves at the press, and the move of running sessions onto the account starts once that
+// sign-in settles, since until then the sign-in is using its home; a newer move asked meanwhile
+// takes its place. A registration whose `makeDefault` names such an account moves the same way.
 interface ProviderAccountCurrentUpdateRequest {
   accountId: ProviderAccountId;
 }
@@ -472,9 +467,9 @@ interface ProviderAccountCurrentUpdateResponse {
 // consumer renders a pre-rebuild reading as stale. The stored health pair is the opposite case:
 // the bump invalidates it, which is why `healthState` is returned here. The reset signs the
 // provider out of the home first and then empties it, its conversation folders included, so what
-// the home held is gone; a sign-out that fails fails the reset and empties nothing. A sign-in in
-// flight on the account refuses the reset as `provider.account.signInInFlight`, leaving the home as
-// it is.
+// the home held is gone; a sign-out that fails fails the reset and empties nothing. A sign-in, a
+// switch or another reset in flight on the account refuses the reset as
+// `provider.account.signInInFlight`, leaving the home as it is.
 interface ProviderAccountCredentialHomeResetRequest {
   accountId: ProviderAccountId;
 }
@@ -587,17 +582,21 @@ type ProviderAccountUsageListResponse =
 // token is refused `provider.account.signInUnsupported` on either arm: pasting a new one replaces
 // it. A start the provider itself refuses, such as Codex's device code on a server that has not
 // turned it on, is refused `provider.unavailable` with the provider's words as
-// `providerFailureDetail`, which the person reads under `Sign-in did not finish.`. A provider arm
+// `providerFailureDetail`, which the person reads under `Sign-in did not finish`. A provider arm
 // emitting neither cannot be brokered and is refused
-// `provider.account.signInUnsupported` rather than spawning a flow the person cannot finish. A
-// second start against an account with one in flight is refused
-// `provider.account.signInInFlight` — at least one pinned provider holds exactly ONE active login
-// slot and SILENTLY DROPS the previous attempt, which would strand the person mid-flow on another
-// device with no signal that their code had stopped working. A browser sign-in at the machine
-// while another account's browser sign-in is open, on a provider whose browser arm holds one
-// callback port per machine (Codex's `127.0.0.1:1455`), is refused the same way. The refusal's
-// details name the open attempt (`ProviderAccountSignInInFlightDetails`); a switch or a reset
-// holding the account names none.
+// `provider.account.signInUnsupported` rather than spawning a flow the person cannot finish.
+// A SECOND START REPLACES THE OPEN ATTEMPT, and nothing is refused: a start on an account whose
+// attempt is open — from another device, a page opened again, or another window of this machine —
+// ends that attempt through its provider's own cancel, waits for it to settle and let go of the
+// account, then starts a new attempt with a new code. Two starts that race end with one attempt
+// open, the later one. The same holds where a browser start meets another account's open attempt
+// holding the one callback port a provider's browser arm takes per machine (Codex's
+// `127.0.0.1:1455`). The replaced attempt settles `signInCompleted` with outcome `failed` and no
+// `failureReason`, so wherever it is drawn it reads `Sign-in did not finish` with `Sign in` still
+// there. A start that meets a switch onto the account or its home's reset waits for that act to let
+// go of the account, which the switch's landing or the reset's end bounds, then starts. A Codex
+// browser start whose callback port is held by a program the app does not run is refused
+// `provider.account.signInInFlight`, because the app cannot end it.
 // `{accountId}` signs in an account already registered; `{provider}` adds one. The second arm mints
 // the account id and its home, holds the attempt in memory, and inserts the row only once the
 // health observation reports the provider's identity, its billing mode `unknown` (drawn `Billing
@@ -613,12 +612,6 @@ interface ProviderAccountSignInResponse {
   userCode?: string; // present on a device-code arm; the person types it at `verificationUri`
   expiresAt?: string; // RFC 3339 UTC, where the provider bounds the attempt; null/absent = the provider published no bound. A whitelisted field (Spec-025 §Brokered interactive sign-in), admitted under the same parse-and-validate rule as the others: parsed to an RFC 3339 instant, required to be in the future and within the provider's documented attempt ceiling, and OMITTED rather than surfaced where it fails either test. It is a bound on an attempt, not provider state — it carries no OAuth, PKCE, or credential field.
   isBrowserOpenedByProvider: boolean; // true where the provider opened the address in a browser itself (Claude Code's browser arm): the client opens nothing, and still draws `Open the sign-in page` with the address
-}
-// The `data.fields` of a `provider.account.signInInFlight` refusal a sign-in holds: the open
-// attempt, cancelable with `provider.account.signInAttempt.cancel`, and the account it signs in.
-interface ProviderAccountSignInInFlightDetails {
-  accountId: ProviderAccountId;
-  attemptId: string;
 }
 
 // Cancellation is a FIRST-CLASS OUTCOME, not an abandonment: a broker that could only be abandoned
@@ -660,19 +653,20 @@ interface ProviderAccountSignInCodeSubmitResponse {
 type ProviderAccountSubscribeStream = AsyncIterable<ProviderAccountNotification>;
 
 type ProviderAccountNotification =
-  | { kind: "accountChanged"; account: ProviderAccount } // registered, corrected, default moved, or a stored reading rewritten by ANY of its writers
+  | { kind: "accountChanged"; account: ProviderAccount } // registered, corrected, default moved (by a press or by the current account's removal), or a stored reading rewritten by ANY of its writers
   | { kind: "accountRemoved"; accountId: ProviderAccountId }
   // Correlated on `attemptId`. `succeeded` is a report FROM THE PROVIDER that its flow finished —
   // it is NOT itself a reading that the account is authenticated. The daemon takes an ordinary
   // health observation next and publishes the result as `accountChanged`; a client that treats
   // this notification as the authentication verdict will render an account as ready that a spawn
   // would refuse. `failureReason` is message text shown to the person under `Sign-in did not
-  // finish.`: the provider's own reason where its flow reported one (Codex's completion `error`,
+  // finish`: the provider's own reason where its flow reported one (Codex's completion `error`,
   // the last line Claude Code wrote to its error stream), cut to the cap, else the daemon's. Every
   // address, code, token, credential and path in it is replaced before it leaves the daemon.
   // `expired` carries none: the
   // provider's code or the attempt's own bound ran out, and the sign-in card reads
-  // `Code expired · Sign in again`.
+  // `Code expired · Sign in again`. An attempt a newer start replaced settles `failed` with no
+  // `failureReason`; the person's own `Cancel` settles `canceled`.
   // The fifth field the broker may emit (Spec-025 §Brokered interactive sign-in): the provider is
   // waiting for the code its sign-in page shows. A typed state the broker reads from Claude Code's
   // paste prompt, never the prompt's text; the sign-in card then shows
@@ -752,7 +746,7 @@ interface ProviderAccountUsageWindow {
 }
 ```
 
-**Provider readiness.** `provider.account.list` answers the registry question and the admissibility question in one reply, because a client that had to ask them separately would be free to combine them differently from admission. `readiness` is a **derivation**, not a stored second opinion: resolve the provider's default account, then report that account's stored health verbatim, with the two registry-shape arms standing in where resolution never reaches an account. No client re-derives it from `accounts` — a surface that recomputes readiness from account fields is the defect this member exists to remove, since the recomputed answer is the one nothing enforces. `authenticated` is a statement about the last observation and not a grant: a run bound to an `authenticated`-reading account still refuses at spawn if the home has since been signed out, and `indeterminate` is rendered as undetermined rather than as a sign-in failure.
+**Provider readiness.** `provider.account.list` answers the registry question and the admissibility question in one reply, because a client that had to ask them separately would be free to combine them differently from admission. `readiness` is a **derivation**, not a stored second opinion: resolve the provider's default account, then report that account's stored health verbatim, with the `noAccount` arm standing in where the provider has no account. No client re-derives it from `accounts` — a surface that recomputes readiness from account fields is the defect this member exists to remove, since the recomputed answer is the one nothing enforces. `authenticated` is a statement about the last observation and not a grant: a run bound to an `authenticated`-reading account still refuses at spawn if the home has since been signed out, and `indeterminate` is rendered as undetermined rather than as a sign-in failure.
 
 **Run-start selection.** Which account a run pays from is **resolved by the daemon and never supplied by a client**: the account pinned by the run's saved agent definition or workflow step where one pins, and otherwise the provider's current account. The resolved value rides the driver's session-creation and resume parameter shapes as `providerAccountId` ([Spec-004 §Interfaces And Contracts](../../specs/004-provider-driver-contract-and-capabilities.md#interfaces-and-contracts)) and is stamped server-side as `admittedProviderAccountId` on the run's admission record. No wire request carries an account per session or per run, so there is no per-run override to authorize and a client-supplied stamp is ignored. Resume rebinds to the account the session was last on rather than re-resolving whichever account is current now, so a restart never moves billing. Moving the current account DOES move a live session, between its turns (`provider.account.current.update` above): each turn's usage rows name the account the turn ran on, the turns before the move the old account and those after it the new one, so the receipt's per-paying-account key stays exact and a session that moved mid-way yields two account rows summing to the same total.
 

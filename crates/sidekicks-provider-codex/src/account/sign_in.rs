@@ -27,7 +27,6 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::driver::contract::account::{
     ProviderSignInEnd, ProviderSignInHandle, ProviderSignInInput, ProviderSignInObservation,
-    read_sign_in_address,
 };
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_std::mutex_lock::lock;
@@ -56,9 +55,6 @@ const CALLBACK_PORT_IN_USE: &str = "is already in use";
 /// The cancel's status for a login Codex no longer runs, as one that already ended.
 const LOGIN_NOT_FOUND_STATUS: &str = "notFound";
 
-/// The host both arms' addresses are served from.
-const CODEX_SIGN_IN_HOST: &str = "auth.openai.com";
-
 /// How long Codex waits for the browser arm's callback before failing the login itself.
 const BROWSER_CEILING: Duration = Duration::from_mins(10);
 
@@ -77,9 +73,6 @@ enum CodexAccountSignInError {
     /// Codex answered the start in a shape this build cannot read.
     #[error("Codex answered the sign-in's start in a shape that could not be read")]
     ReplyUnreadable,
-    /// Codex answered an address not on its own sign-in host.
-    #[error("Codex answered a sign-in address on a host it does not sign in at")]
-    AddressRefused,
     /// Codex answered a device code that is not one line of text.
     #[error("Codex answered a device code that could not be read")]
     UserCodeUnreadable,
@@ -174,7 +167,7 @@ struct ShownLogin {
 /// the sign-in ends: the home's lasting one while it serves, else the transient one every act on
 /// the home shares; on `arm`: the browser arm, which the broker keeps to one per machine, or the
 /// device-code arm. Fails with the driver's error where the service cannot start or Codex refuses
-/// the start or answers an address off its own sign-in host, the login then canceled.
+/// the start or answers what cannot be shown, the login then canceled.
 pub(super) async fn start_codex_sign_in(
     legs: &CodexAccountLegs,
     provider_account_id: ProviderAccountId,
@@ -432,8 +425,8 @@ async fn read_signed_in_account(
     Ok(ProviderSignInObservation::read_now(mode, is_named))
 }
 
-// Sends the start on `arm` and reads its reply into the login's id and what it shows; a reply on
-// another host is canceled.
+// Sends the start on `arm` and reads its reply into the login's id and what it shows; a reply
+// that cannot be shown is canceled.
 async fn start_login(
     connection: &CodexAppServerConnection,
     arm: ProviderSignInArm,
@@ -462,7 +455,7 @@ async fn start_login(
             if let Err(cancel) = send_cancel(connection, &login_id).await {
                 tracing::warn!(
                     error = &cancel as &(dyn Error + 'static),
-                    "a Codex sign-in refused for its address could not be canceled"
+                    "a Codex sign-in whose reply could not be shown could not be canceled"
                 );
             }
             Err(error.into())
@@ -491,13 +484,14 @@ fn read_start_refusal(error: CodexError) -> DriverError {
         .into()
 }
 
-// What the start answered, checked: the address on Codex's own host and the code as text.
+// What the start answered, read for the person: the address Codex names as an `https:` address and
+// the code as text.
 fn read_shown_login(
     address: &str,
     user_code: Option<String>,
 ) -> Result<ShownLogin, CodexAccountSignInError> {
-    let verification_uri = read_sign_in_address(address, &[CODEX_SIGN_IN_HOST])
-        .ok_or(CodexAccountSignInError::AddressRefused)?;
+    let verification_uri =
+        HttpsAddress::new(address).ok_or(CodexAccountSignInError::ReplyUnreadable)?;
     let user_code = user_code
         .map(FreeFormText::<PROVIDER_SIGN_IN_USER_CODE_MAX_LEN>::new)
         .transpose()

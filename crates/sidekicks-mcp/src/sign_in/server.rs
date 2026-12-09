@@ -465,7 +465,7 @@ impl SignInTargetReads {
                 CurrentProviderAccount::Current(provider_account_id) => {
                     provider_accounts.insert(provider.clone(), provider_account_id);
                 }
-                CurrentProviderAccount::NoneRegistered | CurrentProviderAccount::NoneCurrent => {}
+                CurrentProviderAccount::NoneRegistered => {}
             }
         }
         Ok(provider_accounts)

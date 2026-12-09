@@ -7,12 +7,11 @@ use strum::VariantArray;
 use super::ProviderAccountId;
 use crate::provider::id::ProviderId;
 use crate::wire::instant::WireInstant;
-use crate::wire::list::BoundedVec;
 use crate::wire::literal;
 
 /// The pre-computed answer to what run admission will ask. The first four are the resolved
-/// account's stored health state; `noAccount` and `noCurrent` stand where resolution reached no
-/// account. It authorizes nothing: admission checks again.
+/// account's stored health state; `noAccount` stands where the provider has no account. It
+/// authorizes nothing: admission checks again.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, VariantArray,
 )]
@@ -28,19 +27,19 @@ pub enum ProviderReadinessState {
     Indeterminate,
     /// No account is registered.
     NoAccount,
-    /// No account is the provider's current account.
-    NoCurrent,
 }
 
 /// Declares the remedies: each one's `kind` word as a literal and its standalone struct, then
-/// [`ProviderSignInExpiredRemedy`] from the sign-in-expired group and [`ProviderRemedy`] from both
-/// groups, every enum arm repeating its struct's members.
+/// [`ProviderCredentialRemedy`] from the credential group and [`ProviderRemedy`] from both groups,
+/// every enum arm repeating its struct's members.
 macro_rules! remedies {
     (
-        sign_in_expired {$(
-            $(#[doc = $expired_doc:literal])+
-            $expired_arm:ident($expired_struct:ident, $expired_kind:ident = $expired_word:literal) {
-                $($(#[$expired_attribute:meta])* $expired_member:ident: $expired_type:ty,)*
+        credential {$(
+            $(#[doc = $credential_doc:literal])+
+            $credential_arm:ident(
+                $credential_struct:ident, $credential_kind:ident = $credential_word:literal
+            ) {
+                $($(#[$credential_attribute:meta])* $credential_member:ident: $credential_type:ty,)*
             }
         )+}
         other {$(
@@ -51,9 +50,9 @@ macro_rules! remedies {
         )+}
     ) => {
         remedies!(@struct $(
-            $(#[doc = $expired_doc])+
-            $expired_struct, $expired_kind = $expired_word {
-                $($(#[$expired_attribute])* $expired_member: $expired_type,)*
+            $(#[doc = $credential_doc])+
+            $credential_struct, $credential_kind = $credential_word {
+                $($(#[$credential_attribute])* $credential_member: $credential_type,)*
             }
         )+ $(
             $(#[doc = $other_doc])+
@@ -62,27 +61,29 @@ macro_rules! remedies {
             }
         )+);
 
-        /// The remedy of one account whose sign-in is gone: the provider's own sign-in, or, on a
-        /// token or API-key account, a freshly minted token pasted in.
+        /// How one account whose sign-in is gone or whose home is missing gets its credential
+        /// back: the provider's own sign-in, or, on a token or API-key account, a freshly minted
+        /// token pasted in.
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
         #[serde(tag = "kind", rename_all_fields = "camelCase", deny_unknown_fields)]
-        pub enum ProviderSignInExpiredRemedy {$(
-            $(#[doc = $expired_doc])+
-            #[serde(rename = $expired_word)]
-            $expired_arm {
-                $($(#[$expired_attribute])* $expired_member: $expired_type,)*
+        pub enum ProviderCredentialRemedy {$(
+            $(#[doc = $credential_doc])+
+            #[serde(rename = $credential_word)]
+            $credential_arm {
+                $($(#[$credential_attribute])* $credential_member: $credential_type,)*
             },
         )+}
 
         /// The next step shown for a readiness state that is not `authenticated`. A client renders
-        /// off `kind`, not `state`, since `reauthRequired` takes `signIn` or `pasteToken`.
+        /// off `kind`, not `state`, since `reauthRequired` and `homeMissing` take `signIn` or
+        /// `pasteToken`.
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
         #[serde(tag = "kind", rename_all_fields = "camelCase", deny_unknown_fields)]
         pub enum ProviderRemedy {$(
-            $(#[doc = $expired_doc])+
-            #[serde(rename = $expired_word)]
-            $expired_arm {
-                $($(#[$expired_attribute])* $expired_member: $expired_type,)*
+            $(#[doc = $credential_doc])+
+            #[serde(rename = $credential_word)]
+            $credential_arm {
+                $($(#[$credential_attribute])* $credential_member: $credential_type,)*
             },
         )+ $(
             $(#[doc = $other_doc])+
@@ -115,15 +116,16 @@ macro_rules! remedies {
 }
 
 remedies! {
-    sign_in_expired {
+    credential {
         /// Remedy for a resolved account that is not authenticated: run the provider's own
         /// sign-in.
         SignIn(ProviderSignInRemedy, SignInRemedyKind = "signIn") {
             /// The resolved account.
             account_id: ProviderAccountId,
         }
-        /// Remedy for `reauthRequired` on a token or API-key account: it cannot refresh itself,
-        /// so the person mints a fresh token at the provider and pastes it.
+        /// Remedy for `reauthRequired` or `homeMissing` on a token or API-key account: it cannot
+        /// sign in or refresh itself, so the person mints a fresh token at the provider and
+        /// pastes it.
         PasteToken(ProviderPasteTokenRemedy, PasteTokenRemedyKind = "pasteToken") {
             /// The resolved account.
             account_id: ProviderAccountId,
@@ -135,13 +137,6 @@ remedies! {
             /// The provider.
             provider: ProviderId,
         }
-        /// Remedy for `noCurrent`: the person picks one of the listed accounts as the provider's
-        /// current account.
-        ChooseCurrent(ProviderChooseCurrentRemedy, ChooseCurrentRemedyKind = "chooseCurrent") {
-            /// The candidates; the daemon lists them and never picks one. One account that is not
-            /// current is still listed rather than elected.
-            candidate_account_ids: BoundedVec<ProviderAccountId, 1, { usize::MAX }>,
-        }
         /// Remedy for `indeterminate`: nothing wrong can be seen, so the next read may settle it
         /// and `provider.account.probe` asks again. Never a sign-in.
         LookAgain(ProviderLookAgainRemedy, LookAgainRemedyKind = "lookAgain") {
@@ -151,7 +146,7 @@ remedies! {
     }
 }
 
-impl ProviderSignInExpiredRemedy {
+impl ProviderCredentialRemedy {
     /// The account the remedy names.
     pub fn account_id(&self) -> &ProviderAccountId {
         match self {
@@ -215,7 +210,7 @@ pub enum ProviderReadiness {
         #[garde(dive)]
         observed_at: Option<WireInstant>,
         /// Sign in again, or paste a fresh token; which applies is the producer's call.
-        remedy: ProviderSignInExpiredRemedy,
+        remedy: ProviderCredentialRemedy,
     },
     /// The resolved account's credential home is missing.
     #[schemars(extend("allOf" = [{ "type": "object", "properties": { "remedy": {
@@ -236,8 +231,8 @@ pub enum ProviderReadiness {
         #[schemars(with = "WireInstant")]
         #[garde(dive)]
         observed_at: Option<WireInstant>,
-        /// Sign in again.
-        remedy: ProviderSignInRemedy,
+        /// Sign in again, or paste a fresh token; which applies is the producer's call.
+        remedy: ProviderCredentialRemedy,
     },
     /// The resolved account's health is undecided.
     #[schemars(extend("allOf" = [{ "type": "object", "properties": { "remedy": {
@@ -285,30 +280,6 @@ pub enum ProviderReadiness {
         /// Register an account.
         remedy: ProviderRegisterRemedy,
     },
-    /// Accounts are registered but none is the provider's current account.
-    NoCurrent {
-        /// The provider.
-        provider: ProviderId,
-        /// The account resolution reached, when it reached exactly one.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "ProviderAccountId")]
-        resolved_account_id: Option<ProviderAccountId>,
-        /// When the stored observation the state was read from was made.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "WireInstant")]
-        #[garde(dive)]
-        observed_at: Option<WireInstant>,
-        /// Choose the current account.
-        remedy: ProviderChooseCurrentRemedy,
-    },
 }
 
 /// Whether a remedy that names an account names the entry's resolved account.
@@ -322,20 +293,20 @@ fn remedy_names_resolved_account(readiness: &ProviderReadiness, (): &()) -> gard
             resolved_account_id,
             remedy,
             ..
-        } => (resolved_account_id, remedy.account_id()),
-        ProviderReadiness::HomeMissing {
+        }
+        | ProviderReadiness::HomeMissing {
             resolved_account_id,
             remedy,
             ..
-        } => (resolved_account_id, &remedy.account_id),
+        } => (resolved_account_id, remedy.account_id()),
         ProviderReadiness::Indeterminate {
             resolved_account_id,
             remedy,
             ..
         } => (resolved_account_id, &remedy.account_id),
-        ProviderReadiness::Authenticated { .. }
-        | ProviderReadiness::NoAccount { .. }
-        | ProviderReadiness::NoCurrent { .. } => return Ok(()),
+        ProviderReadiness::Authenticated { .. } | ProviderReadiness::NoAccount { .. } => {
+            return Ok(());
+        }
     };
     if resolved == named {
         Ok(())

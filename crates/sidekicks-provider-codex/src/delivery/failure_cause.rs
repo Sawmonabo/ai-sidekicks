@@ -168,7 +168,7 @@ mod tests {
             &self,
             _provider_id: ProviderId,
         ) -> BoxFuture<'_, Result<CurrentProviderAccount, Box<dyn Error + Send + Sync>>> {
-            async { Ok(CurrentProviderAccount::NoneCurrent) }.boxed()
+            async { Ok(CurrentProviderAccount::NoneRegistered) }.boxed()
         }
 
         fn read_credential_generation(

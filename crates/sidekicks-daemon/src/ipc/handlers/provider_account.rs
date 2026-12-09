@@ -23,7 +23,6 @@ use sidekicks_provider::account::sign_in::{
 };
 use sidekicks_provider::account::token_custody::ProviderTokenCustody;
 use sidekicks_provider::account::wake_helper::MachineWakeHelper;
-use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::contract::account::{
     ProviderAccountLegs, ProviderMemoryImportLegs,
 };
@@ -59,8 +58,6 @@ pub(crate) struct ProviderAccountMethodSources {
     /// The background observer, which the probe asks and a new or removed account joins or
     /// leaves.
     pub(crate) observer: Arc<ProviderAccountObserver>,
-    /// Resolves a registered account's folders, refusing one whose home is gone.
-    pub(crate) account_reader: Arc<dyn ProviderAccountReader>,
     /// Each provider's own acts on an account's home, the reset's sign-out among them.
     pub(crate) account_legs: HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>,
     /// Where each provider keeps the person's own memory, and where the memory import lands it.

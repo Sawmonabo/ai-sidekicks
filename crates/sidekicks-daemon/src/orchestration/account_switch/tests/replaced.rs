@@ -14,6 +14,7 @@ use sidekicks_contracts::provider::account::record::{
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     FirstRequestAfterMove, ProviderSwitchLegs, SessionAccountMove, SessionToMove,
     SwitchMovesAccepted,
@@ -82,6 +83,15 @@ impl ProviderSwitchLegs for HoldingSwitchLegs {
                 .collect()
         }
         .boxed()
+    }
+
+    // No account is removed here.
+    fn keep_conversation_homes(
+        &self,
+        _folders: ProviderAccountFolders,
+        _sessions: Vec<SessionToMove>,
+    ) -> BoxFuture<'_, Vec<(SessionId, DriverError)>> {
+        futures::future::ready(Vec::new()).boxed()
     }
 }
 

@@ -7,7 +7,6 @@ use futures::channel::{mpsc, oneshot};
 use futures::future::BoxFuture;
 use futures::{FutureExt as _, StreamExt as _};
 use rstest::rstest;
-use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::{
     BillingMode, ProviderAccountHealthState, ProviderAccountId, ProviderAccountNotification,
@@ -334,30 +333,39 @@ fn refusal_of(error: ProviderSignInError) -> (RefusalCode, Option<serde_json::Va
 // through, by a code written before the prompt or twice, by a failed new account keeping its home
 // or its minted mark, by a start that failed before showing an address signing its home out, by
 // the home held across the flow or after it, by a written row not published, and by the reported
-// kind not written or an earlier kind kept over it, a registered account's included.
+// kind not written or an earlier kind kept over it, a registered account's included. A second
+// start on a registered account with an open attempt (the case `is_replaced`) is not refused: it
+// ends the open attempt through the provider's own cancel, which settles failed with no reason,
+// and answers a new attempt with its own flow. Killed by the second start refused, by the open
+// attempt left running beside the new one, and by the replaced attempt settled canceled or with a
+// reason.
 #[rstest]
 #[case::new_named(false, Status::Read { is_account_named: true }, ProviderSignInEnd::Finished,
-    Some(ProviderSignInOutcome::Succeeded))]
+    false, Some(ProviderSignInOutcome::Succeeded))]
 #[case::new_unnamed(false, Status::Read { is_account_named: false }, ProviderSignInEnd::Finished,
-    Some(ProviderSignInOutcome::Failed))]
+    false, Some(ProviderSignInOutcome::Failed))]
 #[case::new_status_unreadable(
     false,
     Status::Unreadable,
     ProviderSignInEnd::Finished,
+    false,
     Some(ProviderSignInOutcome::Failed)
 )]
 #[case::new_failed(false, Status::Read { is_account_named: true },
-    failed(Some(PROVIDER_FAILURE_REASON)), Some(ProviderSignInOutcome::Failed))]
-#[case::new_unsupported(false, Status::Unsupported, failed(None), None)]
+    failed(Some(PROVIDER_FAILURE_REASON)), false, Some(ProviderSignInOutcome::Failed))]
+#[case::new_unsupported(false, Status::Unsupported, failed(None), false, None)]
 #[case::registered_named(true, Status::Read { is_account_named: true },
-    ProviderSignInEnd::Finished, Some(ProviderSignInOutcome::Succeeded))]
+    ProviderSignInEnd::Finished, false, Some(ProviderSignInOutcome::Succeeded))]
 #[case::registered_canceled(true, Status::Read { is_account_named: true },
-    ProviderSignInEnd::Canceled, Some(ProviderSignInOutcome::Canceled))]
+    ProviderSignInEnd::Canceled, false, Some(ProviderSignInOutcome::Canceled))]
+#[case::registered_replaced(true, Status::Read { is_account_named: true },
+    ProviderSignInEnd::Canceled, true, Some(ProviderSignInOutcome::Failed))]
 #[tokio::test]
 async fn one_sign_in_attempt_settles_as_its_end_says(
     #[case] is_registered: bool,
     #[case] status: Status,
     #[case] end: ProviderSignInEnd,
+    #[case] is_replaced: bool,
     #[case] expected: Option<ProviderSignInOutcome>,
 ) {
     let database = TestDatabase::new(schema_parts());
@@ -385,7 +393,6 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
     let (published_sender, mut published) = mpsc::unbounded();
     let watcher = Arc::new(RecordingWatcher::default());
     let home_lock = Arc::new(AccountHomeLock::default());
-    let accounts_in_flight = Arc::new(AccountsInFlight::default());
     let sign_outs = Arc::new(RecordedSignOuts::default());
     let broker = ProviderSignInBroker::new(
         Arc::clone(&registry),
@@ -400,7 +407,7 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
         Arc::new(RecordingPublisher(published_sender)),
         Arc::clone(&watcher) as Arc<dyn SignedInAccountWatcher>,
         Arc::clone(&home_lock),
-        Arc::clone(&accounts_in_flight),
+        Arc::default(),
     );
     let events_before = session_event_count(&database.path());
     let request = match &existing {
@@ -456,26 +463,6 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
             .await
             .expect("the attempt leaves the account's home free while its flow runs"),
     );
-    // A second start on the account is refused naming the open attempt, in the refusal's details.
-    if is_registered {
-        let refused = broker
-            .start(request.clone(), SignInOrigin::ThisMachine)
-            .await
-            .expect_err("a second start on the account is refused");
-        assert!(
-            matches!(&refused, ProviderSignInError::AttemptOpen { account_id, attempt_id: open }
-                if *account_id == flow.account_id && *open == attempt_id),
-            "{refused:?}"
-        );
-        assert_eq!(
-            refusal_of(refused),
-            (
-                RefusalCode::ProviderAccountSignInInFlight,
-                Some(json!({"accountId": flow.account_id, "attemptId": attempt_id}))
-            )
-        );
-    }
-
     // A code reaches only the attempt that waits for one, once per prompt.
     let unknown = AttemptId::new("0".repeat(32)).expect("an attempt id");
     for id in [&attempt_id, &unknown] {
@@ -504,7 +491,16 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
     );
     assert_eq!(flow.written(), vec![CODE.to_owned()]);
 
-    if end == ProviderSignInEnd::Canceled {
+    // A second start ends the open attempt before it answers a new one, which stays open.
+    if is_replaced {
+        let replacing = broker
+            .start(request, SignInOrigin::ThisMachine)
+            .await
+            .expect("a second start on the account replaces the open attempt");
+        assert_ne!(replacing.attempt_id, attempt_id);
+        let second = flows.next().await.expect("the second flow started");
+        assert_eq!(second.account_id, flow.account_id);
+    } else if end == ProviderSignInEnd::Canceled {
         let canceled = broker.cancel(&attempt_id).await.expect("a cancel");
         assert_eq!(canceled, ProviderSignInCancelStatus::Canceled);
     } else {
@@ -535,7 +531,7 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
     assert_eq!(outcome, expected);
     assert_eq!(
         failure_reason.is_some(),
-        outcome == ProviderSignInOutcome::Failed
+        outcome == ProviderSignInOutcome::Failed && !is_replaced
     );
     // A failed flow's own words are the failure's reason, its code and address replaced.
     if let ProviderSignInEnd::Failed { reason: Some(_) } = &end {
@@ -566,26 +562,6 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
         late_code.expect("a submit"),
         ProviderSignInCodeSubmitStatus::NotFound
     );
-    // A switch or a reset holding the account refuses the start with no attempt to name.
-    if is_registered {
-        let switch = accounts_in_flight
-            .begin(flow.account_id.clone())
-            .expect("the settled attempt left the account free");
-        let refused = broker
-            .start(request, SignInOrigin::ThisMachine)
-            .await
-            .expect_err("a start on an account a switch holds is refused");
-        assert!(
-            matches!(refused, ProviderSignInError::InFlight),
-            "{refused:?}"
-        );
-        assert_eq!(
-            refusal_of(refused),
-            (RefusalCode::ProviderAccountSignInInFlight, None)
-        );
-        drop(switch);
-    }
-
     let accounts = registry.list(None).await.expect("the accounts read");
     match (&existing, outcome) {
         (None, ProviderSignInOutcome::Succeeded) => {
@@ -629,10 +605,10 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
 
 // A registered account's home reset while its sign-in runs fails the attempt and stores nothing:
 // the row stays as the reset left it, nothing is published but the end, and no one is told to
-// watch it. The attempt's store waits for the home's hold, and meanwhile a start on the account is
-// refused naming the settling attempt, which takes no cancel. Killed by the end stored with no
-// compare, by the store taken without the home's hold, by the attempt unlisted at its flow's end
-// (the start is refused with no attempt named), and by a settling attempt taking a cancel.
+// watch it. The attempt's store waits for the home's hold, the settling attempt takes no cancel
+// meanwhile, and a start on the account asked then starts no flow while the home is held and runs
+// once the hold is let go. Killed by the end stored with no compare, by the store taken without
+// the home's hold, and by a settling attempt taking a cancel.
 #[tokio::test]
 async fn a_sign_in_whose_home_changed_under_it_writes_nothing() {
     let database = TestDatabase::new(schema_parts());
@@ -693,21 +669,23 @@ async fn a_sign_in_whose_home_changed_under_it_writes_nothing() {
             .is_err(),
         "the attempt's end waits for the home"
     );
-    let refused = broker
-        .start(request, SignInOrigin::ThisMachine)
-        .await
-        .expect_err("a start on a settling attempt's account is refused");
-    assert!(
-        matches!(&refused, ProviderSignInError::AttemptOpen { attempt_id, .. }
-            if *attempt_id == started.attempt_id),
-        "{refused:?}"
-    );
-    let settling_cancel = broker.cancel(&started.attempt_id).await;
-    assert_eq!(
-        settling_cancel.expect("a cancel"),
-        ProviderSignInCancelStatus::NotFound
-    );
-    drop(reset_hold);
+    let waited_out = async {
+        assert!(
+            tokio::time::timeout(HELD_HOME_WAIT, flows.next())
+                .await
+                .is_err(),
+            "a second flow started while the home was held"
+        );
+        let settling_cancel = broker.cancel(&started.attempt_id).await;
+        assert_eq!(
+            settling_cancel.expect("a cancel"),
+            ProviderSignInCancelStatus::NotFound
+        );
+        drop(reset_hold);
+    };
+    let (second, ()) = tokio::join!(broker.start(request, SignInOrigin::ThisMachine), waited_out);
+    let second = second.expect("the second start runs once the home is let go");
+    assert_ne!(second.attempt_id, started.attempt_id);
 
     let ProviderAccountNotification::SignInCompleted {
         outcome,
@@ -777,19 +755,18 @@ async fn a_cancel_while_the_flow_starts_cancels_it_once_started() {
         while !accounts_in_flight.is_in_flight(&account.account_id) {
             tokio::task::yield_now().await;
         }
-        let refused = broker
-            .start(request.clone(), SignInOrigin::ThisMachine)
-            .await
-            .expect_err("a start on a starting attempt's account is refused");
-        let ProviderSignInError::AttemptOpen { attempt_id, .. } = refused else {
-            panic!("the refusal names the starting attempt, not {refused:?}");
-        };
+        let attempt_id = lock(&broker.attempt.attempts)
+            .attempts
+            .keys()
+            .next()
+            .cloned()
+            .expect("the starting attempt is listed");
         let canceled = broker.cancel(&attempt_id).await.expect("a cancel");
         drop(home_hold);
         (attempt_id, canceled)
     };
     let (started, (attempt_id, canceled)) = tokio::join!(
-        broker.start(request.clone(), SignInOrigin::ThisMachine),
+        broker.start(request, SignInOrigin::ThisMachine),
         canceled_while_starting
     );
 

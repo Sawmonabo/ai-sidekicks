@@ -155,7 +155,7 @@ impl DriverMethodSources {
 // own provider first, read against its bound account; with none, every provider in the table's
 // order, read against its default account. A provider whose bare command name no search found is
 // not installed and is left out, and one whose read failed, a typed command path with nothing
-// runnable at it or no default account among them, carries its failure. Every model listed is
+// runnable at it or no account registered among them, carries its failure. Every model listed is
 // marked in use on the held price list, so its prices are read from then on, and one whose row the
 // held copy carries but prices at no rate for a speed the listing offers is fetched for at once.
 async fn list_models(

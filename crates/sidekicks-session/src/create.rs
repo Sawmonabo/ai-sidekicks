@@ -89,12 +89,12 @@ pub mod hand_off;
 mod provisioning;
 
 /// The statements the creation's reads keep prepared on each read connection: a recorded create,
-/// the current account and whether any is registered, a project's target, the sessions left
-/// provisioning, a session's mount, whether a project clones, the unborn chats, whether one chat
-/// is unborn, a session's state, a session's state with whether a hand-off names it, the key a
-/// session's create was recorded under, for a hand-off's birth its record, the planning session's
-/// working folder and its project, and for the start pass every hand-off and its seed's queue item.
-pub const SESSION_CREATION_STATEMENT_CAPACITY: usize = 17;
+/// the current account, a project's target, the sessions left provisioning, a session's mount,
+/// whether a project clones, the unborn chats, whether one chat is unborn, a session's state, a
+/// session's state with whether a hand-off names it, the key a session's create was recorded
+/// under, for a hand-off's birth its record, the planning session's working folder and its
+/// project, and for the start pass every hand-off and its seed's queue item.
+pub const SESSION_CREATION_STATEMENT_CAPACITY: usize = 16;
 
 // Each statement's position in `session.created`'s write: the request's record, then the account
 // guard; a project session's project and folder guards and its group guard follow.
@@ -219,8 +219,7 @@ pub enum SessionCreateError {
     #[error(transparent)]
     Refused(#[from] DomainError),
     /// The lead's driver refused or failed, `agent.providerAxisInvalid` among its refusals, or the
-    /// lead's provider has no current account: `provider.account.notRegistered` or
-    /// `provider.account.current.notSet`.
+    /// lead's provider has no account: `provider.account.notRegistered`.
     #[error(transparent)]
     Driver(#[from] DriverError),
     /// The bind of the session to its mount was refused or failed.
@@ -360,11 +359,11 @@ impl SessionCreation {
     /// its key's create runs waits for it. The create runs whole in a task of its own under its
     /// key, so a caller that stops waiting never leaves it part made. Refuses, writing nothing,
     /// `agent.providerAxisInvalid` for a provider no driver answers or a lead binding its driver's
-    /// check refuses, `provider.account.notRegistered` or `provider.account.current.notSet` for a
-    /// lead with no current account, `project.notFound`, `repoMount.notFound` for a project with
-    /// no attached folder that is not cloning, and `session.group.refused` for a group of another
-    /// project. A failure after `session.created` leaves the session `provisioning` for a retry or
-    /// the daemon's next start to finish.
+    /// check refuses, `provider.account.notRegistered` for a lead whose provider has no account,
+    /// `project.notFound`, `repoMount.notFound` for a project with no attached folder that is not
+    /// cloning, and `session.group.refused` for a group of another project. A failure after
+    /// `session.created` leaves the session `provisioning` for a retry or the daemon's next start
+    /// to finish.
     pub async fn create(
         self: &Arc<Self>,
         request: SessionCreateRequest,
@@ -642,7 +641,7 @@ impl SessionCreation {
     }
 
     // The lead's provider's current account with its guard. Refuses
-    // `provider.account.notRegistered` or `provider.account.current.notSet` where it has none.
+    // `provider.account.notRegistered` where the provider has no account.
     async fn resolve_account(
         &self,
         provider: &ProviderId,

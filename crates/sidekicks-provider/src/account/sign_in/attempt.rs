@@ -24,7 +24,7 @@ use super::{
     AttemptId, AttemptServices, AttemptStage, FailureReason, InFlightGuard, ProviderSignInError,
     failure_reason_text,
 };
-use crate::account::credential_home::CredentialHome;
+use crate::account::credential_home::{CredentialHome, make_missing_credential_home};
 use crate::account::home_lock::SigningInMark;
 use crate::account::registry::{AccountAdmission, MintedAccount, ProviderAccountRegistry};
 use crate::driver::contract::account::{
@@ -65,10 +65,11 @@ struct Attempt {
 
 impl Reservation {
     // Takes the account's home once a renewal running there has ended, marks it as signing in,
-    // notes a registered account's credential generation, starts the flow on `arm` in it, lets the
-    // home go and answers `answer` whether the flow started, then runs the attempt to its end. A
-    // caller that stopped waiting before the home was free, or the broker's stop meanwhile, starts
-    // nothing; a caller that stopped after leaves the started flow to run to its end.
+    // makes a registered account's home again where it went missing and notes its credential
+    // generation, starts the flow on `arm` in it, lets the home go and answers `answer` whether the
+    // flow started, then runs the attempt to its end. A caller that stopped waiting before the home
+    // was free, or the broker's stop meanwhile, starts nothing; a caller that stopped after leaves
+    // the started flow to run to its end.
     pub(super) async fn run_attempt(
         mut self,
         legs: Arc<dyn ProviderSignInLegs>,
@@ -92,7 +93,15 @@ impl Reservation {
         };
         self.signing_in = Some(home_lock.mark_signing_in(self.account_id.clone()));
         if self.minted.is_none() {
-            let read = self.services.registry.read(self.account_id.clone()).await;
+            let registry = &self.services.registry;
+            // Read under the hold, so a removal that took the home first leaves nothing to make,
+            // and a home that went missing is made again before the flow starts in it.
+            let read = match registry.read(self.account_id.clone()).await {
+                Ok(account) => make_missing_credential_home(registry, &account, &hold)
+                    .await
+                    .map(|_folders| account),
+                Err(error) => Err(error),
+            };
             match read {
                 Ok(account) => self.started_generation = Some(account.credential_generation),
                 Err(error) => {
@@ -209,8 +218,8 @@ impl Attempt {
         // The flow has ended, so a renewal may run in the home again once its hold is free.
         drop(self.reservation.signing_in.take());
         // Settling from the flow's end: no code submit or cancel reaches it and it no longer holds
-        // the machine's one slot, while a start on its account meets it by name until it settles.
-        {
+        // the machine's one slot, while a start on its account waits for it until it settles.
+        let is_replaced = {
             let mut live = lock(&self.reservation.services.attempts);
             let attempt = live
                 .attempts
@@ -218,8 +227,10 @@ impl Attempt {
                 .expect("an attempt listed at its reservation stays listed until it settles");
             attempt.is_one_per_machine = false;
             attempt.stage = AttemptStage::Settling;
-        }
-        let (outcome, failure_reason) = self.settle(legs.as_ref(), end).await;
+            // The person's own cancel wins over a replacement asked beside it.
+            attempt.is_replaced && !attempt.is_canceled_by_person
+        };
+        let (outcome, failure_reason) = self.settle(legs.as_ref(), end, is_replaced).await;
         let Self { reservation } = self;
         let attempt_id = reservation.attempt_id.clone();
         let account_id = reservation.account_id.clone();
@@ -261,11 +272,14 @@ impl Attempt {
     // Takes the status read after a finished flow and writes what it found; a new account that
     // ends any other way has its minted home signed out and removed, as its flow showed an address.
     // A failed flow's reason is the provider's own words where it gave any, every address, code
-    // and credential in them replaced first.
+    // and credential in them replaced first. A flow ended by the cancel a newer start sent, where
+    // it `is_replaced` and the person asked no cancel of their own, did not finish and carries no
+    // reason; one that ended another way first settles as that end says.
     async fn settle(
         &mut self,
         legs: &dyn ProviderSignInLegs,
         end: ProviderSignInEnd,
+        is_replaced: bool,
     ) -> (ProviderSignInOutcome, Option<FailureReason>) {
         let settled = match end {
             ProviderSignInEnd::Finished => {
@@ -286,6 +300,7 @@ impl Attempt {
                 ),
             ),
             ProviderSignInEnd::Expired => (ProviderSignInOutcome::Expired, None),
+            ProviderSignInEnd::Canceled if is_replaced => (ProviderSignInOutcome::Failed, None),
             ProviderSignInEnd::Canceled => (ProviderSignInOutcome::Canceled, None),
         };
         if let Some(minted) = self.reservation.minted.take() {

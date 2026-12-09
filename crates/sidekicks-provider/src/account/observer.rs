@@ -13,9 +13,10 @@
 //!   set where a pasted token's turn read them, and the identity and sign-in renewal the provider
 //!   reported with it on the account's row.
 //! - The stored health: an answer with figures reads signed in and takes the account off the
-//!   ladder; a sign-in gone reads `reauthRequired`; a refused read climbs the ladder; a sign-in
-//!   refused on the way to the answer, or the second read in a row with no answer, reads
-//!   `indeterminate`; anything else stores nothing, so no failed read reads as a reading.
+//!   ladder; a sign-in gone reads `reauthRequired`; a home with nothing at its path reads
+//!   `homeMissing`, no read run; a refused read climbs the ladder; a sign-in refused on the way
+//!   to the answer, or the second read in a row with no answer, reads `indeterminate`; anything
+//!   else stores nothing, so no failed read reads as a reading.
 //! - Only `Check now` writes as the probe; every other read writes as the background observer,
 //!   which never moves the generation, and a read that cannot tell never does either.
 //! - Each read that rewrote the account's row publishes the account as it now reads.
@@ -39,12 +40,16 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::WallClock;
+use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::{ScheduleError, Scheduler};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
 
+use crate::account::credential_home::{
+    CredentialHome, CredentialHomeCondition, classify_credential_home,
+};
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::{AccountHomeActEnded, AccountHomeFlights, AccountHomeLock};
 use crate::account::observer::schedule::ObservationSchedule;
@@ -629,11 +634,19 @@ impl ObserverShared {
             Some(one_at_a_time) => Some(one_at_a_time.lock().await),
             None => None,
         };
-        let folders = self
+        let folders = match self
             .account_reader
             .resolve_account_folders(account.account_id.clone())
             .await
-            .map_err(ProviderAccountObserverError::Folders)?;
+        {
+            Ok(folders) => folders,
+            Err(AccountFoldersError::CredentialHomeUnavailable)
+                if is_home_absent(&account.credential_home).await =>
+            {
+                return self.store_home_missing(&account, writer).await;
+            }
+            Err(error) => return Err(ProviderAccountObserverError::Folders(error)),
+        };
         let observation = if let Some(token_limits) = self.token_limits_legs_of(&account) {
             self.read_token_limits(&account, token_limits, folders)
                 .await?
@@ -722,6 +735,36 @@ impl ObserverShared {
                 (indeterminate_after(in_a_row), in_a_row)
             }
         };
+        self.keep_reading(account, reading, stored, unanswered_in_a_row)
+            .await
+    }
+
+    // An account whose home has nothing at its path reads `homeMissing`, its read never run, so
+    // the remedy for a lost home reaches the person.
+    async fn store_home_missing(
+        &self,
+        account: &RegisteredAccount,
+        writer: HealthObserver,
+    ) -> Result<AccountReading, ProviderAccountObserverError> {
+        let reading = AccountReading {
+            observation: None,
+            read_at: ladder::wire_instant(self.wall_clock.now()),
+        };
+        let stored = Some((ProviderAccountHealthState::HomeMissing, writer));
+        self.keep_reading(account, &reading, stored, 0).await?;
+        Ok(reading)
+    }
+
+    // Writes the health `stored` names, keeps `reading` as the account's last one, and publishes
+    // the account where the read rewrote its row.
+    async fn keep_reading(
+        &self,
+        account: &RegisteredAccount,
+        reading: &AccountReading,
+        stored: Option<(ProviderAccountHealthState, HealthObserver)>,
+        unanswered_in_a_row: u32,
+    ) -> Result<(), ProviderAccountObserverError> {
+        let account_id = &account.account_id;
         let is_rewritten = stored.is_some()
             || matches!(reading.observation, Some(ProviderObservation::Figures(_)));
         if let Some((state, writer)) = stored {
@@ -757,6 +800,16 @@ fn indeterminate_after(in_a_row: u32) -> Option<(ProviderAccountHealthState, Hea
         ProviderAccountHealthState::Indeterminate,
         HealthObserver::Background,
     ))
+}
+
+// Whether nothing stands at `home`'s path; a link or a file in its place, or a path that cannot
+// be looked at, is no missing home.
+async fn is_home_absent(home: &CredentialHome) -> bool {
+    let home = home.clone();
+    matches!(
+        run_on_blocking_thread(move || classify_credential_home(&home, None)).await,
+        Ok(CredentialHomeCondition::Absent)
+    )
 }
 
 fn log_read_failure(error: &ProviderAccountObserverError) {

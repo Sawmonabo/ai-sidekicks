@@ -146,8 +146,8 @@ where
 
 /// The account a run on `provider` is admitted against: `bound`, the account the session is bound
 /// to, else the provider's current account read through `provider_accounts`, resolved before any
-/// driver call. Refused `provider.account.notRegistered` with no account registered and
-/// `provider.account.current.notSet` with none current; fails as the accounts cannot be read.
+/// driver call. Refused `provider.account.notRegistered` with no account registered; fails as the
+/// accounts cannot be read.
 pub async fn resolve_admitted_account(
     provider_accounts: &PortRegistration<Arc<dyn ProviderAccountReader>>,
     provider: &ProviderId,

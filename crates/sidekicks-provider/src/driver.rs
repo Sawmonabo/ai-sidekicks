@@ -524,16 +524,14 @@ pub enum AccountFoldersError {
     Read(#[source] Box<dyn Error + Send + Sync>),
 }
 
-/// The account a provider's runs start on when none is named, or why there is none: no account of
-/// the provider is registered, or none of its registered accounts is current.
+/// The account a provider's runs start on when none is named, or that there is none, since a
+/// provider with accounts always has one current.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CurrentProviderAccount {
     /// The provider's current account.
     Current(ProviderAccountId),
     /// No account of the provider is registered.
     NoneRegistered,
-    /// Accounts of the provider are registered and none is current.
-    NoneCurrent,
 }
 
 /// One registered provider: its descriptor, the function that builds its driver from the shared
@@ -704,8 +702,8 @@ impl ReportedVersionReading {
 }
 
 /// The current account of `provider_id`, read through `provider_accounts`. Refused
-/// `provider.account.notRegistered` or `provider.account.current.notSet` as the accounts answer;
-/// fails as no reader is registered or the accounts cannot be read.
+/// `provider.account.notRegistered` with no account of the provider registered; fails as no
+/// reader is registered or the accounts cannot be read.
 pub async fn read_current_account(
     provider_accounts: &PortRegistration<Arc<dyn ProviderAccountReader>>,
     provider_id: ProviderId,
@@ -721,17 +719,13 @@ pub async fn read_current_account(
 
 impl CurrentProviderAccount {
     /// The current account. Refuses `provider.account.notRegistered` with no account of the
-    /// provider registered and `provider.account.current.notSet` with none current.
+    /// provider registered.
     pub fn into_required(self) -> Result<ProviderAccountId, DriverError> {
         match self {
             Self::Current(provider_account_id) => Ok(provider_account_id),
             Self::NoneRegistered => Err(DriverError::from(DomainError::new(
                 "No account of the provider is registered",
                 RefusalCode::ProviderAccountNotRegistered,
-            ))),
-            Self::NoneCurrent => Err(DriverError::from(DomainError::new(
-                "No account of the provider is current",
-                RefusalCode::ProviderAccountCurrentNotSet,
             ))),
         }
     }

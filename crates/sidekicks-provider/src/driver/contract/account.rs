@@ -457,7 +457,8 @@ pub enum SessionAccountMoveOutcome {
 pub type SwitchMovesAccepted = oneshot::Sender<()>;
 
 /// A provider's move of its running sessions from one account to another between their turns,
-/// its bindings moving with it.
+/// its bindings moving with it, and its record, before an account's removal, of the home its
+/// sessions' conversations stand in.
 pub trait ProviderSwitchLegs: Send + Sync {
     /// Moves each of `sessions` from account `from` onto `to` for `actor`, telling `accepted` once
     /// every move has landed or waits for a turn to end, and answering once every move landed: when
@@ -474,6 +475,17 @@ pub trait ProviderSwitchLegs: Send + Sync {
         actor: DeviceId,
         accepted: SwitchMovesAccepted,
     ) -> BoxFuture<'_, Vec<Result<SessionAccountMove, (SessionId, DriverError)>>>;
+
+    /// Records in the binding of each of `sessions`, whose conversation stands on an account about
+    /// to be removed, that account's home on `folders` as the one holding the conversation, where
+    /// the binding names none yet, so every later move or resume finds it there once the account
+    /// no longer resolves. Answers each session whose binding could not be read or written, with
+    /// why; the others are kept.
+    fn keep_conversation_homes(
+        &self,
+        folders: ProviderAccountFolders,
+        sessions: Vec<SessionToMove>,
+    ) -> BoxFuture<'_, Vec<(SessionId, DriverError)>>;
 }
 
 impl ProviderSignInObservation {

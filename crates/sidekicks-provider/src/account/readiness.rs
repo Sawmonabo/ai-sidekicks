@@ -5,28 +5,19 @@
 //! home is missing is the stored observation's word, never a fresh look.
 
 use sidekicks_contracts::provider::account::record::readiness::{
-    ChooseCurrentRemedyKind, LookAgainRemedyKind, ProviderChooseCurrentRemedy,
-    ProviderLookAgainRemedy, ProviderReadiness, ProviderRegisterRemedy,
-    ProviderSignInExpiredRemedy, ProviderSignInRemedy, RegisterRemedyKind, SignInRemedyKind,
+    LookAgainRemedyKind, ProviderCredentialRemedy, ProviderLookAgainRemedy, ProviderReadiness,
+    ProviderRegisterRemedy, RegisterRemedyKind,
 };
 use sidekicks_contracts::provider::account::record::{
     ProviderAccountHealthState, ProviderAccountId,
 };
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::wire::list::BoundedVec;
 
 use crate::account::registry::RegisteredAccount;
 
-// Where resolution of a provider's current account lands: no account, accounts with none current
-// (never elected here, since that would pick who pays), or the one current account.
-enum CurrentAccount<'account> {
-    NoAccount,
-    NoCurrent,
-    Resolved(&'account RegisteredAccount),
-}
-
 /// One readiness entry for each of `providers`, in their order, from `accounts`, the registered
-/// accounts as the registry lists them; an account of a provider not named is passed over.
+/// accounts as the registry lists them; an account of a provider not named is passed over. A
+/// provider with accounts always has one current, which the entry reads.
 pub fn derive_provider_readiness(
     providers: &[ProviderId],
     accounts: &[RegisteredAccount],
@@ -34,38 +25,21 @@ pub fn derive_provider_readiness(
     providers
         .iter()
         .map(|provider| {
-            let provider_accounts: Vec<&RegisteredAccount> = accounts
+            accounts
                 .iter()
-                .filter(|account| &account.provider == provider)
-                .collect();
-            match resolve_current_account(&provider_accounts) {
-                CurrentAccount::NoAccount => ProviderReadiness::NoAccount {
-                    provider: provider.clone(),
-                    resolved_account_id: None,
-                    observed_at: None,
-                    remedy: ProviderRegisterRemedy {
-                        kind: RegisterRemedyKind::Value,
+                .find(|account| &account.provider == provider && account.is_default)
+                .map_or_else(
+                    || ProviderReadiness::NoAccount {
                         provider: provider.clone(),
+                        resolved_account_id: None,
+                        observed_at: None,
+                        remedy: ProviderRegisterRemedy {
+                            kind: RegisterRemedyKind::Value,
+                            provider: provider.clone(),
+                        },
                     },
-                },
-                CurrentAccount::NoCurrent => ProviderReadiness::NoCurrent {
-                    provider: provider.clone(),
-                    resolved_account_id: None,
-                    // A candidate's observation describes an account resolution did not reach.
-                    observed_at: None,
-                    remedy: ProviderChooseCurrentRemedy {
-                        kind: ChooseCurrentRemedyKind::Value,
-                        candidate_account_ids: BoundedVec::new(
-                            provider_accounts
-                                .iter()
-                                .map(|account| account.account_id.clone())
-                                .collect(),
-                        )
-                        .expect("a provider with no current account has an account to choose"),
-                    },
-                },
-                CurrentAccount::Resolved(account) => derive_account_readiness(account),
-            }
+                    derive_account_readiness,
+                )
         })
         .collect()
 }
@@ -92,16 +66,13 @@ pub fn derive_account_readiness(account: &RegisteredAccount) -> ProviderReadines
         },
         ProviderAccountHealthState::ReauthRequired => ProviderReadiness::ReauthRequired {
             provider,
-            remedy: sign_in_expired_remedy(account),
+            remedy: credential_remedy(account),
             resolved_account_id,
             observed_at,
         },
         ProviderAccountHealthState::HomeMissing => ProviderReadiness::HomeMissing {
             provider,
-            remedy: ProviderSignInRemedy {
-                kind: SignInRemedyKind::Value,
-                account_id: resolved_account_id.clone(),
-            },
+            remedy: credential_remedy(account),
             resolved_account_id,
             observed_at,
         },
@@ -114,28 +85,14 @@ pub fn derive_account_readiness(account: &RegisteredAccount) -> ProviderReadines
     }
 }
 
-fn resolve_current_account<'account>(
-    accounts: &[&'account RegisteredAccount],
-) -> CurrentAccount<'account> {
-    if accounts.is_empty() {
-        return CurrentAccount::NoAccount;
-    }
-    accounts
-        .iter()
-        .find(|account| account.is_default)
-        .map_or(CurrentAccount::NoCurrent, |account| {
-            CurrentAccount::Resolved(account)
-        })
-}
-
-// A token or API-key account's one remedy is a fresh token pasted in; every other account signs in
-// through the provider.
-fn sign_in_expired_remedy(account: &RegisteredAccount) -> ProviderSignInExpiredRemedy {
+/// How `account` gets its credential back, its sign-in gone or its home missing alike: a token or
+/// API-key account by a fresh token pasted in, every other account through the provider's sign-in.
+pub fn credential_remedy(account: &RegisteredAccount) -> ProviderCredentialRemedy {
     let account_id = account.account_id.clone();
     if account.has_pasted_credential() {
-        ProviderSignInExpiredRemedy::PasteToken { account_id }
+        ProviderCredentialRemedy::PasteToken { account_id }
     } else {
-        ProviderSignInExpiredRemedy::SignIn { account_id }
+        ProviderCredentialRemedy::SignIn { account_id }
     }
 }
 

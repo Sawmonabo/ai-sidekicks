@@ -656,12 +656,13 @@ pub struct ProviderAccountListResponse {
 pub enum ProviderSignInOutcome {
     /// The provider's flow finished; the account's health is observed next.
     Succeeded,
-    /// The flow failed.
+    /// The flow did not finish: it failed, or a newer start on the account, or on what the machine
+    /// has only one of, ended it, which carries no failure reason.
     Failed,
     /// The provider's code or the attempt's own bound ran out before the person finished; the
     /// next act is a new sign-in.
     Expired,
-    /// The flow was canceled.
+    /// The flow was canceled, by the person or by the service's stop.
     Canceled,
 }
 
@@ -704,7 +705,8 @@ pub enum ProviderAccountNotification {
         account_id: ProviderAccountId,
         /// How it ended.
         outcome: ProviderSignInOutcome,
-        /// Text for the person, with no credential, provider error body or home path.
+        /// Text for the person, with no credential, provider error body or home path, on a failed
+        /// attempt; absent on any other end and on a failed one a newer start ended.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -769,12 +771,11 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProviderAccount>().checked(),
         Definition::read::<readiness::ProviderReadinessState>(),
         Definition::read::<readiness::ProviderRegisterRemedy>(),
-        Definition::read::<readiness::ProviderChooseCurrentRemedy>(),
         Definition::read::<readiness::ProviderSignInRemedy>(),
         Definition::read::<readiness::ProviderPasteTokenRemedy>(),
         Definition::read::<readiness::ProviderLookAgainRemedy>(),
         Definition::read::<readiness::ProviderRemedy>(),
-        Definition::read::<readiness::ProviderSignInExpiredRemedy>(),
+        Definition::read::<readiness::ProviderCredentialRemedy>(),
         Definition::read::<readiness::ProviderReadiness>(),
         Definition::read::<ProviderAccountUsageWindow>(),
         Definition::read::<ProviderAccountListRequest>(),

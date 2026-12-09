@@ -17,7 +17,7 @@ pub(crate) struct SharedCodexError(
 );
 
 /// What a caller that waited on a start reads of its `failure`: a refusal a client reads by its
-/// code, such as no current account or an API key that could not be read, keeps its code, the
+/// code, such as no account registered or an API key that could not be read, keeps its code, the
 /// shared failure kept as its cause; every other failure reads as the service not starting.
 pub(crate) fn start_failure(failure: Arc<CodexError>) -> CodexError {
     if let CodexError::Driver(DriverError::Refused(refusal)) = &*failure {

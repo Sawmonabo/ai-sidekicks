@@ -2,8 +2,8 @@
 //! and for a run's admission, with the guard that holds a session's first write to it, and the
 //! daemon's accounts reader, which resolves an account's folders before any process starts on it.
 //!
-//! - A row marked for removal is never current and never resolves, since a crash part way through
-//!   a removal can leave the mark on the current row.
+//! - A row marked for removal is never current and never resolves; the write that marks it makes
+//!   the provider's first account left current, so a provider with accounts always has one.
 //! - An account's folders resolve only for a registered account whose home is there; no sign-in
 //!   check runs, so a run on an account whose login has gone starts and meets the provider's own
 //!   refusal.
@@ -40,15 +40,12 @@ use crate::driver::{
     ProviderDescriptor, ProviderDescriptorLookup,
 };
 
-/// The statements the accounts reader prepares on a read connection: the current account,
-/// whether any is registered, and one registered account.
-pub const PROVIDER_ACCOUNTS_STATEMENT_CAPACITY: usize = 3;
+/// The statements the accounts reader prepares on a read connection: the current account and one
+/// registered account.
+pub const PROVIDER_ACCOUNTS_STATEMENT_CAPACITY: usize = 2;
 
 const SELECT_CURRENT_ACCOUNT_SQL: &str = "SELECT account_id FROM provider_accounts
   WHERE provider = @provider AND is_default = 1 AND removal_intent = 0";
-
-const SELECT_ANY_ACCOUNT_SQL: &str = "SELECT EXISTS (SELECT 1 FROM provider_accounts
-  WHERE provider = @provider AND removal_intent = 0)";
 
 // Holds only while the account the lead was resolved to is still its provider's current one.
 const CURRENT_ACCOUNT_GUARD_SQL: &str = "SELECT 1 FROM provider_accounts
@@ -85,8 +82,8 @@ impl ProviderAccounts {
     }
 }
 
-/// `provider`'s current account, or why it has none: no account but those marked for removal, or
-/// some and none current. Fails when the read fails or the stored id is not an account id.
+/// `provider`'s current account, or none registered, those marked for removal aside. Fails when
+/// the read fails or the stored id is not an account id.
 pub fn select_current_account(
     reader: &Connection,
     provider: &ProviderId,
@@ -97,19 +94,10 @@ pub fn select_current_account(
             text_column(row, 0, closed_word::<ProviderAccountId>)
         })
         .optional()?;
-    if let Some(provider_account_id) = current {
-        return Ok(CurrentProviderAccount::Current(provider_account_id));
-    }
-    let has_accounts = reader
-        .prepare_cached(SELECT_ANY_ACCOUNT_SQL)?
-        .query_row(named_params! { "@provider": provider.as_str() }, |row| {
-            row.get::<_, bool>(0)
-        })?;
-    Ok(if has_accounts {
-        CurrentProviderAccount::NoneCurrent
-    } else {
-        CurrentProviderAccount::NoneRegistered
-    })
+    Ok(current.map_or(
+        CurrentProviderAccount::NoneRegistered,
+        CurrentProviderAccount::Current,
+    ))
 }
 
 /// The statement that refuses a write once `provider_account_id` is no longer `provider`'s
@@ -165,9 +153,9 @@ impl ProviderAccountReader for ProviderAccounts {
                         .ok_or(AccountFoldersError::NotFound)?;
                     let stored_health = account.health.map(|health| health.state);
                     match classify_credential_home(&account.credential_home, stored_health) {
-                        Ok(CredentialHomeCondition::Absent) => {
-                            Err(AccountFoldersError::CredentialHomeUnavailable)
-                        }
+                        Ok(
+                            CredentialHomeCondition::Absent | CredentialHomeCondition::NotAFolder,
+                        ) => Err(AccountFoldersError::CredentialHomeUnavailable),
                         Ok(CredentialHomeCondition::Husked | CredentialHomeCondition::SignedIn) => {
                             Ok(credential_home_folders(
                                 find_descriptor(account.provider.as_str()),
@@ -289,7 +277,7 @@ mod tests {
     use crate::driver::schema::schema_parts;
     use crate::driver::stand_in_providers::stand_in_descriptor_of;
     use crate::driver::test_registry::{first_provider, second_provider};
-    use crate::driver::{AccountFoldersError, CurrentProviderAccount, ProviderAccountReader};
+    use crate::driver::{AccountFoldersError, ProviderAccountReader};
 
     fn accounts_over(
         database: &TestDatabase,
@@ -308,11 +296,11 @@ mod tests {
         (keychain_folder, accounts)
     }
 
-    // A default marked for removal is current neither for a session's create nor for a run's
-    // admission, and its folders do not resolve. Killed by the `removal_intent` filter dropped
-    // from the current read or from the account read.
+    // Once a default is marked for removal, a session's create and a run's admission read the same
+    // current account, and the marked account's folders do not resolve. Killed by the two reads
+    // parting, and by the `removal_intent` filter dropped from the folders' read.
     #[tokio::test]
-    async fn a_default_marked_for_removal_is_not_current_for_create_and_admission_alike() {
+    async fn create_and_admission_read_one_current_account_and_a_marked_one_has_no_folders() {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
         let (registry, _writer) = open_test_registry(
@@ -324,13 +312,12 @@ mod tests {
         let marked = register(&registry, first_provider()).await;
         register(&registry, first_provider()).await;
         assert!(marked.is_default, "the first account is current");
-        let connection = Connection::open(database.path()).expect("the test opens the database");
-        connection
-            .execute(
-                "UPDATE provider_accounts SET removal_intent = 1 WHERE account_id = ?1",
-                [marked.account_id.as_str()],
-            )
+        create_workflow_steps_table(&database);
+        registry
+            .mark_removal_intent(&marked.account_id)
+            .await
             .expect("the current account is marked for removal");
+        let connection = Connection::open(database.path()).expect("the test opens the database");
         let (_keychain_folder, accounts) = accounts_over(&database, &registry);
 
         let for_create = select_current_account(&connection, &first_provider())
@@ -339,8 +326,7 @@ mod tests {
             .current_account(first_provider())
             .await
             .expect("the current account is read");
-        assert_eq!(for_create, CurrentProviderAccount::NoneCurrent);
-        assert_eq!(for_admission, CurrentProviderAccount::NoneCurrent);
+        assert_eq!(for_admission, for_create);
         assert!(matches!(
             accounts
                 .resolve_account_folders(marked.account_id.clone())

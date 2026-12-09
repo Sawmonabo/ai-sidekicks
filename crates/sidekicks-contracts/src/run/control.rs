@@ -573,7 +573,6 @@ methods! {
                 ProviderUnavailable,
                 ProviderTimeout,
                 ProviderAccountNotRegistered,
-                ProviderAccountCurrentNotSet,
                 AgentQueueItemPersistenceUnavailable,
                 AgentQueueItemNotFound,
                 AgentQueueItemChangeRefused,

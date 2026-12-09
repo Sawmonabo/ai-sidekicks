@@ -676,7 +676,6 @@ methods! {
                 ProviderCapabilityUnsupported,
                 AgentProviderAxisInvalid,
                 ProviderAccountNotRegistered,
-                ProviderAccountCurrentNotSet,
                 AgentQueueItemPersistenceUnavailable,
                 AgentQueueItemRunChanged,
             ],

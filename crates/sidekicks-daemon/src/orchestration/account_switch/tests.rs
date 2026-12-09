@@ -34,6 +34,7 @@ use sidekicks_provider::account::registry::{
 };
 use sidekicks_provider::account::resolver::ProviderAccounts;
 use sidekicks_provider::account::sign_in::AccountsInFlight;
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::account::{
     FirstRequestAfterMove, ProviderSwitchLegs, SessionAccountMove, SessionToMove,
@@ -58,9 +59,11 @@ use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 
-use super::{AccountSwitch, AccountSwitchDeps, SessionAccountMoveRecord, SessionLevelMoves};
+use super::move_record::SessionAccountMoveRecord;
+use super::{AccountSwitch, AccountSwitchDeps, SessionLevelMoves};
 use crate::daemon::schema::schema_parts;
 
+mod in_flight;
 mod landing;
 mod replaced;
 
@@ -114,13 +117,14 @@ enum ScriptedMove {
     Refused,
 }
 
-// Switch legs recording each call, and whether its target was in flight while it ran, and
-// answering each session as scripted once a gate the test set, if any, opens; a session not
-// scripted lands with its first request run.
+// Switch legs recording each call, whether its target was in flight while it ran, and each home
+// kept for a removal, and answering each session as scripted once a gate the test set, if any,
+// opens; a session not scripted lands with its first request run.
 #[derive(Default)]
 struct RecordedSwitchLegs {
     script: Mutex<HashMap<SessionId, ScriptedMove>>,
     calls: Mutex<Vec<(ProviderAccountId, ProviderAccountId, Vec<SessionToMove>)>>,
+    kept_homes: Mutex<Vec<(ProviderAccountFolders, Vec<SessionToMove>)>>,
     accounts_in_flight: Arc<AccountsInFlight>,
     is_target_in_flight: Mutex<Vec<bool>>,
     gate: Mutex<Option<oneshot::Receiver<()>>>,
@@ -172,6 +176,15 @@ impl ProviderSwitchLegs for RecordedSwitchLegs {
         }
         .boxed()
     }
+
+    fn keep_conversation_homes(
+        &self,
+        folders: ProviderAccountFolders,
+        sessions: Vec<SessionToMove>,
+    ) -> BoxFuture<'_, Vec<(SessionId, DriverError)>> {
+        lock(&self.kept_homes).push((folders, sessions));
+        futures::future::ready(Vec::new()).boxed()
+    }
 }
 
 // The level control's move, recorded.
@@ -211,20 +224,27 @@ enum DeadTarget {
 }
 
 // A target that cannot be realized is refused before the mark moves or any session is sent a
-// move, each with its own code. Killed by a refusal checked after the mark moved (the current
-// account reads the target) or after the moves (the legs record a call), and by the dead-login
-// check dropped.
+// move, each with its own code, a registered target's home gone or sign-in gone naming that
+// account's own remedy. Killed by a refusal checked after the mark moved (the current account
+// reads the target) or after the moves (the legs record a call), by the dead-login check dropped,
+// and by either refusal sent with no remedy.
 #[rstest]
-#[case::unregistered(DeadTarget::Unregistered, RefusalCode::ProviderAccountNotFound)]
+#[case::unregistered(DeadTarget::Unregistered, RefusalCode::ProviderAccountNotFound, false)]
 #[case::home_gone(
     DeadTarget::HomeGone,
-    RefusalCode::ProviderAccountCredentialHomeUnavailable
+    RefusalCode::ProviderAccountCredentialHomeUnavailable,
+    true
 )]
-#[case::sign_in_gone(DeadTarget::SignInGone, RefusalCode::ProviderAccountNotAuthenticated)]
+#[case::sign_in_gone(
+    DeadTarget::SignInGone,
+    RefusalCode::ProviderAccountNotAuthenticated,
+    true
+)]
 #[tokio::test]
 async fn a_dead_switch_target_is_refused_before_anything_moves(
     #[case] target: DeadTarget,
     #[case] code: RefusalCode,
+    #[case] has_remedy: bool,
 ) {
     let fixture = fixture().await;
     let current = fixture
@@ -263,12 +283,15 @@ async fn a_dead_switch_target_is_refused_before_anything_moves(
         }
     };
 
-    let refused = fixture.switch.make_current(target, actor()).await;
+    let refused = fixture.switch.make_current(target.clone(), actor()).await;
 
-    let Err(error) = refused else {
-        panic!("the dead target was made current");
+    let Err(HandlerError::Refused(refusal)) = refused else {
+        panic!("the dead target was made current or failed otherwise");
     };
-    assert_eq!(refusal_code(error), code);
+    assert_eq!(refusal.code, code);
+    let remedy =
+        has_remedy.then(|| json!({ "remedy": { "kind": "signIn", "accountId": target.as_str() } }));
+    assert_eq!(refusal.detail.map(|detail| Value::Object(*detail)), remedy);
     assert_eq!(fixture.current().await, [current]);
     assert!(
         lock(&fixture.legs.calls).is_empty(),
@@ -484,13 +507,31 @@ async fn a_switch_to_the_current_account_moves_a_session_left_on_another() {
     assert_eq!(events[0].1["landedProviderAccountId"], current.as_str());
 }
 
-// A session the last stop left on an account that is no longer its provider's current one moves
-// onto the current one at the start, settled in place, though its first request on that account
-// has not come and a session beside it has a lead that does not read. Killed by the start's move
-// dropped, by its leg called on the current account as the one left, by the start waiting on the
-// first request (it never ends), and by one unreadable session failing the start.
+// How a session's account came to be off the mark: the mark moved while the daemon was down, the
+// start then moving the session; the account was removed while current, the mark made current on
+// the next one; or the account, already off the mark, was removed.
+#[derive(Clone, Copy)]
+enum MarkLeft {
+    WhileDown,
+    ByRemoval,
+    BeforeRemoval,
+}
+
+// A session following the current account whose conversation stands on another account moves onto
+// the current one, settled in place, though a session beside it has a lead that does not read: at
+// the start, which waits on no first request, and after its account's removal, whether or not the
+// removal moved the mark, its driver having recorded the removed account's home in its binding
+// before the removal and once more after its marking write, from that write's own answer. Killed by
+// any of the moves dropped, by its leg called on the current account as the one left, by the start
+// waiting on the first request (it never ends), by one unreadable session failing the move, and by
+// the home not kept, kept only once, kept with other folders after the write, or kept for the
+// start.
+#[rstest]
+#[case::at_the_start(MarkLeft::WhileDown)]
+#[case::once_a_removal_makes_another_current(MarkLeft::ByRemoval)]
+#[case::once_an_account_off_the_mark_is_removed(MarkLeft::BeforeRemoval)]
 #[tokio::test]
-async fn a_session_a_stop_left_on_the_old_account_moves_at_the_start() {
+async fn a_session_left_off_the_current_account_moves_onto_it(#[case] mark_left: MarkLeft) {
     let fixture = fixture().await;
     let old = fixture
         .register(ProviderAccountHealthState::Authenticated)
@@ -518,106 +559,88 @@ async fn a_session_a_stop_left_on_the_old_account_moves_at_the_start() {
     fixture
         .session_led_by(unreadable, &old, PermissionLevel::Ask, true)
         .await;
-    lock(&fixture.legs.script).insert(left_behind, ScriptedMove::FirstRequestNeverComes);
-    fixture
-        .accounts
-        .make_current(current.clone())
-        .await
-        .expect("the mark moves while the daemon is down");
-
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        fixture.switch.follow_current_accounts(&actor()),
-    )
-    .await
-    .expect("the start does not wait on the first request")
-    .expect("the start's move settles");
+    let kept_home = match mark_left {
+        MarkLeft::WhileDown => {
+            lock(&fixture.legs.script).insert(left_behind, ScriptedMove::FirstRequestNeverComes);
+            fixture
+                .accounts
+                .make_current(current.clone())
+                .await
+                .expect("the mark moves while the daemon is down");
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                fixture.switch.follow_current_accounts(&actor()),
+            )
+            .await
+            .expect("the start does not wait on the first request")
+            .expect("the start's move settles");
+            None
+        }
+        MarkLeft::ByRemoval | MarkLeft::BeforeRemoval => {
+            if matches!(mark_left, MarkLeft::BeforeRemoval) {
+                fixture
+                    .accounts
+                    .make_current(current.clone())
+                    .await
+                    .expect("the mark moves, its session left behind");
+            }
+            let folders = fixture
+                .switch
+                .deps
+                .account_reader
+                .resolve_account_folders(old.clone())
+                .await
+                .expect("the account to remove resolves");
+            fixture.switch.keep_homes_before_removal(&old).await;
+            let marked = fixture
+                .accounts
+                .mark_removal_intent(&old)
+                .await
+                .expect("the removal is marked");
+            fixture
+                .accounts
+                .delete_marked_account(&old)
+                .await
+                .expect("the removed account's row goes");
+            let made_current = matches!(mark_left, MarkLeft::ByRemoval).then(|| current.clone());
+            assert_eq!(marked.new_current, made_current);
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                fixture.switch.follow_removal(old.clone(), &marked, actor()),
+            )
+            .await
+            .expect("the moves land and the first request settles")
+            .expect("the move's task ends");
+            Some(folders)
+        }
+    };
 
     let calls = lock(&fixture.legs.calls).clone();
     assert_eq!(calls.len(), 1);
     assert_eq!((&calls[0].0, &calls[0].1), (&old, &current));
     assert_eq!(calls[0].2[0].session_id, left_behind);
+    let kept_homes: Vec<_> = lock(&fixture.legs.kept_homes)
+        .iter()
+        .map(|(folders, sessions)| {
+            let sessions: Vec<_> = sessions.iter().map(|session| session.session_id).collect();
+            (folders.clone(), sessions)
+        })
+        .collect();
+    // Before the removal and once more after its marking write.
+    let expected_homes: Vec<_> = kept_home
+        .into_iter()
+        .flat_map(|folders| {
+            [
+                (folders.clone(), vec![left_behind]),
+                (folders, vec![left_behind]),
+            ]
+        })
+        .collect();
+    assert_eq!(kept_homes, expected_homes);
     let events = fixture.appended(left_behind);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0, "agent.providerBinding.changed");
     assert_eq!(events[0].1["landedProviderAccountId"], current.as_str());
-}
-
-// A switch holds its account in flight from its refusals until every move has landed, so no
-// sign-in or reset starts in the home meanwhile, and lets it go with the provider's lock, before
-// any moved lead's first request comes: a second switch onto the account, waiting on that lock
-// while the first lands, is made, and a sign-in that took the account first refuses a switch.
-// Killed by the account only checked, not put in flight (the move finds it free), by it kept until
-// the first requests settle (the second switch is refused, the first request never coming), and by
-// it let go after the lock, as a race between worker threads that a run may not catch.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_switch_holds_its_account_in_flight_until_every_move_has_landed() {
-    let fixture = fixture().await;
-    let old = fixture
-        .register(ProviderAccountHealthState::Authenticated)
-        .await;
-    let to = fixture
-        .register(ProviderAccountHealthState::Authenticated)
-        .await;
-    let session = fixture
-        .session(
-            STAND_IN_PROVIDERS[0].id,
-            &old,
-            None,
-            PermissionLevel::Ask,
-            true,
-        )
-        .await;
-    lock(&fixture.legs.script).insert(session, ScriptedMove::FirstRequestNeverComes);
-    let (open_gate, gate) = oneshot::channel();
-    *lock(&fixture.legs.gate) = Some(gate);
-
-    fixture
-        .switch
-        .make_current(to.clone(), actor())
-        .await
-        .expect("the switch is made");
-    let holder_handles = fixture.switch.locks.queue_handle_count(first_provider());
-    let second_switch = Arc::clone(&fixture.switch);
-    let second_to = to.clone();
-    let second = tokio::spawn(async move { second_switch.make_current(second_to, actor()).await });
-    fixture
-        .switch
-        .locks
-        .wait_for_queue_past(first_provider(), holder_handles)
-        .await;
-    open_gate.send(()).expect("the first switch's move waits");
-    let second = second.await.expect("the second switch's caller ends");
-    // Held once both switches have let it go, each letting the account go first.
-    drop(fixture.switch.locks.acquire(first_provider()).await);
-    let is_to_in_flight = fixture.accounts_in_flight.is_in_flight(&to);
-    let _in_flight_guard = fixture
-        .accounts_in_flight
-        .begin(old.clone())
-        .expect("no act holds the account left");
-    let refused = fixture.switch.make_current(old, actor()).await;
-
-    assert!(second.is_ok(), "a second switch onto the account is made");
-    // Each move found its target in flight, the second switch's too where it moved the session.
-    let target_in_flight = lock(&fixture.legs.is_target_in_flight).clone();
-    assert!(target_in_flight.first() == Some(&true) && !target_in_flight.contains(&false));
-    assert!(!is_to_in_flight);
-    let Err(error) = refused else {
-        panic!("an account signing in was made current");
-    };
-    assert_eq!(
-        refusal_code(error),
-        RefusalCode::ProviderAccountSignInInFlight
-    );
-}
-
-fn refusal_code(error: HandlerError) -> RefusalCode {
-    match error {
-        HandlerError::Refused(refusal) => refusal.code,
-        other @ (HandlerError::Internal(_) | HandlerError::Canceled) => {
-            panic!("the switch failed otherwise: {other}")
-        }
-    }
 }
 
 // Over a driver whose level list for any account and model leaves out `reviewed`.

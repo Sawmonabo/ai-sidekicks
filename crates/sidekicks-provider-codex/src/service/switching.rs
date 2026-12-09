@@ -191,9 +191,9 @@ impl CodexSwitchingAccount {
     /// that carried none moves every session attached to it onto that account, as a switch does.
     /// An API-key account's key is handed once the service is signed out of any other kind of
     /// sign-in; a key refused after that sign-out leaves it carrying none. Signed in, the service
-    /// is the one a held switch lands on. Fails with the refusal of an account with no current
-    /// one, no `ChatGPT` sign-in in its home or no key sealed, as its home or key cannot be read,
-    /// and with Codex's refusal of the sign-out or the login.
+    /// is the one a held switch lands on. Fails with the refusal of a provider with no account
+    /// registered, no `ChatGPT` sign-in in its home or no key sealed, as its home or key cannot be
+    /// read, and with Codex's refusal of the sign-out or the login.
     pub(crate) async fn hand_at_start(
         &self,
         service: &Arc<CodexService>,

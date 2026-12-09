@@ -22,7 +22,7 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement, te
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 
-use super::ProviderAccountRemovalError;
+use super::{MarkedRemoval, ProviderAccountRemovalError};
 use crate::account::credential_home::marks::{mark_minted, read_minted_homes, read_removed_homes};
 use crate::account::credential_home::reset_credential_home;
 use crate::account::credential_home::test_legs::RecordedSignOuts;
@@ -145,7 +145,7 @@ impl Fixture {
         &self,
         live_sessions: Vec<SessionId>,
         drivers: &ProviderRegistry,
-    ) -> Result<(), ProviderAccountRemovalError> {
+    ) -> Result<MarkedRemoval, ProviderAccountRemovalError> {
         self.registry
             .remove_account(
                 self.account_id(),
@@ -384,5 +384,105 @@ async fn a_removal_waits_for_the_account_s_home() {
     assert!(
         marked_while_held.is_empty(),
         "the account was marked while its home was held"
+    );
+}
+
+/// Marking the current account for removal makes the provider's oldest account left by its
+/// stored time current, in that one write, whatever order the accounts were added in; marking an
+/// account that is not current leaves the mark where it is; marking the last account leaves no
+/// account marked, the marked rows included. Fails when the mark stays on the marked row, when it
+/// passes to the account added first rather than the oldest, when a removal that held no mark
+/// moves it, and when the last removal leaves a mark behind.
+#[tokio::test]
+async fn a_removed_current_account_makes_the_oldest_account_left_current() {
+    // The registered accounts holding the current mark.
+    async fn current(registry: &ProviderAccountRegistry) -> Vec<ProviderAccountId> {
+        registry
+            .list(Some(first_provider()))
+            .await
+            .expect("the accounts read")
+            .into_iter()
+            .filter(|account| account.is_default)
+            .map(|account| account.account_id)
+            .collect()
+    }
+    // The stored rows holding the current mark, those marked for removal included.
+    fn marks_stored(database: &TestDatabase) -> i64 {
+        rusqlite::Connection::open(database.path())
+            .expect("the database opens")
+            .query_row(
+                "SELECT count(*) FROM provider_accounts WHERE is_default = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("the marks are counted")
+    }
+    let fixture = Fixture::new().await;
+    let added_second = register(&fixture.registry, first_provider()).await;
+    let added_third = register(&fixture.registry, first_provider()).await;
+    for (account, created_at) in [
+        (fixture.account_id(), "2026-11-01T12:00:00.000Z"),
+        (&added_second.account_id, "2026-11-03T12:00:00.000Z"),
+        (&added_third.account_id, "2026-11-02T12:00:00.000Z"),
+    ] {
+        fixture
+            .writer
+            .write(vec![WriteStatement {
+                sql: Cow::Borrowed(
+                    "UPDATE provider_accounts SET created_at = @created_at
+                      WHERE account_id = @account_id",
+                ),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@account_id", account.as_str()),
+                    text_binding("@created_at", created_at),
+                ]),
+                expected_row_count: Some(1),
+            }])
+            .await
+            .expect("the account's time is set");
+    }
+    assert_eq!(
+        current(&fixture.registry).await,
+        [fixture.account_id().clone()]
+    );
+
+    let marked = fixture
+        .registry
+        .mark_removal_intent(fixture.account_id())
+        .await
+        .expect("the current account is marked");
+    assert_eq!(marked.new_current, Some(added_third.account_id.clone()));
+    assert_eq!(marked.provider, first_provider());
+    assert_eq!(
+        current(&fixture.registry).await,
+        std::slice::from_ref(&added_third.account_id)
+    );
+    assert_eq!(
+        marks_stored(&fixture.database),
+        1,
+        "the marked row keeps no mark"
+    );
+
+    let unmoved = fixture
+        .registry
+        .mark_removal_intent(&added_second.account_id)
+        .await
+        .expect("an account not current is marked");
+    assert_eq!(unmoved.new_current, None);
+    assert_eq!(
+        current(&fixture.registry).await,
+        std::slice::from_ref(&added_third.account_id)
+    );
+
+    let last = fixture
+        .registry
+        .mark_removal_intent(&added_third.account_id)
+        .await
+        .expect("the last account is marked");
+    assert_eq!(last.new_current, None);
+    assert_eq!(
+        marks_stored(&fixture.database),
+        0,
+        "no account is left to hold the mark"
     );
 }

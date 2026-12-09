@@ -249,7 +249,7 @@ pub struct ListModelsParams {
     pub session_id: Option<SessionId>,
     /// The session's own bound account for its own provider; `None` for any other and for a list
     /// no session asks for, each read on the provider's current account, its default one, refused
-    /// as no account is registered or none is current.
+    /// as no account is registered.
     pub provider_account_id: Option<ProviderAccountId>,
 }
 

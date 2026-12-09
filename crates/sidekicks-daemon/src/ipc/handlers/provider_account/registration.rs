@@ -1,6 +1,13 @@
 //! `provider.account.register`, `provider.account.update` and `provider.account.delete`: an
 //! account added, its token re-supplied, its settings changed, and its removal.
 //!
+//! - A removal that takes the provider's current account away publishes the account it made
+//!   current beside the removal, and alone where a later step of the removal fails. Every removal
+//!   that marked its account then has the switch follow the provider's current account, which
+//!   moves the sessions following it onto it, after the home of the conversations on the removed
+//!   account is recorded before the removal.
+//! - A pasted token or key registered or re-supplied on the current account, which leaves it able
+//!   to run, has the switch follow it too, unless the account was made current here.
 //! - A new account's id and home are minted here, and none once the sign-in broker has stopped,
 //!   as before an erase; a registration that does not end in a row has the home it minted signed
 //!   out, where its provider ran there, and removed.
@@ -37,6 +44,8 @@ use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_platforms::WakeHelperStatus;
+use sidekicks_provider::account::credential_home::restore_missing_credential_home;
+use sidekicks_provider::account::registry::removal::{MarkedRemoval, ProviderAccountRemovalError};
 use sidekicks_provider::account::registry::{
     AccountAdmission, AccountSettingsChange, MintedAccount, RegisteredAccount,
 };
@@ -45,7 +54,6 @@ use sidekicks_provider::account::sign_in::ProviderSignInError;
 use sidekicks_provider::account::token_custody::{TokenAccountRegistration, TokenCustodyError};
 use sidekicks_provider::account::wake_helper::{MachineWakeHelper, wake_helper_not_installed};
 use sidekicks_provider::driver::contract::account::ProviderAccountLegs;
-use sidekicks_provider::driver::contract::error::DriverError;
 
 use super::ProviderAccountMethodSources;
 
@@ -103,8 +111,15 @@ pub(super) fn register_provider_account_registration(
         move |request: ProviderAccountDeleteRequest, context: HandlerContext| {
             let sources = Arc::clone(&deleting);
             async move {
-                let device = context.calling_device(ProviderAccountDelete::DESCRIPTOR.method)?;
+                let method = ProviderAccountDelete::DESCRIPTOR.method;
+                let device = context.calling_device(method)?;
+                // While the account still resolves, so the sessions it leaves find their
+                // conversations in its home once they move.
                 sources
+                    .account_switch
+                    .keep_homes_before_removal(&request.account_id)
+                    .await;
+                let removal = sources
                     .accounts
                     .remove_account(
                         &request.account_id,
@@ -113,13 +128,19 @@ pub(super) fn register_provider_account_registration(
                         &sources.providers,
                         &sources.home_lock,
                     )
-                    .await?;
+                    .await;
+                let marked = match removal {
+                    Ok(marked) => marked,
+                    // The removal's first write, which moved any mark, stands.
+                    Err(ProviderAccountRemovalError::Unfinished { marked, cause }) => {
+                        follow_marked_removal(&sources, method, &device, &request, marked).await;
+                        return Err((*cause).into());
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 sources.observer.forget(&request.account_id);
-                sources.publish_removal(
-                    ProviderAccountDelete::DESCRIPTOR.method,
-                    &device,
-                    &request.account_id,
-                );
+                sources.publish_removal(method, &device, &request.account_id);
+                follow_marked_removal(&sources, method, &device, &request, marked).await;
                 Ok(ProviderAccountDeleteResponse {
                     account_id: request.account_id,
                     removed: True::default(),
@@ -130,15 +151,45 @@ pub(super) fn register_provider_account_registration(
     )
 }
 
+// Has the switch follow the current account of `marked`'s provider for `device` on a task of its
+// own, which the removal's answer never waits for, recording the removed account's home once more
+// first, then publishes the account the removal made current, where it made one, so every window
+// draws the mark where it moved; a failed read is logged, since the removal is answered as it went.
+async fn follow_marked_removal(
+    sources: &ProviderAccountMethodSources,
+    method: &'static str,
+    device: &DeviceId,
+    request: &ProviderAccountDeleteRequest,
+    marked: MarkedRemoval,
+) {
+    // The moves land whole on their own task.
+    drop(sources.account_switch.follow_removal(
+        request.account_id.clone(),
+        &marked,
+        device.clone(),
+    ));
+    let Some(new_current) = marked.new_current else {
+        return;
+    };
+    match sources.accounts.read(new_current).await {
+        Ok(account) => sources.publish_change(method, device, &account),
+        Err(error) => tracing::warn!(
+            error = &error as &(dyn Error + 'static),
+            "the account a removal made current was not read, so it is not published"
+        ),
+    }
+}
+
 // Registers, or re-supplies, the account `request` names, made current for `device` through the
-// switch where it asks, and has the observer watch a new one; answers the account and the one whose
+// switch where it asks, and has the observer watch a new one; a pasted token or key on the current
+// account not made current here has the switch follow it. Answers the account and the one whose
 // mark the switch moved off.
 async fn register_account(
     sources: &ProviderAccountMethodSources,
     request: ProviderAccountRegisterRequest,
     device: &DeviceId,
 ) -> Result<(RegisteredAccount, Option<RegisteredAccount>), HandlerError> {
-    let (account, make_default, is_new) = match request {
+    let (account, make_default, is_new, is_pasted) = match request {
         ProviderAccountRegisterRequest::SignIn(registration) => {
             let minted = mint(sources, &registration.provider)?;
             let admission = AccountAdmission {
@@ -149,7 +200,7 @@ async fn register_account(
             };
             let admitted = sources.accounts.admit(&minted, &admission).await;
             let account = keep_or_abandon(sources, minted, admitted, None).await?;
-            (account, registration.make_default, true)
+            (account, registration.make_default, true, false)
         }
         ProviderAccountRegisterRequest::Token(registration) => {
             let minted = mint(sources, &registration.provider)?;
@@ -170,7 +221,7 @@ async fn register_account(
                 .await;
             let legs = token_registration_legs(&admitted, &sources.account_legs);
             let account = keep_or_abandon(sources, minted, admitted, legs).await?;
-            (account, registration.make_default, true)
+            (account, registration.make_default, true, true)
         }
         ProviderAccountRegisterRequest::Resupply(resupply) => {
             let make_default = resupply.make_default;
@@ -178,6 +229,7 @@ async fn register_account(
                 resupply_token(sources, resupply).await?,
                 make_default,
                 false,
+                true,
             )
         }
     };
@@ -191,6 +243,15 @@ async fn register_account(
         );
     }
     if make_default != Some(true) {
+        // The custody took the token, so the current account can run and the sessions following
+        // it move onto it; the moves land on their own task.
+        if is_pasted && account.is_default {
+            drop(
+                sources
+                    .account_switch
+                    .follow_current_account(account.provider.clone(), device.clone()),
+            );
+        }
         return Ok((account, None));
     }
     let made = sources
@@ -253,8 +314,9 @@ async fn keep_or_abandon<Failure: Into<HandlerError>>(
     Err(failure.into())
 }
 
-// Replaces the sealed token of the account `resupply` names, then writes any new name and billing;
-// a rename refused, or to a name another account holds, leaves the token as it was.
+// Replaces the sealed token of the account `resupply` names, in its home made again where a token
+// account's went missing, then writes any new name and billing; a rename refused, or to a name
+// another account holds, leaves the token as it was.
 async fn resupply_token(
     sources: &ProviderAccountMethodSources,
     resupply: TokenResupply,
@@ -284,11 +346,16 @@ async fn resupply_token(
             )
             .await?;
     }
-    let folders = sources
-        .account_reader
-        .resolve_account_folders(account.account_id.clone())
-        .await
-        .map_err(DriverError::from)?;
+    // A token account's home gone missing is made again, so a fresh token is its way back as the
+    // readiness says; any other account is left as it is for the custody to refuse.
+    let folders = if account.has_pasted_credential() {
+        restore_missing_credential_home(&sources.accounts, &sources.home_lock, &account).await?
+    } else {
+        credential_home_folders(
+            sources.accounts.provider_descriptor(&account.provider),
+            &account.credential_home,
+        )
+    };
     let token: SecretString = resupply.non_interactive_token.into_secret();
     let account = sources
         .token_custody

@@ -667,8 +667,8 @@ impl QueueAdmission {
     /// and the provider's driver: the account the session is bound to, else the provider's current
     /// account, resolved before any driver call. Refuses `provider.notFound` for a provider no
     /// driver answers, once the session's `providerMissing` notice is posted, and
-    /// `provider.account.notRegistered` or `provider.account.current.notSet` for a provider with no
-    /// account to run on; fails as the reads and the notice's post do.
+    /// `provider.account.notRegistered` for a provider with no account to run on; fails as the
+    /// reads and the notice's post do.
     pub(crate) async fn admit_session_account(
         &self,
         session_id: SessionId,

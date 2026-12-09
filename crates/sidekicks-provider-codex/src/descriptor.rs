@@ -132,10 +132,9 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     launch_environment_names: &["CODEX_APP_SERVER_BIN", "CODEX_DAEMON_SHUTDOWN_SOCKET"],
     // The account's own `CODEX_HOME`.
     credential_home_environment_names: &["CODEX_HOME"],
-    withheld_environment_names: &[
-        // Sends the service's sign-in to another issuer than the one its login names.
-        "CODEX_APP_SERVER_LOGIN_ISSUER",
-    ],
+    // Its sign-in variables are withheld from Codex's own processes alone, on the homes the daemon
+    // owns, so the commands it runs see what they would under Codex run directly.
+    withheld_environment_names: &[],
     // Codex reads no variable a host app sets about its own session; the session and thread ids
     // it sets are on the commands it runs, over any inherited.
     host_session_environment_names: &[],

@@ -10,6 +10,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::database::writer::WriteError;
+use tokio::task::JoinError;
 
 /// Why a provider account registry act failed; nothing it would have written was kept.
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +47,10 @@ pub enum ProviderAccountRegistryError {
     /// The write was not kept.
     #[error("the provider account write was not kept")]
     Write(#[source] WriteError),
+    /// The task an act on the accounts ran in ended before it answered, by a panic or the
+    /// runtime's stop.
+    #[error("the provider account's task ended before it answered")]
+    TaskEnded(#[source] JoinError),
 }
 
 impl From<ProviderAccountRegistryError> for HandlerError {
@@ -83,7 +88,8 @@ impl From<ProviderAccountRegistryError> for HandlerError {
             | ProviderAccountRegistryError::RemovedMark(_)
             | ProviderAccountRegistryError::Read(_)
             | ProviderAccountRegistryError::Query(_)
-            | ProviderAccountRegistryError::Write(_)) => Self::Internal(Box::new(error)),
+            | ProviderAccountRegistryError::Write(_)
+            | ProviderAccountRegistryError::TaskEnded(_)) => Self::Internal(Box::new(error)),
         }
     }
 }

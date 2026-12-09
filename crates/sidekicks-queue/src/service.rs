@@ -344,10 +344,9 @@ impl RunQueue {
     /// as saved; a send again under the same key answers what the first send saved.
     /// `replaces_queue_item_id` edits a waiting message, or sends an item not delivered again, a
     /// review as the same review. Refuses a session the daemon does not hold, one whose provider
-    /// has no account to run on (`provider.account.notRegistered`,
-    /// `provider.account.current.notSet`), one closed (`session.alreadyClosed`) or being purged
-    /// (`session.changeRefused`), one whose working folder is lost
-    /// (`session.workingFolder.missing`, `session.workingFolder.identityMismatch`,
+    /// has no account to run on (`provider.account.notRegistered`), one closed
+    /// (`session.alreadyClosed`) or being purged (`session.changeRefused`), one whose working
+    /// folder is lost (`session.workingFolder.missing`, `session.workingFolder.identityMismatch`,
     /// `session.worktree.branchGone`), an edit of a message the agent has taken or its provider did
     /// not give back, an edit of a waiting review, a retry of a message in other words, a review's
     /// retry carrying files, skills, an answered question or a speed, a skill pick the provider
@@ -432,10 +431,9 @@ impl RunQueue {
     /// the interrupted one, else at once, waking a session with no live process as a message does;
     /// its report lands as the agent's reply. A start again under the same key answers the review
     /// the first queued. Refuses a session the daemon does not hold or whose provider has no driver
-    /// or no account to run on (`provider.account.notRegistered`,
-    /// `provider.account.current.notSet`), one closed (`session.alreadyClosed`) or being purged
-    /// (`session.changeRefused`), a review the store cannot keep and one whose lead run kept moving
-    /// under it, writing nothing.
+    /// or no account to run on (`provider.account.notRegistered`), one closed
+    /// (`session.alreadyClosed`) or being purged (`session.changeRefused`), a review the store
+    /// cannot keep and one whose lead run kept moving under it, writing nothing.
     pub async fn queue_review(
         &self,
         request: SessionCodeReviewStartRequest,

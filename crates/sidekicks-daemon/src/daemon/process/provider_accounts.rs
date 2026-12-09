@@ -71,9 +71,8 @@ use crate::daemon::process::start::error::DaemonStartError;
 use crate::daemon::process::stop::{DaemonStopFailure, end_start_tasks};
 use crate::ipc::handlers::provider_account::ProviderAccountMethodSources;
 use crate::ipc::handlers::provider_account::notifications::ProviderAccountNotifications;
-use crate::orchestration::account_switch::{
-    AccountSwitch, AccountSwitchDeps, SessionAccountMoveRecord,
-};
+use crate::orchestration::account_switch::move_record::SessionAccountMoveRecord;
+use crate::orchestration::account_switch::{AccountSwitch, AccountSwitchDeps};
 
 // What the background sweep of new accounts' homes does, as a stop that ends it names it.
 const MINTED_HOME_SWEEP_TASK: &str = "sweep of the homes a stop left minted for new accounts";
@@ -174,6 +173,8 @@ pub(crate) struct ProviderAccountObservation {
     publisher: Arc<ProviderAccountNotifications>,
     // The start's sweep of the homes a stop left minted for new accounts, until the stop ends it.
     minted_home_sweep: Option<JoinHandle<()>>,
+    // The switch's follow of each current account the notices show able to run, once started.
+    signed_in_follow: Option<JoinHandle<()>>,
 }
 
 /// Builds the account plane over `start` and sweeps the provider tokens a stop left, then what
@@ -307,7 +308,6 @@ pub(crate) async fn build_provider_account_plane(
             accounts_in_flight,
             token_custody,
             observer: Arc::clone(&observer),
-            account_reader: Arc::clone(&reader),
             account_legs,
             memory_import_legs,
             home_lock: Arc::clone(&home_lock),
@@ -331,6 +331,7 @@ pub(crate) async fn build_provider_account_plane(
             reads,
             publisher,
             minted_home_sweep: Some(minted_home_sweep),
+            signed_in_follow: None,
         },
     }
 }
@@ -384,12 +385,13 @@ pub(super) fn collect_provider_account_legs(providers: &ProviderRegistry) -> Pro
 
 impl ProviderAccountObservation {
     /// Moves each session a stop left on another account than its provider's current one onto
-    /// it, schedules every registered account's reads and window starts, has each turn metered
-    /// on an account end that account's turn and each run's end ask the turn-end reads a live turn
-    /// turned away, and publishes each quota reading a turn pushed as the window projection keeps
-    /// it, the observer publishing what its own reads keep. Fails when those sessions or the
-    /// accounts cannot be read or the scheduler has stopped. Runs inside the daemon's runtime,
-    /// which each turn's end and each reading is read on.
+    /// it, then follows each current account the notices show able to run, schedules every
+    /// registered account's reads and window starts, has each turn metered on an account end that
+    /// account's turn and each run's end ask the turn-end reads a live turn turned away, and
+    /// publishes each quota reading a turn pushed as the window projection keeps it, the observer
+    /// publishing what its own reads keep. Fails when those sessions or the accounts cannot be
+    /// read or the scheduler has stopped. Runs inside the daemon's runtime, which each turn's end
+    /// and each reading is read on.
     pub(crate) async fn start(
         &mut self,
         followers: &Arc<SessionEventFollowers>,
@@ -400,6 +402,11 @@ impl ProviderAccountObservation {
             .follow_current_accounts(&self.machine_device_id)
             .await
             .map_err(DaemonStartError::AccountFollow)?;
+        let notices = self.account_notices();
+        self.signed_in_follow = Some(tokio::spawn(
+            Arc::clone(&self.account_switch)
+                .follow_accounts_able_to_run(notices, self.machine_device_id.clone()),
+        ));
         self.observer.start().await?;
         let observer = Arc::clone(&self.observer);
         let reads = Arc::clone(&self.reads);
@@ -444,10 +451,13 @@ impl ProviderAccountObservation {
         self.publisher.subscribe()
     }
 
-    /// Ends the follow and every account's job, timer and the wake watch; a read under way
-    /// finishes.
+    /// Ends the follows and every account's job, timer and the wake watch; a read under way
+    /// finishes, and so does a move the follow of an account able to run began.
     pub(crate) fn stop(&mut self) {
         self.usage_events = None;
+        if let Some(follow) = self.signed_in_follow.take() {
+            follow.abort();
+        }
         self.observer.stop();
     }
 }

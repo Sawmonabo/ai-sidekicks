@@ -209,6 +209,14 @@ impl ProviderSwitchLegs for ClaudeAccountLegs {
     ) -> BoxFuture<'_, Vec<Result<SessionAccountMove, (SessionId, DriverError)>>> {
         switch::move_claude_sessions(self, from, to, sessions, accepted).boxed()
     }
+
+    fn keep_conversation_homes(
+        &self,
+        folders: ProviderAccountFolders,
+        sessions: Vec<SessionToMove>,
+    ) -> BoxFuture<'_, Vec<(SessionId, DriverError)>> {
+        switch::keep_claude_conversation_homes(self, folders, sessions).boxed()
+    }
 }
 
 impl ClaudeAccountProcessSources {

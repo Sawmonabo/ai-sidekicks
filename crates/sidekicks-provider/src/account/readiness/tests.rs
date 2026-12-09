@@ -1,7 +1,6 @@
-use ProviderAccountHealthState::{Authenticated, ReauthRequired};
+use ProviderAccountHealthState::{Authenticated, HomeMissing, ReauthRequired};
 use sidekicks_contracts::provider::account::record::readiness::{
-    ChooseCurrentRemedyKind, ProviderChooseCurrentRemedy, ProviderReadiness,
-    ProviderRegisterRemedy, ProviderSignInExpiredRemedy, RegisterRemedyKind,
+    ProviderCredentialRemedy, ProviderReadiness, ProviderRegisterRemedy, RegisterRemedyKind,
 };
 use sidekicks_contracts::provider::account::record::{
     BillingMode, CredentialGeneration, ProviderAccountHealthState, ProviderAccountId,
@@ -9,7 +8,6 @@ use sidekicks_contracts::provider::account::record::{
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::list::BoundedVec;
 
 use super::derive_provider_readiness;
 use crate::account::credential_home::CredentialHome;
@@ -74,11 +72,20 @@ fn no_account(provider_id: &str) -> ProviderReadiness {
     }
 }
 
+// A token or API-key account is pointed at a fresh token, its home gone or its sign-in gone alike,
+// never at a sign-in it cannot run; a provider's entry reads its current account alone. Killed by
+// a home-missing token account given the sign-in, and by an account not current read.
 #[test]
-fn readiness_guides_the_person_to_choose_an_account_or_replace_a_token() {
+fn readiness_points_a_token_account_at_a_fresh_token_or_the_provider_at_registering() {
     let accounts = [
         row("alpha", "a1", false, Some(Authenticated), None),
-        row("alpha", "a2", false, Some(Authenticated), None),
+        row(
+            "alpha",
+            "a2",
+            true,
+            Some(HomeMissing),
+            Some(ProviderAuthMode::ApiKey),
+        ),
         row(
             "beta",
             "b1",
@@ -95,24 +102,19 @@ fn readiness_guides_the_person_to_choose_an_account_or_replace_a_token() {
     assert_eq!(
         readiness,
         [
-            ProviderReadiness::NoCurrent {
+            ProviderReadiness::HomeMissing {
                 provider: provider("alpha"),
-                resolved_account_id: None,
-                observed_at: None,
-                remedy: ProviderChooseCurrentRemedy {
-                    kind: ChooseCurrentRemedyKind::Value,
-                    candidate_account_ids: BoundedVec::new(vec![
-                        account_id("a1"),
-                        account_id("a2")
-                    ])
-                    .expect("two candidates"),
+                resolved_account_id: account_id("a2"),
+                observed_at: Some(observed_at()),
+                remedy: ProviderCredentialRemedy::PasteToken {
+                    account_id: account_id("a2")
                 },
             },
             ProviderReadiness::ReauthRequired {
                 provider: provider("beta"),
                 resolved_account_id: account_id("b1"),
                 observed_at: Some(observed_at()),
-                remedy: ProviderSignInExpiredRemedy::PasteToken {
+                remedy: ProviderCredentialRemedy::PasteToken {
                     account_id: account_id("b1")
                 },
             },

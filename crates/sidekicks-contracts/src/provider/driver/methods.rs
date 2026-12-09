@@ -130,8 +130,8 @@ provider_report_arm! {
 /// One installed provider's outcome in the `provider.model.list` reply: its models, or the failure
 /// its catalog's read answered, so one provider's outage never hides another's models. With no
 /// session named, the provider is read once, on its default account, and the outcome is that
-/// read's: its models with that account's own mark, or its failure, a provider with no account or
-/// no default account among them.
+/// read's: its models with that account's own mark, or its failure, a provider with no account
+/// registered among them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum ProviderModelReport {
