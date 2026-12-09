@@ -1,12 +1,11 @@
 //! Each Claude Code frame through its session's routing band, on the reader under the band's lock:
 //! the thread router decides whether it projects, the usage accountant meters it, a helper's
 //! `task_started` registers its child thread and its `task_notification`, or for a foreground
-//! helper its helper-tool call's result, completes it, and the session thread's own handshake,
-//! whole `/` list and compaction boundary are tapped. A thread's usage is the sum of its assistant
-//! messages, each message's last reading counted once, and a lead turn's `result` confirms the
-//! thread's sum: the turn's own `usage` raises it where the messages read short of it. Each change
-//! names the message whose request it belongs to and what prices that request; a `result`'s names
-//! the turn's last message.
+//! helper its helper-tool call's result, completes it, and the session thread's own handshake and
+//! whole `/` list are tapped. A thread's usage is the sum of its assistant messages, each message's
+//! last reading counted once, and a lead turn's `result` confirms the thread's sum: the turn's own
+//! `usage` raises it where the messages read short of it. Each change names the message whose
+//! request it belongs to and what prices that request; a `result`'s names the turn's last message.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +13,6 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::BoundedText;
-use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
@@ -101,23 +99,17 @@ struct ClaudeThreadMessages {
 /// Routes and meters every session's frames through the routing band each session holds.
 pub(crate) struct ClaudeFrameRouting {
     handshakes: Arc<ClaudeHandshakeRegister>,
-    pending_compactions: PendingCompactionRegistry,
     usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
 }
 
 impl ClaudeFrameRouting {
-    /// Routing that taps handshakes into `handshakes` and compaction boundaries into
-    /// `pending_compactions`, and hands metered usage to `usage` once it is registered.
+    /// Routing that taps handshakes into `handshakes` and hands metered usage to `usage` once it
+    /// is registered.
     pub(crate) fn new(
         handshakes: Arc<ClaudeHandshakeRegister>,
-        pending_compactions: PendingCompactionRegistry,
         usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
     ) -> Self {
-        Self {
-            handshakes,
-            pending_compactions,
-            usage,
-        }
+        Self { handshakes, usage }
     }
 
     /// Binds a session's own thread into `band`: its base registers first, since a released usage
@@ -150,7 +142,7 @@ impl ClaudeFrameRouting {
 
     /// Routes one `frame` of `session_id`'s process and hands it back with what the band read off
     /// it and the helper frames it released, as [`route_in_band`] does, once the session thread's
-    /// own handshake, command list and compaction boundary are tapped.
+    /// own handshake and command list are tapped.
     pub(crate) fn route_frame(
         &self,
         band: &mut ClaudeSessionRoutingBand,
@@ -160,8 +152,8 @@ impl ClaudeFrameRouting {
     ) -> ClaudeRoutedFrames {
         let observation = &frame.observation;
         let mut settled_output_speed = None;
-        // Only the session's own thread counts; a helper's handshake or compaction says nothing
-        // about the session's process.
+        // Only the session's own thread counts; a helper's handshake says nothing about the
+        // session's process.
         if observation.subagent_id.is_none() {
             if let Some(commands) = &observation.commands_changed {
                 self.handshakes
@@ -173,10 +165,6 @@ impl ClaudeFrameRouting {
                     provider_session_id,
                     handshake.clone(),
                 );
-            }
-            if observation.compaction_boundary.is_some() {
-                self.pending_compactions
-                    .observe_boundary(&session_id.to_string());
             }
         }
         let mut routed = route_in_band(band, session_id, provider_session_id, frame);

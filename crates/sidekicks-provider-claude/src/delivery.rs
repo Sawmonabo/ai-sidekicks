@@ -24,7 +24,7 @@ pub(super) mod stream;
 pub(super) mod streamed_blocks;
 pub(super) mod system;
 mod tool_call_action;
-mod turn_end;
+pub(super) mod turn_end;
 pub(super) mod turn_readings;
 
 /// Where a Claude Code delivery came from, as a refusal's diagnostic names it: the process on

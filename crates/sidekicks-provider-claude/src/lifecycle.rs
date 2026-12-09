@@ -440,7 +440,6 @@ impl ClaudeDriver {
         });
         let routing = Arc::new(ClaudeFrameRouting::new(
             Arc::clone(&handshakes),
-            self.pending_compactions.clone(),
             Arc::clone(&ports.usage),
         ));
         let mut composed = None;
@@ -533,7 +532,6 @@ impl ClaudeDriver {
                 settlement: ClaudeTurnSettlement {
                     handshakes: Arc::clone(&handshakes),
                     engine: Arc::clone(engine),
-                    routes: Arc::clone(&routes),
                     helpers: Arc::clone(&helpers),
                     pending_compactions: self.pending_compactions.clone(),
                 },

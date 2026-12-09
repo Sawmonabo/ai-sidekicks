@@ -92,6 +92,9 @@ pub(crate) struct ClaudeFrameAfter {
     /// The frame was a `result` the reader read as ending the turn that the stream set aside, so
     /// the settlement the reader queued behind it does not run.
     pub(crate) is_turn_end_set_aside: bool,
+    /// The frame was Claude Code's drop of the session's own `/compact` before its turn started,
+    /// which let the command's hold on the turn go with no turn of its own to settle.
+    pub(crate) is_command_hold_released: bool,
 }
 
 /// Turns each delivered frame of every session into the run engine's deliveries.
@@ -228,7 +231,8 @@ impl ClaudeDeliveryStream {
                 .note_report(mode, frame_kind, &session.provider_account_id());
         }
         if kind == ClaudeWireFrameKind::CommandLifecycle {
-            self.read_compaction_command_lifecycle(session, &members);
+            after.is_command_hold_released =
+                self.read_compaction_command_lifecycle(session, &members);
             self.read_command_lifecycle(session, &members).await;
             return after;
         }
@@ -258,7 +262,7 @@ impl ClaudeDeliveryStream {
         // turn the stream opened; any other frame belongs to the run that held the turn as it was
         // read, the reader being ahead of this task. The session's own `/compact`'s turn, known by
         // the uuid Claude Code names it with, is no run's.
-        let is_command_turn = session.read_compaction_command_turn(&kind, &members);
+        let is_command_turn = session.read_compaction_command_turn(&kind, &frame.text, &members);
         let open_turn = is_result
             .then(|| session.lock().turn.clone())
             .flatten()

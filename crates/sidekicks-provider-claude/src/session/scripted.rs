@@ -51,7 +51,6 @@ use self::starts::SCRIPTED_BUILD_VERSION;
 use crate::DESCRIPTOR;
 use crate::delivery::requests::ClaudeInboundRequests;
 use crate::delivery::stream::ClaudeSessionStream;
-use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::intervention::ClaudeInterventions;
 use crate::lifecycle::{ClaudeDriver, ClaudeSessionParts};
 use crate::run::routes::{ClaudeChildRunRoute, ClaudeRunRoutes, ClaudeTurnOpener};
@@ -61,7 +60,7 @@ use crate::session::frame_observation::ClaudeStreamFrameRead;
 use crate::session::permission_level::claude_permission_mode_for;
 use crate::session::permission_mode::ClaudePermissionModeRecord;
 use crate::session::process::account::ClaudeProcessAccount;
-use crate::session::process::{ClaudeProcessListener, ClaudeStreamFrame};
+use crate::session::process::{ClaudeProcessListener, ClaudeStreamFrame, release_ended_turn};
 use crate::session::state::{
     ClaudeLiveSettings, ClaudeRequestedSpawn, ClaudeSpawnBinding, LiveClaudeSession,
 };
@@ -425,8 +424,8 @@ fn scripted_staged_changes() -> StagedChangesWorktrees {
     )
 }
 
-/// Hands `listener` one stream frame as the reader would: the turn's hold on `session_id` is
-/// released first when it is the lead `result` that ends the turn.
+/// Hands `listener` one stream frame as the reader would, releasing the turn's hold on
+/// `session_id` first by the reader's own rule.
 pub(crate) fn hand_scripted_frame(
     listener: &dyn ClaudeProcessListener,
     routes: &ClaudeRunRoutes,
@@ -438,12 +437,7 @@ pub(crate) fn hand_scripted_frame(
         .expect("a test frame is an object")
         .into_observation();
     let frame = ClaudeStreamFrame { text, observation };
-    if is_claude_result_frame_kind(&frame.observation.frame_kind)
-        && frame.observation.subagent_id.is_none()
-        && listener.is_turn_ending(&frame)
-    {
-        routes.settle_turn_holds(session_id);
-    }
+    release_ended_turn(listener, routes, session_id, &frame);
     listener.take_frame(frame);
 }
 

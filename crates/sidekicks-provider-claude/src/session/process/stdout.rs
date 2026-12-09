@@ -2,8 +2,9 @@
 //! ceiling, settles each control answer at once on the reader, never behind the frames, and hands
 //! every request and stream frame to the session's listener in the order read. An answer that
 //! acknowledges an account switch also queues the move behind the frames read before it. A lead
-//! `result` that ends the turn releases the turn's hold here, before the frame is handed on, so a
-//! run start waiting for the turn never waits on the session's task.
+//! `result` that ends the turn releases the turn's hold here, a command's only at that command's
+//! own `result`, before the frame is handed on, so a run start waiting for the turn never waits
+//! on the session's task.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
@@ -25,11 +26,12 @@ use tokio::sync::watch;
 use tokio_util::codec::{AnyDelimiterCodec, AnyDelimiterCodecError, FramedRead};
 
 use crate::DESCRIPTOR;
-use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::session::control_requests::{ClaudeControlRequests, ClaudeControlSettlement};
 use crate::session::frame_observation::{ClaudeStartupHookChange, ClaudeStreamFrameRead};
 use crate::session::process::account::ClaudeProcessAccount;
-use crate::session::process::{ClaudeProcessListener, ClaudeStreamFrame, ClaudeTurnHolds};
+use crate::session::process::{
+    ClaudeProcessListener, ClaudeStreamFrame, ClaudeTurnHolds, release_ended_turn,
+};
 use crate::session::transport::inbound::ClaudeControlFrameReader;
 
 /// The ceiling on one output line, in bytes; Claude Code publishes no limit. It stops a process
@@ -185,7 +187,14 @@ impl ClaudeOutputReader {
                     observation: frame.into_observation(),
                     text: text.into_owned(),
                 };
-                self.release_ended_turn(&frame);
+                if let Some(turn_holds) = &self.turn_holds {
+                    release_ended_turn(
+                        &*self.listener,
+                        &turn_holds.routes,
+                        turn_holds.session_id,
+                        &frame,
+                    );
+                }
                 self.listener.take_frame(frame);
             }
         }
@@ -198,20 +207,6 @@ impl ClaudeOutputReader {
         match self.requests.settle(&answer.request_id, answer.outcome) {
             ClaudeControlSettlement::Settled | ClaudeControlSettlement::Late => {}
             ClaudeControlSettlement::NeverIssued => self.control_frames.report_unissued_answer(),
-        }
-    }
-
-    // A helper's `result` ends the helper's work, never the session's turn; a lead `result` the
-    // listener reads as ending nothing leaves the hold in place.
-    fn release_ended_turn(&self, frame: &ClaudeStreamFrame) {
-        let Some(turn_holds) = &self.turn_holds else {
-            return;
-        };
-        if is_claude_result_frame_kind(&frame.observation.frame_kind)
-            && frame.observation.subagent_id.is_none()
-            && self.listener.is_turn_ending(frame)
-        {
-            turn_holds.routes.settle_turn_holds(turn_holds.session_id);
         }
     }
 

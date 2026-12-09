@@ -106,15 +106,23 @@ impl ClaudeDriver {
         })
     }
 
-    /// Compacts the live session's conversation with Claude Code's own `/compact`. Fails with
-    /// `DriverError::SessionTurnInFlight`, nothing sent, while a turn of the session is held.
+    /// Compacts the live session's conversation with Claude Code's own `/compact`. Fails, nothing
+    /// sent, `NoLiveSession` while the session has no live process or no stream of it, and
+    /// `DriverError::SessionTurnInFlight` while a turn of the session is held or its last
+    /// `/compact` is still outstanding.
     pub(crate) async fn compact_context(
         &self,
         params: CompactContextParams,
     ) -> Result<SessionContextCompactResponse, DriverError> {
         let parts = self.parts()?;
         let live = parts.run_start.live_session(params.session_id)?;
-        compact_claude_context(&live, &parts.run_start, &self.pending_compactions).await
+        compact_claude_context(
+            &live,
+            &parts.run_start,
+            &parts.restarts,
+            &self.pending_compactions,
+        )
+        .await
     }
 
     /// The session's commands, as one group carrying the params' run and binding: a live session's

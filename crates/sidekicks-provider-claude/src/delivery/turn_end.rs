@@ -26,6 +26,7 @@ use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_provider::run::turn_end::TurnOutcome;
 use sidekicks_provider::turn_evidence::TurnEvidenceClass;
 use strum::EnumString;
+use uuid::Uuid;
 
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::turn_evidence::classify_claude_turn_evidence;
@@ -78,6 +79,8 @@ pub(crate) enum ClaudeTerminalReason {
 // The members of a `result` frame the reader reads before the frame is queued.
 #[derive(Deserialize)]
 struct ResultNaming {
+    #[serde(default, deserialize_with = "read_lenient")]
+    user_message_uuid: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     user_message_uuids: Option<LenientList<String>>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -160,6 +163,14 @@ pub(crate) fn read_claude_result_message_uuids(text: &str) -> Vec<String> {
     read_result_naming(text)
         .and_then(|naming| naming.user_message_uuids)
         .map_or_default(|uuids| uuids.0)
+}
+
+/// The message a lead `result` names as the input of the turn it ends, by its `user_message_uuid`,
+/// as Claude Code names a command's own turn; `None` when it names none or no uuid.
+pub(crate) fn read_claude_result_user_message_uuid(text: &str) -> Option<Uuid> {
+    read_result_naming(text)
+        .and_then(|naming| naming.user_message_uuid)
+        .and_then(|named| Uuid::parse_str(&named).ok())
 }
 
 /// Composes the end one settling `result` frame of `run_id`, read as `kind`, asks for under

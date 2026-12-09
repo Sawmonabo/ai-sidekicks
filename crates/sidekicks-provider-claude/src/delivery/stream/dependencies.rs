@@ -74,7 +74,7 @@ pub(crate) struct ClaudeStreamDependencies {
     pub(crate) command_windows: Arc<ClaudeCommandWindows>,
     /// Claude's live pricing, which prices each turn's rows and marks a rerouted model in use.
     pub(crate) pricing: Arc<LivePricing>,
-    /// The compaction waits, which a drop of the session's own `/compact` ends, sharing the
-    /// driver's waits.
+    /// The compaction waits, which the boundary of the session's own `/compact`'s turn and a drop
+    /// of that command end, sharing the driver's waits.
     pub(crate) pending_compactions: PendingCompactionRegistry,
 }

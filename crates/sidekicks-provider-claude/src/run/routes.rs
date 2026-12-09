@@ -1,14 +1,16 @@
-//! Which Claude session each dispatched run is bound to, and the runtime binding its deliveries
-//! are attributed on. A session's turn has one holder at a time, a run or a command Claude Code
-//! runs as a turn of its own, so no second turn starts while one is in flight. A run's binding
-//! outlives its turn's hold, since a paused run takes its next turn on the same binding, and goes
-//! when the run ends; a run whose turn ended with a steer Claude Code has yet to take carries its
-//! hold through that turn's settlement, into the turn Claude Code starts with it. A helper Claude
-//! Code started is a child run, routed by the provider's own agent id, which its frames and hook
-//! callbacks carry. A run apart from the session's process, such as a review of the staged
-//! changes, holds no turn there and is routed only to how it is stopped. Each change of a
-//! session's turn holder is kept with its wall-clock time, so a request the export reports later
-//! is joined to the run that held the turn when it began.
+//! Which Claude session each dispatched run is bound to, and the runtime binding its deliveries are
+//! attributed on. A session's turn has one holder at a time, a run or a command Claude Code runs as
+//! a turn of its own, so no second turn starts while one is in flight; a command holds it by the
+//! uuid it was written under until the `result` naming that uuid, its drop, a write of it that
+//! never left or the process's end, so a turn Claude Code runs meanwhile does not free it. A run's
+//! binding outlives its turn's hold, since a paused run takes its next turn on the same binding,
+//! and goes when the run ends; a run whose turn ended with a steer Claude Code has yet to take
+//! carries its hold through that turn's settlement, into the turn Claude Code starts with it. A
+//! helper Claude Code started is a child run, routed by the provider's own agent id, which its
+//! frames and hook callbacks carry. A run apart from the session's process, such as a review of the
+//! staged changes, holds no turn there and is routed only to how it is stopped. Each change of a
+//! session's turn holder is kept with its wall-clock time, so a request the export reports later is
+//! joined to the run that held the turn when it began.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
@@ -22,6 +24,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::unix_time::read_unix_time_ms;
 use tokio::pin;
 use tokio::sync::{Notify, watch};
+use uuid::Uuid;
 
 /// How many changes of one session's turn holder the routes keep for the export's time join; past
 /// it the oldest goes, and a request that began before every kept change counts on no run.
@@ -107,8 +110,10 @@ enum TurnHolder {
         is_carried: bool,
         opener: ClaudeTurnOpener,
     },
-    /// A command Claude Code runs as a turn of its own.
-    Command,
+    /// A command Claude Code runs as a turn of its own, by the uuid it was written under: held
+    /// until the `result` naming that uuid, its drop before its turn, a write of it that never
+    /// left or the process's end, and kept through a cut of the conversation in place.
+    Command { command_uuid: Uuid },
 }
 
 /// A session's turn: its holder, and how many times its holder changed or a run's end was written
@@ -198,7 +203,7 @@ impl RouteTables {
                         binding_id: binding_id.clone(),
                     })
             }
-            Some(TurnHolder::Command) | None => None,
+            Some(TurnHolder::Command { .. }) | None => None,
         };
         if run.is_none() && !self.turn_holdings.contains_key(&session_id) {
             return;
@@ -223,7 +228,7 @@ impl RouteTables {
                 state.holder = None;
                 (true, ())
             }
-            Some(TurnHolder::Run { .. } | TurnHolder::Command) | None => (false, ()),
+            Some(TurnHolder::Run { .. } | TurnHolder::Command { .. }) | None => (false, ()),
         });
     }
 }
@@ -289,7 +294,7 @@ impl ClaudeRunRoutes {
             matches!(
                 turn.borrow().holder,
                 Some(
-                    TurnHolder::Command
+                    TurnHolder::Command { .. }
                         | TurnHolder::Run {
                             opener: ClaudeTurnOpener::Daemon,
                             ..
@@ -321,7 +326,7 @@ impl ClaudeRunRoutes {
                 (true, Ok(()))
             }
             Some(TurnHolder::Run { run_id: held, .. }) if held == run_id => (false, Ok(())),
-            Some(TurnHolder::Run { .. } | TurnHolder::Command) => (false, Err(TurnHeld)),
+            Some(TurnHolder::Run { .. } | TurnHolder::Command { .. }) => (false, Err(TurnHeld)),
         })?;
         // A rebind onto another session leaves the turn it held there.
         if let Some((bound_session, _)) = tables.bindings.insert(run_id, (session_id, binding_id))
@@ -356,36 +361,42 @@ impl ClaudeRunRoutes {
                 (true, Ok(()))
             }
             Some(TurnHolder::Run { run_id: held, .. }) if held == run_id => (false, Ok(())),
-            Some(TurnHolder::Run { .. } | TurnHolder::Command) => {
+            Some(TurnHolder::Run { .. } | TurnHolder::Command { .. }) => {
                 (false, Err(HoldAgainRefusal::TurnHeld))
             }
         })
     }
 
-    /// Holds the session's turn for a command Claude Code runs as a turn of its own; the turn's
-    /// settlement releases it. Fails with [`TurnHeld`] when a run holds it.
-    pub(crate) fn hold_turn_for_command(&self, session_id: SessionId) -> Result<(), TurnHeld> {
+    /// Holds the session's turn for a command Claude Code runs as a turn of its own, written under
+    /// `command_uuid`, until the `result` naming that uuid, its drop before its turn, a write of it
+    /// that never left or the process's end; a cut of the conversation in place keeps it. Fails
+    /// with [`TurnHeld`] when a run or another command holds it.
+    pub(crate) fn hold_turn_for_command(
+        &self,
+        session_id: SessionId,
+        command_uuid: Uuid,
+    ) -> Result<(), TurnHeld> {
         self.lock()
             .change_turn(session_id, |state| match state.holder {
                 None => {
-                    state.holder = Some(TurnHolder::Command);
+                    state.holder = Some(TurnHolder::Command { command_uuid });
                     (true, Ok(()))
                 }
-                Some(TurnHolder::Command) => (false, Ok(())),
-                Some(TurnHolder::Run { .. }) => (false, Err(TurnHeld)),
+                Some(TurnHolder::Run { .. } | TurnHolder::Command { .. }) => (false, Err(TurnHeld)),
             })
     }
 
-    /// Releases a command's hold whose turn will never come: its text never reached Claude Code,
-    /// or Claude Code dropped it before its turn started.
-    pub(crate) fn release_command_turn(&self, session_id: SessionId) {
+    /// Releases the hold of the command written under `command_uuid`, whose turn will never come:
+    /// its text never reached Claude Code, or Claude Code dropped it before its turn started. Any
+    /// other holder keeps the turn.
+    pub(crate) fn release_command_turn(&self, session_id: SessionId, command_uuid: Uuid) {
         self.lock()
             .change_turn(session_id, |state| match state.holder {
-                Some(TurnHolder::Command) => {
+                Some(TurnHolder::Command { command_uuid: held }) if held == command_uuid => {
                     state.holder = None;
                     (true, ())
                 }
-                Some(TurnHolder::Run { .. }) | None => (false, ()),
+                Some(TurnHolder::Run { .. } | TurnHolder::Command { .. }) | None => (false, ()),
             });
     }
 
@@ -405,7 +416,7 @@ impl ClaudeRunRoutes {
                 *is_carried = true;
                 (false, ())
             }
-            Some(TurnHolder::Run { .. } | TurnHolder::Command) | None => (false, ()),
+            Some(TurnHolder::Run { .. } | TurnHolder::Command { .. }) | None => (false, ()),
         });
     }
 
@@ -503,20 +514,41 @@ impl ClaudeRunRoutes {
             .then_some(ClaudeRunRoute::Apart)
     }
 
-    /// Drops the session's turn hold as its turn settles, a command's included, but a run's that
-    /// carries over into the next turn, which keeps it uncarried; bindings stay.
-    pub(crate) fn settle_turn_holds(&self, session_id: SessionId) {
+    /// Drops the session's turn hold as a turn ends whose `result` names `ended_input_uuid` as its
+    /// input: a run's, but one that carries over into the next turn, which keeps it uncarried, and
+    /// a command's only where `ended_input_uuid` is the uuid the command was written under, so a
+    /// turn Claude Code ran meanwhile leaves the command holding; bindings stay.
+    pub(crate) fn settle_turn_holds(&self, session_id: SessionId, ended_input_uuid: Option<Uuid>) {
         self.lock()
             .change_turn(session_id, |state| match &mut state.holder {
                 Some(TurnHolder::Run { is_carried, .. }) if *is_carried => {
                     *is_carried = false;
                     (false, ())
                 }
-                Some(TurnHolder::Run { .. } | TurnHolder::Command) => {
+                Some(TurnHolder::Command { command_uuid })
+                    if ended_input_uuid != Some(*command_uuid) =>
+                {
+                    (false, ())
+                }
+                Some(TurnHolder::Run { .. } | TurnHolder::Command { .. }) => {
                     state.holder = None;
                     (true, ())
                 }
                 None => (false, ()),
+            });
+    }
+
+    /// Drops the session's turn hold where a run holds it, a carried one included, as a cut of the
+    /// conversation in place does; a command's hold stays for its own `result`, its drop or the
+    /// process's end, since Claude Code still runs or drops that command; bindings stay.
+    pub(crate) fn retire_run_turn(&self, session_id: SessionId) {
+        self.lock()
+            .change_turn(session_id, |state| match state.holder {
+                Some(TurnHolder::Run { .. }) => {
+                    state.holder = None;
+                    (true, ())
+                }
+                Some(TurnHolder::Command { .. }) | None => (false, ()),
             });
     }
 

@@ -248,8 +248,9 @@ impl ClaudeConversationCuts {
     }
 
     // What a landed cut leaves on the driver: the held lead ends interrupted, its open turn ended,
-    // before its binding goes, since no end can reach it after; every run's routes and the
-    // session's sent messages go, and so do the presses every binding the process served held.
+    // before its binding goes, since no end can reach it after; every run's hold on the turn and
+    // the session's sent messages go, and so do the presses every binding the process served
+    // held. A command's hold stays, since the process still runs or drops that command.
     async fn settle_landed_cut(
         &self,
         live: &LiveClaudeSession,
@@ -280,7 +281,7 @@ impl ClaudeConversationCuts {
         if let Some(lead) = held_lead.or_else(|| self.routes.lead_run_on(session_id)) {
             self.routes.forget_run(lead.run_id);
         }
-        self.routes.retire_run_routes(session_id);
+        self.routes.retire_run_turn(session_id);
         self.lock_prompts().forget_session(session_id);
         // Every run the process served is retired, so none still needs its presses.
         live.release_served_presses(reviewer_denials);

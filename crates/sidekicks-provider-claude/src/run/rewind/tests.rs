@@ -52,7 +52,10 @@ async fn a_refusal_claude_code_marks_sendable_is_sent_once_more_after_the_turn_s
     settle().await;
     assert_eq!(cut_requests(&session).len(), 1);
 
-    session.start.routes.settle_turn_holds(session.session_id);
+    session
+        .start
+        .routes
+        .settle_turn_holds(session.session_id, None);
     let result = rewind.await.expect("the undo's task ends");
 
     let targets: Vec<Value> = cut_requests(&session)

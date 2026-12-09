@@ -261,6 +261,10 @@ impl ClaudeSessionTask {
             .delivery
             .take_frame(&self.stream, routed, is_reviewed)
             .await;
+        // A command's hold let go with no turn of its own lets a move parked for the turn go.
+        if after.is_command_hold_released {
+            services.restarts.start_moves_waiting_for_turn(live);
+        }
         let is_set_aside = after.is_turn_end_set_aside;
         let is_turn_ending = is_turn_ending && !is_set_aside;
         if is_turn_ending {
@@ -601,8 +605,9 @@ impl ClaudeSessionTask {
 
     // The process is gone: its MCP server leg ends, what it held is forgotten, its stream's last
     // rows sent, its held tool-server calls settled, or only traced as the daemon stops, and its
-    // slot let go unless a close or rewind already took it. An exit nothing asked for restarts the
-    // session; a rewind's fork that took the session keeps what it holds, its held calls included.
+    // slot let go unless a close or rewind already took it; a compaction the session's own process
+    // ran answers that its binding is lost. An exit nothing asked for restarts the session; a
+    // rewind's fork that took the session keeps what it holds, its held calls included.
     async fn end(&self, end: &ClaudeProcessEnd) {
         let services = &self.services;
         let session_id = self.live.session_id;
@@ -639,6 +644,11 @@ impl ClaudeSessionTask {
         if is_superseded {
             return;
         }
+        // The session's own process is gone, so a compaction it was running never answers.
+        services
+            .settlement
+            .pending_compactions
+            .release_binding(&session_id.to_string());
         if services.restarts.is_stopped() {
             services
                 .delivery
@@ -695,11 +705,10 @@ impl ClaudeSessionArrivalHandler for ClaudeSessionTask {
                     // Taken at every turn's end, so no turn's reading reaches a later compaction.
                     let compaction_end = self.stream.take_compaction_turn_end();
                     let settlement = &self.services.settlement;
-                    let is_settled = settlement.settle_turn(&self.live, compaction_end).await;
-
-                    if is_settled {
-                        self.services.restarts.turn_settled(&self.live);
-                    }
+                    settlement.settle_turn(&self.live, compaction_end).await;
+                    self.services
+                        .restarts
+                        .start_moves_waiting_for_turn(&self.live);
                 }
                 ClaudeSessionArrival::Request(event) => self.take_request(event).await,
                 ClaudeSessionArrival::Exit(end) => self.end(&end).await,

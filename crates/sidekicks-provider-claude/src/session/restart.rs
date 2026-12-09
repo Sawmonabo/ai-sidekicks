@@ -1,10 +1,11 @@
 //! A Claude Code process that ended on its own: its runs end through the run engine, then the
 //! session resumes after its crash window's next wait, or, once the window fills, the restarts stop
 //! and the person is told. A new provider build relaunches each session the same way, an idle one
-//! at once and a busy one when its turn settles. Until a relaunch has composed its start, the
-//! ended process's settings are held, so a level or mode moved meanwhile starts with it. A move
-//! onto another account relaunches it the same way, on that account, in `account_move`. What an
-//! ended process leaves is in `ended_process`, and the resume that brings it back in `relaunch`.
+//! at once and a busy one when its turn settles or a command's hold on it is let go with no turn
+//! of its own. Until a relaunch has composed its start, the ended process's settings are held, so
+//! a level or mode moved meanwhile starts with it. A move onto another account relaunches it the
+//! same way, on that account, in `account_move`. What an ended process leaves is in
+//! `ended_process`, and the resume that brings it back in `relaunch`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -38,6 +39,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use self::account_move::{
     ClaudeSessionAccountMoves, drop_every_waiting_account_move, drop_waiting_account_move,
+    take_waiting_account_move,
 };
 use self::ended_process::{ClaudeEndedConversation, ended_conversation_of};
 use self::relaunch::compose_claude_relaunch;
@@ -59,10 +61,12 @@ mod relaunch;
 struct ClaudeRestartTable {
     crash_windows: HashMap<SessionId, CrashWindow>,
     restarting: HashMap<SessionId, ClaudeRestartStage>,
-    // The build each busy session moves to once its turn settles.
+    // The build each busy session moves to when its turn settles or a command's hold on it is let
+    // go with no turn of its own.
     pending_build_moves: HashMap<SessionId, ProviderBuildChange>,
     // The moves of each session onto another account: its relaunch onto one, and the move that
-    // waits for its turn to settle or for that relaunch to end.
+    // waits for its turn to settle, for a command's hold on it to be let go with no turn of its
+    // own, or for that relaunch to end.
     pending_account_moves: HashMap<SessionId, ClaudeSessionAccountMoves>,
     // The conversation each session's last ended process wrote, until the session closes.
     ended_conversations: HashMap<SessionId, ClaudeEndedConversation>,
@@ -414,17 +418,20 @@ impl ClaudeSessionRestarts {
     }
 
     /// Moves every live session onto the build that replaced the running one: an idle one at once,
-    /// a busy one when its turn settles, each told with a `providerUpdated` notice. The idle ones
-    /// move together, so one that fails strands none of the rest; fails with every failure once
-    /// all have moved.
+    /// a busy one when its turn settles or a command's hold on it is let go with no turn of its
+    /// own, each told with a `providerUpdated` notice. The idle ones move together, so one that
+    /// fails strands none of the rest; fails with every failure once all have moved.
     pub(crate) async fn move_to_provider_build(
         self: &Arc<Self>,
         change: &ProviderBuildChange,
     ) -> Result<(), DriverError> {
         let mut idle = Vec::new();
         for live in self.slots.live_sessions() {
+            // Read under the table's lock, which the start of a parked move takes, so a move
+            // parked as the turn is let go is taken then.
+            let mut table = lock(&self.table);
             if self.routes.is_turn_held(live.session_id) {
-                lock(&self.table)
+                table
                     .pending_build_moves
                     .insert(live.session_id, change.clone());
             } else {
@@ -437,16 +444,30 @@ impl ClaudeSessionRestarts {
             .map_err(|failures| DriverError::Internal(Box::new(failures)))
     }
 
-    /// `live`'s turn settled: an account move or a build move that waited for it goes now, the
-    /// account move's relaunch landing on the build installed now too.
-    pub(crate) fn turn_settled(self: &Arc<Self>, live: &Arc<LiveClaudeSession>) {
-        if self.start_waiting_account_move(live.session_id) {
+    /// Starts the account move or build move parked for `live`'s turn where nothing holds that
+    /// turn now, as after its turn settled or after a command's hold was let go with no turn of
+    /// its own, the account move's relaunch landing on the build installed now too; a turn still
+    /// held keeps them parked for its own release.
+    pub(crate) fn start_moves_waiting_for_turn(self: &Arc<Self>, live: &Arc<LiveClaudeSession>) {
+        let session_id = live.session_id;
+        let (is_account_move, build_change) = {
+            // Read under the table's lock, as a move asked meanwhile reads it, so each move either
+            // parks for a turn still held or goes now.
+            let mut table = lock(&self.table);
+            if self.routes.is_turn_held(session_id) {
+                return;
+            }
+            if take_waiting_account_move(&mut table, session_id) {
+                (true, None)
+            } else {
+                (false, table.pending_build_moves.remove(&session_id))
+            }
+        };
+        if is_account_move {
+            self.spawn_account_relaunches(session_id);
             return;
         }
-        let Some(change) = lock(&self.table)
-            .pending_build_moves
-            .remove(&live.session_id)
-        else {
+        let Some(change) = build_change else {
             return;
         };
         let (restarts, live) = (Arc::clone(self), Arc::clone(live));

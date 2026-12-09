@@ -43,6 +43,8 @@ use tokio::time::{Instant, timeout, timeout_at};
 use self::account::ClaudeProcessAccount;
 use self::stdin::ClaudeInputWriter;
 use crate::DESCRIPTOR;
+use crate::delivery::turn_end::read_claude_result_user_message_uuid;
+use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::run::routes::ClaudeRunRoutes;
 use crate::session::control_requests::ClaudeControlRequests;
 use crate::session::errors::{ClaudeSessionError, ClaudeUnansweredCause};
@@ -139,6 +141,26 @@ pub(crate) struct ClaudeTurnHolds {
     pub(crate) session_id: SessionId,
     /// The driver's register of its session processes' exports.
     pub(crate) exports: Arc<ClaudeExports>,
+}
+
+/// Releases the session's turn on `routes` as the reader hands `listener` `frame`, where `frame`
+/// is the lead `result` that ends the turn: a run's hold, and a command's only where `frame` is
+/// that command's own `result`. A helper's `result` ends the helper's work, never the session's
+/// turn, and a lead `result` the listener reads as ending nothing leaves the hold in place.
+pub(crate) fn release_ended_turn(
+    listener: &dyn ClaudeProcessListener,
+    routes: &ClaudeRunRoutes,
+    session_id: SessionId,
+    frame: &ClaudeStreamFrame,
+) {
+    if is_claude_result_frame_kind(&frame.observation.frame_kind)
+        && frame.observation.subagent_id.is_none()
+        && listener.is_turn_ending(frame)
+    {
+        // Read before the routes' lock, which every session's routing shares.
+        let ended_input_uuid = read_claude_result_user_message_uuid(&frame.text);
+        routes.settle_turn_holds(session_id, ended_input_uuid);
+    }
 }
 
 /// One live Claude Code process.

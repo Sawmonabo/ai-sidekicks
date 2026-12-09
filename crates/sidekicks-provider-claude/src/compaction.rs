@@ -1,7 +1,10 @@
 //! A compaction the person asks for on Claude Code: its own `/compact` command, which Claude Code
-//! runs as a turn of its own, so the command holds the session's turn until that turn settles or
-//! Claude Code drops the command before its turn started. It is applied only on the typed
-//! compaction frame that proves it ran.
+//! runs as a turn of its own, so the command holds the session's turn, under the uuid it was
+//! written with, until the `result` naming that uuid, its drop before its turn started, a write of
+//! it that never left or the process's end; a cut of the conversation in place keeps it. It is
+//! applied only on the typed compaction frame of the command's own turn, which proves it ran.
+
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::provider::driver::compaction::{
@@ -15,9 +18,12 @@ use sidekicks_provider::driver::diagnostics::{
 };
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_std::error_description::describe_error;
+use uuid::Uuid;
 
 use crate::DESCRIPTOR;
-use crate::run::start::ClaudeRunStart;
+use crate::run::start::{ClaudeRunStart, claude_session_unavailable};
+use crate::session::errors::ClaudeSessionUnavailableReason;
+use crate::session::restart::ClaudeSessionRestarts;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::user_message::{
     ClaudeWriteAttempt, ClaudeWriteDelivery, compose_claude_user_frame,
@@ -28,13 +34,24 @@ pub(crate) mod summary;
 /// Claude Code's compaction command, bare, as `system/init` lists `slash_commands`.
 pub(crate) const CLAUDE_COMPACTION_COMMAND_NAME: &str = "compact";
 
+/// Whether `named`, a message uuid as Claude Code wrote it in a frame, is `command_uuid`, the
+/// uuid the session's own `/compact` was written under.
+pub(crate) fn names_compaction_command(named: &str, command_uuid: Uuid) -> bool {
+    Uuid::parse_str(named).is_ok_and(|named| named == command_uuid)
+}
+
 /// Sends `/compact` on a live session whose handshake lists it and answers `applied` only on the
-/// typed compaction frame, recording every other end as a diagnostic. Fails with
-/// `DriverError::SessionTurnInFlight`, nothing sent, while a turn of the session is held or the
-/// session's own last `/compact` is still outstanding.
+/// typed compaction frame of the command's own turn, recording every other end as a diagnostic.
+/// Fails, nothing sent, `NoLiveSession` while the session has no stream of its process (that
+/// process starting or ending), and `DriverError::SessionTurnInFlight` while a turn of the session
+/// is held or the session's own last `/compact` is still outstanding. A write that never left
+/// answers `failed` at once and lets the command's hold go, `restarts` starting a move parked for
+/// the turn as a settled turn does; a write that may have left waits for Claude Code's own end of
+/// the command, as a sent one does.
 pub(crate) async fn compact_claude_context(
-    live: &LiveClaudeSession,
+    live: &Arc<LiveClaudeSession>,
     start: &ClaudeRunStart,
+    restarts: &Arc<ClaudeSessionRestarts>,
     pending_compactions: &PendingCompactionRegistry,
 ) -> Result<SessionContextCompactResponse, DriverError> {
     let session_id = live.session_id;
@@ -44,78 +61,98 @@ pub(crate) async fn compact_claude_context(
             reason: CompactionRefusal::CommandAbsent,
         });
     }
-    let stream = start.streams.get(session_id);
-    // Held before the write, so no run starts into the command's turn, whose `result` would end
-    // it; a command whose `result` freed the hold before its own turn settled still counts.
-    if routes.is_turn_held(session_id)
-        || stream
-            .as_ref()
-            .is_some_and(|stream| stream.is_compaction_command_outstanding())
-        || routes.hold_turn_for_command(session_id).is_err()
+    // Only the stream reads the command's turn and its boundary, so a session without one is
+    // refused.
+    let Some(stream) = start.streams.get(session_id) else {
+        return Err(claude_session_unavailable(
+            ClaudeSessionUnavailableReason::NoLiveSession,
+            session_id,
+            None,
+        )
+        .into());
+    };
+    // Claude Code names the command's turn by the uuid it was written under, so the hold and the
+    // stream know it before Claude Code can start that turn.
+    let command_uuid = mint_uuid_v7();
+    // Held before the write, so no run starts into the command's turn, and refused while a run or
+    // a command holds it; a command whose `result` freed the hold before its own turn settled
+    // still counts.
+    if stream.is_compaction_command_outstanding()
+        || routes
+            .hold_turn_for_command(session_id, command_uuid)
+            .is_err()
     {
         return Err(DriverError::SessionTurnInFlight { session_id });
     }
     // Armed before the write so a fast compaction is not lost; dropped, it is withdrawn.
     let wait = pending_compactions.arm(&session_id.to_string());
-    let command_uuid = mint_uuid_v7().to_string();
-    // Claude Code names the command's turn by the uuid it was written under, which the stream
-    // knows before Claude Code can start it.
-    if let Some(stream) = &stream {
-        stream.expect_compaction_command(&command_uuid);
-    }
+    stream.expect_compaction_command(command_uuid);
     let frame = compose_claude_user_frame(
         &OutboundText {
             text: format!("/{CLAUDE_COMPACTION_COMMAND_NAME}"),
             origin: OutboundTextOrigin::DriverCommand,
         },
-        command_uuid,
+        command_uuid.to_string(),
         Vec::new(),
     );
-    if let ClaudeWriteAttempt::Failed { delivery, cause } =
-        live.channel.write_user_frame(frame).await
-    {
-        // Text that never left starts no turn to release the hold; bytes that may have been taken
-        // can still start one, whose end releases it.
-        if delivery == ClaudeWriteDelivery::Unsent {
-            routes.release_command_turn(session_id);
-            if let Some(stream) = &stream {
-                stream.forget_compaction_command();
-            }
+    let write_error = match live.channel.write_user_frame(frame).await {
+        ClaudeWriteAttempt::Failed {
+            delivery: ClaudeWriteDelivery::Unsent,
+            cause,
+        } => {
+            // Text that never left starts no turn, so its hold goes at once.
+            routes.release_command_turn(session_id, command_uuid);
+            stream.forget_compaction_command();
+            restarts.start_moves_waiting_for_turn(live);
+            drop(wait);
+            record_wait_end(
+                live,
+                describe_error(&cause),
+                CompactionFailure::ProviderError,
+                Some("unsent"),
+                None,
+            );
+            return Ok(SessionContextCompactResponse::Failed {
+                reason: CompactionFailure::ProviderError,
+                detail: None,
+            });
         }
-        drop(wait);
-        record_wait_end(
-            live,
-            describe_error(&cause),
-            CompactionFailure::ProviderError,
-            Some(match delivery {
-                ClaudeWriteDelivery::Unsent => "unsent",
-                ClaudeWriteDelivery::Indeterminate => "indeterminate",
-            }),
-        );
-        return Ok(SessionContextCompactResponse::Failed {
-            reason: CompactionFailure::ProviderError,
-            detail: None,
-        });
-    }
+        // Bytes that may have been taken keep the hold, the uuid and the wait: a line the writer
+        // finishes is Claude Code's, which ends the command itself, and a line cut short closes the
+        // process's input, which ends the process.
+        ClaudeWriteAttempt::Failed {
+            delivery: ClaudeWriteDelivery::Indeterminate,
+            cause,
+        } => Some(describe_error(&cause)),
+        ClaudeWriteAttempt::Written => None,
+    };
     let terminal = wait.settled().await;
     let failure_detail = terminal.failure_detail();
     let answer = terminal.into_response();
     if let (Some(failure_detail), SessionContextCompactResponse::Failed { reason, .. }) =
         (failure_detail, &answer)
     {
-        record_wait_end(live, failure_detail.to_owned(), *reason, None);
+        let delivery = write_error.is_some().then_some("indeterminate");
+        record_wait_end(
+            live,
+            failure_detail.to_owned(),
+            *reason,
+            delivery,
+            write_error,
+        );
     }
     Ok(answer)
 }
 
 // An applied compaction is ordinary success; every other end is recorded under its failure's wire
-// word, a failed write with how far it got: `unsent` never reached Claude Code, `indeterminate`
-// may have run with its answer lost.
+// word, a failed write with how far it got and, where Claude Code's own end came after it, the
+// write's error: `unsent` never reached Claude Code, `indeterminate` may have.
 fn record_wait_end(
     live: &LiveClaudeSession,
     reason: String,
     failure: CompactionFailure,
     delivery: Option<&str>,
+    write_error: Option<String>,
 ) {
     let mut details = Map::from_iter([
         (
@@ -126,6 +163,9 @@ fn record_wait_end(
     ]);
     if let Some(delivery) = delivery {
         details.insert("delivery".to_owned(), Value::from(delivery));
+    }
+    if let Some(write_error) = write_error {
+        details.insert("writeError".to_owned(), Value::from(write_error));
     }
     emit_driver_diagnostic(&DriverDiagnosticRecord {
         provider: DESCRIPTOR.provider_id(),

@@ -108,13 +108,13 @@ impl ClaudeSessionRestarts {
     /// Moves `live`'s session onto `provider_account_id`'s account for `asker` by ending its
     /// process the way a close does and resuming its conversation by id on that account, as a
     /// relaunch does, so the new process starts with that account's sign-in: an idle session at
-    /// once, a busy one when its turn settles, one relaunch of the session at a time. `leg` moves
-    /// onto the account just before the relaunch, after every frame of the turn it waited for. A
-    /// move asked before the relaunch reads its account joins it as
-    /// [`ClaudeAccountMoveAsker`] says. Answers where the session landed once its relaunched
-    /// process runs; fails `provider.unavailable` once the process is no longer the session's or
-    /// ended first, as the move of `leg` fails, and with the relaunch's failure, which the session
-    /// directory records too.
+    /// once, a busy one when its turn settles or a command's hold on it is let go with no turn of
+    /// its own, one relaunch of the session at a time. `leg` moves onto the account just before the
+    /// relaunch, after every frame of the turn it waited for. A move asked before the relaunch
+    /// reads its account joins it as [`ClaudeAccountMoveAsker`] says. Answers where the session
+    /// landed once its relaunched process runs; fails `provider.unavailable` once the process is no
+    /// longer the session's or ended first, as the move of `leg` fails, and with the relaunch's
+    /// failure, which the session directory records too.
     pub(crate) async fn relaunch_on_account(
         self: &Arc<Self>,
         live: &LiveClaudeSession,
@@ -148,8 +148,8 @@ impl ClaudeSessionRestarts {
                 landed,
                 joined: Vec::new(),
             });
-            // Read under the table's lock, which the turn's settle takes once the turn is let go,
-            // so a move asked as the turn settles is taken at that settle.
+            // Read under the table's lock, which the start of a parked move takes, so a move asked
+            // as the turn is let go is taken then.
             let is_started = !moves.is_relaunching && !self.routes.is_turn_held(session_id);
             if is_started {
                 moves.is_relaunching = true;
@@ -162,30 +162,11 @@ impl ClaudeSessionRestarts {
         landing
     }
 
-    // Starts, where a move waits for `session_id`'s settled turn and no relaunch runs, the task
-    // that makes it; answers whether it did.
-    pub(super) fn start_waiting_account_move(self: &Arc<Self>, session_id: SessionId) -> bool {
-        let is_started = {
-            let mut table = lock(&self.table);
-            match table.pending_account_moves.get_mut(&session_id) {
-                Some(moves) if !moves.is_relaunching && moves.next.is_some() => {
-                    moves.is_relaunching = true;
-                    true
-                }
-                Some(_) | None => false,
-            }
-        };
-        if is_started {
-            self.spawn_account_relaunches(session_id);
-        }
-        is_started
-    }
-
     // Relaunches `session_id` onto the account of each move asked for it, one after another,
     // reading each move's account only as its relaunch begins; a move asked during a relaunch
     // waits for the next, which goes at once unless a turn holds the relaunched process, its
-    // settle then starting it.
-    fn spawn_account_relaunches(self: &Arc<Self>, session_id: SessionId) {
+    // release then starting it.
+    pub(super) fn spawn_account_relaunches(self: &Arc<Self>, session_id: SessionId) {
         let restarts = Arc::clone(self);
         tokio::spawn(async move {
             let mut is_after_relaunch = false;
@@ -209,7 +190,7 @@ impl ClaudeSessionRestarts {
     }
 
     // The move the session's relaunch makes next; `None`, the relaunch let go, once none waits,
-    // or, `is_after_relaunch`, where a turn holds the relaunched process, its settle starting the
+    // or, `is_after_relaunch`, where a turn holds the relaunched process, its release starting the
     // next.
     fn take_next_account_move(
         &self,
@@ -303,6 +284,21 @@ impl ClaudeSessionRestarts {
             ended.move_admitted_account(provider_account_id);
         }
         is_held
+    }
+}
+
+// Marks the move waiting for `session_id`'s turn as relaunching, where one waits and no relaunch
+// runs; answers whether the caller starts that relaunch.
+pub(super) fn take_waiting_account_move(
+    table: &mut ClaudeRestartTable,
+    session_id: SessionId,
+) -> bool {
+    match table.pending_account_moves.get_mut(&session_id) {
+        Some(moves) if !moves.is_relaunching && moves.next.is_some() => {
+            moves.is_relaunching = true;
+            true
+        }
+        Some(_) | None => false,
     }
 }
 
