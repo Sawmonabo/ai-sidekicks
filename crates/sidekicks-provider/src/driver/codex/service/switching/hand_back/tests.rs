@@ -14,10 +14,11 @@ use tokio::sync::oneshot;
 
 use crate::account::home_lock::AccountHomeLock;
 use crate::driver::codex::account::CodexAccountLegs;
-use crate::driver::codex::account::login::CODEX_LOGIN_START_METHOD;
 use crate::driver::codex::account::switch::move_codex_sessions;
+use crate::driver::codex::app_server_protocol::{
+    ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD, ACCOUNT_LOGIN_START_METHOD,
+};
 use crate::driver::codex::rate_limits::CodexRateLimitFiling;
-use crate::driver::codex::server_requests::CODEX_TOKEN_REFRESH_METHOD;
 use crate::driver::codex::service::registry::CodexServiceRegistry;
 use crate::driver::codex::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_account_service_for, start_scripted_switching_service,
@@ -195,7 +196,7 @@ async fn refuse_the_renewal(fixture: &mut Fixture) {
     fixture.switching.script.send(&json!({
         "jsonrpc": "2.0",
         "id": "refresh",
-        "method": CODEX_TOKEN_REFRESH_METHOD,
+        "method": ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD,
         "params": {"reason": "unauthorized", "previousAccountId": WORKSPACE_TO},
     }));
     let renewing = fixture.home_to.next_request("account/read").await;
@@ -314,7 +315,7 @@ async fn a_key_hand_back_sends_nothing_once_another_switch_landed() {
         matches!(refreshed, CodexHandBack::KeyToFollow),
         "the refresh was answered or no key hand-back was promised"
     );
-    assert_eq!(landed.methods, [CODEX_LOGIN_START_METHOD]);
+    assert_eq!(landed.methods, [ACCOUNT_LOGIN_START_METHOD]);
     assert_eq!(named, FirstRequestAfterMove::Unobserved);
     assert_eq!(switching.carried_account(), Some(other.clone()));
     assert_eq!(service.provider_account_id(), Some(other));

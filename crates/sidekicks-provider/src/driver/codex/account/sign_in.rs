@@ -25,9 +25,12 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::account::credential_home::CredentialHome;
-use crate::driver::codex::account::login::{CODEX_LOGIN_START_METHOD, CodexLoginAccountParams};
+use crate::driver::codex::account::login::CodexLoginAccountParams;
 use crate::driver::codex::account::{CodexAccountLegs, HomeService};
-use crate::driver::codex::app_server_protocol::CancelLoginAccountParams;
+use crate::driver::codex::app_server_protocol::{
+    ACCOUNT_LOGIN_CANCEL_METHOD, ACCOUNT_LOGIN_COMPLETED_METHOD, ACCOUNT_LOGIN_START_METHOD,
+    CancelLoginAccountParams,
+};
 use crate::driver::codex::auth_status::{
     CODEX_AUTH_PROBE_TIMEOUT, CodexAccountReading, read_codex_account, read_codex_auth_mode,
 };
@@ -41,18 +44,12 @@ use crate::driver::contract::account::{
 };
 use crate::driver::contract::error::{DriverError, bound_provider_words};
 
-/// The request that cancels a sign-in by its id.
-const LOGIN_CANCEL_METHOD: &str = "account/login/cancel";
-
 /// What Codex writes into a browser start's refusal when its callback port, and the fallback port
 /// beside it, are both held, as by the person's own `codex login` in a terminal.
 const CALLBACK_PORT_IN_USE: &str = "is already in use";
 
 /// The cancel's status for a login Codex no longer runs, as one that already ended.
 const LOGIN_NOT_FOUND_STATUS: &str = "notFound";
-
-/// The notice Codex sends, on every connection, once a sign-in ends.
-const LOGIN_COMPLETED_METHOD: &str = "account/login/completed";
 
 /// The host both arms' addresses are served from.
 const CODEX_SIGN_IN_HOST: &str = "auth.openai.com";
@@ -163,7 +160,8 @@ pub(super) async fn start_codex_sign_in(
     arm: ProviderSignInArm,
 ) -> Result<ProviderSignInHandle, DriverError> {
     let home_service = legs.take_home_service(provider_account_id, home.path().to_path_buf());
-    let (notices, received) = LoginNotices::open(LOGIN_COMPLETED_METHOD);
+    // Codex sends a sign-in's end on every connection, this detached one among them.
+    let (notices, received) = LoginNotices::open(ACCOUNT_LOGIN_COMPLETED_METHOD);
     let connection = match home_service
         .service()
         .open_detached_connection(notices)
@@ -399,7 +397,7 @@ async fn start_login(
         ProviderSignInArm::DeviceCode => CodexLoginAccountParams::ChatgptDeviceCode {},
     };
     let reply = connection
-        .request(CODEX_LOGIN_START_METHOD, &params)
+        .request(ACCOUNT_LOGIN_START_METHOD, &params)
         .await
         .map_err(read_start_refusal)?;
     let reply = read_codex_object::<LoginStartReply>(reply.get())
@@ -483,7 +481,7 @@ async fn send_cancel(
 ) -> Result<bool, CodexError> {
     let reply = connection
         .request(
-            LOGIN_CANCEL_METHOD,
+            ACCOUNT_LOGIN_CANCEL_METHOD,
             &CancelLoginAccountParams {
                 login_id: login_id.to_owned(),
             },

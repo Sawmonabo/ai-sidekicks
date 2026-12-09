@@ -10,8 +10,9 @@ use serde_json::value::RawValue;
 use tokio::sync::mpsc;
 
 use super::conversations::TerminalSeatClaim;
-use crate::driver::codex::app_server_protocol::ThreadUnsubscribeParams;
-use crate::driver::codex::event_normalizer::CODEX_THREAD_STATUS_CHANGED_METHOD;
+use crate::driver::codex::app_server_protocol::{
+    THREAD_STATUS_CHANGED_METHOD, THREAD_UNSUBSCRIBE_METHOD, ThreadUnsubscribeParams,
+};
 use crate::driver::codex::service::supervisor::CodexService;
 use crate::driver::codex::service::supervisor::routing::read_codex_frame_thread_id;
 use crate::driver::codex::session::background_terminals::list_codex_running_commands;
@@ -21,7 +22,7 @@ use crate::driver::codex::session::detached_conversation::{
 };
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::session::establishment::adoption::request_bare_thread_resume;
-use crate::driver::codex::session::slots::{CODEX_LET_GO_TIMEOUT, THREAD_UNSUBSCRIBE_METHOD};
+use crate::driver::codex::session::slots::CODEX_LET_GO_TIMEOUT;
 use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::driver::codex::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic};
 
@@ -82,7 +83,7 @@ impl CodexService {
         let conversations = self.terminal_conversations();
         conversations.observe_frame(method, params, thread_id);
         // Only a turn end is read here; a seat reads every command end of its own conversation.
-        if method != CODEX_THREAD_STATUS_CHANGED_METHOD || !is_list_change(method, params) {
+        if method != THREAD_STATUS_CHANGED_METHOD || !is_list_change(method, params) {
             return;
         }
         // A seat already on the conversation reads its commands again at this frame itself.

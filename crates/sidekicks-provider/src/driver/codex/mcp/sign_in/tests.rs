@@ -17,12 +17,12 @@ use sidekicks_platforms::{
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{
-    CODEX_CREDENTIALS_FILE, OAUTH_LOGIN_COMPLETED_METHOD, OAUTH_LOGIN_METHOD,
-    read_codex_saved_sign_in, sign_in_with_codex_client,
-};
+use super::{CODEX_CREDENTIALS_FILE, read_codex_saved_sign_in, sign_in_with_codex_client};
 use crate::driver::child_records::UnrecordedChildren;
 use crate::driver::codex::DESCRIPTOR;
+use crate::driver::codex::app_server_protocol::{
+    MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD, MCP_SERVER_OAUTH_LOGIN_METHOD,
+};
 use crate::driver::codex::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::driver::codex::service::registry::{CodexServiceRegistry, OneHome, home_socket_path};
 use crate::driver::codex::service::supervisor::test_service::{
@@ -172,7 +172,7 @@ async fn answer_logins(listener: Listener, codex_home: PathBuf) {
                     Some("initialize") => {
                         json!({"userAgent": "ai-sidekicks-daemon/0.130.0 (test)"})
                     }
-                    Some(OAUTH_LOGIN_METHOD) => {
+                    Some(MCP_SERVER_OAUTH_LOGIN_METHOD) => {
                         let saved = json!({"docs|key": saved(
                             request["params"]["name"].as_str().expect("a name"),
                             SERVER_ADDRESS,
@@ -181,7 +181,7 @@ async fn answer_logins(listener: Listener, codex_home: PathBuf) {
                         std::fs::write(codex_home.join(CODEX_CREDENTIALS_FILE), saved.to_string())
                             .expect("the stand-in saves its sign-in");
                         messages.push(json!({"jsonrpc": "2.0",
-                            "method": OAUTH_LOGIN_COMPLETED_METHOD,
+                            "method": MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD,
                             "params": {"name": request["params"]["name"],
                                 "loginId": "login-one", "success": true}}));
                         json!({"authorizationUrl": "https://auth.example.test/authorize",

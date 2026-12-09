@@ -15,12 +15,13 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::driver::codex::DESCRIPTOR;
-use crate::driver::codex::app_server_protocol::GetAccountRateLimitsParams;
+use crate::driver::codex::app_server_protocol::{
+    ACCOUNT_RATE_LIMITS_READ_METHOD, GetAccountRateLimitsParams,
+};
 use crate::driver::codex::service::supervisor::{CodexService, CodexServiceId};
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::usage_limit_signal::{
-    CODEX_ACCOUNT_RATE_LIMITS_READ_METHOD, CodexRateLimitObservation,
-    observe_codex_rate_limit_read, read_codex_epoch_seconds,
+    CodexRateLimitObservation, observe_codex_rate_limit_read, read_codex_epoch_seconds,
 };
 use crate::port::usage_sink::{ProviderQuotaWindow, UsageSink};
 
@@ -118,7 +119,7 @@ impl CodexRateLimitFiling {
         let reply = service
             .connection()?
             .request_ordered(
-                CODEX_ACCOUNT_RATE_LIMITS_READ_METHOD,
+                ACCOUNT_RATE_LIMITS_READ_METHOD,
                 // The reset-credit details cost Codex a second lookup the rows never carry.
                 &GetAccountRateLimitsParams {
                     exclude_reset_credit_details: Some(true),

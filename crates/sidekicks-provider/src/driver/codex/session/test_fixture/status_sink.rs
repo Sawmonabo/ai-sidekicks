@@ -8,7 +8,7 @@ use serde_json::json;
 use serde_json::value::RawValue;
 use sidekicks_std::mutex_lock::lock;
 
-use crate::driver::codex::event_normalizer::CODEX_MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD;
+use crate::driver::codex::app_server_protocol::MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD;
 use crate::driver::codex::session::inbound::CodexSessionInbound;
 use crate::driver::mcp_server::status::{McpServerStatusEmission, McpServerStatusSink};
 
@@ -30,7 +30,7 @@ pub(crate) fn mcp_server_startup(
     let params =
         json!({"threadId": thread_id, "name": server_name, "status": status, "error": error});
     CodexSessionInbound::Frame {
-        method: CODEX_MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD.to_owned(),
+        method: MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD.to_owned(),
         params: RawValue::from_string(params.to_string()).expect("the params are JSON"),
     }
 }

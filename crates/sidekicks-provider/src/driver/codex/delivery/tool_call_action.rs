@@ -12,6 +12,10 @@ use sidekicks_contracts::provider::tool_call::{ToolCallAction, ToolCallActionKin
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_policy::shell_commands::unwrap_shell_command_line;
 
+use crate::driver::codex::app_server_protocol::{
+    COMMAND_EXECUTION_ITEM_TYPE, FILE_CHANGE_ITEM_TYPE, IMAGE_VIEW_ITEM_TYPE,
+    MCP_TOOL_CALL_ITEM_TYPE, WEB_SEARCH_ITEM_TYPE,
+};
 use crate::driver::codex::delivery::rows::item_type;
 use crate::mcp::tool_name::compose_tool_server_tool_name;
 use crate::record_readers::{read_non_empty_string, read_url_host};
@@ -50,14 +54,14 @@ fn read_codex_item_action(
 ) -> Option<ToolCallAction> {
     let read = |member: &str| read_non_empty_string(item, member);
     match item_type(item) {
-        Some("commandExecution") => read("command").and_then(|command| {
+        Some(COMMAND_EXECUTION_ITEM_TYPE) => read("command").and_then(|command| {
             compose_tool_call_action(
                 ToolCallActionKind::Command,
                 &unwrap_shell_command_line(command, line_shells),
             )
         }),
         // The first change naming a path, read alone, so no patch is read again to name it.
-        Some("fileChange") => item
+        Some(FILE_CHANGE_ITEM_TYPE) => item
             .get("changes")
             .and_then(Value::as_array)
             .and_then(|changes| {
@@ -66,15 +70,17 @@ fn read_codex_item_action(
                     .find_map(|change| read_non_empty_string(change.as_object()?, "path"))
             })
             .and_then(|path| compose_tool_call_action(ToolCallActionKind::FileChange, path)),
-        Some("imageView") => read("path")
+        Some(IMAGE_VIEW_ITEM_TYPE) => read("path")
             .and_then(|path| compose_tool_call_action(ToolCallActionKind::FileRead, path)),
-        Some("webSearch") => Some(read_codex_web_search_action(item)),
-        Some("mcpToolCall") => read("server").zip(read("tool")).and_then(|(server, tool)| {
-            compose_tool_call_action(
-                ToolCallActionKind::Tool,
-                &compose_tool_server_tool_name(server, tool),
-            )
-        }),
+        Some(WEB_SEARCH_ITEM_TYPE) => Some(read_codex_web_search_action(item)),
+        Some(MCP_TOOL_CALL_ITEM_TYPE) => {
+            read("server").zip(read("tool")).and_then(|(server, tool)| {
+                compose_tool_call_action(
+                    ToolCallActionKind::Tool,
+                    &compose_tool_server_tool_name(server, tool),
+                )
+            })
+        }
         Some(_) | None => None,
     }
 }

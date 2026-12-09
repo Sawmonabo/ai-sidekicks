@@ -20,10 +20,12 @@ use crate::account::registry::{
 use crate::captured_logs::CapturedLogs;
 use crate::driver::codex::DESCRIPTOR;
 use crate::driver::codex::account::CodexAccountLegs;
-use crate::driver::codex::account::login::CODEX_LOGIN_START_METHOD;
+use crate::driver::codex::app_server_protocol::{
+    ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD, ACCOUNT_LOGIN_START_METHOD,
+};
 use crate::driver::codex::rate_limits::CodexRateLimitFiling;
 use crate::driver::codex::server_requests::{
-    CODEX_TOKEN_REFRESH_METHOD, compose_token_refresh_refusal, compose_unrouted_request_error,
+    compose_token_refresh_refusal, compose_unrouted_request_error,
 };
 use crate::driver::codex::service::registry::{CodexServiceRegistry, OneHome};
 use crate::driver::codex::service::supervisor::connection_events::DetachedConnectionEvents;
@@ -289,7 +291,7 @@ fn registered_lock(
 }
 
 async fn answer_login(scripted: &mut ScriptedCodexService) {
-    let login = scripted.next_request(CODEX_LOGIN_START_METHOD).await;
+    let login = scripted.next_request(ACCOUNT_LOGIN_START_METHOD).await;
     scripted
         .script
         .answer(&login, &json!({"type": "chatgptAuthTokens"}));
@@ -299,7 +301,7 @@ fn refresh_request(id: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
-        "method": CODEX_TOKEN_REFRESH_METHOD,
+        "method": ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD,
         "params": {"reason": "unauthorized", "previousAccountId": WORKSPACE},
     })
 }

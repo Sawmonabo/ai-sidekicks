@@ -22,10 +22,12 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::driver::codex::DESCRIPTOR;
+use crate::driver::codex::app_server_protocol::{
+    ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD, INITIALIZE_METHOD, INITIALIZED_METHOD,
+};
 use crate::driver::codex::event_normalizer::CODEX_OPT_OUT_NOTIFICATION_METHODS;
 use crate::driver::codex::server_requests::{
-    CODEX_TOKEN_REFRESH_METHOD, CodexAskKind, CodexRoutedMethod, CodexServerRequestResponder,
-    CodexTokenRefresher,
+    CodexAskKind, CodexRoutedMethod, CodexServerRequestResponder, CodexTokenRefresher,
 };
 use crate::driver::codex::session::errors::{CodexError, CodexUnansweredCause};
 use crate::driver::codex::transport::connection::asks::{HeldServerRequest, read_dropped_request};
@@ -258,7 +260,7 @@ pub(crate) async fn open_codex_connection(
         },
     });
     let reply = connection
-        .request_within("initialize", &initialize, handshake_timeout)
+        .request_within(INITIALIZE_METHOD, &initialize, handshake_timeout)
         .await?;
     connection.notify_initialized().await;
     Ok((connection, reply))
@@ -437,11 +439,18 @@ impl CodexAppServerConnection {
     // Sends `initialized`; a failure is reported, not returned, since the handshake answered and
     // the next request's failure is the one a caller acts on.
     async fn notify_initialized(&self) {
-        const METHOD: &str = "initialized";
-        let text = json!({ "jsonrpc": JSON_RPC_VERSION, "method": METHOD, "params": {} });
-        if let Err(error) = self.shared.send_text(METHOD, text.to_string()).await {
+        let text = json!({
+            "jsonrpc": JSON_RPC_VERSION,
+            "method": INITIALIZED_METHOD,
+            "params": {},
+        });
+        if let Err(error) = self
+            .shared
+            .send_text(INITIALIZED_METHOD, text.to_string())
+            .await
+        {
             CodexTransportDiagnostic::NotificationWriteFailed {
-                method: METHOD.to_owned(),
+                method: INITIALIZED_METHOD.to_owned(),
                 error: Box::new(error),
             }
             .report();
@@ -636,7 +645,10 @@ impl ConnectionShared {
                 tokio::spawn(Arc::clone(self).answer_routed_request(id, routed, params, decision));
             }
             None => match &self.token_refresher {
-                Some(refresher) if method == CODEX_TOKEN_REFRESH_METHOD => {
+                // Codex sends a token refresh to every initialized connection of a service running
+                // on tokens a client handed it, once a request is refused for its login; the first
+                // answer wins.
+                Some(refresher) if method == ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD => {
                     tokio::spawn(Arc::clone(self).answer_token_refresh(id, Arc::clone(refresher)));
                 }
                 Some(_) | None => {

@@ -15,10 +15,11 @@ use sidekicks_contracts::session::id::SessionId;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
+use crate::driver::codex::app_server_protocol::TURN_INTERRUPT_METHOD;
 use crate::driver::codex::lifecycle::CodexDriver;
 use crate::driver::codex::run::turn_interrupt::{
-    CodexRunningTurnInterrupt, CodexTurnInterrupt, TURN_INTERRUPT_METHOD,
-    interrupt_codex_running_turn, interrupt_codex_turn,
+    CodexRunningTurnInterrupt, CodexTurnInterrupt, interrupt_codex_running_turn,
+    interrupt_codex_turn,
 };
 use crate::driver::codex::service::home::CodexConversationHome;
 use crate::driver::codex::service::registry::CodexServiceRegistry;

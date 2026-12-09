@@ -12,8 +12,11 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::controls::methods::SessionMode;
 
-use crate::driver::codex::app_server_protocol::ThreadApproveGuardianDeniedActionParams;
-use crate::driver::codex::event_normalizer::CODEX_THREAD_SETTINGS_UPDATED_METHOD;
+use crate::driver::codex::app_server_protocol::{
+    THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD, THREAD_RESUME_METHOD,
+    THREAD_SETTINGS_UPDATE_METHOD, THREAD_SETTINGS_UPDATED_METHOD,
+    ThreadApproveGuardianDeniedActionParams,
+};
 use crate::driver::codex::permission_level::compose_codex_level_settings;
 use crate::driver::codex::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::driver::codex::session::calls::{call_codex_session, wait_for_codex_turns};
@@ -26,13 +29,9 @@ use crate::driver::codex::thread::settings::{
     CodexThreadSettingsUpdateParams, compose_codex_collaboration_mode, compose_codex_level_config,
     memories::compose_codex_bare_thread_resume_with_memory_switch,
 };
-use crate::driver::codex::thread::view::THREAD_RESUME_METHOD;
 use crate::driver::codex::transport::connection::{CodexAppServerConnection, read_codex_object};
 use crate::driver::run_control::OverrideDenialParams;
 use crate::driver::session_control::UpdatePermissionLevelParams;
-
-const THREAD_SETTINGS_UPDATE_METHOD: &str = "thread/settings/update";
-const APPROVE_GUARDIAN_DENIED_ACTION_METHOD: &str = "thread/approveGuardianDeniedAction";
 
 // The members of a `thread/settings/updated` the effort's read reads.
 #[derive(Deserialize)]
@@ -145,7 +144,7 @@ pub(crate) fn observe_codex_reasoning_effort(
     method: &str,
     params: &RawValue,
 ) {
-    if method != CODEX_THREAD_SETTINGS_UPDATED_METHOD {
+    if method != THREAD_SETTINGS_UPDATED_METHOD {
         return;
     }
     let Some(updated) = read_codex_object::<SettingsUpdatedFrame>(params.get()) else {
@@ -244,7 +243,7 @@ async fn send_approval(
     }
     connection
         .request(
-            APPROVE_GUARDIAN_DENIED_ACTION_METHOD,
+            THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD,
             &ThreadApproveGuardianDeniedActionParams { event, thread_id },
         )
         .await?;

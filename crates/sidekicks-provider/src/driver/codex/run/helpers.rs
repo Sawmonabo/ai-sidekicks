@@ -12,10 +12,10 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::driver::codex::DESCRIPTOR;
+use crate::driver::codex::app_server_protocol::TURN_INTERRUPT_METHOD;
 use crate::driver::codex::run::control::CodexRunControl;
 use crate::driver::codex::run::turn_interrupt::{
-    CodexRunningTurnInterrupt, CodexTurnInterrupt, TURN_INTERRUPT_METHOD,
-    interrupt_codex_running_turn,
+    CodexRunningTurnInterrupt, CodexTurnInterrupt, interrupt_codex_running_turn,
 };
 use crate::driver::codex::session::background_terminals::end_codex_running_commands;
 use crate::driver::codex::session::calls::call_codex_session;

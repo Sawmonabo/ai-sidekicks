@@ -21,6 +21,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::driver::codex::DESCRIPTOR;
+use crate::driver::codex::app_server_protocol::TURN_STARTED_METHOD;
 use crate::driver::codex::run::routes::CodexRunBinding;
 use crate::driver::codex::run::start::record::{CodexRunCallDependencies, route_accepted_turn};
 use crate::driver::codex::run::turn_interrupt::{CodexTurnInterrupt, interrupt_codex_turn};
@@ -34,8 +35,6 @@ use crate::driver::codex::transport::diagnostics::CodexTransportDiagnostic;
 use crate::driver::run_control::{DaemonTurnBinding, DaemonTurnBindingResolver, DaemonTurnProcess};
 use crate::port::run_host::RunHost;
 use crate::run::start_request::DaemonTurnStartRequest;
-
-const TURN_STARTED_METHOD: &str = "turn/started";
 
 /// What opening the run of a turn Codex started acts through beside the record's own.
 pub(crate) struct CodexSelfStartedTurnDependencies {

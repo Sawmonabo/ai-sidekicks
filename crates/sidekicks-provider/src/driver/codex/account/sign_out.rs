@@ -10,7 +10,7 @@ use sidekicks_platforms::Spawner;
 
 use crate::driver::ProviderAccountFolders;
 use crate::driver::codex::account::CodexAccountLegs;
-use crate::driver::codex::account::login::CODEX_ACCOUNT_LOGOUT_METHOD;
+use crate::driver::codex::app_server_protocol::ACCOUNT_LOGOUT_METHOD;
 use crate::driver::codex::service::command::run_codex_command_to_exit;
 use crate::driver::codex::service::home::{CodexHomeKind, CodexServiceHome};
 use crate::driver::codex::service::program::CodexInstalledProgram;
@@ -73,7 +73,7 @@ async fn log_out(service: &CodexService) -> Result<(), DriverError> {
         .await?;
     service
         .connection()?
-        .request(CODEX_ACCOUNT_LOGOUT_METHOD, &())
+        .request(ACCOUNT_LOGOUT_METHOD, &())
         .await?;
     Ok(())
 }

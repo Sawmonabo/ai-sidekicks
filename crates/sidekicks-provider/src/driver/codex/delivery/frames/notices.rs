@@ -6,12 +6,17 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 
 use crate::driver::codex::DESCRIPTOR;
+use crate::driver::codex::app_server_protocol::{
+    CONFIG_WARNING_METHOD, DEPRECATION_NOTICE_METHOD,
+    MODEL_PROVIDER_AUTH_RECOVERY_COMPLETED_METHOD, MODEL_PROVIDER_AUTH_RECOVERY_STARTED_METHOD,
+    MODEL_REROUTED_METHOD, MODEL_VERIFICATION_METHOD, TURN_MODERATION_METADATA_METHOD,
+    WARNING_METHOD, WINDOWS_WORLD_WRITABLE_WARNING_METHOD,
+};
 use crate::driver::codex::delivery::frames::CodexFrameDelivery;
 use crate::driver::codex::delivery::notices::{
     CodexWarningReading, hold_reroute, read_codex_config_warning, read_codex_deprecation_notice,
     read_codex_warning,
 };
-use crate::driver::codex::service::supervisor::routing::CODEX_CONFIG_WARNING_METHOD;
 use crate::driver::codex::session::state::CodexSessionRecord;
 use crate::driver::codex::transport::diagnostics::CodexTransportDiagnostic;
 use crate::record_readers::read_non_empty_string;
@@ -19,11 +24,11 @@ use crate::run::delivery::InboundDelivery;
 
 /// Frames that draw nothing and go to the daemon's log only.
 const CODEX_LOGGED_ONLY_METHODS: [&str; 5] = [
-    "turn/moderationMetadata",
-    "model/verification",
-    "modelProvider/authRecoveryStarted",
-    "modelProvider/authRecoveryCompleted",
-    "windows/worldWritableWarning",
+    TURN_MODERATION_METADATA_METHOD,
+    MODEL_VERIFICATION_METHOD,
+    MODEL_PROVIDER_AUTH_RECOVERY_STARTED_METHOD,
+    MODEL_PROVIDER_AUTH_RECOVERY_COMPLETED_METHOD,
+    WINDOWS_WORLD_WRITABLE_WARNING_METHOD,
 ];
 
 impl CodexFrameDelivery {
@@ -34,27 +39,28 @@ impl CodexFrameDelivery {
         members: &Map<String, Value>,
     ) {
         match method {
-            "warning" => match read_codex_warning(&mut record.delivery, record.session_id, members)
-            {
-                CodexWarningReading::Reroute(reroute) => {
-                    self.send_row(record, *reroute).await;
+            WARNING_METHOD => {
+                match read_codex_warning(&mut record.delivery, record.session_id, members) {
+                    CodexWarningReading::Reroute(reroute) => {
+                        self.send_row(record, *reroute).await;
+                    }
+                    CodexWarningReading::Notice(notice) => {
+                        self.send_notice(record, notice, method).await;
+                    }
+                    CodexWarningReading::None => {}
                 }
-                CodexWarningReading::Notice(notice) => {
-                    self.send_notice(record, notice, method).await;
-                }
-                CodexWarningReading::None => {}
-            },
-            "deprecationNotice" => {
+            }
+            DEPRECATION_NOTICE_METHOD => {
                 if let Some(notice) = read_codex_deprecation_notice(record.session_id, members) {
                     self.send_notice(record, notice, method).await;
                 }
             }
-            CODEX_CONFIG_WARNING_METHOD => {
+            CONFIG_WARNING_METHOD => {
                 if let Some(notice) = read_codex_config_warning(record.session_id, members) {
                     self.send_notice(record, notice, method).await;
                 }
             }
-            "model/rerouted" => {
+            MODEL_REROUTED_METHOD => {
                 let to_model = read_non_empty_string(members, "toModel");
                 // Marked in use first, so a model the price list lacks is fetched at the reroute.
                 if let Some(to_model) = to_model {
@@ -93,7 +99,7 @@ impl CodexFrameDelivery {
             provider: DESCRIPTOR.provider_id(),
             file: None,
         });
-        self.send_notice(record, notice, CODEX_CONFIG_WARNING_METHOD)
+        self.send_notice(record, notice, CONFIG_WARNING_METHOD)
             .await;
     }
 

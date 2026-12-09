@@ -17,7 +17,7 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use tokio::sync::oneshot;
 
-use crate::driver::codex::app_server_protocol::{TurnSteerParams, UserInput};
+use crate::driver::codex::app_server_protocol::{TURN_STEER_METHOD, TurnSteerParams, UserInput};
 use crate::driver::codex::delivery::frames::{CodexPromptHookRun, CodexTurnEnding};
 use crate::driver::codex::input_limit::message_too_large_refusal;
 use crate::driver::codex::intervention::CodexSteerAcknowledgment;
@@ -30,9 +30,6 @@ use crate::driver::codex::thread::view::read_steered_turn_id;
 use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::driver::contract::error::{DriverError, bound_failure_detail};
 use crate::driver::run_control::SteerTurnEndedError;
-
-/// Codex's request that adds input to a running turn.
-pub(crate) const CODEX_TURN_STEER_METHOD: &str = "turn/steer";
 
 /// The words of Codex's refusals of a steer whose turn is no longer there to take it: it ended,
 /// another turn runs, or the running turn takes no steer.
@@ -287,7 +284,7 @@ async fn send_codex_steer(
     let reply = send
         .connection
         .request(
-            CODEX_TURN_STEER_METHOD,
+            TURN_STEER_METHOD,
             &TurnSteerParams {
                 thread_id: send.thread_id,
                 input,

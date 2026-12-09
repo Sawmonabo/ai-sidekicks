@@ -16,6 +16,7 @@ use sidekicks_std::port_registration::PortRegistration;
 use crate::callback_tools::host::CallbackToolHost;
 use crate::compaction_wait::PendingCompactionRegistry;
 use crate::driver::SessionSpawnContextResolver;
+use crate::driver::codex::app_server_protocol::{THREAD_RESUME_METHOD, THREAD_START_METHOD};
 use crate::driver::codex::auth_status::classify_codex_resume_recovery_condition;
 use crate::driver::codex::capabilities::{find_codex_model_row, read_codex_service_model_catalog};
 use crate::driver::codex::commands::CodexProviderCommandCache;
@@ -58,8 +59,7 @@ use crate::driver::codex::thread::settings::{
     compose_codex_thread_start_params,
 };
 use crate::driver::codex::thread::view::{
-    CodexThreadStatus, THREAD_RESUME_METHOD, THREAD_START_METHOD, assert_codex_thread_profile,
-    read_thread, read_thread_reasoning_effort,
+    CodexThreadStatus, assert_codex_thread_profile, read_thread, read_thread_reasoning_effort,
 };
 use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::driver::contract::error::{DriverError, bound_failure_detail};

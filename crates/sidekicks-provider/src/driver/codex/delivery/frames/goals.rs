@@ -11,15 +11,12 @@ use sidekicks_contracts::session::goal::{
 };
 use sidekicks_contracts::wire::text::FreeFormText;
 
-use crate::driver::codex::app_server_protocol::ThreadGoalStatus;
+use crate::driver::codex::app_server_protocol::{THREAD_GOAL_CLEARED_METHOD, ThreadGoalStatus};
 use crate::driver::codex::delivery::frames::CodexFrameDelivery;
 use crate::driver::codex::session::state::CodexSessionRecord;
 use crate::driver::codex::transport::diagnostics::{CodexGoalDropReason, CodexTransportDiagnostic};
 use crate::record_readers::read_non_empty_string;
 use crate::run::delivery::{InboundDelivery, SessionScopedRow};
-
-// The notification Codex sends once a conversation's goal is cleared.
-const CODEX_GOAL_CLEARED_METHOD: &str = "thread/goal/cleared";
 
 impl CodexFrameDelivery {
     /// Appends the goal row a `thread/goal/updated` or `thread/goal/cleared` frame draws.
@@ -32,7 +29,7 @@ impl CodexFrameDelivery {
         let thread_id = read_non_empty_string(members, "threadId");
         let run_routes = &self.dependencies.run_routes;
         let is_own_thread = thread_id == Some(record.thread_id.as_str());
-        let is_cleared = method == CODEX_GOAL_CLEARED_METHOD;
+        let is_cleared = method == THREAD_GOAL_CLEARED_METHOD;
         if is_own_thread && let Some(replace) = run_routes.goal_replace(record.session_id) {
             // The replace's clear and its updates before the awaited one: the awaited goal's row
             // stands for them all.

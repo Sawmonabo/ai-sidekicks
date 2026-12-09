@@ -17,11 +17,14 @@ use crate::capability::probe::{
     assert_admissible_detection,
 };
 use crate::driver::capabilities::DriverCapabilityFlag;
+use crate::driver::codex::app_server_protocol::{
+    SKILLS_LIST_METHOD, THREAD_COMPACT_START_METHOD, THREAD_GOAL_CLEAR_METHOD,
+    THREAD_GOAL_SET_METHOD, THREAD_START_METHOD, TURN_START_METHOD, TURN_STEER_METHOD,
+};
 use crate::driver::codex::capabilities::read_codex_capabilities;
 use crate::driver::codex::service::supervisor::CodexService;
 use crate::driver::codex::service::supervisor::connection_events::DetachedConnectionEvents;
 use crate::driver::codex::session::errors::CodexError;
-use crate::driver::codex::thread::view::TURN_START_METHOD;
 use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::GetCapabilitiesResult;
@@ -37,7 +40,7 @@ pub(super) const CAPABILITY_PROBE_RULES: CapabilityProbeRules = CapabilityProbeR
     detection: detection_of,
     negative_control: "zzq/nonexistent_method",
     // Each starts a turn or a thread.
-    prohibited_names: &[TURN_START_METHOD, "thread/start"],
+    prohibited_names: &[TURN_START_METHOD, THREAD_START_METHOD],
     classify_reply,
 };
 
@@ -46,17 +49,17 @@ pub(super) const CAPABILITY_PROBE_RULES: CapabilityProbeRules = CapabilityProbeR
 const fn detection_of(flag: DriverCapabilityFlag) -> CapabilityDetection {
     match flag {
         DriverCapabilityFlag::Steer => CapabilityDetection::Probed {
-            probe_names: &["turn/steer"],
+            probe_names: &[TURN_STEER_METHOD],
         },
         // The setter alone would report a build that cannot clear a goal as fully capable.
         DriverCapabilityFlag::SessionGoals => CapabilityDetection::Probed {
-            probe_names: &["thread/goal/set", "thread/goal/clear"],
+            probe_names: &[THREAD_GOAL_SET_METHOD, THREAD_GOAL_CLEAR_METHOD],
         },
         DriverCapabilityFlag::ContextCompaction => CapabilityDetection::Probed {
-            probe_names: &["thread/compact/start"],
+            probe_names: &[THREAD_COMPACT_START_METHOD],
         },
         DriverCapabilityFlag::ProviderCommands => CapabilityDetection::Probed {
-            probe_names: &["skills/list"],
+            probe_names: &[SKILLS_LIST_METHOD],
         },
         // Using a tool server can be decided only by calling one, which spends a turn and does
         // the tool's work.

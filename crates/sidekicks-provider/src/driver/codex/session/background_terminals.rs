@@ -6,18 +6,13 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::driver::codex::app_server_protocol::{
-    ThreadBackgroundTerminalsCleanParams, ThreadBackgroundTerminalsListParams,
-    ThreadBackgroundTerminalsTerminateParams,
+    THREAD_BACKGROUND_TERMINALS_CLEAN_METHOD, THREAD_BACKGROUND_TERMINALS_LIST_METHOD,
+    THREAD_BACKGROUND_TERMINALS_TERMINATE_METHOD, ThreadBackgroundTerminalsCleanParams,
+    ThreadBackgroundTerminalsListParams, ThreadBackgroundTerminalsTerminateParams,
 };
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::transport::connection::{CodexAppServerConnection, read_codex_object};
 use crate::driver::codex::transport::diagnostics::CodexTeardownStep;
-
-const BACKGROUND_TERMINALS_LIST_METHOD: &str = "thread/backgroundTerminals/list";
-
-const BACKGROUND_TERMINALS_TERMINATE_METHOD: &str = "thread/backgroundTerminals/terminate";
-
-const BACKGROUND_TERMINALS_CLEAN_METHOD: &str = "thread/backgroundTerminals/clean";
 
 /// The most pages one list read follows, so a cursor that never ends cannot spin the read.
 const BACKGROUND_TERMINALS_PAGE_LIMIT: usize = 20;
@@ -54,7 +49,7 @@ pub(crate) async fn list_codex_running_commands(
     for _page in 0..BACKGROUND_TERMINALS_PAGE_LIMIT {
         let reply = connection
             .request(
-                BACKGROUND_TERMINALS_LIST_METHOD,
+                THREAD_BACKGROUND_TERMINALS_LIST_METHOD,
                 &ThreadBackgroundTerminalsListParams {
                     cursor: cursor.take(),
                     limit: None,
@@ -65,7 +60,7 @@ pub(crate) async fn list_codex_running_commands(
         let page = read_codex_object::<TerminalsPage>(reply.get()).ok_or_else(|| {
             CodexError::Transport {
                 detail: format!(
-                    "The Codex service's \"{BACKGROUND_TERMINALS_LIST_METHOD}\" reply is \
+                    "The Codex service's \"{THREAD_BACKGROUND_TERMINALS_LIST_METHOD}\" reply is \
                      not a page."
                 ),
                 cause: None,
@@ -84,8 +79,8 @@ pub(crate) async fn list_codex_running_commands(
     }
     Err(CodexError::Transport {
         detail: format!(
-            "The Codex service's \"{BACKGROUND_TERMINALS_LIST_METHOD}\" kept naming another page \
-             past {BACKGROUND_TERMINALS_PAGE_LIMIT}."
+            "The Codex service's \"{THREAD_BACKGROUND_TERMINALS_LIST_METHOD}\" kept naming \
+             another page past {BACKGROUND_TERMINALS_PAGE_LIMIT}."
         ),
         cause: None,
     })
@@ -118,7 +113,7 @@ pub(crate) async fn end_codex_running_commands(
     }
     let cleaned = connection
         .request(
-            BACKGROUND_TERMINALS_CLEAN_METHOD,
+            THREAD_BACKGROUND_TERMINALS_CLEAN_METHOD,
             &ThreadBackgroundTerminalsCleanParams {
                 thread_id: thread_id.to_owned(),
             },
@@ -139,7 +134,7 @@ pub(crate) async fn terminate_codex_running_command(
 ) -> Result<bool, CodexError> {
     let reply = connection
         .request(
-            BACKGROUND_TERMINALS_TERMINATE_METHOD,
+            THREAD_BACKGROUND_TERMINALS_TERMINATE_METHOD,
             &ThreadBackgroundTerminalsTerminateParams {
                 process_id: process_id.to_owned(),
                 thread_id: thread_id.to_owned(),
@@ -149,8 +144,8 @@ pub(crate) async fn terminate_codex_running_command(
     let read =
         read_codex_object::<TerminateReply>(reply.get()).ok_or_else(|| CodexError::Transport {
             detail: format!(
-                "The Codex service's \"{BACKGROUND_TERMINALS_TERMINATE_METHOD}\" reply names no \
-                 \"terminated\"."
+                "The Codex service's \"{THREAD_BACKGROUND_TERMINALS_TERMINATE_METHOD}\" reply \
+                 names no \"terminated\"."
             ),
             cause: None,
         })?;

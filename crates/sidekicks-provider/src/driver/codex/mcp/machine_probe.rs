@@ -14,8 +14,10 @@ use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpSe
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use crate::driver::codex::app_server_protocol::{AskForApproval, SandboxMode, ThreadStartParams};
-use crate::driver::codex::event_normalizer::CODEX_MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD;
+use crate::driver::codex::app_server_protocol::{
+    AskForApproval, MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD, SandboxMode, THREAD_START_METHOD,
+    ThreadStartParams,
+};
 use crate::driver::codex::mcp::config::attribution::{PLUGINS_DEFAULT_KEY, PLUGINS_KEY};
 use crate::driver::codex::mcp::config::plugins::CodexPluginServer;
 use crate::driver::codex::mcp::config::{CodexMcpConfigReading, CodexMcpRoot};
@@ -27,7 +29,7 @@ use crate::driver::codex::session::detached_conversation::{
 };
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::thread::settings::MCP_SERVERS_KEY;
-use crate::driver::codex::thread::view::{THREAD_START_METHOD, read_thread};
+use crate::driver::codex::thread::view::read_thread;
 use crate::driver::codex::tools::normalize_codex_mcp_server_status_notification;
 use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::driver::mcp_server::read::{
@@ -438,7 +440,7 @@ async fn wait_for_startups(
         else {
             break;
         };
-        if method != CODEX_MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD {
+        if method != MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD {
             continue;
         }
         let Ok(notice) = serde_json::from_str::<Value>(params.get()) else {

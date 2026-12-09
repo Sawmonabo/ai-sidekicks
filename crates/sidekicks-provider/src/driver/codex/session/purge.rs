@@ -13,7 +13,7 @@ use sidekicks_std::elapsed::elapsed_ms_since;
 use sidekicks_std::error_description::describe_error;
 use tokio::time::Instant;
 
-use crate::driver::codex::app_server_protocol::ThreadDeleteParams;
+use crate::driver::codex::app_server_protocol::{THREAD_DELETE_METHOD, ThreadDeleteParams};
 use crate::driver::codex::service::home::CodexConversationHome;
 use crate::driver::codex::service::registry::CodexServiceRegistry;
 use crate::driver::codex::service::supervisor::{CodexService, CodexServiceId};
@@ -24,9 +24,6 @@ use crate::driver::codex::session::recovery::build_move::CodexServiceRestart;
 use crate::driver::codex::session::slots::let_go_codex_thread;
 use crate::driver::contract::error::DriverError;
 use crate::driver::session_control::PurgeSessionParams;
-
-/// Codex's request that deletes a stored conversation.
-const CODEX_THREAD_DELETE_METHOD: &str = "thread/delete";
 
 /// How long a conversation's `thread/delete` may wait for Codex's answer before the purge fails
 /// and restarts the service.
@@ -140,7 +137,7 @@ async fn delete_conversation(
     let deleted = service
         .connection()?
         .request_within(
-            CODEX_THREAD_DELETE_METHOD,
+            THREAD_DELETE_METHOD,
             &ThreadDeleteParams {
                 thread_id: thread_id.to_owned(),
             },

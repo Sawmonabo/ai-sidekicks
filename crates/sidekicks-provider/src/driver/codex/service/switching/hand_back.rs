@@ -24,9 +24,9 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 
 use crate::driver::codex::account::auth_file::CodexAuthTokens;
-use crate::driver::codex::account::login::CODEX_LOGIN_START_METHOD;
 use crate::driver::codex::account::switch::wait_for_move;
 use crate::driver::codex::account::token_refresh::CodexTokenRenewer;
+use crate::driver::codex::app_server_protocol::ACCOUNT_LOGIN_START_METHOD;
 use crate::driver::codex::auth_status::read_codex_auth_status;
 use crate::driver::codex::service::supervisor::CodexService;
 use crate::driver::codex::service::switching::{
@@ -329,7 +329,7 @@ impl CodexSwitchingAccount {
         let acknowledged = Arc::downgrade(service);
         let answer = connection
             .request_ordered(
-                CODEX_LOGIN_START_METHOD,
+                ACCOUNT_LOGIN_START_METHOD,
                 &params,
                 Box::new(move |answer: Option<&RawValue>| {
                     let Some(service) = answer.and(acknowledged.upgrade()) else {

@@ -19,15 +19,14 @@ use tokio::time::Instant;
 
 use crate::compaction_wait::PendingCompactionRegistry;
 use crate::driver::codex::DESCRIPTOR;
+use crate::driver::codex::app_server_protocol::{
+    CONTEXT_COMPACTION_ITEM_TYPE, ITEM_COMPLETED_METHOD, MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD,
+    THREAD_TOKEN_USAGE_UPDATED_METHOD, TURN_COMPLETED_METHOD,
+};
 use crate::driver::codex::delivery::children::{CodexHelperStart, read_codex_helper_thread};
 use crate::driver::codex::delivery::frames::turns::codex_compaction_wait_key;
 use crate::driver::codex::delivery::frames::{CodexFrameDelivery, CodexFrameDispatch};
-use crate::driver::codex::delivery::rows::CODEX_CONTEXT_COMPACTION_ITEM_TYPE;
-use crate::driver::codex::event_normalizer::{
-    CODEX_ITEM_COMPLETED_METHOD, CODEX_MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD,
-    CODEX_THREAD_TOKEN_USAGE_METHOD, CODEX_TURN_COMPLETED_METHOD,
-    classify_codex_frame_family_for_routing,
-};
+use crate::driver::codex::event_normalizer::classify_codex_frame_family_for_routing;
 use crate::driver::codex::mcp::status_list::list_codex_mcp_server_statuses;
 use crate::driver::codex::service::supervisor::routing::{
     CodexFrameThreads, CodexSpawnedHelper, read_codex_frame_threads,
@@ -306,7 +305,7 @@ impl CodexSessionRouting {
         // A spawn item rides its parent's turn, so the frame's own conversation is the parent.
         // `item/started` registers nothing: the router holds the helper's frames until the item
         // completes.
-        if frame.method == CODEX_ITEM_COMPLETED_METHOD
+        if frame.method == ITEM_COMPLETED_METHOD
             && let Some(parent_thread_id) = &frame.thread_id
         {
             let mut registered = Vec::new();
@@ -385,7 +384,7 @@ impl CodexSessionRouting {
             report(
                 record,
                 DriverDiagnosticKind::ThreadDuplicateChildAnnouncement,
-                Some(CODEX_ITEM_COMPLETED_METHOD),
+                Some(ITEM_COMPLETED_METHOD),
                 "duplicate child-thread announcement for an already-registered child; usage base \
                  retained and no second started emission",
                 [("childThreadId", Value::from(child_thread_id))],
@@ -482,14 +481,14 @@ impl CodexSessionRouting {
         route: &ThreadFrameRoute,
         routed: &mut CodexRoutedFrames,
     ) -> Option<CumulativeUsageReading> {
-        if frame.method != CODEX_THREAD_TOKEN_USAGE_METHOD {
+        if frame.method != THREAD_TOKEN_USAGE_UPDATED_METHOD {
             return None;
         }
         let Some(mut reading) = read_codex_token_usage(&frame.params) else {
             report(
                 record,
                 DriverDiagnosticKind::UsageAxisReadingRejected,
-                Some(CODEX_THREAD_TOKEN_USAGE_METHOD),
+                Some(THREAD_TOKEN_USAGE_UPDATED_METHOD),
                 "the provider's token-usage notification carried no readable cumulative \
                  breakdown; nothing was metered for this reading",
                 [("threadId", Value::from(frame.thread_id.clone()))],
@@ -574,7 +573,7 @@ impl CodexSessionRouting {
     // since the record's has moved on at a rewind; an unarmed key settles nothing. The item states
     // no boundary position.
     fn observe_compaction_item(&self, record: &CodexSessionRecord, frame: &CodexRoutableFrame) {
-        if frame.method != CODEX_ITEM_COMPLETED_METHOD {
+        if frame.method != ITEM_COMPLETED_METHOD {
             return;
         }
         let Some(thread_id) = &frame.thread_id else {
@@ -583,7 +582,7 @@ impl CodexSessionRouting {
         // Only the item's type is read; params that do not read as an object settle nothing.
         let item_type = read_codex_object::<CompletedItemFrame>(frame.params.get())
             .and_then(|completed| completed.item?.item_type);
-        if item_type.as_deref() != Some(CODEX_CONTEXT_COMPACTION_ITEM_TYPE) {
+        if item_type.as_deref() != Some(CONTEXT_COMPACTION_ITEM_TYPE) {
             return;
         }
         self.pending_compactions
@@ -592,14 +591,15 @@ impl CodexSessionRouting {
 
     // Lets go of a helper whose turn ended: its router entry and usage base, and for a subagent
     // its child run. A held helper's turn ends as the daemon's instead, the helper kept here and
-    // its run left waiting on the person.
+    // its run left waiting on the person. Codex sends no frame for a thread's end, so a turn's
+    // end is the terminal signal for a session and its children alike.
     async fn complete_child_on_terminal(
         &mut self,
         delivery: &CodexFrameDelivery,
         record: &mut CodexSessionRecord,
         frame: &CodexRoutableFrame,
     ) {
-        if frame.method != CODEX_TURN_COMPLETED_METHOD || !is_terminal_turn(&frame.params) {
+        if frame.method != TURN_COMPLETED_METHOD || !is_terminal_turn(&frame.params) {
             return;
         }
         let Some(thread_id) = &frame.thread_id else {
@@ -698,7 +698,7 @@ impl CodexRoutedFrames {
 // Once the last server of a startup round settles, the leg lists its servers with their tools,
 // which a startup never names, on the session's task, so no list lands after a later startup.
 async fn report_mcp_server_startup(record: &mut CodexSessionRecord, frame: &CodexRoutableFrame) {
-    if frame.method != CODEX_MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD
+    if frame.method != MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD
         || frame.thread_id.as_deref() != Some(record.thread_id.as_str())
     {
         return;
@@ -733,7 +733,7 @@ async fn report_mcp_server_startup(record: &mut CodexSessionRecord, frame: &Code
         report(
             record,
             DriverDiagnosticKind::McpServerStatusRejected,
-            Some(CODEX_MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD),
+            Some(MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD),
             &rejection.reason,
             [],
         );

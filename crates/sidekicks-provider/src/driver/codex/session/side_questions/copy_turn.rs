@@ -20,8 +20,9 @@ use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::driver::codex::DESCRIPTOR;
-use crate::driver::codex::event_normalizer::{
-    CODEX_ITEM_COMPLETED_METHOD, CODEX_THREAD_TOKEN_USAGE_METHOD, CODEX_TURN_COMPLETED_METHOD,
+use crate::driver::codex::app_server_protocol::{
+    AGENT_MESSAGE_ITEM_TYPE, ITEM_COMPLETED_METHOD, THREAD_TOKEN_USAGE_UPDATED_METHOD,
+    TURN_COMPLETED_METHOD,
 };
 use crate::driver::codex::pricing::{CodexRecorderPricing, compose_codex_request_facts};
 use crate::driver::codex::service::supervisor::CodexService;
@@ -36,9 +37,6 @@ use crate::usage_delta_accountant::{
     CumulativeUsageReading, MeteredUsageDelta, ThreadBaseEstablishment, UsageAxisCounts,
     UsageDeltaAccountant, UsageRequestFacts,
 };
-
-/// The item type of an agent's reply, a copy's among them.
-pub(crate) const CODEX_AGENT_MESSAGE_ITEM_TYPE: &str = "agentMessage";
 
 /// Why a copy's turn gave no answer when Codex named no error.
 const NO_ANSWER_DETAIL: &str = "The copy's turn ended with no answer.";
@@ -152,13 +150,13 @@ impl CopyTurnMeter {
             ));
         }
         match method {
-            CODEX_ITEM_COMPLETED_METHOD => read_codex_object::<CopyFrame>(params.get())
+            ITEM_COMPLETED_METHOD => read_codex_object::<CopyFrame>(params.get())
                 .and_then(|frame| frame.item)
-                .filter(|item| item.item_type.as_deref() == Some(CODEX_AGENT_MESSAGE_ITEM_TYPE))
+                .filter(|item| item.item_type.as_deref() == Some(AGENT_MESSAGE_ITEM_TYPE))
                 .and_then(|item| item.text)
                 .filter(|text| !text.is_empty())
                 .map_or(CopyFrameReading::Other, CopyFrameReading::Reply),
-            CODEX_THREAD_TOKEN_USAGE_METHOD => read_codex_token_usage(params)
+            THREAD_TOKEN_USAGE_UPDATED_METHOD => read_codex_token_usage(params)
                 .and_then(|reading| self.meter_reading(reading))
                 .map_or(CopyFrameReading::Other, |mut delta| {
                     delta.sighting = compose_codex_sighting(
@@ -169,7 +167,7 @@ impl CopyTurnMeter {
                     );
                     CopyFrameReading::Usage(Box::new(delta))
                 }),
-            CODEX_TURN_COMPLETED_METHOD => CopyFrameReading::Ended(
+            TURN_COMPLETED_METHOD => CopyFrameReading::Ended(
                 read_codex_object::<CopyFrame>(params.get()).and_then(|frame| frame.turn),
             ),
             _ => CopyFrameReading::Other,

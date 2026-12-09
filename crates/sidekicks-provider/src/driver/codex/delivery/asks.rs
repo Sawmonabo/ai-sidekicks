@@ -38,6 +38,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::background_work::BackgroundWorkForms;
+use crate::driver::codex::app_server_protocol::{
+    COMMAND_EXECUTION_ITEM_TYPE, FILE_CHANGE_ITEM_TYPE,
+};
 use crate::driver::codex::attachments::compose_codex_text_input;
 use crate::driver::codex::delivery::ask_action::read_codex_ask_action;
 use crate::driver::codex::delivery::asks::questions::read_codex_question_prompts;
@@ -808,8 +811,8 @@ fn compose_correction_key(action: &ProviderAskAction) -> Option<String> {
 // The tool each built-in approval asks about, by its item type.
 fn codex_approval_tool(method: CodexRoutedMethod) -> Option<&'static str> {
     match method {
-        CodexRoutedMethod::CommandExecutionApproval => Some("commandExecution"),
-        CodexRoutedMethod::FileChangeApproval => Some("fileChange"),
+        CodexRoutedMethod::CommandExecutionApproval => Some(COMMAND_EXECUTION_ITEM_TYPE),
+        CodexRoutedMethod::FileChangeApproval => Some(FILE_CHANGE_ITEM_TYPE),
         CodexRoutedMethod::PermissionsApproval => Some("permissions"),
         CodexRoutedMethod::ToolCall
         | CodexRoutedMethod::UserInputRequest

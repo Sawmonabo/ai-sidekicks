@@ -16,6 +16,10 @@ use sidekicks_contracts::session::controls::events::{
 };
 use sidekicks_contracts::wire::text::{ComposedText, FreeFormText};
 
+use crate::driver::codex::app_server_protocol::{
+    AUTO_APPROVAL_REVIEW_STRICT_REVIEW_REQUIRED_METHOD, ITEM_AUTO_APPROVAL_REVIEW_COMPLETED_METHOD,
+    TURN_COMPLETED_METHOD,
+};
 use crate::driver::codex::delivery::memory::CodexDeliveryMemory;
 use crate::driver::codex::delivery::reviewer::assessment::{
     GuardianAssessmentAction, GuardianAssessmentEvent, GuardianAssessmentStatus,
@@ -32,9 +36,6 @@ mod assessment;
 /// The sentence Codex's own app writes for a required review, which carries no words of its own.
 const CODEX_REVIEW_REQUIRED_SENTENCE: &str =
     "This request requires additional safety checks, some tool calls might take extra time";
-
-/// The frame that ends a review.
-const CODEX_REVIEW_COMPLETED_METHOD: &str = "item/autoApprovalReview/completed";
 
 /// A flag the reviewer writes on `run` about the event `about_event_id`; with no such event, which
 /// was never written, it is reported rather than written.
@@ -124,7 +125,7 @@ pub(crate) fn complete_codex_review(
             run: run.clone(),
             signal: ModerationReviewSignal::ReviewWarning,
             text,
-            method: CODEX_REVIEW_COMPLETED_METHOD,
+            method: ITEM_AUTO_APPROVAL_REVIEW_COMPLETED_METHOD,
             turn_id: read_non_empty_string(params, "turnId").map(str::to_owned),
         });
     let is_block = status.is_some_and(GuardianAssessmentStatus::is_block);
@@ -147,7 +148,7 @@ pub(crate) fn require_codex_review(
         signal: ModerationReviewSignal::ReviewRequired,
         text: read_provider_words(CODEX_REVIEW_REQUIRED_SENTENCE)
             .expect("the sentence is non-blank and within the cap"),
-        method: "autoApprovalReview/strictReviewRequired",
+        method: AUTO_APPROVAL_REVIEW_STRICT_REVIEW_REQUIRED_METHOD,
         turn_id: Some(turn_id.to_owned()),
     }
 }
@@ -169,7 +170,7 @@ pub(crate) fn end_codex_review_turn(
         about_event_id,
         signal: ModerationReviewSignal::ReviewWarning,
         text: read_provider_words(&warning)?,
-        method: "turn/completed",
+        method: TURN_COMPLETED_METHOD,
         turn_id: turn_id.map(str::to_owned),
     })
 }

@@ -2,15 +2,12 @@
 //! turn's own `turn/completed` follows, which is when it has ended. A conversation's running turn
 //! is found as its newest one and stopped the same way.
 
-use crate::driver::codex::app_server_protocol::TurnInterruptParams;
+use crate::driver::codex::app_server_protocol::{TURN_INTERRUPT_METHOD, TurnInterruptParams};
 use crate::driver::codex::session::errors::{CODEX_INVALID_REQUEST_CODE, CodexError};
 use crate::driver::codex::session::history::read_codex_newest_turn;
 use crate::driver::codex::session::owed_turn_ends::read_codex_listed_turn;
 use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::driver::codex::turn_evidence::CodexTurnStatus;
-
-/// The method that stops a turn.
-pub(crate) const TURN_INTERRUPT_METHOD: &str = "turn/interrupt";
 
 /// Codex's words when the conversation runs no turn, or the turn named is the one that just ended.
 const NO_ACTIVE_TURN_MESSAGE: &str = "no active turn to interrupt";

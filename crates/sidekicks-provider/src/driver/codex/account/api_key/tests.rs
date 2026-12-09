@@ -7,7 +7,8 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 
 use super::hand_resupplied_codex_key;
 use crate::driver::ProviderAccountFolders;
-use crate::driver::codex::account::login::{CODEX_LOGIN_START_METHOD, CodexLoginAccountParams};
+use crate::driver::codex::account::login::CodexLoginAccountParams;
+use crate::driver::codex::app_server_protocol::ACCOUNT_LOGIN_START_METHOD;
 use crate::driver::codex::service::registry::CodexServiceRegistry;
 use crate::driver::codex::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_api_key_service_for,
@@ -40,7 +41,7 @@ async fn a_resupplied_key_reaches_the_running_key_service_and_no_other() {
         async {
             let login = tokio::time::timeout(
                 Duration::from_secs(5),
-                on_a.next_request(CODEX_LOGIN_START_METHOD),
+                on_a.next_request(ACCOUNT_LOGIN_START_METHOD),
             )
             .await
             .expect("A's service is sent the key's login");

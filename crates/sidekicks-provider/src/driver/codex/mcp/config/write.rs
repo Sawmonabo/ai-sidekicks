@@ -12,7 +12,8 @@ use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWr
 use sidekicks_std::file::atomic_write::AtomicWriteError;
 
 use crate::driver::codex::app_server_protocol::{
-    ConfigBatchWriteParams, ConfigEdit, MergeStrategy,
+    CONFIG_BATCH_WRITE_METHOD, CONFIG_MCP_SERVER_RELOAD_METHOD, ConfigBatchWriteParams, ConfigEdit,
+    MergeStrategy,
 };
 use crate::driver::codex::lifecycle::CodexDriver;
 use crate::driver::codex::mcp::config::compose::before_members;
@@ -29,12 +30,6 @@ use crate::driver::mcp_server::write::{
     McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
     provider_words_without_values,
 };
-
-/// The request that writes several key paths of Codex's user config at once.
-const CONFIG_BATCH_WRITE_METHOD: &str = "config/batchWrite";
-
-/// The request that has the running service read its MCP servers from its config again.
-const MCP_SERVER_RELOAD_METHOD: &str = "config/mcpServer/reload";
 
 /// The member of a refused write's `data` that names why Codex refused it.
 const CONFIG_WRITE_ERROR_CODE_MEMBER: &str = "config_write_error_code";
@@ -419,7 +414,7 @@ fn project_file_failure(error: &CodexProjectFileError) -> McpServerWriteOutcome 
 /// Codex's words where it answered with some. Nothing is retried.
 async fn reload_mcp_servers(connection: &CodexAppServerConnection) -> Option<String> {
     let error = connection
-        .request(MCP_SERVER_RELOAD_METHOD, &())
+        .request(CONFIG_MCP_SERVER_RELOAD_METHOD, &())
         .await
         .err()?;
     Some(

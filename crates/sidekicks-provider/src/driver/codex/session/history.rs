@@ -8,11 +8,11 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
 
 use crate::driver::codex::app_server_protocol::{
-    SortDirection, ThreadItemsListParams, ThreadResumeInitialTurnsPageParams,
-    ThreadTurnsListParams, TurnItemsView,
+    AGENT_MESSAGE_ITEM_TYPE, SortDirection, THREAD_ITEMS_LIST_METHOD, THREAD_TURNS_LIST_METHOD,
+    ThreadItemsListParams, ThreadResumeInitialTurnsPageParams, ThreadTurnsListParams,
+    TurnItemsView, USER_MESSAGE_ITEM_TYPE,
 };
 use crate::driver::codex::session::errors::CodexError;
-use crate::driver::codex::session::side_questions::copy_turn::CODEX_AGENT_MESSAGE_ITEM_TYPE;
 use crate::driver::codex::transport::connection::{CodexAppServerConnection, read_codex_object};
 
 /// The largest page `thread/turns/list` returns.
@@ -25,10 +25,6 @@ const CODEX_NOT_MATERIALIZED_MESSAGE: &str = "is not materialized yet";
 /// yet written, which holds no turn on record either; its message ends with the second.
 const CODEX_UNWRITTEN_ROLLOUT_MESSAGES: [&str; 2] =
     ["failed to read session metadata", " is empty"];
-
-const THREAD_TURNS_LIST_METHOD: &str = "thread/turns/list";
-
-const THREAD_ITEMS_LIST_METHOD: &str = "thread/items/list";
 
 /// The continuation a `thread/items/list` page names, sent back as it came: the daemon pages
 /// forward only, so it never sends Codex's item anchor.
@@ -347,7 +343,7 @@ pub(crate) async fn read_codex_turn_reply(
         let newest_reply = page.data.iter().find_map(|entry| {
             let item = read_codex_object::<ListedItemEntry>(entry.get())?.item?;
             read_codex_object::<ListedAgentMessage>(item.get())
-                .filter(|item| item.item_type.as_deref() == Some(CODEX_AGENT_MESSAGE_ITEM_TYPE))?
+                .filter(|item| item.item_type.as_deref() == Some(AGENT_MESSAGE_ITEM_TYPE))?
                 .text
         });
         if newest_reply.is_some() {
@@ -393,7 +389,7 @@ impl CodexSoughtMessage<'_> {
     // Whether a listed item is the person's message sought, or the opener of the turn it rode in.
     fn is_held_by(&self, item: &RawValue) -> bool {
         read_codex_object::<ListedUserMessage>(item.get()).is_some_and(|message| {
-            message.item_type.as_deref() == Some("userMessage")
+            message.item_type.as_deref() == Some(USER_MESSAGE_ITEM_TYPE)
                 && message.client_id.as_deref().is_some_and(|client_id| {
                     client_id == self.message_id || self.opener_id == Some(client_id)
                 })

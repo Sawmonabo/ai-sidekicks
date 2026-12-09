@@ -15,11 +15,12 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_std::error_description::describe_error;
 
 use crate::driver::codex::account::token_refresh::CodexTokenRefreshAnswer;
+use crate::driver::codex::app_server_protocol::ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD;
 use crate::driver::codex::server_requests::{
-    CODEX_OUTBOUND_ANSWER_TOO_LARGE_REASON, CODEX_TOKEN_REFRESH_METHOD, CodexAskKind,
-    CodexInboundServerRequest, CodexRoutedMethod, CodexServerRequestAnswer,
-    CodexServerRequestDecision, CodexTokenRefresher, CodexUnadjudicatedAsk,
-    compose_token_refresh_refusal, compose_unrouted_request_error, is_codex_server_request_method,
+    CODEX_OUTBOUND_ANSWER_TOO_LARGE_REASON, CodexAskKind, CodexInboundServerRequest,
+    CodexRoutedMethod, CodexServerRequestAnswer, CodexServerRequestDecision, CodexTokenRefresher,
+    CodexUnadjudicatedAsk, compose_token_refresh_refusal, compose_unrouted_request_error,
+    is_codex_server_request_method,
 };
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::transport::connection::{
@@ -205,11 +206,14 @@ impl ConnectionShared {
             }),
         };
         let sent = match encoded {
-            Ok(text) => self.send_text(CODEX_TOKEN_REFRESH_METHOD, text).await,
+            Ok(text) => {
+                self.send_text(ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD, text)
+                    .await
+            }
             Err(error) => Err(encoding_failure(error)),
         };
         if let Err(error) = sent {
-            report_answer_write_failure(CODEX_TOKEN_REFRESH_METHOD, error);
+            report_answer_write_failure(ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD, error);
         }
     }
 

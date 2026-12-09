@@ -7,7 +7,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 
-use crate::driver::codex::app_server_protocol::ThreadResumeParams;
+use crate::driver::codex::app_server_protocol::{THREAD_RESUME_METHOD, ThreadResumeParams};
 use crate::driver::codex::output_speed::read_codex_declared_tier;
 use crate::driver::codex::service::supervisor::CodexService;
 use crate::driver::codex::session::controls::update_codex_session_mode;
@@ -17,7 +17,7 @@ use crate::driver::codex::session::history::{
 };
 use crate::driver::codex::session::state::CodexSessionRecord;
 use crate::driver::codex::thread::view::{
-    CodexThreadStatus, THREAD_RESUME_METHOD, read_thread, read_thread_reasoning_effort,
+    CodexThreadStatus, read_thread, read_thread_reasoning_effort,
 };
 use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::driver::session_control::{DriverResumeResult, ResumedRunAnswer};

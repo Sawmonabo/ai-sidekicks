@@ -17,11 +17,11 @@ use sidekicks_contracts::run::subagent::{SubagentId, SubagentLifecyclePayload};
 use sidekicks_contracts::wire::text::FreeFormText;
 
 use crate::driver::codex::DESCRIPTOR;
+use crate::driver::codex::app_server_protocol::{ITEM_COMPLETED_METHOD, TURN_COMPLETED_METHOD};
 use crate::driver::codex::delivery::frames::CodexFrameDelivery;
 use crate::driver::codex::delivery::memory::{CodexBoundChildRun, CodexChildRun, CodexSpawnCall};
 use crate::driver::codex::delivery::reviewer::end_codex_review_turn;
 use crate::driver::codex::delivery::rows::CodexRowRun;
-use crate::driver::codex::event_normalizer::CODEX_ITEM_COMPLETED_METHOD;
 use crate::driver::codex::session::establishment::helpers::bind_codex_helper_run;
 use crate::driver::codex::session::state::CodexSessionRecord;
 use crate::driver::codex::thread::view::{CodexThreadReading, request_thread_reading};
@@ -339,7 +339,7 @@ impl CodexFrameDelivery {
             row: completed,
             content: None,
         };
-        self.send(record, row, "turn/completed").await;
+        self.send(record, row, TURN_COMPLETED_METHOD).await;
         let mut change = compose_codex_child_terminal(
             bound.child_run_id,
             turn_params.get(),
@@ -371,7 +371,7 @@ impl CodexFrameDelivery {
             is_daemon_interrupt_end: helper_route
                 .is_some_and(|route| route.is_interrupted_by_daemon),
         };
-        self.send(record, end, "turn/completed").await;
+        self.send(record, end, TURN_COMPLETED_METHOD).await;
     }
 
     // The child run, naming the helper as `helper_start` names it and its parent helper
@@ -411,7 +411,7 @@ impl CodexFrameDelivery {
                 start_call_id: None,
             },
         };
-        let child_run_id = match self.send(record, start, CODEX_ITEM_COMPLETED_METHOD).await {
+        let child_run_id = match self.send(record, start, ITEM_COMPLETED_METHOD).await {
             Some(InboundOutcome::ChildRunStarted { run_id }) => Some(run_id),
             Some(InboundOutcome::ChildRunRefused { run_id, reason }) => {
                 self.dependencies.stopped_helpers.stop_running(
@@ -447,7 +447,7 @@ impl CodexFrameDelivery {
             content: None,
         };
         let start_row_event_id = self
-            .send(record, started_row, CODEX_ITEM_COMPLETED_METHOD)
+            .send(record, started_row, ITEM_COMPLETED_METHOD)
             .await
             .and_then(|outcome| outcome.event_id().cloned());
         Some(CodexBoundChildRun {

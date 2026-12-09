@@ -11,7 +11,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 
-use crate::driver::codex::account::login::CODEX_LOGIN_START_METHOD;
+use crate::driver::codex::app_server_protocol::ACCOUNT_LOGIN_START_METHOD;
 use crate::driver::codex::run::routes::CodexRunBinding;
 use crate::driver::codex::run::start::CODEX_TURN_START_TIMEOUT;
 use crate::driver::codex::run::start::record::CodexTurnRequest;
@@ -102,7 +102,7 @@ async fn a_key_refused_after_the_sign_out_leaves_the_service_carrying_none() {
     );
     assert_eq!(
         answered.methods,
-        ["account/logout", CODEX_LOGIN_START_METHOD]
+        ["account/logout", ACCOUNT_LOGIN_START_METHOD]
     );
     assert_eq!(answered.carried_at_login, Some(fixture.left.clone()));
     assert_eq!(switching.carried_account(), None);
@@ -160,7 +160,7 @@ async fn a_resupplied_key_reaches_the_switching_service_only_while_it_carries_th
     );
 
     handed.expect("the new key's login is answered");
-    assert_eq!(answered.methods, [CODEX_LOGIN_START_METHOD]);
+    assert_eq!(answered.methods, [ACCOUNT_LOGIN_START_METHOD]);
     assert_eq!(
         answered.login["params"],
         json!({"type": "apiKey", "apiKey": NEW_KEY})
@@ -224,7 +224,7 @@ async fn two_switches_asked_mid_turn_land_as_one_login_onto_the_newest() {
     let flow = async {
         tokio::join!(first_switch, second_switch, async {
             script.send(&turn_completed(TEST_THREAD, "turn-1", "completed"));
-            let sent = answer_until(script, &[CODEX_LOGIN_START_METHOD, "account/read"]).await;
+            let sent = answer_until(script, &[ACCOUNT_LOGIN_START_METHOD, "account/read"]).await;
             (sent, script.next_sent_within(NOTHING_SENT_WAIT).await)
         })
     };
@@ -233,7 +233,7 @@ async fn two_switches_asked_mid_turn_land_as_one_login_onto_the_newest() {
 
     switched_first.expect("the first switch lands with the one that took its place");
     switched_second.expect("the newest switch lands");
-    let login_at = position_of(&sent, CODEX_LOGIN_START_METHOD).expect("a login was sent");
+    let login_at = position_of(&sent, ACCOUNT_LOGIN_START_METHOD).expect("a login was sent");
     assert_eq!(
         sent[login_at]["params"]["accessToken"],
         compose_access_token(WORKSPACES_TO[1])
@@ -265,7 +265,7 @@ async fn a_copy_turn_leased_holds_the_switch_until_the_lease_goes() {
         tokio::join!(switch, async {
             let sent_while_leased = script.next_sent_within(NOTHING_SENT_WAIT).await;
             drop(lease);
-            let sent = answer_until(script, &[CODEX_LOGIN_START_METHOD, "account/read"]).await;
+            let sent = answer_until(script, &[ACCOUNT_LOGIN_START_METHOD, "account/read"]).await;
             (sent_while_leased, sent)
         })
     };
@@ -277,7 +277,7 @@ async fn a_copy_turn_leased_holds_the_switch_until_the_lease_goes() {
     );
     switched.expect("the switch lands");
     assert!(
-        position_of(&sent, CODEX_LOGIN_START_METHOD).is_some(),
+        position_of(&sent, ACCOUNT_LOGIN_START_METHOD).is_some(),
         "{sent:?}"
     );
     assert_eq!(service.provider_account_id(), Some(to));
@@ -335,7 +335,7 @@ impl Fixture {
         let switching = Arc::clone(&self.scripted.dependencies.switching);
         let scripted = &mut self.scripted;
         let (handed, ()) = tokio::join!(switching.hand_at_start(&service, &connection), async {
-            let login = scripted.next_request(CODEX_LOGIN_START_METHOD).await;
+            let login = scripted.next_request(ACCOUNT_LOGIN_START_METHOD).await;
             scripted
                 .script
                 .answer(&login, &json!({"type": "chatgptAuthTokens"}));
@@ -392,7 +392,7 @@ impl TurnFixture {
         let connection = service.connection().expect("the service is up");
         let switching = Arc::clone(&scripted.dependencies.switching);
         let (handed, ()) = tokio::join!(switching.hand_at_start(&service, &connection), async {
-            let login = scripted.next_request(CODEX_LOGIN_START_METHOD).await;
+            let login = scripted.next_request(ACCOUNT_LOGIN_START_METHOD).await;
             scripted
                 .script
                 .answer(&login, &json!({"type": "chatgptAuthTokens"}));
@@ -481,7 +481,7 @@ async fn answer_until(script: &mut ScriptedService, methods: &[&str]) -> Vec<Val
     {
         let request = script.next_sent().await;
         let answer = match request["method"].as_str() {
-            Some(CODEX_LOGIN_START_METHOD) => json!({"type": "chatgptAuthTokens"}),
+            Some(ACCOUNT_LOGIN_START_METHOD) => json!({"type": "chatgptAuthTokens"}),
             Some("account/read") => {
                 json!({"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true})
             }

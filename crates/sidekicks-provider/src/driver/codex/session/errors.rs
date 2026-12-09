@@ -18,6 +18,7 @@ use sidekicks_ipc::domain_error::DomainError;
 
 use crate::driver::capabilities::DriverCapabilityFlag;
 use crate::driver::codex::DESCRIPTOR;
+use crate::driver::codex::app_server_protocol::THREAD_FORK_METHOD;
 use crate::driver::codex::config_read::CodexConfigFileError;
 use crate::driver::contract::error::{
     DriverError, PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE, bound_failure_detail,
@@ -28,9 +29,6 @@ use crate::driver::error_causes::{
 use crate::driver::registry::provider_capability_refused;
 use crate::driver::run_control::DaemonTurnBindingError;
 use crate::port::run_host::DaemonTurnHeld;
-
-/// The request that forks a conversation, the one whose boundary member a build may refuse.
-const THREAD_FORK_METHOD: &str = "thread/fork";
 
 /// The fork's boundary member, the turn the fork keeps up to.
 const REWIND_BOUNDARY_FIELD: &str = "lastTurnId";

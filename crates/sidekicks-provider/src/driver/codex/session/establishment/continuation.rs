@@ -31,6 +31,7 @@ use super::CodexSessionEstablishment;
 use super::adoption::request_bare_thread_resume;
 use super::answer_steer::CodexAnswerSteer;
 use super::resumed_thread::CodexResumedThread;
+use crate::driver::codex::app_server_protocol::TURN_START_METHOD;
 use crate::driver::codex::run::routes::CodexRunBinding;
 use crate::driver::codex::run::start::record::{
     CodexTurnRequest, apply_run_turn_acceptance, compose_run_turn, route_accepted_turn,
@@ -41,7 +42,7 @@ use crate::driver::codex::session::owed_turn_ends::{
     is_codex_turn_in_progress, read_codex_listed_turn,
 };
 use crate::driver::codex::session::state::{CodexSessionRecord, CodexTurnMessage};
-use crate::driver::codex::thread::view::{CodexThreadStatus, TURN_START_METHOD, read_turn_id};
+use crate::driver::codex::thread::view::{CodexThreadStatus, read_turn_id};
 use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::driver::codex::turn_evidence::CodexTurnStatus;
 use crate::driver::session_control::held_run_continue::{

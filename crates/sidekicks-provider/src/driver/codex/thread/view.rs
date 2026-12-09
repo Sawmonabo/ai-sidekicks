@@ -12,25 +12,13 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
-use crate::driver::codex::app_server_protocol::ThreadReadParams;
+use crate::driver::codex::app_server_protocol::{THREAD_READ_METHOD, ThreadReadParams};
 use crate::driver::codex::permission_level::compose_codex_profile_name;
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::thread::settings::CodexThreadSettings;
 use crate::driver::codex::transport::connection::{
     CodexAppServerConnection, read_codex_given_text, read_codex_object,
 };
-
-/// The request that starts a thread.
-pub(crate) const THREAD_START_METHOD: &str = "thread/start";
-
-/// The request that resumes a thread.
-pub(crate) const THREAD_RESUME_METHOD: &str = "thread/resume";
-
-/// The request that starts a turn on a thread.
-pub(crate) const TURN_START_METHOD: &str = "turn/start";
-
-// The request that reads a thread.
-const THREAD_READ_METHOD: &str = "thread/read";
 
 // The source of a thread a person started with the `codex` command in a terminal.
 const THREAD_TERMINAL_SOURCE: &str = "cli";

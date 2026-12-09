@@ -19,7 +19,33 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use strum::VariantArray;
 
-use super::app_server_protocol::SERVER_NOTIFICATION_METHODS;
+use crate::driver::codex::app_server_protocol::{
+    ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD, ACCOUNT_RATE_LIMITS_UPDATED_METHOD,
+    ATTESTATION_GENERATE_METHOD, AUTO_APPROVAL_REVIEW_STRICT_REVIEW_REQUIRED_METHOD,
+    CONFIG_WARNING_METHOD, DEPRECATION_NOTICE_METHOD, ERROR_METHOD, GUARDIAN_WARNING_METHOD,
+    HOOK_COMPLETED_METHOD, ITEM_AGENT_MESSAGE_DELTA_METHOD,
+    ITEM_AUTO_APPROVAL_REVIEW_COMPLETED_METHOD, ITEM_AUTO_APPROVAL_REVIEW_STARTED_METHOD,
+    ITEM_COMMAND_EXECUTION_OUTPUT_DELTA_METHOD, ITEM_COMMAND_EXECUTION_REQUEST_APPROVAL_METHOD,
+    ITEM_COMPLETED_METHOD, ITEM_FILE_CHANGE_REQUEST_APPROVAL_METHOD,
+    ITEM_PERMISSIONS_REQUEST_APPROVAL_METHOD, ITEM_PLAN_DELTA_METHOD,
+    ITEM_REASONING_SUMMARY_PART_ADDED_METHOD, ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD,
+    ITEM_REASONING_TEXT_DELTA_METHOD, ITEM_STARTED_METHOD, ITEM_TOOL_CALL_METHOD,
+    ITEM_TOOL_REQUEST_USER_INPUT_METHOD, MCP_SERVER_ELICITATION_REQUEST_METHOD,
+    MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD, MODEL_PROVIDER_AUTH_RECOVERY_COMPLETED_METHOD,
+    MODEL_PROVIDER_AUTH_RECOVERY_STARTED_METHOD, MODEL_REROUTED_METHOD,
+    MODEL_SAFETY_BUFFERING_UPDATED_METHOD, MODEL_VERIFICATION_METHOD, SERVER_NOTIFICATION_METHODS,
+    SERVER_REQUEST_RESOLVED_METHOD, SKILLS_CHANGED_METHOD, THREAD_CLOSED_METHOD,
+    THREAD_GOAL_CLEARED_METHOD, THREAD_GOAL_UPDATED_METHOD, THREAD_REALTIME_CLOSED_METHOD,
+    THREAD_REALTIME_ERROR_METHOD, THREAD_REALTIME_ITEM_ADDED_METHOD,
+    THREAD_REALTIME_ITEM_COMPLETED_METHOD, THREAD_REALTIME_ITEM_STARTED_METHOD,
+    THREAD_REALTIME_ITEM_TRANSCRIPT_DELTA_METHOD, THREAD_REALTIME_OUTPUT_AUDIO_DELTA_METHOD,
+    THREAD_REALTIME_SDP_METHOD, THREAD_REALTIME_STARTED_METHOD,
+    THREAD_REALTIME_TRANSCRIPT_DELTA_METHOD, THREAD_REALTIME_TRANSCRIPT_DONE_METHOD,
+    THREAD_SETTINGS_UPDATED_METHOD, THREAD_STARTED_METHOD, THREAD_STATUS_CHANGED_METHOD,
+    THREAD_TOKEN_USAGE_UPDATED_METHOD, TURN_COMPLETED_METHOD, TURN_MODERATION_METADATA_METHOD,
+    TURN_PLAN_UPDATED_METHOD, TURN_STARTED_METHOD, WARNING_METHOD,
+    WINDOWS_WORLD_WRITABLE_WARNING_METHOD,
+};
 use crate::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics,
 };
@@ -27,48 +53,8 @@ use crate::event_disposition::{NormalizedEventKind, resolve_adopted_event_target
 use crate::inbound_json::decode_inbound_json;
 use crate::thread_frame_router::{ThreadFrameFamilyClass, ThreadScopedFrameCapability};
 
-/// The `thread/started` method, sent for a thread a client starts or forks, never for a spawned
-/// helper's.
-pub(crate) const CODEX_THREAD_STARTED_METHOD: &str = "thread/started";
-
-/// The `thread/goal/updated` method, which reports a conversation's goal as it now stands.
-pub(crate) const CODEX_THREAD_GOAL_UPDATED_METHOD: &str = "thread/goal/updated";
-
-/// The `thread/tokenUsage/updated` method, metered by the usage accountant.
-pub(crate) const CODEX_THREAD_TOKEN_USAGE_METHOD: &str = "thread/tokenUsage/updated";
-
-/// The `turn/started` method, which opens a turn's boundary.
-pub(crate) const CODEX_TURN_STARTED_METHOD: &str = "turn/started";
-
-/// The `turn/completed` method, the terminal signal for a session and its children; no frame
-/// announces a thread's end.
-pub(crate) const CODEX_TURN_COMPLETED_METHOD: &str = "turn/completed";
-
-/// The `item/started` method, which names its turn; a run's output speed settles on the first.
-pub(crate) const CODEX_ITEM_STARTED_METHOD: &str = "item/started";
-
-/// The `item/completed` method: the end of one step of a turn.
-pub(crate) const CODEX_ITEM_COMPLETED_METHOD: &str = "item/completed";
-
-/// Sent when a conversation's status changes, `idle` at each turn's end.
-pub(crate) const CODEX_THREAD_STATUS_CHANGED_METHOD: &str = "thread/status/changed";
-
 /// What every item frame's method starts with.
 pub(crate) const CODEX_ITEM_METHOD_PREFIX: &str = "item/";
-
-/// The `skills/changed` method, on which the held command list is read again.
-pub(crate) const CODEX_SKILLS_CHANGED_METHOD: &str = "skills/changed";
-
-/// The `item/autoApprovalReview/started` method, a review's start, read for its window.
-pub(crate) const CODEX_REVIEW_STARTED_METHOD: &str = "item/autoApprovalReview/started";
-
-/// The `thread/settings/updated` method, which declares the thread's output speed.
-pub(crate) const CODEX_THREAD_SETTINGS_UPDATED_METHOD: &str = "thread/settings/updated";
-
-/// The `mcpServer/startupStatus/updated` method: one tool server's startup on a conversation,
-/// reported to the session's status sink.
-pub(crate) const CODEX_MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD: &str =
-    "mcpServer/startupStatus/updated";
 
 const CONNECTION: ThreadFrameFamilyClass = ThreadFrameFamilyClass::Connection;
 const LIFECYCLE: ThreadFrameFamilyClass = ThreadFrameFamilyClass::Thread {
@@ -253,65 +239,69 @@ impl CodexInboundMethod {
     // The method's text as the service's schema spells it.
     const fn method(self) -> &'static str {
         match self {
-            Self::ItemToolCall => "item/tool/call",
-            Self::ItemToolRequestUserInput => "item/tool/requestUserInput",
-            Self::McpServerElicitationRequest => "mcpServer/elicitation/request",
-            Self::ItemCommandExecutionRequestApproval => "item/commandExecution/requestApproval",
-            Self::ItemFileChangeRequestApproval => "item/fileChange/requestApproval",
-            Self::ItemPermissionsRequestApproval => "item/permissions/requestApproval",
-            Self::AttestationGenerate => "attestation/generate",
-            Self::AccountChatgptAuthTokensRefresh => "account/chatgptAuthTokens/refresh",
-            Self::ThreadStarted => CODEX_THREAD_STARTED_METHOD,
-            Self::TurnStarted => CODEX_TURN_STARTED_METHOD,
-            Self::TurnCompleted => CODEX_TURN_COMPLETED_METHOD,
-            Self::Error => "error",
-            Self::ItemStarted => CODEX_ITEM_STARTED_METHOD,
-            Self::ItemCompleted => CODEX_ITEM_COMPLETED_METHOD,
-            Self::ModelRerouted => "model/rerouted",
-            Self::ModelSafetyBufferingUpdated => "model/safetyBuffering/updated",
-            Self::TurnPlanUpdated => "turn/plan/updated",
-            Self::ThreadSettingsUpdated => CODEX_THREAD_SETTINGS_UPDATED_METHOD,
-            Self::ThreadTokenUsageUpdated => CODEX_THREAD_TOKEN_USAGE_METHOD,
-            Self::ThreadClosed => "thread/closed",
-            Self::ThreadStatusChanged => CODEX_THREAD_STATUS_CHANGED_METHOD,
-            Self::ServerRequestResolved => "serverRequest/resolved",
-            Self::HookCompleted => "hook/completed",
-            Self::SkillsChanged => CODEX_SKILLS_CHANGED_METHOD,
-            Self::ThreadGoalUpdated => CODEX_THREAD_GOAL_UPDATED_METHOD,
-            Self::ThreadGoalCleared => "thread/goal/cleared",
-            Self::AccountRateLimitsUpdated => "account/rateLimits/updated",
-            Self::McpServerStartupStatusUpdated => CODEX_MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD,
-            Self::GuardianWarning => "guardianWarning",
-            Self::AutoApprovalReviewStrictReviewRequired => {
-                "autoApprovalReview/strictReviewRequired"
+            Self::ItemToolCall => ITEM_TOOL_CALL_METHOD,
+            Self::ItemToolRequestUserInput => ITEM_TOOL_REQUEST_USER_INPUT_METHOD,
+            Self::McpServerElicitationRequest => MCP_SERVER_ELICITATION_REQUEST_METHOD,
+            Self::ItemCommandExecutionRequestApproval => {
+                ITEM_COMMAND_EXECUTION_REQUEST_APPROVAL_METHOD
             }
-            Self::ItemAutoApprovalReviewStarted => CODEX_REVIEW_STARTED_METHOD,
-            Self::ItemAutoApprovalReviewCompleted => "item/autoApprovalReview/completed",
-            Self::Warning => "warning",
-            Self::DeprecationNotice => "deprecationNotice",
-            Self::ConfigWarning => "configWarning",
-            Self::TurnModerationMetadata => "turn/moderationMetadata",
-            Self::ModelVerification => "model/verification",
-            Self::ModelProviderAuthRecoveryStarted => "modelProvider/authRecoveryStarted",
-            Self::ModelProviderAuthRecoveryCompleted => "modelProvider/authRecoveryCompleted",
-            Self::WindowsWorldWritableWarning => "windows/worldWritableWarning",
-            Self::ThreadRealtimeStarted => "thread/realtime/started",
-            Self::ThreadRealtimeItemAdded => "thread/realtime/itemAdded",
-            Self::ThreadRealtimeItemStarted => "thread/realtime/item/started",
-            Self::ThreadRealtimeItemTranscriptDelta => "thread/realtime/item/transcript/delta",
-            Self::ThreadRealtimeItemCompleted => "thread/realtime/item/completed",
-            Self::ThreadRealtimeTranscriptDelta => "thread/realtime/transcript/delta",
-            Self::ThreadRealtimeTranscriptDone => "thread/realtime/transcript/done",
-            Self::ThreadRealtimeOutputAudioDelta => "thread/realtime/outputAudio/delta",
-            Self::ThreadRealtimeSdp => "thread/realtime/sdp",
-            Self::ThreadRealtimeError => "thread/realtime/error",
-            Self::ThreadRealtimeClosed => "thread/realtime/closed",
-            Self::ItemAgentMessageDelta => "item/agentMessage/delta",
-            Self::ItemPlanDelta => "item/plan/delta",
-            Self::ItemReasoningSummaryTextDelta => "item/reasoning/summaryTextDelta",
-            Self::ItemReasoningSummaryPartAdded => "item/reasoning/summaryPartAdded",
-            Self::ItemReasoningTextDelta => "item/reasoning/textDelta",
-            Self::ItemCommandExecutionOutputDelta => "item/commandExecution/outputDelta",
+            Self::ItemFileChangeRequestApproval => ITEM_FILE_CHANGE_REQUEST_APPROVAL_METHOD,
+            Self::ItemPermissionsRequestApproval => ITEM_PERMISSIONS_REQUEST_APPROVAL_METHOD,
+            Self::AttestationGenerate => ATTESTATION_GENERATE_METHOD,
+            Self::AccountChatgptAuthTokensRefresh => ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD,
+            Self::ThreadStarted => THREAD_STARTED_METHOD,
+            Self::TurnStarted => TURN_STARTED_METHOD,
+            Self::TurnCompleted => TURN_COMPLETED_METHOD,
+            Self::Error => ERROR_METHOD,
+            Self::ItemStarted => ITEM_STARTED_METHOD,
+            Self::ItemCompleted => ITEM_COMPLETED_METHOD,
+            Self::ModelRerouted => MODEL_REROUTED_METHOD,
+            Self::ModelSafetyBufferingUpdated => MODEL_SAFETY_BUFFERING_UPDATED_METHOD,
+            Self::TurnPlanUpdated => TURN_PLAN_UPDATED_METHOD,
+            Self::ThreadSettingsUpdated => THREAD_SETTINGS_UPDATED_METHOD,
+            Self::ThreadTokenUsageUpdated => THREAD_TOKEN_USAGE_UPDATED_METHOD,
+            Self::ThreadClosed => THREAD_CLOSED_METHOD,
+            Self::ThreadStatusChanged => THREAD_STATUS_CHANGED_METHOD,
+            Self::ServerRequestResolved => SERVER_REQUEST_RESOLVED_METHOD,
+            Self::HookCompleted => HOOK_COMPLETED_METHOD,
+            Self::SkillsChanged => SKILLS_CHANGED_METHOD,
+            Self::ThreadGoalUpdated => THREAD_GOAL_UPDATED_METHOD,
+            Self::ThreadGoalCleared => THREAD_GOAL_CLEARED_METHOD,
+            Self::AccountRateLimitsUpdated => ACCOUNT_RATE_LIMITS_UPDATED_METHOD,
+            Self::McpServerStartupStatusUpdated => MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD,
+            Self::GuardianWarning => GUARDIAN_WARNING_METHOD,
+            Self::AutoApprovalReviewStrictReviewRequired => {
+                AUTO_APPROVAL_REVIEW_STRICT_REVIEW_REQUIRED_METHOD
+            }
+            Self::ItemAutoApprovalReviewStarted => ITEM_AUTO_APPROVAL_REVIEW_STARTED_METHOD,
+            Self::ItemAutoApprovalReviewCompleted => ITEM_AUTO_APPROVAL_REVIEW_COMPLETED_METHOD,
+            Self::Warning => WARNING_METHOD,
+            Self::DeprecationNotice => DEPRECATION_NOTICE_METHOD,
+            Self::ConfigWarning => CONFIG_WARNING_METHOD,
+            Self::TurnModerationMetadata => TURN_MODERATION_METADATA_METHOD,
+            Self::ModelVerification => MODEL_VERIFICATION_METHOD,
+            Self::ModelProviderAuthRecoveryStarted => MODEL_PROVIDER_AUTH_RECOVERY_STARTED_METHOD,
+            Self::ModelProviderAuthRecoveryCompleted => {
+                MODEL_PROVIDER_AUTH_RECOVERY_COMPLETED_METHOD
+            }
+            Self::WindowsWorldWritableWarning => WINDOWS_WORLD_WRITABLE_WARNING_METHOD,
+            Self::ThreadRealtimeStarted => THREAD_REALTIME_STARTED_METHOD,
+            Self::ThreadRealtimeItemAdded => THREAD_REALTIME_ITEM_ADDED_METHOD,
+            Self::ThreadRealtimeItemStarted => THREAD_REALTIME_ITEM_STARTED_METHOD,
+            Self::ThreadRealtimeItemTranscriptDelta => THREAD_REALTIME_ITEM_TRANSCRIPT_DELTA_METHOD,
+            Self::ThreadRealtimeItemCompleted => THREAD_REALTIME_ITEM_COMPLETED_METHOD,
+            Self::ThreadRealtimeTranscriptDelta => THREAD_REALTIME_TRANSCRIPT_DELTA_METHOD,
+            Self::ThreadRealtimeTranscriptDone => THREAD_REALTIME_TRANSCRIPT_DONE_METHOD,
+            Self::ThreadRealtimeOutputAudioDelta => THREAD_REALTIME_OUTPUT_AUDIO_DELTA_METHOD,
+            Self::ThreadRealtimeSdp => THREAD_REALTIME_SDP_METHOD,
+            Self::ThreadRealtimeError => THREAD_REALTIME_ERROR_METHOD,
+            Self::ThreadRealtimeClosed => THREAD_REALTIME_CLOSED_METHOD,
+            Self::ItemAgentMessageDelta => ITEM_AGENT_MESSAGE_DELTA_METHOD,
+            Self::ItemPlanDelta => ITEM_PLAN_DELTA_METHOD,
+            Self::ItemReasoningSummaryTextDelta => ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD,
+            Self::ItemReasoningSummaryPartAdded => ITEM_REASONING_SUMMARY_PART_ADDED_METHOD,
+            Self::ItemReasoningTextDelta => ITEM_REASONING_TEXT_DELTA_METHOD,
+            Self::ItemCommandExecutionOutputDelta => ITEM_COMMAND_EXECUTION_OUTPUT_DELTA_METHOD,
         }
     }
 

@@ -15,6 +15,7 @@ use tokio_util::task::TaskTracker;
 
 use super::SERVE_WAIT;
 use crate::driver::child_records::UnrecordedChildren;
+use crate::driver::codex::app_server_protocol::{THREAD_FORK_METHOD, THREAD_START_METHOD};
 use crate::driver::codex::permission_level::{CodexProfileFolders, compose_codex_profile_name};
 use crate::driver::codex::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::driver::codex::service::supervisor::test_service::{
@@ -29,17 +30,14 @@ use crate::driver::codex::session::side_questions::test_copies::{
     ANSWER, read_only_profile, resting_session_ask, serve_copy, serve_unprofiled_copy,
 };
 use crate::driver::codex::session::side_questions::{
-    CodexSideQuestions, THREAD_FORK_METHOD, request_copy_fork, start_turn,
-    wait_for_side_question_answer,
+    CodexSideQuestions, request_copy_fork, start_turn, wait_for_side_question_answer,
 };
 use crate::driver::codex::session::test_fixture::{TestCodexSession, test_thread_settings};
 use crate::driver::codex::thread::settings::tool_servers::CODEX_DAEMON_TOOL_SERVER_NAMES;
 use crate::driver::codex::thread::settings::{
     CodexThreadSettings, MCP_SERVERS_KEY, compose_codex_thread_start_params,
 };
-use crate::driver::codex::thread::view::{
-    THREAD_START_METHOD, assert_active_permission_profile, read_thread,
-};
+use crate::driver::codex::thread::view::{assert_active_permission_profile, read_thread};
 use crate::runtime_binding::test_store::test_provider_account_id;
 
 // Killed by a session ask's copy that keeps the session's folder trusted, so the person's project

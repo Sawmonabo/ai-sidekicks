@@ -8,6 +8,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use crate::driver::codex::app_server_protocol::THREAD_SETTINGS_UPDATE_METHOD;
 use crate::driver::codex::permission_level::{
     compose_codex_level_settings, compose_codex_profile_name,
 };
@@ -18,9 +19,6 @@ use crate::driver::codex::thread::settings::{
 use crate::driver::codex::thread::view::read_active_permission_profile;
 use crate::driver::codex::transport::connection::read_codex_object;
 use crate::driver::codex::transport::diagnostics::CodexTransportDiagnostic;
-
-/// The method that moves a thread's settings from its next turn.
-const CODEX_THREAD_SETTINGS_UPDATE_METHOD: &str = "thread/settings/update";
 
 /// The profile Codex last reported for a thread, and the ones asked for since, oldest first.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,7 +126,7 @@ pub(crate) fn correct_codex_permission_profile_drift(
     tokio::spawn(async move {
         let restored = match service.connection() {
             Ok(connection) => connection
-                .request(CODEX_THREAD_SETTINGS_UPDATE_METHOD, &params)
+                .request(THREAD_SETTINGS_UPDATE_METHOD, &params)
                 .await
                 .map(drop),
             Err(error) => Err(error),

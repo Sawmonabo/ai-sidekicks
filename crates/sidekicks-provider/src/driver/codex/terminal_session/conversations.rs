@@ -21,8 +21,9 @@ use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
 use super::TERMINAL_RECONNECT_WINDOW;
-use crate::driver::codex::event_normalizer::CODEX_THREAD_STATUS_CHANGED_METHOD;
-use crate::driver::codex::service::supervisor::routing::CODEX_THREAD_CLOSED_METHOD;
+use crate::driver::codex::app_server_protocol::{
+    THREAD_CLOSED_METHOD, THREAD_STATUS_CHANGED_METHOD,
+};
 use crate::driver::codex::thread::view::CodexThreadStatus;
 use crate::driver::codex::transport::connection::read_codex_object;
 
@@ -131,9 +132,9 @@ impl CodexTerminalConversations {
     /// its unload or close forgets it; either is told to each wait listening, remembered or not.
     /// Any other frame, or one of a conversation not remembered, changes nothing.
     pub(crate) fn observe_frame(&self, method: &str, params: &RawValue, thread_id: &str) {
-        let status = if method == CODEX_THREAD_CLOSED_METHOD {
+        let status = if method == THREAD_CLOSED_METHOD {
             CodexThreadStatus::NotLoaded
-        } else if method == CODEX_THREAD_STATUS_CHANGED_METHOD
+        } else if method == THREAD_STATUS_CHANGED_METHOD
             && let Some(change) = read_codex_object::<StatusChange>(params.get())
         {
             change.status

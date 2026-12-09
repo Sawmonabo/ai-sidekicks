@@ -11,11 +11,10 @@ use futures::future::join_all;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::driver::codex::app_server_protocol::THREAD_CLOSED_METHOD;
 use crate::driver::codex::lifecycle::kept_turns::join_kept_service;
 use crate::driver::codex::service::supervisor::CodexService;
-use crate::driver::codex::service::supervisor::routing::{
-    CODEX_THREAD_CLOSED_METHOD, read_codex_frame_threads,
-};
+use crate::driver::codex::service::supervisor::routing::read_codex_frame_threads;
 use crate::driver::codex::service::supervisor::start::is_thread_unloaded;
 use crate::driver::codex::session::detached_conversation::CodexDetachedFrame;
 use crate::driver::codex::session::errors::CodexError;
@@ -129,7 +128,7 @@ async fn await_unloaded_on(
         }
         let closed = async {
             while let Some((method, params)) = frames.recv().await {
-                if method == CODEX_THREAD_CLOSED_METHOD
+                if method == THREAD_CLOSED_METHOD
                     && read_codex_frame_threads(&method, &params)
                         .thread_id
                         .as_deref()

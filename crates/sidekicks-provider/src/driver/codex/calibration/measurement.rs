@@ -18,6 +18,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use crate::driver::codex::app_server_protocol::{THREAD_START_METHOD, TURN_START_METHOD};
 use crate::driver::codex::calibration::log_reading::{CodexTurnLimit, read_codex_turn_limit};
 use crate::driver::codex::calibration::stand_in::ModelEndpointStandIn;
 use crate::driver::codex::lifecycle::naming::lockdown::write_exec_overrides;
@@ -33,7 +34,6 @@ use crate::driver::codex::service::supervisor::start::compose_codex_native_launc
 use crate::driver::codex::service::telemetry_switches::exporters_off_overrides;
 use crate::driver::codex::session::detached_conversation::CodexDetachedFrames;
 use crate::driver::codex::session::errors::CodexError;
-use crate::driver::codex::thread::view::{THREAD_START_METHOD, TURN_START_METHOD};
 use crate::driver::codex::transport::connection::{
     CodexConnectionHandlers, open_codex_connection, read_codex_object,
 };

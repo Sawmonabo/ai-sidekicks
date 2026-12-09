@@ -15,18 +15,13 @@ use sidekicks_contracts::approval::RememberedScopeKind;
 use sidekicks_policy::shell_commands::{ShellLineReader, unwrap_shell_command_line};
 
 use crate::background_work::{BackgroundWorkForms, refuse_background_work};
+use crate::driver::codex::app_server_protocol::{
+    ITEM_COMMAND_EXECUTION_REQUEST_APPROVAL_METHOD, ITEM_FILE_CHANGE_REQUEST_APPROVAL_METHOD,
+    MCP_SERVER_ELICITATION_REQUEST_METHOD,
+};
 use crate::mcp::tool_name::compose_tool_server_tool_name;
 use crate::port::permission_ask::ProviderAskAction;
 use crate::record_readers::read_non_empty_string;
-
-/// The method Codex asks on before it runs a command, or writes to a running one.
-pub(crate) const CODEX_COMMAND_APPROVAL_METHOD: &str = "item/commandExecution/requestApproval";
-
-/// The method Codex asks on before it applies a file change.
-pub(crate) const CODEX_FILE_CHANGE_APPROVAL_METHOD: &str = "item/fileChange/requestApproval";
-
-/// The method Codex asks on before a tool server's call, and for a tool server's own question.
-pub(crate) const CODEX_TOOL_SERVER_ELICITATION_METHOD: &str = "mcpServer/elicitation/request";
 
 // The answer that keeps an allow for the rest of the conversation, on a command's ask.
 const CODEX_SESSION_DECISION: &str = "acceptForSession";
@@ -63,10 +58,10 @@ pub(crate) fn read_codex_ask_action(
     reader: &mut ShellLineReader,
 ) -> CodexAskReading {
     match method {
-        CODEX_COMMAND_APPROVAL_METHOD => {
+        ITEM_COMMAND_EXECUTION_REQUEST_APPROVAL_METHOD => {
             read_command_ask(params, background_work, line_shells, reader)
         }
-        CODEX_FILE_CHANGE_APPROVAL_METHOD => CodexAskReading {
+        ITEM_FILE_CHANGE_REQUEST_APPROVAL_METHOD => CodexAskReading {
             action: ProviderAskAction::FileChange {
                 paths: changed_paths.to_vec(),
             },
@@ -77,7 +72,7 @@ pub(crate) fn read_codex_ask_action(
             },
             command_refusal: None,
         },
-        CODEX_TOOL_SERVER_ELICITATION_METHOD => read_tool_server_ask(method, params, called_tool),
+        MCP_SERVER_ELICITATION_REQUEST_METHOD => read_tool_server_ask(method, params, called_tool),
         _ => CodexAskReading {
             action: ProviderAskAction::Tool {
                 tool_name: method.to_owned(),

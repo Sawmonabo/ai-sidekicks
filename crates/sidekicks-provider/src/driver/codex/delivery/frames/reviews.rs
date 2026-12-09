@@ -8,13 +8,16 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::wire::text::FreeFormText;
 
+use crate::driver::codex::app_server_protocol::{
+    GUARDIAN_WARNING_METHOD, ITEM_AUTO_APPROVAL_REVIEW_COMPLETED_METHOD,
+    ITEM_AUTO_APPROVAL_REVIEW_STARTED_METHOD,
+};
 use crate::driver::codex::delivery::children::{ChildRunLookup, read_codex_helper_thread};
 use crate::driver::codex::delivery::frames::{CodexFrameDelivery, report_unattributed};
 use crate::driver::codex::delivery::reviewer::{
     CodexReviewFlag, complete_codex_review, hold_guardian_warning, require_codex_review,
 };
 use crate::driver::codex::delivery::rows::CodexRowRun;
-use crate::driver::codex::event_normalizer::CODEX_REVIEW_STARTED_METHOD;
 use crate::driver::codex::session::state::CodexSessionRecord;
 use crate::driver::codex::telemetry::placement::join::CodexReviewWindow;
 use crate::driver::codex::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic};
@@ -33,7 +36,7 @@ impl CodexFrameDelivery {
         let turn_id = read_non_empty_string(members, "turnId");
         let (run, about_event_id) = if thread_id == Some(record.thread_id.as_str()) {
             let turn_run = turn_id.and_then(|turn_id| self.turn_run_for(record, turn_id));
-            if turn_run.is_none() && method != "guardianWarning" {
+            if turn_run.is_none() && method != GUARDIAN_WARNING_METHOD {
                 report_unattributed(method, turn_id);
             }
             let about_event_id = turn_id
@@ -92,7 +95,7 @@ impl CodexFrameDelivery {
         // reviewer's off-stream requests are joined to.
         if matches!(
             method,
-            CODEX_REVIEW_STARTED_METHOD | "item/autoApprovalReview/completed"
+            ITEM_AUTO_APPROVAL_REVIEW_STARTED_METHOD | ITEM_AUTO_APPROVAL_REVIEW_COMPLETED_METHOD
         ) && let Some(window) = CodexReviewWindow::read(record.session_id, members)
         {
             let service = &record.service;
@@ -102,9 +105,9 @@ impl CodexFrameDelivery {
                 .review_window(service.id(), window);
         }
         match method {
-            CODEX_REVIEW_STARTED_METHOD => {}
-            "guardianWarning" => hold_guardian_warning(&mut record.delivery, members),
-            "item/autoApprovalReview/completed" => {
+            ITEM_AUTO_APPROVAL_REVIEW_STARTED_METHOD => {}
+            GUARDIAN_WARNING_METHOD => hold_guardian_warning(&mut record.delivery, members),
+            ITEM_AUTO_APPROVAL_REVIEW_COMPLETED_METHOD => {
                 let completion = complete_codex_review(&mut record.delivery, members, run.as_ref());
                 if let Some(flag) = completion.flag {
                     self.send_review_flag(record, flag).await;

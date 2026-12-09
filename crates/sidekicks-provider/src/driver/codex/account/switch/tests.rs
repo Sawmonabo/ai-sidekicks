@@ -19,7 +19,7 @@ use super::{hand_switching_service_again, move_codex_sessions};
 use crate::account::registry::{AccountAdmission, HealthObservation, open_test_registry};
 use crate::driver::codex::DESCRIPTOR;
 use crate::driver::codex::account::CodexAccountLegs;
-use crate::driver::codex::account::login::CODEX_LOGIN_START_METHOD;
+use crate::driver::codex::app_server_protocol::ACCOUNT_LOGIN_START_METHOD;
 use crate::driver::codex::rate_limits::CodexRateLimitFiling;
 use crate::driver::codex::service::registry::CodexServiceRegistry;
 use crate::driver::codex::service::supervisor::test_service::{
@@ -213,7 +213,7 @@ async fn a_switch_is_one_login_whose_answer_moves_each_session_in_its_place() {
     let sessions = vec![fixture.session.clone()];
     let scripted = &mut fixture.scripted;
     let script = async {
-        let login = scripted.next_request(CODEX_LOGIN_START_METHOD).await;
+        let login = scripted.next_request(ACCOUNT_LOGIN_START_METHOD).await;
         send_frame(scripted, "thread/tokenUsage/updated");
         scripted
             .script
@@ -316,7 +316,7 @@ async fn a_refused_login_moves_nothing_and_fails_every_move_with_the_refusal() {
     let sessions = vec![fixture.session.clone()];
     let scripted = &mut fixture.scripted;
     let script = async {
-        let login = scripted.next_request(CODEX_LOGIN_START_METHOD).await;
+        let login = scripted.next_request(ACCOUNT_LOGIN_START_METHOD).await;
         scripted.script.send(&json!({
             "jsonrpc": "2.0",
             "id": login["id"],
@@ -381,7 +381,7 @@ async fn a_renewal_waiting_on_a_switch_hands_nothing_once_the_switch_lands() {
         hand_switching_service_again(legs, &left, &left_home).await
     };
     let script = async {
-        let login = scripted.next_request(CODEX_LOGIN_START_METHOD).await;
+        let login = scripted.next_request(ACCOUNT_LOGIN_START_METHOD).await;
         login_sent.send(()).expect("the renewal waits");
         let renewal_login = scripted
             .script
@@ -437,7 +437,7 @@ async fn a_switch_login_never_answered_leaves_the_carried_account_unknown() {
             switching_person(),
             oneshot::channel().0
         ),
-        scripted.next_request(CODEX_LOGIN_START_METHOD)
+        scripted.next_request(ACCOUNT_LOGIN_START_METHOD)
     );
     tokio::time::resume();
 
@@ -456,7 +456,7 @@ fn send_frame(scripted: &ScriptedCodexService, method: &str) {
 
 // Reads the next request, which must be a login, and answers it.
 async fn answer_login(scripted: &mut ScriptedCodexService) -> Value {
-    let login = scripted.next_request(CODEX_LOGIN_START_METHOD).await;
+    let login = scripted.next_request(ACCOUNT_LOGIN_START_METHOD).await;
     scripted
         .script
         .answer(&login, &json!({"type": "chatgptAuthTokens"}));

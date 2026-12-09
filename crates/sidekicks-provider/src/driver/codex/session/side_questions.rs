@@ -39,10 +39,11 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::driver::codex::DESCRIPTOR;
-use crate::driver::codex::app_server_protocol::{AskForApproval, ThreadForkParams};
+use crate::driver::codex::app_server_protocol::{
+    AskForApproval, THREAD_FORK_METHOD, TURN_COMPLETED_METHOD, TURN_START_METHOD, ThreadForkParams,
+};
 use crate::driver::codex::attachments::compose_codex_text_input;
 use crate::driver::codex::delivery::memory::read_codex_error_kind;
-use crate::driver::codex::event_normalizer::CODEX_TURN_COMPLETED_METHOD;
 use crate::driver::codex::mcp::session_table::{
     CodexLoadedServers, CodexSessionTableInput, compose_codex_session_table,
 };
@@ -64,7 +65,7 @@ use crate::driver::codex::thread::settings::{
     compose_codex_thread_fork_params,
 };
 use crate::driver::codex::thread::view::{
-    TURN_START_METHOD, assert_active_permission_profile, read_thread, read_turn_id,
+    assert_active_permission_profile, read_thread, read_turn_id,
 };
 use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::driver::contract::error::{DriverError, bound_failure_detail};
@@ -81,8 +82,6 @@ pub(crate) mod copy_turn;
 pub(crate) mod resting_copy;
 #[cfg(test)]
 pub(crate) mod test_copies;
-
-const THREAD_FORK_METHOD: &str = "thread/fork";
 
 /// The `codexErrorInfo` arms of a turn Codex's policy refused.
 const CODEX_POLICY_REFUSALS: [&str; 2] = ["cyberPolicy", "misalignmentPolicyViolation"];
@@ -667,7 +666,7 @@ async fn deliver_answer(
                         DeliveryOrigin {
                             provider: DESCRIPTOR.provider_id(),
                             provider_account_id: Some(provider_account_id),
-                            raw_wire_type: Some(CODEX_TURN_COMPLETED_METHOD),
+                            raw_wire_type: Some(TURN_COMPLETED_METHOD),
                         },
                         InboundDelivery::SessionEvent {
                             row: SessionScopedRow::SideQuestionAnswered(

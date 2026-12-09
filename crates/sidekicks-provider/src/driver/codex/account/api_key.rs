@@ -12,7 +12,8 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_std::port_registration::PortRegistration;
 
-use crate::driver::codex::account::login::{CODEX_LOGIN_START_METHOD, CodexLoginAccountParams};
+use crate::driver::codex::account::login::CodexLoginAccountParams;
+use crate::driver::codex::app_server_protocol::ACCOUNT_LOGIN_START_METHOD;
 use crate::driver::codex::service::home::CodexHomeKind;
 use crate::driver::codex::service::registry::{CodexServiceRegistry, switching_home};
 use crate::driver::codex::service::supervisor::{CodexService, CodexServiceDependencies};
@@ -50,7 +51,7 @@ pub(crate) async fn log_in_with_api_key(
 ) -> Result<(), CodexError> {
     connection
         .request(
-            CODEX_LOGIN_START_METHOD,
+            ACCOUNT_LOGIN_START_METHOD,
             &CodexLoginAccountParams::ApiKey { api_key },
         )
         .await?;

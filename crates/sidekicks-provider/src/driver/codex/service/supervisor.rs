@@ -25,6 +25,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::driver::ProviderAccountReader;
 use crate::driver::child_records::DaemonChildRecords;
+use crate::driver::codex::app_server_protocol::CONFIG_WARNING_METHOD;
 use crate::driver::codex::exec_relay::{CodexExecRelay, CodexExecRelayDependencies};
 use crate::driver::codex::native_program::CodexNativeCommand;
 use crate::driver::codex::server_requests::{CodexServerRequestResponder, CodexTokenRefresher};
@@ -37,9 +38,7 @@ use crate::driver::codex::service::supervisor::events::CodexServiceEvents;
 use crate::driver::codex::service::supervisor::refusals::{
     crash_loop_refusal, shut_down_refusal, start_failure,
 };
-use crate::driver::codex::service::supervisor::routing::{
-    CODEX_CONFIG_WARNING_METHOD, CodexServiceRouting,
-};
+use crate::driver::codex::service::supervisor::routing::CodexServiceRouting;
 use crate::driver::codex::service::supervisor::runner::{RunnerInput, ServiceRunner};
 use crate::driver::codex::service::supervisor::transition::event::SupervisorEvent;
 use crate::driver::codex::service::supervisor::transition::state::SupervisorState;
@@ -696,7 +695,7 @@ impl CodexService {
             // A queue whose task ended takes nothing more; its session is closing.
             let _unheard = sender
                 .push(CodexSessionInbound::Frame {
-                    method: CODEX_CONFIG_WARNING_METHOD.to_owned(),
+                    method: CONFIG_WARNING_METHOD.to_owned(),
                     params: warning,
                 })
                 .is_ok();

@@ -15,6 +15,9 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::scrub_credentials;
 
 use crate::driver::codex::DESCRIPTOR;
+use crate::driver::codex::app_server_protocol::{
+    ERROR_METHOD, MODEL_SAFETY_BUFFERING_UPDATED_METHOD, TURN_COMPLETED_METHOD, TURN_STARTED_METHOD,
+};
 use crate::driver::codex::delivery::failure_cause::{
     CODEX_CONTEXT_WINDOW_EXCEEDED_ERROR, CODEX_RATE_LIMIT_EXCEEDED_ERROR,
     CODEX_USAGE_LIMIT_EXCEEDED_ERROR, read_codex_turn_failure_cause,
@@ -121,7 +124,7 @@ impl CodexFrameDelivery {
     /// execution and its numbered turn opened, once. A turn no run holds is reported unattributed.
     pub(crate) async fn open_started_turn(&self, record: &mut CodexSessionRecord, turn_id: &str) {
         let Some(turn_run) = self.turn_run_for(record, turn_id) else {
-            report_unattributed("turn/started", Some(turn_id));
+            report_unattributed(TURN_STARTED_METHOD, Some(turn_id));
             return;
         };
         record
@@ -216,7 +219,7 @@ impl CodexFrameDelivery {
                 self.dependencies
                     .pending_compactions
                     .observe_turn_end(&codex_compaction_wait_key(record, &thread_id));
-                report_unattributed("turn/completed", Some(&turn_id));
+                report_unattributed(TURN_COMPLETED_METHOD, Some(&turn_id));
             }
             Some(turn_run) => {
                 let answer_steer = record.answer_steer_by_turn_id.remove(&turn_id);
@@ -339,7 +342,8 @@ impl CodexFrameDelivery {
         record: &mut CodexSessionRecord,
         members: &Map<String, Value>,
     ) {
-        let Some(run) = self.row_run_for(record, members, "model/safetyBuffering/updated") else {
+        let Some(run) = self.row_run_for(record, members, MODEL_SAFETY_BUFFERING_UPDATED_METHOD)
+        else {
             return;
         };
         if members.get("showBufferingUi").and_then(Value::as_bool) != Some(true) {
@@ -461,7 +465,7 @@ impl CodexFrameDelivery {
         if !note_turn_error(record, members) {
             return;
         }
-        let Some(run) = self.row_run_for(record, members, "error") else {
+        let Some(run) = self.row_run_for(record, members, ERROR_METHOD) else {
             return;
         };
         self.send_row(record, codex_request_retry(members, &run.row))
@@ -487,7 +491,7 @@ impl CodexFrameDelivery {
         let boundary = InboundDelivery::TurnBoundary {
             binding_id: turn_run.binding.binding_id.clone(),
         };
-        self.send(record, boundary, "turn/started").await;
+        self.send(record, boundary, TURN_STARTED_METHOD).await;
         let opening = record
             .delivery
             .turn_opening_by_turn_id
@@ -518,11 +522,11 @@ impl CodexFrameDelivery {
                         message_id,
                         cut_group_start: Some(CutGroupStart::TurnOpening),
                     };
-                    self.send(record, steered, "turn/started").await;
+                    self.send(record, steered, TURN_STARTED_METHOD).await;
                 }
             }
             // The run ended before its turn opened, so the turn has no run to number it.
-            Ok(None) => report_unattributed("turn/started", Some(turn_id)),
+            Ok(None) => report_unattributed(TURN_STARTED_METHOD, Some(turn_id)),
             Err(error) => CodexTransportDiagnostic::PortDeliveryFailed {
                 provider_account_id: Some(record.provider_account_id.clone()),
                 port: CodexDeliveryPort::TurnStart,
@@ -632,7 +636,7 @@ impl CodexFrameDelivery {
             turn_end: Some(terminal.turn_end),
             is_daemon_interrupt_end: false,
         };
-        self.send(record, lifecycle, "turn/completed").await;
+        self.send(record, lifecycle, TURN_COMPLETED_METHOD).await;
         dispatch.run_moves.push(CodexRunMove {
             run_id: turn_run.run_id,
             to,
@@ -676,7 +680,7 @@ impl CodexFrameDelivery {
             },
             state,
         };
-        self.send(record, delivery, "model/safetyBuffering/updated")
+        self.send(record, delivery, MODEL_SAFETY_BUFFERING_UPDATED_METHOD)
             .await;
     }
 }
@@ -786,7 +790,7 @@ fn codex_request_retry(members: &Map<String, Value>, run: &CodexRowRun) -> Codex
             },
         )),
         body: None,
-        method: "error",
+        method: ERROR_METHOD,
     }
 }
 

@@ -25,6 +25,12 @@ use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::transcript::whole_patch::{omitted_patches_of, stored_patch_files_body};
 
 use crate::driver::codex::DESCRIPTOR;
+use crate::driver::codex::app_server_protocol::{
+    AGENT_MESSAGE_ITEM_TYPE, COLLAB_AGENT_TOOL_CALL_ITEM_TYPE, COMMAND_EXECUTION_ITEM_TYPE,
+    DYNAMIC_TOOL_CALL_ITEM_TYPE, EXITED_REVIEW_MODE_ITEM_TYPE, FILE_CHANGE_ITEM_TYPE,
+    IMAGE_VIEW_ITEM_TYPE, MCP_TOOL_CALL_ITEM_TYPE, PLAN_ITEM_TYPE, REASONING_ITEM_TYPE,
+    WEB_SEARCH_ITEM_TYPE,
+};
 use crate::driver::codex::delivery::patches::read_codex_patch_files;
 use crate::driver::codex::delivery::tool_call_action::{
     read_codex_named_tool_call_action, read_codex_tool_call_action,
@@ -36,41 +42,22 @@ use crate::run::delivery::DeliveryOperation;
 use crate::run::delivery::LateAppendableRow;
 use crate::run::delivery::{DeliveryBinding, InboundDelivery};
 
-/// The item type of a command a conversation runs, which can outlive the turn that started it.
-pub(crate) const CODEX_COMMAND_ITEM_TYPE: &str = "commandExecution";
-
-/// The item Codex's v2 helper tools put on the parent's turn at each step of a helper's life.
-pub(crate) const CODEX_SUB_AGENT_ACTIVITY_ITEM_TYPE: &str = "subAgentActivity";
-
 /// The `subAgentActivity` kind that announces a spawned helper; `interacted`, `interrupted` and
 /// `completed` follow it.
 pub(crate) const CODEX_SPAWNED_ACTIVITY_KIND: &str = "started";
 
-/// The item of a call to one of Codex's v1 helper tools.
-pub(crate) const CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE: &str = "collabAgentToolCall";
-
 /// The v1 helper tool that spawns a helper.
 pub(crate) const CODEX_SPAWN_AGENT_TOOL: &str = "spawnAgent";
 
-/// The item of a compaction, whose `item/completed` comes only once the compacted history has
-/// replaced the old one.
-pub(crate) const CODEX_CONTEXT_COMPACTION_ITEM_TYPE: &str = "contextCompaction";
-
-/// The item of a call to a tool server's tool.
-const CODEX_MCP_TOOL_CALL_ITEM_TYPE: &str = "mcpToolCall";
-
-/// The item of a call to a tool `thread/start` declared as one the client serves.
-const CODEX_DYNAMIC_TOOL_CALL_ITEM_TYPE: &str = "dynamicToolCall";
-
 /// The item types that are a tool call, each with what its start and its end carry.
 const CODEX_TOOL_ITEM_TYPES: [&str; 7] = [
-    CODEX_COMMAND_ITEM_TYPE,
-    "fileChange",
-    CODEX_MCP_TOOL_CALL_ITEM_TYPE,
-    CODEX_DYNAMIC_TOOL_CALL_ITEM_TYPE,
-    CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE,
-    "webSearch",
-    "imageView",
+    COMMAND_EXECUTION_ITEM_TYPE,
+    FILE_CHANGE_ITEM_TYPE,
+    MCP_TOOL_CALL_ITEM_TYPE,
+    DYNAMIC_TOOL_CALL_ITEM_TYPE,
+    COLLAB_AGENT_TOOL_CALL_ITEM_TYPE,
+    WEB_SEARCH_ITEM_TYPE,
+    IMAGE_VIEW_ITEM_TYPE,
 ];
 
 /// A tool item's end that is a failure rather than a result.
@@ -312,12 +299,12 @@ pub(crate) fn read_codex_item_prose(item: &Map<String, Value>) -> Option<CodexIt
             })
     };
     match item_type(item)? {
-        "reasoning" => Some(CodexItemProse {
+        REASONING_ITEM_TYPE => Some(CodexItemProse {
             row_type: CodexProseRowType::Thinking,
             text: read_reasoning_text(item).unwrap_or_default(),
         }),
-        "agentMessage" | "plan" => message("text"),
-        "exitedReviewMode" => message("review"),
+        AGENT_MESSAGE_ITEM_TYPE | PLAN_ITEM_TYPE => message("text"),
+        EXITED_REVIEW_MODE_ITEM_TYPE => message("review"),
         _ => None,
     }
 }
@@ -419,9 +406,9 @@ fn tool_activity(
 fn read_tool_name(item: &Map<String, Value>) -> &str {
     let item_type = item_type(item).unwrap_or_default();
     match item_type {
-        CODEX_MCP_TOOL_CALL_ITEM_TYPE
-        | CODEX_DYNAMIC_TOOL_CALL_ITEM_TYPE
-        | CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE => {
+        MCP_TOOL_CALL_ITEM_TYPE
+        | DYNAMIC_TOOL_CALL_ITEM_TYPE
+        | COLLAB_AGENT_TOOL_CALL_ITEM_TYPE => {
             read_non_empty_string(item, "tool").unwrap_or(item_type)
         }
         _ => item_type,
@@ -441,7 +428,7 @@ fn stringify(value: Option<&Value>) -> Option<String> {
 
 // What a tool call's start shows: the command, the files, or the arguments it was called with.
 fn read_invocation_body(item: &Map<String, Value>) -> Option<String> {
-    if item_type(item)? == "fileChange" {
+    if item_type(item)? == FILE_CHANGE_ITEM_TYPE {
         let paths: Vec<String> = read_codex_patch_files(item)
             .iter()
             .map(|file| file.path().as_str().to_owned())
@@ -454,32 +441,33 @@ fn read_invocation_body(item: &Map<String, Value>) -> Option<String> {
 // The member a tool item carries its call's arguments in.
 fn read_invocation_member(item: &Map<String, Value>) -> Option<&Value> {
     item.get(match item_type(item)? {
-        CODEX_COMMAND_ITEM_TYPE => "command",
-        "fileChange" => "changes",
-        "webSearch" => "query",
-        "imageView" => "path",
-        CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE => "prompt",
+        COMMAND_EXECUTION_ITEM_TYPE => "command",
+        FILE_CHANGE_ITEM_TYPE => "changes",
+        WEB_SEARCH_ITEM_TYPE => "query",
+        IMAGE_VIEW_ITEM_TYPE => "path",
+        COLLAB_AGENT_TOOL_CALL_ITEM_TYPE => "prompt",
         _ => "arguments",
     })
 }
 
 // The files a file change's end names, so its body is stored in parts; none on another item.
 fn read_omitted_patches(item: &Map<String, Value>) -> Option<Vec<TranscriptOmittedPatch>> {
-    (item_type(item)? == "fileChange").then(|| omitted_patches_of(&read_codex_patch_files(item)))
+    (item_type(item)? == FILE_CHANGE_ITEM_TYPE)
+        .then(|| omitted_patches_of(&read_codex_patch_files(item)))
 }
 
 // What a tool call's end shows: the output, the patches in the shape the patch read answers, or
 // the result or error the tool returned.
 fn read_result_body(item: &Map<String, Value>) -> Option<String> {
     match item_type(item)? {
-        CODEX_COMMAND_ITEM_TYPE => stringify(item.get("aggregatedOutput")),
-        "fileChange" => Some(stored_patch_files_body(&read_codex_patch_files(item))),
-        CODEX_MCP_TOOL_CALL_ITEM_TYPE => stringify(
+        COMMAND_EXECUTION_ITEM_TYPE => stringify(item.get("aggregatedOutput")),
+        FILE_CHANGE_ITEM_TYPE => Some(stored_patch_files_body(&read_codex_patch_files(item))),
+        MCP_TOOL_CALL_ITEM_TYPE => stringify(
             item.get("error")
                 .filter(|error| !error.is_null())
                 .or_else(|| item.get("result")),
         ),
-        CODEX_DYNAMIC_TOOL_CALL_ITEM_TYPE => stringify(item.get("contentItems")),
+        DYNAMIC_TOOL_CALL_ITEM_TYPE => stringify(item.get("contentItems")),
         _ => None,
     }
 }

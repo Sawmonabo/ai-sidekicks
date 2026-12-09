@@ -17,7 +17,9 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Notify;
 
 use crate::compaction_wait::PendingCompactionRegistry;
-use crate::driver::codex::app_server_protocol::ThreadUnsubscribeParams;
+use crate::driver::codex::app_server_protocol::{
+    THREAD_UNSUBSCRIBE_METHOD, ThreadUnsubscribeParams,
+};
 use crate::driver::codex::commands::CodexProviderCommandCache;
 use crate::driver::codex::delivery::frames::turns::codex_compaction_wait_key;
 use crate::driver::codex::run::routes::CodexRunRoutes;
@@ -29,9 +31,6 @@ use crate::driver::codex::session::inbound::CodexSessionInboundSender;
 use crate::driver::codex::session::state::CodexSessionRecord;
 use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::driver::codex::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic};
-
-/// The request that lets a conversation go from a connection.
-pub(crate) const THREAD_UNSUBSCRIBE_METHOD: &str = "thread/unsubscribe";
 
 /// How long a close's interrupts and its `thread/unsubscribe` each wait; short, so a wedged service
 /// cannot hold a close.

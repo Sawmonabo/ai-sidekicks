@@ -12,14 +12,13 @@ use sidekicks_std::error_description::describe_error;
 
 use crate::compaction_wait::{CompactionWaitTerminal, PendingCompactionRegistry};
 use crate::driver::codex::DESCRIPTOR;
-use crate::driver::codex::app_server_protocol::ThreadCompactStartParams;
+use crate::driver::codex::app_server_protocol::{
+    THREAD_COMPACT_START_METHOD, ThreadCompactStartParams,
+};
 use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-
-/// Codex's own compaction request, answered before the compaction runs.
-const CODEX_THREAD_COMPACT_START_METHOD: &str = "thread/compact/start";
 
 /// The conversation one compaction runs on, and where its diagnostics name it.
 pub(crate) struct CodexCompactionTarget<'target> {
@@ -42,9 +41,10 @@ pub(crate) async fn dispatch_codex_compaction(
     target: CodexCompactionTarget<'_>,
 ) -> AgentRunContextCompactResponse {
     let wait = pending_compactions.arm(target.wait_key);
+    // Codex answers the request before the compaction runs, so only the wait settles it.
     let sent = connection
         .request(
-            CODEX_THREAD_COMPACT_START_METHOD,
+            THREAD_COMPACT_START_METHOD,
             &ThreadCompactStartParams {
                 thread_id: target.thread_id.to_owned(),
             },
@@ -80,7 +80,7 @@ fn report_compaction_end(target: &CodexCompactionTarget<'_>, detail: &str, termi
         provider: DESCRIPTOR.provider_id(),
         provider_account_id: Some(target.provider_account_id.clone()),
         kind: DriverDiagnosticKind::CompactionWaitTerminal,
-        raw_wire_type: Some(CODEX_THREAD_COMPACT_START_METHOD.to_owned()),
+        raw_wire_type: Some(THREAD_COMPACT_START_METHOD.to_owned()),
         disposition_reason: detail.to_owned(),
         details: Map::from_iter([
             ("sessionId".to_owned(), json!(target.session_id.to_string())),

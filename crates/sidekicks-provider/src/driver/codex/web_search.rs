@@ -10,15 +10,12 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::event::usage::UsageSightingSource;
 
 use crate::driver::codex::DESCRIPTOR;
-use crate::driver::codex::event_normalizer::CODEX_ITEM_COMPLETED_METHOD;
+use crate::driver::codex::app_server_protocol::{ITEM_COMPLETED_METHOD, WEB_SEARCH_ITEM_TYPE};
 use crate::driver::codex::telemetry::sighting::compose_codex_search_sighting;
 use crate::driver::codex::transport::connection::read_codex_object;
 use crate::usage_delta_accountant::{
     MeteredUsageDelta, UsageAxisCounts, UsageRequestFacts, meter_from_zero,
 };
-
-/// The item Codex completes for each step of a hosted web search.
-const CODEX_WEB_SEARCH_ITEM_TYPE: &str = "webSearch";
 
 /// The action of the one step the API bills.
 const CODEX_BILLED_SEARCH_ACTION: &str = "search";
@@ -57,12 +54,12 @@ impl CodexWebSearch {
     /// The billed search `method`'s `params` state; `None` for any other frame or item, and for
     /// a search that names no thread or id.
     pub(crate) fn read(method: &str, params: &RawValue) -> Option<Self> {
-        if method != CODEX_ITEM_COMPLETED_METHOD {
+        if method != ITEM_COMPLETED_METHOD {
             return None;
         }
         let frame = read_codex_object::<ItemFrame>(params.get())?;
         let item = frame.item?;
-        let is_billed = item.item_type.as_deref() == Some(CODEX_WEB_SEARCH_ITEM_TYPE)
+        let is_billed = item.item_type.as_deref() == Some(WEB_SEARCH_ITEM_TYPE)
             && item.action.and_then(|action| action.action_type).as_deref()
                 == Some(CODEX_BILLED_SEARCH_ACTION);
         if !is_billed {

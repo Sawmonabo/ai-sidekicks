@@ -13,7 +13,9 @@ use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 
 use crate::driver::codex::DESCRIPTOR;
-use crate::driver::codex::app_server_protocol::{ReviewStartParams, ReviewTarget};
+use crate::driver::codex::app_server_protocol::{
+    REVIEW_START_METHOD, ReviewStartParams, ReviewTarget,
+};
 use crate::driver::codex::run::routes::CodexRunBinding;
 use crate::driver::codex::run::start::record::{CodexTurnBegin, CodexTurnStartOutcome};
 use crate::driver::codex::run::start::{
@@ -27,8 +29,6 @@ use crate::driver::contract::params_and_results::StartRunParams;
 use crate::driver::delivery_dispatch::{DeliveryOrigin, dispatch_delivery};
 use crate::port::inbound_dispatch::InboundDispatch;
 use crate::run::delivery::InboundDelivery;
-
-const REVIEW_START_METHOD: &str = "review/start";
 
 impl CodexRunStart {
     /// Starts Codex's own review of `target` as the turn of the run the queue admitted in

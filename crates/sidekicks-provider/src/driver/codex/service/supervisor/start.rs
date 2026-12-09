@@ -19,7 +19,9 @@ use tokio_util::sync::CancellationToken;
 use crate::driver::ReportedVersionReading;
 use crate::driver::codex::DESCRIPTOR;
 use crate::driver::codex::account::api_key::{log_in_with_api_key, read_codex_api_key};
-use crate::driver::codex::app_server_protocol::ThreadLoadedListParams;
+use crate::driver::codex::app_server_protocol::{
+    ENVIRONMENT_ADD_METHOD, THREAD_LOADED_LIST_METHOD, ThreadLoadedListParams,
+};
 use crate::driver::codex::exec_relay::{
     CodexExecRelay, RelayedThread, compose_codex_executor_arguments,
 };
@@ -82,10 +84,6 @@ const LOADED_THREADS_PAGE_LIMIT: u32 = 100;
 
 /// The most pages one loaded-conversations read follows.
 const LOADED_THREADS_PAGE_BOUND: usize = 20;
-
-const THREAD_LOADED_LIST_METHOD: &str = "thread/loaded/list";
-
-const ENVIRONMENT_ADD_METHOD: &str = "environment/add";
 
 /// A service process the daemon started or re-pinned.
 pub(crate) enum CodexServiceProcess {

@@ -10,9 +10,7 @@ use serde_json::value::RawValue;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 
-use crate::driver::codex::event_normalizer::{
-    CODEX_TURN_COMPLETED_METHOD, CODEX_TURN_STARTED_METHOD,
-};
+use crate::driver::codex::app_server_protocol::{TURN_COMPLETED_METHOD, TURN_STARTED_METHOD};
 use crate::driver::codex::service::supervisor::CodexService;
 use crate::driver::codex::service::supervisor::routing::CodexServiceRouting;
 use crate::driver::codex::session::thread_turns::TurnFrame;
@@ -38,8 +36,8 @@ impl CodexRunningTurns {
     /// Reads a frame of the routed connection: a turn's start or end on any of its conversations.
     pub(super) fn observe(&mut self, method: &str, params: &RawValue) {
         let is_start = match method {
-            CODEX_TURN_STARTED_METHOD => true,
-            CODEX_TURN_COMPLETED_METHOD => false,
+            TURN_STARTED_METHOD => true,
+            TURN_COMPLETED_METHOD => false,
             _ => return,
         };
         let Some(frame) = read_codex_object::<TurnFrame>(params.get()) else {

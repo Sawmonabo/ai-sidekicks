@@ -10,7 +10,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use tokio_util::task::TaskTracker;
 
-use crate::driver::codex::app_server_protocol::ThreadRevertParams;
+use crate::driver::codex::app_server_protocol::{THREAD_REVERT_METHOD, ThreadRevertParams};
 use crate::driver::codex::run::control::interrupt_codex_run;
 use crate::driver::codex::run::start::CodexRunStart;
 use crate::driver::codex::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
@@ -30,8 +30,6 @@ use crate::driver::codex::transport::diagnostics::CodexTransportDiagnostic;
 use crate::driver::rewind::{
     RewindConversationParams, RewindConversationResult, RewindTargetPresence,
 };
-
-const THREAD_REVERT_METHOD: &str = "thread/revert";
 
 /// The fallback a rewind takes for a message the conversation does not hold.
 const REWIND_TARGET_UNKNOWN: &str = "rewind-target-not-a-recorded-boundary";

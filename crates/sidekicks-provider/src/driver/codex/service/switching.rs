@@ -43,10 +43,11 @@ use crate::driver::codex::account::api_key::read_codex_api_key;
 use crate::driver::codex::account::auth_file::{
     CodexAuthTokens, is_same_token, read_codex_auth_tokens,
 };
-use crate::driver::codex::account::login::{
-    CODEX_ACCOUNT_LOGOUT_METHOD, CODEX_LOGIN_START_METHOD, CodexLoginAccountParams,
-};
+use crate::driver::codex::account::login::CodexLoginAccountParams;
 use crate::driver::codex::account::token_refresh::CodexTokenRenewer;
+use crate::driver::codex::app_server_protocol::{
+    ACCOUNT_LOGIN_START_METHOD, ACCOUNT_LOGOUT_METHOD,
+};
 use crate::driver::codex::service::supervisor::CodexService;
 use crate::driver::codex::service::switching::hand_back::{
     FirstRequestWatch, HandBackWindows, WatchedSession,
@@ -224,7 +225,7 @@ impl CodexSwitchingAccount {
             self.windows.close();
             self.settle_handed_login(
                 connection
-                    .request(CODEX_LOGIN_START_METHOD, &prepared.params)
+                    .request(ACCOUNT_LOGIN_START_METHOD, &prepared.params)
                     .await,
                 prepared.is_signed_out,
             )?;
@@ -325,7 +326,7 @@ impl CodexSwitchingAccount {
         self.windows.close();
         let answer = connection
             .request_ordered(
-                CODEX_LOGIN_START_METHOD,
+                ACCOUNT_LOGIN_START_METHOD,
                 &params,
                 Box::new(move |answer: Option<&RawValue>| {
                     let Some(service) = answer.and(acknowledged.upgrade()) else {
@@ -376,7 +377,7 @@ impl CodexSwitchingAccount {
         self.windows.close();
         self.settle_login(
             connection
-                .request(CODEX_LOGIN_START_METHOD, &compose_login(tokens))
+                .request(ACCOUNT_LOGIN_START_METHOD, &compose_login(tokens))
                 .await,
         )?;
         self.renew_carried_token(provider_account_id, access_token);
@@ -530,7 +531,7 @@ impl CodexSwitchingAccount {
             CodexHandedLogin::ApiKey(api_key) => {
                 let is_clear = matches!(self.carried_token(), Some((_, None)));
                 if !is_clear {
-                    self.settle_login(connection.request(CODEX_ACCOUNT_LOGOUT_METHOD, &()).await)?;
+                    self.settle_login(connection.request(ACCOUNT_LOGOUT_METHOD, &()).await)?;
                 }
                 Ok(PreparedLogin {
                     params: CodexLoginAccountParams::ApiKey { api_key },

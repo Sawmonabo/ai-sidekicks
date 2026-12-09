@@ -28,9 +28,18 @@ use crate::command::running_set::RunningCommandSets;
 use crate::compaction_wait::PendingCompactionRegistry;
 use crate::driver::ProviderAccountReader;
 use crate::driver::codex::DESCRIPTOR;
+use crate::driver::codex::app_server_protocol::{
+    AUTO_APPROVAL_REVIEW_STRICT_REVIEW_REQUIRED_METHOD, ERROR_METHOD, GUARDIAN_WARNING_METHOD,
+    HOOK_COMPLETED_METHOD, ITEM_AGENT_MESSAGE_DELTA_METHOD,
+    ITEM_AUTO_APPROVAL_REVIEW_COMPLETED_METHOD, ITEM_AUTO_APPROVAL_REVIEW_STARTED_METHOD,
+    ITEM_COMMAND_EXECUTION_OUTPUT_DELTA_METHOD, ITEM_COMPLETED_METHOD, ITEM_PLAN_DELTA_METHOD,
+    ITEM_REASONING_SUMMARY_PART_ADDED_METHOD, ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD,
+    ITEM_REASONING_TEXT_DELTA_METHOD, ITEM_STARTED_METHOD, MODEL_SAFETY_BUFFERING_UPDATED_METHOD,
+    SERVER_REQUEST_RESOLVED_METHOD, THREAD_GOAL_CLEARED_METHOD, THREAD_GOAL_UPDATED_METHOD,
+    TURN_COMPLETED_METHOD, TURN_PLAN_UPDATED_METHOD, TURN_STARTED_METHOD,
+};
 use crate::driver::codex::delivery::rows::{CodexRowDelivery, CodexRowRun};
 use crate::driver::codex::delivery::turn_readings::deliver_codex_plan_update;
-use crate::driver::codex::event_normalizer::CODEX_REVIEW_STARTED_METHOD;
 use crate::driver::codex::run::routes::{CodexRunBinding, CodexRunRoutes};
 use crate::driver::codex::run::stopped_helpers::CodexStoppedHelpers;
 use crate::driver::codex::server_requests::CodexAskKind;
@@ -102,7 +111,8 @@ pub(crate) struct CodexFrameDeliveryDependencies {
     pub(crate) reviewer_denials: Arc<PortRegistration<Arc<dyn ReviewerDenialPort>>>,
     /// The running commands of every session; absent, a command's output is dropped.
     pub(crate) command_output: Arc<PortRegistration<Arc<RunningCommandSets>>>,
-    /// The compaction waits, which a compaction's own turn ends.
+    /// The compaction waits, each ended by its compaction item's end or, failing that, by the end
+    /// of a turn no run holds.
     pub(crate) pending_compactions: PendingCompactionRegistry,
     /// The helpers stopped alone, whose later turns are interrupted at their start.
     pub(crate) stopped_helpers: Arc<CodexStoppedHelpers>,
@@ -256,10 +266,10 @@ impl CodexFrameDelivery {
         let members: Map<String, Value> = serde_json::from_str(params.get()).unwrap_or_default();
         let mut dispatch = CodexFrameDispatch::default();
         match method {
-            "turn/started" => {
+            TURN_STARTED_METHOD => {
                 self.deliver_turn_started(record, &members).await;
             }
-            "turn/completed" => {
+            TURN_COMPLETED_METHOD => {
                 let frame = turns::TurnCompletedFrame {
                     params: params.get(),
                     members: &members,
@@ -268,33 +278,35 @@ impl CodexFrameDelivery {
                 self.deliver_turn_completed(record, gate, frame, &mut dispatch)
                     .await;
             }
-            "item/started" => self.deliver_item_started(record, &members).await,
-            "item/completed" => {
+            ITEM_STARTED_METHOD => self.deliver_item_started(record, &members).await,
+            ITEM_COMPLETED_METHOD => {
                 self.deliver_item_completed(record, &members, &mut dispatch)
                     .await;
             }
-            "item/agentMessage/delta"
-            | "item/plan/delta"
-            | "item/reasoning/summaryTextDelta"
-            | "item/reasoning/summaryPartAdded"
-            | "item/reasoning/textDelta" => {
+            ITEM_AGENT_MESSAGE_DELTA_METHOD
+            | ITEM_PLAN_DELTA_METHOD
+            | ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD
+            | ITEM_REASONING_SUMMARY_PART_ADDED_METHOD
+            | ITEM_REASONING_TEXT_DELTA_METHOD => {
                 self.deliver_prose_delta(record, method, &members).await;
             }
-            "item/commandExecution/outputDelta" => self.deliver_command_output(record, &members),
-            "error" => self.deliver_turn_error(record, &members).await,
-            "guardianWarning"
-            | CODEX_REVIEW_STARTED_METHOD
-            | "item/autoApprovalReview/completed"
-            | "autoApprovalReview/strictReviewRequired" => {
+            ITEM_COMMAND_EXECUTION_OUTPUT_DELTA_METHOD => {
+                self.deliver_command_output(record, &members);
+            }
+            ERROR_METHOD => self.deliver_turn_error(record, &members).await,
+            GUARDIAN_WARNING_METHOD
+            | ITEM_AUTO_APPROVAL_REVIEW_STARTED_METHOD
+            | ITEM_AUTO_APPROVAL_REVIEW_COMPLETED_METHOD
+            | AUTO_APPROVAL_REVIEW_STRICT_REVIEW_REQUIRED_METHOD => {
                 self.deliver_reviewer_frame(record, method, &members).await;
             }
-            "hook/completed" => turns::read_prompt_hook_run(&members, &mut dispatch),
-            "serverRequest/resolved" => self.forget_resolved_request(record, &members),
-            "turn/plan/updated" => deliver_codex_plan_update(record, &members, &mut dispatch),
-            "model/safetyBuffering/updated" => {
+            HOOK_COMPLETED_METHOD => turns::read_prompt_hook_run(&members, &mut dispatch),
+            SERVER_REQUEST_RESOLVED_METHOD => self.forget_resolved_request(record, &members),
+            TURN_PLAN_UPDATED_METHOD => deliver_codex_plan_update(record, &members, &mut dispatch),
+            MODEL_SAFETY_BUFFERING_UPDATED_METHOD => {
                 self.deliver_safety_buffering(record, &members).await;
             }
-            "thread/goal/updated" | "thread/goal/cleared" => {
+            THREAD_GOAL_UPDATED_METHOD | THREAD_GOAL_CLEARED_METHOD => {
                 self.deliver_goal(record, method, &members).await;
             }
             _ => self.deliver_notice(record, method, &members).await,

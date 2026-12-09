@@ -16,12 +16,12 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::FreeFormText;
 
 use super::DESCRIPTOR;
-use super::app_server_protocol::ModelListParams;
 use super::capability_probe::CAPABILITY_PROBE_RULES;
 use super::tools::codex_tool_metadata;
 use super::transport::connection::CodexAppServerConnection;
 use crate::capability::probe::{CapabilityProbeExchange, read_provider_capabilities};
 use crate::driver::capabilities::{DriverCapabilityFlag, DriverCapabilityFlags};
+use crate::driver::codex::app_server_protocol::{MODEL_LIST_METHOD, ModelListParams};
 use crate::driver::contract::error::{DriverError, bound_failure_detail};
 use crate::driver::contract::params_and_results::GetCapabilitiesResult;
 use crate::driver::diagnostics::{
@@ -35,9 +35,6 @@ use crate::spawned_version::SpawnedProviderVersionReading;
 /// The capability contract's version, which the writer compares to see a change; it moves
 /// whenever the shape of what this driver declares changes.
 const CODEX_CAPABILITY_CONTRACT_VERSION: &str = "3.1.0";
-
-/// Codex's catalog read, as its wire names the method.
-const CODEX_MODEL_LIST_METHOD: &str = "model/list";
 
 /// The most pages a catalog read takes: Codex answers its whole catalog on one page when no page
 /// size is asked, so a service still sending cursors past this is faulty.
@@ -139,7 +136,7 @@ pub(crate) async fn read_codex_service_model_catalog(
         |cursor| async move {
             connection
                 .request(
-                    CODEX_MODEL_LIST_METHOD,
+                    MODEL_LIST_METHOD,
                     &ModelListParams {
                         cursor,
                         include_hidden: None,
@@ -355,7 +352,7 @@ impl CodexModelCatalogReader {
             provider: self.provider.clone(),
             provider_account_id: None,
             kind: DriverDiagnosticKind::ModelCatalogMemberUnreadable,
-            raw_wire_type: Some(format!("{CODEX_MODEL_LIST_METHOD}:{member}")),
+            raw_wire_type: Some(format!("{MODEL_LIST_METHOD}:{member}")),
             disposition_reason: format!(
                 "the catalog row's `{member}` could not be read, so the model reads it as absent; \
                  the row and the rest of the catalog stand"
@@ -383,7 +380,7 @@ impl CodexModelCatalogReader {
     fn unreadable(&self, detail: &str) -> DriverError {
         DriverError::from(ModelCatalogUnreadable {
             provider: self.provider.clone(),
-            reply_name: CODEX_MODEL_LIST_METHOD,
+            reply_name: MODEL_LIST_METHOD,
             detail: bound_failure_detail(detail, CATALOG_FAULT_FALLBACK.clone()),
         })
     }

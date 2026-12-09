@@ -25,10 +25,10 @@ use sidekicks_std::mutex_lock::lock;
 
 use crate::driver::codex::DESCRIPTOR;
 use crate::driver::codex::app_server_protocol::{
-    ThreadGoalClearParams, ThreadGoalGetParams, ThreadGoalMutationOrigin, ThreadGoalSetParams,
-    ThreadGoalStatus,
+    THREAD_GOAL_CLEAR_METHOD, THREAD_GOAL_GET_METHOD, THREAD_GOAL_SET_METHOD,
+    THREAD_GOAL_UPDATED_METHOD, ThreadGoalClearParams, ThreadGoalGetParams,
+    ThreadGoalMutationOrigin, ThreadGoalSetParams, ThreadGoalStatus,
 };
-use crate::driver::codex::event_normalizer::CODEX_THREAD_GOAL_UPDATED_METHOD;
 use crate::driver::codex::run::control::interrupt_codex_run;
 use crate::driver::codex::run::routes::{
     CodexGoalReplace, CodexGoalReplaceEnd, CodexGoalRunEndGuard, CodexRunBinding, CodexRunRoutes,
@@ -53,10 +53,6 @@ use crate::driver::session_control::{
 };
 use crate::port::run_host::RunHost;
 use crate::run::start_request::DaemonTurnStartRequest;
-
-const THREAD_GOAL_SET_METHOD: &str = "thread/goal/set";
-const THREAD_GOAL_GET_METHOD: &str = "thread/goal/get";
-const THREAD_GOAL_CLEAR_METHOD: &str = "thread/goal/clear";
 
 /// Sets and clears each session's goal on its conversation.
 #[derive(Clone)]
@@ -478,7 +474,7 @@ impl CodexSessionGoals {
         // A session whose task ended draws no row.
         let _is_drawn = inbound
             .push(CodexSessionInbound::Frame {
-                method: CODEX_THREAD_GOAL_UPDATED_METHOD.to_owned(),
+                method: THREAD_GOAL_UPDATED_METHOD.to_owned(),
                 params,
             })
             .is_ok();

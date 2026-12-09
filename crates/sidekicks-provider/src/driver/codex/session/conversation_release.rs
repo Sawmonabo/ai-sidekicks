@@ -16,8 +16,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 
-use crate::driver::codex::event_normalizer::{
-    CODEX_ITEM_COMPLETED_METHOD, CODEX_THREAD_STATUS_CHANGED_METHOD,
+use crate::driver::codex::app_server_protocol::{
+    COMMAND_EXECUTION_ITEM_TYPE, ITEM_COMPLETED_METHOD, THREAD_RESUME_METHOD,
+    THREAD_STATUS_CHANGED_METHOD,
 };
 use crate::driver::codex::service::supervisor::{CodexService, CodexServiceId};
 use crate::driver::codex::session::background_terminals::{
@@ -26,12 +27,8 @@ use crate::driver::codex::session::background_terminals::{
 use crate::driver::codex::session::inbound::CodexSessionInbound;
 use crate::driver::codex::session::slots::let_go_codex_thread;
 use crate::driver::codex::thread::settings::compose_codex_bare_thread_resume_params;
-use crate::driver::codex::thread::view::THREAD_RESUME_METHOD;
 use crate::driver::codex::transport::connection::read_codex_object;
 use crate::driver::codex::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic};
-
-/// The item type of a command Codex runs.
-const CODEX_COMMAND_ITEM_TYPE: &str = "commandExecution";
 
 /// The status type of a conversation with no turn running.
 const CODEX_IDLE_THREAD_STATUS: &str = "idle";
@@ -372,16 +369,15 @@ impl ReleaseState {
 /// Whether a frame may have changed what the conversation runs: a command's end, or the
 /// conversation going idle at a turn's end.
 pub(crate) fn is_list_change(method: &str, params: &RawValue) -> bool {
-    let is_watched =
-        method == CODEX_ITEM_COMPLETED_METHOD || method == CODEX_THREAD_STATUS_CHANGED_METHOD;
+    let is_watched = method == ITEM_COMPLETED_METHOD || method == THREAD_STATUS_CHANGED_METHOD;
     if !is_watched {
         return false;
     }
     let Some(frame) = read_codex_object::<ReleaseFrame>(params.get()) else {
         return false;
     };
-    if method == CODEX_ITEM_COMPLETED_METHOD {
-        return read_member_type(frame.item).as_deref() == Some(CODEX_COMMAND_ITEM_TYPE);
+    if method == ITEM_COMPLETED_METHOD {
+        return read_member_type(frame.item).as_deref() == Some(COMMAND_EXECUTION_ITEM_TYPE);
     }
     read_member_type(frame.status).as_deref() == Some(CODEX_IDLE_THREAD_STATUS)
 }

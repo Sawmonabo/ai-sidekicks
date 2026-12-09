@@ -16,7 +16,7 @@ use sidekicks_contracts::provider::account::record::{
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_std::port_registration::PortRegistration;
 
-use crate::driver::codex::account::login::CODEX_LOGIN_START_METHOD;
+use crate::driver::codex::app_server_protocol::ACCOUNT_LOGIN_START_METHOD;
 use crate::driver::codex::service::supervisor::test_service::ScriptedCodexService;
 use crate::driver::{
     AccountFoldersError, CurrentProviderAccount, ProviderAccountFolders, ProviderAccountReader,
@@ -162,7 +162,7 @@ pub(crate) async fn answer_through_login(
             scripted.script.answer(&message, &json!({}));
             continue;
         }
-        assert_eq!(method, CODEX_LOGIN_START_METHOD, "{message}");
+        assert_eq!(method, ACCOUNT_LOGIN_START_METHOD, "{message}");
         let carried_at_login = scripted.service.provider_account_id();
         if is_login_refused {
             scripted.script.send(&json!({

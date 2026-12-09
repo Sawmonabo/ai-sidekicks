@@ -5,14 +5,14 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::driver::codex::app_server_protocol::{ListMcpServerStatusParams, McpServerStatusDetail};
+use crate::driver::codex::app_server_protocol::{
+    ListMcpServerStatusParams, MCP_SERVER_STATUS_LIST_METHOD, McpServerStatusDetail,
+};
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::tools::normalize_codex_mcp_server_status_list;
 use crate::driver::codex::transport::connection::{CodexAppServerConnection, read_codex_object};
 use crate::driver::mcp_server::status::McpServerStatusEmission;
 
-// The request that lists the servers of a conversation with their tools.
-const MCP_SERVER_STATUS_LIST_METHOD: &str = "mcpServerStatus/list";
 // The most pages one list reads, far above any server count a config holds, so a cursor that
 // never ends cannot keep the read going.
 const MAX_LIST_PAGES: usize = 64;

@@ -14,7 +14,10 @@ use sidekicks_contracts::mcp::server::{McpServerStatus, McpToolName};
 use sidekicks_contracts::provider::driver::tools::{IdempotencyClass, ProviderToolMetadata};
 use sidekicks_contracts::wire::text::FreeFormText;
 
-use crate::driver::codex::delivery::rows::CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE;
+use crate::driver::codex::app_server_protocol::{
+    COLLAB_AGENT_TOOL_CALL_ITEM_TYPE, COMMAND_EXECUTION_ITEM_TYPE, FILE_CHANGE_ITEM_TYPE,
+    IMAGE_GENERATION_ITEM_TYPE, IMAGE_VIEW_ITEM_TYPE, SLEEP_ITEM_TYPE, WEB_SEARCH_ITEM_TYPE,
+};
 use crate::driver::mcp_server::status::{
     McpServerReading, McpServerStatusIngestRejection, McpServerStatusIngestResult,
     bound_mcp_server_status_emission,
@@ -35,43 +38,43 @@ const CODEX_TOOL_DECLARATIONS: [CodexToolDeclaration; 7] = [
     // The floor: an arbitrary shell command with an undeclared effect, and no dedupe handle for
     // a repeated call.
     CodexToolDeclaration {
-        name: "commandExecution",
+        name: COMMAND_EXECUTION_ITEM_TYPE,
         idempotency_class: IdempotencyClass::ManualReconcileOnly,
         description: "Executes a shell command in the thread's working directory.",
     },
     // The floor: applying an applied patch again corrupts the working tree.
     CodexToolDeclaration {
-        name: "fileChange",
+        name: FILE_CHANGE_ITEM_TYPE,
         idempotency_class: IdempotencyClass::ManualReconcileOnly,
         description: "Applies file creations, edits, and deletions to the working tree.",
     },
     // The floor: a repeat duplicates another agent's run and its downstream effect.
     CodexToolDeclaration {
-        name: CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE,
+        name: COLLAB_AGENT_TOOL_CALL_ITEM_TYPE,
         idempotency_class: IdempotencyClass::ManualReconcileOnly,
         description: "Spawns, messages, resumes, waits on, or closes a peer agent thread.",
     },
     // The floor: a billable remote generation whose repeat yields a different artifact.
     CodexToolDeclaration {
-        name: "imageGeneration",
+        name: IMAGE_GENERATION_ITEM_TYPE,
         idempotency_class: IdempotencyClass::ManualReconcileOnly,
         description: "Generates an image through the provider's remote model.",
     },
     // A read-only query against an external index; a repeat changes nothing.
     CodexToolDeclaration {
-        name: "webSearch",
+        name: WEB_SEARCH_ITEM_TYPE,
         idempotency_class: IdempotencyClass::Idempotent,
         description: "Runs a read-only web search and returns results to the model.",
     },
     // A pure read of a file into the model's context.
     CodexToolDeclaration {
-        name: "imageView",
+        name: IMAGE_VIEW_ITEM_TYPE,
         idempotency_class: IdempotencyClass::Idempotent,
         description: "Reads an image file at a path into the model's context.",
     },
     // A wall-clock delay with no effect; a repeat costs time and nothing else.
     CodexToolDeclaration {
-        name: "sleep",
+        name: SLEEP_ITEM_TYPE,
         idempotency_class: IdempotencyClass::Idempotent,
         description: "Pauses the turn for a fixed duration.",
     },

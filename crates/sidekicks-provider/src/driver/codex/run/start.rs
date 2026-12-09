@@ -22,6 +22,7 @@ use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 
 use crate::driver::attachments::AttachmentResolver;
+use crate::driver::codex::app_server_protocol::TURN_START_METHOD;
 use crate::driver::codex::attachments::resolve_codex_turn_message;
 use crate::driver::codex::input_limit::message_too_large_refusal;
 use crate::driver::codex::output_speed::CodexSettledOutputSpeed;
@@ -37,7 +38,7 @@ use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::session::fork::config_change::CodexConfigForks;
 use crate::driver::codex::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::driver::codex::session::slots::CodexSessionSlots;
-use crate::driver::codex::thread::view::{TURN_START_METHOD, read_turn_id};
+use crate::driver::codex::thread::view::read_turn_id;
 use crate::driver::codex::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic};
 use crate::driver::contract::params_and_results::{RunOpeningItem, StartRunParams};
 use crate::port::inbound_dispatch::InboundDispatch;

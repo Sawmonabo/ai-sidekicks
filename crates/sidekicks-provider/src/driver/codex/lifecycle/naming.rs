@@ -19,7 +19,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{CodexDriver, internal};
 use crate::driver::codex::app_server_protocol::{
-    AskForApproval, SandboxMode, ThreadSetNameParams, ThreadSource, ThreadStartParams,
+    AskForApproval, SandboxMode, THREAD_NAME_SET_METHOD, THREAD_START_METHOD, TURN_START_METHOD,
+    ThreadSetNameParams, ThreadSource, ThreadStartParams,
 };
 use crate::driver::codex::attachments::compose_codex_text_input;
 use crate::driver::codex::capabilities::read_codex_service_model_catalog;
@@ -39,9 +40,7 @@ use crate::driver::codex::session::detached_conversation::{
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::session::side_questions::copy_turn::{CopyTurnMeter, SessionUsageFiling};
 use crate::driver::codex::thread::settings::CodexTurnStartParams;
-use crate::driver::codex::thread::view::{
-    THREAD_START_METHOD, TURN_START_METHOD, read_thread, read_turn_id, request_thread_reading,
-};
+use crate::driver::codex::thread::view::{read_thread, read_turn_id, request_thread_reading};
 use crate::driver::codex::transport::connection::{
     CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, read_codex_object,
 };
@@ -54,8 +53,6 @@ use crate::spawned_version::ResolvedProviderExecutable;
 
 pub(crate) mod lockdown;
 mod one_shot;
-
-const THREAD_NAME_SET_METHOD: &str = "thread/name/set";
 
 /// What a title conversation is started from, as Codex names its own title pass's.
 const TITLE_THREAD_SOURCE: &str = "thread_title";

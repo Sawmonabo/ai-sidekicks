@@ -8,6 +8,7 @@ use sidekicks_contracts::question::{QuestionKind, QuestionOption, QuestionPrompt
 use sidekicks_contracts::wire::text::NonEmptyText;
 
 use crate::driver::codex::DESCRIPTOR;
+use crate::driver::codex::app_server_protocol::ITEM_COMPLETED_METHOD;
 use crate::driver::codex::delivery::frames::CodexFrameDelivery;
 use crate::driver::codex::delivery::rows::CodexRowRun;
 use crate::driver::codex::session::state::CodexSessionRecord;
@@ -111,7 +112,7 @@ fn report_unread_delivery(record: &CodexSessionRecord, item_id: &str, delivery: 
         provider: DESCRIPTOR.provider_id(),
         provider_account_id: Some(record.provider_account_id.clone()),
         kind: DriverDiagnosticKind::UnmappedWireKind,
-        raw_wire_type: Some("item/completed".to_owned()),
+        raw_wire_type: Some(ITEM_COMPLETED_METHOD.to_owned()),
         disposition_reason: "a reply's delivery the driver does not read; no question is recorded"
             .to_owned(),
         details: Map::from_iter([

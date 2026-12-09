@@ -14,7 +14,12 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_std::text_cut::cut_to_code_points;
 
 use crate::driver::codex::account::auth_file::CodexAuthTokens;
-use crate::driver::codex::app_server_protocol::SERVER_REQUEST_METHODS;
+use crate::driver::codex::app_server_protocol::{
+    ITEM_COMMAND_EXECUTION_REQUEST_APPROVAL_METHOD, ITEM_FILE_CHANGE_REQUEST_APPROVAL_METHOD,
+    ITEM_PERMISSIONS_REQUEST_APPROVAL_METHOD, ITEM_TOOL_CALL_METHOD,
+    ITEM_TOOL_REQUEST_USER_INPUT_METHOD, MCP_SERVER_ELICITATION_REQUEST_METHOD,
+    SERVER_REQUEST_METHODS,
+};
 use crate::driver::codex::delivery::question_answers::compose_codex_user_input_answers;
 use crate::driver::codex::event_normalizer::is_codex_tool_call_approval_elicitation;
 use crate::driver::contract::error::DriverError;
@@ -26,10 +31,6 @@ use crate::mcp::elicitation_form::compose_elicitation_content;
 /// whole.
 pub(crate) const CODEX_OUTBOUND_ANSWER_TOO_LARGE_REASON: &str = "The daemon composed an answer \
      larger than this transport will send; refusing rather than delivering a truncated result.";
-
-/// Codex's request for fresh tokens, sent to every initialized connection of a service running on
-/// tokens a client handed it once a request is refused for its login; the first answer wins.
-pub(crate) const CODEX_TOKEN_REFRESH_METHOD: &str = "account/chatgptAuthTokens/refresh";
 
 /// The JSON-RPC code of a refused token refresh: the first of the server-error range, since no
 /// standard code says a renewal failed.
@@ -211,12 +212,12 @@ impl CodexRoutedMethod {
     /// The routed method `method` names, or `None` for a method the daemon answers `-32601`.
     pub(crate) fn from_method(method: &str) -> Option<Self> {
         match method {
-            "item/tool/call" => Some(Self::ToolCall),
-            "item/commandExecution/requestApproval" => Some(Self::CommandExecutionApproval),
-            "item/fileChange/requestApproval" => Some(Self::FileChangeApproval),
-            "item/permissions/requestApproval" => Some(Self::PermissionsApproval),
-            "item/tool/requestUserInput" => Some(Self::UserInputRequest),
-            "mcpServer/elicitation/request" => Some(Self::ElicitationRequest),
+            ITEM_TOOL_CALL_METHOD => Some(Self::ToolCall),
+            ITEM_COMMAND_EXECUTION_REQUEST_APPROVAL_METHOD => Some(Self::CommandExecutionApproval),
+            ITEM_FILE_CHANGE_REQUEST_APPROVAL_METHOD => Some(Self::FileChangeApproval),
+            ITEM_PERMISSIONS_REQUEST_APPROVAL_METHOD => Some(Self::PermissionsApproval),
+            ITEM_TOOL_REQUEST_USER_INPUT_METHOD => Some(Self::UserInputRequest),
+            MCP_SERVER_ELICITATION_REQUEST_METHOD => Some(Self::ElicitationRequest),
             _ => None,
         }
     }
@@ -224,12 +225,12 @@ impl CodexRoutedMethod {
     /// The method as Codex's wire spells it.
     pub(crate) const fn method(self) -> &'static str {
         match self {
-            Self::ToolCall => "item/tool/call",
-            Self::CommandExecutionApproval => "item/commandExecution/requestApproval",
-            Self::FileChangeApproval => "item/fileChange/requestApproval",
-            Self::PermissionsApproval => "item/permissions/requestApproval",
-            Self::UserInputRequest => "item/tool/requestUserInput",
-            Self::ElicitationRequest => "mcpServer/elicitation/request",
+            Self::ToolCall => ITEM_TOOL_CALL_METHOD,
+            Self::CommandExecutionApproval => ITEM_COMMAND_EXECUTION_REQUEST_APPROVAL_METHOD,
+            Self::FileChangeApproval => ITEM_FILE_CHANGE_REQUEST_APPROVAL_METHOD,
+            Self::PermissionsApproval => ITEM_PERMISSIONS_REQUEST_APPROVAL_METHOD,
+            Self::UserInputRequest => ITEM_TOOL_REQUEST_USER_INPUT_METHOD,
+            Self::ElicitationRequest => MCP_SERVER_ELICITATION_REQUEST_METHOD,
         }
     }
 

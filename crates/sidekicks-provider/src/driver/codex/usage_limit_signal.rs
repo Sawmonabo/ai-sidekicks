@@ -14,12 +14,6 @@ use sidekicks_contracts::wire::instant::WireInstant;
 
 use crate::record_readers::read_present_member;
 
-/// The `account/rateLimits/read` method, the pull carrier of a rate-limit snapshot (a reply).
-pub(crate) const CODEX_ACCOUNT_RATE_LIMITS_READ_METHOD: &str = "account/rateLimits/read";
-
-/// The `account/rateLimits/updated` method, the push carrier of a rate-limit snapshot.
-pub(crate) const CODEX_ACCOUNT_RATE_LIMITS_UPDATED_METHOD: &str = "account/rateLimits/updated";
-
 /// The `rateLimitReachedType` arms meaning a rolling allowance is spent, which clears when its
 /// window turns over. The credits-depleted arms give no signal on purpose: a purchase restores
 /// credits, not a window turning over, so there is no reset instant to park a run against.

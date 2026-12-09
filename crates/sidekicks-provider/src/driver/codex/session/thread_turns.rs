@@ -8,9 +8,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::time::Instant;
 
-use crate::driver::codex::event_normalizer::{
-    CODEX_TURN_COMPLETED_METHOD, CODEX_TURN_STARTED_METHOD,
-};
+use crate::driver::codex::app_server_protocol::{TURN_COMPLETED_METHOD, TURN_STARTED_METHOD};
 use crate::driver::codex::transport::connection::read_codex_object;
 
 /// The most threads whose last settled turn is kept, so a helper thread that settles and never
@@ -83,8 +81,8 @@ impl CodexThreadTurns {
         now: Instant,
     ) -> Option<CodexSettledTurn> {
         let is_start = match method {
-            CODEX_TURN_STARTED_METHOD => true,
-            CODEX_TURN_COMPLETED_METHOD => false,
+            TURN_STARTED_METHOD => true,
+            TURN_COMPLETED_METHOD => false,
             _ => return None,
         };
         let frame = read_codex_object::<TurnFrame>(params.get())?;

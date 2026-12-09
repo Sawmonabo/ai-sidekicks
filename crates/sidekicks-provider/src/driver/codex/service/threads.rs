@@ -17,14 +17,12 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::driver::codex::event_normalizer::CODEX_THREAD_STARTED_METHOD;
-use crate::driver::codex::service::supervisor::routing::CODEX_THREAD_CLOSED_METHOD;
+use crate::driver::codex::app_server_protocol::{THREAD_CLOSED_METHOD, THREAD_STARTED_METHOD};
 
 /// Lifecycle broadcasts every connection sees for every conversation on the service, the person's
 /// own and a throwaway title conversation among them; held only while a claim is open, and never a
 /// fault when no session holds the conversation.
-const CODEX_UNHELD_THREAD_BROADCASTS: [&str; 2] =
-    [CODEX_THREAD_STARTED_METHOD, CODEX_THREAD_CLOSED_METHOD];
+const CODEX_UNHELD_THREAD_BROADCASTS: [&str; 2] = [THREAD_STARTED_METHOD, THREAD_CLOSED_METHOD];
 
 /// How many released threads one service remembers; past it the oldest is forgotten and logged.
 /// A thread's last exported record follows its release within one log batch interval.

@@ -6,9 +6,8 @@
 //! falls back to what Codex persisted; a resume that joins a conversation the service holds loaded
 //! sends none, since Codex applies none there. A start and every turn select the daemon's executor
 //! relay as the conversation's environment. Also the `turn/start` and `thread/settings/update`
-//! params, whose members carry absent, `null` and a value as three meanings, the Build or Plan
-//! collaboration mode they carry, and the item-injection method a loaded conversation takes
-//! changed instructions through.
+//! params, whose members carry absent, `null` and a value as three meanings, and the Build or Plan
+//! collaboration mode they carry.
 
 use std::path::{Path, PathBuf};
 
@@ -39,15 +38,6 @@ pub(crate) const MCP_SERVERS_KEY: &str = "mcp_servers";
 
 /// The largest helper count Codex accepts, sent where the person set no limit.
 const CODEX_UNLIMITED_HELPERS: i64 = i64::MAX;
-
-/// Codex's item-injection method: appends items to a loaded thread's model-visible history, one
-/// way a conversation takes changed instructions from its next turn. Codex takes any JSON as an
-/// item, so one it does not recognize is dropped while the request still succeeds.
-#[expect(
-    dead_code,
-    reason = "the Codex leg that hands a loaded conversation changed instructions sends it"
-)]
-pub(crate) const CODEX_THREAD_INJECT_ITEMS_METHOD: &str = "thread/inject_items";
 
 /// Everything one conversation's thread settings are composed from.
 #[derive(Clone, Debug)]

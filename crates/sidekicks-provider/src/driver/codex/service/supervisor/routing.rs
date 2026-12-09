@@ -21,14 +21,14 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::driver::codex::delivery::rows::{
-    CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE, CODEX_SPAWN_AGENT_TOOL, CODEX_SPAWNED_ACTIVITY_KIND,
-    CODEX_SUB_AGENT_ACTIVITY_ITEM_TYPE,
+use crate::driver::codex::app_server_protocol::{
+    ACCOUNT_RATE_LIMITS_UPDATED_METHOD, COLLAB_AGENT_TOOL_CALL_ITEM_TYPE, CONFIG_WARNING_METHOD,
+    ITEM_COMPLETED_METHOD, ITEM_STARTED_METHOD, SUB_AGENT_ACTIVITY_ITEM_TYPE, THREAD_CLOSED_METHOD,
+    THREAD_STARTED_METHOD, THREAD_STATUS_CHANGED_METHOD,
 };
+use crate::driver::codex::delivery::rows::{CODEX_SPAWN_AGENT_TOOL, CODEX_SPAWNED_ACTIVITY_KIND};
 use crate::driver::codex::event_normalizer::{
-    CODEX_ITEM_COMPLETED_METHOD, CODEX_ITEM_METHOD_PREFIX, CODEX_ITEM_STARTED_METHOD,
-    CODEX_THREAD_STARTED_METHOD, CODEX_THREAD_STATUS_CHANGED_METHOD,
-    resolve_codex_frame_emission_route,
+    CODEX_ITEM_METHOD_PREFIX, resolve_codex_frame_emission_route,
 };
 use crate::driver::codex::service::config_warnings::CodexConfigWarnings;
 use crate::driver::codex::service::home::CodexServiceKind;
@@ -39,21 +39,14 @@ use crate::driver::codex::service::threads::{CodexHeldThreadFrame, CodexThreadFr
 use crate::driver::codex::session::inbound::{CodexSessionInbound, CodexSessionInboundSender};
 use crate::driver::codex::transport::connection::read_codex_given_text;
 use crate::driver::codex::transport::diagnostics::CodexTransportDiagnostic;
-use crate::driver::codex::usage_limit_signal::CODEX_ACCOUNT_RATE_LIMITS_UPDATED_METHOD;
 use crate::driver::diagnostics::OnceReportedDiagnostics;
-
-/// Sent once a conversation is unloaded, so another service may take it.
-pub(crate) const CODEX_THREAD_CLOSED_METHOD: &str = "thread/closed";
-
-/// The service-wide config warning, which names no conversation and goes to every session.
-pub(crate) const CODEX_CONFIG_WARNING_METHOD: &str = "configWarning";
 
 // The frames of a conversation no session holds that the terminal-session code reads: a status
 // change, a close, and an item's end, among them a command's.
 const TERMINAL_WATCHED_METHODS: [&str; 3] = [
-    CODEX_THREAD_STATUS_CHANGED_METHOD,
-    CODEX_THREAD_CLOSED_METHOD,
-    CODEX_ITEM_COMPLETED_METHOD,
+    THREAD_STATUS_CHANGED_METHOD,
+    THREAD_CLOSED_METHOD,
+    ITEM_COMPLETED_METHOD,
 ];
 
 /// What one service's routing keeps beside its thread index: each session's queue, the waits on a
@@ -169,10 +162,8 @@ pub(crate) fn read_codex_frame_threads(method: &str, params: &RawValue) -> Codex
     };
     let item = conversation.item.take();
     let spawned_helpers = match item {
-        Some(item)
-            if method == CODEX_ITEM_STARTED_METHOD || method == CODEX_ITEM_COMPLETED_METHOD =>
-        {
-            read_spawned_helpers(method == CODEX_ITEM_COMPLETED_METHOD, &item)
+        Some(item) if method == ITEM_STARTED_METHOD || method == ITEM_COMPLETED_METHOD => {
+            read_spawned_helpers(method == ITEM_COMPLETED_METHOD, &item)
         }
         Some(_) | None => Vec::new(),
     };
@@ -306,7 +297,8 @@ impl CodexService {
                 self.provider_account_id(),
                 &mut routing.reports,
             );
-            if method == CODEX_THREAD_CLOSED_METHOD
+            // Sent once Codex unloads the conversation, which another service may then take.
+            if method == THREAD_CLOSED_METHOD
                 && let Some(thread_id) = &thread_id
             {
                 routing.settle_closed(Some(thread_id));
@@ -321,7 +313,7 @@ impl CodexService {
         }
         // Codex sends every client each unload, so a conversation of the person's ending in their
         // terminal may leave a joined service free.
-        if method == CODEX_THREAD_CLOSED_METHOD {
+        if method == THREAD_CLOSED_METHOD {
             self.last_conversation_closed();
         }
         if let FrameAudience::Sessions(sessions) = audience {
@@ -390,7 +382,7 @@ impl CodexService {
         method: &str,
         params: &RawValue,
     ) -> (FrameAudience, bool) {
-        if method == CODEX_CONFIG_WARNING_METHOD {
+        if method == CONFIG_WARNING_METHOD {
             // Every attached session, a conversation registered on it or not, but only those not
             // told it already, so a reconnect repeats nothing.
             let attached: Vec<SessionId> = routing.sessions.keys().copied().collect();
@@ -405,7 +397,7 @@ impl CodexService {
         }
         let sessions = self.lock_threads().sessions();
         let mut has_rate_limits_changed = false;
-        if method == CODEX_ACCOUNT_RATE_LIMITS_UPDATED_METHOD {
+        if method == ACCOUNT_RATE_LIMITS_UPDATED_METHOD {
             match serde_json::from_str::<Value>(params.get()) {
                 Ok(update) => has_rate_limits_changed = routing.rate_limits.merge_update(&update),
                 Err(_unreadable) => return (FrameAudience::Nobody, false),
@@ -522,7 +514,7 @@ fn read_frame_conversation(params: &RawValue) -> Option<FrameConversation> {
 
 // The conversation a read frame names.
 fn frame_thread_id(method: &str, conversation: FrameConversation) -> Option<String> {
-    if method == CODEX_THREAD_STARTED_METHOD {
+    if method == THREAD_STARTED_METHOD {
         return conversation
             .thread?
             .id
@@ -555,7 +547,7 @@ fn read_spawned_helpers(is_completed: bool, item: &RawValue) -> Vec<CodexSpawned
         .and_then(read_codex_given_text)
         .as_deref()
     {
-        Some(CODEX_SUB_AGENT_ACTIVITY_ITEM_TYPE)
+        Some(SUB_AGENT_ACTIVITY_ITEM_TYPE)
             if item
                 .kind
                 .as_deref()
@@ -582,7 +574,7 @@ fn read_spawned_helpers(is_completed: bool, item: &RawValue) -> Vec<CodexSpawned
                 .into_iter()
                 .collect()
         }
-        Some(CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE)
+        Some(COLLAB_AGENT_TOOL_CALL_ITEM_TYPE)
             if is_completed
                 && item
                     .tool

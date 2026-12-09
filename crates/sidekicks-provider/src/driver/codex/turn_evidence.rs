@@ -15,7 +15,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::scrub_credentials;
 
-use super::event_normalizer::CODEX_TURN_COMPLETED_METHOD;
+use crate::driver::codex::app_server_protocol::TURN_COMPLETED_METHOD;
 use crate::driver::contract::error::bound_failure_detail;
 use crate::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics,
@@ -213,7 +213,7 @@ impl CompletedTurn {
                 provider: super::DESCRIPTOR.provider_id(),
                 provider_account_id: None,
                 kind: DriverDiagnosticKind::UnmappedWireKind,
-                raw_wire_type: Some(format!("{CODEX_TURN_COMPLETED_METHOD}:{}", self.status)),
+                raw_wire_type: Some(format!("{TURN_COMPLETED_METHOD}:{}", self.status)),
                 disposition_reason: "a settled turn's status is not one Codex sends, so its run \
                                      fails as a turn that failed"
                     .to_owned(),

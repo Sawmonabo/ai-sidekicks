@@ -13,8 +13,8 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::{ProviderTurnId, TurnUsageUpdate};
 use sidekicks_contracts::wire::integer::SafeInt;
 
+use crate::driver::codex::app_server_protocol::THREAD_TOKEN_USAGE_UPDATED_METHOD;
 use crate::driver::codex::delivery::frames::{CodexFrameDelivery, find_turn_run_id};
-use crate::driver::codex::event_normalizer::CODEX_THREAD_TOKEN_USAGE_METHOD;
 use crate::driver::codex::notification_routing::{CodexContextWindowReading, CodexRoutedFrames};
 use crate::driver::codex::run::control::CodexRunControl;
 use crate::driver::codex::run::routes::CodexRunRoutes;
@@ -409,6 +409,6 @@ async fn file_context_window(
     // A refused row is reported by the send.
     let _filed = intake
         .delivery
-        .send(record, delivery, CODEX_THREAD_TOKEN_USAGE_METHOD)
+        .send(record, delivery, THREAD_TOKEN_USAGE_UPDATED_METHOD)
         .await;
 }

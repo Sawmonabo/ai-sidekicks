@@ -22,7 +22,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::driver::codex::DESCRIPTOR;
-use crate::driver::codex::app_server_protocol::SkillsListParams;
+use crate::driver::codex::app_server_protocol::{SKILLS_LIST_METHOD, SkillsListParams};
 use crate::driver::codex::service::supervisor::CodexService;
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::transport::diagnostics::CodexTransportDiagnostic;
@@ -33,9 +33,6 @@ use crate::driver::diagnostics::{
 use crate::driver::run_control::PickedSkill;
 use crate::driver::session_control::ProviderCommandsListener;
 use crate::port::server_prompts::ServerPromptPort;
-
-/// The provider's live skill listing.
-const CODEX_SKILLS_LIST_METHOD: &str = "skills/list";
 
 /// What one session's list is read from: its service, the account it runs on, its folder and the
 /// run whose list it is.
@@ -372,7 +369,7 @@ pub(crate) fn read_codex_skill_listing(
     let Some(groups) = reply.get("data").and_then(Value::as_array) else {
         return Err(CodexError::Transport {
             detail: format!(
-                "The Codex app-server's \"{CODEX_SKILLS_LIST_METHOD}\" reply carries no skill list."
+                "The Codex app-server's \"{SKILLS_LIST_METHOD}\" reply carries no skill list."
             ),
             cause: None,
         });
@@ -450,7 +447,7 @@ impl CodexSkillRejection {
             provider: DESCRIPTOR.provider_id(),
             provider_account_id: None,
             kind: DriverDiagnosticKind::ProviderCommandEntryRejected,
-            raw_wire_type: Some(format!("{CODEX_SKILLS_LIST_METHOD}:{}", self.field())),
+            raw_wire_type: Some(format!("{SKILLS_LIST_METHOD}:{}", self.field())),
             disposition_reason: disposition_reason.to_owned(),
             details: Map::from_iter([
                 ("sessionId".to_owned(), Value::from(session_id.to_string())),
@@ -482,10 +479,10 @@ async fn request_skills(
     };
     let reply = service
         .connection()?
-        .request(CODEX_SKILLS_LIST_METHOD, &params)
+        .request(SKILLS_LIST_METHOD, &params)
         .await?;
     serde_json::from_str(reply.get()).map_err(|error| CodexError::Transport {
-        detail: format!("The Codex service's \"{CODEX_SKILLS_LIST_METHOD}\" reply is no JSON."),
+        detail: format!("The Codex service's \"{SKILLS_LIST_METHOD}\" reply is no JSON."),
         cause: Some(Box::new(error)),
     })
 }

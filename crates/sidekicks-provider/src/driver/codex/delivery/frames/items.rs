@@ -12,6 +12,14 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 
 use crate::driver::codex::DESCRIPTOR;
+use crate::driver::codex::app_server_protocol::{
+    AGENT_MESSAGE_ITEM_TYPE, COLLAB_AGENT_TOOL_CALL_ITEM_TYPE, COMMAND_EXECUTION_ITEM_TYPE,
+    EXITED_REVIEW_MODE_ITEM_TYPE, FILE_CHANGE_ITEM_TYPE, FUNCTION_CALL_OUTPUT_ITEM_TYPE,
+    ITEM_AGENT_MESSAGE_DELTA_METHOD, ITEM_COMPLETED_METHOD, ITEM_PLAN_DELTA_METHOD,
+    ITEM_REASONING_SUMMARY_PART_ADDED_METHOD, ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD,
+    ITEM_REASONING_TEXT_DELTA_METHOD, ITEM_STARTED_METHOD, PLAN_ITEM_TYPE,
+    SUB_AGENT_ACTIVITY_ITEM_TYPE, USER_MESSAGE_ITEM_TYPE,
+};
 use crate::driver::codex::delivery::children::ChildRunLookup;
 use crate::driver::codex::delivery::frames::{
     CodexFrameDelivery, CodexFrameDispatch, CodexItemRun, CodexTakenMessage,
@@ -19,11 +27,10 @@ use crate::driver::codex::delivery::frames::{
 use crate::driver::codex::delivery::memory::{CodexRunningCommand, CodexStreamedProse};
 use crate::driver::codex::delivery::patches::read_codex_patch_files;
 use crate::driver::codex::delivery::rows::{
-    CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE, CODEX_COMMAND_ITEM_TYPE, CODEX_SPAWN_AGENT_TOOL,
-    CODEX_SPAWNED_ACTIVITY_KIND, CODEX_SUB_AGENT_ACTIVITY_ITEM_TYPE, CodexItemRow,
-    CodexProseRowType, CodexRowRun, compose_codex_prose_piece, is_codex_tool_item, item_type,
-    read_codex_frame_item, read_codex_item_completed_row, read_codex_item_prose,
-    read_codex_tool_start_row, read_codex_tool_trace,
+    CODEX_SPAWN_AGENT_TOOL, CODEX_SPAWNED_ACTIVITY_KIND, CodexItemRow, CodexProseRowType,
+    CodexRowRun, compose_codex_prose_piece, is_codex_tool_item, item_type, read_codex_frame_item,
+    read_codex_item_completed_row, read_codex_item_prose, read_codex_tool_start_row,
+    read_codex_tool_trace,
 };
 use crate::driver::codex::run::steer::take_echoed_codex_steer;
 use crate::driver::codex::session::state::CodexSessionRecord;
@@ -38,12 +45,6 @@ use crate::record_readers::{read_count, read_non_empty_string};
 use crate::run::delivery::InboundDelivery;
 
 mod async_questions;
-
-/// The item echoing a tool output a client starts a turn with in place of a message.
-const CODEX_TOOL_OUTPUT_ITEM_TYPE: &str = "functionCallOutput";
-
-/// The item of a message the person sent, which carries the id it was sent under.
-const CODEX_USER_MESSAGE_ITEM_TYPE: &str = "userMessage";
 
 /// An item's end with what its row needs.
 struct FinishedItem<'frame> {
@@ -63,7 +64,7 @@ impl CodexFrameDelivery {
         let Some((item, item_id, thread_id)) = read_item_frame(members) else {
             return;
         };
-        let Some(run) = self.item_run(record, members, "item/started") else {
+        let Some(run) = self.item_run(record, members, ITEM_STARTED_METHOD) else {
             return;
         };
         let started_at_ms = read_count(members, "startedAtMs").unwrap_or_else(now_ms);
@@ -74,7 +75,7 @@ impl CodexFrameDelivery {
             .or_default()
             .insert(item_id.clone(), started_at_ms);
         match item_type(&item) {
-            Some(CODEX_COMMAND_ITEM_TYPE) => {
+            Some(COMMAND_EXECUTION_ITEM_TYPE) => {
                 self.publish_command_started(record, &item, &item_id, &run.row, started_at_ms);
                 record.delivery.running_command_by_item_id.insert(
                     item_id.clone(),
@@ -87,7 +88,7 @@ impl CodexFrameDelivery {
                     },
                 );
             }
-            Some("fileChange") => {
+            Some(FILE_CHANGE_ITEM_TYPE) => {
                 let paths = read_codex_patch_files(&item)
                     .iter()
                     .map(|file| file.path().as_str().to_owned())
@@ -96,7 +97,7 @@ impl CodexFrameDelivery {
                     .changed_paths_by_item_id
                     .insert(item_id.clone(), paths);
             }
-            Some("agentMessage") => {
+            Some(AGENT_MESSAGE_ITEM_TYPE) => {
                 memory.reply_started_turn_ids.insert(run.turn_id.clone());
                 // A reply's start can already carry its first words, which no delta repeats.
                 if let Some(text) = item.get("text").and_then(Value::as_str) {
@@ -107,7 +108,7 @@ impl CodexFrameDelivery {
                         &item_id,
                         CodexProseRowType::Message,
                         &text,
-                        "item/started",
+                        ITEM_STARTED_METHOD,
                     );
                     if !text.is_empty() {
                         self.end_safety_hold(record, &run.turn_id).await;
@@ -128,7 +129,7 @@ impl CodexFrameDelivery {
                 &item,
                 &run.row,
                 &self.dependencies.line_shells,
-                "item/started",
+                ITEM_STARTED_METHOD,
             );
             if row
                 .as_ref()
@@ -150,7 +151,8 @@ impl CodexFrameDelivery {
             return;
         };
         let turn_id = read_non_empty_string(members, "turnId").map(str::to_owned);
-        if item_type(&item) == Some(CODEX_USER_MESSAGE_ITEM_TYPE)
+        // A person's message echoes the id it was sent under as its `clientId`.
+        if item_type(&item) == Some(USER_MESSAGE_ITEM_TYPE)
             && let Some((client_message_id, turn_id)) =
                 read_non_empty_string(&item, "clientId").zip(turn_id.as_deref())
         {
@@ -182,14 +184,16 @@ impl CodexFrameDelivery {
                 self.publish_command_ended(record, &item, &item_id);
                 Some((command.row, Some(command.started_at_ms)))
             }
-            None => self.item_run(record, members, "item/completed").map(|run| {
-                let started_at_ms = record
-                    .delivery
-                    .item_started_at_ms_by_turn_id
-                    .get_mut(&run.turn_id)
-                    .and_then(|started| started.remove(&item_id));
-                (run.row, started_at_ms)
-            }),
+            None => self
+                .item_run(record, members, ITEM_COMPLETED_METHOD)
+                .map(|run| {
+                    let started_at_ms = record
+                        .delivery
+                        .item_started_at_ms_by_turn_id
+                        .get_mut(&run.turn_id)
+                        .and_then(|started| started.remove(&item_id));
+                    (run.row, started_at_ms)
+                }),
         };
         if let Some((row, started_at_ms)) = completed {
             let finished = FinishedItem {
@@ -241,20 +245,25 @@ impl CodexFrameDelivery {
         members: &Map<String, Value>,
     ) {
         let (row_type, method) = match method {
-            "item/agentMessage/delta" => (CodexProseRowType::Message, "item/agentMessage/delta"),
-            "item/plan/delta" => (CodexProseRowType::Message, "item/plan/delta"),
-            "item/reasoning/summaryTextDelta" => (
+            ITEM_AGENT_MESSAGE_DELTA_METHOD => {
+                (CodexProseRowType::Message, ITEM_AGENT_MESSAGE_DELTA_METHOD)
+            }
+            ITEM_PLAN_DELTA_METHOD => (CodexProseRowType::Message, ITEM_PLAN_DELTA_METHOD),
+            ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD => (
                 CodexProseRowType::Thinking,
-                "item/reasoning/summaryTextDelta",
+                ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD,
             ),
-            "item/reasoning/summaryPartAdded" => (
+            ITEM_REASONING_SUMMARY_PART_ADDED_METHOD => (
                 CodexProseRowType::Thinking,
-                "item/reasoning/summaryPartAdded",
+                ITEM_REASONING_SUMMARY_PART_ADDED_METHOD,
             ),
-            _ => (CodexProseRowType::Thinking, "item/reasoning/textDelta"),
+            _ => (
+                CodexProseRowType::Thinking,
+                ITEM_REASONING_TEXT_DELTA_METHOD,
+            ),
         };
         // A new summary part is set off from the one before, as the finished reasoning joins them.
-        let delta = if method == "item/reasoning/summaryPartAdded" {
+        let delta = if method == ITEM_REASONING_SUMMARY_PART_ADDED_METHOD {
             let is_later_part = read_count(members, "summaryIndex").is_some_and(|index| index > 0);
             Some(if is_later_part { "\n\n" } else { "" })
         } else {
@@ -267,7 +276,7 @@ impl CodexFrameDelivery {
             return;
         };
         append_prose(record, &run, item_id, row_type, delta, method);
-        if method == "item/agentMessage/delta" && !delta.is_empty() {
+        if method == ITEM_AGENT_MESSAGE_DELTA_METHOD && !delta.is_empty() {
             self.end_safety_hold(record, &run.turn_id).await;
         }
     }
@@ -322,7 +331,7 @@ impl CodexFrameDelivery {
                     item_id,
                     prose.row_type,
                     piece,
-                    "item/completed",
+                    ITEM_COMPLETED_METHOD,
                 );
                 self.admit_row(record, row).await;
             }
@@ -336,13 +345,13 @@ impl CodexFrameDelivery {
             }
         }
         // A finished reply is answer text, which ends its turn's safety hold.
-        if item_type(item) == Some("agentMessage")
+        if item_type(item) == Some(AGENT_MESSAGE_ITEM_TYPE)
             && let Some(turn_id) = turn_id
         {
             self.end_safety_hold(record, turn_id).await;
             self.hand_async_questions(record, item, item_id, run);
         }
-        if item_type(item) == Some("plan")
+        if item_type(item) == Some(PLAN_ITEM_TYPE)
             && let Some((prose, turn_id)) = prose.as_ref().zip(turn_id)
             && !prose.text.trim().is_empty()
         {
@@ -358,13 +367,13 @@ impl CodexFrameDelivery {
         record.delivery.tool_row_run_by_item_id.remove(item_id);
         record.delivery.changed_paths_by_item_id.remove(item_id);
         let is_act_unnamed = record.delivery.unnamed_act_item_ids.remove(item_id);
-        if item_type(item) == Some(CODEX_TOOL_OUTPUT_ITEM_TYPE) {
+        if item_type(item) == Some(FUNCTION_CALL_OUTPUT_ITEM_TYPE) {
             report_tool_output_echo(record, item);
         }
         let row = read_codex_item_completed_row(
             item,
             run,
-            "item/completed",
+            ITEM_COMPLETED_METHOD,
             (started_at_ms, Some(completed_at_ms)),
             is_act_unnamed,
             &self.dependencies.line_shells,
@@ -374,14 +383,14 @@ impl CodexFrameDelivery {
         if is_recording_tool_traces(tool_traces) {
             record_tool_traces(tool_traces, read_codex_tool_trace(item, run.session_id)).await;
         }
-        if item_type(item) == Some("exitedReviewMode") {
+        if item_type(item) == Some(EXITED_REVIEW_MODE_ITEM_TYPE) {
             let notice = InboundDelivery::SessionNotice {
                 session_id: record.session_id,
                 notice: SessionNoticePostedPayload::Notice(SessionNotice::ReviewFinished {
                     session_id: record.session_id,
                 }),
             };
-            self.send(record, notice, "item/completed").await;
+            self.send(record, notice, ITEM_COMPLETED_METHOD).await;
         }
     }
 
@@ -407,7 +416,7 @@ impl CodexFrameDelivery {
             message_id,
             cut_group_start: Some(CutGroupStart::TurnOpening),
         };
-        self.send(record, steered, "item/completed").await;
+        self.send(record, steered, ITEM_COMPLETED_METHOD).await;
     }
 
     async fn admit_row(&self, record: &mut CodexSessionRecord, row: Option<CodexItemRow>) {
@@ -452,10 +461,11 @@ impl CodexFrameDelivery {
 /// `subAgentActivity` of kind `started`, whose `id` is its spawn call's.
 pub(crate) fn is_codex_spawn_call(item: &Map<String, Value>) -> bool {
     match item_type(item) {
-        Some(CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE) => {
+        Some(COLLAB_AGENT_TOOL_CALL_ITEM_TYPE) => {
             item.get("tool").and_then(Value::as_str) == Some(CODEX_SPAWN_AGENT_TOOL)
         }
-        Some(CODEX_SUB_AGENT_ACTIVITY_ITEM_TYPE) => {
+        // v2's helper tools put this item on the parent's turn at each step of a helper's life.
+        Some(SUB_AGENT_ACTIVITY_ITEM_TYPE) => {
             item.get("kind").and_then(Value::as_str) == Some(CODEX_SPAWNED_ACTIVITY_KIND)
         }
         Some(_) | None => false,
@@ -490,7 +500,7 @@ fn report_tool_output_echo(record: &CodexSessionRecord, item: &Map<String, Value
         provider: DESCRIPTOR.provider_id(),
         provider_account_id: Some(record.provider_account_id.clone()),
         kind: DriverDiagnosticKind::UnmappedWireKind,
-        raw_wire_type: Some("item/completed".to_owned()),
+        raw_wire_type: Some(ITEM_COMPLETED_METHOD.to_owned()),
         disposition_reason: "the echo of a tool output a client started a turn with, which the \
                              daemon never sends; it draws no row"
             .to_owned(),

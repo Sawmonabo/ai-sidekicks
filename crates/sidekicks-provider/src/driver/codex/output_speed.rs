@@ -15,10 +15,10 @@ use sidekicks_contracts::session::id::SessionId;
 
 use crate::declared_output_speed::{DeclaredOutputSpeed, read_declared_output_speed};
 use crate::driver::codex::DESCRIPTOR;
-use crate::driver::codex::capabilities::find_codex_model_row;
-use crate::driver::codex::event_normalizer::{
-    CODEX_ITEM_STARTED_METHOD, CODEX_THREAD_SETTINGS_UPDATED_METHOD, CODEX_TURN_COMPLETED_METHOD,
+use crate::driver::codex::app_server_protocol::{
+    ITEM_STARTED_METHOD, THREAD_SETTINGS_UPDATED_METHOD, TURN_COMPLETED_METHOD,
 };
+use crate::driver::codex::capabilities::find_codex_model_row;
 use crate::driver::codex::session::state::{CodexSessionRecord, CodexUnsettledOutputSpeedRun};
 use crate::driver::codex::transport::connection::read_codex_object;
 use crate::driver::contract::error::DriverError;
@@ -156,7 +156,7 @@ pub(crate) fn observe_codex_output_speed_frame(
         return Vec::new();
     }
     match method {
-        CODEX_THREAD_SETTINGS_UPDATED_METHOD => {
+        THREAD_SETTINGS_UPDATED_METHOD => {
             let Some(tier) = frame
                 .thread_settings
                 .and_then(|settings| read_codex_object::<ServiceTierCarrier>(settings.get()))
@@ -172,7 +172,7 @@ pub(crate) fn observe_codex_output_speed_frame(
                 .filter_map(|turn_id| settle_turn(record, turn_id))
                 .collect()
         }
-        CODEX_ITEM_STARTED_METHOD => frame
+        ITEM_STARTED_METHOD => frame
             .turn_id
             .filter(|turn_id| {
                 record
@@ -183,7 +183,7 @@ pub(crate) fn observe_codex_output_speed_frame(
             .and_then(|turn_id| settle_turn(record, &turn_id))
             .into_iter()
             .collect(),
-        CODEX_TURN_COMPLETED_METHOD => frame
+        TURN_COMPLETED_METHOD => frame
             .turn
             .and_then(|turn| turn.id)
             .and_then(|turn_id| settle_turn(record, &turn_id))

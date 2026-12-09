@@ -3,12 +3,10 @@
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use crate::driver::codex::app_server_protocol::WINDOWS_SANDBOX_READINESS_METHOD;
 use crate::driver::codex::service::supervisor::CodexService;
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::transport::connection::read_codex_object;
-
-/// The ask that reads whether the service may run a sandboxed command on Windows.
-const WINDOWS_SANDBOX_READINESS_METHOD: &str = "windowsSandbox/readiness";
 
 /// What `windowsSandbox/readiness` says of the service's sandbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

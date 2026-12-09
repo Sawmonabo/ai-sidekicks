@@ -9,12 +9,10 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::session::id::SessionId;
 
 use crate::driver::codex::app_server_protocol::{
-    ThreadListParams, ThreadSortKey, ThreadSourceKind,
+    THREAD_LIST_METHOD, ThreadListParams, ThreadSortKey, ThreadSourceKind,
 };
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::transport::connection::{CodexAppServerConnection, read_codex_object};
-
-const THREAD_LIST_METHOD: &str = "thread/list";
 
 /// The threads one `thread/list` page asks for.
 const THREAD_LIST_PAGE_LIMIT: u32 = 100;

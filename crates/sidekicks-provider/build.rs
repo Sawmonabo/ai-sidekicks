@@ -1,8 +1,9 @@
-//! Generates Codex's app-server protocol types the provider crate sends, and the notification and
-//! server request methods the protocol names, from the schema bundle of one Codex release,
-//! vendored byte for byte and checked by its hash.
+//! Generates Codex's app-server protocol types the provider crate sends, a constant for each method
+//! and thread item type the protocol names, and the lists of its notification and server request
+//! methods, from the schema bundle of one Codex release, vendored byte for byte and checked by its
+//! hash.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -103,6 +104,27 @@ const CODEX_SERVICE_TIER_CHANGE: (&str, &str, &str) = (
     "crate::driver::codex::thread::settings::CodexServiceTierChange",
 );
 
+/// The bundle's message schema files, in the order their methods' constants are written, each with
+/// the doc and name of the list of its methods the generated file also carries, if any.
+const CODEX_MESSAGE_FILES: [(&str, Option<(&str, &str)>); 4] = [
+    ("ClientRequest.json", None),
+    ("ClientNotification.json", None),
+    (
+        "ServerNotification.json",
+        Some((
+            "Every notification method the protocol names, in its schema's order.",
+            "SERVER_NOTIFICATION_METHODS",
+        )),
+    ),
+    (
+        "ServerRequest.json",
+        Some((
+            "Every request method the service may send, in its schema's order.",
+            "SERVER_REQUEST_METHODS",
+        )),
+    ),
+];
+
 /// The generated file, in the build's output folder.
 const CODEX_PROTOCOL_OUTPUT: &str = "codex_app_server_protocol.rs";
 
@@ -112,8 +134,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     write_codex_protocol(&PathBuf::from(env::var("OUT_DIR")?).join(CODEX_PROTOCOL_OUTPUT))
 }
 
-/// Writes to `output` the protocol types the provider crate sends and the notification and server
-/// request methods the protocol names, once the bundle's hash is the release's.
+/// Writes to `output` the protocol types the provider crate sends, a constant for each method and
+/// thread item type the protocol names, and the lists of its notification and server request
+/// methods, once the bundle's hash is the release's.
 fn write_codex_protocol(output: &Path) -> Result<(), Box<dyn Error>> {
     let compressed = fs::read(CODEX_PROTOCOL_BUNDLE)?;
     let bundle_hash = base16ct::lower::encode_string(&Sha3_256::digest(&compressed));
@@ -134,6 +157,8 @@ fn write_codex_protocol(output: &Path) -> Result<(), Box<dyn Error>> {
     let definitions = definitions
         .as_object_mut()
         .ok_or("the v2 schema file's definitions are not an object")?;
+    // Read before the sent types' definitions are taken out of the map.
+    let item_types = read_item_types(definitions)?;
     point_service_tier_at_its_change(definitions)?;
     let mut settings = TypeSpaceSettings::default();
     let (_, change_name, change_type) = CODEX_SERVICE_TIER_CHANGE;
@@ -155,23 +180,100 @@ fn write_codex_protocol(output: &Path) -> Result<(), Box<dyn Error>> {
     type_space.add_ref_types(sent_types)?;
 
     let generated = format!(
-        "{}\n/// Every notification method the protocol names, in its schema's order.\n\
-         pub(crate) const SERVER_NOTIFICATION_METHODS: &[&str] = &[{}];\n\
-         /// Every request method the service may send, in its schema's order.\n\
-         pub(crate) const SERVER_REQUEST_METHODS: &[&str] = &[{}];\n",
+        "{}\n{}",
         type_space.to_stream(),
-        read_methods(schemas, "ServerNotification.json")?,
-        read_methods(schemas, "ServerRequest.json")?,
+        write_protocol_names(schemas, &item_types)?,
     );
     fs::write(output, generated)?;
     Ok(())
 }
 
-/// The methods the arms of the bundle's message schema file `name` name, in order, each a quoted
-/// Rust string followed by a comma.
-fn read_methods(schemas: &Value, name: &str) -> Result<String, Box<dyn Error>> {
+/// The constant of each method of the message schema files and of each thread item type, then
+/// the lists of the service's notification and request methods, which name those constants. Fails
+/// when a method sits in two of the files or two texts give one constant name.
+fn write_protocol_names(schemas: &Value, item_types: &[String]) -> Result<String, Box<dyn Error>> {
+    let mut constants = String::new();
+    let mut lists = String::new();
+    let mut name_texts = BTreeMap::new();
+    let mut method_files = BTreeMap::new();
+    for (file, list) in CODEX_MESSAGE_FILES {
+        let mut names = Vec::new();
+        for method in read_methods(schemas, file)? {
+            if let Some(other_file) = method_files.insert(method.clone(), file) {
+                return Err(
+                    format!("the method `{method}` sits in both {other_file} and {file}").into(),
+                );
+            }
+            let doc = format!("The `{method}` method.");
+            let name = write_constant(&mut constants, &mut name_texts, &method, "_METHOD", &doc)?;
+            names.push(name);
+        }
+        if let Some((doc, list_name)) = list {
+            writeln!(
+                lists,
+                "/// {doc}\npub(crate) const {list_name}: &[&str] = &[{}];",
+                names.join(", "),
+            )?;
+        }
+    }
+    for item_type in item_types {
+        let doc = format!("The `{item_type}` thread item's type.");
+        write_constant(
+            &mut constants,
+            &mut name_texts,
+            item_type,
+            "_ITEM_TYPE",
+            &doc,
+        )?;
+    }
+    Ok(constants + &lists)
+}
+
+/// Writes `text`'s constant, named by `name_constant` with `suffix` and documented by `doc`, and
+/// returns its name; fails when another text in `name_texts` already gave that name.
+fn write_constant(
+    constants: &mut String,
+    name_texts: &mut BTreeMap<String, String>,
+    text: &str,
+    suffix: &str,
+    doc: &str,
+) -> Result<String, Box<dyn Error>> {
+    let name = name_constant(text, suffix);
+    if let Some(other_text) = name_texts.insert(name.clone(), text.to_owned()) {
+        return Err(
+            format!("`{other_text}` and `{text}` both give the constant name {name}").into(),
+        );
+    }
+    writeln!(
+        constants,
+        "/// {doc}\npub(crate) const {name}: &str = {text:?};"
+    )?;
+    Ok(name)
+}
+
+/// The constant name of `text`: split at `/` and at each lowercase-to-uppercase change, in upper
+/// snake case, then `suffix`. An underscore in `text` stays.
+fn name_constant(text: &str, suffix: &str) -> String {
+    let mut name = String::new();
+    let mut is_after_lowercase = false;
+    for character in text.chars() {
+        if character == '/' {
+            name.push('_');
+        } else {
+            if is_after_lowercase && character.is_ascii_uppercase() {
+                name.push('_');
+            }
+            name.push(character.to_ascii_uppercase());
+        }
+        is_after_lowercase = character.is_ascii_lowercase();
+    }
+    name + suffix
+}
+
+/// The methods the arms of the bundle's message schema file `name` name, in order.
+fn read_methods(schemas: &Value, name: &str) -> Result<Vec<String>, Box<dyn Error>> {
     let messages = read_schema_file(schemas, name)?;
-    let mut methods = String::new();
+    let mut methods = Vec::new();
     for arm in messages["oneOf"]
         .as_array()
         .ok_or_else(|| format!("{name} has no oneOf list"))?
@@ -179,9 +281,27 @@ fn read_methods(schemas: &Value, name: &str) -> Result<String, Box<dyn Error>> {
         let method = arm["properties"]["method"]["enum"][0]
             .as_str()
             .ok_or_else(|| format!("a {name} arm names no method"))?;
-        write!(methods, "{method:?}, ")?;
+        methods.push(method.to_owned());
     }
     Ok(methods)
+}
+
+/// The type each arm of the v2 schema file's thread item names, in order.
+fn read_item_types(
+    definitions: &serde_json::Map<String, Value>,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut item_types = Vec::new();
+    for arm in definitions
+        .get("ThreadItem")
+        .and_then(|thread_item| thread_item["oneOf"].as_array())
+        .ok_or("the v2 schema file's ThreadItem has no oneOf list")?
+    {
+        let item_type = arm["properties"]["type"]["enum"][0]
+            .as_str()
+            .ok_or("a ThreadItem arm names no type")?;
+        item_types.push(item_type.to_owned());
+    }
+    Ok(item_types)
 }
 
 /// Points each generated sent type's service tier member at one definition that the hand-written

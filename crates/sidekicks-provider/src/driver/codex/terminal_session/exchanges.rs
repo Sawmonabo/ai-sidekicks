@@ -14,11 +14,11 @@ use tokio_util::task::TaskTracker;
 
 use super::seat::{TerminalSeat, hold_while_commands_run, let_go};
 use super::{CodexTerminalExchangeError, require_terminal_session};
-use crate::driver::codex::app_server_protocol::{TurnSteerParams, UserInput};
+use crate::driver::codex::app_server_protocol::{
+    TURN_COMPLETED_METHOD, TURN_START_METHOD, TURN_STEER_METHOD, TurnSteerParams, UserInput,
+};
 use crate::driver::codex::attachments::compose_codex_text_input;
-use crate::driver::codex::event_normalizer::CODEX_TURN_COMPLETED_METHOD;
 use crate::driver::codex::messages::{CodexArrivalMoment, compose_codex_arrival_text};
-use crate::driver::codex::run::steer::CODEX_TURN_STEER_METHOD;
 use crate::driver::codex::service::supervisor::CodexService;
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::session::establishment::adoption::request_bare_thread_resume;
@@ -30,7 +30,7 @@ use crate::driver::codex::session::owed_turn_ends::{
 };
 use crate::driver::codex::session::side_questions::copy_turn::{CopyFrameReading, CopyTurnMeter};
 use crate::driver::codex::thread::settings::CodexTurnStartParams;
-use crate::driver::codex::thread::view::{TURN_START_METHOD, read_steered_turn_id, read_turn_id};
+use crate::driver::codex::thread::view::{read_steered_turn_id, read_turn_id};
 use crate::driver::codex::transport::connection::{CodexAppServerConnection, read_codex_object};
 use crate::driver::codex::turn_evidence::CodexTurnStatus;
 
@@ -250,7 +250,7 @@ async fn deliver_on_seat(
             let reply = seat
                 .connection
                 .request(
-                    CODEX_TURN_STEER_METHOD,
+                    TURN_STEER_METHOD,
                     &TurnSteerParams {
                         thread_id: seat.thread_id.clone(),
                         input: vec![compose_message_input(message, CodexArrivalMoment::MidTurn)],
@@ -342,7 +342,7 @@ async fn read_turn_end(seat: &mut TerminalSeat, turn_id: &str) -> Option<CodexTe
     let mut meter = CopyTurnMeter::new(seat.thread_id.clone(), None, None);
     let mut reply = None;
     while let Some((method, params)) = seat.next_frame().await {
-        if method == CODEX_TURN_COMPLETED_METHOD
+        if method == TURN_COMPLETED_METHOD
             && read_turn_id(&params, &method).ok().as_deref() != Some(turn_id)
         {
             continue;

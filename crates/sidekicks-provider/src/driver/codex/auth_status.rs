@@ -10,7 +10,7 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAuthMode;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 
-use crate::driver::codex::app_server_protocol::GetAccountParams;
+use crate::driver::codex::app_server_protocol::{ACCOUNT_READ_METHOD, GetAccountParams};
 use crate::driver::codex::service::supervisor::CodexService;
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::transport::connection::{CodexAppServerConnection, read_codex_object};
@@ -19,9 +19,6 @@ use crate::driver::session_control::auth_probe::{
     DriverAuthProbeResult, DriverAuthProbeStatus, build_auth_probe_result,
 };
 use crate::lenient_json::read_lenient;
-
-/// The account read, which answers the sign-in Codex holds without touching a conversation.
-const CODEX_ACCOUNT_READ_METHOD: &str = "account/read";
 
 /// How long the sign-in probe waits: it reads the home's local sign-in and gates admission.
 pub(crate) const CODEX_AUTH_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -207,9 +204,10 @@ fn classify_codex_auth_status(reply: &RawValue) -> DriverAuthProbeResult {
     }
 }
 
-// Sends `account/read`, renewing the sign-in only where `refresh_token`: the providers rotate
-// refresh tokens single-use, so only the renewer, under the home's hold, asks for one, and a read
-// that only checks never ends the sign-in it checks.
+// Sends `account/read`, which answers the sign-in Codex holds without touching a conversation,
+// renewing the sign-in only where `refresh_token`: the providers rotate refresh tokens single-use,
+// so only the renewer, under the home's hold, asks for one, and a read that only checks never ends
+// the sign-in it checks.
 async fn request_account(
     connection: &CodexAppServerConnection,
     refresh_token: bool,
@@ -217,7 +215,7 @@ async fn request_account(
 ) -> Result<Box<RawValue>, CodexError> {
     connection
         .request_within(
-            CODEX_ACCOUNT_READ_METHOD,
+            ACCOUNT_READ_METHOD,
             &GetAccountParams {
                 refresh_token: Some(refresh_token),
             },

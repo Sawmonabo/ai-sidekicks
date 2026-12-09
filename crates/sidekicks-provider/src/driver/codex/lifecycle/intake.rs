@@ -34,11 +34,11 @@ use sidekicks_std::unix_time::read_unix_time_ms;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::driver::codex::delivery::frames::turns::codex_compaction_wait_key;
-use crate::driver::codex::event_normalizer::{
-    CODEX_ITEM_COMPLETED_METHOD, CODEX_SKILLS_CHANGED_METHOD, CODEX_THREAD_SETTINGS_UPDATED_METHOD,
-    CODEX_TURN_COMPLETED_METHOD, CODEX_TURN_STARTED_METHOD,
+use crate::driver::codex::app_server_protocol::{
+    ITEM_COMPLETED_METHOD, SKILLS_CHANGED_METHOD, THREAD_SETTINGS_UPDATED_METHOD,
+    TURN_COMPLETED_METHOD, TURN_STARTED_METHOD,
 };
+use crate::driver::codex::delivery::frames::turns::codex_compaction_wait_key;
 use crate::driver::codex::lifecycle::CodexDriverParts;
 use crate::driver::codex::lifecycle::account_move::CodexBindingMove;
 use crate::driver::codex::lifecycle::intake::routed_frames::{
@@ -402,7 +402,7 @@ impl CodexSessionIntake {
         let settled = self.thread_turns.observe(&method, &params, Instant::now());
         // The session's own live turn, which an unplaced reviewer request may be given to; a
         // copy's or a helper's start leaves it as it is.
-        if method == CODEX_TURN_STARTED_METHOD
+        if method == TURN_STARTED_METHOD
             && let Some(record) = &self.record
             && read_codex_object::<TurnFrame>(params.get())
                 .and_then(|frame| frame.thread_id)
@@ -450,14 +450,14 @@ impl CodexSessionIntake {
             &params,
         )
         .await;
-        if method == CODEX_SKILLS_CHANGED_METHOD {
+        if method == SKILLS_CHANGED_METHOD {
             parts.provider_commands.refresh(self.session_id);
         }
         observe_codex_session_frame(record, &method, &params);
         for settled in observe_codex_output_speed_frame(record, &method, &params) {
             parts.run_start.record_settled_output_speed(settled).await;
         }
-        let step_turn_id = (method == CODEX_ITEM_COMPLETED_METHOD)
+        let step_turn_id = (method == ITEM_COMPLETED_METHOD)
             .then(|| read_step_turn_id(&params))
             .flatten();
         let routed = self
@@ -764,12 +764,12 @@ pub(crate) fn observe_codex_session_frame(
     params: &RawValue,
 ) {
     match method {
-        CODEX_TURN_COMPLETED_METHOD => {
+        TURN_COMPLETED_METHOD => {
             if let Some(turn_id) = read_ended_turn_id(record, params) {
                 record.remember_settled_turn(turn_id);
             }
         }
-        CODEX_THREAD_SETTINGS_UPDATED_METHOD => {
+        THREAD_SETTINGS_UPDATED_METHOD => {
             observe_codex_reasoning_effort(record, method, params);
             permission_profiles::correct_codex_permission_profile_drift(
                 &mut record.permission_profiles,

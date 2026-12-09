@@ -23,7 +23,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::driver::attachments::AttachmentResolver;
 use crate::driver::codex::DESCRIPTOR;
-use crate::driver::codex::app_server_protocol::UserInput;
+use crate::driver::codex::app_server_protocol::{TURN_COMPLETED_METHOD, UserInput};
 use crate::driver::codex::attachments::{compose_codex_message_input, resolve_codex_turn_message};
 use crate::driver::codex::intervention::{
     CodexInterventionRuntime, CodexSteerAcknowledgment, CodexSteerRunRequest,
@@ -302,7 +302,7 @@ impl CodexRunControl {
             DeliveryOrigin {
                 provider: DESCRIPTOR.provider_id(),
                 provider_account_id: Some(provider_account_id),
-                raw_wire_type: Some("turn/completed"),
+                raw_wire_type: Some(TURN_COMPLETED_METHOD),
             },
             InboundDelivery::RunLifecycle {
                 binding: DeliveryBinding {

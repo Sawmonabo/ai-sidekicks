@@ -16,6 +16,7 @@ use sidekicks_std::port_registration::PortRegistration;
 
 use crate::callback_tools::host::CallbackToolHost;
 use crate::compaction_wait::PendingCompactionRegistry;
+use crate::driver::codex::app_server_protocol::THREAD_FORK_METHOD;
 use crate::driver::codex::capabilities::read_codex_service_model_catalog;
 use crate::driver::codex::delivery::frames::CodexFrameDelivery;
 use crate::driver::codex::delivery::frames::turns::codex_compaction_wait_key;
@@ -63,8 +64,6 @@ use crate::runtime_binding::store::{RuntimeBindingRebind, mint_runtime_binding_i
 use crate::runtime_binding::writer::RuntimeBindingWriter;
 
 pub(crate) mod config_change;
-
-const THREAD_FORK_METHOD: &str = "thread/fork";
 
 /// The port name a failed binding write is reported under.
 const RUNTIME_BINDING_STORE_PORT: &str = "runtime binding store";

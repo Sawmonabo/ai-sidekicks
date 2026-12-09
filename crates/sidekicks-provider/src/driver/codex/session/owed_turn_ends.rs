@@ -9,8 +9,8 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::value::RawValue;
 
+use crate::driver::codex::app_server_protocol::TURN_COMPLETED_METHOD;
 use crate::driver::codex::delivery::frames::CodexFrameDelivery;
-use crate::driver::codex::event_normalizer::CODEX_TURN_COMPLETED_METHOD;
 use crate::driver::codex::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
 use crate::driver::codex::session::history::CodexListedTurn;
 use crate::driver::codex::session::state::CodexSessionRecord;
@@ -48,12 +48,7 @@ pub(crate) async fn end_owed_codex_turns(
             continue;
         };
         let ended = routing
-            .route_notification(
-                delivery,
-                record,
-                CODEX_TURN_COMPLETED_METHOD.to_owned(),
-                params,
-            )
+            .route_notification(delivery, record, TURN_COMPLETED_METHOD.to_owned(), params)
             .await;
         routed.extend(ended);
     }
@@ -84,12 +79,7 @@ pub(crate) async fn end_owed_codex_helper_turn(
         return CodexRoutedFrames::default();
     };
     routing
-        .route_notification(
-            delivery,
-            record,
-            CODEX_TURN_COMPLETED_METHOD.to_owned(),
-            params,
-        )
+        .route_notification(delivery, record, TURN_COMPLETED_METHOD.to_owned(), params)
         .await
 }
 

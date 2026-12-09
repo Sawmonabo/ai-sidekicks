@@ -14,16 +14,13 @@ use tokio::runtime::Handle;
 
 use crate::account::credential_home::CredentialHome;
 use crate::driver::codex::account::CodexAccountLegs;
+use crate::driver::codex::app_server_protocol::CONFIG_REQUIREMENTS_READ_METHOD;
 use crate::driver::codex::config_read::read_codex_config;
 use crate::driver::codex::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::driver::codex::service::registry::{CodexServiceRegistry, switching_home};
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::transport::connection::read_codex_object;
 use crate::driver::contract::account::MemoryImportStore;
-
-/// The request that reads the requirements Codex's managed policy sets, `[features]` pins among
-/// them.
-const CONFIG_REQUIREMENTS_READ_METHOD: &str = "configRequirements/read";
 
 /// One of a Codex home's two memory stores: the first, `memories/`, which
 /// `memories.version = "v1"` names, or the second, `memories_v2/`, which `"v2"` names.

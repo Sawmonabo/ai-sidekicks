@@ -30,7 +30,10 @@ use url::Url;
 use self::callback::{CodexCallbackSettings, resolve_codex_sign_in_callback};
 use self::login_failure::read_codex_login_failure;
 use crate::driver::codex::DESCRIPTOR;
-use crate::driver::codex::app_server_protocol::McpServerOauthLoginParams;
+use crate::driver::codex::app_server_protocol::{
+    MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD, MCP_SERVER_OAUTH_LOGIN_METHOD,
+    McpServerOauthLoginParams,
+};
 use crate::driver::codex::config_read::read_codex_config;
 use crate::driver::codex::mcp::config::plugins::{CodexPluginServer, read_plugin_server_entries};
 use crate::driver::codex::mcp::config::server_entry::{URL_MEMBER, read_owner_client_secret};
@@ -54,12 +57,6 @@ use crate::driver::saved_secret::{read_optional_secret, read_secret};
 
 mod callback;
 mod login_failure;
-
-/// The request that starts a login to one of the home's MCP servers.
-const OAUTH_LOGIN_METHOD: &str = "mcpServer/oauth/login";
-
-/// The notice Codex sends once a login ends, done or failed.
-const OAUTH_LOGIN_COMPLETED_METHOD: &str = "mcpServer/oauthLogin/completed";
 
 /// The setting naming where Codex keeps the sign-ins it saves for MCP servers, and the value that
 /// keeps them in a file under its home.
@@ -519,12 +516,12 @@ async fn run_login(
     lifetime: Duration,
     authorization_url: oneshot::Sender<Url>,
 ) -> Result<(), DriverError> {
-    let (notices, mut received) = LoginNotices::open(OAUTH_LOGIN_COMPLETED_METHOD);
+    let (notices, mut received) = LoginNotices::open(MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD);
     let connection = service.open_detached_connection(notices).await?;
     let login = async {
         let reply = connection
             .request(
-                OAUTH_LOGIN_METHOD,
+                MCP_SERVER_OAUTH_LOGIN_METHOD,
                 &McpServerOauthLoginParams {
                     name: name.as_str().to_owned(),
                     thread_id: None,

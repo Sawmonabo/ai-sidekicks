@@ -10,7 +10,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::driver::codex::app_server_protocol::{
-    ConfigValueWriteParams, HooksListParams, MergeStrategy,
+    CONFIG_VALUE_WRITE_METHOD, ConfigValueWriteParams, HOOKS_LIST_METHOD, HooksListParams,
+    MergeStrategy,
 };
 use crate::driver::codex::service::command_line::{CodexHookCommands, CodexListedHook};
 use crate::driver::codex::session::errors::CodexError;
@@ -19,12 +20,6 @@ use crate::driver::codex::thread::settings::hook_rows::{
 };
 use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::inbound_json::decode_inbound_json;
-
-/// The request that lists the hooks a service runs, with each one's key, hash and trust.
-const HOOKS_LIST_METHOD: &str = "hooks/list";
-
-/// The request that writes one value into the person's Codex config.
-const CONFIG_VALUE_WRITE_METHOD: &str = "config/value/write";
 
 /// Where Codex keeps each hook's trusted hash, by the hook's key.
 const HOOK_STATE_KEY_PATH: &str = "hooks.state";

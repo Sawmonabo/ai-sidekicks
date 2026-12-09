@@ -16,7 +16,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{oneshot, watch};
 
-use crate::driver::codex::account::login::CODEX_LOGIN_START_METHOD;
+use crate::driver::codex::app_server_protocol::ACCOUNT_LOGIN_START_METHOD;
 use crate::driver::codex::run::turn_end_waiters::CodexTurnWait;
 use crate::driver::codex::service::home::CodexHomeKind;
 use crate::driver::codex::service::supervisor::CodexService;
@@ -311,7 +311,7 @@ impl CodexSwitchingAccount {
         self.windows.close();
         self.settle_handed_login(
             connection
-                .request(CODEX_LOGIN_START_METHOD, &prepared.params)
+                .request(ACCOUNT_LOGIN_START_METHOD, &prepared.params)
                 .await,
             prepared.is_signed_out,
         )
