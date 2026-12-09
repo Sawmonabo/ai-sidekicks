@@ -79,6 +79,20 @@ pub(crate) enum ClaudeChoiceSettling {
     QueuedMessage,
 }
 
+/// A message write that failed: how far it got, and the error its caller answers with.
+pub(super) struct ClaudeMessageWriteFailure {
+    /// Whether any of the message may have reached the process.
+    pub(super) delivery: ClaudeWriteDelivery,
+    /// `provider.unavailable` for a write that never left, `Internal` for one that may have.
+    pub(super) error: DriverError,
+}
+
+impl From<ClaudeMessageWriteFailure> for DriverError {
+    fn from(failure: ClaudeMessageWriteFailure) -> Self {
+        failure.error
+    }
+}
+
 /// Interrupt, pause, continue, withdraw, background and answers on live Claude runs.
 pub(crate) struct ClaudeRunControls {
     /// Starts the session's own runs, and reaches its slots, routes, streams and messages.
@@ -280,13 +294,9 @@ impl ClaudeRunControls {
         .await
         .map_err(|error| claude_attachment_failure(&live, error))?;
         // The run holds the session's turn again, so the turn its messages start ends on its
-        // route; while another run or a command holds it, the messages would land in that turn.
-        let is_lead = self
-            .start
-            .routes
-            .lead_run_on(session_id)
-            .is_some_and(|lead| lead.run_id == params.run_id);
-        if (params.is_continuation_owed || !params.messages.is_empty()) && !is_lead {
+        // route; while another run or a command holds it, the messages would land in that turn. A
+        // run that already holds a turn Claude Code opened takes it as the daemon's.
+        if params.is_continuation_owed || !params.messages.is_empty() {
             self.start
                 .routes
                 .hold_turn_again(params.run_id, ClaudeTurnOpener::Daemon)
@@ -297,6 +307,8 @@ impl ClaudeRunControls {
                         Some(params.run_id),
                     ))
                 })?;
+            // A fork or a close that took the slot during the files' read leaves no hold here.
+            self.start.refuse_unless_live(&live, params.run_id)?;
         }
         let is_hold_lost = lock(&self.pauses).resume_lead(&session_id);
         if params.is_continuation_owed {
@@ -367,14 +379,20 @@ impl ClaudeRunControls {
                 true,
             )
             .await;
-        if written.is_ok() {
-            stream.confirm_continued_turn(before);
-        } else {
-            self.start.routes.unbind_run(run_id);
-            stream.restore_turn(before);
-            lock(&self.start.prompts).record_dropped(session_id, &message_uuid);
+        match &written {
+            Ok(()) => stream.confirm_continued_turn(before),
+            Err(failure) => {
+                self.start.routes.unbind_run(run_id);
+                // Only answers that never left free the turn for a move parked for it; ones that
+                // may have left can still start Claude Code's turn.
+                if failure.delivery == ClaudeWriteDelivery::Unsent {
+                    self.start.restarts.start_moves_waiting_for_turn(&live);
+                }
+                stream.restore_turn(before);
+                lock(&self.start.prompts).record_dropped(session_id, &message_uuid);
+            }
         }
-        written
+        written.map_err(DriverError::from)
     }
 
     /// Takes back a steer: one held behind a `Send now` is withdrawn with nothing sent; one
@@ -660,7 +678,9 @@ impl ClaudeRunControls {
     }
 
     /// Writes one message for `run_id`, a steer into its running turn or not, recorded before the
-    /// write since Claude Code may report it taken first; a write that never left is dropped again.
+    /// write since Claude Code may report it taken first; a write that never left is dropped again
+    /// and fails `provider.unavailable`, and one that may have left fails `Internal`, each failure
+    /// saying how far the write got.
     pub(super) async fn write_message(
         &self,
         live: &LiveClaudeSession,
@@ -669,24 +689,22 @@ impl ClaudeRunControls {
         message_uuid: String,
         attachment_blocks: Vec<ClaudeUserContentBlock>,
         is_steer: bool,
-    ) -> Result<(), DriverError> {
+    ) -> Result<(), ClaudeMessageWriteFailure> {
         let session_id = live.session_id;
         lock(&self.start.prompts).record_written(session_id, run_id, &message_uuid, is_steer);
         let frame = compose_claude_user_frame(text, message_uuid.clone(), attachment_blocks);
-        match live.channel.write_user_frame(frame).await {
-            ClaudeWriteAttempt::Written => Ok(()),
-            ClaudeWriteAttempt::Failed {
-                delivery: ClaudeWriteDelivery::Unsent,
-                cause,
-            } => {
+        let (delivery, cause) = match live.channel.write_user_frame(frame).await {
+            ClaudeWriteAttempt::Written => return Ok(()),
+            ClaudeWriteAttempt::Failed { delivery, cause } => (delivery, cause),
+        };
+        let error = match delivery {
+            ClaudeWriteDelivery::Unsent => {
                 lock(&self.start.prompts).record_dropped(session_id, &message_uuid);
-                Err(ClaudeSessionError::InputUnwritable(cause).into())
+                ClaudeSessionError::InputUnwritable(cause).into()
             }
-            ClaudeWriteAttempt::Failed {
-                delivery: ClaudeWriteDelivery::Indeterminate,
-                cause,
-            } => Err(DriverError::Internal(Box::new(cause))),
-        }
+            ClaudeWriteDelivery::Indeterminate => DriverError::Internal(Box::new(cause)),
+        };
+        Err(ClaudeMessageWriteFailure { delivery, error })
     }
 }
 

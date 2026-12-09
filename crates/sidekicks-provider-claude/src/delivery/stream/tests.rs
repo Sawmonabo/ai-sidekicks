@@ -7,6 +7,7 @@ use sidekicks_provider::run::turn_end::TurnOutcome;
 use crate::session::scripted::held_calls::init;
 use crate::session::scripted::{SCRIPTED_PROVIDER_SESSION_ID, ScriptedSession, settle};
 
+mod command_holds;
 mod exit;
 mod file_tool_writes;
 mod held_calls;

@@ -33,7 +33,9 @@ use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
 use tokio::time::Instant;
 
-use super::{ClaudeRoutedFrame, ClaudeSessionArrival, ClaudeSessionArrivalHandler};
+use super::{
+    ClaudeOwnDelivery, ClaudeRoutedFrame, ClaudeSessionArrival, ClaudeSessionArrivalHandler,
+};
 use crate::delivery::claude_delivery_origin;
 use crate::delivery::dialogs::ClaudeProviderDialogs;
 use crate::delivery::requests::{ClaudeInboundRequests, ClaudeRequestSession};
@@ -192,18 +194,22 @@ impl ClaudeSessionTask {
             .map(ExecutionPosture::permission_level)
     }
 
+    // Whether the session's slot still binds this process's channel: a process it no longer binds
+    // was retired by a close or a rewind, and acts on nothing of the session.
+    fn is_bound(&self) -> bool {
+        self.services
+            .self_started
+            .start
+            .slots
+            .binds_channel(self.live.session_id, &self.live.channel)
+    }
+
     // Takes one frame, answering whether it was a turn-ending `result` the stream set aside.
     async fn take_frame(&self, routed: ClaudeRoutedFrame) -> bool {
         let services = &self.services;
         let live = &self.live;
         let session_id = live.session_id;
-        // A process the slot no longer binds was retired by a close or a rewind.
-        if !services
-            .self_started
-            .start
-            .slots
-            .binds_channel(session_id, &live.channel)
-        {
+        if !self.is_bound() {
             return false;
         }
         let observation = &routed.frame.observation;
@@ -213,9 +219,10 @@ impl ClaudeSessionTask {
             .idle_sleep
             .observe_frame(session_id, frame_kind, text);
         if observation.subagent_id.is_none() {
+            let is_run_held_at_read = routed.turn_at_read.lead.is_some();
             services
                 .self_started
-                .open_for_frame(live, frame_kind, text, routed.turn_at_read.is_held)
+                .open_for_frame(live, &self.stream, frame_kind, text, is_run_held_at_read)
                 .await;
             services
                 .goals
@@ -700,6 +707,8 @@ impl ClaudeSessionArrivalHandler for ClaudeSessionTask {
                 ClaudeSessionArrival::Terminal if self.is_settlement_withheld => {
                     self.is_settlement_withheld = false;
                 }
+                // A turn's end on a process the slot no longer binds settles nothing of the session.
+                ClaudeSessionArrival::Terminal if !self.is_bound() => {}
                 ClaudeSessionArrival::Terminal => {
                     self.stream.forget_lead_helper_calls();
                     // Taken at every turn's end, so no turn's reading reaches a later compaction.
@@ -713,10 +722,24 @@ impl ClaudeSessionArrivalHandler for ClaudeSessionTask {
                 ClaudeSessionArrival::Request(event) => self.take_request(event).await,
                 ClaudeSessionArrival::Exit(end) => self.end(&end).await,
                 ClaudeSessionArrival::Deliver(delivery) => {
+                    // A run's end the daemon settled, or one a withdrawn steer left, may let its
+                    // hold go with no turn's settlement after it, which a move parked waits for;
+                    // a process the slot no longer binds still answers a dispatch's caller, but
+                    // starts no move.
+                    let can_release_hold = matches!(
+                        delivery,
+                        ClaudeOwnDelivery::DaemonEnd { .. }
+                            | ClaudeOwnDelivery::CarriedRelease { .. }
+                    );
                     self.services
                         .delivery
                         .take_own_delivery(&self.stream, delivery)
                         .await;
+                    if can_release_hold && self.is_bound() {
+                        self.services
+                            .restarts
+                            .start_moves_waiting_for_turn(&self.live);
+                    }
                 }
             }
         }

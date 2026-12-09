@@ -17,6 +17,7 @@ use sidekicks_provider::run::delivery::{InboundDelivery, LateAppendableRow, Sess
 use sidekicks_std::mutex_lock::lock;
 use uuid::Uuid;
 
+use super::body::read_frame_members;
 use super::{ClaudeDeliveryStream, ClaudeSessionStream};
 use crate::DESCRIPTOR;
 use crate::compaction::names_compaction_command;
@@ -315,6 +316,27 @@ impl ClaudeSessionStream {
         reading.is_command_turn = false;
     }
 
+    /// Whether the session's own `/compact`'s turn is open: Claude Code started it or a
+    /// `system/init` named it, and its `result` is not yet read.
+    pub(super) fn is_compaction_command_turn_open(&self) -> bool {
+        lock(&self.compaction).is_command_turn
+    }
+
+    /// Whether the lead `system/init` in `text`, not yet read for the compaction, opens the
+    /// session's own `/compact`'s turn: Claude Code reported that command started, or the frame
+    /// names its uuid.
+    pub(crate) fn is_compaction_command_init(&self, text: &str) -> bool {
+        let (command_uuid, is_command_turn) = {
+            let reading = lock(&self.compaction);
+            (reading.command_uuid, reading.is_command_turn)
+        };
+        command_uuid.is_some_and(|command_uuid| {
+            is_command_turn
+                || read_frame_members(text)
+                    .is_some_and(|members| is_named_by_init(&members, command_uuid))
+        })
+    }
+
     /// Whether a frame of `kind`, read from `text`, belongs to the session's own `/compact`'s
     /// turn: a `system/init` naming its uuid opens that turn too, and the `result` naming it, by
     /// the rule the reader frees the command's hold by, closes it and marks that the turn settling
@@ -329,17 +351,7 @@ impl ClaudeSessionStream {
         let Some(command_uuid) = reading.command_uuid else {
             return false;
         };
-        if *kind == ClaudeWireFrameKind::SystemInit
-            && members
-                .get("user_message_uuids")
-                .and_then(Value::as_array)
-                .is_some_and(|uuids| {
-                    uuids
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .any(|named| names_compaction_command(named, command_uuid))
-                })
-        {
+        if *kind == ClaudeWireFrameKind::SystemInit && is_named_by_init(members, command_uuid) {
             reading.is_command_turn = true;
         }
         if !kind.is_result() {
@@ -384,4 +396,17 @@ impl ClaudeSessionStream {
             detail: read_provider_words(words),
         })
     }
+}
+
+// Whether a `system/init`'s `members` name `command_uuid` among the messages its turn takes.
+fn is_named_by_init(members: &Map<String, Value>, command_uuid: Uuid) -> bool {
+    members
+        .get("user_message_uuids")
+        .and_then(Value::as_array)
+        .is_some_and(|uuids| {
+            uuids
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|named| names_compaction_command(named, command_uuid))
+        })
 }

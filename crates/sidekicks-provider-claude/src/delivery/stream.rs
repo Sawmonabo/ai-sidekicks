@@ -108,9 +108,9 @@ impl ClaudeDeliveryStream {
         Self { dependencies }
     }
 
-    // Whether the turn a `result` read now would end is one the daemon's own input holds: a
-    // command, or the daemon-opened run holding the turn while the stream has no turn open or has
-    // that run's open, rather than the turn a `system/init` Claude Code wrote by itself opened.
+    // Whether the turn a `result` read now would end is one the daemon's own input holds: a run
+    // the daemon opened holds the turn, and the stream has no turn open or has that run's open. A
+    // turn a `system/init` Claude Code wrote by itself opened is not, even with a command waiting.
     fn is_daemon_turn_open(&self, session: &ClaudeSessionStream) -> bool {
         let routes = &self.dependencies.routes;
         let open = session.lock().turn.as_ref().map(|turn| turn.run_id);
@@ -243,11 +243,14 @@ impl ClaudeDeliveryStream {
         }
         let is_result = kind.is_result();
         // Claude Code's report of a background task, written with no model turn, opens and ends no
-        // turn the daemon's own input holds, whether the reader found it held or it was taken
-        // since; it ends only a turn its own `system/init` opened.
+        // turn a run the daemon opened holds, whether the reader found it held or it was taken
+        // since, nor the session's own `/compact`'s turn once open; it ends only a turn its own
+        // `system/init` opened.
         if is_result
             && is_claude_task_notification_result(&frame.text)
-            && (!is_turn_ending || self.is_daemon_turn_open(session))
+            && (!is_turn_ending
+                || self.is_daemon_turn_open(session)
+                || session.is_compaction_command_turn_open())
         {
             record_unmapped(
                 session,

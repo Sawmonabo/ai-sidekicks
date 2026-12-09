@@ -1,8 +1,9 @@
 //! A fork of a session's conversation at a recorded turn, adopted in place of the process it
 //! forks: the conversation is cut at the turn's end and the next turn's prompt dropped, the fork
 //! brought up on the predecessor's legs but for a tool-server status leg of its own, the session's
-//! binding pointed at it, and the predecessor stopped. A fork that cannot be brought up or adopted
-//! leaves the predecessor the session's.
+//! binding pointed at it, the predecessor's hold on the session's turn let go before the fork is
+//! installed, and the predecessor stopped. A fork that cannot be brought up or adopted leaves the
+//! predecessor the session's.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -28,6 +29,7 @@ use super::errors::ClaudeEstablishmentError;
 use super::{
     ClaudeCallbackBinding, ClaudeModelCheck, ClaudeSessionEstablishment, ClaudeSessionStart,
 };
+use crate::run::routes::ClaudeBoundRun;
 use crate::run::start::claude_session_unavailable;
 use crate::session::conversation_file::{conversation_file_of, read_claude_conversation_outline};
 use crate::session::errors::ClaudeSessionUnavailableReason;
@@ -122,6 +124,7 @@ impl ClaudeSessionEstablishment {
             resume_handle: resume_handle.to_owned(),
             left_conversations: left,
         };
+        let mut superseded_lead = None;
         let adopted = self
             .bring_up_and(start, async |_live| {
                 // Durable before the predecessor goes, so a restart of the daemon resumes the fork.
@@ -134,12 +137,14 @@ impl ClaudeSessionEstablishment {
                         runtime_metadata: Map::new(),
                     }],
                 ))
-                .await
+                .await?;
+                superseded_lead = self.release_superseded_turn(&predecessor);
+                Ok(())
             })
             .await;
         match adopted {
             Ok(_) => {
-                self.release_superseded(&predecessor).await;
+                self.stop_superseded(&predecessor, superseded_lead).await;
                 Ok(MoveSessionToForkResult::Applied {
                     session_position: params.position,
                 })
@@ -168,17 +173,20 @@ impl ClaudeSessionEstablishment {
         }
     }
 
-    // The predecessor a fork replaced: the run whose turn it held ends failed, its routes, waits
-    // and messages go with it, and it is stopped at once, so neither its running turn nor what it
-    // queued writes into the conversation it leaves; the presses its bindings held are let go.
-    async fn release_superseded(&self, predecessor: &LiveClaudeSession) {
+    // What the predecessor a fork replaces holds of the session's turn, let go once the fork's
+    // binding moved and before the fork is installed, so nothing the fork takes from its install
+    // on goes with it: every hold on the turn, a command's included, goes with the helpers' routes
+    // and the written messages, and a compaction the predecessor was asked for answers that its
+    // binding is lost. Answers the run that led the turn, whose binding stays for a close that
+    // takes the session meanwhile, until it ends failed once the fork is adopted.
+    fn release_superseded_turn(
+        &self,
+        predecessor: &Arc<LiveClaudeSession>,
+    ) -> Option<ClaudeBoundRun> {
         let session_id = predecessor.session_id;
-        if let Some(lead) = self.routes.lead_run_on(session_id) {
-            self.task_services
-                .cuts
-                .fail_superseded_run(predecessor, lead.run_id, lead.binding_id);
-            self.routes.forget_run(lead.run_id);
-        }
+        // Marked first, so no turn the predecessor starts after the release takes the turn again.
+        self.slots.mark_predecessor_released(predecessor);
+        let lead = self.routes.lead_run_on(session_id);
         self.routes.retire_run_routes(session_id);
         self.routes.retire_child_routes(session_id);
         self.task_services
@@ -186,8 +194,29 @@ impl ClaudeSessionEstablishment {
             .pending_compactions
             .release_binding(&session_id.to_string());
         lock(&self.prompts).forget_session(session_id);
+        lead
+    }
+
+    // The predecessor once its fork is adopted: `lead`, the run whose turn it held, ends failed
+    // and is forgotten, and it is stopped at once, so neither its running turn nor what it queued
+    // writes into the conversation it leaves; the presses its bindings held are let go, and a move
+    // parked for the turn it held starts on the fork, as no turn's settlement follows that turn's
+    // release.
+    async fn stop_superseded(&self, predecessor: &LiveClaudeSession, lead: Option<ClaudeBoundRun>) {
+        let session_id = predecessor.session_id;
+        if let Some(lead) = lead {
+            self.task_services
+                .cuts
+                .fail_superseded_run(predecessor, lead.run_id, lead.binding_id);
+            self.routes.forget_run(lead.run_id);
+        }
         predecessor.channel.terminate().await;
         predecessor.release_served_presses(&self.sources.ports.reviewer_denials);
+        if let Some(fork) = self.slots.live_session(session_id) {
+            self.task_services
+                .restarts
+                .start_moves_waiting_for_turn(&fork);
+        }
     }
 
     // The session's step bound as the daemon resolves it now, on the account the predecessor runs

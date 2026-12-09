@@ -281,8 +281,14 @@ impl ClaudeDeliveryStream {
             });
             let TerminalEmissionDecision::Emit { intended_close } = decision else {
                 drop(readings);
+                // An end the gate drops still ends the turn, so a hold of a turn Claude Code
+                // opened goes with it, as one the turn's emitted end lets go.
                 if reader_carried {
                     self.dependencies.routes.unbind_run(lead.run_id);
+                } else {
+                    self.dependencies
+                        .routes
+                        .release_turn_claude_code_opened(lead.run_id);
                 }
                 return None;
             };
@@ -321,6 +327,14 @@ impl ClaudeDeliveryStream {
             end: end.clone(),
             turn_number,
         };
+        // A paused run whose turn Claude Code opened took the turn on the session's task, after
+        // the reader may have read this `result` and found nothing of it to release; the turn's
+        // end lets that hold go, a no-op where the reader already did.
+        if ClaudeEndedAs::of(end.change.as_ref()) == ClaudeEndedAs::Paused && !reader_carried {
+            self.dependencies
+                .routes
+                .release_turn_claude_code_opened(lead.run_id);
+        }
         // A turn Claude Code started by itself on a paused run moves no run.
         let Some(change) = &end.change else {
             self.release_reader_carry(lead.run_id, reader_carried, false);

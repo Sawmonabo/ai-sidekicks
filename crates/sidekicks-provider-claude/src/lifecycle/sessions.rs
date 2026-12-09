@@ -134,14 +134,19 @@ impl ClaudeDriver {
     ) -> Result<RewindConversationResult, DriverError> {
         let parts = self.parts()?;
         let live = parts.run_start.live_session(params.session_id)?;
-        parts
+        let result = parts
             .cuts
             .rewind(
                 &live,
                 &params.target_message_id,
                 &self.sources.ports.reviewer_denials,
             )
-            .await
+            .await?;
+        // A landed cut lets the turn's hold go with no turn's settlement after it.
+        if matches!(result, RewindConversationResult::Applied { .. }) {
+            parts.restarts.start_moves_waiting_for_turn(&live);
+        }
+        Ok(result)
     }
 
     /// Reads whether a cut Claude Code made took the person's message from the live conversation;
@@ -165,7 +170,10 @@ impl ClaudeDriver {
         parts
             .cuts
             .adopt(&live, &self.sources.ports.reviewer_denials)
-            .await
+            .await?;
+        // The adopted cut lets the turn's hold go with no turn's settlement after it.
+        parts.restarts.start_moves_waiting_for_turn(&live);
+        Ok(())
     }
 
     /// Moves every live session onto the build that replaced the running one; none is live before

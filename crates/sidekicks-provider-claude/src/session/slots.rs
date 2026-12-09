@@ -178,6 +178,34 @@ impl ClaudeSessionSlots {
         }
     }
 
+    /// Marks that the fork coming up in `predecessor`'s slot let go the predecessor's hold on the
+    /// session's turn; nothing where the slot holds no fork of `predecessor`.
+    pub(crate) fn mark_predecessor_released(&self, predecessor: &Arc<LiveClaudeSession>) {
+        let mut table = lock(&self.table);
+        if let Some(ClaudeSessionSlot::Establishing {
+            predecessor: Some(session),
+            is_predecessor_released,
+            ..
+        }) = table.by_session.get_mut(&predecessor.session_id)
+            && Arc::ptr_eq(session, predecessor)
+        {
+            *is_predecessor_released = true;
+        }
+    }
+
+    /// Whether `live` is the predecessor of a fork coming up in its slot that let go its hold on
+    /// the session's turn.
+    pub(crate) fn is_released_predecessor(&self, live: &Arc<LiveClaudeSession>) -> bool {
+        matches!(
+            lock(&self.table).by_session.get(&live.session_id),
+            Some(ClaudeSessionSlot::Establishing {
+                predecessor: Some(session),
+                is_predecessor_released: true,
+                ..
+            }) if Arc::ptr_eq(session, live)
+        )
+    }
+
     /// Claims an empty slot for a create, which starts a conversation of its own and so never
     /// waits on or takes over another's. Refuses `SessionAlreadyLive` with the slot's state.
     pub(crate) fn claim_create(
@@ -330,6 +358,7 @@ impl ClaudeSessionSlots {
             ClaudeSessionSlot::Establishing {
                 settled: Arc::clone(&settled),
                 predecessor: predecessor.cloned(),
+                is_predecessor_released: false,
             },
         );
         ClaudeSlotClaim {
@@ -354,6 +383,7 @@ impl ClaudeSlotClaim {
             Some(ClaudeSessionSlot::Establishing {
                 settled,
                 predecessor,
+                ..
             }) if Arc::ptr_eq(settled, &self.settled) => predecessor.clone(),
             Some(_) | None => return Err(live),
         };

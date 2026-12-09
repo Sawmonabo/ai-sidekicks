@@ -74,8 +74,6 @@ pub(crate) struct ClaudeRoutedFrame {
 pub(crate) struct ClaudeTurnAtRead {
     /// The run holding it, if a run did.
     pub(crate) lead: Option<ClaudeBoundRun>,
-    /// Whether anything held it: a run or a command.
-    pub(crate) is_held: bool,
 }
 
 /// A delivery a caller off a session's task hands the task.

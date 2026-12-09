@@ -58,6 +58,7 @@ impl ClaudeRunControls {
         let live = self.start.live_session(session_id)?;
         self.write_message(&live, lead.run_id, &text, message_uuid, Vec::new(), true)
             .await
+            .map_err(DriverError::from)
     }
 }
 

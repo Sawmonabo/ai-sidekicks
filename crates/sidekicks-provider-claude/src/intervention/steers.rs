@@ -202,10 +202,7 @@ impl ClaudeSteerWriter {
             .routes
             .lead_run_on(session_id)
             .is_some_and(|lead| lead.run_id == steer.run_id)
-            && start
-                .slots
-                .live_session(session_id)
-                .is_some_and(|current| Arc::ptr_eq(&current, live));
+            && start.is_live(live);
         if !is_routed {
             return Err(SteerTurnEndedError {
                 run_id: steer.run_id,

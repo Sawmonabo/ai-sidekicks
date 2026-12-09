@@ -34,5 +34,6 @@ impl ClaudeRunControls {
             false,
         )
         .await
+        .map_err(DriverError::from)
     }
 }

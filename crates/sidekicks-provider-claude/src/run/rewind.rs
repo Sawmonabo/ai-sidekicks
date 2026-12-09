@@ -132,9 +132,11 @@ impl ClaudeConversationCuts {
     /// end can reach it after; a turn end Claude Code sends while the cut is unanswered is held,
     /// dropped once the cut lands and delivered as sent when it does not. A refusal Claude Code
     /// marks sendable again, but a missing target, is sent once more after the session's turn
-    /// settles; any other refusal, a second one, or a turn still held at the request deadline is
-    /// `Degraded` with Claude Code's reason. A target Claude Code finds missing that it merged with
-    /// other messages into one command is cut once more before that command, whose answer is
+    /// settles, unless a command such as the session's own `/compact` holds or waits for that turn,
+    /// since Claude Code refuses a cut while such a command waits queued and a second cut may stop
+    /// that command; any other refusal, a second one, or a turn still held at the request deadline
+    /// is `Degraded` with Claude Code's reason. A target Claude Code finds missing that it merged
+    /// with other messages into one command is cut once more before that command, whose answer is
     /// final; a target still missing then is `TargetNotHeld`, Claude Code having changed nothing.
     /// Fails as the settle, a request or the conversation file's read fails. An
     /// applied cut lets go the held `Allow once` presses of every binding the process served,
@@ -155,15 +157,18 @@ impl ClaudeConversationCuts {
             .cut_holding_lead(live, target_message_id, stream, settled_run)
             .await?;
         // A refusal Claude Code marks sendable goes once more after the turn settles; one whose
-        // turn is still held at the deadline is final. The refusal released the held turn end
-        // first, so the turn the wait watches can change.
+        // turn is still held at the deadline is final, and so is one while a command holds or
+        // waits for the turn, before the wait or as the turn passes to it. The refusal released
+        // the held turn end first, so the turn the wait watches can change.
         if let ClaudeCutAnswer::Refused(refusal) = &answer
             && refusal.may_be_sent_again()
+            && !self.routes.is_turn_held_for_command(session_id)
             && (!self.routes.is_turn_held(session_id)
                 || self
                     .routes
                     .when_turn_changed_after(session_id, mark, CLAUDE_REQUEST_DEADLINE)
                     .await)
+            && !self.routes.is_turn_held_for_command(session_id)
         {
             (answer, held_lead) = self
                 .cut_holding_lead(live, target_message_id, stream, settled_run)

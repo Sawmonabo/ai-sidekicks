@@ -246,6 +246,9 @@ pub(crate) enum ClaudeSessionSlot {
         settled: ClaudeSlotSettled,
         /// The session a rewind forks from; `None` for a create or resume.
         predecessor: Option<Arc<LiveClaudeSession>>,
+        /// Whether the fork let go the predecessor's hold on the session's turn, after which no
+        /// turn Claude Code starts on the predecessor takes that turn again.
+        is_predecessor_released: bool,
     },
     /// A process is up; the only state a run starts in.
     Live {

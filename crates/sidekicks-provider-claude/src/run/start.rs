@@ -40,6 +40,7 @@ use crate::session::errors::{
     ClaudeSessionError, ClaudeSessionUnavailableReason, is_unavailable_for,
 };
 use crate::session::idle_sleep::ClaudeIdleSleep;
+use crate::session::restart::ClaudeSessionRestarts;
 use crate::session::slots::ClaudeSessionSlots;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
@@ -112,6 +113,9 @@ pub(crate) struct ClaudeRunStart {
     pub(crate) idle_sleep: Arc<ClaudeIdleSleep>,
     /// The daemon's wake of a sleeping session, once registered.
     pub(crate) session_wakes: Arc<PortRegistration<Arc<dyn SessionWaker>>>,
+    /// The session's restarts, which start a move parked for the turn once a run lets the turn go
+    /// with no turn's settlement after it.
+    pub(crate) restarts: Arc<ClaudeSessionRestarts>,
 }
 
 impl ClaudeRunStart {
@@ -509,6 +513,9 @@ impl ClaudeRunStart {
                     Some(run_id),
                 ))
             })?;
+        // `live` was read before the start's awaits; a transition that took the slot since keeps
+        // the turn for the process it brings, never for this run.
+        self.refuse_unless_live(live, run_id)?;
         live.record_served_binding(binding_id);
         if let Some(level) = output_speed {
             self.apply_output_speed(live, run_id, level).await?;
@@ -530,11 +537,13 @@ impl ClaudeRunStart {
             ClaudeWriteAttempt::Failed { delivery, cause } => {
                 self.handshakes.disarm_run_output_speed(session_id);
                 // Bytes that may have been taken can still start a turn, whose end releases the
-                // hold; a write that never left releases it now. Nothing is resent.
+                // hold; a write that never left releases it now, as a settled turn would, a move
+                // parked for the turn starting. Nothing is resent.
                 Err(match delivery {
                     ClaudeWriteDelivery::Unsent => {
                         lock(&self.prompts).record_dropped(session_id, &message_id);
                         self.routes.unbind_run(run_id);
+                        self.restarts.start_moves_waiting_for_turn(live);
                         ClaudeSessionError::InputUnwritable(cause).into()
                     }
                     ClaudeWriteDelivery::Indeterminate => DriverError::Internal(Box::new(cause)),
@@ -544,7 +553,8 @@ impl ClaudeRunStart {
     }
 
     // Sends the run's output-speed level once, before the turn it governs, only when it differs
-    // from the level the process took; a refusal runs the turn on the level the process holds.
+    // from the level the process took; a refusal runs the turn on the level the process holds. A
+    // failed request lets the run's hold go, a move parked for the turn starting.
     async fn apply_output_speed(
         &self,
         live: &Arc<LiveClaudeSession>,
@@ -563,24 +573,38 @@ impl ClaudeRunStart {
             Ok(None) => {}
             Err(error) => {
                 self.routes.unbind_run(run_id);
+                self.restarts.start_moves_waiting_for_turn(live);
                 return Err(error);
             }
         }
         // A close or rewind during the request retired this process and its routes, so nothing is
         // armed or written on it.
-        if !self
-            .slots
-            .live_session(session_id)
+        self.refuse_unless_live(live, run_id)
+    }
+
+    /// Whether `live` is its session's live process now, no transition holding the slot.
+    pub(crate) fn is_live(&self, live: &Arc<LiveClaudeSession>) -> bool {
+        self.slots
+            .live_session(live.session_id)
             .is_some_and(|current| Arc::ptr_eq(&current, live))
-        {
-            self.routes.unbind_run(run_id);
-            return Err(claude_session_unavailable(
-                ClaudeSessionUnavailableReason::NoLiveSession,
-                session_id,
-                Some(run_id),
-            ));
+    }
+
+    /// Lets `run_id`'s hold go and refuses `NoLiveSession` where `live` is no longer its session's
+    /// live process.
+    pub(crate) fn refuse_unless_live(
+        &self,
+        live: &Arc<LiveClaudeSession>,
+        run_id: RunId,
+    ) -> Result<(), ClaudeSessionError> {
+        if self.is_live(live) {
+            return Ok(());
         }
-        Ok(())
+        self.routes.unbind_run(run_id);
+        Err(claude_session_unavailable(
+            ClaudeSessionUnavailableReason::NoLiveSession,
+            live.session_id,
+            Some(run_id),
+        ))
     }
 
     /// The live process of a lead run or of a helper's child run. Fails `NoLiveRun` for a run
