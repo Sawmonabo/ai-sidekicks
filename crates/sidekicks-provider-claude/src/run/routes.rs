@@ -376,7 +376,8 @@ impl ClaudeRunRoutes {
             })
     }
 
-    /// Releases a command's hold whose text never reached Claude Code.
+    /// Releases a command's hold whose turn will never come: its text never reached Claude Code,
+    /// or Claude Code dropped it before its turn started.
     pub(crate) fn release_command_turn(&self, session_id: SessionId) {
         self.lock()
             .change_turn(session_id, |state| match state.holder {

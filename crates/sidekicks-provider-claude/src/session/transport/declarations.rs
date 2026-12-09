@@ -93,9 +93,15 @@ pub(crate) struct ClaudeCumulativeUsageObservation {
     pub(crate) declared_per_turn: Option<UsageAxisCounts>,
 }
 
-/// A compaction boundary, the only evidence that a compaction applied.
+/// A compaction boundary, the only evidence that a compaction applied, with the counts its
+/// `compact_metadata` states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ClaudeCompactionBoundaryObservation;
+pub(crate) struct ClaudeCompactionBoundaryObservation {
+    /// The tokens the context held before the compaction.
+    pub(crate) pre_tokens: Option<u64>,
+    /// The tokens it holds after.
+    pub(crate) post_tokens: Option<u64>,
+}
 
 /// One assistant message's usage: its id and its counts so far, which a later reading of the
 /// same message raises.

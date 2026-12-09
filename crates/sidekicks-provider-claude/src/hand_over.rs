@@ -13,25 +13,15 @@ use sidekicks_provider::driver::session_control::{
 use sidekicks_provider::hand_over::brief::HANDOVER_SUMMARY_TEMPLATE;
 
 use crate::DESCRIPTOR;
+use crate::compaction::CLAUDE_COMPACTION_COMMAND_NAME;
+use crate::compaction::summary::strip_claude_framing;
 use crate::lifecycle::ClaudeDriver;
 
-/// What the copy is sent: Claude Code's own compaction, asked to add the decision list.
-const CLAUDE_HANDOVER_COMPACT_COMMAND: &str = "/compact";
-
-/// The instruction `/compact` carries, which the copy's summary may quote back.
+/// The instruction the copy's `/compact` carries, asking Claude Code's own compaction to add the
+/// decision list, which the copy's summary may quote back.
 const CLAUDE_HANDOVER_COMPACT_INSTRUCTION: &str = "list every decision the person made that \
      still holds, each once, with what it applies to and its current value; list withdrawn \
      values under 'Withdrawn, do not use'";
-
-/// How Claude Code's summary opens, saying the session is being continued.
-const CLAUDE_CONTINUATION_OPENING: &str =
-    "This session is being continued from a previous conversation";
-
-/// How Claude Code's summary points at its own session file, the copy's, gone with it.
-const CLAUDE_TRANSCRIPT_POINTER: &str = "If you need specific details from before compaction";
-
-/// The words of Claude Code's instruction to continue without asking the person anything.
-const CLAUDE_CONTINUE_WITHOUT_ASKING: &str = "without asking the user any further questions";
 
 /// What closes a quote around the person's last message.
 const QUOTE_CLOSERS: &[char] = &['"', '\'', '`', '\u{201D}', '\u{2019}', ' ', '\t'];
@@ -66,14 +56,14 @@ impl ClaudeDriver {
             .session_controls
             .run_copy_turn(
                 &copy,
-                format!("{CLAUDE_HANDOVER_COMPACT_COMMAND} {CLAUDE_HANDOVER_COMPACT_INSTRUCTION}"),
+                format!("/{CLAUDE_COMPACTION_COMMAND_NAME} {CLAUDE_HANDOVER_COMPACT_INSTRUCTION}"),
                 &params.binding_id,
             )
             .await?;
         if let Some(summary) = compacted
             .compaction_summary
             .as_deref()
-            .map(strip_claude_framing)
+            .map(strip_handover_summary)
             .filter(|summary| !summary.is_empty())
         {
             return Ok(DriverHandoverBriefResult::summarized(
@@ -104,19 +94,11 @@ impl ClaudeDriver {
     }
 }
 
-/// `summary` with Claude Code's own framing taken out: its opening saying the session is being
-/// continued, its pointer to its own session file, its instruction to continue without asking the
-/// person anything, and the compaction's instruction where a quoted line ends with it; trimmed, so
-/// a summary of nothing else reads empty.
-pub(crate) fn strip_claude_framing(summary: &str) -> String {
-    summary
+// `summary` with Claude Code's own framing taken out, then the compaction's instruction where a
+// quoted line ends with it; trimmed, so a summary of nothing else reads empty.
+fn strip_handover_summary(summary: &str) -> String {
+    strip_claude_framing(summary)
         .lines()
-        .filter(|line| {
-            let line = line.trim_start();
-            !line.starts_with(CLAUDE_CONTINUATION_OPENING)
-                && !line.starts_with(CLAUDE_TRANSCRIPT_POINTER)
-                && !line.contains(CLAUDE_CONTINUE_WITHOUT_ASKING)
-        })
         .map(without_compaction_instruction)
         .collect::<Vec<_>>()
         .join("\n")
@@ -136,7 +118,8 @@ fn without_compaction_instruction(line: &str) -> String {
     }
     let head = line[..start].trim_end();
     let head = head
-        .strip_suffix(CLAUDE_HANDOVER_COMPACT_COMMAND)
+        .strip_suffix(CLAUDE_COMPACTION_COMMAND_NAME)
+        .and_then(|before| before.strip_suffix('/'))
         .unwrap_or(head)
         .trim_end();
     format!("{head}{rest}")

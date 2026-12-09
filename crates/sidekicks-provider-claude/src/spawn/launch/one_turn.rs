@@ -19,6 +19,7 @@ use sidekicks_provider::outbound_text::OutboundText;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use tokio_util::sync::CancellationToken;
 
+use crate::compaction::summary::read_compaction_summary;
 use crate::delivery::commands::ClaudeCommandChannel;
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::delivery::streamed_blocks::{
@@ -125,22 +126,6 @@ pub(crate) struct ClaudeOneTurnOutcome {
     pub(crate) reply: Result<ClaudeOneTurnReply, ClaudeLaunchError>,
     /// What the process spent, however the turn ended.
     pub(crate) spend: Option<ClaudeOneTurnSpend>,
-}
-
-// The members of a lead `user` frame a compaction summary is read from: Claude Code marks the
-// summary's echo `isReplay: false`, a person's message's `true`, and a tool result's not at all.
-#[derive(Deserialize)]
-struct UserFrame {
-    #[serde(rename = "isReplay", default, deserialize_with = "read_lenient")]
-    is_replay: Option<bool>,
-    #[serde(default)]
-    message: Option<UserFrameMessage>,
-}
-
-#[derive(Deserialize)]
-struct UserFrameMessage {
-    #[serde(default)]
-    content: Value,
 }
 
 // The members of a lead `result` frame the reply reads.
@@ -406,26 +391,6 @@ fn read_lead_frame(frame: &ClaudeStreamFrame, reading: &mut OneTurnReading) {
             }
         }
         _ => {}
-    }
-}
-
-// The text of a compaction summary's echo: its content as one string, else its text blocks joined.
-fn read_compaction_summary(frame_text: &str) -> Option<String> {
-    let frame = serde_json::from_str::<UserFrame>(frame_text).ok()?;
-    if frame.is_replay != Some(false) {
-        return None;
-    }
-    match frame.message?.content {
-        Value::String(text) => Some(text),
-        Value::Array(blocks) => Some(
-            blocks
-                .iter()
-                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-                .filter_map(|block| block.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => None,
     }
 }
 

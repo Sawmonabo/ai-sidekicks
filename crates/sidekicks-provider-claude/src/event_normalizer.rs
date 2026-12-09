@@ -87,7 +87,8 @@ pub(crate) enum ClaudeWireFrameKind {
     /// `system/api_error`: a request error on the retry ladder, read only as the spent signal.
     #[strum(serialize = "system/api_error")]
     SystemApiError,
-    /// `system/compact_boundary`: Claude Code compacted its context window; the reader adds no row.
+    /// `system/compact_boundary`: Claude Code compacted its context window; the compaction's row
+    /// lands with the summary the frame after it carries.
     #[strum(serialize = "system/compact_boundary")]
     SystemCompactBoundary,
     /// `system/worker_shutting_down`.

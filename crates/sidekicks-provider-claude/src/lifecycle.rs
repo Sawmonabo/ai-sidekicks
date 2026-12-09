@@ -429,6 +429,7 @@ impl ClaudeDriver {
             session_message_readings: Arc::clone(&ports.session_message_readings),
             command_windows: Arc::clone(&command_windows),
             pricing: Arc::clone(&pricing),
+            pending_compactions: self.pending_compactions.clone(),
         }));
         let goals = Arc::new(ClaudeGoalCommands::new(Arc::clone(&goal_endings)));
         let cuts = Arc::new(ClaudeConversationCuts {

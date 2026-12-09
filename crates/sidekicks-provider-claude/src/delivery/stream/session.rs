@@ -17,6 +17,7 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
+use super::compaction::ClaudeCompactionReading;
 use crate::delivery::commands::ClaudeHeldCommand;
 use crate::delivery::file_tool_writes::ClaudeFileToolWrites;
 use crate::delivery::mcp_tasks::restore::{ClaudeKeptCall, ClaudeKeptCallsSource};
@@ -98,6 +99,9 @@ pub(crate) struct ClaudeSessionStream {
     // The file-tool calls the lead and the helpers opened on a path, each until the chat versions
     // have recorded its settle, off the session's task.
     pub(super) file_tool_writes: ClaudeFileToolWrites,
+    // What the stream reads of the session's compactions, behind a lock never held across an
+    // await.
+    pub(super) compaction: Mutex<ClaudeCompactionReading>,
 }
 
 /// Every live session's stream, by session.
@@ -148,6 +152,7 @@ impl ClaudeSessionStream {
             tool_call_arguments,
             is_continue_pending: Arc::new(watch::Sender::new(false)),
             file_tool_writes,
+            compaction: Mutex::default(),
         }
     }
 

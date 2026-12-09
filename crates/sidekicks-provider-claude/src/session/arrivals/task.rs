@@ -692,7 +692,10 @@ impl ClaudeSessionArrivalHandler for ClaudeSessionTask {
                 }
                 ClaudeSessionArrival::Terminal => {
                     self.stream.forget_lead_helper_calls();
-                    let is_settled = self.services.settlement.settle_turn(&self.live).await;
+                    // Taken at every turn's end, so no turn's reading reaches a later compaction.
+                    let compaction_end = self.stream.take_compaction_turn_end();
+                    let settlement = &self.services.settlement;
+                    let is_settled = settlement.settle_turn(&self.live, compaction_end).await;
 
                     if is_settled {
                         self.services.restarts.turn_settled(&self.live);

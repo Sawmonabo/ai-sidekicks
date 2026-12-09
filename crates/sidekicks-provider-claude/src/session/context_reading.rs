@@ -5,6 +5,8 @@
 //! `system/init` follows no run and is only published. Between reads, each lead assistant message's
 //! usage gives a mid-turn reading on the last read's window, which the next read replaces, and a
 //! turn too long for the window files a row marked exceeded with no counts. A helper gets no row.
+//! Whether the session compacts, which the stream reads off Claude Code's `status` frames, goes to
+//! the same intake.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -320,6 +322,14 @@ impl ClaudeContextReadings {
             },
             Some(run_id),
         ))
+    }
+
+    /// Publishes whether a compaction of the session's conversation runs now, once the publisher
+    /// is registered.
+    pub(crate) fn publish_compacting(&self, session_id: SessionId, is_compacting: bool) {
+        if let Some(publisher) = self.publisher.port() {
+            publisher.publish_compacting(session_id, is_compacting);
+        }
     }
 
     /// Forgets a session whose process is gone.

@@ -5,7 +5,9 @@
 //! a helper's child run, the turn's end, the session's running commands, the usage each thread
 //! spent, what the working line and the context ring read, and each message another session sent.
 //! A call's tool result, its refusal and its background task's end close its command's window.
-//! A frame of a turn no daemon run holds is recorded and dropped, a peer message published first.
+//! A compaction's frames are read whoever holds the turn, and the session's own `/compact`'s turn
+//! is read whole; any other frame of a turn no daemon run holds is recorded and dropped, a peer
+//! message published first.
 
 use std::error::Error;
 use std::str::FromStr;
@@ -34,6 +36,7 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::time::Instant;
 
 use self::body::{ClaudeFrameBody, read_frame_members};
+use self::compaction::ClaudeCompactionFrame;
 use self::dependencies::ClaudeStreamDependencies;
 use self::session::CLAUDE_LOGIN_REFUSAL;
 use self::tasks::ClaudeExitHolds;
@@ -56,6 +59,7 @@ use crate::spent_retries_signal::classify_claude_spent_retries;
 
 mod backgrounded;
 mod body;
+mod compaction;
 pub(crate) mod daemon_ends;
 pub(crate) mod dependencies;
 mod goals;
@@ -79,7 +83,7 @@ pub(crate) struct ClaudeFrameAfter {
     /// Claude Code keeps until it is cut.
     pub(crate) too_long_run: Option<RunId>,
     /// A context read the frame calls for, with the run whose turn, compaction or model switch it
-    /// follows; `Some(None)` after `system/init`, which follows no run.
+    /// follows; `Some(None)` after `system/init` and a compaction no run led, which follow no run.
     #[expect(
         clippy::option_option,
         reason = "a frame that calls for no read differs from one whose read follows no run"
@@ -224,6 +228,7 @@ impl ClaudeDeliveryStream {
                 .note_report(mode, frame_kind, &session.provider_account_id());
         }
         if kind == ClaudeWireFrameKind::CommandLifecycle {
+            self.read_compaction_command_lifecycle(session, &members);
             self.read_command_lifecycle(session, &members).await;
             return after;
         }
@@ -251,7 +256,9 @@ impl ClaudeDeliveryStream {
         }
         // The reader released the turn as it read a turn-ending `result`, so that frame ends the
         // turn the stream opened; any other frame belongs to the run that held the turn as it was
-        // read, the reader being ahead of this task.
+        // read, the reader being ahead of this task. The session's own `/compact`'s turn, known by
+        // the uuid Claude Code names it with, is no run's.
+        let is_command_turn = session.read_compaction_command_turn(&kind, &members);
         let open_turn = is_result
             .then(|| session.lock().turn.clone())
             .flatten()
@@ -259,14 +266,37 @@ impl ClaudeDeliveryStream {
                 run_id: turn.run_id,
                 binding_id: turn.binding_id,
             });
-        let Some(lead) = open_turn
-            .or(turn_at_read.lead)
-            .or_else(|| self.dependencies.routes.lead_run_on(session.session_id))
-        else {
+        let lead = if is_command_turn {
+            None
+        } else {
+            open_turn
+                .or(turn_at_read.lead)
+                .or_else(|| self.dependencies.routes.lead_run_on(session.session_id))
+        };
+        let compaction = ClaudeCompactionFrame {
+            kind: &kind,
+            frame_kind,
+            text: &frame.text,
+            members: &members,
+            message: message.as_ref(),
+            boundary: frame.observation.compaction_boundary,
+            lead: lead.as_ref(),
+            is_command_turn,
+        };
+        let is_compaction_summary = self.read_compaction_frame(session, compaction).await;
+        let Some(lead) = lead else {
             // A frame of a turn no daemon run holds, such as one Claude Code started itself
-            // whose run never opened; the process's own start is still read for its context.
-            if kind == ClaudeWireFrameKind::SystemInit {
+            // whose run never opened; the process's own start and a compaction are still read
+            // for the context.
+            if matches!(
+                kind,
+                ClaudeWireFrameKind::SystemInit | ClaudeWireFrameKind::SystemCompactBoundary
+            ) {
                 after.context_read = Some(None);
+            }
+            // The compaction's command turn was read whole above, and a summary lands nothing else.
+            if is_command_turn || is_compaction_summary {
+                return after;
             }
             // A peer message replayed before its turn's `system/init`, which that turn starts with.
             if kind == ClaudeWireFrameKind::User
@@ -318,6 +348,10 @@ impl ClaudeDeliveryStream {
                 Some(frame_kind),
             )
             .await;
+        }
+        // A compaction's summary is its row's alone, never a message of the turn.
+        if is_compaction_summary {
+            return after;
         }
         if is_result {
             if is_turn_ending {
@@ -567,6 +601,7 @@ impl ClaudeDeliveryStream {
             self.send_pieces(session, &turn.binding_id, pieces).await;
         }
         self.send_rows(session, released, None).await;
+        self.settle_compaction_at_exit(session).await;
         session
             .file_tool_writes
             .settle_all_unread(session.session_id);

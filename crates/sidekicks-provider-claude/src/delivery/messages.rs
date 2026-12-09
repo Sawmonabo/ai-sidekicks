@@ -416,6 +416,14 @@ impl ClaudeMessageFrame {
         self.is_meta == Some(true)
     }
 
+    /// Whether Claude Code wrote an `assistant` frame's message itself, no model answering, as a
+    /// command's answer or an API error: it names the model `<synthetic>`.
+    pub(crate) fn is_written_by_claude_code(&self) -> bool {
+        self.message
+            .as_ref()
+            .is_some_and(|message| message.model.as_deref() == Some("<synthetic>"))
+    }
+
     /// The message's text: its whole content where Claude Code wrote it as one string, else its
     /// first non-empty text block.
     pub(crate) fn text(&self) -> Option<&str> {

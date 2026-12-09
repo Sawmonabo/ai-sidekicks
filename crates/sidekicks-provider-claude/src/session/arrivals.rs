@@ -158,9 +158,10 @@ pub(crate) struct ClaudeSessionListener {
     routing: Arc<ClaudeFrameRouting>,
     stream: Arc<ClaudeSessionStream>,
     arrivals: ClaudeArrivalSender,
-    // The reader's verdict on the lead `result` it is reading and the run that held the turn
-    // before the reader released it, so the queued frame carries the same verdict and run.
-    turn_ending: Mutex<Option<(bool, Option<ClaudeBoundRun>)>>,
+    // The reader's verdict on the lead `result` it is reading and the turn as it was before the
+    // reader released it, so the queued frame carries the same verdict and turn and a holder that
+    // took the turn since is not handed that `result`.
+    turn_ending: Mutex<Option<(bool, ClaudeTurnAtRead)>>,
 }
 
 /// Delivers `delivery` in `session_id`'s order among its process's frames: in place on the
@@ -368,11 +369,12 @@ impl ClaudeProcessListener for ClaudeSessionListener {
                 || self.stream.is_turn_ending(&frame.text),
                 |(is_ending, _)| *is_ending,
             );
-        let mut turn_at_read = self.stream.turn_at_read();
-        // A turn the reader released for this `result` was the lead's when the frame was read.
-        if let Some((_, lead_before_release)) = decided {
-            turn_at_read.lead = turn_at_read.lead.or(lead_before_release);
-        }
+        // A `result` the reader released the turn for is read as the turn was before the release,
+        // so a run or command that took the turn since is not handed it.
+        let turn_at_read = match decided {
+            Some((_, before_release)) => before_release,
+            None => self.stream.turn_at_read(),
+        };
         self.arrivals
             .push(ClaudeSessionArrival::Frame(Box::new(ClaudeRoutedFrame {
                 frame,
@@ -404,9 +406,9 @@ impl ClaudeProcessListener for ClaudeSessionListener {
     }
 
     fn is_turn_ending(&self, frame: &ClaudeStreamFrame) -> bool {
-        let lead = self.stream.turn_at_read().lead;
+        let before_release = self.stream.turn_at_read();
         let is_turn_ending = self.stream.is_turn_ending(&frame.text);
-        *lock(&self.turn_ending) = Some((is_turn_ending, lead));
+        *lock(&self.turn_ending) = Some((is_turn_ending, before_release));
         is_turn_ending
     }
 }

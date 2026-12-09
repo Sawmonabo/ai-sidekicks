@@ -23,6 +23,10 @@ use crate::goals::endings::{GoalEndingInput, is_goal_line};
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::transport::declarations::ClaudeMessageUsageObservation;
 
+/// What opens a local command's output in the `user` frame Claude Code echoes it in, by stream.
+const CLAUDE_LOCAL_COMMAND_OUTPUT_OPENINGS: [&str; 2] =
+    ["<local-command-stdout>", "<local-command-stderr>"];
+
 impl ClaudeDeliveryStream {
     // An assistant message's rows, its calls' lines and task-list changes, its step, and the
     // mid-turn context reading its `usage` gives.
@@ -111,6 +115,11 @@ impl ClaudeDeliveryStream {
         lead: &ClaudeBoundRun,
         frame: &ClaudeMessageFrame,
     ) {
+        // A local command's output, echoed under a `uuid` no one wrote, lands nothing and reports
+        // nothing taken.
+        if is_local_command_output(frame) {
+            return;
+        }
         let is_tracing = is_recording_tool_traces(&self.dependencies.tool_traces);
         let (rows, tasks, stand_ins, arrival, traces) = {
             let mut guard = session.lock();
@@ -226,4 +235,14 @@ fn is_tool_call(row: &ClaudeMessageRow) -> bool {
             ..
         }
     )
+}
+
+// Whether `frame` is Claude Code's echo of a local command's output, such as `/compact`'s.
+fn is_local_command_output(frame: &ClaudeMessageFrame) -> bool {
+    frame.is_taken_echo()
+        && frame.text().is_some_and(|text| {
+            CLAUDE_LOCAL_COMMAND_OUTPUT_OPENINGS
+                .iter()
+                .any(|opening| text.trim_start().starts_with(opening))
+        })
 }

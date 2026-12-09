@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::command::running_set::RunningCommandSets;
+use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
 use sidekicks_provider::port::file_tool_write::FileToolWritePort;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_host::RunHost;
@@ -73,4 +74,7 @@ pub(crate) struct ClaudeStreamDependencies {
     pub(crate) command_windows: Arc<ClaudeCommandWindows>,
     /// Claude's live pricing, which prices each turn's rows and marks a rerouted model in use.
     pub(crate) pricing: Arc<LivePricing>,
+    /// The compaction waits, which a drop of the session's own `/compact` ends, sharing the
+    /// driver's waits.
+    pub(crate) pending_compactions: PendingCompactionRegistry,
 }

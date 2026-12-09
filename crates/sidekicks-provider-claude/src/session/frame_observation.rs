@@ -103,8 +103,8 @@ pub(crate) struct ClaudeStreamFrameRead {
     fast_mode_state: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     fast_mode_disabled_reason: Option<String>,
-    #[serde(default)]
-    compact_metadata: Option<Box<RawValue>>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    compact_metadata: Option<ClaudeCompactMetadata>,
     #[serde(default, deserialize_with = "read_lenient")]
     hook_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -173,6 +173,15 @@ struct ClaudeMemoryPaths {
     team: Option<String>,
 }
 
+// The counts a `compact_boundary` frame states of its compaction.
+#[derive(Deserialize)]
+struct ClaudeCompactMetadata {
+    #[serde(default)]
+    pre_tokens: Option<Box<RawValue>>,
+    #[serde(default)]
+    post_tokens: Option<Box<RawValue>>,
+}
+
 // What a `task_updated` frame changes of its task.
 #[derive(Deserialize)]
 struct ClaudeTaskPatch {
@@ -227,6 +236,7 @@ lenient_object!(
     ClaudeFrameMessage,
     ClaudeContentBlock,
     ClaudeTaskPatch,
+    ClaudeCompactMetadata,
     ClaudeMemoryPaths,
     ClaudeTokenUsage,
     ClaudeCacheCreation,
@@ -369,12 +379,13 @@ impl ClaudeStreamFrameRead {
         .then(|| filter_non_empty(self.task_id.clone()))
         .flatten();
         let handshake = (frame_kind == "system/init").then(|| self.read_handshake());
-        let compaction_boundary = (frame_kind == "system/compact_boundary"
-            && self
-                .compact_metadata
-                .as_deref()
-                .is_some_and(|metadata| metadata.get().starts_with('{')))
-        .then_some(ClaudeCompactionBoundaryObservation);
+        let compaction_boundary = (frame_kind == "system/compact_boundary")
+            .then_some(self.compact_metadata)
+            .flatten()
+            .map(|metadata| ClaudeCompactionBoundaryObservation {
+                pre_tokens: read_count(metadata.pre_tokens.as_deref()),
+                post_tokens: read_count(metadata.post_tokens.as_deref()),
+            });
         let model_costs = is_claude_result_frame_kind(&frame_kind)
             .then_some(self.model_usage_since_last_result)
             .flatten()
