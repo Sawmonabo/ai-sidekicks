@@ -16,7 +16,7 @@ use sidekicks_provider::driver::mcp_server::read::{
 };
 
 use crate::DESCRIPTOR;
-use crate::config_read::{CODEX_CONFIG_FILE_NAME, CodexConfigLayer, CodexConfigLayerSource};
+use crate::config_read::{CodexConfigLayer, CodexConfigLayerSource};
 use crate::mcp::config::server_entry::{
     CodexServerTransport, has_transport, is_switched_off, read_codex_server_entry,
     read_codex_server_transport, read_switch, sets_other_members,
@@ -272,40 +272,36 @@ fn rank_layer<'read>(
     let role = match source.kind.as_str() {
         CodexConfigLayerSource::USER_KIND => LayerRole::User,
         CodexConfigLayerSource::PROJECT_KIND => LayerRole::Project,
-        "mdm"
-        | "system"
-        | "enterpriseManaged"
-        | "legacyManagedConfigTomlFromFile"
-        | "legacyManagedConfigTomlFromMdm" => LayerRole::Administrator,
+        CodexConfigLayerSource::MDM_KIND
+        | CodexConfigLayerSource::SYSTEM_KIND
+        | CodexConfigLayerSource::ENTERPRISE_MANAGED_KIND
+        | CodexConfigLayerSource::LEGACY_MANAGED_FILE_KIND
+        | CodexConfigLayerSource::LEGACY_MANAGED_MDM_KIND => LayerRole::Administrator,
         _ => return None,
     };
-    let file = match role {
-        LayerRole::Project => source.dot_codex_folder.as_deref().and_then(|folder| {
-            let place = root.and_then(|root| root.place.clone());
-            // A root in a WSL distribution is read in its Linux form.
-            let rules = if place.is_some() {
-                PathRules::Posix
-            } else {
-                PathRules::NATIVE
-            };
-            let folder = folder.trim_end_matches(|character| rules.is_separator(character));
-            let path = format!("{folder}{}{CODEX_CONFIG_FILE_NAME}", rules.separator());
-            Some(PlacedPath {
-                path: FilesystemPath::new(path).ok()?,
-                place,
-            })
-        }),
-        LayerRole::User | LayerRole::Administrator => source.file.as_deref().and_then(|file| {
-            Some(PlacedPath {
-                path: FilesystemPath::new(file.to_owned()).ok()?,
-                place: None,
-            })
-        }),
+    // A project root in a WSL distribution is read in its Linux form; no other layer names a root.
+    let place = root
+        .and_then(|root| root.place.clone())
+        .filter(|_| role == LayerRole::Project);
+    let rules = if place.is_some() {
+        PathRules::Posix
+    } else {
+        PathRules::NATIVE
     };
+    let file = source.config_file(rules).and_then(|path| {
+        Some(PlacedPath {
+            path: FilesystemPath::new(path).ok()?,
+            place,
+        })
+    });
     // An MDM or enterprise layer is written in no file, so it is named by its kind.
     let fileless_kind = match source.kind.as_str() {
-        "mdm" | "legacyManagedConfigTomlFromMdm" => Some(McpManagedLayerKind::DeviceManagement),
-        "enterpriseManaged" => Some(McpManagedLayerKind::OrganizationCloud),
+        CodexConfigLayerSource::MDM_KIND | CodexConfigLayerSource::LEGACY_MANAGED_MDM_KIND => {
+            Some(McpManagedLayerKind::DeviceManagement)
+        }
+        CodexConfigLayerSource::ENTERPRISE_MANAGED_KIND => {
+            Some(McpManagedLayerKind::OrganizationCloud)
+        }
         _ => None,
     };
     let origin = file.map(McpOverrideOrigin::Placed).or_else(|| {

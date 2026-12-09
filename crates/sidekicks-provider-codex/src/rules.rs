@@ -11,6 +11,7 @@
 //! force are read by evaluating every rule file Codex loads, the system's and the person's own
 //! among them, as Codex's own loader evaluates them.
 
+use std::fmt;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -40,9 +41,9 @@ use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_workspace::git::exclude::{ExcludeError, add_repository_exclude};
 
 use crate::DESCRIPTOR;
-use crate::config_read::CodexConfigFileError;
 use crate::delivery::asks::CodexProjectRules;
 use crate::rules::evaluator::{EvaluatedRuleFile, RuleFileEvaluator};
+use crate::session::errors::CodexError;
 
 mod evaluator;
 mod listing;
@@ -170,32 +171,44 @@ pub(crate) enum CodexRulesError {
         /// Why, in Codex's own words where Codex would refuse the file.
         reason: String,
     },
-    /// A Codex config file cannot be read or is not TOML, so Codex does not start on it.
-    #[error("a Codex config file cannot be read")]
-    UnreadableConfig(#[source] CodexConfigFileError),
-    /// The permission profile Codex's config selects does not resolve, so Codex does not start on
-    /// it: it or a profile it extends is not defined, it extends a built-in profile, or the chain
-    /// runs in a circle.
-    #[error("Codex does not resolve the permission profile {profile}: {reason}")]
-    UnresolvedProfile {
-        /// The profile the config selects.
-        profile: String,
-        /// Why, in Codex's terms.
-        reason: String,
+    /// Codex's own read of its settings failed or answered what the driver cannot read; a refusal
+    /// carries Codex's own words, such as a permission profile it does not resolve.
+    #[error(transparent)]
+    ConfigRead(#[from] CodexError),
+    /// A protected path is set in a layer of Codex's settings of a kind that names no file and is
+    /// no administrator's, so the list cannot say where it came from.
+    #[error("a Codex protected path is set in its {kind} settings, which the list cannot name")]
+    UnnamedSource {
+        /// The layer's kind, in Codex's word.
+        kind: String,
     },
-    /// Codex's config defines permission profiles but no layer selects one or the older sandbox
-    /// key, so Codex does not start on it.
-    #[error("Codex's config defines permission profiles but does not select one")]
-    ProfileUnselected,
     /// A rule's text, a protected path or a file's path does not fit the settings list's bounds.
-    #[error("a rule or path read from {} does not fit the settings list", path.display())]
+    #[error("a rule or path read from {read_from} does not fit the settings list")]
     Unlistable {
-        /// The file it was read from.
-        path: PathBuf,
+        /// Where it was read from.
+        read_from: ListingSource,
         /// The bound it broke.
         #[source]
         failure: TextError,
     },
+}
+
+/// Where a listed rule or protected path was read from.
+#[derive(Clone, Debug)]
+pub(crate) enum ListingSource {
+    /// A file.
+    File(PathBuf),
+    /// The settings of this kind, in Codex's word, that an administrator gives Codex in no file.
+    ManagedSettings(String),
+}
+
+impl fmt::Display for ListingSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File(path) => write!(formatter, "{}", path.display()),
+            Self::ManagedSettings(kind) => write!(formatter, "Codex's {kind} settings"),
+        }
+    }
 }
 
 /// One rule in force in a project's rule files, with the file that holds it.

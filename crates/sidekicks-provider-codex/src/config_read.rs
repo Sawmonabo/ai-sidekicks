@@ -1,7 +1,7 @@
 //! Codex's settings as the daemon reads them. A reader with a service running on the Codex home it
 //! reads asks Codex itself through `config/read`: the effective config Codex merged from its layers
 //! for a folder or for none, the layer that set each key, and on request each layer as it stands.
-//! A reader with no service to ask, the privacy read before each start among them, reads a layer's
+//! The privacy read before each start, which has no service to ask, reads the person's
 //! `config.toml` itself through [`read_codex_config_file`]. The service's processing region is read
 //! here too, from the host of the base URL its model provider sends requests to.
 
@@ -12,11 +12,14 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use sidekicks_platforms::PathRules;
 use url::Url;
 
 use crate::app_server_protocol::{CONFIG_READ_METHOD, ConfigReadParams};
 use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
+
+pub(crate) mod permission_profiles;
 
 /// The file each of Codex's config layers keeps its settings in, in the layer's folder.
 pub(crate) const CODEX_CONFIG_FILE_NAME: &str = "config.toml";
@@ -105,7 +108,7 @@ pub(crate) struct CodexConfigOrigin {
     pub(crate) name: CodexConfigLayerSource,
 }
 
-/// Where one of Codex's config layers comes from: its kind (`user`, `project`, `packagedDefaults`)
+/// Where one of Codex's config layers comes from: its kind (`user`, `project`, `system`, `mdm`)
 /// and the file or folder that kind names. A member the kind does not carry is `None`, and a kind
 /// this reader does not know reads with its kind alone.
 #[derive(Deserialize)]
@@ -114,8 +117,7 @@ pub(crate) struct CodexConfigLayerSource {
     /// The layer's kind.
     #[serde(rename = "type")]
     pub(crate) kind: String,
-    /// The layer's file: the user's, the system's, the packaged defaults' or the legacy managed
-    /// file's.
+    /// The layer's file: the user's, the system's or the legacy managed file's.
     #[serde(default)]
     pub(crate) file: Option<String>,
     /// A project layer's `.codex` folder.
@@ -171,10 +173,16 @@ pub(crate) async fn read_codex_config<Config: DeserializeOwned>(
             },
         )
         .await?;
-    read_codex_object(reply.get()).ok_or_else(|| CodexError::Transport {
+    read_codex_object(reply.get()).ok_or_else(unreadable_config_reply)
+}
+
+/// The failure of a `config/read` reply the driver cannot read or that holds what Codex never
+/// sends, a `CodexError::Transport`.
+pub(crate) fn unreadable_config_reply() -> CodexError {
+    CodexError::Transport {
         detail: format!("Codex's \"{CONFIG_READ_METHOD}\" reply could not be read."),
         cause: None,
-    })
+    }
 }
 
 /// The table of the `config.toml` at `path`, `None` where there is no file. Fails with
@@ -223,6 +231,38 @@ impl CodexConfigLayerSource {
 
     /// The kind of a layer that holds a project's own Codex config.
     pub(crate) const PROJECT_KIND: &'static str = "project";
+
+    /// The kind of the layer of the machine's system `config.toml`.
+    pub(crate) const SYSTEM_KIND: &'static str = "system";
+
+    /// The kind of the legacy managed layer an administrator writes in a file.
+    pub(crate) const LEGACY_MANAGED_FILE_KIND: &'static str = "legacyManagedConfigTomlFromFile";
+
+    /// The kind of the layer a device-management profile delivers, which sits in no file.
+    pub(crate) const MDM_KIND: &'static str = "mdm";
+
+    /// The kind of the legacy managed layer a device-management profile delivers, in no file.
+    pub(crate) const LEGACY_MANAGED_MDM_KIND: &'static str = "legacyManagedConfigTomlFromMdm";
+
+    /// The kind of the layer an organization's cloud-managed settings deliver, in no file.
+    pub(crate) const ENTERPRISE_MANAGED_KIND: &'static str = "enterpriseManaged";
+
+    /// The file this layer's settings are written in: a project layer's `config.toml` in its
+    /// `.codex` folder, spelled by `path_rules`, and the `file` every other kind names; `None` for
+    /// a layer written in no file.
+    pub(crate) fn config_file(&self, path_rules: PathRules) -> Option<String> {
+        if self.kind != Self::PROJECT_KIND {
+            return self.file.clone();
+        }
+        let folder = self
+            .dot_codex_folder
+            .as_deref()?
+            .trim_end_matches(|character| path_rules.is_separator(character));
+        Some(format!(
+            "{folder}{}{CODEX_CONFIG_FILE_NAME}",
+            path_rules.separator()
+        ))
+    }
 }
 
 // The region of the base URL `config`'s model provider sends to: the built-in provider's own

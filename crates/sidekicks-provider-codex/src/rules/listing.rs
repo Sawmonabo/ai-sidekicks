@@ -34,8 +34,8 @@ use sidekicks_provider::standing_rule_id::mint_standing_rule_id;
 
 use super::removal::{RuleFileEdit, remove_rule_calls};
 use super::{
-    CodexRuleSources, CodexRulesError, RULE_FILE_LOCK, RuleFileOrigin, evaluate_rule_files,
-    read_if_present, read_rule_file_texts, resolve_lock_key,
+    CodexRuleSources, CodexRulesError, ListingSource, RULE_FILE_LOCK, RuleFileOrigin,
+    evaluate_rule_files, read_if_present, read_rule_file_texts, resolve_lock_key,
 };
 
 /// One account home Codex runs the account's sessions on.
@@ -58,16 +58,13 @@ pub(crate) struct CodexRuleProject {
     pub(crate) is_trusted: bool,
 }
 
-/// Where Codex keeps the standing rules and permission profiles of this machine's sessions, as the
-/// caller lists them.
+/// Where Codex keeps the standing rules of this machine's sessions, and the homes and projects
+/// whose settings hold its protected paths, as the caller lists them.
 pub(crate) struct CodexRuleListingSources<'a> {
-    /// The folder Codex keeps its system settings in, whose `rules/` Codex reads first and whose
-    /// `config.toml` is the lowest of Codex's config layers.
+    /// The folder Codex keeps its system settings in, whose `rules/` Codex reads first.
     pub(crate) system_folder: &'a Path,
     /// Every account home.
     pub(crate) account_homes: &'a [CodexRuleAccountHome],
-    /// The person's own Codex folder, whose `config.toml` is the person's global config.
-    pub(crate) personal_codex_home: &'a Path,
     /// Every attached project.
     pub(crate) projects: &'a [CodexRuleProject],
     /// The place the files are in; absent on a computer without a WSL 2 distribution.
@@ -193,6 +190,7 @@ impl RuleListing {
                 continue;
             };
             let source_path = listable_path(&file.path)?;
+            let read_from = ListingSource::File(file.path.clone());
             let file_text: Arc<str> = Arc::from(file.text);
             for call in evaluated.calls {
                 let text = file_text
@@ -216,10 +214,10 @@ impl RuleListing {
                     place: sources.place.cloned(),
                     source_path: source_path.clone(),
                     decision: listable_text::<PROVIDER_RULE_DECISION_MAX_LEN>(
-                        &file.path,
+                        &read_from,
                         call.decision,
                     )?,
-                    text: listable_text::<PROVIDER_RULE_TEXT_MAX_LEN>(&file.path, text.to_owned())?,
+                    text: listable_text::<PROVIDER_RULE_TEXT_MAX_LEN>(&read_from, text.to_owned())?,
                 };
                 self.positions.insert(rule_id, self.rules.len());
                 self.rules.push(ListedRule {
@@ -334,18 +332,18 @@ fn rule_sources<'a>(
 pub(super) fn listable_path(path: &Path) -> Result<FilesystemPath, CodexRulesError> {
     FilesystemPath::new(path.to_string_lossy().into_owned()).map_err(|failure| {
         CodexRulesError::Unlistable {
-            path: path.to_path_buf(),
+            read_from: ListingSource::File(path.to_path_buf()),
             failure,
         }
     })
 }
 
 pub(super) fn listable_text<const MAX: usize>(
-    path: &Path,
+    read_from: &ListingSource,
     text: String,
 ) -> Result<FreeFormText<MAX>, CodexRulesError> {
     FreeFormText::new(text).map_err(|failure| CodexRulesError::Unlistable {
-        path: path.to_path_buf(),
+        read_from: read_from.clone(),
         failure,
     })
 }

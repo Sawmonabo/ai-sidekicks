@@ -1,5 +1,5 @@
-//! A machine's Codex folders under one scratch folder, which the rule listing's and the protected
-//! paths' tests read.
+//! A machine's Codex folders under one scratch folder, which the rule listing's tests read, and the
+//! mount ids, paths and patterns the protected paths' test builds its rows with.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,12 +37,11 @@ const RM_CALL: &str = "prefix_rule(pattern = [\"rm\"], decision = \"forbidden\")
 pub(crate) const TRUSTED_MOUNT: &str = "01920000-0000-7000-8000-000000000001";
 const UNTRUSTED_MOUNT: &str = "01920000-0000-7000-8000-000000000002";
 
-/// A system folder, two account homes, the person's own Codex folder and two projects, the first
-/// trusted, all under one scratch folder.
+/// A system folder, two account homes and two projects, the first trusted, all under one scratch
+/// folder.
 pub(crate) struct Machine {
     scratch: tempfile::TempDir,
     system_folder: PathBuf,
-    personal_codex_home: PathBuf,
     account_homes: Vec<CodexRuleAccountHome>,
     projects: Vec<CodexRuleProject>,
 }
@@ -56,7 +55,6 @@ impl Machine {
             "system/rules",
             "home-a/codex/rules",
             "home-b/codex/rules",
-            "personal",
             "trusted/.codex/rules",
             "untrusted/.codex/rules",
         ] {
@@ -84,7 +82,6 @@ impl Machine {
         ];
         Self {
             system_folder: root.join("system"),
-            personal_codex_home: root.join("personal"),
             scratch,
             account_homes,
             projects,
@@ -113,7 +110,6 @@ impl Machine {
         CodexRuleListingSources {
             system_folder: &self.system_folder,
             account_homes: &self.account_homes,
-            personal_codex_home: &self.personal_codex_home,
             projects: &self.projects,
             place: None,
             path_rules: PathRules::NATIVE,

@@ -10,12 +10,12 @@ use serde_json::Value;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_provider::driver::session_control::StartingLevel;
 
+use crate::config_read::permission_profiles::SANDBOX_MODE_KEY;
 use crate::config_read::{CodexConfigRead, read_codex_config};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 
-/// The three keys a level is read from.
-const SANDBOX_MODE_KEY: &str = "sandbox_mode";
+/// The two keys a level is read from beside `sandbox_mode`.
 const APPROVAL_POLICY_KEY: &str = "approval_policy";
 const APPROVALS_REVIEWER_KEY: &str = "approvals_reviewer";
 

@@ -1,11 +1,8 @@
-//! The paths Codex's permission profiles deny on this machine, read as Codex resolves them: its
-//! config layers merged, the system's `config.toml` under each home's and a trusted project's over
-//! both, the profile the merged `default_permissions` selects followed through every profile it
-//! `extends`, parents first, and each deny entry named by the layer file that set it.
-//!
-//! Codex's own `config/read` gives the merged layers only for a home a service runs on, and the
-//! person's own Codex folder has none; nor does it resolve `extends`. So the layers are read here,
-//! in the order and with the deep table merge Codex's config loader uses.
+//! The paths Codex's permission profiles deny on this machine, read from Codex's own merged
+//! settings: `config/read` on each home's service, for the home and for each attached project as
+//! the working folder, so Codex's merge, layer order and per-home trust decide. The profile the
+//! enabled layers select is followed through each profile it `extends`, and each deny is named by
+//! the layer Codex's `origins` give for it.
 
 #![cfg_attr(
     not(test),
@@ -15,328 +12,222 @@
     )
 )]
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sidekicks_contracts::provider::settings::rules::ProviderProtectedPath;
+use sidekicks_platforms::PathRules;
 
-use super::listing::{CodexRuleListingSources, listable_path, listable_text};
-use super::{CODEX_PROJECT_SETTINGS_FOLDER, CodexRulesError, is_codex_home_project};
-use crate::config_read::{CODEX_CONFIG_FILE_NAME, read_codex_config_file};
+use super::listing::{CodexRuleListingSources, CodexRuleProject, listable_path, listable_text};
+use super::{CodexRulesError, ListingSource};
+use crate::config_read::permission_profiles::{
+    CodexPermissionConfig, resolve_filesystem_entries, selects_permission_profiles,
+};
+use crate::config_read::{
+    CodexConfigLayerSource, CodexConfigRead, read_codex_config, unreadable_config_reply,
+};
+use crate::service::registry::CodexServiceRegistry;
+use crate::service::registry::personal_folder::read::PersonalFolderRead;
+use crate::service::supervisor::CodexService;
+use crate::session::errors::CodexError;
 
-// The config keys that select a permission profile and hold the profiles, a profile's parent and
-// its filesystem entries; the word a filesystem entry denies with; and the older sandbox key, which
-// Codex follows over any profile where a layer above every `default_permissions` sets it.
-const DEFAULT_PERMISSIONS_KEY: &str = "default_permissions";
-const PERMISSIONS_KEY: &str = "permissions";
-const EXTENDS_KEY: &str = "extends";
-const FILESYSTEM_KEY: &str = "filesystem";
+// The access word a filesystem entry denies with.
 const DENY_ACCESS: &str = "deny";
-const SANDBOX_MODE_KEY: &str = "sandbox_mode";
 
-// The subpath of a scoped filesystem entry that names its root itself, and the mark that starts
-// the name of a profile built into Codex, which denies nothing a config file writes.
-const SCOPED_ROOT_SUBPATH: &str = ".";
-const BUILT_IN_PROFILE_MARK: char = ':';
+// Where one deny is set: a layer's file, or an administrator's settings of `kind` in no file.
+#[derive(PartialEq, Eq)]
+enum DenySource {
+    File(String),
+    Managed { kind: String },
+}
 
-// One deny entry in force: its pattern and the layer file that set it.
-#[derive(Clone, PartialEq, Eq)]
+// One deny in force: its pattern and where it is set.
+#[derive(PartialEq, Eq)]
 struct DenyEntry {
     pattern: String,
-    source: PathBuf,
+    source: DenySource,
 }
 
-// Each config file read once, `None` for one that is not there.
-#[derive(Default)]
-struct ConfigFiles {
-    read: HashMap<PathBuf, Option<toml::Table>>,
+// One home's replies: its own settings for no folder, then each attached project's, in order.
+struct HomeReplies {
+    home: CodexConfigRead<CodexPermissionConfig>,
+    projects: Vec<CodexConfigRead<CodexPermissionConfig>>,
 }
 
-/// The paths Codex's permission profiles deny: for each account home and the person's own Codex
-/// folder, every `deny` filesystem entry of the profile its layers select, the system's under its
-/// own, listed as global; and for each trusted project read over each of those homes, every one
-/// the project's layer brings into force beyond that home's, listed under the project. A scoped
-/// entry's subpath is joined to its root. Layers that select no profile, or leave the older
-/// `sandbox_mode` in force, list none. Fails with `UnreadableConfig` where a layer cannot be read
-/// or is not TOML, `UnresolvedProfile` where the selected profile does not resolve, and
-/// `Unlistable` where an entry or a path does not fit the list.
+/// The paths Codex's permission profiles deny, read through `config/read` on each home's service,
+/// each account's home and then the person's own Codex folder, one home at a time: the denies the
+/// home's own settings set, read for no folder, are the home's rows, `Global` where a file sets
+/// them and `Managed` where an administrator's settings in no file do, and the denies a project's
+/// read brings in beyond those are that project's rows. A row repeating across homes is listed
+/// once. Fails with `ConfigRead` where a read fails, Codex's refusal of a profile among them,
+/// `UnnamedSource` where a deny's layer is of a kind the list cannot name, and `Unlistable` where
+/// a pattern or path does not fit the list.
 pub(crate) async fn read_codex_protected_paths(
+    registry: &CodexServiceRegistry,
     sources: &CodexRuleListingSources<'_>,
 ) -> Result<Vec<ProviderProtectedPath>, CodexRulesError> {
-    let mut configs = ConfigFiles::default();
-    let system_config = sources.system_folder.join(CODEX_CONFIG_FILE_NAME);
-    let codex_homes: Vec<&Path> = sources
-        .account_homes
-        .iter()
-        .map(|home| home.codex_home.as_path())
-        .chain(std::iter::once(sources.personal_codex_home))
-        .collect();
-    let mut entries = Vec::new();
-    let mut home_denies = Vec::with_capacity(codex_homes.len());
-    for codex_home in &codex_homes {
-        let layers = [
-            system_config.clone(),
-            codex_home.join(CODEX_CONFIG_FILE_NAME),
-        ];
-        let denies = configs.resolve_denies(&layers).await?;
-        for deny in &denies {
-            let entry = ProviderProtectedPath::Global {
-                pattern: listable_text(&deny.source, deny.pattern.clone())?,
-                place: sources.place.cloned(),
-                source_path: listable_path(&deny.source)?,
-            };
-            if !entries.contains(&entry) {
-                entries.push(entry);
-            }
-        }
-        home_denies.push(denies);
-    }
-    for project in sources.projects.iter().filter(|project| project.is_trusted) {
-        if is_any_codex_home(&codex_homes, &project.project_folder).await {
-            continue;
-        }
-        let project_config = project
-            .project_folder
-            .join(CODEX_PROJECT_SETTINGS_FOLDER)
-            .join(CODEX_CONFIG_FILE_NAME);
-        for (codex_home, denies_without_project) in codex_homes.iter().zip(&home_denies) {
-            let layers = [
-                system_config.clone(),
-                codex_home.join(CODEX_CONFIG_FILE_NAME),
-                project_config.clone(),
-            ];
-            for deny in configs.resolve_denies(&layers).await? {
-                if denies_without_project.contains(&deny) {
-                    continue;
-                }
-                let entry = ProviderProtectedPath::Project {
-                    pattern: listable_text(&deny.source, deny.pattern.clone())?,
-                    source_path: listable_path(&deny.source)?,
-                    repo_mount_id: project.repo_mount_id,
-                };
-                if !entries.contains(&entry) {
-                    entries.push(entry);
-                }
-            }
-        }
-    }
-    Ok(entries)
-}
-
-impl ConfigFiles {
-    // The deny entries in force over `layers`, lowest precedence first.
-    async fn resolve_denies(
-        &mut self,
-        layers: &[PathBuf],
-    ) -> Result<Vec<DenyEntry>, CodexRulesError> {
-        for path in layers {
-            if !self.read.contains_key(path) {
-                let table = read_codex_config_file(path)
-                    .await
-                    .map_err(CodexRulesError::UnreadableConfig)?;
-                self.read.insert(path.clone(), table);
-            }
-        }
-        let read_layers: Vec<(&Path, &toml::Table)> = layers
-            .iter()
-            .filter_map(|path| {
-                let table = self.read.get(path)?.as_ref()?;
-                Some((path.as_path(), table))
+    let mut rows = Vec::new();
+    for home in sources.account_homes {
+        let replies = registry
+            .read_on_account_home(&home.account_id, |service| {
+                read_home(service, sources.projects)
             })
-            .collect();
-        resolve_layer_denies(&read_layers)
+            .await?;
+        list_home_rows(&mut rows, sources, &replies)?;
     }
+    let replies = registry
+        .read_on_personal_folder(PersonalFolderRead::Config, |service| {
+            read_home(service, sources.projects)
+        })
+        .await?;
+    list_home_rows(&mut rows, sources, &replies)?;
+    Ok(rows)
 }
 
-// Whether the project's `.codex` folder is one of the Codex homes, whose config is read as the
-// home's and which Codex never reads as a project's.
-async fn is_any_codex_home(codex_homes: &[&Path], project_folder: &Path) -> bool {
-    for codex_home in codex_homes {
-        if is_codex_home_project(project_folder, codex_home).await {
-            return true;
+// Codex's settings on `service`'s home for no folder, then with each project's folder as the
+// working folder. Fails as a read fails.
+async fn read_home(
+    service: Arc<CodexService>,
+    projects: &[CodexRuleProject],
+) -> Result<HomeReplies, CodexError> {
+    let connection = service.connection()?;
+    let home = read_codex_config(&connection, None, true).await?;
+    let mut project_replies = Vec::with_capacity(projects.len());
+    for project in projects {
+        let reply =
+            read_codex_config(&connection, Some(project.project_folder.as_path()), true).await?;
+        project_replies.push(reply);
+    }
+    Ok(HomeReplies {
+        home,
+        projects: project_replies,
+    })
+}
+
+// Adds the rows `replies` give: each deny the home's own settings set, from its reply for no folder,
+// as the home's row, and each deny a project's reply brings in beyond those as that project's row,
+// each row once.
+fn list_home_rows(
+    rows: &mut Vec<ProviderProtectedPath>,
+    sources: &CodexRuleListingSources<'_>,
+    replies: &HomeReplies,
+) -> Result<(), CodexRulesError> {
+    let home_denies = read_denies(&replies.home, sources.path_rules)?;
+    for deny in &home_denies {
+        push_once(rows, list_row(deny, sources, None)?);
+    }
+    for (project, reply) in sources.projects.iter().zip(&replies.projects) {
+        for deny in read_denies(reply, sources.path_rules)? {
+            if !home_denies.contains(&deny) {
+                push_once(rows, list_row(&deny, sources, Some(project))?);
+            }
         }
     }
-    false
+    Ok(())
 }
 
-// The deny entries of the profile `layers` select, each named by the highest layer that wrote it
-// into the profile of the chain that supplies it.
-fn resolve_layer_denies(
-    layers: &[(&Path, &toml::Table)],
+// The denies in force in `reply`, each named by the layer its origin gives; none where its enabled
+// layers leave the profiles unselected. Fails as an unreadable reply where it lists no layers or a
+// deny has no origin.
+fn read_denies(
+    reply: &CodexConfigRead<CodexPermissionConfig>,
+    path_rules: PathRules,
 ) -> Result<Vec<DenyEntry>, CodexRulesError> {
-    // Codex walks the layers lowest first, and the last layer naming either key picks the syntax,
-    // `true` for the profiles; a layer naming both picks the profiles.
-    let mut selects_profiles = None;
-    for (_, table) in layers {
-        if table.contains_key(SANDBOX_MODE_KEY) {
-            selects_profiles = Some(false);
-        }
-        if table.contains_key(DEFAULT_PERMISSIONS_KEY) {
-            selects_profiles = Some(true);
-        }
-    }
-    let mut merged = toml::Value::Table(toml::Table::new());
-    for (_, table) in layers {
-        merge_toml(&mut merged, &toml::Value::Table((*table).clone()));
-    }
-    let profiles = merged.get(PERMISSIONS_KEY).and_then(toml::Value::as_table);
-    match selects_profiles {
-        Some(true) => {}
-        // Codex refuses profiles that no layer selects one of, as it does an unresolved one.
-        None if profiles.is_some_and(|profiles| !profiles.is_empty()) => {
-            return Err(CodexRulesError::ProfileUnselected);
-        }
-        Some(false) | None => return Ok(Vec::new()),
-    }
-    let Some(selected) = merged
-        .get(DEFAULT_PERMISSIONS_KEY)
-        .and_then(toml::Value::as_str)
+    let layers = reply
+        .layers
+        .as_deref()
+        .ok_or_else(unreadable_config_reply)?;
+    let Some(selected) = reply
+        .config
+        .default_permissions
+        .as_deref()
+        .filter(|_| selects_permission_profiles(layers))
     else {
         return Ok(Vec::new());
     };
-    if selected.starts_with(BUILT_IN_PROFILE_MARK) {
-        return Ok(Vec::new());
-    }
-    let chain = resolve_profile_chain(selected, profiles)?;
-    // Parents are merged first, so a child's entry replaces its parent's.
-    let mut filesystem = toml::Value::Table(toml::Table::new());
-    for profile in chain.iter().rev() {
-        if let Some(own) = profile_filesystem(profiles, profile) {
-            merge_toml(&mut filesystem, own);
-        }
-    }
-    let Some(filesystem) = filesystem.as_table() else {
-        return Ok(Vec::new());
-    };
     let mut denies = Vec::new();
-    for (root, access) in filesystem {
-        if access.as_str() == Some(DENY_ACCESS) {
-            denies.push(deny_entry(layers, profiles, &chain, root.clone(), &[root]));
-        } else if let Some(subpaths) = access.as_table() {
-            for (subpath, access) in subpaths {
-                if access.as_str() != Some(DENY_ACCESS) {
-                    continue;
-                }
-                let pattern = if subpath == SCOPED_ROOT_SUBPATH {
-                    root.clone()
-                } else {
-                    format!("{root}/{subpath}")
-                };
-                denies.push(deny_entry(
-                    layers,
-                    profiles,
-                    &chain,
-                    pattern,
-                    &[root, subpath],
-                ));
-            }
+    for entry in resolve_filesystem_entries(selected, reply.config.permissions.as_ref())? {
+        if entry.access != DENY_ACCESS {
+            continue;
         }
+        let origin = reply
+            .origins
+            .get(&entry.origin_key())
+            .ok_or_else(unreadable_config_reply)?;
+        denies.push(DenyEntry {
+            pattern: entry.pattern(),
+            source: read_source(&origin.name, path_rules)?,
+        });
     }
     Ok(denies)
 }
 
-// The profiles from `selected` up through each one it `extends`, as Codex follows them; refused
-// where one is not defined, a parent is one of Codex's built-in profiles, or the chain returns to
-// a profile already in it.
-fn resolve_profile_chain(
-    selected: &str,
-    profiles: Option<&toml::Table>,
-) -> Result<Vec<String>, CodexRulesError> {
-    let unresolved = |reason: String| CodexRulesError::UnresolvedProfile {
-        profile: selected.to_owned(),
-        reason,
+// Where the layer `source` sets a deny: the file of a system, user, legacy managed or project
+// layer, or an administrator's settings in no file. Fails with `UnnamedSource` for any other kind
+// and as an unreadable reply for a file's layer that names no file.
+fn read_source(
+    source: &CodexConfigLayerSource,
+    path_rules: PathRules,
+) -> Result<DenySource, CodexRulesError> {
+    match source.kind.as_str() {
+        CodexConfigLayerSource::SYSTEM_KIND
+        | CodexConfigLayerSource::USER_KIND
+        | CodexConfigLayerSource::LEGACY_MANAGED_FILE_KIND
+        | CodexConfigLayerSource::PROJECT_KIND => {
+            let file = source
+                .config_file(path_rules)
+                .ok_or_else(unreadable_config_reply)?;
+            Ok(DenySource::File(file))
+        }
+        CodexConfigLayerSource::MDM_KIND
+        | CodexConfigLayerSource::ENTERPRISE_MANAGED_KIND
+        | CodexConfigLayerSource::LEGACY_MANAGED_MDM_KIND => Ok(DenySource::Managed {
+            kind: source.kind.clone(),
+        }),
+        kind => Err(CodexRulesError::UnnamedSource {
+            kind: kind.to_owned(),
+        }),
+    }
+}
+
+// The row of `deny`: the home's where `project` is `None`, else that project's.
+fn list_row(
+    deny: &DenyEntry,
+    sources: &CodexRuleListingSources<'_>,
+    project: Option<&CodexRuleProject>,
+) -> Result<ProviderProtectedPath, CodexRulesError> {
+    let file = match &deny.source {
+        DenySource::File(file) => Path::new(file),
+        DenySource::Managed { kind } => {
+            let read_from = ListingSource::ManagedSettings(kind.clone());
+            return Ok(ProviderProtectedPath::Managed {
+                pattern: listable_text(&read_from, deny.pattern.clone())?,
+                repo_mount_id: project.map(|project| project.repo_mount_id),
+            });
+        }
     };
-    let mut chain: Vec<String> = Vec::new();
-    let mut next = selected.to_owned();
-    loop {
-        if chain.contains(&next) {
-            return Err(unresolved(format!(
-                "its profiles extend in a circle through {next}"
-            )));
-        }
-        let Some(profile) = profiles.and_then(|profiles| profiles.get(&next)) else {
-            return Err(unresolved(match chain.last() {
-                None => "it is not defined".to_owned(),
-                Some(child) if next.starts_with(BUILT_IN_PROFILE_MARK) => {
-                    format!("{child} extends the built-in profile {next}")
-                }
-                Some(child) => format!("{child} extends {next}, which is not defined"),
-            }));
-        };
-        let parent = profile
-            .get(EXTENDS_KEY)
-            .and_then(toml::Value::as_str)
-            .map(str::to_owned);
-        chain.push(next);
-        match parent {
-            Some(parent) => next = parent,
-            None => return Ok(chain),
-        }
-    }
+    let pattern = listable_text(
+        &ListingSource::File(PathBuf::from(file)),
+        deny.pattern.clone(),
+    )?;
+    let source_path = listable_path(file)?;
+    Ok(match project {
+        None => ProviderProtectedPath::Global {
+            pattern,
+            place: sources.place.cloned(),
+            source_path,
+        },
+        Some(project) => ProviderProtectedPath::Project {
+            pattern,
+            source_path,
+            repo_mount_id: project.repo_mount_id,
+        },
+    })
 }
 
-// The deny entry `pattern` at `keys` of the merged filesystem table, named by the layer that set
-// it: the child-most profile of `chain` whose merged entries hold a value there supplies it, and
-// the highest layer writing a value there in that profile set it.
-fn deny_entry(
-    layers: &[(&Path, &toml::Table)],
-    profiles: Option<&toml::Table>,
-    chain: &[String],
-    pattern: String,
-    keys: &[&String],
-) -> DenyEntry {
-    let supplier = chain
-        .iter()
-        .find(|profile| {
-            profile_filesystem(profiles, profile).is_some_and(|own| holds_value_at(own, keys))
-        })
-        .expect("a merged entry comes from a profile of the chain");
-    let (source, _) = layers
-        .iter()
-        .rev()
-        .find(|(_, table)| {
-            table
-                .get(PERMISSIONS_KEY)
-                .and_then(|permissions| permissions.get(supplier.as_str()))
-                .and_then(|profile| profile.get(FILESYSTEM_KEY))
-                .is_some_and(|own| holds_value_at(own, keys))
-        })
-        .expect("a merged entry comes from a layer");
-    DenyEntry {
-        pattern,
-        source: source.to_path_buf(),
-    }
-}
-
-fn profile_filesystem<'a>(
-    profiles: Option<&'a toml::Table>,
-    profile: &str,
-) -> Option<&'a toml::Value> {
-    profiles?.get(profile)?.get(FILESYSTEM_KEY)
-}
-
-// Whether `table` holds a value that is not a table at the path `keys`.
-fn holds_value_at(table: &toml::Value, keys: &[&String]) -> bool {
-    keys.iter()
-        .try_fold(table, |value, key| value.get(key.as_str()))
-        .is_some_and(|value| !value.is_table())
-}
-
-// Codex's merge of one config layer over the layers below it: tables merge key by key, and any
-// other value replaces what was there.
-fn merge_toml(base: &mut toml::Value, overlay: &toml::Value) {
-    if let (toml::Value::Table(base_table), toml::Value::Table(overlay_table)) =
-        (&mut *base, overlay)
-    {
-        for (key, value) in overlay_table {
-            if let Some(existing) = base_table.get_mut(key) {
-                merge_toml(existing, value);
-            } else {
-                base_table.insert(key.clone(), value.clone());
-            }
-        }
-    } else {
-        *base = overlay.clone();
+fn push_once(rows: &mut Vec<ProviderProtectedPath>, row: ProviderProtectedPath) {
+    if !rows.contains(&row) {
+        rows.push(row);
     }
 }
 

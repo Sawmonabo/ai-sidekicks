@@ -18,8 +18,8 @@ use crate::wire::text::{FreeFormText, branded_text};
 type RuleText = FreeFormText<PROVIDER_RULE_TEXT_MAX_LEN>;
 
 /// One path an agent is refused on this provider, and where it came from: the credential files
-/// the app always protects, or a deny rule the person set in the provider's own configuration.
-/// Read-only.
+/// the app always protects, or a deny rule in the provider's own configuration, the person's, a
+/// project's or an administrator's. Read-only.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "source",
@@ -57,6 +57,21 @@ pub enum ProviderProtectedPath {
         source_path: FilesystemPath,
         /// The project.
         repo_mount_id: RepoMountId,
+    },
+    /// A deny rule in settings the provider takes from an administrator and that sit in no file,
+    /// such as an organization's cloud-managed settings or a device-management profile.
+    Managed {
+        /// The path pattern.
+        pattern: RuleText,
+        /// The project whose read alone brings the rule in; absent for a rule the home's own
+        /// settings set.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "RepoMountId")]
+        repo_mount_id: Option<RepoMountId>,
     },
 }
 

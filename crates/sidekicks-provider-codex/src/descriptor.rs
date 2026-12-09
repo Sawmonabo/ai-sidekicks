@@ -18,6 +18,7 @@ use sidekicks_provider::driver::{
     ProviderMemoryEstimates, ProviderSwitchBoundaries,
 };
 
+use crate::config_read::permission_profiles::SANDBOX_MODE_KEY;
 use crate::mcp::server_name::CODEX_MCP_SERVER_NAMES;
 use crate::release_notes::release_notes_address;
 use crate::service::registry::CODEX_SWITCHING_HOME_FOLDER;
@@ -163,7 +164,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     written_name_forms: &CODEX_WRITTEN_NAME_FORMS,
     permission_identifiers: &[
         "sandbox_permissions",
-        "sandbox_mode",
+        SANDBOX_MODE_KEY,
         "request_user_input",
         "<proposed_plan>",
     ],

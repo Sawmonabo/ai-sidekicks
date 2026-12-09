@@ -193,8 +193,8 @@ export type ProviderUpdateRequest =
     };
 /**
  * One path an agent is refused on this provider, and where it came from: the credential files
- * the app always protects, or a deny rule the person set in the provider's own configuration.
- * Read-only.
+ * the app always protects, or a deny rule in the provider's own configuration, the person's, a
+ * project's or an administrator's. Read-only.
  */
 export type ProviderProtectedPath =
   | {
@@ -234,6 +234,18 @@ export type ProviderProtectedPath =
        * The project.
        */
       repoMountId: RepoMountId;
+    }
+  | {
+      source: "managed";
+      /**
+       * The path pattern.
+       */
+      pattern: string;
+      /**
+       * The project whose read alone brings the rule in; absent for a rule the home's own
+       * settings set.
+       */
+      repoMountId?: RepoMountId;
     };
 /**
  * The daemon-minted id of one standing rule, a digest of the rule's place, its file, its
