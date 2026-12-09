@@ -1,10 +1,11 @@
 //! A session's asks as the card reads them, pending and answered alike, read straight from this
 //! machine's approval tables. What the card shows beyond the row, the subject its standing allow
-//! names, the provider's own reason and the answers it may offer, is derived here from the ask as
-//! it was raised, never stored apart and never read from the log. A session the daemon holds no
-//! ask for reads as none.
+//! names, the provider's own reason, the action it asks about, whole, and the answers it may offer,
+//! is derived here from the ask as it was raised, never stored apart and never read from the log.
+//! A session the daemon holds no ask for reads as none.
 
 use rusqlite::Connection;
+use sidekicks_contracts::approval::action::ApprovalAction;
 use sidekicks_contracts::approval::{
     ApprovalDecision, ApprovalListRequest, ApprovalListResponse, ApprovalProjectionRow,
     ApprovalRequestId, ApprovalState, ApprovedDecision, RejectedDecision,
@@ -61,7 +62,7 @@ fn projection_row_of(
         requested_by,
         category,
         scope,
-        resource_descriptor,
+        mut resource_descriptor,
         state,
         created_at,
         updated_at,
@@ -79,6 +80,9 @@ fn projection_row_of(
         .and_then(|prompt| reason_of(prompt.as_str()));
     let subject = NonEmptyText::new(resource_descriptor.subject.as_str().to_owned())
         .expect("a descriptor's subject is non-blank text");
+    // The row carries the action typed, so its descriptor record leaves it out.
+    let action = resource_descriptor.action.take();
+    let action = action.as_ref().map(ApprovalAction::from);
     let resource_descriptor = resource_descriptor.to_record();
     let row = match (state, resolution) {
         (ApprovalState::Pending, None) => ApprovalProjectionRow::Pending {
@@ -90,6 +94,7 @@ fn projection_row_of(
             resource_descriptor,
             subject,
             reason,
+            action,
             standing_allow_offered,
             project_scope_offered,
             created_at,
@@ -109,6 +114,7 @@ fn projection_row_of(
             resource_descriptor,
             subject,
             reason,
+            action,
             standing_allow_offered,
             project_scope_offered,
             created_at,
@@ -141,6 +147,7 @@ fn projection_row_of(
             resource_descriptor,
             subject,
             reason,
+            action,
             standing_allow_offered,
             project_scope_offered,
             created_at,
@@ -173,6 +180,7 @@ fn projection_row_of(
             resource_descriptor,
             subject,
             reason,
+            action,
             standing_allow_offered,
             project_scope_offered,
             created_at,
@@ -218,9 +226,22 @@ fn reason_of(prompt: &str) -> Option<NonEmptyText> {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use sidekicks_contracts::wire::text::NonEmptyText;
+    use serde_json::json;
+    use sidekicks_contracts::approval::holder::ApprovalHolder;
+    use sidekicks_contracts::approval::{
+        ApprovalCategory, ApprovalRequestId, ApprovalScope, ApprovalState,
+    };
+    use sidekicks_contracts::run::id::RunId;
+    use sidekicks_contracts::session::id::SessionId;
+    use sidekicks_contracts::wire::id::UuidTextForm;
+    use sidekicks_contracts::wire::instant::WireInstant;
+    use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
+    use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+    use sidekicks_provider::port::permission_ask::ProviderAskAction;
 
-    use super::reason_of;
+    use super::{projection_row_of, reason_of};
+    use crate::request_create::ApprovalResourceDescriptor;
+    use crate::store::StoredApprovalRequest;
 
     #[rstest]
     #[case::osc_ended_by_bel("\u{1b}]0;title\u{7}Allow npm run", Some("Allow npm run"))]
@@ -230,5 +251,81 @@ mod tests {
     #[case::escape_and_line_break_only("\u{1b}[1m\n", None)]
     fn a_reason_line_keeps_only_readable_text(#[case] prompt: &str, #[case] reason: Option<&str>) {
         assert_eq!(reason_of(prompt).as_ref().map(NonEmptyText::as_str), reason);
+    }
+
+    // A pending ask of `category`, held by `holder`, whose descriptor holds `action`.
+    fn pending_ask(
+        holder: ApprovalHolder,
+        category: ApprovalCategory,
+        action: Option<ProviderAskAction>,
+    ) -> StoredApprovalRequest {
+        let at = WireInstant::try_from("2026-10-18T09:30:00.000Z".to_owned()).expect("an instant");
+        StoredApprovalRequest {
+            approval_request_id: ApprovalRequestId::new("0190a5a0-0000-7000-8000-00000000000c")
+                .expect("an ask id"),
+            session_id: SessionId::new("0190a5a0-0000-7000-8000-000000000001")
+                .expect("a session id"),
+            holder,
+            requested_by: NonEmptyText::new("agent".to_owned()).expect("an actor"),
+            category,
+            scope: ApprovalScope::new("echo".to_owned()).expect("a scope"),
+            resource_descriptor: ApprovalResourceDescriptor {
+                subject: FreeFormText::new("echo".to_owned()).expect("a subject"),
+                standing_allow_offered: false,
+                project_scope_offered: false,
+                editable: false,
+                action,
+                tool_name: None,
+                tool_server_tool: None,
+                prompt: None,
+            },
+            ask_id: None,
+            tool_call_id: None,
+            input_digest: None,
+            state: ApprovalState::Pending,
+            created_at: at.clone(),
+            updated_at: at,
+            standing_allow_offered: false,
+            project_scope_offered: false,
+            resolution: None,
+        }
+    }
+
+    #[test]
+    fn a_rows_action_is_its_asks_action_whole_and_a_gate_has_none() {
+        // Past the 4,096 code points a row's `scope` is cut at, so an action cut alike fails.
+        let command = format!("echo {}", "a".repeat(5_000));
+        let command_ask = pending_ask(
+            ApprovalHolder::Run {
+                run_id: RunId::new("0190a5a0-0000-7000-8000-00000000000d").expect("a run id"),
+            },
+            ApprovalCategory::ToolExecution,
+            Some(ProviderAskAction::Command {
+                command: command.clone(),
+            }),
+        );
+        let gate_ask = pending_ask(
+            ApprovalHolder::Wait {
+                workflow_run_id: WorkflowRunId::new("0190a5a0-0000-7000-8000-00000000000e")
+                    .expect("a workflow run id"),
+                wait_id: UuidTextForm::new("0190a5a0-0000-7000-8000-00000000000f")
+                    .expect("a wait id"),
+                node_id: None,
+            },
+            ApprovalCategory::Gate,
+            None,
+        );
+
+        let command_row = serde_json::to_value(projection_row_of(command_ask).expect("a row"))
+            .expect("a row serializes");
+        let gate_row = serde_json::to_value(projection_row_of(gate_ask).expect("a row"))
+            .expect("a row serializes");
+
+        assert_eq!(
+            command_row["action"],
+            json!({ "kind": "command", "targets": [command] })
+        );
+        assert_eq!(command_row["resourceDescriptor"].get("action"), None);
+        assert_eq!(gate_row.get("action"), None);
     }
 }

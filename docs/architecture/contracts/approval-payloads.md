@@ -322,7 +322,8 @@ interface ApprovalListResponse {
     requestedBy: string;
     category: ApprovalCategory;
     scope: string;
-    // requested resource (Spec-010 §Interfaces And Contracts)
+    // requested resource (Spec-010 §Interfaces And Contracts), the action aside, which `action`
+    // carries
     resourceDescriptor: Record<string, unknown>;
     // What the card shows, derived by the daemon from the request row, so the card's hook reads
     // them here and never from the event stream.
@@ -330,6 +331,9 @@ interface ApprovalListResponse {
     // the provider's own reason for asking, control characters and terminal escape sequences
     // stripped; absent when it sent none
     reason?: string;
+    // what the ask would do and to what, whole, which the card shows in its fixed-width block;
+    // absent on a workflow gate's ask, which holds no action
+    action?: ApprovalAction;
     // whether the remembering answer (`Always allow <subject> this session`) is offered
     standingAllowOffered: boolean;
     // whether that answer's project scope (`Always in this project`) is offered: never in a chat,
@@ -348,6 +352,17 @@ interface ApprovalListResponse {
     rememberedScope?: RememberedScope; // present iff the resolution handed a rule to the provider
   }>;
 }
+
+// What an ask would do and to what, read by the driver from the provider's own ask (Rust:
+// `ApprovalAction` in `crates/sidekicks-contracts/src/approval/action.rs`).
+type ApprovalAction = {
+  // one of the kinds of `ToolCallAction` in orchestration-payloads.md, never `search` on an ask
+  kind: ToolCallAction["kind"];
+  // the exact thing whole, never cut, joined or trimmed: the command line, the input, the path
+  // read, the host or the tool's name as the one entry, and each path a file change touches as its
+  // own
+  targets: string[];
+};
 
 // `approval.rule.list`: the rules in force on the session, the session's own and its project's
 // alike, read from where the providers keep them: Claude Code's `list_permission_rules`, Codex's

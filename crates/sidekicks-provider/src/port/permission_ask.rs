@@ -3,10 +3,12 @@
 
 use std::error::Error;
 use std::path::PathBuf;
+use std::slice;
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sidekicks_contracts::approval::action::ApprovalAction;
 use sidekicks_contracts::approval::{ApprovalRequestId, RememberedScopeKind};
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::run::id::RunId;
@@ -20,7 +22,8 @@ pub mod test_port;
 /// send input to the running command the ask's tool call names, change files, read one file or
 /// folder, reach a host, or call a tool none of those covers. Its kind without the subject, as a
 /// standing rule names it, is [`ToolCallActionKind`], spelled as the approval store writes it;
-/// the store keeps the whole action as JSON tagged by its `kind`.
+/// the store keeps the whole action as JSON tagged by its `kind`, and the approval row carries it
+/// typed as [`ApprovalAction`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -188,6 +191,19 @@ impl ProviderAskAction {
         }
     }
 
+    /// What the action acts on, each text whole as the driver read it: the one command line,
+    /// input, path read, host or tool name, or each path a file change touches.
+    pub fn targets(&self) -> &[String] {
+        match self {
+            Self::Command { command } => slice::from_ref(command),
+            Self::CommandInput { input } => slice::from_ref(input),
+            Self::FileChange { paths } => paths,
+            Self::FileRead { path } => slice::from_ref(path),
+            Self::Network { host } => slice::from_ref(host),
+            Self::Tool { tool_name } => slice::from_ref(tool_name),
+        }
+    }
+
     /// The command or path a person may correct before approving the action, and which an ask
     /// carrying out a correction must name exactly: a command, a read's path, or a change's one
     /// path; `None` for any other action, which takes no correction.
@@ -214,6 +230,16 @@ impl From<&ProviderAskAction> for ToolCallActionKind {
             ProviderAskAction::FileRead { .. } => Self::FileRead,
             ProviderAskAction::Network { .. } => Self::Network,
             ProviderAskAction::Tool { .. } => Self::Tool,
+        }
+    }
+}
+
+impl From<&ProviderAskAction> for ApprovalAction {
+    /// The kind of action `action` would take and what it would take it on, each text whole.
+    fn from(action: &ProviderAskAction) -> Self {
+        Self {
+            kind: ToolCallActionKind::from(action),
+            targets: action.targets().to_vec(),
         }
     }
 }

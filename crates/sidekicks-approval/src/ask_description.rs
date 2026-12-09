@@ -388,13 +388,9 @@ fn is_package_name_word(word: impl WordText) -> bool {
 // The target the card names in a line: the command or input whole, the files one per line, the
 // host or the tool.
 fn target_text_of(action: &ProviderAskAction) -> Cow<'_, str> {
-    match action {
-        ProviderAskAction::Command { command } => Cow::Borrowed(command),
-        ProviderAskAction::CommandInput { input } => Cow::Borrowed(input),
-        ProviderAskAction::FileChange { paths } => Cow::Owned(paths.join("\n")),
-        ProviderAskAction::FileRead { path } => Cow::Borrowed(path),
-        ProviderAskAction::Network { host } => Cow::Borrowed(host),
-        ProviderAskAction::Tool { tool_name } => Cow::Borrowed(tool_name),
+    match action.targets() {
+        [only] => Cow::Borrowed(only),
+        targets => Cow::Owned(targets.join("\n")),
     }
 }
 

@@ -25,6 +25,7 @@ use crate::wire::record::JsonRecord;
 use crate::wire::text::{FreeFormText, NonEmptyText};
 use crate::wire::{Never, literal};
 
+pub mod action;
 pub mod events;
 pub mod holder;
 
@@ -503,7 +504,8 @@ macro_rules! approval_projection_row {
                 category: ApprovalCategory,
                 /// Its target scope.
                 scope: ApprovalScope,
-                /// What it would touch, as the provider described it.
+                /// What it would touch, as the provider described it, the action aside, which
+                /// `action` carries.
                 resource_descriptor: JsonRecord,
                 /// The subject the daemon derived from the ask: the words the standing-allow
                 /// button names.
@@ -517,6 +519,15 @@ macro_rules! approval_projection_row {
                 )]
                 #[schemars(with = "NonEmptyText")]
                 reason: Option<NonEmptyText>,
+                /// What the ask would do and to what, whole, which the card shows in its
+                /// fixed-width block; absent on a workflow gate's ask, which holds no action.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "action::ApprovalAction")]
+                action: Option<action::ApprovalAction>,
                 /// False where the provider forbids a standing allow; the card then draws only
                 /// `Decline` and `Approve once`.
                 standing_allow_offered: bool,
@@ -780,6 +791,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<RememberedRuleId>(),
         Definition::read::<ReviewerDenialId>(),
         Definition::read::<holder::ApprovalHolder>(),
+        Definition::read::<action::ApprovalAction>(),
         Definition::read::<ApprovalCategory>(),
         Definition::read::<ApprovalState>(),
         Definition::read::<ApprovalDecision>(),

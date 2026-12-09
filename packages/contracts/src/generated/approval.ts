@@ -6,7 +6,7 @@
 import type { AgentId } from "./agent/definition.js";
 import type { WireInstant } from "./internal/wire-scalars.js";
 import type { MachineId } from "./machine/id.js";
-import type { ToolCallId } from "./provider/tool-call.js";
+import type { ToolCallActionKind, ToolCallId } from "./provider/tool-call.js";
 import type { Sha256Hex } from "./release-manifest.js";
 import type { RunId } from "./run/id.js";
 import type { SessionId } from "./session/id.js";
@@ -220,7 +220,8 @@ export type ApprovalProjectionRow =
        */
       scope: string;
       /**
-       * What it would touch, as the provider described it.
+       * What it would touch, as the provider described it, the action aside, which
+       * `action` carries.
        */
       resourceDescriptor: {
         [k: string]: unknown | undefined;
@@ -235,6 +236,11 @@ export type ApprovalProjectionRow =
        * escape codes stripped; absent where the provider sent none.
        */
       reason?: string;
+      /**
+       * What the ask would do and to what, whole, which the card shows in its
+       * fixed-width block; absent on a workflow gate's ask, which holds no action.
+       */
+      action?: ApprovalAction;
       /**
        * False where the provider forbids a standing allow; the card then draws only
        * `Decline` and `Approve once`.
@@ -298,7 +304,8 @@ export type ApprovalProjectionRow =
        */
       scope: string;
       /**
-       * What it would touch, as the provider described it.
+       * What it would touch, as the provider described it, the action aside, which
+       * `action` carries.
        */
       resourceDescriptor: {
         [k: string]: unknown | undefined;
@@ -313,6 +320,11 @@ export type ApprovalProjectionRow =
        * escape codes stripped; absent where the provider sent none.
        */
       reason?: string;
+      /**
+       * What the ask would do and to what, whole, which the card shows in its
+       * fixed-width block; absent on a workflow gate's ask, which holds no action.
+       */
+      action?: ApprovalAction;
       /**
        * False where the provider forbids a standing allow; the card then draws only
        * `Decline` and `Approve once`.
@@ -376,7 +388,8 @@ export type ApprovalProjectionRow =
        */
       scope: string;
       /**
-       * What it would touch, as the provider described it.
+       * What it would touch, as the provider described it, the action aside, which
+       * `action` carries.
        */
       resourceDescriptor: {
         [k: string]: unknown | undefined;
@@ -391,6 +404,11 @@ export type ApprovalProjectionRow =
        * escape codes stripped; absent where the provider sent none.
        */
       reason?: string;
+      /**
+       * What the ask would do and to what, whole, which the card shows in its
+       * fixed-width block; absent on a workflow gate's ask, which holds no action.
+       */
+      action?: ApprovalAction;
       /**
        * False where the provider forbids a standing allow; the card then draws only
        * `Decline` and `Approve once`.
@@ -454,7 +472,8 @@ export type ApprovalProjectionRow =
        */
       scope: string;
       /**
-       * What it would touch, as the provider described it.
+       * What it would touch, as the provider described it, the action aside, which
+       * `action` carries.
        */
       resourceDescriptor: {
         [k: string]: unknown | undefined;
@@ -469,6 +488,11 @@ export type ApprovalProjectionRow =
        * escape codes stripped; absent where the provider sent none.
        */
       reason?: string;
+      /**
+       * What the ask would do and to what, whole, which the card shows in its
+       * fixed-width block; absent on a workflow gate's ask, which holds no action.
+       */
+      action?: ApprovalAction;
       /**
        * False where the provider forbids a standing allow; the card then draws only
        * `Decline` and `Approve once`.
@@ -510,6 +534,22 @@ export type ApprovalProjectionRow =
       rememberedScope?: RememberedScope;
     };
 
+/**
+ * What an ask would do and to what, each target whole as the driver read it from the provider's
+ * ask; an ask never carries the kind `search`.
+ */
+export interface ApprovalAction {
+  /**
+   * What it would do.
+   */
+  kind: ToolCallActionKind;
+  /**
+   * What it would do it to, never cut, joined or trimmed: the command line, the input, the path
+   * read, the host or the tool's name as the one entry, and each path a file change touches as
+   * an entry of its own.
+   */
+  targets: string[];
+}
 /**
  * The rule a resolution mints. `pattern` is the subject the daemon derived from the ask and the
  * card's button showed: a command's program and first subcommand, a network request's host, a
@@ -935,6 +975,7 @@ export interface ApprovalDenialOverriddenPayload {
 }
 
 export {
+  validateApprovalAction,
   validateApprovalCanceledPayload,
   validateApprovalCategory,
   validateApprovalDecision,
