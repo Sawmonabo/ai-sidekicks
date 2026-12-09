@@ -235,8 +235,9 @@ impl Fixture {
             .rows
             .execute(
                 "INSERT INTO repo_mounts (id, machine_id, local_path, canonical_root, origin, \
-                 managed_session_id, attached_at, updated_at) VALUES (?1, 'machine', ?2, ?2, \
-                 'managed', ?3, '2026-10-14T09:30:00.000Z', '2026-10-14T09:30:00.000Z')",
+                 managed_session_id, lineage_id, attached_at, updated_at) VALUES (?1, 'machine', \
+                 ?2, ?2, 'managed', ?3, ?1, '2026-10-14T09:30:00.000Z', \
+                 '2026-10-14T09:30:00.000Z')",
                 params![MANAGED_MOUNT_ID, workspace.to_string_lossy(), SESSION_ID],
             )
             .expect("the chat's managed mount is stored");

@@ -81,18 +81,18 @@ static DETACH_OLD_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The new mount takes the old one's machine, place and project at the folder bound, anchored on
-// the repository there now, and owes its first verdict to each session on it, naming the old one
-// to the sessions whose own workspaces move to it next; its project is answered for the service
-// log.
+// The new mount takes the old one's machine, place, project and lineage at the folder bound,
+// anchored on the repository there now, and owes its first verdict to each session on it, naming
+// the old one to the sessions whose own workspaces move to it next; its project is answered for the
+// service log.
 static INSERT_NEW_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO repo_mounts (
-    id, machine_id, local_path, canonical_root, place, vcs_type, origin, project_id, state,
-    attached_at, updated_at, metadata
+    id, machine_id, local_path, canonical_root, place, vcs_type, origin, project_id, lineage_id,
+    state, attached_at, updated_at, metadata
   )
   SELECT @new_repo_mount_id, machine_id, @local_path, @canonical_root, place, vcs_type, origin,
-         project_id, '{}', @now, @now,
+         project_id, lineage_id, '{}', @now, @now,
          json_set('{{}}', '{COMMON_DIR_METADATA_PATH}', @common_dir,
                   '{ROOT_COMMIT_METADATA_PATH}', @root_commit,
                   '{REPLACED_REPO_MOUNT_METADATA_PATH}', @repo_mount_id,

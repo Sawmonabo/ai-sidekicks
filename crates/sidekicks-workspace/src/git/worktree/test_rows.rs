@@ -18,7 +18,7 @@ use sidekicks_contracts::worktree::lifecycle::WorktreeState;
 use crate::git::worktree::schema::WORKTREE_SCHEMA_SQL;
 #[cfg(test)]
 use crate::test_rows::create_workspace_tables;
-use crate::test_rows::{PARENT_ROWS_AT, insert_workspace_rows};
+use crate::test_rows::{PARENT_ROWS_AT, WORKSPACE_MOUNT_ID, insert_workspace_rows};
 
 /// The live worktree the parent branch context names.
 pub(crate) const PARENT_WORKTREE_ID: &str = "parent-worktree";
@@ -30,7 +30,7 @@ pub(crate) fn create_worktree_tables(connection: &Connection) -> rusqlite::Resul
     connection.execute_batch(&WORKTREE_SCHEMA_SQL)
 }
 
-/// Stores the workspace rows, the worktree [`PARENT_WORKTREE_ID`] on mount `mount` and its branch
+/// Stores the workspace rows, the worktree [`PARENT_WORKTREE_ID`] on their mount and its branch
 /// context `branch-context` in workspace `workspace`.
 pub fn insert_worktree_rows(connection: &Connection) {
     insert_workspace_rows(connection);
@@ -50,12 +50,13 @@ pub fn insert_worktree_rows(connection: &Connection) {
     }
 }
 
-/// The insert of worktree `id` on mount `mount`, on `branch_name`, at the state text `state`.
+/// The insert of worktree `id` on the workspace rows' mount, on `branch_name`, at the state text
+/// `state`.
 pub(crate) fn worktree_row(id: &str, branch_name: &str, state: &str) -> String {
     format!(
         "INSERT INTO worktrees (id, repo_mount_id, created_by_session_id, branch_name, base_ref, \
-         fs_root, state, created_at, updated_at) VALUES ('{id}', 'mount', 'session', \
-         '{branch_name}', 'main', '/worktrees/{id}', '{state}', '{PARENT_ROWS_AT}', \
+         fs_root, state, created_at, updated_at) VALUES ('{id}', '{WORKSPACE_MOUNT_ID}', \
+         'session', '{branch_name}', 'main', '/worktrees/{id}', '{state}', '{PARENT_ROWS_AT}', \
          '{PARENT_ROWS_AT}')"
     )
 }

@@ -93,6 +93,7 @@ impl WindowRecorder {
             owner_folder: session_storage_folder(&self.data_folder, &session_id),
             execution_root: window.checkout.execution_root.clone(),
             checkout_root: window.checkout.checkout_root.clone(),
+            lineage_id: window.checkout.lineage_id,
             captured_at: Timestamp::now(),
         };
         let place = window.checkout.place.as_ref();
@@ -159,23 +160,26 @@ impl WindowRecorder {
             })
             .await?;
         let checkout = before.checkout_real_path.clone();
-        let linked = tokio::task::spawn_blocking(move || {
-            let mut remaining_bytes = SHADOW_EVIDENCE_BYTES;
-            linked
-                .into_iter()
-                .map(|shadow| {
-                    let now = match file_facts(Path::new(shadow.path.as_str())) {
-                        Ok(facts) => Some(facts),
-                        Err(error) if is_gone(&error) => None,
-                        Err(error) => {
-                            tracing::warn!(
-                                %error,
-                                "a shadow's current file facts could not be read"
-                            );
-                            return (shadow, ShadowComparison::Unverified);
-                        }
-                    };
-                    let comparison = match compare_shadow(&shadow, now) {
+        let linked = self
+            .packing
+            .folder_work()
+            .run_blocking(move || {
+                let mut remaining_bytes = SHADOW_EVIDENCE_BYTES;
+                linked
+                    .into_iter()
+                    .map(|shadow| {
+                        let now = match file_facts(Path::new(shadow.path.as_str())) {
+                            Ok(facts) => Some(facts),
+                            Err(error) if is_gone(&error) => None,
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    "a shadow's current file facts could not be read"
+                                );
+                                return (shadow, ShadowComparison::Unverified);
+                            }
+                        };
+                        let comparison = match compare_shadow(&shadow, now) {
                         ShadowComparison::Unchanged
                             if FILE_CHANGE_TIMES_MAY_MISS_WRITES
                                 && matches!(&shadow.content, ShadowContent::NotKept { .. }) =>
@@ -195,11 +199,11 @@ impl WindowRecorder {
                             comparison
                         }
                     };
-                    (shadow, comparison)
-                })
-                .collect::<Vec<(Shadow, ShadowComparison)>>()
-        })
-        .await?;
+                        (shadow, comparison)
+                    })
+                    .collect::<Vec<(Shadow, ShadowComparison)>>()
+            })
+            .await?;
         let after_left_out: Vec<PathBuf> = after
             .capture
             .large_files
@@ -348,32 +352,36 @@ impl WindowRecorder {
         let places = self.shadow_places(hold).await?;
         let checkout_real_path = checkout_real_path.to_path_buf();
         let fresh = reading.fresh_shadows;
-        let taken = tokio::task::spawn_blocking(move || {
-            let mut places = lock(&places);
-            let mut statements = Vec::new();
-            for relative in fresh {
-                let Some(path) = checkout_path(&checkout_real_path, &relative) else {
-                    continue;
-                };
-                let current_path: Option<FilesystemPath> =
-                    current.contains_key(&path).then(|| path.clone());
-                if let ShadowTaken::Taken {
-                    shadow,
-                    volume_folder,
-                } = places.take_shadow(&checkout_real_path, &relative, path, taken_at)
-                {
-                    if let Some(current_path) = current_path {
+        let taken = self
+            .packing
+            .folder_work()
+            .run_blocking(move || {
+                let mut places = lock(&places);
+                let mut statements = Vec::new();
+                for relative in fresh {
+                    let Some(path) = checkout_path(&checkout_real_path, &relative) else {
+                        continue;
+                    };
+                    let current_path: Option<FilesystemPath> =
+                        current.contains_key(&path).then(|| path.clone());
+                    if let ShadowTaken::Taken {
+                        shadow,
+                        volume_folder,
+                    } = places.take_shadow(&checkout_real_path, &relative, path, taken_at)
+                    {
+                        if let Some(current_path) = current_path {
+                            statements
+                                .push(retire_current_shadow_statement(session_id, &current_path));
+                        }
+                        push_taken_shadow(&mut statements, &shadow, volume_folder.as_ref());
+                    } else if let Some(current_path) = current_path {
+                        // The file is gone, so its path keeps no current shadow.
                         statements.push(retire_current_shadow_statement(session_id, &current_path));
                     }
-                    push_taken_shadow(&mut statements, &shadow, volume_folder.as_ref());
-                } else if let Some(current_path) = current_path {
-                    // The file is gone, so its path keeps no current shadow.
-                    statements.push(retire_current_shadow_statement(session_id, &current_path));
                 }
-            }
-            statements
-        })
-        .await?;
+                statements
+            })
+            .await?;
         statements.extend(taken);
         Ok(statements)
     }
@@ -404,7 +412,11 @@ impl WindowRecorder {
             return kept;
         }
         let owner_folder = session_storage_folder(&self.data_folder, &window.session_id);
-        let store = match tokio::task::spawn_blocking(move || CopyStore::open(&owner_folder)).await
+        let store = match self
+            .packing
+            .folder_work()
+            .run_blocking(move || CopyStore::open(&owner_folder))
+            .await
         {
             Ok(Ok(store)) => store,
             Ok(Err(error)) => {
@@ -440,13 +452,16 @@ impl WindowRecorder {
                 }
             };
             let store = store.clone();
-            let copied = tokio::task::spawn_blocking(move || {
-                batch
-                    .into_iter()
-                    .map(|(blob, image)| (blob, keep_image(&store, image)))
-                    .collect::<Vec<_>>()
-            })
-            .await;
+            let copied = self
+                .packing
+                .folder_work()
+                .run_blocking(move || {
+                    batch
+                        .into_iter()
+                        .map(|(blob, image)| (blob, keep_image(&store, image)))
+                        .collect::<Vec<_>>()
+                })
+                .await;
             let copied = match copied {
                 Ok(copied) => copied,
                 Err(error) => {
@@ -495,19 +510,21 @@ impl WindowRecorder {
                 .collect();
             self.writer.write(deletes).await?;
             let places = self.shadow_places(&hold).await?;
-            tokio::task::spawn_blocking(move || {
-                let places = lock(&places);
-                for shadow in &unused {
-                    if let Err(error) = places.remove_shadow_clone(shadow) {
-                        tracing::warn!(
-                            shadow_id = shadow.shadow_id.text().as_str(),
-                            error = &error as &(dyn Error + 'static),
-                            "an unused shadow's clone could not be removed"
-                        );
+            self.packing
+                .folder_work()
+                .run_blocking(move || {
+                    let places = lock(&places);
+                    for shadow in &unused {
+                        if let Err(error) = places.remove_shadow_clone(shadow) {
+                            tracing::warn!(
+                                shadow_id = shadow.shadow_id.text().as_str(),
+                                error = &error as &(dyn Error + 'static),
+                                "an unused shadow's clone could not be removed"
+                            );
+                        }
                     }
-                }
-            })
-            .await?;
+                })
+                .await?;
             Ok::<_, WindowFailure>(())
         }
         .await;

@@ -20,6 +20,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork;
 use tokio::task::JoinError;
 
 use crate::checkpoints::copies::{
@@ -75,20 +76,25 @@ pub struct EditCheckpoints {
     writer: Arc<DatabaseWriter>,
     /// The daemon's data folder, which holds each session's storage folder.
     data_folder: PathBuf,
+    /// The file work the stop waits for, which each copy runs as.
+    folder_work: OwnerFolderWork,
 }
 
 impl EditCheckpoints {
     /// The service reading checkpoints through `reads`, recording versions through `writer`, and
-    /// keeping copies in each session's storage folder under `data_folder`.
+    /// keeping copies in each session's storage folder under `data_folder`, each copy run as
+    /// `folder_work`.
     pub fn new(
         reads: Arc<DatabaseReadPool>,
         writer: Arc<DatabaseWriter>,
         data_folder: PathBuf,
+        folder_work: OwnerFolderWork,
     ) -> Self {
         Self {
             reads,
             writer,
             data_folder,
+            folder_work,
         }
     }
 
@@ -130,12 +136,14 @@ impl EditCheckpoints {
         let copies_hold = COPIES_LOCK.read(session_id).await;
         let owner_folder = session_storage_folder(&self.data_folder, &session_id);
         let copied_path = path.clone();
-        let copied = tokio::task::spawn_blocking(move || -> Result<_, EditCopyError> {
-            let copies = CopyStore::open(&owner_folder).map_err(EditCopyError::Folder)?;
-            Ok(copies.keep_file_copy(&copied_path)?)
-        })
-        .await
-        .unwrap_or_else(|unfinished| Err(EditCopyError::Unfinished(unfinished)));
+        let copied = self
+            .folder_work
+            .run_blocking(move || -> Result<_, EditCopyError> {
+                let copies = CopyStore::open(&owner_folder).map_err(EditCopyError::Folder)?;
+                Ok(copies.keep_file_copy(&copied_path)?)
+            })
+            .await
+            .unwrap_or_else(|unfinished| Err(EditCopyError::Unfinished(unfinished)));
         let content = match copied {
             Ok(FileCopyOutcome::Copied { hash, mode }) => Ok(CheckpointVersionContent::Copy {
                 hash,
@@ -298,6 +306,7 @@ mod tests {
     use sidekicks_provider::port::edit_checkpoint::{EditCheckpoint as _, EditCheckpointRequest};
     use sidekicks_store::data_folder::session_storage_folder;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+    use sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork;
     use tempfile::TempDir;
 
     use super::{EDIT_CHECKPOINTS_STATEMENT_CAPACITY, EditCheckpoints};
@@ -327,6 +336,7 @@ mod tests {
                 reads,
                 Arc::clone(&fixture.writer),
                 data_folder.path().to_path_buf(),
+                OwnerFolderWork::default(),
             );
             Self {
                 fixture,

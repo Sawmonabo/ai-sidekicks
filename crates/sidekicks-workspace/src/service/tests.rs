@@ -43,9 +43,9 @@ async fn a_bind_to_a_chat_folder_admits_each_holder_and_refuses_any_other_writin
     let root = root.to_string_lossy();
     rows.execute_batch(&format!(
         "INSERT INTO repo_mounts (id, machine_id, local_path, canonical_root, origin, \
-         managed_session_id, attached_at, updated_at) VALUES ('{MOUNT_ID}', 'machine', \
-         '{root}', '{root}', 'managed', '{OTHER_SESSION_ID}', '{PARENT_ROWS_AT}', \
-         '{PARENT_ROWS_AT}');
+         managed_session_id, lineage_id, attached_at, updated_at) VALUES ('{MOUNT_ID}', \
+         'machine', '{root}', '{root}', 'managed', '{OTHER_SESSION_ID}', '{MOUNT_ID}', \
+         '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}');
          INSERT INTO managed_folder_holds (repo_mount_id, session_id) VALUES \
          ('{MOUNT_ID}', '{OTHER_SESSION_ID}'), ('{MOUNT_ID}', '{SESSION_ID}')"
     ))
@@ -193,8 +193,8 @@ fn insert_attached_mount(rows: &Connection, root: &Path) {
          VALUES ('project', 'app', 'app', '{root}', '{active}', '{{}}', '{PARENT_ROWS_AT}', \
          '{PARENT_ROWS_AT}');
          INSERT INTO repo_mounts (id, machine_id, local_path, canonical_root, project_id, \
-         attached_at, updated_at) VALUES ('{MOUNT_ID}', 'machine', '{root}', '{root}', \
-         'project', '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}')"
+         lineage_id, attached_at, updated_at) VALUES ('{MOUNT_ID}', 'machine', '{root}', \
+         '{root}', 'project', '{MOUNT_ID}', '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}')"
     ))
     .expect("the attached mount is admitted");
 }

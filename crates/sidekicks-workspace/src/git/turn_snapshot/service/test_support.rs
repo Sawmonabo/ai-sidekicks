@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jiff::Timestamp;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
@@ -13,14 +14,16 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 
+use super::prune::TURN_SNAPSHOT_PRUNE_STATEMENT_CAPACITY;
 use super::{
-    TURN_SNAPSHOT_PRUNE_STATEMENT_CAPACITY, TurnSnapshotCaptureInput, TurnSnapshotService,
+    TurnSnapshotCaptureInput, TurnSnapshotCaptureOutcome, TurnSnapshotService, WrittenTurnSnapshot,
 };
 use crate::git::process::{GitCall, GitRunner, in_folder, read_git_common_folder, strip_line_end};
 use crate::git::turn_snapshot::capture::{CheckoutCaptureInput, GitFloorReports};
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, git_folder_argument};
 use crate::git::turn_snapshot::refs::RunSnapshotPoint;
 use crate::git::turn_snapshot::repack::CapturePacking;
+use crate::test_rows::workspace_mount_id;
 
 /// The second every test capture is taken at.
 const CAPTURED_SECOND: i64 = 1_800_000_000;
@@ -162,6 +165,7 @@ pub(crate) fn checkout_of(repository: &Path, owner: &Path) -> CheckoutCaptureInp
         owner_folder: owner.to_path_buf(),
         execution_root: repository.to_path_buf(),
         checkout_root: repository.to_path_buf(),
+        lineage_id: workspace_mount_id(),
         captured_at: Timestamp::from_second(CAPTURED_SECOND).expect("the instant is in range"),
     }
 }
@@ -214,8 +218,23 @@ pub(crate) async fn made_capture_folder(
         .await
         .expect("the repository's git folder is read");
     let packing = CapturePacking::new(git.clone(), Arc::default());
-    CaptureFolder::open_existing(&packing, owner, &git_common_folder)
+    CaptureFolder::open_existing(&packing, owner, &git_common_folder, workspace_mount_id())
         .await
         .expect("the capture folder is looked for")
         .expect("a capture made the capture folder")
+}
+
+impl TurnSnapshotService {
+    /// Takes `input`'s point as the turn-end capture does: its ref written, then its pack run.
+    pub(crate) async fn capture_turn(
+        &self,
+        place: Option<&Place>,
+        input: &TurnSnapshotCaptureInput,
+    ) -> TurnSnapshotCaptureOutcome {
+        let WrittenTurnSnapshot { outcome, pack } = self.write_turn_snapshot(place, input).await;
+        if let Some(pack) = pack {
+            pack.run().await;
+        }
+        outcome
+    }
 }

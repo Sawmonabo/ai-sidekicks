@@ -173,11 +173,12 @@ const UPPER_BOUND_GUARD_SQL: &str = "
 
 // The rows keyed by one of the session's runs, each up to the run id it is matched on; the run
 // ids are found through the session's runs and its log, so these go before both.
-const RUN_KEYED_DELETES: [&str; 4] = [
+const RUN_KEYED_DELETES: [&str; 5] = [
     "DELETE FROM interventions WHERE target_run_id",
     "DELETE FROM send_now_requests WHERE target_run_id",
     "DELETE FROM runtime_bindings WHERE run_id",
     "DELETE FROM command_receipts WHERE run_id",
+    "DELETE FROM checkpoint_turn_end_marks WHERE run_id",
 ];
 
 // The session's own deletes after its run-keyed ones, up to its row, in foreign-key order: a
@@ -185,13 +186,14 @@ const RUN_KEYED_DELETES: [&str; 4] = [
 // after the gate answers found through it, a plan before the artifact that keeps its text, and an
 // artifact after the reference to its payload. The orphaned answers of a card or a question go
 // beside the asks they answer, the person's words with them. A checkpoint's versions go first, then
-// a window's links to the shadows it stood on, then the windows, then the checkpoints, then the
-// shadows, which a version or a link names. The agent tree goes in one statement, each node with
-// the children that name it. The attention rows go after the machine's attention count is raised,
-// so its readers drop the session's entries, and an entry's delivery before the entry it is found
-// through. The messaging rows go at either end of a pair, a message held from the session or a wait
-// on it among them. A fork of the session stays whole and names no parent once its parent is gone.
-const DELETES_THROUGH_SESSION_ROW: [&str; 49] = [
+// a window's links to the shadows it stood on, then the windows and the uncaptured turn ends, then
+// the checkpoints, then the shadows, which a version or a link names. The agent tree goes in one
+// statement, each node with the children that name it. The attention rows go after the machine's
+// attention count is raised, so its readers drop the session's entries, and an entry's delivery
+// before the entry it is found through. The messaging rows go at either end of a pair, a message
+// held from the session or a wait on it among them. A fork of the session stays whole and names no
+// parent once its parent is gone.
+const DELETES_THROUGH_SESSION_ROW: [&str; 50] = [
     "DELETE FROM session_snapshots WHERE session_id = @sessionId",
     "DELETE FROM recovery_checkpoints WHERE session_id = @sessionId",
     "DELETE FROM session_events WHERE session_id = @sessionId",
@@ -221,6 +223,8 @@ const DELETES_THROUGH_SESSION_ROW: [&str; 49] = [
     "DELETE FROM checkpoint_window_shadows WHERE shadow_id IN
        (SELECT shadow_id FROM checkpoint_shadows WHERE session_id = @sessionId)",
     "DELETE FROM checkpoint_commands WHERE checkpoint_id IN
+       (SELECT checkpoint_id FROM session_checkpoints WHERE session_id = @sessionId)",
+    "DELETE FROM checkpoint_uncaptured_turns WHERE checkpoint_id IN
        (SELECT checkpoint_id FROM session_checkpoints WHERE session_id = @sessionId)",
     "DELETE FROM session_checkpoints WHERE session_id = @sessionId",
     "DELETE FROM checkpoint_shadows WHERE session_id = @sessionId",

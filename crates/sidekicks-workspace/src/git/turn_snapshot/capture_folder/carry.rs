@@ -1,6 +1,8 @@
 //! A moved repository's carry: its capture folders renamed from each old common folder's name to
 //! the newest one's, and the carries this daemon run holds pending, made or not, each for the mount
-//! it is a carry of, until the write that ends it.
+//! it is a carry of, until the write that ends it. Every name is of the moved mount's lineage, so
+//! only an opener in that lineage waits for a carry, is refused by it or is carried by it, and
+//! another project attached at an old folder opens its own captures.
 
 use std::error::Error;
 use std::fmt;
@@ -14,13 +16,15 @@ use sidekicks_contracts::wire::text::TextError;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::OwnedMutexGuard;
 
-use super::real_path_name;
+use super::capture_folder_name;
 use crate::trust_envelope::components_equal;
 
 /// One moved repository's capture folders still to be renamed from each of its old common folders'
 /// names to its newest one's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CaptureCarry {
+    /// The moved mount's lineage, which every name is of.
+    lineage_id: RepoMountId,
     /// The old common folders' names, oldest first, the newest name never among them.
     old_names: Vec<String>,
     /// The newest common folder's name.
@@ -30,26 +34,34 @@ pub(crate) struct CaptureCarry {
 }
 
 impl CaptureCarry {
-    /// The carry of the repository whose common git folder moved from each of `moved_from` in turn,
-    /// oldest first, to `moved_to`; a folder resolving to the newest name, as one moved back does,
-    /// is no old one. Fails with the first folder that does not resolve.
+    /// The carry of the repository of the mount lineage `lineage_id`, whose common git folder moved
+    /// from each of `moved_from` in turn, oldest first, to `moved_to`; a folder resolving to the
+    /// newest name, as one moved back does, is no old one. Fails with the first folder that does
+    /// not resolve.
     pub(crate) async fn new(
+        lineage_id: RepoMountId,
         moved_from: &[PathBuf],
         moved_to: &Path,
     ) -> Result<Self, UnresolvedFolder> {
-        let new_name = resolved_name(moved_to).await?;
+        let new_name = resolved_name(lineage_id, moved_to).await?;
         let mut old_names: Vec<String> = Vec::with_capacity(moved_from.len());
         for folder in moved_from {
-            let name = resolved_name(folder).await?;
+            let name = resolved_name(lineage_id, folder).await?;
             if name != new_name && !old_names.contains(&name) {
                 old_names.push(name);
             }
         }
         Ok(Self {
+            lineage_id,
             old_names,
             new_name,
             moved_to: moved_to.to_path_buf(),
         })
+    }
+
+    /// The moved mount's lineage, whose owners' folders are renamed and whose rows are rewritten.
+    pub(crate) fn lineage_id(&self) -> RepoMountId {
+        self.lineage_id
     }
 
     /// The old common folders' names, oldest first, which each owner's capture folder is renamed
@@ -79,7 +91,7 @@ impl CaptureCarry {
         self.new_name == name || self.old_names.iter().any(|old_name| old_name == name)
     }
 
-    // Whether every name of `other` is one of this carry's.
+    // Whether every name of `other` is one of this carry's, so it is of this carry's lineage too.
     fn covers(&self, other: &Self) -> bool {
         self.holds_name(&other.new_name) && other.old_names.iter().all(|name| self.holds_name(name))
     }
@@ -102,9 +114,9 @@ impl From<UnresolvedFolder> for io::Error {
     }
 }
 
-// `folder`'s name, failing with the folder named.
-async fn resolved_name(folder: &Path) -> Result<String, UnresolvedFolder> {
-    real_path_name(folder)
+// `folder`'s capture folder name in the lineage `lineage_id`, failing with the folder named.
+async fn resolved_name(lineage_id: RepoMountId, folder: &Path) -> Result<String, UnresolvedFolder> {
+    capture_folder_name(lineage_id, folder)
         .await
         .map_err(|source| UnresolvedFolder {
             folder: folder.to_path_buf(),
@@ -187,10 +199,11 @@ impl Error for CaptureCarryUnmade {
 }
 
 /// The carries this daemon run holds pending, each for its mount, from before its move's write
-/// until the write that ends it: a capture folder named for an end of one opens only once its
+/// until the write that ends it. A capture folder named for an end of a carry opens only once its
 /// owner's folder is renamed to the newest name, one named for a carry whose move's write is out
 /// waits for that write's end, and one a carry that could not be made names is refused until an
-/// opener's ask makes it.
+/// opener's ask makes it; every name is of the carry's lineage, so an opener in another passes it
+/// by.
 #[derive(Debug, Default)]
 pub(crate) struct CaptureCarries {
     /// The carries pending, made or not, and what asks did that waits for the carry's runner.
@@ -247,6 +260,8 @@ struct MoveWrite {
 pub(crate) struct UnmadeCarry {
     // The mount it is a carry of.
     repo_mount_id: RepoMountId,
+    // That mount's lineage, whose openers it refuses.
+    lineage_id: RepoMountId,
     // The record's old common folders, oldest first; `None` for a record that did not read, whose
     // old folders are unknown, so no ask tries it again.
     moved_from: Option<Vec<PathBuf>>,
@@ -261,18 +276,19 @@ pub(crate) struct UnmadeCarry {
 }
 
 impl UnmadeCarry {
-    // The carry of `repo_mount_id` from `moved_from` to `moved_to` that `cause` kept from being
-    // made, naming each of its folders that resolves; one that does not resolve names nothing,
-    // since no opener's path resolves to it either.
+    // The carry of `repo_mount_id`, of the lineage `lineage_id`, from `moved_from` to `moved_to`
+    // that `cause` kept from being made, naming each of its folders that resolves; one that does
+    // not resolve names nothing, since no opener's path resolves to it either.
     async fn new(
         repo_mount_id: RepoMountId,
+        lineage_id: RepoMountId,
         moved_from: Option<Vec<PathBuf>>,
         moved_to: Option<PathBuf>,
         cause: CaptureCarryUnmade,
     ) -> Self {
         let mut names: Vec<String> = Vec::new();
         for folder in moved_to.iter().chain(moved_from.iter().flatten()) {
-            if let Ok(name) = real_path_name(folder).await
+            if let Ok(name) = capture_folder_name(lineage_id, folder).await
                 && !names.contains(&name)
             {
                 names.push(name);
@@ -280,6 +296,7 @@ impl UnmadeCarry {
         }
         Self {
             repo_mount_id,
+            lineage_id,
             moved_from,
             moved_to,
             names,
@@ -322,32 +339,34 @@ pub(crate) enum WrittenCarry {
 }
 
 impl CaptureCarries {
-    /// Holds pending the carry of the mount `repo_mount_id`, whose move's write committed in an
-    /// earlier run, from each of the record's old common folders `moved_from`, oldest first, to its
-    /// stored common folder `moved_to`, and answers it. A carry that renames nothing is never
-    /// held, since no folder waits for it. A record or a stored folder that did not read, or a
-    /// folder that does not resolve, holds the carry unmade, and that cause is answered: each
-    /// opener of a folder it names is refused with its cause until an ask makes it, which one with
-    /// a folder that did not read never is.
+    /// Holds pending the carry of the mount `repo_mount_id`, of the lineage `lineage_id`, whose
+    /// move's write committed in an earlier run, from each of the record's old common folders
+    /// `moved_from`, oldest first, to its stored common folder `moved_to`, and answers it. A carry
+    /// that renames nothing is never held, since no folder waits for it. A record or a stored
+    /// folder that did not read, or a folder that does not resolve, holds the carry unmade, and
+    /// that cause is answered: each opener in its lineage of a folder it names is refused with its
+    /// cause until an ask makes it, which one with a folder that did not read never is.
     pub(crate) async fn expect_record(
         &self,
         repo_mount_id: RepoMountId,
+        lineage_id: RepoMountId,
         moved_from: Result<Vec<PathBuf>, serde_json::Error>,
         moved_to: Result<PathBuf, serde_json::Error>,
     ) -> Result<CaptureCarry, CaptureCarryUnmade> {
         let (moved_from, moved_to, cause) = match (moved_from, moved_to) {
-            (Ok(moved_from), Ok(moved_to)) => match CaptureCarry::new(&moved_from, &moved_to).await
-            {
-                Ok(carry) => {
-                    Self::hold_made(&mut lock(&self.pending), repo_mount_id, carry.clone());
-                    return Ok(carry);
+            (Ok(moved_from), Ok(moved_to)) => {
+                match CaptureCarry::new(lineage_id, &moved_from, &moved_to).await {
+                    Ok(carry) => {
+                        Self::hold_made(&mut lock(&self.pending), repo_mount_id, carry.clone());
+                        return Ok(carry);
+                    }
+                    Err(unresolved) => (
+                        Some(moved_from),
+                        Some(moved_to),
+                        CaptureCarryUnmade::unresolved(unresolved),
+                    ),
                 }
-                Err(unresolved) => (
-                    Some(moved_from),
-                    Some(moved_to),
-                    CaptureCarryUnmade::unresolved(unresolved),
-                ),
-            },
+            }
             (moved_from, Err(unread)) => {
                 (moved_from.ok(), None, CaptureCarryUnmade::unread(unread))
             }
@@ -356,7 +375,14 @@ impl CaptureCarries {
             }
         };
         cause.warn_unsent_folder();
-        let unmade = UnmadeCarry::new(repo_mount_id, moved_from, moved_to, cause.clone()).await;
+        let unmade = UnmadeCarry::new(
+            repo_mount_id,
+            lineage_id,
+            moved_from,
+            moved_to,
+            cause.clone(),
+        )
+        .await;
         lock(&self.pending).unmade.push(Arc::new(unmade));
         Err(cause)
     }
@@ -364,8 +390,8 @@ impl CaptureCarries {
     /// Holds `carry` pending for the mount `repo_mount_id` while the write of its move, which ends
     /// the mount `replaced_repo_mount_id` whose common folder is `replaced_folder`, named
     /// `replaced_name`, is out: a capture folder named for an end of it, or of a carry of the ended
-    /// mount, waits until the answer is written or dropped, so nothing is renamed for a write that
-    /// is refused.
+    /// mount, all of the lineage both mounts are of, waits until the answer is written or dropped,
+    /// so nothing is renamed for a write that is refused.
     pub(crate) fn expect_write(
         &self,
         replaced_repo_mount_id: RepoMountId,
@@ -485,7 +511,7 @@ impl CaptureCarries {
         ) else {
             return Err(io::Error::other(cause));
         };
-        match CaptureCarry::new(moved_from, moved_to).await {
+        match CaptureCarry::new(unmade.lineage_id, moved_from, moved_to).await {
             Ok(carry) => {
                 let mut pending = lock(&self.pending);
                 pending.unmade.retain(|other| !Arc::ptr_eq(other, unmade));
@@ -520,8 +546,8 @@ impl CaptureCarries {
         });
     }
 
-    // What is pending for the capture folder name `name`: the lock of a move's write still out
-    // that it waits on, or else the unmade or written carry it is an end of.
+    // What is pending for the capture folder name `name`, of one lineage: the lock of a move's
+    // write still out that it waits on, or else the unmade or written carry it is an end of.
     pub(super) fn pending(&self, name: &str) -> Option<PendingCarry> {
         let pending = lock(&self.pending);
         let is_written_on = |replaced_repo_mount_id: RepoMountId| {
@@ -553,12 +579,16 @@ impl CaptureCarries {
             .map(|held| PendingCarry::Written(held.carry.clone()))
     }
 
-    // The unmade carry naming the common folder `folder` by its path.
-    pub(super) fn unmade_at(&self, folder: &Path) -> Option<Arc<UnmadeCarry>> {
+    // The unmade carry of the lineage `lineage_id` naming the common folder `folder` by its path.
+    pub(super) fn unmade_at(
+        &self,
+        folder: &Path,
+        lineage_id: RepoMountId,
+    ) -> Option<Arc<UnmadeCarry>> {
         lock(&self.pending)
             .unmade
             .iter()
-            .find(|unmade| unmade.holds_folder(folder))
+            .find(|unmade| unmade.lineage_id == lineage_id && unmade.holds_folder(folder))
             .cloned()
     }
 
@@ -649,6 +679,7 @@ impl CaptureCarryWrite<'_> {
             }
             let chain = Arc::new(UnmadeCarry {
                 repo_mount_id: self.repo_mount_id,
+                lineage_id: unmade.lineage_id,
                 moved_from: Some(
                     moved_from
                         .iter()
@@ -685,6 +716,7 @@ impl CaptureCarryWrite<'_> {
             }
         }
         let chain = CaptureCarry {
+            lineage_id: self.carry.lineage_id,
             old_names: chain_names,
             new_name: self.carry.new_name.clone(),
             moved_to: self.carry.moved_to.clone(),

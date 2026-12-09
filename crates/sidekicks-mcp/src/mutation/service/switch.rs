@@ -415,9 +415,9 @@ mod tests {
         fixture.run(&format!(
             "UPDATE repo_mounts SET state = '{detached}' WHERE id = '{project}';
              INSERT INTO repo_mounts (id, machine_id, local_path, canonical_root, project_id,
-               attached_at, updated_at)
+               lineage_id, attached_at, updated_at)
              VALUES ('{moved}', 'machine', '/repos/moved', '/repos/moved', '{project}',
-               '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}')"
+               '{project}', '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}')"
         ));
         let server = fixture
             .service

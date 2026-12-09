@@ -14,15 +14,13 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 
+use super::prune::TurnSnapshotPruneOutcome;
 use super::test_support::{
     answer, answer_in_git_folder, answer_with_captures, as_the_test, checkout_of, files_with_bytes,
     made_capture_folder, minted_run_id, minted_workflow_run_id, point_of, repository_with_a_commit,
     service_reading, turn_of, utf8, write_in,
 };
-use super::{
-    CheckoutTreeOutcome, TurnSnapshotCaptureInput, TurnSnapshotCaptureOutcome,
-    TurnSnapshotPruneOutcome,
-};
+use super::{CheckoutTreeOutcome, TurnSnapshotCaptureInput, TurnSnapshotCaptureOutcome};
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::process::{GitCall, GitRunner, in_folder, read_git_common_folder, test_git_runner};
 use crate::git::turn_snapshot::capture::{CheckoutCaptureInput, GitFloorReports};
@@ -35,6 +33,7 @@ use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::git::turn_snapshot::retention::RunContextKey;
 use crate::git::worktree::schema::schema_parts;
 use crate::git::worktree::test_rows::{RunContextRow, insert_worktree_rows};
+use crate::test_rows::workspace_mount_id;
 
 const ENDED_AT: &str = "2026-10-19T10:00:00.000Z";
 
@@ -60,9 +59,9 @@ async fn a_turn_is_captured_once_into_its_owners_folder_and_the_repository_stays
     let run_id = minted_run_id();
     let turn = |turn_ordinal| turn_of(&repository, &owner, run_id, turn_ordinal);
 
-    let first = service.capture_turn_snapshot(None, &turn(0)).await;
-    let second = service.capture_turn_snapshot(None, &turn(1)).await;
-    let again = service.capture_turn_snapshot(None, &turn(0)).await;
+    let first = service.capture_turn(None, &turn(0)).await;
+    let second = service.capture_turn(None, &turn(1)).await;
+    let again = service.capture_turn(None, &turn(0)).await;
 
     assert_eq!(files_with_bytes(&git_folder), before);
     let TurnSnapshotCaptureOutcome::Captured {
@@ -267,10 +266,16 @@ async fn a_run_prune_deletes_every_ref_under_its_prefix_in_the_capture_folder_an
     write_in(&git, &repository, &["update-ref", &plain_ref, &commit]).await;
     let capture_folder = if is_capture_folder_made {
         let packing = CapturePacking::new(git.clone(), Arc::default());
-        let capture_folder =
-            CaptureFolder::open_or_create(&git, None, &packing, &owner, &git_common_dir)
-                .await
-                .expect("the capture folder is made");
+        let capture_folder = CaptureFolder::open_or_create(
+            &git,
+            None,
+            &packing,
+            &owner,
+            &git_common_dir,
+            workspace_mount_id(),
+        )
+        .await
+        .expect("the capture folder is made");
         let folder = capture_folder.folder();
         let snapshot = commit_in_git_folder(&git, folder).await;
         for arguments in [
@@ -387,7 +392,7 @@ async fn a_capture_waits_for_the_gate_holding_its_checkout() {
     let gate_hold = gate_lock.acquire(checkout_key.clone()).await;
     let held_handles = gate_lock.queue_handle_count(checkout_key.clone());
 
-    let capture = service.capture_turn_snapshot(None, &input);
+    let capture = service.capture_turn(None, &input);
     tokio::pin!(capture);
     tokio::select! {
         biased;

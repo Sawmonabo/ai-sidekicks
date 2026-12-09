@@ -5,17 +5,20 @@ use std::error::Error;
 use std::io;
 use std::path::PathBuf;
 
+use serde::Deserialize;
 use sidekicks_contracts::place::Place;
-use strum::IntoStaticStr;
+use strum::{IntoStaticStr, VariantArray};
 
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 
 use crate::git::process::version::{GitFeature, GitVersion};
 use crate::git::turn_snapshot::retention::RunContextKey;
 
-/// The steps of a capture, named on a failed one. `detectSparseRoot`
-/// and `checkSparseRules` (the matcher failed) fail closed, never as a checkout that is not sparse.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
+/// The steps of a capture, named on a failed one by the word a stored record keeps.
+/// `detectSparseRoot` and `checkSparseRules` (the matcher failed) fail closed, never as a checkout
+/// that is not sparse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, VariantArray, IntoStaticStr)]
+#[serde(rename_all = "camelCase")]
 #[strum(serialize_all = "camelCase")]
 pub enum CaptureStep {
     /// The daemon's git lacks a feature this capture needs, or its version could not be read;

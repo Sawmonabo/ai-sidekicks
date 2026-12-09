@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
@@ -53,6 +54,8 @@ pub(crate) struct RunContextRow {
     pub(crate) git_common_dir: PathBuf,
     /// When the run ended; `None` while it has not, which keeps its refs.
     pub(crate) released_at: Option<WireInstant>,
+    /// The lineage of the run's workspace's mount, which its capture folder is named for.
+    pub(crate) lineage_id: RepoMountId,
 }
 
 /// One `<object id> <ref name>` line of a snapshot ref listing.

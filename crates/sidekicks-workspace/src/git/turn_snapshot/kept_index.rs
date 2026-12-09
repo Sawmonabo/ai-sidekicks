@@ -12,9 +12,7 @@ use sidekicks_platforms::create_private_folder;
 use sidekicks_std::missing_entry::MissingEntry as _;
 
 use crate::git::process::GitCall;
-use crate::git::turn_snapshot::capture_folder::{
-    INDEXES_SEGMENT, is_real_path_name, real_path_name,
-};
+use crate::git::turn_snapshot::capture_folder::{INDEXES_SEGMENT, is_sha256_name, real_path_name};
 use crate::git::turn_snapshot::capture_steps::{
     CaptureStepError, INDEX_LOCK_SUFFIX, SnapshotCheckout, index_lock_path, joined,
 };
@@ -55,15 +53,18 @@ pub(crate) async fn open_kept_index(
     let name = real_path_name(checkout.root)
         .await
         .map_err(CaptureStepError::CheckoutUnresolved)?;
+    let work = checkout.capture_folder.work();
     let indexes = checkout.capture_folder.indexes_folder();
     let path = indexes.join(&name);
     let seeded_head = indexes.join(format!("{name}.{SEEDED_HEAD_EXTENSION}"));
     // A git cut at its time bound, or a daemon crash, leaves this lock, which would fail every
     // later stage into the index; under the checkout's lock no live git holds it.
-    tokio::fs::remove_file(index_lock_path(&path))
-        .await
-        .none_if_missing()
-        .map_err(CaptureStepError::KeptIndex)?;
+    let lock_path = index_lock_path(&path);
+    joined(
+        work.run_blocking(move || std::fs::remove_file(lock_path).none_if_missing())
+            .await,
+    )
+    .map_err(CaptureStepError::KeptIndex)?;
     let head = checkout.resolve_base_commit().await?;
     // An unborn HEAD is recorded as an empty file, which no id reads as.
     let head_record = head.as_ref().map_or("", GitObjectId::as_str);
@@ -79,13 +80,18 @@ pub(crate) async fn open_kept_index(
     }
 
     let folder = indexes.clone();
-    joined(tokio::task::spawn_blocking(move || create_private_folder(&folder)).await)
-        .map_err(CaptureStepError::IndexFolder)?;
+    joined(
+        work.run_blocking(move || create_private_folder(&folder))
+            .await,
+    )
+    .map_err(CaptureStepError::IndexFolder)?;
     // Gone before the seed starts, so a seed cut short is never taken for one at this HEAD.
-    tokio::fs::remove_file(&seeded_head)
-        .await
-        .none_if_missing()
-        .map_err(CaptureStepError::KeptIndex)?;
+    let removed_head = seeded_head.clone();
+    joined(
+        work.run_blocking(move || std::fs::remove_file(removed_head).none_if_missing())
+            .await,
+    )
+    .map_err(CaptureStepError::KeptIndex)?;
     if head.is_some() {
         checkout.seed_scratch_index_from_live_index(&path).await?;
         // The copy's stat data is the live index's; a refresh brings it to the checkout as it is
@@ -100,9 +106,12 @@ pub(crate) async fn open_kept_index(
         // A fresh `git init` has no live index, and the person's is never written.
         checkout.seed_index_from_base(&path, None).await?;
     }
-    tokio::fs::write(&seeded_head, head_record)
-        .await
-        .map_err(CaptureStepError::KeptIndex)?;
+    let head_record = head_record.to_owned();
+    joined(
+        work.run_blocking(move || std::fs::write(seeded_head, head_record))
+            .await,
+    )
+    .map_err(CaptureStepError::KeptIndex)?;
     Ok(KeptIndex { path, head })
 }
 
@@ -127,7 +136,7 @@ pub(crate) fn remove_kept_indexes(folder: &Path) -> io::Result<()> {
             .strip_suffix(INDEX_LOCK_SUFFIX)
             .or_else(|| name.strip_suffix(&format!(".{SEEDED_HEAD_EXTENSION}")))
             .unwrap_or(name);
-        if is_real_path_name(index_name) {
+        if is_sha256_name(index_name) {
             std::fs::remove_file(entry.path()).none_if_missing()?;
         }
     }

@@ -1,9 +1,10 @@
 //! The checkpoint rows' writes, each a statement built from plain values for the caller's own
 //! write, and the reads an undo, its dry run, the command windows and the edits take: a session's
 //! newest checkpoint, the paths one checkpoint holds and whether it holds one, per path the version
-//! an undo puts back, the commands no capture covered and the edits whose copy failed, the windows
-//! a stop left open, and a saved undo outcome by its key. The reads that leave out a checkpoint a
-//! later undo cut away are in [`kept`]; the shadow rows of files over 10 MiB are in [`shadows`].
+//! an undo puts back and the edits whose copy failed, the windows a stop left open, and a saved
+//! undo outcome by its key. The reads that leave out a checkpoint a later undo cut away are in
+//! [`kept`]; the shadow rows of files over 10 MiB are in [`shadows`]; the commands and turn ends no
+//! capture covered, written and read together, are in [`uncovered`].
 //!
 //! A point is the checkpoint an undo goes back to, and the checkpoints after it are those its
 //! rollback cuts: the point's run from its run position on, whenever their prompts were sent, and
@@ -22,6 +23,7 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
@@ -44,10 +46,11 @@ use crate::checkpoints::schema::{
 use crate::checkpoints::store::shadows::ShadowId;
 
 /// A command window's common folder, which its captures are found by; a move of the repository
-/// rewrites it.
+/// rewrites it. A window's captures are of the lineage of the mount its checkout was on.
 pub const CHECKPOINT_COMMON_FOLDER: CommonFolderColumn = CommonFolderColumn {
     table: "checkpoint_commands",
     column: "git_common_dir",
+    in_lineage: "repo_mount_id IN (SELECT id FROM repo_mounts WHERE lineage_id = @lineage_id)",
 };
 
 // A prompt already kept keeps its first checkpoint: a steer that lands again writes nothing.
@@ -98,9 +101,9 @@ static OPEN_WINDOW_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO checkpoint_commands
   (window_id, checkpoint_id, tree_before, head_before, commit_before, git_common_dir,
-   ignored_folders, command, tool_call_id, started_at)
+   ignored_folders, repo_mount_id, command, tool_call_id, started_at)
   VALUES (@windowId, @checkpointId, @treeBefore, @headBefore, @commitBefore, @gitCommonDir,
-          @ignoredFolders, @command, @toolCallId, {DATABASE_NOW_SQL})"
+          @ignoredFolders, @repoMountId, @command, @toolCallId, {DATABASE_NOW_SQL})"
     )
 });
 
@@ -199,22 +202,7 @@ const COPY_HASHES_SQL: &str = "SELECT DISTINCT versions.copy_hash
   JOIN session_checkpoints AS checkpoints ON checkpoints.checkpoint_id = versions.checkpoint_id
  WHERE checkpoints.session_id = @sessionId AND versions.copy_hash IS NOT NULL";
 
-const UNCOVERED_COMMANDS_SQL: &str = concat!(
-    "SELECT commands.window_id, commands.command,
-       commands.tool_call_id, commands.started_at
-  FROM checkpoint_commands AS commands
-  JOIN session_checkpoints AS checkpoints ON checkpoints.checkpoint_id = commands.checkpoint_id
- WHERE ",
-    reached_checkpoints!(),
-    "
-   AND commands.covered = 0
- ORDER BY ",
-    reached_order!(),
-    ", commands.rowid"
-);
-
-// The edits whose copy failed, named by their tool call, in the order `UNCOVERED_COMMANDS_SQL`
-// keeps.
+// The edits whose copy failed, named by their tool call, in the order they ran.
 static FAILED_EDITS_SQL: LazyLock<String> = LazyLock::new(|| {
     let edit = <&'static str>::from(CheckpointVersionLeg::Edit);
     let not_kept = <&'static str>::from(CheckpointVersionKind::NotKept);
@@ -243,6 +231,7 @@ const RESTORE_SQL: &str = "SELECT outcome FROM session_restores
 
 pub mod kept;
 pub mod shadows;
+pub mod uncovered;
 
 /// The daemon-minted id of one command window, which its open and its close name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -344,6 +333,9 @@ pub struct CommandWindowOpening {
     /// The folders the project ignored at the before-capture, each an absolute path; kept only
     /// when the before-capture's tree is.
     pub ignored_folders: Vec<FilesystemPath>,
+    /// The mount the checkout was on, whose lineage names the capture folder; `None` when the
+    /// before-capture failed.
+    pub repo_mount_id: Option<RepoMountId>,
     /// The command's text.
     pub command: String,
     /// The provider's tool call that ran it, `None` when no tool call did.
@@ -363,20 +355,6 @@ pub struct CommandWindowClosing {
     pub commit_after: Option<GitObjectId>,
     /// Whether the before-capture was taken before the command ran.
     pub is_covered: bool,
-}
-
-/// A command no before-capture covered, which a dry run names so the person knows its changes
-/// may not all go back.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UncoveredCommand {
-    /// Its window.
-    pub window_id: CommandWindowId,
-    /// The command's text.
-    pub command: String,
-    /// The provider's tool call that ran it, `None` when no tool call did.
-    pub tool_call_id: Option<ToolCallId>,
-    /// When it started.
-    pub started_at: WireInstant,
 }
 
 /// An edit whose copy failed before its write, which a dry run names among the uncovered by its
@@ -516,12 +494,15 @@ pub fn insert_version_statement(
 
 /// The open of a command window, before its command runs, its ignored folders kept as a JSON array
 /// beside the before-capture's tree. Refused by SQLite when the window is already kept, its
-/// checkpoint has no row, or the before-capture's tree, commit and common git folder are not all
-/// present or all absent.
+/// checkpoint has no row, or the before-capture's tree, commit, common git folder and mount are not
+/// all present or all absent.
 pub fn open_command_window_statement(opening: &CommandWindowOpening) -> WriteStatement {
     let ignored_folders = opening.tree_before.is_some().then(|| {
         serde_json::to_string(&opening.ignored_folders).expect("a list of paths writes as JSON")
     });
+    let repo_mount_id = opening
+        .repo_mount_id
+        .map(|repo_mount_id| repo_mount_id.text());
     WriteStatement {
         sql: Cow::Borrowed(OPEN_WINDOW_SQL.as_str()),
         bindings: StatementBindings::Named(vec![
@@ -544,6 +525,7 @@ pub fn open_command_window_statement(opening: &CommandWindowOpening) -> WriteSta
                 opening.git_common_dir.as_ref().map(FilesystemPath::as_str),
             ),
             nullable_text_binding("@ignoredFolders", ignored_folders.as_deref()),
+            nullable_text_binding("@repoMountId", repo_mount_id.as_ref().map(UuidText::as_str)),
             text_binding("@command", &opening.command),
             nullable_text_binding(
                 "@toolCallId",
@@ -653,29 +635,6 @@ pub fn versions_after(
     connection
         .prepare_cached(VERSIONS_AFTER_SQL)?
         .query_map(bindings.params().as_slice(), stored_version_of)?
-        .collect()
-}
-
-/// Every command of `session_id` in the checkpoints an undo to `point` that also cuts the later
-/// lead runs `later_run_ids` cuts that closed without its before-capture, in the order they ran.
-/// Fails as SQLite does, or when a stored column does not read.
-pub fn uncovered_commands(
-    connection: &Connection,
-    session_id: SessionId,
-    point: &Checkpoint,
-    later_run_ids: &[RunId],
-) -> rusqlite::Result<Vec<UncoveredCommand>> {
-    let bindings = ReachedBindings::new(session_id, point, later_run_ids);
-    connection
-        .prepare_cached(UNCOVERED_COMMANDS_SQL)?
-        .query_map(bindings.params().as_slice(), |row| {
-            Ok(UncoveredCommand {
-                window_id: text_column(row, 0, |text| CommandWindowId::parse(&text))?,
-                command: row.get(1)?,
-                tool_call_id: optional_text_column(row, 2, ToolCallId::new)?,
-                started_at: text_column(row, 3, WireInstant::try_from)?,
-            })
-        })?
         .collect()
 }
 

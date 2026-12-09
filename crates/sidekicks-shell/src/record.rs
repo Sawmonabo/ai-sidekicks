@@ -361,40 +361,56 @@ impl ShellRecord {
         screen.map_or(0, |screen| lock_screen(&screen).scrollback().output_offset)
     }
 
-    // Takes out the open output subscriptions of `transport_id` that `is_ended` picks, stops
-    // counting the connection as a watcher once none of its own is left, and leaves open the paste
-    // each of those panes had open, for its next subscription, before the hold's release closes
-    // every paste not left open; answers the subscriptions it took out.
+    // Takes out the open output subscriptions of `transport_id` that `is_ended` picks and leaves
+    // open the paste each of those panes had open, for its next subscription, before the hold's
+    // release closes every paste not left open. Both run under the lease's lock, so a paste part
+    // checked while its pane's subscription was open is handed over before the leave, and none
+    // opens or continues a paste past it; a shell where it picks none is left without taking that
+    // lock, since no write there rides a subscription it would end. Stops counting the connection
+    // as a watcher once none of its own is left; answers the subscriptions it took out.
     fn end_streams(
         &self,
         transport_id: TransportId,
         is_ended: impl Fn(SubscriptionId) -> bool,
     ) -> Vec<SubscriptionId> {
-        let (ended, is_last_of_connection) = {
-            let mut state = self.lock_state();
-            let ended: Vec<SubscriptionId> = state
-                .streams
-                .iter()
-                .filter(|&(subscription_id, bound)| {
-                    *bound == transport_id && is_ended(*subscription_id)
-                })
-                .map(|(subscription_id, _)| *subscription_id)
-                .collect();
-            for subscription_id in &ended {
-                state.streams.remove(subscription_id);
-            }
-            let is_last_of_connection = !state.streams.values().any(|other| *other == transport_id);
-            (ended, is_last_of_connection)
+        let is_picked = |subscription_id: SubscriptionId, bound: TransportId| {
+            bound == transport_id && is_ended(subscription_id)
         };
+        if !self
+            .lock_state()
+            .streams
+            .iter()
+            .any(|(subscription_id, bound)| is_picked(*subscription_id, *bound))
+        {
+            return Vec::new();
+        }
+        let (ended, is_last_of_connection) = self.lease.run_between_writes(|| {
+            let (ended, is_last_of_connection) = {
+                let mut state = self.lock_state();
+                let ended: Vec<SubscriptionId> = state
+                    .streams
+                    .iter()
+                    .filter(|&(subscription_id, bound)| is_picked(*subscription_id, *bound))
+                    .map(|(subscription_id, _)| *subscription_id)
+                    .collect();
+                for subscription_id in &ended {
+                    state.streams.remove(subscription_id);
+                }
+                let is_last_of_connection =
+                    !state.streams.values().any(|other| *other == transport_id);
+                (ended, is_last_of_connection)
+            };
+            for subscription_id in &ended {
+                self.input.leave_paste_of(*subscription_id);
+            }
+            (ended, is_last_of_connection)
+        });
         if ended.is_empty() {
             return ended;
         }
         if is_last_of_connection {
             let change = self.lock_flow_control().remove_watcher(transport_id);
             self.apply_read_change(change);
-        }
-        for subscription_id in &ended {
-            self.input.leave_paste_of(*subscription_id);
         }
         ended
     }

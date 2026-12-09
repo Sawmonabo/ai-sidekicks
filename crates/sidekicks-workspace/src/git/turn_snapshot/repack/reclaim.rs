@@ -14,6 +14,7 @@ use std::time::SystemTime;
 
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_platforms::create_private_folder;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::missing_entry::MissingEntry as _;
@@ -63,27 +64,29 @@ pub(super) struct ReclaimKept<'a> {
 
 impl CapturePacking {
     /// Marks the capture folder of the owner whose folder is `owner_folder`, for the repository
-    /// whose common git folder is `common_folder`, as holding the objects of run `run_key`, whose
-    /// refs are about to be deleted there, so the next sweep pass reclaims them; an owner with no
-    /// capture folder there has nothing to mark. Fails as the file system does.
+    /// whose common git folder is `common_folder`, of the run's mount lineage `lineage_id`, as
+    /// holding the objects of run `run_key`, whose refs are about to be deleted there, so the next
+    /// sweep pass reclaims them; an owner with no capture folder there has nothing to mark. Fails
+    /// as the file system does.
     pub async fn mark_reclaim_due(
         &self,
         owner_folder: &Path,
         common_folder: &Path,
+        lineage_id: RepoMountId,
         run_key: RunContextKey,
     ) -> io::Result<()> {
-        let Some(capture_folder) =
-            CaptureFolder::open_existing(self, owner_folder, common_folder).await?
-        else {
+        let opening = CaptureFolder::open_existing(self, owner_folder, common_folder, lineage_id);
+        let Some(capture_folder) = opening.await? else {
             return Ok(());
         };
         let reclaims = capture_folder.folder().join(RECLAIMS_SEGMENT);
         joined(
-            tokio::task::spawn_blocking(move || {
-                create_private_folder(&reclaims)?;
-                fs::write(reclaims.join(run_key.to_string()), b"")
-            })
-            .await,
+            self.folder_work
+                .run_blocking(move || {
+                    create_private_folder(&reclaims)?;
+                    fs::write(reclaims.join(run_key.to_string()), b"")
+                })
+                .await,
         )
     }
 
@@ -189,8 +192,12 @@ impl CapturePacking {
             let call = GitCall::read(arguments).with_input(object_lines(&kept));
             let output = self.git.run_within(place, call, remaining(started)).await?;
             let new_pack = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            joined(run_blocking(move || remove_old_packs(&pack_folder, older, &new_pack)).await)
-                .map_err(PackingError::Folder)?;
+            joined(
+                self.folder_work
+                    .run_blocking(move || remove_old_packs(&pack_folder, older, &new_pack))
+                    .await,
+            )
+            .map_err(PackingError::Folder)?;
             self.prune_packed(place, folder).await?;
         }
         let arguments = in_git_folder(
@@ -214,8 +221,12 @@ impl CapturePacking {
             .all(|object| kept.contains(object));
         if is_reclaimed {
             let marks = due_marks.to_vec();
-            joined(run_blocking(move || remove_marks(&marks)).await)
-                .map_err(PackingError::Folder)?;
+            joined(
+                self.folder_work
+                    .run_blocking(move || remove_marks(&marks))
+                    .await,
+            )
+            .map_err(PackingError::Folder)?;
         }
         Ok(())
     }

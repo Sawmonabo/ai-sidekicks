@@ -30,7 +30,7 @@ const PROJECT_ENVIRONMENT_ROWS_SQL: &str = "SELECT project.environment_rows
    WHERE mount.id = ?";
 
 // The session's shape, the root of its newest workspace of its own whose state carries a live root,
-// the session's place, and that workspace's mount while it is attached.
+// the session's place, and that workspace's mount and its lineage while it is attached.
 static WORKING_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
     let probe_bearing_states = sql_list_of(
         WorkspaceState::VARIANTS
@@ -42,7 +42,7 @@ static WORKING_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
     let attached = <&'static str>::from(RepoMountState::Attached);
     format!(
         "SELECT sessions.shape, workspace.fs_root, sessions.place,
-         mount.id, mount.canonical_root, mount.origin
+         mount.id, mount.canonical_root, mount.origin, mount.lineage_id
     FROM sessions
     LEFT JOIN workspaces AS workspace
       ON workspace.id = (SELECT id FROM workspaces
@@ -82,6 +82,8 @@ pub struct WorkingFolderRepository {
     pub repository_root: PathBuf,
     /// Whether the mount is a project's folder, whose repository is fetched; a chat's is not.
     pub is_project: bool,
+    /// The mount's lineage, which the folder's capture folder is named for.
+    pub lineage_id: RepoMountId,
 }
 
 /// Why a session's working folder could not be read.
@@ -115,6 +117,7 @@ pub fn read_working_folder(
                         repository_root: PathBuf::from(row.get::<_, String>(4)?),
                         is_project: text_column(row, 5, closed_word::<MountOrigin>)?
                             == MountOrigin::Attached,
+                        lineage_id: text_column(row, 6, |text| RepoMountId::new(&text))?,
                     }),
                     None => None,
                 },

@@ -13,6 +13,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use sidekicks_contracts::app_identity::APP_DISPLAY_NAME;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::git::process::version::{GitFeature, GitVersion};
@@ -102,6 +103,8 @@ pub struct CheckoutCaptureInput {
     /// The top level of the working tree holding `execution_root`, as its caller records it; a
     /// value the live tree disagrees with fails the capture.
     pub checkout_root: PathBuf,
+    /// The lineage of the mount the checkout is on, which the capture folder is named for.
+    pub lineage_id: RepoMountId,
     /// When the capture is taken: both of its commit's dates, so its id never depends on the
     /// host's time zone or on when the capture ran.
     pub captured_at: Timestamp,

@@ -39,6 +39,7 @@ use sidekicks_store::machine::local::read_or_mint_local_machine;
 use sidekicks_workspace::git::process::environment::find_git_executable;
 use sidekicks_workspace::git::process::{GitLimits, GitRunner};
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 
 use crate::bootstrap::{SecureDefaults, SecureDefaultsConfig};
 use crate::daemon::artifact_methods::{ArtifactMethodsDeps, register_artifact_methods};
@@ -593,8 +594,16 @@ impl DaemonProcess {
                 "the command windows the last stop left open could not be settled"
             ),
         }
-        // Before the recovery pass too, so a turn its resumes end is captured.
-        self.turn_capturing = Some(session.turn_capture.start(&followers));
+        // Before the recovery pass too, so a turn its resumes end is captured; its own pass over
+        // the turn ends the last run left lists them once the recovery pass has marked each
+        // damaged session, beside the rest of the start.
+        let recovery_ran = Arc::new(Notify::new());
+        let recovered = Arc::clone(&recovery_ran);
+        self.turn_capturing = Some(
+            session
+                .turn_capture
+                .start(&followers, async move { recovered.notified().await }),
+        );
         // Settles what the last stop left before any other follow of the log or any folder watch
         // starts.
         self.recovery
@@ -602,6 +611,11 @@ impl DaemonProcess {
             .expect("the recovery pass is built with the start's inputs")
             .run(&self.work_stop)
             .await;
+        // A recovery pass the stop ended may have left a damaged session unmarked, so the
+        // capture's pass is left for the stop to cut, and the next start lists those turn ends.
+        if !self.work_stop.is_cancelled() {
+            recovery_ran.notify_one();
+        }
         // Right after the recovery pass, so the sweep reads what the last stop left before the
         // session services' follows begin.
         self.attention = Some(attention.start(self.work_stop.clone()).await?);
@@ -647,6 +661,7 @@ impl DaemonProcess {
                 bun: (!is_isolated).then_some(bun),
                 version,
                 checkpoint_sweep: Arc::clone(&session.checkpoint_sweep),
+                turn_capture: Arc::clone(&session.turn_capture),
             },
         )
         .await?;

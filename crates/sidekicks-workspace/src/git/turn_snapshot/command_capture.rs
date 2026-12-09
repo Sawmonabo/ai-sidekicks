@@ -59,7 +59,8 @@ pub struct CommandCapture {
     pub objects: CapturedCommit,
     /// The checkout's top level, its links resolved.
     pub checkout_real_path: PathBuf,
-    /// The repository's common git folder, which its capture folder is named for, as git names it.
+    /// The repository's common git folder, which its capture folder is named for with the mount
+    /// lineage, as git names it.
     pub common_folder: PathBuf,
 }
 
@@ -198,6 +199,7 @@ impl CommandCaptureService {
             &self.packing,
             &self.floor_reports,
             input.roots(),
+            input.lineage_id,
         )
         .await;
         let held = match started {

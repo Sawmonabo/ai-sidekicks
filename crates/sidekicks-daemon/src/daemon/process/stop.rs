@@ -25,16 +25,16 @@ use sidekicks_workspace::git::worktree::setup::WorktreeSetupError;
 use tokio::sync::oneshot;
 use tokio::task::{JoinError, JoinHandle};
 
-use crate::daemon::process::database::{
-    DatabaseFileCloseFailure, DatabaseFileOpenError, close_database_file,
-};
+use crate::daemon::process::database::{DatabaseFileCloseFailure, DatabaseFileOpenError};
 use crate::daemon::process::providers::{ProvidersRegistrationStopFailure, shut_down_drivers};
 use crate::daemon::process::start::error::DaemonStartError;
+use crate::daemon::process::stop::data_folder::{close_data_folder, close_data_folder_contents};
 use crate::daemon::process::stop::mcp::{stop_mcp_settle, stop_mcp_sign_ins};
 use crate::daemon::process::{DAEMON_STOP_DRAIN_BOUND, DaemonProcess};
 use crate::daemon::stop_drain::describe_drain;
 use crate::data_acts::erase::EraseStep;
 
+pub(super) mod data_folder;
 mod mcp;
 
 /// Why the daemon stops, which sets what its drivers are told. `daemon.stop` asks for `Stop`, a
@@ -553,21 +553,34 @@ pub(crate) async fn stop_work(
             failures.push(DaemonStopFailure::Drain(error));
         }
     }
-    // After the drivers, so no turn ends past here; a capture still under way at the bound is cut
-    // at the process's end, and may leave its scratch index behind.
-    if let Some(turn_capturing) = process.turn_capturing.take() {
+    // After the drivers, so no provider ends a turn past here; a capture still running at the bound
+    // is cut at the data folder's close, and may leave its scratch index behind.
+    if let Some(turn_capturing) = &process.turn_capturing {
         process
             .stop_record
             .write_step(DaemonStopStep::TurnCaptures)
             .await;
-        if let Err(failure) = wait_within(remaining(), "turn captures", turn_capturing.stop()).await
+        if let Err(failure) = wait_within(
+            remaining(),
+            "turn captures",
+            turn_capturing.stop_capturing(),
+        )
+        .await
         {
             failures.push(failure);
         }
     }
-    // After the drivers too, so no command ends past here; each close under way is written.
-    if let Some(session) = &process.session {
-        session.command_windows.stop().await;
+    // After the drivers too, so no command ends past here; a close still running at the bound is
+    // cut, its window's row left open for the next start to settle uncovered.
+    if let Some(session) = &process.session
+        && let Err(failure) = wait_within(
+            remaining(),
+            "command windows",
+            session.command_windows.stop(),
+        )
+        .await
+    {
+        failures.push(failure);
     }
     if let Some(git) = &process.git {
         process
@@ -599,89 +612,6 @@ pub(crate) async fn stop_work(
     // After the drain, so every child it ended is still retired.
     drop(process.orphan_guard.take());
     process.has_stop_failed |= !failures.is_empty();
-    failures
-}
-
-/// Closes everything that holds a file in the data folder, as `close_data_folder_contents` does,
-/// then lets the data folder's lock go last. Answers each step's failure, every step having run.
-pub(crate) async fn close_data_folder(process: &mut DaemonProcess) -> Vec<DaemonStopFailure> {
-    let failures = close_data_folder_contents(process).await;
-    drop(process.data_folder_lock.take());
-    failures
-}
-
-/// Closes everything that holds a file in the data folder but its lock, within what is left of the
-/// latest stop's drain bound, recorded as one step of a begun stop. Answers each step's failure,
-/// every step having run.
-pub(super) async fn close_data_folder_contents(
-    process: &mut DaemonProcess,
-) -> Vec<DaemonStopFailure> {
-    let mut failures = Vec::new();
-    let remaining = || {
-        DAEMON_STOP_DRAIN_BOUND.saturating_sub(
-            process
-                .stop_started
-                .map_or(Duration::ZERO, |started| started.elapsed()),
-        )
-    };
-    process
-        .stop_record
-        .write_step(DaemonStopStep::DataFolderClose)
-        .await;
-    // A close the work's stop cut is waited out before the database file closes, since its deletes
-    // write through the file's writer, and before the lock goes, since the index's files sit in the
-    // data folder.
-    if let Some(search_index) = process.search_index.take() {
-        match wait_within(remaining(), "session search index", search_index.close()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => failures.push(DaemonStopFailure::SearchIndex(error)),
-            Err(failure) => failures.push(failure),
-        }
-    }
-    // The session services, with the restart's settle, and the repository services go; the MCP
-    // first-observation drain is waited for, ended where it stands past the bound; the database
-    // file closes; the crash monitor ends, its exit waited for and its socket removed.
-    let mut session = process.session.take();
-    let mcp_first_observations = session.as_mut().and_then(|session| {
-        // Ended here, since the tracker outlives the session services: the provider port holds it.
-        session.mcp_status.end_first_observations();
-        session.mcp_first_observations.take()
-    });
-    // Their pools and writer handles go before the file closes.
-    drop(session);
-    drop(process.restart_settle.take());
-    drop(process.repo.take());
-    // Before the file closes, since the drain writes through its writer.
-    if let Some(mut drain) = mcp_first_observations {
-        let ended = match tokio::time::timeout(remaining(), &mut drain).await {
-            Ok(ended) => ended,
-            Err(_elapsed) => {
-                drain.abort();
-                drain.await
-            }
-        };
-        if let Err(error) = ended {
-            failures.push(
-                TaskStopFailure {
-                    task: "MCP first-observation drain",
-                    error,
-                }
-                .into(),
-            );
-        }
-    }
-    if let Some(database) = process.database.take() {
-        failures.extend(
-            close_database_file(database, remaining(), process.has_stop_failed)
-                .await
-                .into_iter()
-                .map(DaemonStopFailure::from),
-        );
-    }
-    // Before the lock goes, so a start that takes the lock next meets no monitor of this one.
-    if let Some(crash_monitor) = process.crash_monitor.take() {
-        failures.extend(crash_monitor.end().await);
-    }
     failures
 }
 

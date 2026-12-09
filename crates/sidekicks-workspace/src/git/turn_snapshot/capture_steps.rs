@@ -17,7 +17,6 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -208,8 +207,10 @@ impl SnapshotCheckout<'_> {
 
     /// Copies the live index to `scratch_index` while holding git's `<index>.lock`, made
     /// exclusively and removed after, so no torn index is read and the live index is never
-    /// replaced; a lock this step did not make is never removed. Contention gets a short fixed
-    /// retry, then fails with `IndexLockTaken`; fails as git, the lock, the copy or the release do.
+    /// replaced; a lock this step did not make is never removed. Each try takes, copies and
+    /// releases in one blocking call, which runs to its end once begun, so a capture cut short
+    /// never leaves the lock in the person's repository. Contention gets a short fixed retry, then
+    /// fails with `IndexLockTaken`; fails as git, the lock, the copy or the release do.
     pub(crate) async fn seed_scratch_index_from_live_index(
         &self,
         scratch_index: &Path,
@@ -232,21 +233,29 @@ impl SnapshotCheckout<'_> {
             .root
             .join(path_from_program_output(reported).map_err(GitError::PathText)?);
         let lock_path = index_lock_path(&live_index);
-
-        let lock = take_index_lock(&lock_path).await?;
-        let copied = tokio::fs::copy(&live_index, scratch_index).await;
-        // Released, never committed, whatever the copy did, so a failed copy cannot strand the lock
-        // and block every git command in the person's repository.
-        drop(lock);
-        let released = tokio::fs::remove_file(&lock_path).await.none_if_missing();
-        match (copied, released) {
-            (Ok(_), Ok(_)) => Ok(()),
-            (Ok(_), Err(release)) => Err(CaptureStepError::IndexLockRelease(release)),
-            (Err(copy), released) => Err(CaptureStepError::IndexCopy(CleanupFailures::new(
-                copy,
-                released.err().into_iter().collect(),
-                INDEX_COPY_OPERATION,
-            ))),
+        let mut attempt = 1;
+        loop {
+            let (lock, live, scratch) = (
+                lock_path.clone(),
+                live_index.clone(),
+                scratch_index.to_path_buf(),
+            );
+            let copied = self
+                .capture_folder
+                .work()
+                .run_blocking(move || copy_under_index_lock(&lock, &live, &scratch))
+                .await
+                .unwrap_or_else(|unfinished| {
+                    Err(CaptureStepError::IndexLock(io::Error::other(unfinished)))
+                });
+            // Only an existing lock is contention; retrying any other failure would only delay
+            // the turn's end.
+            let is_contended = matches!(copied, Err(CaptureStepError::IndexLockTaken(_)));
+            if !is_contended || attempt == SPARSE_SEED_INDEX_LOCK_ATTEMPTS {
+                return copied;
+            }
+            attempt += 1;
+            tokio::time::sleep(SPARSE_SEED_INDEX_LOCK_RETRY_DELAY).await;
         }
     }
 
@@ -738,25 +747,34 @@ pub(crate) fn index_lock_path(index: &Path) -> PathBuf {
     PathBuf::from(lock_path)
 }
 
-// Makes git's index lock, waiting a moment between attempts while another git holds it.
-async fn take_index_lock(lock_path: &Path) -> Result<File, CaptureStepError> {
-    let mut attempt = 1;
-    loop {
-        let path = lock_path.to_owned();
-        let made = tokio::task::spawn_blocking(move || create_new_file(&path, 0o666)).await;
-        match joined(made) {
-            Ok(lock) => return Ok(lock),
-            // Only an existing lock is contention; retrying any other failure would only delay the
-            // turn's end.
-            Err(taken) if taken.kind() == io::ErrorKind::AlreadyExists => {
-                if attempt == SPARSE_SEED_INDEX_LOCK_ATTEMPTS {
-                    return Err(CaptureStepError::IndexLockTaken(taken));
-                }
-                attempt += 1;
-                tokio::time::sleep(SPARSE_SEED_INDEX_LOCK_RETRY_DELAY).await;
-            }
-            Err(failure) => return Err(CaptureStepError::IndexLock(failure)),
+// Copies the live index `live_index` to `scratch_index` while holding git's lock at `lock_path`,
+// made exclusively and removed after whatever the copy did; a lock another git holds fails with
+// `IndexLockTaken` and is left alone. Blocking.
+fn copy_under_index_lock(
+    lock_path: &Path,
+    live_index: &Path,
+    scratch_index: &Path,
+) -> Result<(), CaptureStepError> {
+    let lock = match create_new_file(lock_path, 0o666) {
+        Ok(lock) => lock,
+        Err(taken) if taken.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(CaptureStepError::IndexLockTaken(taken));
         }
+        Err(failure) => return Err(CaptureStepError::IndexLock(failure)),
+    };
+    let copied = std::fs::copy(live_index, scratch_index);
+    // Released, never committed, whatever the copy did, so a failed copy cannot strand the lock and
+    // block every git command in the person's repository.
+    drop(lock);
+    let released = std::fs::remove_file(lock_path).none_if_missing();
+    match (copied, released) {
+        (Ok(_), Ok(_)) => Ok(()),
+        (Ok(_), Err(release)) => Err(CaptureStepError::IndexLockRelease(release)),
+        (Err(copy), released) => Err(CaptureStepError::IndexCopy(CleanupFailures::new(
+            copy,
+            released.err().into_iter().collect(),
+            INDEX_COPY_OPERATION,
+        ))),
     }
 }
 

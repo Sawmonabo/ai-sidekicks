@@ -77,7 +77,7 @@ use sidekicks_workflow::runs::store::WORKFLOW_RUN_STORE_STATEMENT_CAPACITY;
 use sidekicks_workspace::clone::requests::CLONE_REQUESTS_STATEMENT_CAPACITY;
 use sidekicks_workspace::execution_root::EXECUTION_ROOT_SERVICE_STATEMENT_CAPACITY;
 use sidekicks_workspace::folder::usage::REPO_FOLDER_USAGE_STATEMENT_CAPACITY;
-use sidekicks_workspace::git::turn_snapshot::service::TURN_SNAPSHOT_PRUNE_STATEMENT_CAPACITY;
+use sidekicks_workspace::git::turn_snapshot::service::prune::TURN_SNAPSHOT_PRUNE_STATEMENT_CAPACITY;
 use sidekicks_workspace::git::worktree::creation::WORKTREE_CREATOR_STATEMENT_CAPACITY;
 use sidekicks_workspace::git::worktree::occupancy::MOUNT_OCCUPANCY_STATEMENT_CAPACITY;
 use sidekicks_workspace::git::worktree::removed_store::REMOVED_WORKTREE_STORE_STATEMENT_CAPACITY;

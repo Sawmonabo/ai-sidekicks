@@ -4,7 +4,7 @@ The checkpoint and recovery tables of the daemon's one SQLite schema. The [Local
 
 ## Checkpoints
 
-The checkpoint tables hold one checkpoint per turn-starting prompt, the versions each path took in it, the command windows its commands ran in, the shadows of files over 10 MiB with the windows that stand on them and the session's folders on other volumes, and each undo's saved outcome by its request's key. These rows are their own truth, written as the turn runs and never rebuilt from the log. A version names its copy by hash or its shadow by id; the bytes sit on disk, never in a row.
+The checkpoint tables hold one checkpoint per turn-starting prompt, the versions each path took in it, the command windows its commands ran in, the turn ends no capture took and each run's mark of the turn ends settled, the shadows of files over 10 MiB with the windows that stand on them and the session's folders on other volumes, and each undo's saved outcome by its request's key. These rows are their own truth, written as the turn runs and never rebuilt from the log. A version names its copy by hash or its shadow by id; the bytes sit on disk, never in a row.
 
 ```sql
 -- Owner: Plan-012
@@ -31,6 +31,13 @@ CREATE TABLE checkpoint_commands (
   -- The captures' commits, whose trailers name the paths each left out; NULL when it failed, and
   -- the after's until the window closes.
   commit_before  TEXT,
+  -- The repository's common git folder the before-capture went into, a JSON array of the folders
+  -- the project ignored then, and the mount the checkout was on, whose lineage names the capture
+  -- folder: all NULL exactly when the before-capture failed. A purge deletes a session's windows
+  -- before the managed mount it frees, so no window outlives its mount.
+  git_common_dir TEXT,
+  ignored_folders TEXT,
+  repo_mount_id  TEXT REFERENCES repo_mounts(id),
   tree_after     TEXT,                          -- NULL until it closes, or when that capture failed
   head_after     TEXT,
   commit_after   TEXT,
@@ -40,10 +47,59 @@ CREATE TABLE checkpoint_commands (
   tool_call_id   TEXT,                          -- the provider's tool call, NULL when none ran it
   started_at     TEXT NOT NULL,
   ended_at       TEXT,
-  CHECK((ended_at IS NULL) = (covered IS NULL))
+  CHECK((ended_at IS NULL) = (covered IS NULL)),
+  CHECK((tree_before IS NULL) = (commit_before IS NULL)
+        AND (commit_before IS NULL) = (git_common_dir IS NULL)
+        AND (git_common_dir IS NULL) = (ignored_folders IS NULL)
+        AND (ignored_folders IS NULL) = (repo_mount_id IS NULL))
 ) STRICT;
 
 CREATE INDEX idx_checkpoint_commands_checkpoint ON checkpoint_commands(checkpoint_id);
+-- The windows a stop left open, which the next start settles.
+CREATE INDEX idx_checkpoint_commands_open ON checkpoint_commands(checkpoint_id)
+  WHERE ended_at IS NULL;
+-- The windows on a mount, which a managed mount's deletion checks for and a carry rewrites.
+CREATE INDEX idx_checkpoint_commands_mount ON checkpoint_commands(repo_mount_id);
+
+-- One row per turn end whose checkout no capture took, under the checkpoint the turn's work is
+-- kept under: why, and the capture step that failed where one did. A failed read or step is
+-- recorded as the capture fails; a turn end the service ended before it captured, by a stop, a
+-- crash or a kill, is recorded `serviceStopped` by the next start's pass when it finds neither the
+-- turn's snapshot ref nor a row. One whose capture the pass cannot check, its capture folder or
+-- refs not reading or its checkout not reading for a cause that can pass, is recorded
+-- `captureUnchecked`, and each later start checks it again: the row goes once the ref is found,
+-- becomes `serviceStopped` once the folder reads without it, becomes `checkoutUnread` once the
+-- checkout fails to read for a lasting cause, and stays otherwise. Every other row is final. The
+-- dry run reads these with the uncovered commands, in the order they ran.
+CREATE TABLE checkpoint_uncaptured_turns (
+  run_id         TEXT NOT NULL,
+  turn_number    INTEGER NOT NULL CHECK(turn_number >= 1),
+  checkpoint_id  TEXT NOT NULL REFERENCES session_checkpoints(checkpoint_id),
+  cause          TEXT NOT NULL CHECK(cause IN ('checkoutUnread', 'stepFailed', 'serviceStopped',
+                   'captureUnchecked')),
+  failed_step    TEXT CHECK(failed_step IN ('gitFloor', 'verifyCheckoutRoot', 'openCaptureFolder',
+                   'prepareScratchIndex', 'openKeptIndex', 'resolveBase', 'detectSparseRoot',
+                   'seedIndex', 'listPaths', 'listIgnoredPaths', 'checkSparseRules',
+                   'readPathSizes', 'stagePaths', 'normalizeEmbeddedRepositories',
+                   'removeLargePaths', 'writeTree', 'commitTree', 'writeRef', 'diffTrees')),
+                                                -- exactly on a failed step
+  ended_at       TEXT NOT NULL,                 -- when the turn ended
+  PRIMARY KEY (run_id, turn_number),
+  CHECK((cause = 'stepFailed') = (failed_step IS NOT NULL))
+) STRICT;
+
+CREATE INDEX idx_checkpoint_uncaptured_turns_checkpoint
+  ON checkpoint_uncaptured_turns(checkpoint_id);
+
+-- One row per run: the sequence in its session's log every turn end of the run at or before which
+-- was captured, owed no capture or recorded above for good, so the start's pass reads only the
+-- run's turn ends past it; a `captureUnchecked` row keeps it below its turn end. Written at the end
+-- of the start's pass, at each hourly sweep and at a stop; one never written, or cut short, leaves
+-- more for the next start.
+CREATE TABLE checkpoint_turn_end_marks (
+  run_id           TEXT PRIMARY KEY,
+  settled_through  INTEGER NOT NULL CHECK(settled_through >= 0)
+) STRICT;
 
 -- One row per shadow of a file over 10 MiB, which is never hashed: its clone, or why none was
 -- kept, and the facts a later capture compares to tell whether the file changed. A path holds one

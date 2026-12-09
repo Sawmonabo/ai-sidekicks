@@ -64,8 +64,8 @@ use self::write::{
 use crate::event_emitter::WorkspaceEventEmitter;
 use crate::execution_root::{ExecutionRootError, ExecutionRootService};
 use crate::folder::canonical_path::canonical_folder_path;
+use crate::git::turn_snapshot::capture_folder::capture_folder_name;
 use crate::git::turn_snapshot::capture_folder::carry::{CaptureCarry, WrittenCarry};
-use crate::git::turn_snapshot::capture_folder::real_path_name;
 use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::git::worktree::event_emitter::{EmitWorktreeEventInput, WorktreeEventEmitter};
 use crate::git::worktree::rows::LIVE_WORKTREE_STATE_PREDICATE;
@@ -426,16 +426,17 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         // Pending from before the write, so a capture folder of any name the move carries waits
         // for the write and opens only once it is carried, whatever runs between the write and
         // the carry. Nothing between here and the write's end takes a checkout lock or opens a
-        // capture folder, so an opener waiting on it holds up nothing the write needs.
+        // capture folder, so an opener waiting on it holds up nothing the write needs. It is of the
+        // mount's lineage, which the mount the write makes keeps.
         let moved_from = if is_moved {
             vec![old_anchor.to_path_buf()]
         } else {
             Vec::new()
         };
-        let move_carry = CaptureCarry::new(&moved_from, &target.common_folder)
+        let move_carry = CaptureCarry::new(mount.lineage_id, &moved_from, &target.common_folder)
             .await
             .map_err(|unresolved| RepoMountReattachError::Folder(unresolved.into()))?;
-        let replaced_name = real_path_name(old_anchor)
+        let replaced_name = capture_folder_name(mount.lineage_id, old_anchor)
             .await
             .map_err(RepoMountReattachError::Folder)?;
         let carry_write = self.packing.carries().expect_write(

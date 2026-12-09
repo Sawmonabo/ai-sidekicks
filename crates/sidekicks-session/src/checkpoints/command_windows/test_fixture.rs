@@ -31,11 +31,12 @@ use tempfile::TempDir;
 use super::{COMMAND_WINDOWS_STATEMENT_CAPACITY, CommandWindows, CommandWindowsDeps};
 use crate::checkpoints::schema::schema_parts;
 use crate::checkpoints::store::kept::read_kept_checkpoint;
+use crate::checkpoints::store::uncovered::{UncoveredCommand, UncoveredWork, uncovered_work};
 use crate::checkpoints::store::{
-    Checkpoint, CheckpointVersion, UncoveredCommand, insert_checkpoint_statement,
-    uncovered_commands, versions_after,
+    Checkpoint, CheckpointVersion, insert_checkpoint_statement, versions_after,
 };
 use crate::run::engine::test_fixture;
+use crate::run::turn_capture::LastRunSettled;
 
 /// A session with a checkpoint, its run's checkout a repository, and the windows over them.
 pub(crate) struct Fixture {
@@ -253,8 +254,21 @@ impl Fixture {
         let Some(point) = self.point() else {
             return Vec::new();
         };
-        uncovered_commands(&self.database.reader(), self.session_id, &point, &[])
-            .expect("the uncovered commands read")
+        let last_run = LastRunSettled::without_capture();
+        uncovered_work(
+            &self.database.reader(),
+            last_run,
+            self.session_id,
+            &point,
+            &[],
+        )
+        .expect("the uncovered work reads")
+        .into_iter()
+        .filter_map(|work| match work {
+            UncoveredWork::Command(command) => Some(command),
+            UncoveredWork::TurnEnd(_) => None,
+        })
+        .collect()
     }
 
     /// Every shadow row of `relative`: its id, its clone, and whether it is current.

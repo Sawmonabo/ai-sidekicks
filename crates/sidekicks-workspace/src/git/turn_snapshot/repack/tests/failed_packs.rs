@@ -25,6 +25,7 @@ use crate::git::turn_snapshot::service::test_support::{
     write_in,
 };
 use crate::git::worktree::schema::schema_parts;
+use crate::test_rows::workspace_mount_id;
 
 // A time before a restarted daemon run began, younger than the hour past which a loose object is
 // stale whatever run wrote it.
@@ -77,14 +78,15 @@ async fn a_sweep_packs_again_a_capture_whose_own_pack_failed(#[case] is_restarte
     let database = TestDatabase::new(schema_parts());
     let (service, packing) = service_and_packing(&git, &database);
     let owner = root.path().join("owner");
-    let capture_folder = CaptureFolder::open_or_create(&git, None, &packing, &owner, &common)
-        .await
-        .expect("the capture folder is made");
+    let capture_folder =
+        CaptureFolder::open_or_create(&git, None, &packing, &owner, &common, workspace_mount_id())
+            .await
+            .expect("the capture folder is made");
     let folder = capture_folder.folder();
     let unwritable = make_unwritable(&folder.join("objects").join("pack"))
         .expect("the pack folder is made unwritable");
     let outcome = service
-        .capture_turn_snapshot(None, &turn_of(&repository, &owner, minted_run_id(), 0))
+        .capture_turn(None, &turn_of(&repository, &owner, minted_run_id(), 0))
         .await;
     drop(unwritable);
     let TurnSnapshotCaptureOutcome::Captured {
@@ -122,6 +124,7 @@ async fn a_sweep_packs_again_a_capture_whose_own_pack_failed(#[case] is_restarte
             None,
             &owner,
             &common,
+            workspace_mount_id(),
             None,
             &[],
             &[],
@@ -194,9 +197,10 @@ async fn a_sweep_or_a_pack_queued_behind_the_owners_hold_finds_its_folder_gone(
         Arc::new(GitFloorReports::default()),
     ));
     let owner = root.path().join("owner");
-    let capture_folder = CaptureFolder::open_or_create(&git, None, &packing, &owner, &common)
-        .await
-        .expect("the capture folder is made");
+    let capture_folder =
+        CaptureFolder::open_or_create(&git, None, &packing, &owner, &common, workspace_mount_id())
+            .await
+            .expect("the capture folder is made");
     let folder = capture_folder.folder().to_path_buf();
     // A pass has read the folder, so a capture's fold runs once its lock comes free.
     lock(&packing.swept_folders).insert(folder.clone());
@@ -214,6 +218,7 @@ async fn a_sweep_or_a_pack_queued_behind_the_owners_hold_finds_its_folder_gone(
                     None,
                     &owner,
                     &common,
+                    workspace_mount_id(),
                     None,
                     &[],
                     &[],
@@ -416,13 +421,14 @@ async fn capture_with_a_failed_pack(
         .expect("the repository's git folder is read");
     let (service, packing) = service_and_packing(git, database);
     let owner = root.join("owner");
-    let capture_folder = CaptureFolder::open_or_create(git, None, &packing, &owner, &common)
-        .await
-        .expect("the capture folder is made");
+    let capture_folder =
+        CaptureFolder::open_or_create(git, None, &packing, &owner, &common, workspace_mount_id())
+            .await
+            .expect("the capture folder is made");
     let unwritable = make_unwritable(&capture_folder.folder().join("objects").join("pack"))
         .expect("the pack folder is made unwritable");
     let outcome = service
-        .capture_turn_snapshot(None, &turn_of(repository, &owner, minted_run_id(), 0))
+        .capture_turn(None, &turn_of(repository, &owner, minted_run_id(), 0))
         .await;
     drop(unwritable);
     let TurnSnapshotCaptureOutcome::Captured {
@@ -452,6 +458,7 @@ async fn sweep(failed: &FailedCapture) -> Result<CaptureFolderSweep, PackingErro
             None,
             &failed.owner,
             &failed.common,
+            workspace_mount_id(),
             None,
             &[],
             &[],

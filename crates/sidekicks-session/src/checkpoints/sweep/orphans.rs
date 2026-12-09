@@ -257,7 +257,12 @@ impl CheckpointSweep {
         };
         let names = self.read_kept_names(session_id).await?;
         let candidates = listing.candidates;
-        let removed = run_blocking(move || remove_unnamed(session_id, candidates, &names)).await;
+        let removed = self
+            .deps
+            .packing
+            .folder_work()
+            .run_blocking(move || remove_unnamed(session_id, candidates, &names))
+            .await;
         drop(hold);
         let removal = removed.unwrap_or_else(|ended| {
             tracing::warn!(

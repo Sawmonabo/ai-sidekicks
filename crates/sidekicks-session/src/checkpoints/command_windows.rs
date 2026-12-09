@@ -16,6 +16,7 @@ use jiff::Timestamp;
 use rusqlite::Connection;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
@@ -39,7 +40,8 @@ use sidekicks_workspace::git::turn_snapshot::command_capture::{
 };
 use sidekicks_workspace::git::turn_snapshot::repack::{CapturePacking, CapturedCommit};
 use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
-use tokio::task::JoinError;
+use tokio::task::{JoinError, JoinHandle};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::checkpoints::command_windows::versions::checkout_path;
@@ -121,6 +123,8 @@ struct WindowRecorder {
     failed_sessions: Mutex<HashSet<SessionId>>,
     /// Every call's work under way, so the stop waits for each.
     tasks: TaskTracker,
+    /// Ends every call's work where it stands, once a stop's wait is dropped before it ended.
+    cut: CancellationToken,
 }
 
 /// One open window, as its close reads it.
@@ -204,6 +208,7 @@ impl CommandWindows {
                 open_windows: Mutex::new(HashMap::new()),
                 failed_sessions: Mutex::new(HashSet::new()),
                 tasks: TaskTracker::new(),
+                cut: CancellationToken::new(),
             }),
         }
     }
@@ -244,11 +249,16 @@ impl CommandWindows {
         self.recorder.reclaim_unused_shadows(session_id).await
     }
 
-    /// Opens no window from now on and settles once every call's work under way has ended; none is
-    /// cut short, so each close under way is written.
+    /// Opens no window from now on and settles once every call's work under way has ended. A stop
+    /// dropped before then, as the daemon's stop drops it at its bound, ends every call's work
+    /// where it stands: a close cut short leaves its window's row open, which the next start
+    /// settles uncovered, and a blocking file call it began runs to its end as the packing's
+    /// folder work, which the data folder's close waits out.
     pub async fn stop(&self) {
+        let cut_on_drop = self.recorder.cut.clone().drop_guard();
         self.recorder.tasks.close();
         self.recorder.tasks.wait().await;
+        drop(cut_on_drop.disarm());
     }
 }
 
@@ -266,15 +276,19 @@ impl CommandCapture for CommandWindows {
                 // Holds the stop's wait until the open is spawned or, the tracker closed, refused.
                 let _spawning = recorder.tasks.token();
                 (!recorder.tasks.is_closed())
-                    .then(|| recorder.tasks.spawn(Arc::clone(&recorder).open(start)))
+                    .then(|| recorder.spawn_until_cut(Arc::clone(&recorder).open(start)))
             };
             let Some(opening) = opening else {
                 recorder.mark_failed(session_id);
                 return Err(capture_failed(WindowFailure::Stopping));
             };
             match opening.await {
-                Ok(opened) => {
+                Ok(Some(opened)) => {
                     opened.map(|window_id| PortWindowId::new(window_id.text().as_str().to_owned()))
+                }
+                Ok(None) => {
+                    recorder.mark_failed(session_id);
+                    Err(capture_failed(WindowFailure::Stopping))
                 }
                 Err(ended) => {
                     recorder.mark_failed(session_id);
@@ -308,9 +322,7 @@ impl CommandCapture for CommandWindows {
                     "a command window closed past the stop; the next start settles it uncovered"
                 );
             } else {
-                recorder
-                    .tasks
-                    .spawn(Arc::clone(recorder).close(window_id, end));
+                recorder.spawn_until_cut(Arc::clone(recorder).close(window_id, end));
             }
         }
         async {}.boxed()
@@ -327,9 +339,7 @@ impl CommandCapture for CommandWindows {
                 "a command that ran with no window was named past the stop, so it is not recorded"
             );
         } else {
-            recorder
-                .tasks
-                .spawn(Arc::clone(recorder).record_uncovered_command(start));
+            recorder.spawn_until_cut(Arc::clone(recorder).record_uncovered_command(start));
         }
         async {}.boxed()
     }
@@ -371,6 +381,7 @@ impl WindowRecorder {
             owner_folder: session_storage_folder(&self.data_folder, &session_id),
             execution_root: checkout.execution_root.clone(),
             checkout_root: checkout.checkout_root.clone(),
+            lineage_id: checkout.lineage_id,
             captured_at: Timestamp::now(),
         };
         // The service logs a failed capture with its step.
@@ -381,8 +392,14 @@ impl WindowRecorder {
             .ok();
         let written = match &captured {
             Some(capture) => {
-                self.write_covered_open(session_id, &opening, capture, input.captured_at)
-                    .await
+                self.write_covered_open(
+                    session_id,
+                    &opening,
+                    checkout.repo_mount_id,
+                    capture,
+                    input.captured_at,
+                )
+                .await
             }
             None => self
                 .writer
@@ -404,7 +421,7 @@ impl WindowRecorder {
             let packing = Arc::clone(&self.packing);
             let objects = capture.objects.clone();
             // Off the path: the wrapper is let go once this answers.
-            self.tasks.spawn(async move {
+            self.spawn_until_cut(async move {
                 packing.pack(place.as_ref(), &objects).await;
             });
             BeforeCapture {
@@ -481,12 +498,13 @@ impl WindowRecorder {
     }
 
     // Writes the open of `session_id`'s window whose before-capture `capture` was taken at
-    // `captured_at`, with the session's large-file shadows brought up to date and linked, under its
-    // shadow lock; answers the listed paths whose take found no file.
+    // `captured_at` on the mount `repo_mount_id`, with the session's large-file shadows brought up
+    // to date and linked, under its shadow lock; answers the listed paths whose take found no file.
     async fn write_covered_open(
         &self,
         session_id: SessionId,
         opening: &CommandWindowOpening,
+        repo_mount_id: RepoMountId,
         capture: &CheckoutCapture,
         captured_at: Timestamp,
     ) -> Result<HashSet<PathBuf>, WindowFailure> {
@@ -509,6 +527,7 @@ impl WindowRecorder {
                 recorded_path(&capture.common_folder).map_err(WindowFailure::Path)?,
             ),
             ignored_folders,
+            repo_mount_id: Some(repo_mount_id),
             ..opening.clone()
         };
         let listed = capture
@@ -559,40 +578,47 @@ impl WindowRecorder {
         let current = self.current_shadows(session_id).await?;
         let places = self.shadow_places(hold).await?;
         let checkout_real_path = checkout_real_path.to_path_buf();
-        let shadows = tokio::task::spawn_blocking(move || {
-            let mut places = lock(&places);
-            let mut shadows = OpenShadows::default();
-            for relative in listed {
-                let Some(path) = checkout_path(&checkout_real_path, &relative) else {
-                    shadows.unnamable += 1;
-                    continue;
-                };
-                if let Some(shadow) = current.get(&path) {
-                    let now = file_facts(Path::new(path.as_str())).ok();
-                    if compare_shadow(shadow, now) == ShadowComparison::Unchanged {
-                        shadows.links.push(shadow.shadow_id);
+        let shadows = self
+            .packing
+            .folder_work()
+            .run_blocking(move || {
+                let mut places = lock(&places);
+                let mut shadows = OpenShadows::default();
+                for relative in listed {
+                    let Some(path) = checkout_path(&checkout_real_path, &relative) else {
+                        shadows.unnamable += 1;
                         continue;
+                    };
+                    if let Some(shadow) = current.get(&path) {
+                        let now = file_facts(Path::new(path.as_str())).ok();
+                        if compare_shadow(shadow, now) == ShadowComparison::Unchanged {
+                            shadows.links.push(shadow.shadow_id);
+                            continue;
+                        }
+                        shadows
+                            .statements
+                            .push(retire_current_shadow_statement(session_id, &path));
                     }
-                    shadows
-                        .statements
-                        .push(retire_current_shadow_statement(session_id, &path));
+                    match places.take_shadow(&checkout_real_path, &relative, path, taken_at) {
+                        ShadowTaken::Gone => {
+                            shadows.absent_before.insert(relative);
+                        }
+                        ShadowTaken::Taken {
+                            shadow,
+                            volume_folder,
+                        } => {
+                            shadows.links.push(shadow.shadow_id);
+                            push_taken_shadow(
+                                &mut shadows.statements,
+                                &shadow,
+                                volume_folder.as_ref(),
+                            );
+                        }
+                    }
                 }
-                match places.take_shadow(&checkout_real_path, &relative, path, taken_at) {
-                    ShadowTaken::Gone => {
-                        shadows.absent_before.insert(relative);
-                    }
-                    ShadowTaken::Taken {
-                        shadow,
-                        volume_folder,
-                    } => {
-                        shadows.links.push(shadow.shadow_id);
-                        push_taken_shadow(&mut shadows.statements, &shadow, volume_folder.as_ref());
-                    }
-                }
-            }
-            shadows
-        })
-        .await?;
+                shadows
+            })
+            .await?;
         Ok(shadows)
     }
 
@@ -630,11 +656,12 @@ impl WindowRecorder {
             })
             .await?;
         let owner_folder = session_storage_folder(&self.data_folder, &session_id);
-        let places = tokio::task::spawn_blocking(move || {
-            ShadowPlaces::open(&owner_folder, session_id, folders)
-        })
-        .await?
-        .map_err(WindowFailure::ShadowPlaces)?;
+        let places = self
+            .packing
+            .folder_work()
+            .run_blocking(move || ShadowPlaces::open(&owner_folder, session_id, folders))
+            .await?
+            .map_err(WindowFailure::ShadowPlaces)?;
         let places = Arc::new(Mutex::new(places));
         lock(&self.shadow_places).insert(session_id, Arc::clone(&places));
         Ok(places)
@@ -643,6 +670,22 @@ impl WindowRecorder {
     // Marks `session_id`'s capture failed until its next capture succeeds.
     fn mark_failed(&self, session_id: SessionId) {
         lock(&self.failed_sessions).insert(session_id);
+    }
+
+    // Spawns `work` as a call's work the stop waits for, ended where it stands by `cut` and never
+    // polled once it fired, so no blocking file call begins past the cut.
+    fn spawn_until_cut<Answer: Send + 'static>(
+        &self,
+        work: impl Future<Output = Answer> + Send + 'static,
+    ) -> JoinHandle<Option<Answer>> {
+        let cut = self.cut.clone();
+        self.tasks.spawn(async move {
+            tokio::select! {
+                biased;
+                () = cut.cancelled() => None,
+                answer = work => Some(answer),
+            }
+        })
     }
 }
 
@@ -665,19 +708,24 @@ fn read_window_place(
             checkout,
         });
     }
-    // A chat's run writes no execution context; its managed workspace is its checkout.
+    // A chat's run writes no execution context; its managed workspace is its checkout. A working
+    // folder's workspace is ready, so its mount is attached and the repository is read with it.
     let folder = read_working_folder(reader, &session_id)?;
-    Ok(match (folder.shape, folder.working_folder) {
-        (SessionShape::Chat, Some(working_folder)) => WindowPlace::Found {
-            checkpoint_id: checkpoint.checkpoint_id,
-            checkout: RunCheckout {
-                execution_root: working_folder.clone(),
-                checkout_root: working_folder,
-                place: folder.place,
+    Ok(
+        match (folder.shape, folder.working_folder, folder.repository) {
+            (SessionShape::Chat, Some(working_folder), Some(repository)) => WindowPlace::Found {
+                checkpoint_id: checkpoint.checkpoint_id,
+                checkout: RunCheckout {
+                    execution_root: working_folder.clone(),
+                    checkout_root: working_folder,
+                    place: folder.place,
+                    repo_mount_id: repository.repo_mount_id,
+                    lineage_id: repository.lineage_id,
+                },
             },
+            _ => WindowPlace::Refused(CommandWindowRefusal::NoCheckout),
         },
-        _ => WindowPlace::Refused(CommandWindowRefusal::NoCheckout),
-    })
+    )
 }
 
 // The opening of `window_id` under `checkpoint_id` for `start`'s command, with no before-capture.
@@ -694,6 +742,7 @@ fn bare_opening(
         commit_before: None,
         git_common_dir: None,
         ignored_folders: Vec::new(),
+        repo_mount_id: None,
         command: start.command,
         tool_call_id: start.tool_call_id,
     }

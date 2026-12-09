@@ -13,6 +13,7 @@ use crate::git::process::{
 use crate::git::turn_snapshot::capture::TURN_SNAPSHOT_SUBJECT;
 use crate::git::turn_snapshot::capture_steps::SnapshotCheckout;
 use crate::git::turn_snapshot::repack::CapturePacking;
+use crate::test_rows::workspace_mount_id;
 
 // A snapshot written through the steps into a capture folder adds nothing to the repository's own
 // objects or refs, and a call in the repository reads it once the folder is attached. Fails when
@@ -38,6 +39,7 @@ async fn a_capture_writes_into_its_folder_and_leaves_the_repository_as_it_was() 
         &CapturePacking::new(git.clone(), Arc::default()),
         &root.path().join("owner"),
         &git_common_folder,
+        workspace_mount_id(),
     )
     .await
     .expect("the capture folder is made");

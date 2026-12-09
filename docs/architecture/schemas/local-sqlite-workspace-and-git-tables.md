@@ -61,6 +61,12 @@ CREATE TABLE repo_mounts (
                                               -- the project an attached mount serves; NULL on a chat's managed mount, and on a
                                               -- detached mount once the detach forgot its project. A re-attach writes its new row
                                               -- under the same project
+  lineage_id          TEXT NOT NULL REFERENCES repo_mounts(id),
+                                              -- the first mount of the line a re-attach and a move continue: its own id at attach,
+                                              -- copied onto each new row, never cleared, so a forgotten project's mounts keep it.
+                                              -- Each owner's capture folder of a repository is named for it and the common git
+                                              -- folder's real path. Only a managed mount's row is ever deleted, and its line is
+                                              -- itself, since a managed mount never moves
   state               TEXT NOT NULL DEFAULT 'attached'
                       CHECK(state IN ('attached', 'detached', 'archived')),
   attached_at         TEXT NOT NULL,

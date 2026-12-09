@@ -2,10 +2,10 @@
 //! points it commits the project state of the checkout the run works in under
 //! `refs/sidekicks/runs/<run>/epoch-<E>/` then `turn-<N>`, `start`, `pause-<N>` or `end`, in its
 //! owner's capture folder, never in the repository's own `.git`; it deletes one run's refs when the
-//! run is deleted and lists an owner's snapshots. It also reads a workflow run's checkout the same
-//! way with no ref, answering the tree, its commit and its base. Nothing prunes by age, and a
-//! capture reads no database: the caller supplies the owner, the point with its epoch, the
-//! checkout and the capture's instant.
+//! run is deleted, reads which refs a run has and lists an owner's snapshots. It also reads a
+//! workflow run's checkout the same way with no ref, answering the tree, its commit and its base.
+//! Nothing prunes by age, and a capture reads no database: the caller supplies the owner, the point
+//! with its epoch, the checkout and the capture's instant.
 //!
 //! - A capture covers the whole checkout, never only a nested execution root, since `ls-files`
 //!   lists only the folder it runs in; the supplied checkout is checked against the live tree
@@ -17,55 +17,37 @@
 //! - A file over the size bound is left out of the tree and named in its trailer.
 //! - Once captured, what the snapshot borrows from the repository is packed into the folder.
 
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
-use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-use sidekicks_platforms::create_private_folder;
+use sidekicks_platforms::{create_private_folder, remove_tree};
 use sidekicks_std::error_description::describe_error;
-use sidekicks_std::file::remove_tree_awaited;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::random_hex::random_hex;
-use sidekicks_store::database::connection::read_pool::{
-    DatabaseReadError, DatabaseReadPool, ReadLength,
-};
-use sidekicks_store::database::stored_column::optional_text_column;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
-use crate::git::process::{GitCall, GitError, GitRunner};
+use crate::git::process::{GitCall, GitRunner};
 use crate::git::turn_snapshot::capture::{
     CheckoutCaptureInput, EXCLUDE_PER_DIRECTORY_GITIGNORE, GitFloorReports, SparseListingPartition,
     TURN_SNAPSHOT_SUBJECT, WORKFLOW_RUN_SNAPSHOT_SUBJECT,
 };
-use crate::git::turn_snapshot::capture_folder::{CaptureFolder, git_folder_argument};
 use crate::git::turn_snapshot::capture_steps::{
     CaptureStepError, SnapshotCheckout, at, index_lock_path, joined,
 };
-use crate::git::turn_snapshot::diagnostics::{
-    CaptureDiagnostic, CaptureStep, TurnSnapshotRetentionSkipReason,
-};
+use crate::git::turn_snapshot::diagnostics::{CaptureDiagnostic, CaptureStep};
 use crate::git::turn_snapshot::held_checkout::{CaptureStartFailure, HeldCheckout, hold_checkout};
-use crate::git::turn_snapshot::refs::{
-    RunSnapshotPoint, build_run_snapshot_ref_prefix, build_snapshot_ref,
-};
+use crate::git::turn_snapshot::refs::{RunSnapshotPoint, build_snapshot_ref};
 use crate::git::turn_snapshot::repack::{CapturePacking, CapturedCommit};
-use crate::git::turn_snapshot::retention::{
-    RunContextKey, RunContextRow, is_path_provably_absent, parse_snapshot_ref_listing,
-};
+use crate::git::turn_snapshot::retention::RunContextKey;
 
+pub mod prune;
+pub mod run_refs;
 #[cfg(test)]
 pub(crate) mod test_support;
-
-/// The statements the prune's context read prepares on a read connection: the one row read.
-pub const TURN_SNAPSHOT_PRUNE_STATEMENT_CAPACITY: usize = 1;
-
-const SELECT_RUN_CONTEXT_SQL: &str =
-    "SELECT git_common_dir, released_at FROM run_execution_contexts WHERE run_id = @run_id";
 
 /// The random bytes in a scratch index's name, enough that two captures never meet.
 const SCRATCH_INDEX_NAME_BYTES: usize = 16;
@@ -121,6 +103,31 @@ pub enum TurnSnapshotCaptureOutcome {
     },
 }
 
+/// A snapshot whose ref is written, with the pack of what it borrows from the repository still
+/// owed, so its caller acts on the ref before the pack's git work.
+pub struct WrittenTurnSnapshot {
+    /// What the capture did.
+    pub outcome: TurnSnapshotCaptureOutcome,
+    /// The pack still owed: `Some` exactly when this capture wrote the ref.
+    pub pack: Option<SnapshotPack>,
+}
+
+/// One written snapshot's pack, run by [`SnapshotPack::run`].
+pub struct SnapshotPack {
+    packing: Arc<CapturePacking>,
+    place: Option<Place>,
+    captured: CapturedCommit,
+}
+
+impl SnapshotPack {
+    /// Packs what the snapshot borrows from the repository into its capture folder, running git
+    /// for the project at its place. Never fails: a failure is logged and the capture kept for
+    /// the folder's next fold or sweep to pack again.
+    pub async fn run(self) {
+        self.packing.pack(self.place.as_ref(), &self.captured).await;
+    }
+}
+
 /// What one read of a workflow run's checkout did. It never fails its caller: a failure is
 /// reported, not retried.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,58 +177,12 @@ impl CommittedCheckout {
     }
 }
 
-/// What one prune of a run's snapshot refs did.
-#[derive(Debug)]
-pub enum TurnSnapshotPruneOutcome {
-    /// Every snapshot ref of the run was deleted, in one transaction; none when it had none.
-    Pruned {
-        /// The refs deleted.
-        deleted_refs: Vec<String>,
-    },
-    /// Nothing was deleted, and why.
-    Skipped {
-        /// Why the prune stopped.
-        reason: TurnSnapshotRetentionSkipReason,
-        /// The failure behind it; `None` for a run not ended, with no context row or with no
-        /// capture folder.
-        cause: Option<TurnSnapshotPruneFailure>,
-    },
-}
-
-/// The failure behind a skipped prune.
-#[derive(Debug, thiserror::Error)]
-pub enum TurnSnapshotPruneFailure {
-    /// The run's context row could not be read.
-    #[error(transparent)]
-    ContextRead(Arc<RunContextReadError>),
-    /// Whether the owner's capture folder exists could not be found out.
-    #[error("the capture folder could not be reached")]
-    CaptureFolder(#[source] std::io::Error),
-    /// Listing or deleting the run's refs failed.
-    #[error(transparent)]
-    Git(GitError),
-    /// The capture folder's reclaim mark could not be written.
-    #[error("the capture folder's reclaim mark could not be written")]
-    ReclaimMark(#[source] std::io::Error),
-}
-
-/// Why a run's context row could not be read.
-#[derive(Debug, thiserror::Error)]
-pub enum RunContextReadError {
-    /// SQLite refused the read, or a stored value did not read as its type.
-    #[error("the run's context row could not be read")]
-    Read(#[from] rusqlite::Error),
-    /// No read connection could be had.
-    #[error(transparent)]
-    ReadPool(#[from] DatabaseReadError),
-}
-
 /// Owns the `refs/sidekicks/runs/` namespace of every capture folder and every git call that
 /// writes into it. Keeps nothing between calls; the old gits it meets go in the daemon run's shared
 /// record.
 pub struct TurnSnapshotService {
     git: GitRunner,
-    /// Where the prune reads a run's context row.
+    /// Where the prune and the read of a run's refs read its context row.
     reads: Arc<DatabaseReadPool>,
     /// The run setup gate's lock, keyed by each checkout's canonical folder, so every spelling of
     /// one tree takes one lock.
@@ -252,19 +213,39 @@ impl TurnSnapshotService {
         }
     }
 
-    /// Records the checkout's project state (tracked plus non-ignored untracked files, a file over
-    /// the size bound left out) as a snapshot commit at the ref of the input's point, a turn's end
-    /// or a workflow run's point, in the owner's capture folder, running git for the project at
-    /// `place`, then packs what it borrows from the repository; a workflow run's point is answered
-    /// once its ref is written, its pack following off the caller's path and, should it fail, left
-    /// for the sweep to pack again. Never fails: every failure is logged and answered `Failed` with
-    /// its step and cause, since a snapshot never holds up a run; a git lacking a feature is logged
-    /// once per place and feature.
+    /// The packing each snapshot's pack runs through, whose file work the stop ends.
+    pub fn packing(&self) -> &CapturePacking {
+        &self.packing
+    }
+
+    /// Records the checkout's project state at a workflow run's point as
+    /// [`TurnSnapshotService::write_turn_snapshot`] does, answering once its ref is written, its
+    /// pack following off the caller's path and, should it fail, left for the sweep to pack again.
+    /// Never fails, as that does.
     pub async fn capture_turn_snapshot(
         &self,
         place: Option<&Place>,
         input: &TurnSnapshotCaptureInput,
     ) -> TurnSnapshotCaptureOutcome {
+        let WrittenTurnSnapshot { outcome, pack } = self.write_turn_snapshot(place, input).await;
+        if let Some(pack) = pack {
+            self.packing.folder_work().spawn(pack.run());
+        }
+        outcome
+    }
+
+    /// Records the checkout's project state (tracked plus non-ignored untracked files, a file over
+    /// the size bound left out) as a snapshot commit at the ref of the input's point, a turn's end
+    /// or a workflow run's point, in the owner's capture folder, running git for the project at
+    /// `place`, answering once the ref is written, with the pack of what the snapshot borrows from
+    /// the repository left to the caller. Never fails: every failure is logged and answered
+    /// `Failed` with its step and cause, since a snapshot never holds up a run; a git lacking a
+    /// feature is logged once per place and feature.
+    pub async fn write_turn_snapshot(
+        &self,
+        place: Option<&Place>,
+        input: &TurnSnapshotCaptureInput,
+    ) -> WrittenTurnSnapshot {
         let snapshot_ref = build_snapshot_ref(&input.point);
         let run_key = input.point.run_key();
         let subject = snapshot_subject(&input.point);
@@ -280,10 +261,13 @@ impl TurnSnapshotService {
         let (held, committed) = match committed {
             Ok(held_and_committed) => held_and_committed,
             Err((failed_step, cause)) => {
-                return TurnSnapshotCaptureOutcome::Failed {
-                    snapshot_ref,
-                    failed_step,
-                    cause,
+                return WrittenTurnSnapshot {
+                    outcome: TurnSnapshotCaptureOutcome::Failed {
+                        snapshot_ref,
+                        failed_step,
+                        cause,
+                    },
+                    pack: None,
                 };
             }
         };
@@ -303,33 +287,37 @@ impl TurnSnapshotService {
                     ..
                 } = committed;
                 let captured = release(held, snapshot_commit.clone(), tree, base_commit.clone());
-                match input.point {
-                    RunSnapshotPoint::Turn { .. } => self.packing.pack(place, &captured).await,
-                    RunSnapshotPoint::WorkflowRun { .. } => {
-                        let (packing, place) = (Arc::clone(&self.packing), place.cloned());
-                        tokio::spawn(async move {
-                            packing.pack(place.as_ref(), &captured).await;
-                        });
-                    }
-                }
-                TurnSnapshotCaptureOutcome::Captured {
-                    snapshot_ref,
-                    snapshot_commit,
-                    base_commit,
-                    skipped_embedded_repositories,
+                WrittenTurnSnapshot {
+                    outcome: TurnSnapshotCaptureOutcome::Captured {
+                        snapshot_ref,
+                        snapshot_commit,
+                        base_commit,
+                        skipped_embedded_repositories,
+                    },
+                    pack: Some(SnapshotPack {
+                        packing: Arc::clone(&self.packing),
+                        place: place.cloned(),
+                        captured,
+                    }),
                 }
             }
-            Ok(Some(recorded)) => TurnSnapshotCaptureOutcome::AlreadyCaptured {
-                snapshot_ref,
-                snapshot_commit: recorded,
+            Ok(Some(recorded)) => WrittenTurnSnapshot {
+                outcome: TurnSnapshotCaptureOutcome::AlreadyCaptured {
+                    snapshot_ref,
+                    snapshot_commit: recorded,
+                },
+                pack: None,
             },
             Err(failure) => {
                 let (failed_step, cause) =
                     fail_capture(run_key, Some(&snapshot_ref), CaptureStep::WriteRef, failure);
-                TurnSnapshotCaptureOutcome::Failed {
-                    snapshot_ref,
-                    failed_step,
-                    cause,
+                WrittenTurnSnapshot {
+                    outcome: TurnSnapshotCaptureOutcome::Failed {
+                        snapshot_ref,
+                        failed_step,
+                        cause,
+                    },
+                    pack: None,
                 }
             }
         }
@@ -403,6 +391,7 @@ impl TurnSnapshotService {
             &self.packing,
             &self.floor_reports,
             checkout.roots(),
+            checkout.lineage_id,
         )
         .await
         {
@@ -456,7 +445,12 @@ impl TurnSnapshotService {
         // it; a failed removal is logged, never put in place of the capture's own outcome.
         let lock_file = index_lock_path(&scratch_index);
         for removal_path in [scratch_index, lock_file] {
-            let removed = remove_tree_awaited(&removal_path).await;
+            let removed_path = removal_path.clone();
+            let removing = checkout
+                .capture_folder
+                .work()
+                .run_blocking(move || remove_tree(&removed_path));
+            let removed = joined(removing.await);
             if let Err(failure) = removed {
                 CaptureDiagnostic::ScratchIndexCleanupFailed {
                     run_key,
@@ -482,9 +476,15 @@ impl TurnSnapshotService {
         use CaptureStep as Step;
 
         let indexes = checkout.capture_folder.indexes_folder();
-        joined(tokio::task::spawn_blocking(move || create_private_folder(&indexes)).await)
-            .map_err(CaptureStepError::IndexFolder)
-            .map_err(at(Step::PrepareScratchIndex))?;
+        joined(
+            checkout
+                .capture_folder
+                .work()
+                .run_blocking(move || create_private_folder(&indexes))
+                .await,
+        )
+        .map_err(CaptureStepError::IndexFolder)
+        .map_err(at(Step::PrepareScratchIndex))?;
         let base_commit = checkout
             .resolve_base_commit()
             .await
@@ -587,176 +587,6 @@ impl TurnSnapshotService {
                 .collect(),
         })
     }
-
-    /// Deletes the snapshot refs of the run `run_key` once it has ended, from the capture folder
-    /// of the owner whose folder is `owner_folder` for the repository its context row records,
-    /// running git for the project at `place`, marking the folder first so the next sweep reclaims
-    /// the run's objects. Idempotent: a second call answers `Pruned` with none. Never fails; a run
-    /// not ended, with no row, whose row cannot be read, whose folder cannot be marked, or whose
-    /// refs git cannot list or delete answers `Skipped` with the reason.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "a run's deletion prunes its snapshot refs through it"
-        )
-    )]
-    pub(crate) async fn prune_snapshots_for_run(
-        &self,
-        place: Option<&Place>,
-        run_key: RunContextKey,
-        owner_folder: &Path,
-    ) -> TurnSnapshotPruneOutcome {
-        let row = self
-            .reads
-            .read(ReadLength::Short, move |reader| {
-                read_run_context(reader, run_key)
-            })
-            .await;
-        let row = match row {
-            Ok(Some(row)) => row,
-            // No row means no recorded git folder; a skip, so "found nothing" stays distinct from
-            // "could not look".
-            Ok(None) => return skipped(TurnSnapshotRetentionSkipReason::RunContextAbsent, None),
-            Err(failure) => {
-                let failure = Arc::new(failure);
-                CaptureDiagnostic::RunContextReadFailed {
-                    run_key,
-                    detail: Box::new(Arc::clone(&failure)),
-                }
-                .warn();
-                return skipped(
-                    TurnSnapshotRetentionSkipReason::RunContextUnreadable,
-                    Some(TurnSnapshotPruneFailure::ContextRead(failure)),
-                );
-            }
-        };
-        // A run nobody stamps as ended stays unprunable.
-        if row.released_at.is_none() {
-            return skipped(TurnSnapshotRetentionSkipReason::RunNotEnded, None);
-        }
-        self.prune_run_refs(place, run_key, owner_folder, &row.git_common_dir)
-            .await
-    }
-
-    /// Deletes the snapshot refs of the run `run_key` from the capture folder of the owner whose
-    /// folder is `owner_folder` for the repository whose common git folder is `git_common_dir`,
-    /// running git for the project at `place`; the repository itself is never written. Once a ref
-    /// is listed, the folder is marked for the next sweep's reclaim before any is deleted, so no
-    /// ref goes unmarked. The refs listed under the run's prefix go in one
-    /// `update-ref --no-deref --stdin` transaction, all or none, so a refusal deletes none and the
-    /// prune is retried. A dangling symref under the prefix, which the daemon never writes, is not
-    /// listed and so not deleted. Never fails; answers `Skipped` with `GitDirAbsent`,
-    /// `GitDirUnusable`, `ReclaimMarkFailed` or `RefDeleteFailed`.
-    async fn prune_run_refs(
-        &self,
-        place: Option<&Place>,
-        run_key: RunContextKey,
-        owner_folder: &Path,
-        git_common_dir: &Path,
-    ) -> TurnSnapshotPruneOutcome {
-        // Opened, never made: a folder no capture made holds no ref.
-        let capture_folder =
-            match CaptureFolder::open_existing(&self.packing, owner_folder, git_common_dir).await {
-                Ok(Some(capture_folder)) => capture_folder,
-                Ok(None) => return skipped(TurnSnapshotRetentionSkipReason::GitDirAbsent, None),
-                Err(failure) => {
-                    return skipped(
-                        TurnSnapshotRetentionSkipReason::GitDirUnusable,
-                        Some(TurnSnapshotPruneFailure::CaptureFolder(failure)),
-                    );
-                }
-            };
-        let ref_prefix = build_run_snapshot_ref_prefix(run_key);
-        let git_dir_argument = git_folder_argument(capture_folder.folder());
-
-        let listing_call = GitCall::read([
-            git_dir_argument.clone(),
-            "for-each-ref".into(),
-            "--format=%(objectname) %(refname)".into(),
-            ref_prefix.as_str().into(),
-        ]);
-        let listing = match self.git.run(place, listing_call).await {
-            Ok(listing) => listing,
-            // A folder removed since it was opened fails the same way as a fault (no permission, no
-            // git); one stat on this failure path decides, never git's message.
-            Err(failure) => {
-                let reason = if is_path_provably_absent(capture_folder.folder()).await {
-                    TurnSnapshotRetentionSkipReason::GitDirAbsent
-                } else {
-                    TurnSnapshotRetentionSkipReason::GitDirUnusable
-                };
-                return skipped(reason, Some(TurnSnapshotPruneFailure::Git(failure)));
-            }
-        };
-        let entries = parse_snapshot_ref_listing(&listing.stdout, &ref_prefix);
-        if entries.is_empty() {
-            return TurnSnapshotPruneOutcome::Pruned {
-                deleted_refs: Vec::new(),
-            };
-        }
-        // Before the delete, so a stop between the two leaves a mark whose run still has refs,
-        // which the sweep holds until they go, never refs deleted with no mark.
-        if let Err(failure) = self
-            .packing
-            .mark_reclaim_due(owner_folder, git_common_dir, run_key)
-            .await
-        {
-            return skipped(
-                TurnSnapshotRetentionSkipReason::ReclaimMarkFailed,
-                Some(TurnSnapshotPruneFailure::ReclaimMark(failure)),
-            );
-        }
-
-        // `--no-deref` deletes a symref planted under the prefix itself, never the branch it
-        // names: the listing names the symref and its target's id, and without the flag the delete
-        // would reach `refs/heads/<branch>` and report a clean prune (git 2.50.1).
-        let mut deletions = String::new();
-        for entry in &entries {
-            writeln!(
-                deletions,
-                "delete {} {}",
-                entry.snapshot_ref,
-                entry.object_id.as_str()
-            )
-            .expect("writing to a string cannot fail");
-        }
-        let delete_call = GitCall::private_ref_write([
-            git_dir_argument,
-            "update-ref".into(),
-            "--no-deref".into(),
-            "--stdin".into(),
-        ])
-        .with_input(deletions.into_bytes());
-        match self.git.run(place, delete_call).await {
-            Ok(_) => TurnSnapshotPruneOutcome::Pruned {
-                deleted_refs: entries
-                    .into_iter()
-                    .map(|entry| entry.snapshot_ref)
-                    .collect(),
-            },
-            Err(failure) => skipped(
-                TurnSnapshotRetentionSkipReason::RefDeleteFailed,
-                Some(TurnSnapshotPruneFailure::Git(failure)),
-            ),
-        }
-    }
-}
-
-// One run's context row, `None` when it has none.
-fn read_run_context(
-    reader: &Connection,
-    run_key: RunContextKey,
-) -> Result<Option<RunContextRow>, RunContextReadError> {
-    Ok(reader
-        .prepare_cached(SELECT_RUN_CONTEXT_SQL)?
-        .query_row(named_params! { "@run_id": run_key.to_string() }, |row| {
-            Ok(RunContextRow {
-                git_common_dir: PathBuf::from(row.get::<_, String>(0)?),
-                released_at: optional_text_column(row, 1, WireInstant::try_from)?,
-            })
-        })
-        .optional()?)
 }
 
 // Lets the checkout go, so the next capture of it does not wait, and answers the capture
@@ -801,13 +631,6 @@ fn fail_capture(
     }
     .warn();
     (failed_step, cause)
-}
-
-fn skipped(
-    reason: TurnSnapshotRetentionSkipReason,
-    cause: Option<TurnSnapshotPruneFailure>,
-) -> TurnSnapshotPruneOutcome {
-    TurnSnapshotPruneOutcome::Skipped { reason, cause }
 }
 
 #[cfg(test)]

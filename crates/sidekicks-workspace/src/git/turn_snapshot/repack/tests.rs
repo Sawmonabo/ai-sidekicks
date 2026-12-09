@@ -18,6 +18,7 @@ use crate::git::turn_snapshot::service::test_support::{
 };
 use crate::git::turn_snapshot::service::{TurnSnapshotCaptureOutcome, TurnSnapshotService};
 use crate::git::worktree::schema::schema_parts;
+use crate::test_rows::workspace_mount_id;
 
 mod failed_packs;
 
@@ -48,7 +49,7 @@ async fn each_turn_snapshot_packs_what_it_borrows_so_a_gc_takes_none_of_it() {
         stage_file(&git, &repository, "n.txt", text).await;
         let before = files_with_bytes(&git_folder);
         let outcome = service
-            .capture_turn_snapshot(None, &turn_of(&repository, &owner, run_id, turn_ordinal))
+            .capture_turn(None, &turn_of(&repository, &owner, run_id, turn_ordinal))
             .await;
         assert_eq!(files_with_bytes(&git_folder), before);
         let TurnSnapshotCaptureOutcome::Captured {
@@ -152,13 +153,23 @@ async fn a_sweep_pass_clears_what_a_cut_git_or_a_crash_left_and_keeps_the_rest()
     let owner = root.path().join("owner");
     stage_file(&git, &repository, "n.txt", "version 1\n").await;
     service
-        .capture_turn_snapshot(None, &turn_of(&repository, &owner, minted_run_id(), 0))
+        .capture_turn(None, &turn_of(&repository, &owner, minted_run_id(), 0))
         .await;
     let capture_folder = made_capture_folder(&git, &owner, &repository).await;
     let folder = capture_folder.folder();
     let settled = SystemTime::now() + SETTLED_READ_DELAY;
     let first = packing
-        .sweep_capture_folder(None, &owner, &common, None, &[], &[], &[], settled)
+        .sweep_capture_folder(
+            None,
+            &owner,
+            &common,
+            workspace_mount_id(),
+            None,
+            &[],
+            &[],
+            &[],
+            settled,
+        )
         .await;
     let Ok(CaptureFolderSweep::Swept(pass)) = first else {
         panic!("the folder is swept, got {first:?}");
@@ -215,7 +226,17 @@ async fn a_sweep_pass_clears_what_a_cut_git_or_a_crash_left_and_keeps_the_rest()
     }
 
     let second = packing
-        .sweep_capture_folder(None, &owner, &common, Some(&pass), &[], &[], &[], settled)
+        .sweep_capture_folder(
+            None,
+            &owner,
+            &common,
+            workspace_mount_id(),
+            Some(&pass),
+            &[],
+            &[],
+            &[],
+            settled,
+        )
         .await;
 
     assert!(
@@ -257,7 +278,7 @@ async fn a_sweep_packs_the_captures_whose_base_no_ref_reaches_and_skips_an_idle_
     // beyond the base's tree, so packing it as unreached would write a pack.
     stage_file(&git, &repository, "on-main.txt", "on main\n").await;
     service
-        .capture_turn_snapshot(None, &turn_of(&repository, &owner, run_id, 0))
+        .capture_turn(None, &turn_of(&repository, &owner, run_id, 0))
         .await;
     let capture_folder = made_capture_folder(&git, &owner, &repository).await;
     let folder = capture_folder.folder();
@@ -267,6 +288,7 @@ async fn a_sweep_packs_the_captures_whose_base_no_ref_reaches_and_skips_an_idle_
             None,
             &owner,
             &common,
+            workspace_mount_id(),
             None,
             &[],
             &[],
@@ -298,7 +320,7 @@ async fn a_sweep_packs_the_captures_whose_base_no_ref_reaches_and_skips_an_idle_
     )
     .await;
     let outcome = service
-        .capture_turn_snapshot(None, &turn_of(&repository, &owner, run_id, 1))
+        .capture_turn(None, &turn_of(&repository, &owner, run_id, 1))
         .await;
     let TurnSnapshotCaptureOutcome::Captured {
         snapshot_commit, ..
@@ -317,13 +339,33 @@ async fn a_sweep_packs_the_captures_whose_base_no_ref_reaches_and_skips_an_idle_
 
     let settled = SystemTime::now() + SETTLED_READ_DELAY;
     let first = packing
-        .sweep_capture_folder(None, &owner, &common, None, &[], &[], &[], settled)
+        .sweep_capture_folder(
+            None,
+            &owner,
+            &common,
+            workspace_mount_id(),
+            None,
+            &[],
+            &[],
+            &[],
+            settled,
+        )
         .await;
     let Ok(CaptureFolderSweep::Swept(pass)) = first else {
         panic!("the folder is swept, got {first:?}");
     };
     let second = packing
-        .sweep_capture_folder(None, &owner, &common, Some(&pass), &[], &[], &[], settled)
+        .sweep_capture_folder(
+            None,
+            &owner,
+            &common,
+            workspace_mount_id(),
+            Some(&pass),
+            &[],
+            &[],
+            &[],
+            settled,
+        )
         .await;
     let Ok(CaptureFolderSweep::Skipped(idle)) = second else {
         panic!("the idle folder is skipped, got {second:?}");
@@ -333,7 +375,17 @@ async fn a_sweep_packs_the_captures_whose_base_no_ref_reaches_and_skips_an_idle_
     let kept_config = std::fs::read(&config).expect("the folder's config is read");
     std::fs::write(&config, "[broken\n").expect("the folder's config is written");
     let third = packing
-        .sweep_capture_folder(None, &owner, &common, Some(&idle), &[], &[], &[], settled)
+        .sweep_capture_folder(
+            None,
+            &owner,
+            &common,
+            workspace_mount_id(),
+            Some(&idle),
+            &[],
+            &[],
+            &[],
+            settled,
+        )
         .await;
     assert!(
         matches!(third, Ok(CaptureFolderSweep::Skipped(_))),
@@ -368,7 +420,7 @@ async fn a_sweep_of_a_deleted_repository_answers_its_absence_and_keeps_its_folde
     let (service, packing) = service_and_packing(&git, &database);
     let owner = root.path().join("owner");
     service
-        .capture_turn_snapshot(None, &turn_of(&repository, &owner, minted_run_id(), 0))
+        .capture_turn(None, &turn_of(&repository, &owner, minted_run_id(), 0))
         .await;
     let capture_folder = made_capture_folder(&git, &owner, &repository).await;
     fs::remove_dir_all(&repository).expect("the repository is removed");
@@ -385,6 +437,7 @@ async fn a_sweep_of_a_deleted_repository_answers_its_absence_and_keeps_its_folde
             None,
             &owner,
             &common,
+            workspace_mount_id(),
             None,
             &[],
             &[],
@@ -462,9 +515,10 @@ async fn folder_with_eleven_packs(git: &GitRunner, root: &Path) -> (PathBuf, Pat
         .expect("the repository's git folder is read");
     let owner = root.join("owner");
     let packing = CapturePacking::new(git.clone(), Arc::default());
-    let capture_folder = CaptureFolder::open_or_create(git, None, &packing, &owner, &common)
-        .await
-        .expect("the capture folder is made");
+    let capture_folder =
+        CaptureFolder::open_or_create(git, None, &packing, &owner, &common, workspace_mount_id())
+            .await
+            .expect("the capture folder is made");
     let folder = capture_folder.folder().to_path_buf();
     for index in 0..11 {
         let blob = git

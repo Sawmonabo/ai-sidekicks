@@ -386,12 +386,14 @@ pub(crate) fn build_session_services(
         Arc::clone(&reads),
         Arc::clone(&read_damaged_from_sequence),
         snapshots,
+        Arc::clone(&writer),
         data_folder.clone(),
     ));
     let edit_checkpoints = Arc::new(EditCheckpoints::new(
         Arc::clone(&reads),
         Arc::clone(&writer),
         data_folder.clone(),
+        packing.folder_work().clone(),
     ));
     let sweep_packing = Arc::clone(&packing);
     let command_windows = Arc::new(CommandWindows::new(CommandWindowsDeps {

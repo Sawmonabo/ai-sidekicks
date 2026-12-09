@@ -1,7 +1,10 @@
 //! A moved mount's captures carried to its new folder. Each owner's capture folder of a repository
-//! is named for the real path of the repository's common git folder, so after a move each owner's
-//! folder is renamed to the new path's name and every stored common folder that named the old one
-//! is rewritten to the new one.
+//! is named for the mount's lineage, which a re-attach and a move keep, and the real path of the
+//! repository's common git folder, so after a move each owner's folder is renamed to the new path's
+//! name and every stored common folder of the lineage's rows that named the old one is rewritten to
+//! the new one. An old name is the lineage's alone, so the folders renamed are the lineage's, and
+//! each column's owner routes its rows to their lineage, an archived workspace's included. Another
+//! project attached at an old folder is another lineage and keeps its own folders and rows.
 //!
 //! The move's write records the old common folder on the new mount, after the old common folders
 //! the ended mount still carried, which it takes forward, so one record, oldest first, is the one
@@ -40,7 +43,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::RepoMountReattachService;
 use crate::git::turn_snapshot::capture_folder::carry::CaptureCarry;
-use crate::git::turn_snapshot::capture_folder::{CAPTURES_SEGMENT, real_path_name};
+use crate::git::turn_snapshot::capture_folder::{CAPTURES_SEGMENT, capture_folder_name};
 use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::turn_snapshot::kept_index::remove_kept_indexes;
 use crate::row_guards::COMMON_DIR_METADATA_PATH;
@@ -50,20 +53,28 @@ use crate::trust_envelope::components_equal;
 /// array, oldest first.
 pub(super) const CAPTURES_MOVED_FROM_METADATA_PATH: &str = "$.capturesMovedFrom";
 
-/// A stored column holding the common git folder of the repository a capture was taken from,
-/// which a move rewrites to the folder's new path.
+/// A stored column holding the common git folder of the repository a capture was taken from, which
+/// a move rewrites to the folder's new path in the rows of the moved mount's lineage.
 #[derive(Clone, Copy, Debug)]
 pub struct CommonFolderColumn {
     /// The table.
     pub table: &'static str,
     /// The column.
     pub column: &'static str,
+    /// The SQL condition that keeps the table's rows whose captures are in the capture folders of
+    /// the mount lineage `@lineage_id`; written beside the table, since this crate names no table
+    /// of a crate above it.
+    pub in_lineage: &'static str,
 }
 
-/// The run contexts' common folder, which a run's captures are found by.
+/// The run contexts' common folder, which a run's captures are found by; a context's captures are
+/// of its workspace's mount's lineage.
 pub const RUN_CONTEXT_COMMON_FOLDER: CommonFolderColumn = CommonFolderColumn {
     table: "run_execution_contexts",
     column: "git_common_dir",
+    in_lineage: "workspace_id IN (SELECT workspace.id FROM workspaces AS workspace
+    JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
+    WHERE mount.lineage_id = @lineage_id)",
 };
 
 // What a log line names the start's carries as.
@@ -74,17 +85,17 @@ const CLEAR_CARRY_STATEMENT: usize = 0;
 
 // The mounts whose captures are still to be carried, with the common folders they move from and
 // the one they move to, each as its stored JSON, so one that does not read fails only its own
-// carry, and whether the mount is attached. A later move takes the record forward, so it is on the
-// newest mount of its chain; a detach keeps it, so a mount detached since is read too.
+// carry, whether the mount is attached, and its lineage. A later move takes the record forward, so
+// it is on the newest mount of its chain; a detach keeps it, so a mount detached since is read too.
 static SELECT_UNCARRIED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT id, metadata -> '{CAPTURES_MOVED_FROM_METADATA_PATH}',
-        metadata -> '{COMMON_DIR_METADATA_PATH}', state = '{}'
+        metadata -> '{COMMON_DIR_METADATA_PATH}', state = '{}', lineage_id
    FROM repo_mounts
   WHERE json_extract(metadata, '{CAPTURES_MOVED_FROM_METADATA_PATH}') IS NOT NULL
     AND json_extract(metadata, '{COMMON_DIR_METADATA_PATH}') IS NOT NULL
   ORDER BY id",
-        <&'static str>::from(RepoMountState::Attached)
+        <&'static str>::from(RepoMountState::Attached),
     )
 });
 
@@ -155,16 +166,17 @@ pub struct UncarriedMountFailure {
 pub struct UncarriedCaptures(Vec<(RepoMountId, CaptureCarry)>);
 
 // One mount whose captures are still to be carried: its record of the old common folders and its
-// newest common folder, each as its stored JSON, and whether it is attached.
+// newest common folder, each as its stored JSON, whether it is attached, and its lineage.
 struct UncarriedMount {
     repo_mount_id: RepoMountId,
     moved_from: String,
     moved_to: String,
     is_attached: bool,
+    lineage_id: RepoMountId,
 }
 
 // What a carry reads before it writes: the mount's record as its stored JSON, and each column's
-// distinct stored common folders.
+// distinct stored common folders in the rows of the carry's lineage.
 struct CarryRead {
     record: String,
     stored: Vec<(CommonFolderColumn, Vec<String>)>,
@@ -201,7 +213,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             match self
                 .packing
                 .carries()
-                .expect_record(repo_mount_id, moved_from, moved_to)
+                .expect_record(repo_mount_id, mount.lineage_id, moved_from, moved_to)
                 .await
             {
                 Ok(carry) => carries.push((repo_mount_id, carry)),
@@ -323,20 +335,23 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
     /// Renames each owner's capture folder of the moved repository `carry` names from each of its
     /// old names, oldest first, or, for a carry that renames nothing, removes each one's kept
     /// indexes, then, in one write, clears the mount's record of the carry as it was read and
-    /// rewrites every stored common folder that names an old one, which ends it. A record already
-    /// gone, or changed by the write's time, was taken forward by a newer move, whose carry covers
-    /// this one: nothing is written and the carry stays pending. Fails as the listing, a rename, a
-    /// read or the write fails, the record and the pending carry then kept.
+    /// rewrites every stored common folder of the carry's lineage's rows that names an old one,
+    /// which ends it. Every owner's folder is walked, since a name of the lineage is found only in
+    /// the folders of its owners, a run bound in its session's own workspace among them. A record
+    /// already gone, or changed by the write's time, was taken forward by a newer move, whose carry
+    /// covers this one: nothing is written and the carry stays pending. Fails as the listing, a
+    /// rename, a read or the write fails, the record and the pending carry then kept.
     pub(super) async fn carry_captures(
         &self,
         repo_mount_id: RepoMountId,
         carry: &CaptureCarry,
     ) -> Result<(), CaptureCarryError> {
         let columns = self.common_folder_columns.clone();
+        let lineage_id = carry.lineage_id();
         let read = self
             .reads
             .read(ReadLength::Short, move |connection| {
-                read_carry(connection, repo_mount_id, &columns)
+                read_carry(connection, repo_mount_id, lineage_id, &columns)
             })
             .await?;
         let Some(CarryRead { record, stored }) = read else {
@@ -378,7 +393,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                 }
             }
             if !moved.is_empty() {
-                statements.push(rewrite_statement(column, &moved, &moved_to));
+                statements.push(rewrite_statement(column, &moved, &moved_to, lineage_id));
             }
         }
         #[cfg(test)]
@@ -441,8 +456,9 @@ fn clear_carry_statement(repo_mount_id: RepoMountId, record: &str) -> WriteState
 }
 
 // Whether the stored common folder `spelling` names one of `carry`'s old folders: by the record's
-// own spelling `moved_from` first, else by its real path's name. A spelling that does not resolve
-// is another repository's folder the daemon cannot reach, so it is passed over with a log line.
+// own spelling `moved_from` first, else by its capture folder name in the carry's lineage. A
+// spelling that does not resolve is another repository's folder the daemon cannot reach, so it is
+// passed over with a log line.
 async fn names_old_folder(spelling: &str, moved_from: &[PathBuf], carry: &CaptureCarry) -> bool {
     let folder = Path::new(spelling);
     if moved_from.iter().any(|old| components_equal(folder, old)) {
@@ -451,7 +467,7 @@ async fn names_old_folder(spelling: &str, moved_from: &[PathBuf], carry: &Captur
     if components_equal(folder, carry.moved_to()) {
         return false;
     }
-    match real_path_name(folder).await {
+    match capture_folder_name(carry.lineage_id(), folder).await {
         Ok(name) => carry.old_names().contains(&name),
         Err(unresolved) => {
             tracing::warn!(
@@ -496,6 +512,7 @@ fn read_uncarried_mounts(
                 moved_from: row.get(1)?,
                 moved_to: row.get(2)?,
                 is_attached: row.get(3)?,
+                lineage_id: text_column(row, 4, |text| RepoMountId::new(&text))?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
@@ -514,10 +531,12 @@ fn read_is_mount_ended(
         )?)
 }
 
-// The mount's record and the stored common folders, or `None` once its record is gone.
+// The mount's record and the stored common folders of the rows of the lineage `lineage_id`, or
+// `None` once its record is gone.
 fn read_carry(
     connection: &Connection,
     repo_mount_id: RepoMountId,
+    lineage_id: RepoMountId,
     columns: &[CommonFolderColumn],
 ) -> Result<Option<CarryRead>, CaptureCarryError> {
     let record: Option<String> = connection
@@ -533,13 +552,14 @@ fn read_carry(
     };
     Ok(Some(CarryRead {
         record,
-        stored: read_stored_common_folders(connection, columns)?,
+        stored: read_stored_common_folders(connection, lineage_id, columns)?,
     }))
 }
 
-// Each column's distinct stored common folders.
+// Each column's distinct stored common folders in the rows of the lineage `lineage_id`.
 fn read_stored_common_folders(
     connection: &Connection,
+    lineage_id: RepoMountId,
     columns: &[CommonFolderColumn],
 ) -> Result<Vec<(CommonFolderColumn, Vec<String>)>, CaptureCarryError> {
     let mut stored = Vec::with_capacity(columns.len());
@@ -547,32 +567,38 @@ fn read_stored_common_folders(
         let CommonFolderColumn {
             table,
             column: name,
+            in_lineage,
         } = *column;
         let spellings = connection
             .prepare_cached(&format!(
-                "SELECT DISTINCT {name} FROM {table} WHERE {name} IS NOT NULL"
+                "SELECT DISTINCT {name} FROM {table} WHERE {name} IS NOT NULL AND {in_lineage}"
             ))?
-            .query_map([], |row| row.get::<_, String>(0))?
+            .query_map(
+                named_params! { "@lineage_id": lineage_id.text().as_str() },
+                |row| row.get::<_, String>(0),
+            )?
             .collect::<rusqlite::Result<_>>()?;
         stored.push((*column, spellings));
     }
     Ok(stored)
 }
 
-// Rewrites `column` from each of `moved` to `moved_to`.
+// Rewrites `column` from each of `moved` to `moved_to` in the rows of the lineage `lineage_id`.
 fn rewrite_statement(
     column: CommonFolderColumn,
     moved: &[String],
     moved_to: &str,
+    lineage_id: RepoMountId,
 ) -> WriteStatement {
     let CommonFolderColumn {
         table,
         column: name,
+        in_lineage,
     } = column;
     WriteStatement {
         sql: format!(
             "UPDATE {table} SET {name} = @moved_to
-  WHERE {name} IN (SELECT value FROM json_each(@moved))"
+  WHERE {name} IN (SELECT value FROM json_each(@moved)) AND {in_lineage}"
         )
         .into(),
         bindings: StatementBindings::Named(vec![
@@ -581,6 +607,7 @@ fn rewrite_statement(
                 "@moved",
                 &serde_json::Value::from(moved.to_vec()).to_string(),
             ),
+            text_binding("@lineage_id", lineage_id.text().as_str()),
         ]),
         expected_row_count: None,
     }

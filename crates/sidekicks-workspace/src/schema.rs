@@ -150,6 +150,10 @@ CREATE TABLE repo_mounts (
   -- The project an attached mount serves; NULL on a chat's managed mount, and
   -- on a detached mount once its project is forgotten.
   project_id      TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  -- The first mount of the line a re-attach and a move continue, its own id at attach; never
+  -- cleared, so a forgotten project's mounts keep it. Capture folders are named for it. Only a
+  -- managed mount's row is ever deleted, and its line is itself, since a managed mount never moves.
+  lineage_id      TEXT NOT NULL REFERENCES repo_mounts(id),
   state           TEXT NOT NULL DEFAULT '{attached_state}'
                   CHECK(state IN ({mount_states})),
   attached_at     TEXT NOT NULL,

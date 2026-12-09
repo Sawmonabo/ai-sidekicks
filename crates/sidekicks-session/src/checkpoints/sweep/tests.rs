@@ -21,6 +21,7 @@ use sidekicks_workspace::git::process::{GitCall, GitRunner, in_folder, test_git_
 use sidekicks_workspace::git::turn_snapshot::capture::CheckoutCaptureInput;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::CAPTURES_SEGMENT;
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
+use sidekicks_workspace::test_rows::workspace_mount_id;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -129,6 +130,7 @@ async fn a_deleted_runs_objects_go_and_every_capture_the_store_holds_stays_whole
                     owner_folder: owner.clone(),
                     execution_root: repository.clone(),
                     checkout_root: repository.clone(),
+                    lineage_id: workspace_mount_id(),
                     captured_at: jiff::Timestamp::now(),
                 },
             )
@@ -184,7 +186,12 @@ async fn a_deleted_runs_objects_go_and_every_capture_the_store_holds_stays_whole
     // The prune's mark, written before its ref delete.
     fixture
         .packing
-        .mark_reclaim_due(&owner, &repository.join(".git"), deleted_run)
+        .mark_reclaim_due(
+            &owner,
+            &repository.join(".git"),
+            workspace_mount_id(),
+            deleted_run,
+        )
         .await
         .expect("the folder is marked");
     let mark = folder.join(RECLAIMS).join(deleted_run.to_string());

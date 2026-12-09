@@ -18,6 +18,8 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::terminal::{TERMINAL_WRITES_WAITING_LIMIT, TerminalId};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerError, TransportId};
+#[cfg(test)]
+use sidekicks_std::pause_point::PausePoint;
 use sidekicks_terminal::TerminalWriteError;
 use tokio::runtime::Handle;
 
@@ -66,6 +68,10 @@ pub struct ShellInput {
     waiting_writes: Mutex<HashMap<TransportId, usize>>,
     /// The daemon's runtime, which a paste's close started from a drop runs on.
     runtime: Handle,
+    /// Where a test holds an admitted write under the lease's lock, before it takes the pastes'
+    /// lock.
+    #[cfg(test)]
+    pub(crate) hand_over_pause: PausePoint,
 }
 
 /// A write past its admission step, a connection's counted as waiting until it is answered.
@@ -99,6 +105,8 @@ impl ShellInput {
             pastes: Mutex::new(ShellPastes::default()),
             waiting_writes: Mutex::new(HashMap::new()),
             runtime,
+            #[cfg(test)]
+            hand_over_pause: PausePoint::default(),
         })
     }
 
@@ -152,9 +160,16 @@ impl ShellInput {
 
     /// Leaves open the paste the pane `output_subscription_id` had open when that subscription
     /// ended, so the parts the pane sends again on its next subscription continue it. Typed keys,
-    /// another paste or the shell's end close it first.
+    /// another paste or the shell's end close it first. Called under the lease's lock, so no part
+    /// the pane sent before its end reopens the paste after it as one not left open.
     pub(crate) fn leave_paste_of(&self, output_subscription_id: SubscriptionId) {
         self.lock_pastes().leave(output_subscription_id);
+    }
+
+    /// Whether the shell has a paste open.
+    #[cfg(test)]
+    pub(crate) fn has_open_paste(&self) -> bool {
+        self.lock_pastes().is_open()
     }
 
     /// Closes the open paste whichever pane it came through, as the shell changes holder, so the
@@ -166,7 +181,8 @@ impl ShellInput {
         self.queue_unawaited(closing, "a paste open as its holder changed");
     }
 
-    /// Forgets the open paste and the answers it held, for a shell that takes no more input.
+    /// Forgets the open paste and the answers it held, for a shell that takes no more input, and
+    /// opens none after, so a part sent after the shell's end leaves no paste open.
     pub(crate) fn clear_pastes(&self) {
         self.lock_pastes().clear();
     }
@@ -204,6 +220,8 @@ impl ShellInput {
         // Read from the screen before the pastes' lock, which the screen's answers take under its.
         let is_bracketed = matches!(input, ShellWriteInput::Paste(_))
             && (self.hooks.is_bracketed_paste_requested)();
+        #[cfg(test)]
+        self.hand_over_pause.pass_blocking();
         let mut pastes = self.lock_pastes();
         let inputs = match input {
             ShellWriteInput::Keys(text) => {

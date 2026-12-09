@@ -201,6 +201,11 @@ async fn a_purge_leaves_nothing_of_the_session_readable_in_the_file_or_its_log()
              VALUES ('{checkpoint_id}', '{session}', 1, '{lead_run}', 1, 0, 1, '{at}');
              INSERT INTO checkpoint_commands (window_id, checkpoint_id, command, started_at)
              VALUES ('{window_id}', '{checkpoint_id}', '{MARKER}', '{at}');
+             INSERT INTO checkpoint_uncaptured_turns (run_id, turn_number, checkpoint_id, cause,
+               ended_at)
+             VALUES ('{lead_run}', 1, '{checkpoint_id}', 'serviceStopped', '{at}');
+             INSERT INTO checkpoint_turn_end_marks (run_id, settled_through)
+             VALUES ('{lead_run}', 1);
              INSERT INTO checkpoint_shadows (shadow_id, session_id, path, not_kept_reason,
                taken_at, time_precision, is_current)
              VALUES ('{shadow_id}', '{session}', '/repo/{MARKER}.bin', 'failed', 1, 1, 1);
@@ -271,13 +276,19 @@ async fn a_purge_leaves_nothing_of_the_session_readable_in_the_file_or_its_log()
             lead_run,
         ),
         ("send_now_requests WHERE target_run_id = ?1", lead_run),
-        // A checkpoint, its open window, the shadow the window stands on and the version naming
-        // it, the session's folder on another volume, and an undo's kept outcome.
+        // A checkpoint, its open window, a turn end it did not capture, the run's turn-end mark,
+        // the shadow the window stands on and the version naming it, the session's folder on
+        // another volume, and an undo's kept outcome.
         ("session_checkpoints WHERE session_id = ?1", session),
         (
             "checkpoint_commands WHERE window_id = ?1",
             window_id.as_str(),
         ),
+        (
+            "checkpoint_uncaptured_turns WHERE checkpoint_id = ?1",
+            checkpoint_id.as_str(),
+        ),
+        ("checkpoint_turn_end_marks WHERE run_id = ?1", lead_run),
         (
             "checkpoint_versions WHERE checkpoint_id = ?1",
             checkpoint_id.as_str(),

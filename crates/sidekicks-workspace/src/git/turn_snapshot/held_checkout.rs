@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_platforms::{path_from_program_output, real_path};
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 
@@ -76,10 +77,11 @@ pub(crate) enum CaptureStartFailure {
 
 /// Checks the git for the project at `place` against the features the capture needs, checks the
 /// supplied checkout against the live tree, finds whether it is sparse, takes its lock in
-/// `checkout_lock` and opens, or makes, its capture folder through `packing`, in that order, so
-/// nothing is written before every check passes; a folder it makes is recorded in `packing` as
-/// made. Fails with `BelowFloor` when the git lacks a feature, reporting it once per place and
-/// feature through `floor_reports`, and with the failed step otherwise.
+/// `checkout_lock` and opens, or makes, its capture folder of the mount lineage `lineage_id`
+/// through `packing`, in that order, so nothing is written before every check passes; a folder it
+/// makes is recorded in `packing` as made. Fails with `BelowFloor` when the git lacks a feature,
+/// reporting it once per place and feature through `floor_reports`, and with the failed step
+/// otherwise.
 pub(crate) async fn hold_checkout<'lock>(
     git: &GitRunner,
     place: Option<&Place>,
@@ -87,6 +89,7 @@ pub(crate) async fn hold_checkout<'lock>(
     packing: &CapturePacking,
     floor_reports: &GitFloorReports,
     roots: CaptureRoots<'_>,
+    lineage_id: RepoMountId,
 ) -> Result<HeldCheckout<'lock>, CaptureStartFailure> {
     use CaptureStep as Step;
 
@@ -113,12 +116,16 @@ pub(crate) async fn hold_checkout<'lock>(
         )
     })?;
     let hold = checkout_lock.acquire(checkout_key).await;
-    let capture_folder =
-        CaptureFolder::open_or_create(git, place, packing, roots.owner_folder, &git_common_folder)
-            .await
-            .map_err(|failure| {
-                CaptureStartFailure::Failed(Step::OpenCaptureFolder, failure.into())
-            })?;
+    let capture_folder = CaptureFolder::open_or_create(
+        git,
+        place,
+        packing,
+        roots.owner_folder,
+        &git_common_folder,
+        lineage_id,
+    )
+    .await
+    .map_err(|failure| CaptureStartFailure::Failed(Step::OpenCaptureFolder, failure.into()))?;
     if capture_folder.is_made_in_this_run() {
         packing.record_made_folder(capture_folder.folder());
     }

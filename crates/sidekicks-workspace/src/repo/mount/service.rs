@@ -70,11 +70,11 @@ static INSERT_ATTACHED_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     let origin = <&'static str>::from(MountOrigin::Attached);
     format!(
         "INSERT INTO repo_mounts (
-    id, machine_id, local_path, canonical_root, place, vcs_type, origin, project_id, state,
-    attached_at, updated_at, metadata
+    id, machine_id, local_path, canonical_root, place, vcs_type, origin, project_id, lineage_id,
+    state, attached_at, updated_at, metadata
   )
   SELECT @id, @machine_id, @local_path, @canonical_root, @place, @vcs_type, '{origin}',
-         @project_id, '{attached}', @now, @now,
+         @project_id, @id, '{attached}', @now, @now,
          json_set('{{}}', '{COMMON_DIR_METADATA_PATH}', @common_dir,
                   '{ROOT_COMMIT_METADATA_PATH}', @root_commit)
    WHERE NOT EXISTS (
@@ -91,10 +91,10 @@ static INSERT_MANAGED_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO repo_mounts (
     id, machine_id, local_path, canonical_root, place, vcs_type, origin, managed_session_id,
-    state, attached_at, updated_at
+    lineage_id, state, attached_at, updated_at
   ) VALUES (
     @id, @machine_id, @canonical_root, @canonical_root, @place, '{}', '{}', @managed_session_id,
-    '{}', @now, @now
+    @id, '{}', @now, @now
   )",
         <&'static str>::from(VcsType::Git),
         <&'static str>::from(MountOrigin::Managed),

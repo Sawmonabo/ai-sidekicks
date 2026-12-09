@@ -367,6 +367,7 @@ fn uncaptured_window(
         commit_before: None,
         git_common_dir: None,
         ignored_folders: Vec::new(),
+        repo_mount_id: None,
         command: "make".to_owned(),
         tool_call_id: None,
     }

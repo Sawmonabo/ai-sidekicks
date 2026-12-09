@@ -9,6 +9,7 @@ use crate::git::process::{read_git_common_folder, test_git_runner_with_environme
 use crate::git::turn_snapshot::capture_folder::CaptureFolder;
 use crate::git::turn_snapshot::capture_steps::{SnapshotCheckout, index_lock_path};
 use crate::git::turn_snapshot::repack::CapturePacking;
+use crate::test_rows::workspace_mount_id;
 
 // The three settings each call on the kept index carries, as `-c` values.
 const GUARDS: [&str; 3] = [
@@ -38,6 +39,7 @@ async fn the_kept_index_is_seeded_with_its_guards_and_again_only_when_head_moves
         &CapturePacking::new(git.clone(), Arc::default()),
         &root.path().join("owner"),
         &git_common_folder,
+        workspace_mount_id(),
     )
     .await
     .expect("the capture folder is made");

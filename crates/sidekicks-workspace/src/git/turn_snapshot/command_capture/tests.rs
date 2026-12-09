@@ -23,6 +23,7 @@ use crate::git::turn_snapshot::service::test_support::{
     service_reading, turn_of, utf8,
 };
 use crate::git::worktree::schema::schema_parts;
+use crate::test_rows::workspace_mount_id;
 
 // Past the size bound, so a file of this size is never hashed.
 const ELEVEN_MIB: u64 = 11 * 1024 * 1024;
@@ -86,7 +87,7 @@ async fn a_before_capture_stages_ignored_files_outside_ignored_folders_and_leave
         .await
         .expect("the before-capture is taken");
     let turn = turns
-        .capture_turn_snapshot(None, &turn_of(&repository, &owner, minted_run_id(), 0))
+        .capture_turn(None, &turn_of(&repository, &owner, minted_run_id(), 0))
         .await;
 
     let capture_folder = made_capture_folder(&git, &owner, &repository).await;
@@ -358,6 +359,7 @@ pub(super) fn command_in(repository: &Path, owner: &Path) -> CheckoutCaptureInpu
         owner_folder: owner.to_path_buf(),
         execution_root: repository.to_path_buf(),
         checkout_root: repository.to_path_buf(),
+        lineage_id: workspace_mount_id(),
         captured_at: Timestamp::from_second(CAPTURED_SECOND).expect("the instant is in range"),
     }
 }

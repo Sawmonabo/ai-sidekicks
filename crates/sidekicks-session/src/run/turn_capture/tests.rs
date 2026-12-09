@@ -1,7 +1,9 @@
 use std::ffi::OsString;
+use std::future::ready;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rusqlite::OptionalExtension as _;
 use sidekicks_contracts::event::envelope::SourcePosition;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -17,15 +19,17 @@ use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
 use sidekicks_workspace::git::process::test_repository::make_test_repository;
 use sidekicks_workspace::git::process::{GitCall, GitRunner, test_git_runner};
 use sidekicks_workspace::git::turn_snapshot::capture::GitFloorReports;
+use sidekicks_workspace::git::turn_snapshot::diagnostics::CaptureStep;
 use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
-use sidekicks_workspace::git::turn_snapshot::service::{
-    TURN_SNAPSHOT_PRUNE_STATEMENT_CAPACITY, TurnSnapshotService,
-};
+use sidekicks_workspace::git::turn_snapshot::service::TurnSnapshotService;
+use sidekicks_workspace::git::turn_snapshot::service::prune::TURN_SNAPSHOT_PRUNE_STATEMENT_CAPACITY;
 use sidekicks_workspace::git::worktree::test_rows::{RunContextRow, insert_worktree_rows};
 use tempfile::TempDir;
 
-use super::{TURN_CAPTURE_STATEMENT_CAPACITY, TurnCapture};
-use crate::checkpoints::schema::schema_parts;
+use super::{TURN_CAPTURE_STATEMENT_CAPACITY, TurnCapture, TurnCapturing};
+use crate::checkpoints::schema::{UncapturedTurnCause, schema_parts};
+use crate::checkpoints::store::newest_checkpoint;
+use crate::checkpoints::store::uncovered::{UncapturedTurnEnd, UncoveredWork, uncovered_work};
 use crate::run::engine::RunEngine;
 use crate::run::engine::test_fixture::{insert_run, test_engine};
 use crate::run::engine::undo::RunCut;
@@ -38,10 +42,10 @@ use crate::run::state_change::RunWriteCompanions;
 #[tokio::test]
 async fn a_late_end_after_a_rollback_and_a_restart_lands_where_its_turn_started() {
     let fixture = Fixture::new().await;
-    let capturing = fixture.capture().start(&fixture.log.followers);
+    let capturing = fixture.capture().start(&fixture.log.followers, ready(()));
     fixture.start_turn(fixture.run_id).await;
     fixture.end_turn(fixture.run_id, 1).await;
-    capturing.stop().await;
+    stop(capturing).await;
     let cut = RunCut {
         run_id: fixture.run_id,
         target_position: SourcePosition(SafeInt::ZERO),
@@ -56,14 +60,136 @@ async fn a_late_end_after_a_rollback_and_a_restart_lands_where_its_turn_started(
     fixture.start_turn(fixture.run_id).await;
     fixture.start_turn(fixture.run_id).await;
 
-    let capturing = fixture.capture().start(&fixture.log.followers);
+    let capturing = fixture.capture().start(&fixture.log.followers, ready(()));
     fixture.end_turn(fixture.run_id, 2).await;
-    capturing.stop().await;
+    stop(capturing).await;
 
     assert_eq!(
         fixture.snapshot_refs().await,
         vec![fixture.snapshot_ref(0, 1), fixture.snapshot_ref(1, 1)]
     );
+}
+
+// Killed by a failed capture that records nothing, one recorded under no checkpoint the undo
+// reaches or without its step, one that records a captured end too, a start that records no turn
+// end the last run left with neither a snapshot nor a row, one that records a captured one, one
+// that records nothing, or the turn end stopped, where git cannot open the capture folder, one
+// that leaves an unchecked row once the ref is there, and one that moves no run's mark past the
+// turn ends a row records: the first capture ends with no mark written, as a crash leaves it, and
+// a start runs while a file stands where the capture folder was; with it back, the run's checkout
+// stops being the top level of its tree, so turn 2's capture fails its first check, turn 3 ends
+// while no capture follows, and the last start finds the run's mark gone, as a crash before its
+// write leaves it.
+#[tokio::test]
+async fn a_turn_end_whose_capture_fails_is_named_by_the_dry_run_and_a_captured_one_is_not() {
+    let fixture = Fixture::new().await;
+    let capturing = fixture.capture().start(&fixture.log.followers, ready(()));
+    fixture.start_turn(fixture.run_id).await;
+    let point = newest_checkpoint(&fixture.database.reader(), fixture.session_id)
+        .expect("the checkpoint reads")
+        .expect("the turn's start kept a checkpoint")
+        .checkpoint;
+    let turn_end = |turn_number, cause, failed_step| {
+        UncoveredWork::TurnEnd(UncapturedTurnEnd {
+            run_id: fixture.run_id,
+            turn_number: SafeInt::new(turn_number).expect("a turn number"),
+            cause,
+            failed_step,
+        })
+    };
+    fixture.end_turn(fixture.run_id, 1).await;
+    capturing.stop_capturing().await;
+    drop(capturing);
+
+    let capture_folder = fixture.capture_folder();
+    let aside = session_storage_folder(&fixture.data_folder, &fixture.session_id).join("aside");
+    std::fs::rename(&capture_folder, &aside).expect("the test moves the capture folder aside");
+    std::fs::write(&capture_folder, "").expect("a file stands where the capture folder was");
+    let capture = fixture.capture();
+    let capturing = capture.start(&fixture.log.followers, ready(()));
+    let last_run = capture
+        .wait_for_last_run()
+        .await
+        .expect("the start lists the turn ends");
+    stop(capturing).await;
+    let reader = fixture.database.reader();
+    assert_eq!(
+        uncovered_work(&reader, last_run, fixture.session_id, &point, &[])
+            .expect("the dry run reads"),
+        vec![turn_end(1, UncapturedTurnCause::CaptureUnchecked, None)]
+    );
+    std::fs::remove_file(&capture_folder).expect("the test removes the file");
+    std::fs::rename(&aside, &capture_folder).expect("the test moves the capture folder back");
+    fixture
+        .database
+        .reader()
+        .execute(
+            "UPDATE run_execution_contexts SET checkout_root = execution_root WHERE run_id = ?1",
+            [fixture.run_id.to_string()],
+        )
+        .expect("the test moves the recorded checkout to the nested folder");
+
+    let capture = fixture.capture();
+    let capturing = capture.start(&fixture.log.followers, ready(()));
+    capture
+        .wait_for_last_run()
+        .await
+        .expect("the start lists the turn ends");
+    fixture.start_turn(fixture.run_id).await;
+    fixture.end_turn(fixture.run_id, 2).await;
+    stop(capturing).await;
+    fixture.start_turn(fixture.run_id).await;
+    fixture.end_turn(fixture.run_id, 3).await;
+    let capture = fixture.capture();
+    let capturing = capture.start(&fixture.log.followers, ready(()));
+    capture
+        .wait_for_last_run()
+        .await
+        .expect("the start lists the turn ends");
+    stop(capturing).await;
+    let settled_through = fixture.turn_end_mark();
+    assert!(settled_through.is_some(), "the start wrote the run's mark");
+    fixture
+        .database
+        .reader()
+        .execute(
+            "DELETE FROM checkpoint_turn_end_marks WHERE run_id = ?1",
+            [fixture.run_id.to_string()],
+        )
+        .expect("the test drops the run's mark");
+    let capture = fixture.capture();
+    let capturing = capture.start(&fixture.log.followers, ready(()));
+    let last_run = capture
+        .wait_for_last_run()
+        .await
+        .expect("the start lists the turn ends");
+    stop(capturing).await;
+    assert_eq!(fixture.turn_end_mark(), settled_through);
+
+    assert_eq!(
+        fixture.snapshot_refs().await,
+        vec![fixture.snapshot_ref(0, 1)]
+    );
+    let uncovered = uncovered_work(&reader, last_run, fixture.session_id, &point, &[])
+        .expect("the dry run reads");
+    assert_eq!(
+        uncovered,
+        vec![
+            turn_end(
+                2,
+                UncapturedTurnCause::StepFailed,
+                Some(CaptureStep::VerifyCheckoutRoot)
+            ),
+            turn_end(3, UncapturedTurnCause::ServiceStopped, None),
+        ]
+    );
+}
+
+// Stops `capturing` as the daemon's stop does: the captures first, then their cut and the runs'
+// marks, then the follow as it is dropped.
+async fn stop(capturing: TurnCapturing) {
+    capturing.stop_capturing().await;
+    capturing.finish().await;
 }
 
 /// A run of its own session in a repository whose execution root is a folder below its checkout,
@@ -143,6 +269,7 @@ impl Fixture {
             )),
             Arc::new(|_: &SessionId| None),
             Arc::clone(&self.snapshots),
+            Arc::clone(&self.log.writer),
             self.data_folder.clone(),
         ))
     }
@@ -212,6 +339,19 @@ impl Fixture {
             "refs/sidekicks/runs/{}/epoch-{epoch}/turn-{turn}",
             self.run_id
         )
+    }
+
+    // The sequence the run's turn ends are settled through, as its mark keeps it.
+    fn turn_end_mark(&self) -> Option<i64> {
+        self.database
+            .reader()
+            .query_row(
+                "SELECT settled_through FROM checkpoint_turn_end_marks WHERE run_id = ?1",
+                [self.run_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("the run's mark reads")
     }
 }
 

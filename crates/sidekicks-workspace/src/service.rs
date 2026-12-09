@@ -137,7 +137,7 @@ static BIND_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| {
 static SELECT_ATTACHED_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT id, local_path, canonical_root, place, managed_session_id,
-        json_extract(metadata, '{COMMON_DIR_METADATA_PATH}')
+        json_extract(metadata, '{COMMON_DIR_METADATA_PATH}'), lineage_id
    FROM repo_mounts
   WHERE id = @repo_mount_id AND state = '{}'",
         <&'static str>::from(RepoMountState::Attached)
@@ -286,6 +286,8 @@ pub(crate) struct AttachedMount {
     pub(crate) managed_session_id: Option<SessionId>,
     /// The git common folder recorded at attach; `None` on a managed mount.
     pub(crate) common_folder_anchor: Option<PathBuf>,
+    /// The mount's lineage, which its capture folders are named for.
+    pub(crate) lineage_id: RepoMountId,
 }
 
 impl WorkspaceService {
@@ -847,6 +849,7 @@ fn read_attached_mount(
                     place: place_column(row, 3)?,
                     managed_session_id: optional_text_column(row, 4, |text| SessionId::new(&text))?,
                     common_folder_anchor: row.get::<_, Option<String>>(5)?.map(PathBuf::from),
+                    lineage_id: text_column(row, 6, |text| RepoMountId::new(&text))?,
                 })
             },
         )

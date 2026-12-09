@@ -13,6 +13,7 @@ use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_session::checkpoints::sweep::{
     CHECKPOINT_SWEEP_INTERVAL, CheckpointSweep, checkpoint_sweep_job,
 };
+use sidekicks_session::run::turn_capture::TurnCapture;
 use sidekicks_std::scheduler::{JobCadence, JobCondition, ScheduleError, Scheduler};
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::database::writer::jobs::{OPTIMIZE_INTERVAL, PASSIVE_CHECKPOINT_INTERVAL};
@@ -54,6 +55,8 @@ pub(crate) struct JobDeps {
     pub(crate) version: ReleaseVersion,
     /// The sweep over every capture folder and owed folder.
     pub(crate) checkpoint_sweep: Arc<CheckpointSweep>,
+    /// The turn-end capture, whose runs' marks each sweep writes.
+    pub(crate) turn_capture: Arc<TurnCapture>,
 }
 
 /// Why a job could not be scheduled.
@@ -106,6 +109,7 @@ pub(crate) async fn schedule_jobs(
         bun,
         version,
         checkpoint_sweep,
+        turn_capture,
     } = deps;
     scheduler.schedule_job(
         "passive checkpoint",
@@ -160,7 +164,7 @@ pub(crate) async fn schedule_jobs(
             first_delay: Duration::ZERO,
             interval: CHECKPOINT_SWEEP_INTERVAL,
         },
-        checkpoint_sweep_job(checkpoint_sweep),
+        checkpoint_sweep_job(checkpoint_sweep, turn_capture),
     )?;
     backups
         .schedule_daily(scheduler)

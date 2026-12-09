@@ -4,7 +4,8 @@
 //! owner and repository: packing what no ref of the repository reaches, packing again a capture
 //! whose own pack failed, reclaiming a deleted run's objects and folding the packs; then it walks
 //! each session due a walk for the copies and clones no row names. A session marked for its purge
-//! is left to the purge.
+//! is left to the purge. Each pass ends by reading the turn ends the last run left where the
+//! start's read of them failed, and with one write of the runs' turn-end marks that moved.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -18,6 +19,7 @@ use futures::future::BoxFuture;
 use rusqlite::{Connection, named_params};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
@@ -27,7 +29,6 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::ScheduledJobOutcome;
 use sidekicks_std::scheduler::budget::{
     BudgetTerm, FailedAfterWork, JobBudget, JobWorkload, MeteredJobOutcome, metered_job,
-    run_blocking,
 };
 use sidekicks_store::data_folder::{session_storage_folder, workflow_run_folder};
 use sidekicks_store::database::connection::read_pool::{
@@ -49,6 +50,7 @@ use crate::checkpoints::store::shadows::{
 };
 use crate::checkpoints::sweep::orphans::OrphanWalks;
 use crate::checkpoints::volume_folders::{VolumeFolderRemoval, remove_volume_folder};
+use crate::run::turn_capture::TurnCapture;
 
 mod orphans;
 
@@ -71,8 +73,10 @@ const FROM_WORKFLOW_RUN: i64 = 2;
 
 // Every owner's repository, three parts, each leaving out an owner whose session is marked for its
 // purge: a session run's, from its context; a window's; and a workflow run's, from its context.
-// Released contexts stay in, since a capture folder outlives its run. The contexts come first, so
-// a pair keeps their spelling and place over a window's.
+// Released contexts stay in, since a capture folder outlives its run. The contexts come first, so a
+// pair keeps their spelling and place over a window's. Each row names the lineage of the mount its
+// checkout was on, whatever the mount's state, which its capture folder is named for: a context's
+// workspace's mount, and the mount a window recorded.
 static PAIRS_SQL: LazyLock<String> = LazyLock::new(|| {
     let purge_requested = <&'static str>::from(SessionState::PurgeRequested);
     let unmarked = |session: &str| {
@@ -83,7 +87,7 @@ static PAIRS_SQL: LazyLock<String> = LazyLock::new(|| {
     };
     format!(
         "SELECT DISTINCT {FROM_RUN_CONTEXT} AS source, context.session_id, NULL, NULL,
-       context.git_common_dir, mount.place
+       context.git_common_dir, mount.place, mount.lineage_id
   FROM run_execution_contexts AS context
   JOIN workspaces AS workspace ON workspace.id = context.workspace_id
   JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
@@ -91,15 +95,16 @@ static PAIRS_SQL: LazyLock<String> = LazyLock::new(|| {
    AND {context_unmarked}
 UNION
 SELECT DISTINCT {FROM_WINDOW}, checkpoint.session_id, NULL, NULL, command.git_common_dir,
-       sessions.place
+       sessions.place, mount.lineage_id
   FROM checkpoint_commands AS command
   JOIN session_checkpoints AS checkpoint ON checkpoint.checkpoint_id = command.checkpoint_id
+  JOIN repo_mounts AS mount ON mount.id = command.repo_mount_id
   LEFT JOIN sessions ON sessions.id = checkpoint.session_id
  WHERE command.git_common_dir IS NOT NULL
    AND {window_unmarked}
 UNION
 SELECT DISTINCT {FROM_WORKFLOW_RUN}, run.session_id, version.definition_id, run.id,
-       context.git_common_dir, mount.place
+       context.git_common_dir, mount.place, mount.lineage_id
   FROM workflow_runs AS run
   JOIN workflow_versions AS version ON version.id = run.workflow_version_id
   JOIN run_execution_contexts AS context ON context.run_id = run.id
@@ -113,12 +118,14 @@ SELECT DISTINCT {FROM_WORKFLOW_RUN}, run.session_id, version.definition_id, run.
     )
 });
 
-// One session's windows with a before-capture, both captures of each.
+// One session's windows with a before-capture, both captures of each, and the lineage of the mount
+// each recorded.
 const WINDOW_POINTS_SQL: &str = "SELECT command.git_common_dir, command.commit_before,
        command.tree_before, command.head_before, command.commit_after, command.tree_after,
-       command.head_after
+       command.head_after, mount.lineage_id
   FROM checkpoint_commands AS command
   JOIN session_checkpoints AS checkpoint ON checkpoint.checkpoint_id = command.checkpoint_id
+  JOIN repo_mounts AS mount ON mount.id = command.repo_mount_id
  WHERE checkpoint.session_id = @sessionId AND command.git_common_dir IS NOT NULL";
 
 /// What the sweep is built from.
@@ -178,11 +185,13 @@ pub enum CheckpointSweepError {
     Write(#[from] WriteError),
 }
 
-/// One owner's capture folder for one repository: the owner's folder and the repository's common
-/// git folder by its canonical path, so every spelling of one repository is one pair.
+/// One owner's capture folder for one repository: the owner's folder, the mount lineage the folder
+/// is named for, and the repository's common git folder by its canonical path, so every spelling of
+/// one repository is one pair and two lineages at one folder are two.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PairKey {
     owner_folder: PathBuf,
+    lineage_id: RepoMountId,
     common_folder: PathBuf,
 }
 
@@ -209,6 +218,7 @@ struct PairRow {
     workflow_run: Option<(WorkflowDefinitionId, WorkflowRunId)>,
     common_folder: String,
     place: Option<Place>,
+    lineage_id: RepoMountId,
 }
 
 /// What a sweep pass counts its work in.
@@ -277,15 +287,30 @@ const CHECKPOINT_SWEEP_BUDGET: JobBudget<CheckpointSweepWorkUnit> = JobBudget::n
 ]);
 
 /// The job the daemon's start schedules: one sweep pass per run, metered against its processor
-/// budget. Fails when a part's read or write failed, after every part ran.
+/// budget, then `turn_capture`'s read of the turn ends the last run left where the start's read of
+/// them failed, and one write of its marks that moved, both cut by the job's stop. Fails when a
+/// part's read or write failed, after every part ran.
 pub fn checkpoint_sweep_job(
     sweep: Arc<CheckpointSweep>,
+    turn_capture: Arc<TurnCapture>,
 ) -> impl FnMut(CancellationToken) -> BoxFuture<'static, ScheduledJobOutcome> + Send + 'static {
     metered_job(
         CHECKPOINT_SWEEP_BUDGET,
         Box::new(move |stop| {
             let sweep = Arc::clone(&sweep);
-            async move { run_metered_pass(&sweep, &stop).await }.boxed()
+            let turn_capture = Arc::clone(&turn_capture);
+            async move {
+                let outcome = run_metered_pass(&sweep, &stop).await;
+                let turn_ends = stop.run_until_cancelled(async {
+                    turn_capture.settle_last_run_again().await;
+                    turn_capture.write_marks().await;
+                });
+                if turn_ends.await.is_none() {
+                    tracing::debug!("the sweep's stop cut its pass over the runs' turn ends");
+                }
+                outcome
+            }
+            .boxed()
         }),
     )
 }
@@ -400,7 +425,12 @@ impl CheckpointSweep {
                 break;
             }
             let removed_folder = folder.clone();
-            match run_blocking(move || remove_volume_folder(&removed_folder)).await {
+            let removing = self
+                .deps
+                .packing
+                .folder_work()
+                .run_blocking(move || remove_volume_folder(&removed_folder));
+            match removing.await {
                 Ok(Ok(VolumeFolderRemoval::Removed)) => {
                     deletes.push(delete_owed_folder_statement(&folder.folder));
                 }
@@ -481,6 +511,7 @@ impl CheckpointSweep {
                     pair.place.as_ref(),
                     &pair.key.owner_folder,
                     &pair.common_folder,
+                    pair.key.lineage_id,
                     last.as_ref(),
                     &window_points.points,
                     &window_points.kept_commits,
@@ -566,6 +597,7 @@ impl CheckpointSweep {
             };
             let key = PairKey {
                 owner_folder,
+                lineage_id: row.lineage_id,
                 common_folder,
             };
             let position = *positions.entry(key.clone()).or_insert_with(|| {
@@ -579,8 +611,9 @@ impl CheckpointSweep {
                 });
                 pairs.len() - 1
             });
+            let pair = &mut pairs[position];
             if row.source == FROM_WINDOW {
-                pairs[position].window_spellings.insert(row.common_folder);
+                pair.window_spellings.insert(row.common_folder);
             }
         }
         for pair in &mut pairs {
@@ -591,10 +624,10 @@ impl CheckpointSweep {
         Ok(pairs)
     }
 
-    // The points of `pair`'s session's windows on its repository, each window's before-capture
-    // and, once taken, its after-capture, the commit of every point of the session's windows
-    // whatever repository their rows spell, which the reclaim keeps, and the points of the windows
-    // whose spelling no longer resolves; each session's windows are read once a pass, into
+    // The points of `pair`'s session's windows on its repository and lineage, each window's
+    // before-capture and, once taken, its after-capture, the commit of every point of the session's
+    // windows whatever repository their rows spell, which the reclaim keeps, and the points of the
+    // windows whose spelling no longer resolves; each session's windows are read once a pass, into
     // `session_windows`. A workflow run's pair has none.
     async fn read_window_points(
         &self,
@@ -618,19 +651,22 @@ impl CheckpointSweep {
                 unread.insert(rows)
             }
         };
-        let points_spelled = |spellings: &HashSet<String>| -> Vec<SnapshotPoint> {
+        let points_spelled = |spellings: &HashSet<String>, is_own_lineage: bool| {
             rows.iter()
-                .filter(|(spelling, _)| spellings.contains(spelling))
-                .flat_map(|(_, points)| points.iter().cloned())
-                .collect()
+                .filter(|(spelling, lineage_id, _)| {
+                    spellings.contains(spelling)
+                        && (!is_own_lineage || *lineage_id == pair.key.lineage_id)
+                })
+                .flat_map(|(_, _, points)| points.iter().cloned())
+                .collect::<Vec<SnapshotPoint>>()
         };
         Ok(WindowPoints {
-            points: points_spelled(&pair.window_spellings),
+            points: points_spelled(&pair.window_spellings, true),
             kept_commits: rows
                 .iter()
-                .flat_map(|(_, points)| points.iter().map(|point| point.commit.clone()))
+                .flat_map(|(_, _, points)| points.iter().map(|point| point.commit.clone()))
                 .collect(),
-            unplaced_points: points_spelled(&pair.unplaced_spellings),
+            unplaced_points: points_spelled(&pair.unplaced_spellings, false),
         })
     }
 }
@@ -646,8 +682,8 @@ struct WindowPoints {
     unplaced_points: Vec<SnapshotPoint>,
 }
 
-// A window's recorded common git folder and its points.
-type WindowPointRow = (String, Vec<SnapshotPoint>);
+// A window's recorded common git folder, the lineage of the mount it recorded, and its points.
+type WindowPointRow = (String, RepoMountId, Vec<SnapshotPoint>);
 
 // The rows of the pairs' read, in its order.
 fn read_pair_rows(reader: &Connection) -> rusqlite::Result<Vec<PairRow>> {
@@ -663,13 +699,14 @@ fn read_pair_rows(reader: &Connection) -> rusqlite::Result<Vec<PairRow>> {
                 workflow_run: definition_id.zip(workflow_run_id),
                 common_folder: row.get(4)?,
                 place: place_column(row, 5)?,
+                lineage_id: text_column(row, 6, |text| RepoMountId::new(&text))?,
             })
         })?
         .collect()
 }
 
-// Each of `session_id`'s windows with a before-capture: its recorded common git folder and its
-// points.
+// Each of `session_id`'s windows with a before-capture: its recorded common git folder, its mount's
+// lineage and its points.
 fn read_window_point_rows(
     reader: &Connection,
     session_id: SessionId,
@@ -690,7 +727,8 @@ fn read_window_point_rows(
                         });
                     }
                 }
-                Ok((row.get(0)?, points))
+                let lineage_id = text_column(row, 7, |text| RepoMountId::new(&text))?;
+                Ok((row.get(0)?, lineage_id, points))
             },
         )?
         .collect()

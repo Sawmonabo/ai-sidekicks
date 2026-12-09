@@ -1,5 +1,5 @@
-//! Shell-table races that could leave duplicate shells, start a shell during deletion, or admit
-//! input from a disconnected pane.
+//! Shell-table races that could leave duplicate shells, start a shell during deletion, admit input
+//! from a disconnected pane, or open a paste for a pane that has ended.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,9 +18,14 @@ use tokio::sync::watch;
 use super::ShellTable;
 use crate::control_lease::{ShellConnection, ShellLeaseCaller};
 use crate::output::stream::ShellOutputSource;
+use crate::paste::ShellPastePart;
 use crate::test_table::{session, table_fixture};
+use crate::write::ShellWriteInput;
 
 const OTHER_SESSION: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c9d0f";
+const PASTE: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0301";
+/// The bound on each wait for a release the table started to land.
+const RELEASE_BOUND: Duration = Duration::from_secs(10);
 
 fn open_request(key: u8) -> TerminalOpenRequest {
     TerminalOpenRequest {
@@ -155,9 +160,6 @@ async fn a_deletion_ends_the_shell_an_open_under_way_starts_and_refuses_opens_un
 // lets the ended connection's pane bind the hold again before its subscription ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_s_end_releases_a_hold_as_a_disconnect_once_no_other_binding_remains() {
-    // The bound on each wait for a release the table started to land.
-    const RELEASE_BOUND: Duration = Duration::from_secs(10);
-
     let (_gate, gate_reader) = watch::channel(true);
     let fixture = table_fixture(gate_reader).await;
     let terminal_id = fixture
@@ -244,5 +246,86 @@ async fn a_connection_s_end_releases_a_hold_as_a_disconnect_once_no_other_bindin
             ]
         ),
         "{changes:?}"
+    );
+}
+
+// Fails when a paste part checked while its pane's subscription was open opens its paste after that
+// subscription's end, as a paste not left open, which the end's release of the hold then closes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paste_part_admitted_before_its_pane_s_end_is_handed_over_first_and_left_open() {
+    // How long the pane's end is given to finish while the part is held before its hand-over.
+    const END_WAIT: Duration = Duration::from_millis(500);
+
+    let (_gate, gate_reader) = watch::channel(true);
+    let fixture = table_fixture(gate_reader).await;
+    let terminal_id = fixture
+        .table
+        .open(open_request(1))
+        .await
+        .expect("the open answers")
+        .terminal_id;
+    let record = fixture
+        .table
+        .shared
+        .held_shell(&session(), &terminal_id)
+        .expect("the shell is held");
+    let pane = pane_caller("device", 1, 1);
+    let subscription_id = pane.output_subscription_id;
+    record.add_stream(subscription_id, pane.connection.transport_id);
+    record
+        .lease
+        .take(&pane, false)
+        .await
+        .expect("the device takes the shell");
+
+    // The paste's first part passes its check and is held before its hand-over.
+    let held = record.input.hand_over_pause.arm();
+    let writing = tokio::task::spawn_blocking({
+        let input = Arc::clone(&record.input);
+        move || {
+            let part = ShellPastePart {
+                paste_id: ClientUuid::new(PASTE.to_owned()).expect("the paste id is a UUID"),
+                output_subscription_id: subscription_id,
+                data: "first part".to_owned(),
+                is_last_part: false,
+            };
+            input.admit_write(pane, ShellWriteInput::Paste(part))
+        }
+    });
+    held.reached.await.expect("the part reaches its hand-over");
+    let ending = tokio::task::spawn_blocking({
+        let record = Arc::clone(&record);
+        move || record.end_output_subscription(subscription_id, TransportId(1))
+    });
+    // Waited out on the test's own thread, off the runtime's timer, since a worker may block on the
+    // lease's lock the held part keeps.
+    std::thread::sleep(END_WAIT);
+    let has_ended_while_held = ending.is_finished();
+    held.release
+        .send(())
+        .expect("the held part waits for its release");
+    writing
+        .await
+        .expect("the part's thread ends")
+        .expect("the part is admitted")
+        .answered()
+        .await
+        .expect("the part is answered");
+    ending.await.expect("the pane's end ends");
+    tokio::time::timeout(RELEASE_BOUND, async {
+        while record.lease.read_holder().await.holder.is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the pane's end releases the hold in time");
+
+    assert!(
+        !has_ended_while_held,
+        "the pane's end waits for the part checked before it"
+    );
+    assert!(
+        record.input.has_open_paste(),
+        "the part's paste stays open for the pane's next subscription"
     );
 }

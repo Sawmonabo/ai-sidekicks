@@ -26,6 +26,7 @@ use std::time::{Duration, SystemTime};
 
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::missing_entry::{MissingEntry as _, is_gone};
 use sidekicks_std::mutex_lock::lock;
@@ -41,6 +42,7 @@ use crate::git::turn_snapshot::capture_folder::{
 };
 use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::turn_snapshot::diagnostics::CaptureDiagnostic;
+use crate::git::turn_snapshot::folder_work::OwnerFolderWork;
 use crate::git::turn_snapshot::kept_index::remove_kept_indexes;
 use crate::git::turn_snapshot::refs::SNAPSHOT_REFS_PREFIX;
 use answers::{ObjectCounts, read_object_counts, read_points};
@@ -256,6 +258,9 @@ pub struct CapturePacking {
     began_at: SystemTime,
     /// The moved repositories whose capture folders are still carried to their new names.
     carries: CaptureCarries,
+    /// The file work in owners' folders the stop waits for: every blocking write and fold here,
+    /// and every one in a capture folder this packing opens.
+    folder_work: OwnerFolderWork,
 }
 
 impl CapturePacking {
@@ -272,7 +277,22 @@ impl CapturePacking {
             floor_reports,
             began_at: SystemTime::now(),
             carries: CaptureCarries::default(),
+            folder_work: OwnerFolderWork::default(),
         }
+    }
+
+    /// The file work in owners' folders the stop waits for, which a writer outside the snapshot
+    /// code, an edit's copy or a sweep's removal, runs its blocking writes as.
+    pub fn folder_work(&self) -> &OwnerFolderWork {
+        &self.folder_work
+    }
+
+    /// Ends every fold under way where it stands, then waits for every blocking write in owners'
+    /// folders begun and for the git trees a failed call left ending, so no write lands in an
+    /// owner's folder once this answers; called once every capture, pack and sweep is cut.
+    pub async fn end_folder_work(&self) {
+        self.folder_work.end().await;
+        self.git.wait_for_tree_ends().await;
     }
 
     /// The moved repositories whose capture folders are still carried, which every capture folder
@@ -356,9 +376,15 @@ impl CapturePacking {
                 format!("the capture folder {} is already there", to.display()),
             ));
         }
-        let moved = from.to_path_buf();
-        joined(tokio::task::spawn_blocking(move || remove_kept_indexes(&moved)).await)?;
-        tokio::fs::rename(from, to).await?;
+        let (moved, renamed) = (from.to_path_buf(), to.to_path_buf());
+        joined(
+            self.folder_work
+                .run_blocking(move || {
+                    remove_kept_indexes(&moved)?;
+                    std::fs::rename(&moved, &renamed)
+                })
+                .await,
+        )?;
         carry_kept(&mut lock(&self.packs_left_by_fold), from, to);
         carry_kept(&mut lock(&self.failed_folds), from, to);
         carry_kept(&mut lock(&self.failed_packs), from, to);
@@ -408,7 +434,7 @@ impl CapturePacking {
             let packing = Arc::clone(self);
             let place = place.cloned();
             // Off the caller's path; a stop that cuts it short loses nothing.
-            tokio::spawn(async move {
+            self.folder_work.spawn(async move {
                 if let Err(failure) = packing.fold_when_due(place.as_ref(), folder.clone()).await {
                     CaptureDiagnostic::FoldFailed {
                         capture_folder: folder,
@@ -421,22 +447,21 @@ impl CapturePacking {
     }
 
     /// One sweep pass over the capture folder of the owner whose folder is `owner_folder`, for the
-    /// repository whose common git folder is `common_folder`, running git for the project at
-    /// `place`, its blocking work charged to the meter of the metered run whose task calls, if any.
-    /// A repository whose common git folder is gone
-    /// answers `RepositoryGone` and keeps its capture folder; a capture folder a purge removed
-    /// before the pass's turn answers `Absent`. Every pass first removes the owner's capture
-    /// folders still being made and, once git has counted the folder's objects, git's temporaries
-    /// and the scratch indexes left in it, each once it is an hour old, a scratch index also once
-    /// it predates this daemon run. Skipped when the repository's refs read as `last_pass` left
-    /// them, read at `read_at`, and the folder holds no loose object, no capture whose own pack
-    /// failed and no fold is due, with no git process run once its object folders also read as
-    /// the last count left them; else the trees of the folder's captures and of `extra_points`
-    /// whose base no ref reaches are packed,
-    /// the captures whose tree is a loose object an hour old are packed again on their own base,
-    /// those loose objects are packed, a folder a prune marked once its run's refs are gone is
-    /// reclaimed from its refs, `extra_points` and its kept indexes, and the packs folded; a
-    /// folder holding a reclaim due is never skipped. The reclaim also keeps what each of
+    /// repository whose common git folder is `common_folder`, of the mount lineage `lineage_id`,
+    /// running git for the project at `place`, its blocking work charged to the meter of the
+    /// metered run whose task calls, if any. A repository whose common git folder is gone answers
+    /// `RepositoryGone` and keeps its capture folder; a capture folder a purge removed before the
+    /// pass's turn answers `Absent`. Every pass first removes the owner's capture folders still
+    /// being made and, once git has counted the folder's objects, git's temporaries and the scratch
+    /// indexes left in it, each once it is an hour old, a scratch index also once it predates this
+    /// daemon run. Skipped when the repository's refs read as `last_pass` left them, read at
+    /// `read_at`, and the folder holds no loose object, no capture whose own pack failed and no
+    /// fold is due, with no git process run once its object folders also read as the last count
+    /// left them; else the trees of the folder's captures and of `extra_points` whose base no ref
+    /// reaches are packed, the captures whose tree is a loose object an hour old are packed again
+    /// on their own base, those loose objects are packed, a folder a prune marked once its run's
+    /// refs are gone is reclaimed from its refs, `extra_points` and its kept indexes, and the packs
+    /// folded; a folder holding a reclaim due is never skipped. The reclaim also keeps what each of
     /// `kept_commits` reaches, a commit the folder lacks skipped, so a capture an owner's window
     /// recorded under another spelling of the repository stays whole; each of `unplaced_points`,
     /// recorded under a spelling that no longer resolves, whose commit the folder holds joins
@@ -451,6 +476,7 @@ impl CapturePacking {
         place: Option<&Place>,
         owner_folder: &Path,
         common_folder: &Path,
+        lineage_id: RepoMountId,
         last_pass: Option<&CaptureFolderPass>,
         extra_points: &[SnapshotPoint],
         kept_commits: &[GitObjectId],
@@ -460,12 +486,14 @@ impl CapturePacking {
         // Owner-wide and before the repository is resolved, so a half-made folder of a repository
         // since deleted is cleared too.
         let owner = owner_folder.to_path_buf();
-        joined(run_blocking(move || clear_partial_capture_folders(&owner)).await)
-            .map_err(PackingError::Folder)?;
-        let Some(capture_folder) = CaptureFolder::open_existing(self, owner_folder, common_folder)
-            .await
-            .map_err(PackingError::Folder)?
-        else {
+        joined(
+            self.folder_work
+                .run_blocking(move || clear_partial_capture_folders(&owner))
+                .await,
+        )
+        .map_err(PackingError::Folder)?;
+        let opening = CaptureFolder::open_existing(self, owner_folder, common_folder, lineage_id);
+        let Some(capture_folder) = opening.await.map_err(PackingError::Folder)? else {
             return Ok(CaptureFolderSweep::Absent);
         };
         // A deleted folder still resolves through its nearest parent, so the capture folder is
@@ -598,10 +626,11 @@ impl CapturePacking {
     ) -> Result<Vec<GitObjectId>, PackingError> {
         let (cleared, run_began_at) = (folder.to_path_buf(), self.began_at);
         joined(
-            run_blocking(move || {
-                clear_capture_folder_leftovers(&cleared, is_object_folder_walked, run_began_at)
-            })
-            .await,
+            self.folder_work
+                .run_blocking(move || {
+                    clear_capture_folder_leftovers(&cleared, is_object_folder_walked, run_began_at)
+                })
+                .await,
         )
         .map_err(PackingError::Folder)
     }
@@ -741,7 +770,9 @@ impl CapturePacking {
     ) -> Result<(), PackingError> {
         let pack_folder = folder.join(OBJECTS_SEGMENT).join(PACK_SEGMENT);
         joined(
-            tokio::task::spawn_blocking(move || remove_stale_temporary_packs(&pack_folder)).await,
+            self.folder_work
+                .run_blocking(move || remove_stale_temporary_packs(&pack_folder))
+                .await,
         )
         .map_err(PackingError::Folder)?;
         // No alternate attached, and never `-l`, which with a store attached would leave out every

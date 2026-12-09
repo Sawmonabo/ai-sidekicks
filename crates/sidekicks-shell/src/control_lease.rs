@@ -410,6 +410,15 @@ impl ShellControlLease {
         }
     }
 
+    /// Runs `between` under the lease's lock, which each write holds across its last check and its
+    /// hand-over, so `between` falls wholly before or wholly after both; a write in line behind a
+    /// change of holder is checked again as it is admitted. `between` must not block or call into
+    /// the lease.
+    pub(crate) fn run_between_writes<T>(&self, between: impl FnOnce() -> T) -> T {
+        let _state = self.shared.lock();
+        between()
+    }
+
     /// Ends a run's hold that `is_ended` picks, handing the shell back to the device hold kept
     /// aside, or to nobody.
     async fn release_run_hold(

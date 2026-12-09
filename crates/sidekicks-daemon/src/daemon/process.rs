@@ -45,9 +45,8 @@ use crate::daemon::process::repo_services::{RepoAttachments, RepoServices};
 use crate::daemon::process::session_services::{SessionAttachments, SessionServices};
 use crate::daemon::process::start::error::{DaemonStartError, DaemonStartFailure};
 use crate::daemon::process::start::options::DaemonStartOptions;
-use crate::daemon::process::stop::{
-    DaemonCommand, DaemonStopReason, close_data_folder_contents, stop_work,
-};
+use crate::daemon::process::stop::data_folder::close_data_folder_contents;
+use crate::daemon::process::stop::{DaemonCommand, DaemonStopReason, stop_work};
 use crate::daemon::process::supervision::ProcessStateTracker;
 use crate::daemon::process::workspace_services::WorkspaceWork;
 use crate::daemon::service_status::{StopRecord, record_start_failure};
@@ -157,7 +156,10 @@ pub(crate) struct DaemonProcess {
     pub(crate) restart_settle: Option<Arc<RestartSettle>>,
     /// The session services' follows of the log, ended by the stop with the chats' write watch.
     pub(crate) session_attachments: Option<SessionAttachments>,
-    /// The turn-end capture's follow, ended by the stop once the drivers can end no more turns.
+    /// The turn-end capture's follow: its captures stopped by the stop once the drivers can end no
+    /// more turns; at the data folder's close, before the database file, every capture and pack
+    /// still running is cut and waited out, the runs' marks are written, the file work in owners'
+    /// folders is ended and waited out, and the follow ends.
     pub(crate) turn_capturing: Option<TurnCapturing>,
     /// The start's recovery pass, kept past it so the stop waits out the name drops it left
     /// waiting on a session's kept turns.

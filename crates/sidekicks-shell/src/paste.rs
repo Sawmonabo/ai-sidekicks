@@ -5,7 +5,8 @@
 //! nothing else is written inside a paste. A paste whose subscription ends before its last part is
 //! left open, and its next part, sent again through the pane's next subscription, continues it, so
 //! the program reads one paste. An answer to the program that comes while a marked paste is open
-//! waits for its end mark, so it never lands inside the pasted text.
+//! waits for its end mark, so it never lands inside the pasted text. Once the shell has ended, no
+//! paste opens and no answer waits.
 
 use std::mem;
 
@@ -74,6 +75,8 @@ struct OpenPaste {
 #[derive(Default)]
 pub(crate) struct ShellPastes {
     open: Option<OpenPaste>,
+    /// Set once the shell takes no more input, after which no paste is kept open.
+    is_shell_ended: bool,
 }
 
 impl ShellPastes {
@@ -97,7 +100,7 @@ impl ShellPastes {
         };
         let mut paste = open.map_or_else(|| ShellPaste::new(is_bracketed), |open| open.paste);
         inputs.push(paste.encode_part(part.data, part.is_last_part));
-        if !part.is_last_part {
+        if !part.is_last_part && !self.is_shell_ended {
             self.open = Some(OpenPaste {
                 paste_id: part.paste_id,
                 owner: part.output_subscription_id,
@@ -143,9 +146,18 @@ impl ShellPastes {
         }
     }
 
-    /// Forgets the open paste and the answers it held, for a shell that takes no more input.
+    /// Forgets the open paste and the answers it held, for a shell that takes no more input, and
+    /// keeps no paste open after: a later part's bytes still go to the write, which finds the shell
+    /// ended, and every answer is handed back.
     pub(crate) fn clear(&mut self) {
         self.open = None;
+        self.is_shell_ended = true;
+    }
+
+    /// Whether a paste is open.
+    #[cfg(test)]
+    pub(crate) fn is_open(&self) -> bool {
+        self.open.is_some()
     }
 }
 
