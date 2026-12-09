@@ -12,7 +12,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::driver::codex::DESCRIPTOR;
-use crate::driver::codex::lifecycle::CodexDriver;
 use crate::driver::codex::run::control::CodexRunControl;
 use crate::driver::codex::run::turn_interrupt::{
     CodexRunningTurnInterrupt, CodexTurnInterrupt, TURN_INTERRUPT_METHOD,
@@ -26,7 +25,6 @@ use crate::driver::codex::session::establishment::helpers::reopen_registered_cod
 use crate::driver::codex::session::inbound::CodexSessionCall;
 use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::driver::codex::turn_evidence::CodexTurnStatus;
-use crate::driver::contract::error::DriverError;
 use crate::driver::prior_usage::read_prior_emitted;
 use crate::driver::run_control::{HelperStopOutcome, HelperStopParams, ReattachHelpersParams};
 use crate::port::usage_sink::UsageSink;
@@ -251,31 +249,6 @@ impl CodexRunControl {
                 },
             })
         })
-    }
-}
-
-impl CodexDriver {
-    /// Stops one helper from the console, its lead going on, answering how Codex took it; see the
-    /// run control's stop. Fails as that stop fails.
-    pub(crate) async fn stop_child_run(
-        &self,
-        params: HelperStopParams,
-    ) -> Result<HelperStopOutcome, DriverError> {
-        Ok(self.parts()?.run_control.stop_child_run(&params).await?)
-    }
-
-    /// Reopens a session's helpers after a restart, each live one's usage based on what was
-    /// already metered on its conversation; see the run control's re-attach. Fails only for a
-    /// session not live.
-    pub(crate) async fn reattach_helpers(
-        &self,
-        params: ReattachHelpersParams,
-    ) -> Result<(), DriverError> {
-        let parts = self.parts()?;
-        Ok(parts
-            .run_control
-            .reattach_helpers(&params, &parts.ports.usage)
-            .await?)
     }
 }
 

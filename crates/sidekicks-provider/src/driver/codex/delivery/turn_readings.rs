@@ -9,7 +9,6 @@ use sidekicks_contracts::turn::{ProviderTurnId, TurnTask, TurnTaskState, TurnTas
 use sidekicks_contracts::wire::text::NonEmptyText;
 
 use crate::driver::codex::delivery::frames::{CodexFrameDispatch, find_turn_run_id};
-use crate::driver::codex::lifecycle::CodexDriver;
 use crate::driver::codex::session::state::CodexSessionRecord;
 use crate::driver::task_list::{ListedTask, TaskListChange, TaskListFold, ToolCallRecord};
 use crate::record_readers::read_non_empty_string;
@@ -60,19 +59,6 @@ impl CodexTurnReadings {
     }
 }
 
-impl CodexDriver {
-    /// What one Codex tool call does to the agent's task list: every row of an `update_plan` call
-    /// reseeds the list from the plan its input carries, a failed call or one with no readable
-    /// plan changing nothing; `None` for any other tool.
-    #[expect(
-        clippy::unused_self,
-        reason = "the driver interface asks the driver, which reads the call alone"
-    )]
-    pub(crate) fn task_list_change(&self, call: &ToolCallRecord<'_>) -> Option<TaskListChange> {
-        read_codex_task_list_change(call)
-    }
-}
-
 /// Folds a `turn/plan/updated` of a live turn of the session's own conversation into the turn's
 /// task list, handing the whole list on in `dispatch` when it changed.
 pub(crate) fn deliver_codex_plan_update(
@@ -112,8 +98,10 @@ pub(crate) fn deliver_codex_plan_update(
     }
 }
 
-// The change a tool call makes to the task list, as `CodexDriver::task_list_change` answers it.
-fn read_codex_task_list_change(call: &ToolCallRecord<'_>) -> Option<TaskListChange> {
+/// What one Codex tool call does to the agent's task list: an `update_plan` call reseeds the list
+/// from the plan its input carries, a failed call or one with no readable plan changing nothing;
+/// `None` for any other tool.
+pub(crate) fn read_codex_task_list_change(call: &ToolCallRecord<'_>) -> Option<TaskListChange> {
     if call.tool_name != CODEX_PLAN_TOOL_NAME {
         return None;
     }

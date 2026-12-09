@@ -1,7 +1,5 @@
-//! A Codex run's calls: its session's settle, its start, interrupt, steer, pause and continue, a
-//! retry of its held turn on a faster model, the answer to an ask it raised, `Allow once` on a
-//! block of Codex's own reviewer, the skills a person picked for its message, and the source its
-//! session's command list is read from.
+//! A Codex run's calls: its session's settle, its interrupt, the answer to an ask it raised, the
+//! skills a person picked for its message, and the source its session's command list is read from.
 
 use std::path::Path;
 
@@ -13,16 +11,10 @@ use super::CodexDriver;
 use crate::driver::codex::commands::CodexCommandSource;
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::contract::error::DriverError;
-use crate::driver::contract::params_and_results::{
-    RespondToRequestParams, SessionProcessState, StartRunParams,
-};
+use crate::driver::contract::params_and_results::{RespondToRequestParams, SessionProcessState};
 use crate::driver::error_causes::session_process_unavailable;
 use crate::driver::ports::resolve_run_folder;
-use crate::driver::run_control::{
-    ApplyInterventionParams, ApplyInterventionResponse, FasterModelRetryOutcome,
-    FasterModelRetryParams, InterruptRunRequest, OverrideDenialParams, PauseRunParams, PickedSkill,
-    ResumeRunOutcome, ResumeRunParams,
-};
+use crate::driver::run_control::{InterruptRunRequest, PickedSkill};
 
 impl CodexDriver {
     /// Waits until the session's conversation settled: a service on its way back is waited for,
@@ -45,11 +37,6 @@ impl CodexDriver {
         }
     }
 
-    /// Starts one run's turn on its session's conversation; see the run start.
-    pub(crate) async fn start_run(&self, params: StartRunParams) -> Result<(), DriverError> {
-        Ok(self.parts()?.run_start.start_run(params).await?)
-    }
-
     /// Interrupts the run's live turn; a run with no turn in flight answers at once.
     pub(crate) async fn interrupt_run(
         &self,
@@ -60,35 +47,6 @@ impl CodexDriver {
             .interrupt_run(params.run_id)
             .await?;
         Ok(())
-    }
-
-    /// Delivers a steer or carries out an interrupt on a live run.
-    pub(crate) async fn apply_intervention(
-        &self,
-        params: ApplyInterventionParams,
-    ) -> Result<ApplyInterventionResponse, DriverError> {
-        self.parts()?.interventions.apply_intervention(params).await
-    }
-
-    /// Pauses the run at its live turn's next step end.
-    pub(crate) async fn pause_run(&self, params: PauseRunParams) -> Result<(), DriverError> {
-        Ok(self.parts()?.run_control.pause_run(params).await?)
-    }
-
-    /// Continues a paused or pausing run with the messages that waited for it.
-    pub(crate) async fn resume_run(
-        &self,
-        params: ResumeRunParams,
-    ) -> Result<ResumeRunOutcome, DriverError> {
-        self.parts()?.run_control.resume_run(params).await
-    }
-
-    /// Stops the held turn and sends its message again on the faster model.
-    pub(crate) async fn retry_turn_on_faster_model(
-        &self,
-        params: FasterModelRetryParams,
-    ) -> Result<FasterModelRetryOutcome, DriverError> {
-        Ok(self.parts()?.retries.retry(params).await?)
     }
 
     /// Answers one ask Codex raised on a run, on the service its session's conversation is loaded
@@ -112,14 +70,6 @@ impl CodexDriver {
             .hand_off
             .answer(&service, &inbound, session_id, params)
             .await
-    }
-
-    /// `Allow once` on a block of Codex's own reviewer.
-    pub(crate) async fn override_denial(
-        &self,
-        params: OverrideDenialParams,
-    ) -> Result<(), DriverError> {
-        Ok(self.parts()?.controls.override_denial(params).await?)
     }
 
     /// What `session_id`'s command list is read from: the live session's own source, else the

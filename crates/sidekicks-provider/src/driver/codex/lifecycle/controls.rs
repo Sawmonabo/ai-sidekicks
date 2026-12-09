@@ -1,14 +1,11 @@
 //! A Codex session's controls and the driver's reads: a level or mode move, a switch of its tool
-//! servers, a side question, a compaction, its goal, a revoked rule, its command list, the names it
-//! knows and its declared speed; the models, modes, capabilities, sign-in, MCP servers and starting
-//! level read on a service; an MCP server's sign-in through Codex's own client; the terminal-reach
-//! row; and the expiry of an account home's log rows.
+//! servers, a side question, a compaction, a revoked rule, its command list and the names it knows;
+//! the models, capabilities, sign-in, MCP servers and starting level read on a service; and the
+//! terminal-reach row.
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::path::Path;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::{ProviderRowValue, ProviderRowValues};
@@ -22,7 +19,6 @@ use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBindingGroup, ProviderCommandEntry,
 };
 use sidekicks_contracts::provider::driver::compaction::AgentRunContextCompactResponse;
-use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
@@ -37,7 +33,6 @@ use crate::driver::codex::capability_probe::probe_codex_service_capabilities;
 use crate::driver::codex::compaction::{CodexCompactionTarget, dispatch_codex_compaction};
 use crate::driver::codex::mcp::read_codex_mcp_servers;
 use crate::driver::codex::mcp::requirements::CodexRequirementsSources;
-use crate::driver::codex::mcp::sign_in::sign_in_with_codex_client;
 use crate::driver::codex::model_windows::join_codex_model_windows;
 use crate::driver::codex::pricing::CODEX_REVIEWER_MODELS;
 use crate::driver::codex::service::registry::CodexHomeResolver;
@@ -51,9 +46,8 @@ use crate::driver::contract::error::DriverError;
 use crate::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
 use crate::driver::contract::params_and_results::{
     ApplyRowValueParams, CompactContextParams, GetCapabilitiesResult, ListModelsParams,
-    ListProviderCommandsParams, ProviderCommandsSubscription,
+    ListProviderCommandsParams,
 };
-use crate::driver::contract::sign_in::{ProviderSignInTakeover, ProviderSignInTakeoverRequest};
 use crate::driver::mcp_server::read::{McpServersReadRequest, ProviderMcpServersReading};
 use crate::driver::mcp_server::session_switch::McpSessionSwitch;
 use crate::driver::read_current_account;
@@ -61,9 +55,8 @@ use crate::driver::session_control::auth_probe::{
     DriverAuthProbeResult, DriverAuthProbeStatus, build_auth_probe_result,
 };
 use crate::driver::session_control::{
-    AskSideQuestionParams, ClearSessionGoalParams, DriverGoalResult, ProviderCommandsListener,
-    RevokeRuleParams, SessionToolServer, SetSessionGoalParams, StartingLevel, StartingLevelParams,
-    SubscribeProviderCommandsParams, UpdatePermissionLevelParams, UpdateSessionModeParams,
+    AskSideQuestionParams, RevokeRuleParams, SessionToolServer, StartingLevel, StartingLevelParams,
+    UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 
 /// The id of the switch that runs a Codex service on the person's own folder.
@@ -221,22 +214,6 @@ impl CodexDriver {
         .await)
     }
 
-    /// Sets the session's goal on its conversation.
-    pub(crate) async fn set_session_goal(
-        &self,
-        params: SetSessionGoalParams,
-    ) -> Result<DriverGoalResult, DriverError> {
-        Ok(self.parts()?.goals.set(params).await?)
-    }
-
-    /// Clears the session's goal on its conversation.
-    pub(crate) async fn clear_session_goal(
-        &self,
-        params: ClearSessionGoalParams,
-    ) -> Result<DriverGoalResult, DriverError> {
-        Ok(self.parts()?.goals.clear(params).await?)
-    }
-
     /// Takes a revoked project rule out of the project's own rule file, read beside the rules of
     /// the account home the session runs on: its live conversation's, else its stored leg's. A
     /// rule the session made needs nothing here: the call checks read each revocation at the next
@@ -321,23 +298,6 @@ impl CodexDriver {
                 Err(error)
             }
         }
-    }
-
-    /// Signs in to `request`'s MCP server through Codex's own client on a throwaway service in a
-    /// folder of the daemon's own, deleted after; the server's entry is read from the person's
-    /// config. Fails as `sign_in_with_codex_client` does.
-    pub(crate) async fn sign_in_with_own_client(
-        &self,
-        request: ProviderSignInTakeoverRequest,
-    ) -> Result<ProviderSignInTakeover, DriverError> {
-        sign_in_with_codex_client(&self.registry, &self.project_rules.home_folder, request).await
-    }
-
-    /// Removes the folders of MCP sign-ins a stopped daemon left. Fails as the removal fails.
-    pub(crate) async fn remove_left_sign_in_folders(&self) -> Result<(), DriverError> {
-        sidekicks_std::file::remove_tree_awaited(&self.registry.mcp_sign_in_folder())
-            .await
-            .map_err(|error| DriverError::Internal(Box::new(error)))
     }
 
     /// How `provider_account_id`'s Codex is signed in, read on the account's own service without
@@ -435,24 +395,6 @@ impl CodexDriver {
         })
     }
 
-    /// Follows the session's live command list until the subscription drops.
-    pub(crate) fn subscribe_provider_commands(
-        &self,
-        params: &SubscribeProviderCommandsParams,
-        listener: ProviderCommandsListener,
-    ) -> ProviderCommandsSubscription {
-        self.provider_commands
-            .subscribe(params.session_id, listener)
-    }
-
-    /// The tier the session's live conversation last declared, as sent.
-    pub(crate) fn observed_output_speed_for(
-        &self,
-        session_id: SessionId,
-    ) -> Option<ProviderOutputSpeedState> {
-        self.views.declared_output_speed(session_id)
-    }
-
     /// The terminal-reach switch, one per place the computer has, each read from that place's
     /// terminal service: on while it is up or on its way back up. The computer has one place, the
     /// one a computer without a WSL 2 distribution names none for.
@@ -514,18 +456,6 @@ impl CodexDriver {
             return Ok(());
         }
         self.registry.start_terminal_service().await
-    }
-
-    /// Deletes the account home's log rows from before `cutoff`, and, while no service holds the
-    /// home, compacts the log database so no deleted row's text stays in its free space; a failed
-    /// compaction is logged. Blocking. Fails as the delete fails.
-    pub(crate) fn expire_account_home_diagnostics(
-        &self,
-        home: &Path,
-        cutoff: SystemTime,
-    ) -> Result<u64, Box<dyn Error + Send + Sync>> {
-        self.log_expiry
-            .expire(home, cutoff, || self.registry.is_home_quiet(home))
     }
 
     // Every entry of the session's command list, from the live session's list or a fresh read on

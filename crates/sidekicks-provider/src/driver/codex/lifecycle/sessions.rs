@@ -1,6 +1,7 @@
-//! A Codex session's life: its create, resume and the person's restart, a fork or a cut of its
-//! conversation, a move to a new build, its close and the daemon's stop, the purge of its
-//! conversations, and the messages a continue sent that Codex took.
+//! A Codex session's life: its create, resume and the person's restart, a fork of its conversation,
+//! a move to a new build, its close and the daemon's stop, the purge of its conversations, whether
+//! its run starts a process, its process state, the run a tool call came from, and the messages a
+//! continue sent that Codex took.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -37,9 +38,6 @@ use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::SessionProcessState;
 use crate::driver::daemon_stop::DaemonStopIntent;
 use crate::driver::prior_usage::read_prior_emitted;
-use crate::driver::rewind::{
-    RewindConversationParams, RewindConversationResult, RewindTargetPresence,
-};
 use crate::driver::run_control::{FindTakenMessagesParams, TakenMessages};
 use crate::driver::session_control::{
     CloseSessionParams, CreateSessionParams, DriverResumeResult, MoveSessionToForkParams,
@@ -193,22 +191,6 @@ impl CodexDriver {
         })
         .await??;
         Ok(moved)
-    }
-
-    /// Cuts the live conversation back to before the person's message; see the rewind.
-    pub(crate) async fn rewind_conversation(
-        &self,
-        params: RewindConversationParams,
-    ) -> Result<RewindConversationResult, DriverError> {
-        Ok(self.parts()?.rewind.rewind(&params).await?)
-    }
-
-    /// Reads whether the live conversation still holds the person's message; see the rewind.
-    pub(crate) async fn read_rewind_target(
-        &self,
-        params: RewindConversationParams,
-    ) -> Result<RewindTargetPresence, DriverError> {
-        Ok(self.parts()?.rewind.read_target(&params).await?)
     }
 
     /// Moves the sessions of each of the driver's services not serving the installed build onto

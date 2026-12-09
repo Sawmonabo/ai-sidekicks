@@ -132,7 +132,7 @@ pub(crate) struct CodexDriver {
     helper_roles_folder: PathBuf,
     // The folder each session's command channel opens under.
     command_channel_root: PathBuf,
-    log_expiry: AccountHomeLogExpiry,
+    pub(super) log_expiry: AccountHomeLogExpiry,
     // Each account's Codex home, read without starting its service.
     homes: Arc<CodexHomes>,
     pub(super) registry: Arc<CodexServiceRegistry>,
@@ -140,7 +140,7 @@ pub(crate) struct CodexDriver {
     pub(super) slots: Arc<CodexSessionSlots>,
     run_routes: Arc<CodexRunRoutes>,
     config_forks: Arc<CodexConfigForks>,
-    provider_commands: Arc<CodexProviderCommandCache>,
+    pub(super) provider_commands: Arc<CodexProviderCommandCache>,
     pub(super) project_rules: Arc<CodexProjectRuleFiles>,
     pub(super) views: Arc<CodexSessionViews>,
     compaction_limits: Arc<CodexCompactionLimits>,

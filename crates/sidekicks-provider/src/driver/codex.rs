@@ -34,10 +34,12 @@ use sidekicks_std::mutex_lock::lock;
 use crate::command::channel::stop::StoppedCommandParties;
 use crate::command::helper_background::{HelperBackgroundParams, helper_move_unsupported};
 use crate::driver::agent_tools::AgentToolCaller;
+use crate::driver::codex::delivery::turn_readings::read_codex_task_list_change;
 use crate::driver::codex::lifecycle::CodexDriver;
 use crate::driver::codex::mcp::compose_codex_mcp_entry;
 use crate::driver::codex::mcp::sign_in::{
     read_codex_owner_client_secret, read_codex_server_addresses, read_codex_sign_in_entry,
+    sign_in_with_codex_client,
 };
 use crate::driver::codex::messages::compose_codex_end_your_turn_text;
 use crate::driver::codex::permission_level::list_codex_modes;
@@ -264,7 +266,7 @@ impl ProviderDriver for CodexDriver {
     }
 
     fn start_run(&self, params: StartRunParams) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.start_run(params).boxed()
+        async move { Ok(self.parts()?.run_start.start_run(params).await?) }.boxed()
     }
 
     fn interrupt_run(&self, params: InterruptRunRequest) -> BoxFuture<'_, Result<(), DriverError>> {
@@ -275,7 +277,7 @@ impl ProviderDriver for CodexDriver {
         &self,
         params: ApplyInterventionParams,
     ) -> BoxFuture<'_, Result<ApplyInterventionResponse, DriverError>> {
-        self.apply_intervention(params).boxed()
+        async move { self.parts()?.interventions.apply_intervention(params).await }.boxed()
     }
 
     fn move_session_to_fork(
@@ -289,14 +291,14 @@ impl ProviderDriver for CodexDriver {
         &self,
         params: RewindConversationParams,
     ) -> BoxFuture<'_, Result<RewindConversationResult, DriverError>> {
-        self.rewind_conversation(params).boxed()
+        async move { Ok(self.parts()?.rewind.rewind(&params).await?) }.boxed()
     }
 
     fn read_rewind_target(
         &self,
         params: RewindConversationParams,
     ) -> BoxFuture<'_, Result<RewindTargetPresence, DriverError>> {
-        self.read_rewind_target(params).boxed()
+        async move { Ok(self.parts()?.rewind.read_target(&params).await?) }.boxed()
     }
 
     // The ask reads the driver's record and Codex's listing and cuts nothing, so a retried undo
@@ -333,18 +335,18 @@ impl ProviderDriver for CodexDriver {
         &self,
         params: OverrideDenialParams,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.override_denial(params).boxed()
+        async move { Ok(self.parts()?.controls.override_denial(params).await?) }.boxed()
     }
 
     fn pause_run(&self, params: PauseRunParams) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.pause_run(params).boxed()
+        async move { Ok(self.parts()?.run_control.pause_run(params).await?) }.boxed()
     }
 
     fn resume_run(
         &self,
         params: ResumeRunParams,
     ) -> BoxFuture<'_, Result<ResumeRunOutcome, DriverError>> {
-        self.resume_run(params).boxed()
+        async move { self.parts()?.run_control.resume_run(params).await }.boxed()
     }
 
     fn find_taken_messages(
@@ -396,7 +398,7 @@ impl ProviderDriver for CodexDriver {
         &self,
         params: FasterModelRetryParams,
     ) -> BoxFuture<'_, Result<FasterModelRetryOutcome, DriverError>> {
-        self.retry_turn_on_faster_model(params).boxed()
+        async move { Ok(self.parts()?.retries.retry(params).await?) }.boxed()
     }
 
     fn read_starting_level(
@@ -440,14 +442,14 @@ impl ProviderDriver for CodexDriver {
         &self,
         params: SetSessionGoalParams,
     ) -> BoxFuture<'_, Result<DriverGoalResult, DriverError>> {
-        self.set_session_goal(params).boxed()
+        async move { Ok(self.parts()?.goals.set(params).await?) }.boxed()
     }
 
     fn clear_session_goal(
         &self,
         params: ClearSessionGoalParams,
     ) -> BoxFuture<'_, Result<DriverGoalResult, DriverError>> {
-        self.clear_session_goal(params).boxed()
+        async move { Ok(self.parts()?.goals.clear(params).await?) }.boxed()
     }
 
     fn close_session(&self, params: CloseSessionParams) -> BoxFuture<'_, Result<(), DriverError>> {
@@ -645,7 +647,7 @@ impl ProviderDriver for CodexDriver {
     }
 
     fn task_list_change(&self, call: &ToolCallRecord<'_>) -> Option<TaskListChange> {
-        self.task_list_change(call)
+        read_codex_task_list_change(call)
     }
 
     fn stop_helper_at_token_limit(
@@ -659,21 +661,28 @@ impl ProviderDriver for CodexDriver {
         &self,
         params: HelperStopParams,
     ) -> BoxFuture<'_, Result<HelperStopOutcome, DriverError>> {
-        self.stop_child_run(params).boxed()
+        async move { Ok(self.parts()?.run_control.stop_child_run(&params).await?) }.boxed()
     }
 
     fn reattach_helpers(
         &self,
         params: ReattachHelpersParams,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.reattach_helpers(params).boxed()
+        async move {
+            let parts = self.parts()?;
+            Ok(parts
+                .run_control
+                .reattach_helpers(&params, &parts.ports.usage)
+                .await?)
+        }
+        .boxed()
     }
 
     fn observed_output_speed_for(
         &self,
         session_id: &SessionId,
     ) -> Option<ProviderOutputSpeedState> {
-        self.observed_output_speed_for(*session_id)
+        self.views.declared_output_speed(*session_id)
     }
 
     // Codex reports no permission mode of its own.
@@ -746,7 +755,8 @@ impl ProviderDriver for CodexDriver {
         params: SubscribeProviderCommandsParams,
         listener: ProviderCommandsListener,
     ) -> ProviderCommandsSubscription {
-        self.subscribe_provider_commands(&params, listener)
+        self.provider_commands
+            .subscribe(params.session_id, listener)
     }
 
     fn shutdown(
@@ -797,7 +807,8 @@ impl ProviderDriver for CodexDriver {
         home: &Path,
         cutoff: SystemTime,
     ) -> Result<u64, Box<dyn Error + Send + Sync>> {
-        self.expire_account_home_diagnostics(home, cutoff)
+        self.log_expiry
+            .expire(home, cutoff, || self.registry.is_home_quiet(home))
     }
 
     fn running_service_log_files(&self) -> io::Result<Vec<PathBuf>> {
@@ -814,11 +825,16 @@ impl ProviderDriver for CodexDriver {
         &self,
         request: ProviderSignInTakeoverRequest,
     ) -> BoxFuture<'_, Result<ProviderSignInTakeover, DriverError>> {
-        self.sign_in_with_own_client(request).boxed()
+        sign_in_with_codex_client(&self.registry, &self.project_rules.home_folder, request).boxed()
     }
 
     fn remove_left_sign_in_folders(&self) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.remove_left_sign_in_folders().boxed()
+        async move {
+            sidekicks_std::file::remove_tree_awaited(&self.registry.mcp_sign_in_folder())
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))
+        }
+        .boxed()
     }
 
     fn private_file_folders(&self) -> Vec<PathBuf> {
