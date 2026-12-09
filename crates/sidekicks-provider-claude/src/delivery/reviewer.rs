@@ -1,7 +1,7 @@
 //! The blocks Claude Code's own reviewer makes at Reviewed, captured once per tool call, and the
 //! sentence the person's `Allow once` sends. A block reaches the daemon up to three ways: the
 //! `PermissionDenied` hook, which carries the classifier's block with its input, the
-//! `permission_denied` frame's words, and the turn result's `permission_denials`. The first report
+//! `permission_denied` frame's reason, and the turn result's `permission_denials`. The first report
 //! of a call is the one handed to the approval pipeline, on the run whose rows the blocked call
 //! carries; a later one is dropped.
 
@@ -76,8 +76,8 @@ pub(crate) fn read_claude_hook_denial(input: &Map<String, Value>) -> Option<Clau
 }
 
 /// The blocks a turn's `result` lists in `permission_denials`; none carries a classifier verdict,
-/// so none is overridable. `failed_call_words` holds the words Claude Code sent the model for
-/// each call, which give a block its reason.
+/// so none is overridable. `failed_call_words` holds each call's words, Claude Code's reason for a
+/// refusal where it sent one, which give a block its reason.
 fn read_claude_result_denials(
     frame: &Value,
     failed_call_words: &HashMap<String, String>,

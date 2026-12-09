@@ -468,7 +468,6 @@ impl CodexAskHandOff {
             action,
             rule_scopes,
             is_provider_flagged: false,
-            is_sent_by_level_rule: false,
             tool_call_id,
             prompt,
             correction_of,

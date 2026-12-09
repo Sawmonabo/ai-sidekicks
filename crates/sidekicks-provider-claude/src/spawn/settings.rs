@@ -10,7 +10,6 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::{Serialize, Serializer};
-use serde_json::{Map, Value};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -48,11 +47,8 @@ pub(crate) const CLAUDE_CLEANUP_PERIOD_DAYS: u32 = 36_500;
 /// files and the retention notice name it.
 pub(crate) const CLAUDE_CLEANUP_PERIOD_SETTING: &str = "cleanupPeriodDays";
 
-/// The shell tool, which the background deny rules and the Reviewed ask rule name.
+/// Claude Code's shell tool, by the name its rules, hooks and asks carry.
 pub(crate) const CLAUDE_SHELL_TOOL_NAME: &str = "Bash";
-
-/// The command the Reviewed ask rule names.
-const CLAUDE_REMOVAL_COMMAND: &str = "rm";
 
 /// Claude Code's agent view, always off: background sessions it starts run outside the session's
 /// agents, its Stop and Interrupt, and its receipt. It writes as `true`, the only value it takes.
@@ -281,30 +277,13 @@ pub(crate) fn compose_claude_spawn_settings(
     })
 }
 
-/// Whether a tool ask is a removal the Reviewed ask rule matches: the shell tool running a command
-/// that starts with `rm` and its arguments. `input` is the provider's own.
-pub(crate) fn matches_claude_reviewed_removal_rule(
-    tool_name: &str,
-    input: &Map<String, Value>,
-) -> bool {
-    tool_name == CLAUDE_SHELL_TOOL_NAME
-        && input
-            .get("command")
-            .and_then(Value::as_str)
-            .is_some_and(|command| {
-                command
-                    .trim_start_matches(sidekicks_contracts::wire::text::is_ecmascript_whitespace)
-                    .strip_prefix(CLAUDE_REMOVAL_COMMAND)
-                    .is_some_and(|rest| rest.starts_with(' '))
-            })
-}
-
 /// The session's whole permission rules at `level` with `writable_roots`: the credential paths
 /// denied to every file-reading tool, a writable git folder's `hooks/` and `config` denied to
-/// every editing tool, the removal ask rule at Reviewed, the agent-memory folder allowed at
-/// Sandboxed, every provider's background work written plainly denied at Sandboxed and YOLO, and
-/// the session's own rules. Claude Code replaces the document whole, so a level move and a rule's
-/// grant or revoke each resend all of it. Fails as the session's own rules fail to compose.
+/// every editing tool, the agent-memory folder allowed at Sandboxed, every provider's background
+/// work written plainly denied at Sandboxed and YOLO, and the session's own rules; no ask rule, so
+/// at Reviewed Claude Code's own reviewer decides every call no rule of the person's asks for.
+/// Claude Code replaces the document whole, so a level move and a rule's grant or revoke each
+/// resend all of it. Fails as the session's own rules fail to compose.
 pub(crate) fn compose_claude_permissions(
     request: &ClaudePermissionsRequest<'_>,
     writable_roots: &[FilesystemPath],
@@ -357,14 +336,7 @@ pub(crate) fn compose_claude_permissions(
         }
     }
     allow.extend(own.allow);
-    let ask = if level == Some(PermissionLevel::Reviewed) {
-        vec![format!(
-            "{CLAUDE_SHELL_TOOL_NAME}({CLAUDE_REMOVAL_COMMAND} *)"
-        )]
-    } else {
-        Vec::new()
-    };
-    Ok(ClaudePermissionsDocument { allow, ask, deny })
+    Ok(ClaudePermissionsDocument { allow, deny })
 }
 
 /// The command sandbox at Sandboxed, writable in `writable_roots` and in `command_channel`'s

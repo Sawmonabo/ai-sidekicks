@@ -84,10 +84,6 @@ pub struct ProviderPermissionAsk {
     /// Whether the provider's own safety check flagged the call and offers no standing allow on
     /// it, so no rule in force answers it.
     pub is_provider_flagged: bool,
-    /// Whether an ask rule the session's level adds sent the ask rather than the provider's own
-    /// check or the person's rules (a removal command at Reviewed its check did not flag); the
-    /// level answers such an ask itself.
-    pub is_sent_by_level_rule: bool,
     /// The held tool call's id, where the provider sent one.
     pub tool_call_id: Option<String>,
     /// The provider's prompt, where it sent one.

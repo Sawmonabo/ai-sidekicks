@@ -476,13 +476,12 @@ pub(crate) enum ClaudePermissionMode {
     Plan,
 }
 
-/// The `permissions` document of a session's settings: the whole list of each kind.
+/// The `permissions` document of a session's settings: the whole list of each kind the daemon
+/// writes, which holds no ask rule.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct ClaudePermissionsDocument {
     /// The rules that allow unasked.
     pub(crate) allow: Vec<String>,
-    /// The rules that always ask.
-    pub(crate) ask: Vec<String>,
     /// The rules that refuse.
     pub(crate) deny: Vec<String>,
 }

@@ -82,9 +82,6 @@ pub(crate) struct ClaudeToolUseAsk {
     /// The ask's description, where Claude Code wrote one.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) description: Option<String>,
-    /// What sent the call to an ask: a rule, a mode, a safety check.
-    #[serde(default, deserialize_with = "read_lenient")]
-    pub(crate) decision_reason_type: Option<String>,
     /// Whether Claude Code's own safety check flagged the call, so no standing allow answers it.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) suppress_always_allow_rule: Option<bool>,

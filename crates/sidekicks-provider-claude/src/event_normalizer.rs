@@ -142,7 +142,7 @@ pub(crate) enum ClaudeWireFrameKind {
     /// `system/status`.
     #[strum(serialize = "system/status")]
     SystemStatus,
-    /// `system/permission_denied`: a blocked call's words, carried on that call's failure.
+    /// `system/permission_denied`: a refused call's reason, carried on that call's failure.
     #[strum(serialize = "system/permission_denied")]
     SystemPermissionDenied,
     /// `system/model_fallback`.

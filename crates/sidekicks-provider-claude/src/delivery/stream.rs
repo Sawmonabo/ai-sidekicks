@@ -472,15 +472,18 @@ impl ClaudeDeliveryStream {
             ClaudeWireFrameKind::SystemModelRefusalNoFallback => {
                 session.lock().refusal = read_claude_refusal_without_fallback(&members);
             }
+            // Claude Code's own reason for the refusal, where it sent one, over its words to the
+            // model, which the call's tool result repeats.
             ClaudeWireFrameKind::SystemPermissionDenied => {
-                if let (Some(tool_call_id), Some(message)) = (
+                if let (Some(tool_call_id), Some(words)) = (
                     read_non_empty_string(&members, "tool_use_id"),
-                    read_non_empty_string(&members, "message"),
+                    read_non_empty_string(&members, "decision_reason")
+                        .or_else(|| read_non_empty_string(&members, "message")),
                 ) {
                     session
                         .lock()
                         .failed_call_words
-                        .insert(tool_call_id.to_owned(), message.to_owned());
+                        .insert(tool_call_id.to_owned(), words.to_owned());
                 }
             }
             ClaudeWireFrameKind::StreamEvent => self.stream_event(session, &lead, &frame.text),

@@ -14,7 +14,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use futures::future::BoxFuture;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::ProviderRequestAnswer;
@@ -64,7 +63,6 @@ use crate::hooks::command_capture::ClaudeCommandWindows;
 use crate::hooks::registration::ClaudeHookCallback as RegisteredHook;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
 use crate::session::errors::ClaudeSessionError;
-use crate::session::permission_level::claude_permission_mode_for;
 use crate::session::state::LiveClaudeSession;
 use crate::session::tool_server_calls::{ClaudeToolServerCallContext, ClaudeToolServerCalls};
 use crate::session::transport::channel::ClaudeProcessChannel;
@@ -73,15 +71,11 @@ use crate::session::transport::inbound::{
     ClaudeToolUseAsk,
 };
 use crate::session::transport::user_message::{ClaudeWriteAttempt, ClaudeWriteDelivery};
-use crate::spawn::settings::matches_claude_reviewed_removal_rule;
 
 pub(crate) mod answers;
 mod pending;
 mod plan_hold;
 mod question_prompts;
-
-// The decision reason of an ask an ask rule sent to the host.
-const CLAUDE_RULE_DECISION: &str = "rule";
 
 /// What the requests attribute, hand on and answer through.
 pub(crate) struct ClaudeInboundRequestsDependencies {
@@ -108,14 +102,12 @@ pub(crate) struct ClaudeInboundRequestsDependencies {
 
 /// The live session a request event came from, as the requests read it.
 pub(crate) struct ClaudeRequestSession<'a> {
-    /// The session's stream, which holds the permission mode its process reported.
+    /// The session's stream.
     pub(crate) stream: &'a ClaudeSessionStream,
     /// The session as the dialogs read it.
     pub(crate) dialog: ClaudeDialogSession<'a>,
     /// Its process.
     pub(crate) channel: Arc<dyn ClaudeProcessChannel>,
-    /// The level the session runs at.
-    pub(crate) level: Option<PermissionLevel>,
     /// The process's in-process tool-server calls still running.
     pub(crate) tool_server_calls: &'a ClaudeToolServerCalls,
     /// The in-process tool servers the process's spawn opened.
@@ -431,14 +423,6 @@ impl ClaudeInboundRequests {
                 .await;
             return;
         }
-        // At Reviewed only Claude Code's own removal check reaches the person: a removal the
-        // level's removal rule sent while the process reviews in auto mode is the level's to
-        // allow, which the approval pipeline does, and every other rule's ask goes to the person.
-        let is_sent_by_level_rule = session.level == Some(PermissionLevel::Reviewed)
-            && ask.decision_reason_type.as_deref() == Some(CLAUDE_RULE_DECISION)
-            && matches_claude_reviewed_removal_rule(&tool_name, &input)
-            && session.stream.permission_mode().newest_report()
-                == Some(claude_permission_mode_for(Some(PermissionLevel::Reviewed)));
         let flags = Map::from_iter([(
             "suppress_always_allow_rule".to_owned(),
             Value::Bool(ask.suppress_always_allow_rule == Some(true)),
@@ -477,7 +461,6 @@ impl ClaudeInboundRequests {
             action: reading.action,
             rule_scopes: reading.rule_scopes,
             is_provider_flagged: reading.is_provider_flagged,
-            is_sent_by_level_rule,
             tool_call_id,
             prompt,
             correction_of: None,

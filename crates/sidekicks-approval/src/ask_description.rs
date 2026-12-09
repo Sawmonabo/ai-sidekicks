@@ -542,7 +542,6 @@ mod tests {
             action,
             rule_scopes: vec![RememberedScopeKind::Session],
             is_provider_flagged: false,
-            is_sent_by_level_rule: false,
             tool_call_id: None,
             prompt: None,
             correction_of: None,

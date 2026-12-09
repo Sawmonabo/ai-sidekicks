@@ -237,7 +237,8 @@ pub(crate) struct ClaudeStreamSession {
     pub(crate) continued_landings: Vec<ClaudeTakenMessage>,
     /// The runs whose start report was delivered.
     pub(crate) initialized_runs: HashSet<RunId>,
-    /// The words Claude Code sent the model for each failed or denied call of the turn.
+    /// The words for each failed or refused call of the turn: Claude Code's reason for a refusal
+    /// where its `permission_denied` frame sent one, else the first words it sent the model.
     pub(crate) failed_call_words: HashMap<String, String>,
     /// The refusal no other model took, which ends the turn refused.
     pub(crate) refusal: Option<RunFailureCause>,

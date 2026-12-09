@@ -4,9 +4,9 @@
 //!
 //! - A provider ask is answered by the daemon where it has an answer, in this order: the answers
 //!   the daemon gives itself (a provider's background work refused, an agent's own memory note
-//!   allowed), a block in force, an ask the level's own rule sent, a correction carried out once,
-//!   an allow in force where an allow may stand; else its card is raised. Its command line is read
-//!   once, and that reading serves every step.
+//!   allowed), a block in force, a correction carried out once, an allow in force where an allow
+//!   may stand; else its card is raised, and no level answers it in the reviewer's place. Its
+//!   command line is read once, and that reading serves every step.
 //! - A call of the app's own tools is gated by the session's level: refused when its run is not
 //!   running, allowed at the levels that never ask, answered by the session rule over the tool the
 //!   daemon keeps where one is in force, and else its card is raised, offering that rule. A
@@ -96,8 +96,7 @@ pub(crate) const WORKFLOW_START_REFUSAL: &str =
 
 /// How the check settled a provider ask.
 pub(crate) enum ProviderAskVerdict {
-    /// The daemon allows it with no card: a policy's allow, an ask the level's own rule sent, or a
-    /// correction carried out.
+    /// The daemon allows it with no card: a policy's allow or a correction carried out.
     Allowed,
     /// An allow in force on its subject answers it.
     AnsweredByRule(ProviderAskRule),
@@ -286,9 +285,6 @@ impl PermissionCheck {
             return Ok(ProviderAskVerdict::Denied {
                 refusal: BLOCKED_BY_RULE_REFUSAL,
             });
-        }
-        if ask.is_sent_by_level_rule {
-            return Ok(ProviderAskVerdict::Allowed);
         }
         if let (Some(approval_request_id), Some(corrected_subject)) =
             (ask.correction_of, ask.action.corrected_subject())

@@ -315,7 +315,7 @@ impl ClaudeSessionTask {
             &mut lock(&services.helpers),
             &mut lock(&services.helper_steers),
         );
-        self.take_route(route, level).await;
+        self.take_route(route).await;
     }
 
     // Answers, holds or hands on one request as its route says; a helper start's, a message
@@ -324,7 +324,7 @@ impl ClaudeSessionTask {
     // so the task takes its next arrival meanwhile; the spawned answer ends at its write, failing
     // as any late answer does. A post-tool hook takes its window first, then is answered, and the
     // window's close is spawned.
-    async fn take_route(&mut self, route: ClaudeRequestRoute, level: Option<PermissionLevel>) {
+    async fn take_route(&mut self, route: ClaudeRequestRoute) {
         let services = Arc::clone(&self.services);
         let live = &self.live;
         let session_id = live.session_id;
@@ -358,7 +358,7 @@ impl ClaudeSessionTask {
                 {
                     self.stream.record_helper_call(helper_call);
                 }
-                Box::pin(self.take_route(settled, level)).await;
+                Box::pin(self.take_route(settled)).await;
             }
             ClaudeRequestRoute::CheckMessageTarget {
                 request_id,
@@ -374,7 +374,7 @@ impl ClaudeSessionTask {
                     to,
                 )
                 .await;
-                Box::pin(self.take_route(settled, level)).await;
+                Box::pin(self.take_route(settled)).await;
             }
             ClaudeRequestRoute::CheckHelperWake {
                 request_id,
@@ -393,7 +393,7 @@ impl ClaudeSessionTask {
                     &to,
                 )
                 .await;
-                Box::pin(self.take_route(settled, level)).await;
+                Box::pin(self.take_route(settled)).await;
             }
             ClaudeRequestRoute::CheckPeerSend { request_id, to } => {
                 let daemon_inbox = services.inboxes.daemon_inbox_address();
@@ -558,7 +558,7 @@ impl ClaudeSessionTask {
                 }
                 self.stream.forget_helper_call_of_request(&request_id);
                 let withdrawal = ClaudeInboundRequestEvent::Cancel { request_id };
-                Box::pin(self.take_route(ClaudeRequestRoute::Forward(withdrawal), level)).await;
+                Box::pin(self.take_route(ClaudeRequestRoute::Forward(withdrawal))).await;
             }
             ClaudeRequestRoute::Forward(event) => {
                 let running_model = lock(&live.settings).running_model.clone();
@@ -566,7 +566,6 @@ impl ClaudeSessionTask {
                     stream: &self.stream,
                     dialog: claude_dialog_session(live, &running_model),
                     channel: Arc::clone(&live.channel),
-                    level,
                     tool_server_calls: &self.tool_server_calls,
                     tool_servers: live.tool_servers.clone(),
                 };

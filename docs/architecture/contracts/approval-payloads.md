@@ -27,7 +27,7 @@ type RememberedRuleId = string & { readonly __brand: "RememberedRuleId" };
 interface RememberedScope {
   // 'session' = the provider's session rule, which the card's middle button makes by being pressed:
   // Claude Code's session flag settings (`apply_flag_settings {permissions}`, each call carrying
-  // the whole allow and deny lists and, at Reviewed, `ask: ["Bash(rm *)"]`), Codex's
+  // the whole allow and deny lists and no ask list), Codex's
   // `acceptForSession`. 'project' = the provider's project rule file, which the same button's own
   // arm writes: Claude Code's `.claude/settings.local.json` through the answer's `destination:
   // "localSettings"`, Codex's `.codex/rules/sidekicks.rules`, written by the daemon and listed in
@@ -188,16 +188,18 @@ interface ApprovalReviewerFlaggedPayload {
 type DenialId = string & { readonly __brand: "DenialId" };
 
 // approval.reviewer.denied payload — an `approvalFlow` event with its own shape (Spec-005
-// §Approval Flow registry row). At the `reviewed` level the provider's own reviewer blocked one
-// action —
-// Claude Code's auto-mode classifier, captured by its `PermissionDenied` hook and the result's
-// `permission_denials`; Codex's automatic reviewer, captured from
-// `item/autoApprovalReview/completed`. The blocked call keeps its row in the flow, a failed row
-// on which each block is its own reason line, `Blocked · <reason>`, with its own button,
-// `Allow once`, wherever `overridable` is true; a block that names no call is a row of its own
-// with the same line and button. The daemon keeps the provider's own denial with this record —
-// Claude Code's action as the hook received it, Codex's review as Codex sent it — so an override
-// still works after a restart; it never rides the payload.
+// §Approval Flow registry row). At the `reviewed` level one action was blocked by the provider's
+// own reviewer — Claude Code's auto-mode classifier, captured by its `PermissionDenied` hook and
+// the result's `permission_denials`; Codex's automatic reviewer, captured from
+// `item/autoApprovalReview/completed` — or by Claude Code's permission check on a removal its
+// safety check flags, captured when the turn ends from the result's `permission_denials` with the
+// `permission_denied` frame's `decision_reason` as its reason, and never overridable. The blocked
+// call keeps its row in the flow, a failed row on which each block is its own reason line,
+// `Blocked · <reason>`, with its own button, `Allow once`, wherever `overridable` is true; a
+// block that names no call is a row of its own with the same line and button. The daemon keeps
+// the provider's own denial with this record — Claude Code's action as the hook received it,
+// Codex's review as Codex sent it — so an override still works after a restart; it never rides
+// the payload.
 interface ApprovalReviewerDeniedPayload {
   sessionId: SessionId;
   runId: RunId;
@@ -285,13 +287,12 @@ type PermissionCheckResponse =
   | { allowed: false; reason: "pendingApproval"; approvalRequestId: ApprovalRequestId }
   | { allowed: false; reason: "denied"; refusal: string }; // `refusal`: the line the agent reads
 // D-009-17 semantics, by what asks:
-// - providerAsk (no Cedar): policyAllow = the daemon's designed answer, or the level's own allow
-//   of an ask its added ask rule sent (a Reviewed removal Claude Code's `Bash(rm *)` rule sent that
-//   its own check did not flag); denied = a designed refusal or a session block rule in force on
-//   the subject; approved = the person approved the card whose corrected command or path this ask
-//   carries out, on the card's own run, taken once (`approval_correction_uses`); rememberedRule =
-//   a session allow in force on the subject, where a standing allow may stand; pendingApproval =
-//   the card was raised and recorded before the check returned.
+// - providerAsk (no Cedar): policyAllow = the daemon's designed answer, and no level answers an
+//   ask in the reviewer's place; denied = a designed refusal or a session block rule
+//   in force on the subject; approved = the person approved the card whose corrected command or
+//   path this ask carries out, on the card's own run, taken once (`approval_correction_uses`);
+//   rememberedRule = a session allow in force on the subject, where a standing allow may stand;
+//   pendingApproval = the card was raised and recorded before the check returned.
 // - toolCall (no Cedar): the read gate (`session_list`, `session_search`, `session_options`,
 //   `session_read`, `session_wait`) is policyAllow at every level, as the providers' own read
 //   tools ask nothing. Any other tool: policyAllow at `sandboxed` and `yolo`; at `readonly`, `ask`
@@ -406,7 +407,7 @@ interface ApprovalDenialOverrideResponse {
 }
 ```
 
-**The providers keep the card's rules.** The session's permission level decides whether anything asks at all: only the careful levels raise a card, and at `sandboxed` and `yolo` no card exists and no rule can be made, but for a removal a provider's own check flags, which that provider asks for at `yolo` too and refuses itself at `sandboxed`, and, at `yolo`, a call one of the person's own ask rules names or a tool the person set to `prompt`; a removal's card carries a standing allow only where the provider offers one, Codex's command rule for a forced `rm`, and none on Claude Code, which withholds it for the removals its check flags. A level move never answers an open card: the card stays for the person and the new level applies from the next ask, on every provider ([Spec-010 §Required Behavior](../../specs/010-approvals-permissions-and-trust-boundaries.md#required-behavior)). A rule the card makes is handed to the provider, which answers by it at every level that asks; the daemon keeps no rule store, and each rule is one provider's. On Claude Code a session rule is the session's flag settings, set by `apply_flag_settings {permissions}` with the whole allow and deny lists on each call, and at Reviewed the ask list `["Bash(rm *)"]` beside them, since the call replaces the whole `permissions` object, all carried at launch by `--settings`, and a project allow rides the answer's `destination: "localSettings"` into `.claude/settings.local.json`, where the daemon writes a project block itself, since a decline drops any rule it carries. On Codex a session allow is `acceptForSession`; the daemon writes a project rule as a `prefix_rule` or `network_rule` into the project's `.codex/rules/sidekicks.rules`, adds that one path to the repository's `.git/info/exclude`, and answers the ask `acceptForSession`; where Codex has no verb — a session allow taken back, a session block, a session allow after a restart — the daemon's own tool hook and its answers to Codex's asks carry it from the session's own answers. The inspector's `Rules` lists and revokes the rules in force on one session through `approval.rule.list` and `approval.rule.revoke`; Settings › Providers lists and revokes every standing rule on the machine through `provider.standingRule.list` and `provider.standingRule.revoke`, from the same files.
+**The providers keep the card's rules.** The session's permission level decides whether anything asks at all: only the careful levels raise a card, and at `sandboxed` and `yolo` no card exists and no rule can be made, but for a removal a provider's own check flags, which that provider asks for at `yolo` too and refuses itself at `sandboxed`, and, at `yolo`, a call one of the person's own ask rules names or a tool the person set to `prompt`; a removal's card carries a standing allow only where the provider offers one, Codex's command rule for a forced `rm`, and none on Claude Code, which withholds it for the removals its check flags. At `reviewed` the provider's own reviewer answers every ask it sees and the daemon answers none in the reviewer's place, so a card shows there only for an ask no reviewer answered, a call one of the person's own ask rules names among them; a Claude Code session there runs in `auto` with no ask rule of the daemon's, so Claude Code decides a plain `rm` like any other command and refuses a removal its check flags itself; where its permission check refuses it, the call's row reads `Blocked · <Claude Code's reason>` with no `Allow once`. A level move never answers an open card: the card stays for the person and the new level applies from the next ask, on every provider ([Spec-010 §Required Behavior](../../specs/010-approvals-permissions-and-trust-boundaries.md#required-behavior)). A rule the card makes is handed to the provider, which answers by it at every level that asks; the daemon keeps no rule store, and each rule is one provider's. On Claude Code a session rule is the session's flag settings, set by `apply_flag_settings {permissions}` with the whole allow and deny lists and no ask list on each call, since the call replaces the whole `permissions` object, the same lists carried at launch by `--settings`, and a project allow rides the answer's `destination: "localSettings"` into `.claude/settings.local.json`, where the daemon writes a project block itself, since a decline drops any rule it carries. On Codex a session allow is `acceptForSession`; the daemon writes a project rule as a `prefix_rule` or `network_rule` into the project's `.codex/rules/sidekicks.rules`, adds that one path to the repository's `.git/info/exclude`, and answers the ask `acceptForSession`; where Codex has no verb — a session allow taken back, a session block, a session allow after a restart — the daemon's own tool hook and its answers to Codex's asks carry it from the session's own answers. The inspector's `Rules` lists and revokes the rules in force on one session through `approval.rule.list` and `approval.rule.revoke`; Settings › Providers lists and revokes every standing rule on the machine through `provider.standingRule.list` and `provider.standingRule.revoke`, from the same files.
 
 **The plan verdict.** A plan turn ends with a held provider request on Claude Code and a plan item on Codex; the daemon turns either into ONE plan record the screen renders and ONE call answers. The record is `plan.proposed`; the call is `plan.resolve`; the verdict is recorded by `plan.accepted`, `plan.handedOff` and `plan.kept`, and a hand-off step that did not finish by `plan.handOff.failed`, so the system messages that tell it and a kept plan's `open` survive a reload, and `plan.hold.ended` records a Claude Code plan whose held request ended with no verdict, which settles it `open`. A plan is not an approval: it raises no approval card and appends no `approval.*` event. Each rides the `approvalFlow` category ([Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md), which owns the names and the census), because a plan card is an attention entry on exactly the terms an approval is, which is why the verdict lives beside the approval surface rather than in a namespace of its own.
 

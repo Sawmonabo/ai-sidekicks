@@ -112,7 +112,6 @@ impl CheckFixture {
             action,
             rule_scopes: vec![RememberedScopeKind::Session, RememberedScopeKind::Project],
             is_provider_flagged: false,
-            is_sent_by_level_rule: false,
             tool_call_id: None,
             prompt: None,
             correction_of: None,
@@ -294,8 +293,8 @@ enum AskCase {
     BackgroundWorkUnderAllow,
     /// A host a block in force names.
     BlockedHost,
-    /// An ask the level's own rule sent.
-    SentByLevelRule,
+    /// A plain removal on a session at Reviewed, with no rule in force over it.
+    RemovalAtReviewed,
     /// An ask carrying out an approved correction, twice.
     CorrectionTwice,
     /// An ask the provider's own check flagged, an allow over it in force.
@@ -307,15 +306,15 @@ enum AskCase {
 }
 
 // Each step answers in its turn: the daemon's own refusal before any rule, a block before
-// anything else, the level's own rule before a correction or an allow, one correction spent
-// once, an allow only where one may stand, and a line not read whole names no rule. Killed by an
-// allow answering before the daemon's own refusal or a block, by dropping any step, by a second
-// use of a correction, by an allow standing on a flagged ask, and by a subject read from a line
-// not read whole; where the level's own rule stands among the steps is not pinned.
+// anything else, one correction spent once, an allow only where one may stand, a line not read
+// whole names no rule, and a removal at Reviewed reaches the person. Killed by an allow answering
+// before the daemon's own refusal or a block, by dropping any step, by a second use of a
+// correction, by an allow standing on a flagged ask, by a subject read from a line not read
+// whole, and by the check answering a removal itself, for its command or the session's level.
 #[rstest]
 #[case::background_work(AskCase::BackgroundWorkUnderAllow, &[BACKGROUND_WORK_DENIAL])]
 #[case::blocked_host(AskCase::BlockedHost, &[BLOCKED_DENIAL])]
-#[case::sent_by_level_rule(AskCase::SentByLevelRule, &["allowed"])]
+#[case::removal_at_reviewed(AskCase::RemovalAtReviewed, &["card offering a rule: false"])]
 #[case::correction_twice(AskCase::CorrectionTwice, &["allowed", "card offering a rule: true"])]
 #[case::flagged(AskCase::FlaggedUnderAllow, &["card offering a rule: false"])]
 #[case::allowed_by_rule(AskCase::AllowedByRule, &["rule git push"])]
@@ -360,12 +359,11 @@ async fn a_provider_ask_is_answered_by_the_first_step_that_settles_it(
                 .await;
             vec![fixture.ask("ask-1", host)]
         }
-        AskCase::SentByLevelRule => {
-            let ask = ProviderPermissionAsk {
-                is_sent_by_level_rule: true,
-                ..fixture.ask("ask-1", command("rm -rf build"))
-            };
-            vec![ask]
+        AskCase::RemovalAtReviewed => {
+            fixture
+                .approvals
+                .execute("UPDATE sessions SET permission_level = 'reviewed'");
+            vec![fixture.ask("ask-1", command("rm -rf build"))]
         }
         AskCase::CorrectionTwice => {
             let card = fixture.approve_corrected("git push --dry-run").await;

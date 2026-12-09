@@ -141,7 +141,10 @@ impl ClaudeDeliveryStream {
                 Timestamp::now(),
                 is_tracing,
             );
-            readings.failed_call_words.extend(reading.failed_results);
+            // A call's result never replaces the reason its refusal's own frame gave.
+            for (call_id, words) in reading.failed_results {
+                readings.failed_call_words.entry(call_id).or_insert(words);
+            }
             let tasks = readings.turn_readings.observe_results(frame);
             let key = frame
                 .uuid()
