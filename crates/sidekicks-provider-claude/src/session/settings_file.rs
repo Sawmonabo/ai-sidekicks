@@ -20,7 +20,7 @@ use sidekicks_provider::project_rule_folders::RuleFileHolds;
 use sidekicks_std::file::atomic_write::{AtomicWriteError, rewrite_file_in_place};
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
-use sidekicks_std::missing_entry::MissingEntry;
+use sidekicks_std::missing_entry::{MissingEntry, is_gone};
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 
 use crate::session::rules::{
@@ -88,8 +88,10 @@ pub(crate) enum ClaudeSettingsFileError {
     },
 }
 
-/// A Claude Code settings file or folder the daemon could not read for a reason other than its
-/// absence or its permissions, which mean it sets nothing the daemon can name.
+/// A Claude Code settings or config file, or a folder, the daemon could not read, with the system's
+/// failure. A read the daemon only consults takes a file that is absent or refused it access as
+/// setting nothing and raises none for it; a project root's key carries any failure here, a
+/// refused access included.
 #[derive(Debug, thiserror::Error)]
 #[error("reading the Claude Code settings at {} failed", .path.display())]
 pub(crate) struct ClaudeSettingsReadError {
@@ -160,10 +162,7 @@ pub(crate) struct ClaudeSettingsFiles {
 /// Whether a file-system failure means the daemon cannot read the path, rather than a fault: the
 /// path is absent, runs through a file, or is not the daemon's to read.
 pub(crate) fn is_unreadable_path(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::PermissionDenied
-    )
+    is_gone(error) || error.kind() == ErrorKind::PermissionDenied
 }
 
 /// One settings file as read: `None` when the daemon cannot read it, else its text parsed as

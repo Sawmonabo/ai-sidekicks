@@ -7,6 +7,7 @@ use std::fmt;
 
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::mcp::server::inventory::McpOverrideOrigin;
+use sidekicks_contracts::mcp::server::requests::McpRootReadFailureCause;
 use sidekicks_contracts::mcp::server::{
     McpApprovalMode, McpServerBindingRef, McpServerName, McpToolName,
 };
@@ -89,9 +90,21 @@ pub struct ProviderMcpServersReading {
     pub account_servers: Vec<McpAccountServers>,
     /// What the probe read for each binding it started; empty when no probe was asked for.
     pub probe_readings: Vec<McpProbeReading>,
-    /// The attached roots where part of the provider's config could not be read: each root's
-    /// servers the rest of its config declares are still in `declarations`.
-    pub failed_roots: Vec<PlacedPath>,
+    /// The attached roots where part of the provider's config could not be read, whether the
+    /// driver could not place it or the system refused access to it: each root's servers the rest
+    /// of its config declares are still in `declarations`.
+    pub failed_roots: Vec<McpFailedRoot>,
+}
+
+/// An attached root part of whose config the provider could not read, with why where the driver
+/// knows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpFailedRoot {
+    /// The root, with the distribution it is in.
+    pub root: PlacedPath,
+    /// Why the read failed: `NoAccess` where the system refused access to part of it; `None` where
+    /// the driver does not know.
+    pub cause: Option<McpRootReadFailureCause>,
 }
 
 /// One server declaration, redacted.

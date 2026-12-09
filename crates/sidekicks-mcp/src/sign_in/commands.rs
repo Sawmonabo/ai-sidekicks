@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::mcp::governance::McpServerSignInUnsupportedReason;
 use sidekicks_contracts::mcp::server::requests::{
     McpServerSignInRequest, McpServerSignInResponse, McpServerSignOutRequest,
 };
@@ -13,7 +14,7 @@ use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::registry::HandlerError;
 
-use crate::errors::{McpRefusal, SignInUnsupportedReason};
+use crate::errors::McpRefusal;
 use crate::mutation::service::command::{McpCommand, McpCommandAnswer};
 use crate::mutation::service::{McpMutationService, response_of, response_value};
 use crate::sign_in::server::SignInTargetReads;
@@ -118,7 +119,7 @@ impl McpSignInCommands {
                             HandlerError::Refused(
                                 McpRefusal::ServerSignInUnsupported {
                                     binding: Box::new(binding.clone()),
-                                    reason: SignInUnsupportedReason::AddressUnreadable,
+                                    reason: McpServerSignInUnsupportedReason::AddressUnreadable,
                                 }
                                 .into(),
                             )

@@ -340,13 +340,18 @@ interface McpLiveApplicationResult {
 // ---- Operations (12; JSON-RPC per ADR-009) ---- Reads:
 //   mcp.server.list      {refresh?: boolean} → {servers: McpServerInventoryEntry[],
 // failedProviders: {provider: ProviderId, cause: string}[], failedRoots: {provider: ProviderId,
-// root: PlacedPath}[], providerPolicies?: McpProviderPolicy[]}
+// root: PlacedPath, cause?: "noAccess"}[], providerPolicies?: McpProviderPolicy[]}
 // // each provider is read on its own: one whose read fails is left out of `servers` and named in
 // `failedProviders` with its cause, sanitized (no credential, URL query or path outside a web
 // address) and capped at the error message's length; the other providers' rows still list.
 // A project root part of whose config a provider's read could not read is named in `failedRoots`
-// with that provider, carrying no system error text; its other servers and every other root's
-// still list.
+// with that provider, carrying no system error text; its other servers and every other root's still
+// list. A root is named once, its `cause` (McpRootReadFailureCause) saying why where the provider's
+// driver knows: `noAccess` where the part of the read that names the root was refused access by the
+// system; absent otherwise. Claude Code's driver names a root whose `.claude.json` key cannot be
+// worked out, or whose `.mcp.json` the system refused it access to, which reads as holding no
+// servers; a refused shared or local settings file sets nothing and names no root, as Claude Code
+// reads it.
 // `providerPolicies` holds each policy that bears on every server a provider runs, the page's
 // provider policy line; absent where none does
 //   mcp.server.read       McpServerBindingRef → {server: McpServerInventoryEntry} // a driver's
@@ -374,12 +379,32 @@ interface McpLiveApplicationResult {
 // sent nowhere and answers `{servers: []}`, never a refusal, since the registry refuses one that
 // short; the contracts export the constant, and a client searches only from that length. Each
 // result carries its title or name, description and version, whether it runs as a package (its
-// `version`, `runtimeHint`, `runtimeArguments` and `packageArguments`) or at an address (its
-// `remotes`, each `url` an address or a template its `variables` fill, with its `headers`), and
-// each environment variable, header and address variable as one input: its name, description,
-// whether it is required and whether it is secret — never a value or a default, and a secret
-// argument carries neither. A pick fills the add form; the person still adds the server and types
-// every secret.
+// `version`, `runtimeHint`, and its `runtimeArguments` and `packageArguments`, each a typed
+// McpRegistryArgument) or at an address (its `remotes`, each `url` an McpRegistryTemplate, with its
+// `headers`), and each environment variable and header as an McpRegistryInput. A value the registry
+// writes as a template (a `{name}` placeholder, read as the registry reads one: `{`, one or more
+// characters other than `}`, then `}`), each placeholder naming a declared variable, travels split
+// into its parts in order, fixed text and variable names, with those variables, a secret header's
+// or environment variable's included: the template is the publisher's text, and the secret is the
+// variable the person types. One reader in the daemon splits every template, so no client parses
+// braces. Never copied: any default, a variable's own value or default, and a header's or
+// environment variable's value with no placeholder, which the form asks for as an empty place; a
+// header's or environment variable's value whose placeholder names no declared variable keeps no
+// template, and the form asks for it as a plain value; an argument keeps such a placeholder in its
+// fixed text, as the registry reads it, and a secret argument carries a value only as a template
+// that names a declared variable. A package, remote, environment variable, header or argument whose
+// record does not read leaves only itself out; a server is left out only when its name, description
+// or version does not read. Each input, variable and argument carries the `choices` the server
+// names, as text in the registry's order, each within MCP_REQUEST_TEXT_MAX_LEN; a list longer than
+// MCP_REGISTRY_CHOICES_MAX_COUNT (`crates/sidekicks-mcp/src/registry_search.rs`), or holding one
+// past that cap or not text, carries none, and the input is asked as a typed place, so a cut list
+// never offers fewer values than the server names. A pick fills the add form; the person still adds
+// the server and types every secret. A search that cannot leave this machine (the registry's name
+// does not resolve, or a connect finds no route and this machine has a route to none of the
+// registry's addresses) is refused mcp.registry.noNetwork; one with no whole reply in time
+// provider.timeout; any other failure to read a page (a refused connection, a connect that found no
+// route while this machine still has a route to one of the registry's addresses, a bad status, a
+// page past the size bound or one that does not read) provider.unavailable.
 // Non-reads (open to this machine's own client or any
 // linked device, with no policy check; every operation except mcp.server.reconnect carries the
 // MANDATORY clientIdempotencyKey: string — requester-generated UUID; a retry under the same key
@@ -431,17 +456,25 @@ interface McpLiveApplicationResult {
 // whole address the binding's entry declares, through the provider's driver, on every sign-in and
 // sign-out, so a changed variable takes effect at the next press; a new
 // mcp.server.signIn on a server whose sign-in is still waiting ends that wait and starts the next
-// attempt; a binding or server no sign-in the daemon or a provider can run reaches is refused with
-// mcp.server.signInUnsupported, its message naming which cause: a binding not reached at an
-// address, an address its entry declares that still names a variable with no value or is not a web
-// address, a server that publishes no sign-in route (no protected-resource or authorization-server
-// metadata, or metadata the daemon cannot read), metadata naming no endpoint or flow the daemon's
-// client can use, an authorization server that does not list S256 or a server that does not admit
-// the daemon's own client where no provider's own client signs in, or an owner-issued client whose
-// callback the daemon cannot serve, such as one not on loopback, where no provider's own client
-// signs in; a server a provider's policy keeps out of every session it can
-// join is refused with mcp.server.blockedByPolicy before any request leaves the daemon, while a
-// server kept out of one project or one account only still signs in;
+// attempt; a binding no provider lists is refused mcp.server.notFound first, a connector included;
+// next, a binding whose sign-in settings name an address for its authorization server's metadata
+// that is not an `https:` address (one that does not parse included) is refused
+// mcp.server.signInUnsupported with `data.fields.reason` `metadataAddressNotHttps`, before a
+// connector, a WebSocket server or a program is refused, the entry is read, the owner's secret is
+// read or the administrator's helper runs; a binding or server no sign-in the daemon or a provider
+// can run reaches is refused with mcp.server.signInUnsupported, its `data.fields.reason`
+// (McpServerSignInUnsupportedReason) naming which cause: a binding not reached at an address
+// (`notReachedAtAddress`), an address its entry declares that still names a variable with no value
+// or is not a web address (`addressUnreadable`), a server that publishes no sign-in route
+// (`noSignInRoute`: no protected-resource or authorization-server metadata, or metadata the daemon
+// cannot read), metadata naming no endpoint or flow the daemon's client can use
+// (`unusableMetadata`), an authorization server that does not list S256 (`noS256Challenge`) or a
+// server that does not admit the daemon's own client (`noProviderFlow`) where no provider's own
+// client signs in, or an owner-issued client whose callback the daemon cannot serve
+// (`ownerCallbackUnserved`), such as one not on loopback, where no provider's own client signs in;
+// a server a provider's policy keeps out of every session it can join is refused with
+// mcp.server.blockedByPolicy before any request leaves the daemon, while a server kept out of one
+// project or one account only still signs in;
 // mcp.server.signInFailed is LAUNCH-phase only — a failure to start the sign-in (discovery,
 // registration, or a provider's own sign-in that did not finish before it named the address the
 // browser opens; a provider's flow failing first answers the provider's own code, such as
@@ -505,8 +538,9 @@ interface McpLiveApplicationResult {
 // file (a clash is refused, naming the project that holds the other one).
 // Overrides, mcp.server.signIn, mcp.server.signOut and reconnect address any binding.
 // One mcp.registry.search result, read from the registry's own record. Untrusted data: it fills the
-// add form and nothing else. No environment variable, header or address input carries a value or a
-// default, and neither does a secret argument.
+// add form and nothing else. A value written as a template keeps its parts and variables; no
+// default, no variable's own value or default, and no header's or environment variable's value
+// without a placeholder is copied.
 interface McpRegistryServer {
   name: string;
   title?: string;
@@ -517,25 +551,59 @@ interface McpRegistryServer {
     identifier: string;
     version?: string;
     runtimeHint?: string;
-    runtimeArguments?: Array<Record<string, unknown>>; // a secret one carries no value or default
-    packageArguments?: Array<Record<string, unknown>>; // a secret one carries no value or default
+    runtimeArguments?: McpRegistryArgument[];
+    packageArguments?: McpRegistryArgument[];
   }>; // runs as a package
   remotes?: Array<{
     type: string;
-    url: string; // an http: or https: address, or a template whose {name} placeholders it fills
-    variables?: McpRegistryInput[]; // the form asks for each and checks the filled address
+    url: McpRegistryTemplate; // a plain address is one text part; the form fills each variable
     headers?: McpRegistryInput[];
   }>; // reached at an address
   environmentVariables: McpRegistryInput[];
 }
 
-// What a registry server asks the person to fill: an environment variable, a header or a
-// placeholder in its address.
+// A value as the registry writes it, split into its parts in order. `ai.admux/admux`'s header
+// value `Bearer {api_key}` is {parts: [{kind: "text", text: "Bearer "}, {kind: "variable", name:
+// "api_key"}], variables: [{name: "api_key", isRequired: true, isSecret: true, ...}]}. A
+// placeholder that names no declared variable stays in its fixed text, and an empty value has no
+// parts.
+interface McpRegistryTemplate {
+  parts: Array<
+    { kind: "text"; text: string; name?: never } | { kind: "variable"; name: string; text?: never }
+  >;
+  variables: McpRegistryVariable[]; // each declared variable the parts name, once
+}
+
+// A variable a template names, which the person fills; never its own value or default.
+interface McpRegistryVariable {
+  name: string;
+  description?: string;
+  isRequired: boolean;
+  isSecret: boolean;
+  choices?: string[]; // the values to pick from, in the registry's order
+}
+
+// What a registry server asks the person to fill: an environment variable or a header.
 interface McpRegistryInput {
   name: string;
   description?: string;
   isRequired: boolean;
   isSecret: boolean;
+  choices?: string[];
+  template?: McpRegistryTemplate; // absent: the person types the whole value
+}
+
+// A package's command-line argument, tagged on `type` as the registry tags it.
+type McpRegistryArgument =
+  | ({ type: "positional"; valueHint?: string } & McpRegistryArgumentMembers) // the value alone
+  | ({ type: "named"; name: string } & McpRegistryArgumentMembers); // the flag, dashes included
+
+interface McpRegistryArgumentMembers {
+  value?: McpRegistryTemplate; // fixed text or a template; absent: the person's to give
+  description?: string;
+  isRequired: boolean;
+  isSecret: boolean; // a secret one carries no fixed value
+  choices?: string[];
 }
 
 // ---- The status notice and the event payload mirror (Spec-005 §MCP Governance) ----

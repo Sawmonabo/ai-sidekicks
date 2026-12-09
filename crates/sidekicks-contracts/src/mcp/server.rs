@@ -25,6 +25,7 @@ use crate::wire::text::{FreeFormText, pattern_text};
 
 pub mod config;
 pub mod inventory;
+pub mod registry;
 pub mod requests;
 
 /// A server's connection state; it says nothing about which of its tools a session can see.
@@ -82,7 +83,7 @@ ts_constants! {
     /// The fewest code points, after trimming the whitespace JavaScript's `trim()` takes, a
     /// registry search query holds for the daemon to send it; a shorter one answers no servers, so
     /// a client searches only from this length.
-    MCP_REGISTRY_MIN_QUERY_LENGTH = requests::MCP_REGISTRY_MIN_QUERY_LENGTH;
+    MCP_REGISTRY_MIN_QUERY_LENGTH = registry::MCP_REGISTRY_MIN_QUERY_LENGTH;
     /// Every tool override facet, in declaration order.
     MCP_TOOL_OVERRIDE_FACETS = inventory::MCP_TOOL_OVERRIDE_FACETS;
 }
@@ -563,14 +564,19 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<requests::McpServerListRequest>(),
         Definition::read::<requests::McpProviderReadFailure>(),
         Definition::read::<requests::McpRootReadFailure>(),
+        Definition::read::<requests::McpRootReadFailureCause>(),
         Definition::read::<requests::McpServerListResponse>(),
         Definition::read::<requests::McpServerReadResponse>().checked(),
-        Definition::read::<requests::McpRegistrySearchRequest>(),
-        Definition::read::<requests::McpRegistryInput>(),
-        Definition::read::<requests::McpRegistryPackage>(),
-        Definition::read::<requests::McpRegistryRemote>(),
-        Definition::read::<requests::McpRegistryServer>(),
-        Definition::read::<requests::McpRegistrySearchResponse>(),
+        Definition::read::<registry::McpRegistrySearchRequest>(),
+        Definition::read::<registry::McpRegistryTemplatePart>(),
+        Definition::read::<registry::McpRegistryTemplate>(),
+        Definition::read::<registry::McpRegistryVariable>(),
+        Definition::read::<registry::McpRegistryInput>(),
+        Definition::read::<registry::McpRegistryArgument>(),
+        Definition::read::<registry::McpRegistryPackage>(),
+        Definition::read::<registry::McpRegistryRemote>(),
+        Definition::read::<registry::McpRegistryServer>(),
+        Definition::read::<registry::McpRegistrySearchResponse>(),
         Definition::read::<requests::McpServerUpsertRequest>(),
         Definition::read::<requests::McpLiveApplicationOutcome>(),
         Definition::read::<requests::McpLiveApplicationResult>(),

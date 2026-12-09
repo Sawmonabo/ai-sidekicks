@@ -15,7 +15,8 @@ use sidekicks_ipc::redaction::sanitize_failure_chain;
 use sidekicks_provider::driver::AccountFoldersError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpProbeReading, McpProbeTarget, McpServersReadRequest, ProviderMcpServersReading,
+    McpFailedRoot, McpProbeReading, McpProbeTarget, McpServersReadRequest,
+    ProviderMcpServersReading,
 };
 use sidekicks_provider::driver::mcp_server::status::{
     FAILURE_TEXT_MAX_CODE_POINTS, McpServerReading,
@@ -25,7 +26,7 @@ use tokio::sync::mpsc;
 
 use self::config::{
     ClaudeMcpConfigReading, ClaudeMcpConfigSources, ClaudeMcpRoot, ClaudePersonConfigFiles,
-    add_claude_switch_offs, read_claude_mcp_config, read_installed_plugin_roots,
+    ClaudeRootRead, add_claude_switch_offs, read_claude_mcp_config, read_installed_plugin_roots,
 };
 use self::machine_probe::{
     ClaudeMcpProbeSources, ClaudeProbePlan, plan_claude_probe, probe_claude_mcp_servers,
@@ -267,8 +268,13 @@ pub(crate) async fn read_claude_mcp_servers(
         failed_roots: reading
             .roots
             .into_iter()
-            .filter(|root| root.project_key.is_none())
-            .map(|root| root.root)
+            .filter_map(|root| match root.read {
+                ClaudeRootRead::Whole => None,
+                ClaudeRootRead::Partial { cause } => Some(McpFailedRoot {
+                    root: root.root,
+                    cause,
+                }),
+            })
             .collect(),
     })
 }

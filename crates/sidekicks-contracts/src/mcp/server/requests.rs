@@ -1,13 +1,13 @@
-//! Each `mcp.*` method's request and reply: reading the inventory, writing and removing a
-//! binding, switching it and its tools, its sign-in, reconnecting it, and searching the public MCP
-//! Registry.
+//! Each `mcp.server.*` and `mcp.toolOverride.*` method's request and reply: reading the
+//! inventory, writing and removing a binding, switching it and its tools, its sign-in and
+//! reconnecting it.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ERROR_MESSAGE_MAX_LEN;
 use crate::free_form_string::FilesystemPath;
-use crate::mcp::server::config::{McpRequestText, McpServerConfigInput};
+use crate::mcp::server::config::McpServerConfigInput;
 use crate::mcp::server::inventory::{
     McpServerInventoryEntry, McpServerLegStatus, McpToolOverride, McpToolOverrideFacet,
 };
@@ -19,8 +19,7 @@ use crate::provider::id::ProviderId;
 use crate::session::id::SessionId;
 use crate::web_address::WebAddress;
 use crate::wire::id::ClientUuid;
-use crate::wire::record::JsonRecord;
-use crate::wire::text::{FreeFormText, NonEmptyText};
+use crate::wire::text::FreeFormText;
 use crate::wire::{Never, literal};
 
 /// Reads the whole inventory; `refresh` asks the daemon to probe before answering.
@@ -175,30 +174,6 @@ binding_addressed! {
     }
 }
 
-/// The fewest code points, once the whitespace JavaScript's `trim()` takes is trimmed from both
-/// ends, a search query holds for the daemon to send it to the registry, which refuses a shorter
-/// one; a shorter query answers no servers.
-pub const MCP_REGISTRY_MIN_QUERY_LENGTH: usize = 3;
-
-/// Searches the public MCP Registry for servers to add. The daemon makes the call, only when the
-/// person types, and keeps nothing past the page it answers; a query under
-/// [`MCP_REGISTRY_MIN_QUERY_LENGTH`] code points, trimmed, answers no servers.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct McpRegistrySearchRequest {
-    /// What the person typed.
-    pub query: McpRequestText,
-    /// The page to read on from.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "McpRequestText")]
-    pub cursor: Option<McpRequestText>,
-}
-
 /// What `mcp.server.list` answers with: the bindings of every provider whose read answered, each
 /// provider whose read failed, and each project root part of whose config a provider could not
 /// read.
@@ -228,6 +203,22 @@ pub struct McpRootReadFailure {
     pub provider: ProviderId,
     /// The root, with the distribution it is in.
     pub root: PlacedPath,
+    /// Why the root's config could not be read; absent where the provider's driver does not know.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "McpRootReadFailureCause")]
+    pub cause: Option<McpRootReadFailureCause>,
+}
+
+/// Why a project root's MCP config could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum McpRootReadFailureCause {
+    /// The system refused the provider access to the root's config.
+    NoAccess,
 }
 
 /// A provider whose MCP servers could not be read, with why.
@@ -422,158 +413,6 @@ pub struct McpServerReconnectResponse {
     /// Each leg.
     #[garde(dive)]
     pub legs: Vec<McpServerLegStatus>,
-}
-
-/// A registry server that runs as a package the person's machine installs.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct McpRegistryPackage {
-    /// The package registry, such as `npm`.
-    pub registry_type: String,
-    /// The package's name there.
-    pub identifier: NonEmptyText,
-    /// The package's version, where the registry names one.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "String")]
-    pub version: Option<String>,
-    /// The runtime that runs it, such as `npx`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "String")]
-    pub runtime_hint: Option<String>,
-    /// The runtime's arguments, each as the registry describes it (its kind, name, value and
-    /// whether it is required); a secret argument, or a secret variable of one, carries no `value`
-    /// or `default`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "Vec<JsonRecord>")]
-    pub runtime_arguments: Option<Vec<JsonRecord>>,
-    /// The package's own arguments, each as the registry describes it; a secret argument, or a
-    /// secret variable of one, carries no `value` or `default`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "Vec<JsonRecord>")]
-    pub package_arguments: Option<Vec<JsonRecord>>,
-}
-
-/// A registry server reached at an address.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct McpRegistryRemote {
-    /// How it is reached, as the registry names it.
-    #[serde(rename = "type")]
-    pub transport: String,
-    /// The address as the registry writes it: an `http:` or `https:` address, or a template whose
-    /// `{name}` placeholders its `variables` fill. The form asks for each variable and checks the
-    /// filled address, which the upsert reads as a server address.
-    pub url: NonEmptyText,
-    /// The placeholders in its address the person fills.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "Vec<McpRegistryInput>")]
-    pub variables: Option<Vec<McpRegistryInput>>,
-    /// The headers its requests carry, which the person fills.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "Vec<McpRegistryInput>")]
-    pub headers: Option<Vec<McpRegistryInput>>,
-}
-
-/// What a registry server asks the person to fill (an environment variable, a header or a
-/// placeholder in its address): its name and how to ask, never a value or a default.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct McpRegistryInput {
-    /// The input's name.
-    pub name: NonEmptyText,
-    /// What it is for.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "String")]
-    pub description: Option<String>,
-    /// Whether the server needs it.
-    pub is_required: bool,
-    /// Whether it is a secret, which the form masks.
-    pub is_secret: bool,
-}
-
-/// One registry search result. Untrusted data from a public registry anyone can publish to: it
-/// fills the add form and nothing else. No environment variable, header or address input carries
-/// a value or a default, and neither does a secret argument.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct McpRegistryServer {
-    /// The server's registry name.
-    pub name: NonEmptyText,
-    /// The name a person reads.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "String")]
-    pub title: Option<String>,
-    /// What it does.
-    pub description: String,
-    /// Its version.
-    pub version: String,
-    /// The packages it runs as, where it runs as one.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "Vec<McpRegistryPackage>")]
-    pub packages: Option<Vec<McpRegistryPackage>>,
-    /// The addresses it is reached at, where it is reached at one.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "Vec<McpRegistryRemote>")]
-    pub remotes: Option<Vec<McpRegistryRemote>>,
-    /// The environment variables it reads.
-    pub environment_variables: Vec<McpRegistryInput>,
-}
-
-/// One page of registry search results.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct McpRegistrySearchResponse {
-    /// The results.
-    pub servers: Vec<McpRegistryServer>,
-    /// The page after this one.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "NonEmptyText")]
-    pub next_cursor: Option<NonEmptyText>,
 }
 
 #[cfg(test)]

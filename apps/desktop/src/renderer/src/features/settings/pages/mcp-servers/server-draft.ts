@@ -1,10 +1,12 @@
 // What `Add a server` opens with: nothing, or what a registry result fills in. A draft holds names
-// and how the server runs, never a value: a registry result carries none, and the values a person
-// types are the form's alone.
+// and how the server runs, as the registry writes them, never a value a person types: those are
+// the form's alone.
 
 import type {
+  McpRegistryArgument,
   McpRegistryInput,
   McpRegistryServer,
+  McpRegistryTemplate,
   McpTransport,
 } from "@ai-sidekicks/contracts/mcp/server";
 
@@ -70,7 +72,7 @@ export function serverDraftOf(server: McpRegistryServer): ServerDraft {
       name,
       runKind: "address",
       addressTransport: remote.type === "sse" ? "sse" : "http",
-      address: remote.url,
+      address: templateText(remote.url),
       environmentVariables: server.environmentVariables,
       headers: remote.headers ?? [],
     };
@@ -93,25 +95,26 @@ export function registryRunWords(server: McpRegistryServer): string {
 // `{<valueHint>}`, the registry's own name for that value, for the person to type over. A secret's
 // value and a named one's missing value have no field here that can take them: a named one the
 // server needs keeps its bare flag in its place, and any other argument with no value adds nothing.
-function argumentWordsOf(argument: Readonly<Record<string, unknown>>): readonly string[] {
+function argumentWordsOf(argument: McpRegistryArgument): readonly string[] {
   const value =
-    typeof argument["value"] === "string"
-      ? argument["value"]
-      : typeof argument["default"] === "string"
-        ? argument["default"]
-        : undefined;
-  const isRequired = argument["isRequired"] === true;
-  if (argument["type"] === "named" && typeof argument["name"] === "string") {
+    argument.value === undefined || argument.isSecret ? undefined : templateText(argument.value);
+  if (argument.type === "named") {
     if (value !== undefined) {
-      return [`${argument["name"]}=${value}`];
+      return [`${argument.name}=${value}`];
     }
-    return isRequired ? [argument["name"]] : [];
+    return argument.isRequired ? [argument.name] : [];
   }
   if (value !== undefined) {
     return [value];
   }
-  const valueHint = argument["valueHint"];
-  return isRequired && argument["isSecret"] !== true && typeof valueHint === "string"
-    ? [`{${valueHint}}`]
+  return argument.isRequired && !argument.isSecret && argument.valueHint !== undefined
+    ? [`{${argument.valueHint}}`]
     : [];
+}
+
+// A template written back as the registry wrote it, each variable as its `{name}` placeholder.
+function templateText(template: McpRegistryTemplate): string {
+  return template.parts
+    .map((part) => (part.kind === "text" ? part.text : `{${part.name}}`))
+    .join("");
 }

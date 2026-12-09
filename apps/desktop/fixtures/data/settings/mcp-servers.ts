@@ -186,7 +186,7 @@ const REGISTRY_SERVERS: readonly McpRegistryServer[] = [
     remotes: [
       {
         type: "streamable-http",
-        url: "https://notes.example.test/mcp",
+        url: { parts: [{ kind: "text", text: "https://notes.example.test/mcp" }], variables: [] },
         headers: [{ name: "Authorization", isRequired: true, isSecret: true }],
       },
     ],

@@ -34,8 +34,8 @@ use sidekicks_provider::account::homes::{AccountHome, AccountHomesReadError, rea
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpPluginVerdict, McpProbeReading, McpProbeScope, McpServerDeclaration, McpServerToolDefaults,
-    McpServersReadRequest,
+    McpFailedRoot, McpPluginVerdict, McpProbeReading, McpProbeScope, McpServerDeclaration,
+    McpServerToolDefaults, McpServersReadRequest,
 };
 use sidekicks_provider::driver::mcp_server::status::McpServerReading;
 use sidekicks_provider::driver::registry::ProviderRegistry;
@@ -117,8 +117,9 @@ pub struct McpInventoryService {
     sources: McpInventorySources,
 }
 
-// One provider's rows, each keyed by its binding, and the roots its driver could not read whole.
-type McpProviderRows<Row> = (Vec<(McpBindingKey, Row)>, Vec<PlacedPath>);
+// One provider's rows, each keyed by its binding, and the roots its driver could not read whole,
+// each with why where the driver knows it.
+type McpProviderRows<Row> = (Vec<(McpBindingKey, Row)>, Vec<McpFailedRoot>);
 
 /// The sources one read shares across its providers: each attached project with its root, the
 /// roots the read adds besides and every account.
@@ -164,9 +165,10 @@ impl McpInventoryService {
             match rows {
                 Ok((rows, roots)) => {
                     servers.extend(rows.into_iter().map(|(_key, entry)| entry));
-                    failed_roots.extend(roots.into_iter().map(|root| McpRootReadFailure {
+                    failed_roots.extend(roots.into_iter().map(|failed| McpRootReadFailure {
                         provider: listed_provider.clone(),
-                        root,
+                        root: failed.root,
+                        cause: failed.cause,
                     }));
                 }
                 Err(McpInventoryError::Driver { provider, source }) => {

@@ -107,6 +107,7 @@ mod machine_name;
 mod macos;
 mod managed_preference;
 mod memory;
+mod network_route;
 mod own_root;
 mod path;
 mod pinned_process;
@@ -328,6 +329,7 @@ pub use macos::{wake_watch::WakeWatch, wall_clock_timer::WallClockTimer};
 #[cfg(not(target_os = "macos"))]
 pub use managed_preference::read_managed_preference;
 pub use memory::physical_memory;
+pub use network_route::{has_network_route, is_no_route};
 pub use own_root::OwnRootError;
 #[cfg(not(target_os = "macos"))]
 pub use own_root::become_own_root;

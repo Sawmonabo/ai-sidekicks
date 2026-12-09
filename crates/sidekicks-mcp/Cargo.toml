@@ -33,6 +33,7 @@ rusqlite.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_with.workspace = true
 sha2.workspace = true
 sidekicks-contracts.workspace = true
 sidekicks-ipc.workspace = true

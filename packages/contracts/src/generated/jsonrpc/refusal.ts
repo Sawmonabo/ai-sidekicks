@@ -93,6 +93,7 @@ export const REFUSAL_CODE_CATEGORIES = {
   "machine.keyChanged": "alreadyExists",
   "machine.permissionDenied": "permissionDenied",
   "mcp.bindingStoreUnavailable": "unavailable",
+  "mcp.registry.noNetwork": "unavailable",
   "mcp.server.configFileInvalid": "failedPrecondition",
   "mcp.server.configInvalid": "invalidArgument",
   "mcp.server.configWriteConflict": "aborted",
@@ -368,6 +369,7 @@ export type RefusalCode =
   | "machine.keyChanged"
   | "machine.permissionDenied"
   | "mcp.bindingStoreUnavailable"
+  | "mcp.registry.noNetwork"
   | "mcp.server.configFileInvalid"
   | "mcp.server.configInvalid"
   | "mcp.server.configWriteConflict"

@@ -9,6 +9,7 @@ use axum::routing::{get, post};
 use rmcp::transport::auth::{AuthorizationManager, OAuthHttpClient};
 use rstest::rstest;
 use serde_json::{Value, json};
+use sidekicks_contracts::mcp::governance::McpServerSignInUnsupportedReason;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_provider::driver::contract::sign_in::RedirectAddress;
@@ -22,7 +23,6 @@ use url::Url;
 use super::{
     ClientRequest, RelayAddress, SignInClient, choose_client, classify_pushed_authorization_refusal,
 };
-use crate::errors::SignInUnsupportedReason;
 use crate::oauth::pushed_authorization::PushedAuthorizationRefusal;
 use crate::schema::schema_parts;
 use crate::sign_in::address_digest::ServerAddressKey;
@@ -85,9 +85,9 @@ struct Row {
 enum Arm {
     OwnClient(String),
     Failed,
-    Unsupported(SignInUnsupportedReason),
+    Unsupported(McpServerSignInUnsupportedReason),
     OwnClientUnfinished,
-    ProviderFlow(Option<String>, SignInUnsupportedReason),
+    ProviderFlow(Option<String>, McpServerSignInUnsupportedReason),
 }
 
 /// What the fake authorization server serves and what it was sent.
@@ -131,14 +131,17 @@ struct FakeServer {
 // provider's flow, refused for the missing method where none admits it.
 #[case::only_plain_pkce(
     Row { pkce: Pkce::PlainOnly, owner_client_id: Some("owner-client"), ..answering(&[CREATED]) },
-    Arm::ProviderFlow(None, SignInUnsupportedReason::NoS256Challenge), &[])]
+    Arm::ProviderFlow(None, McpServerSignInUnsupportedReason::NoS256Challenge), &[])]
 #[case::pushed_authorization_refused_invalid_client(
     Row { pushed_refusal: Some(PushedAuthorizationRefusal::InvalidClient),
           ..answering(&[CREATED]) },
     provider_flow(), &["native"])]
 // The admitted row read after registration, or not at all.
 #[case::an_admitted_provider(Row { admitted: Admitted::Provider, ..answering(&[CREATED]) },
-    Arm::ProviderFlow(Some("provider-a".to_owned()), SignInUnsupportedReason::NoProviderFlow),
+    Arm::ProviderFlow(
+        Some("provider-a".to_owned()),
+        McpServerSignInUnsupportedReason::NoProviderFlow,
+    ),
     &[])]
 #[case::an_own_client_attempt_that_did_not_finish(
     Row { admitted: Admitted::OwnClientUnfinished, ..answering(&[CREATED]) },
@@ -259,7 +262,7 @@ fn own(client_id: &str) -> Arm {
 }
 
 fn provider_flow() -> Arm {
-    Arm::ProviderFlow(None, SignInUnsupportedReason::NoProviderFlow)
+    Arm::ProviderFlow(None, McpServerSignInUnsupportedReason::NoProviderFlow)
 }
 
 fn arm_of(client: SignInClient) -> Arm {

@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::jsonrpc::refusal::RefusalCode;
 use crate::keychain::KeychainRefusalCause;
+use crate::mcp::server::registry::{McpRegistrySearchRequest, McpRegistrySearchResponse};
 use crate::mcp::server::requests::{
-    McpRegistrySearchRequest, McpRegistrySearchResponse, McpServerDeleteRequest,
-    McpServerDeleteResponse, McpServerEnabledUpdateRequest, McpServerListRequest,
-    McpServerListResponse, McpServerMutationResponse, McpServerReadResponse,
+    McpServerDeleteRequest, McpServerDeleteResponse, McpServerEnabledUpdateRequest,
+    McpServerListRequest, McpServerListResponse, McpServerMutationResponse, McpServerReadResponse,
     McpServerReconnectRequest, McpServerReconnectResponse, McpServerSignInRequest,
     McpServerSignInResponse, McpServerSignOutRequest, McpServerUpsertRequest,
     McpToolOverrideClearRequest, McpToolOverrideMutationResponse, McpToolOverrideUpdateRequest,
@@ -156,6 +156,31 @@ pub enum McpServerConfigWriteConflictReason {
     EntryChanged,
 }
 
+/// Why the daemon cannot sign in to a binding's server, or sign out of it: the
+/// `mcp.server.signInUnsupported` refusal's `data.fields.reason`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum McpServerSignInUnsupportedReason {
+    /// The binding is a program the provider starts or a provider account's connector.
+    NotReachedAtAddress,
+    /// The address the binding's sign-in settings name for its authorization server's metadata
+    /// is not an `https:` address, one that does not parse included.
+    MetadataAddressNotHttps,
+    /// The address the binding's entry declares does not read as a web address once its
+    /// variables are filled.
+    AddressUnreadable,
+    /// The server publishes no protected-resource or authorization-server metadata.
+    NoSignInRoute,
+    /// The authorization server's metadata names nothing the daemon's client can use.
+    UnusableMetadata,
+    /// The authorization server's metadata does not list `S256` among its PKCE methods.
+    NoS256Challenge,
+    /// The client the server's owner issued names a callback the daemon cannot serve.
+    OwnerCallbackUnserved,
+    /// The server does not admit the daemon's own client, and no provider's flow signs in to it.
+    NoProviderFlow,
+}
+
 /// Why the daemon's receipt key could not be used: one `mcp.bindingStoreUnavailable` cause.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -260,7 +285,7 @@ methods! {
             mutating: false,
             params: McpRegistrySearchRequest,
             result: McpRegistrySearchResponse,
-            refusals: [ProviderTimeout, ProviderUnavailable],
+            refusals: [McpRegistryNoNetwork, ProviderTimeout, ProviderUnavailable],
         },
         /// Adds a binding or changes its declaration.
         McpServerUpsert = mutation "mcp.server.upsert" {
@@ -389,16 +414,18 @@ ts_constants! {
 }
 
 /// The TypeScript module of the `mcp.*` method table, the status notice, the sign-in payload, a
-/// write conflict's reason, the binding store's cause and a config file refusal's details.
+/// write conflict's reason, a refused sign-in's reason, the binding store's cause and a config file
+/// refusal's details.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "mcp/governance",
     doc: "The `mcp.*` method table, the sign-in event payload, the status notice, the refusal \
-          codes, a write conflict's reason, the binding store's cause and a config file \
-          refusal's details.",
+          codes, a write conflict's reason, a refused sign-in's reason, the binding store's \
+          cause and a config file refusal's details.",
     definitions: &[
         Definition::read::<McpServerStatusChangedNotice>(),
         Definition::read::<McpServerSignInOutcome>(),
         Definition::read::<McpServerConfigWriteConflictReason>(),
+        Definition::read::<McpServerSignInUnsupportedReason>(),
         Definition::read::<McpReceiptKeyCause>(),
         Definition::read::<McpAddressKeyCause>(),
         Definition::read::<McpBindingStoreUnavailableCause>(),

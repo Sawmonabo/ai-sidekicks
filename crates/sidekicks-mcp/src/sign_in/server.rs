@@ -16,6 +16,7 @@ use futures::future::BoxFuture;
 use reqwest::Url;
 use secrecy::SecretString;
 use sidekicks_contracts::machine::settings::EnvironmentRow;
+use sidekicks_contracts::mcp::governance::McpServerSignInUnsupportedReason;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::config::{McpServerAddress, McpServerConfigView};
 use sidekicks_contracts::project::ProjectId;
@@ -34,7 +35,7 @@ use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use sidekicks_workspace::project::records::{AttachedProjectRoot, ProjectRecords};
 
 use crate::binding::resolver::{attached_root_path, detached_root_path};
-use crate::errors::{McpRefusal, SignInUnsupportedReason};
+use crate::errors::McpRefusal;
 use crate::inventory_service::McpInventoryService;
 use crate::sign_in::service::{
     AddressedServer, OwnerIssuedClient, ProviderAccounts, SignInServer, SignInTarget,
@@ -107,15 +108,16 @@ impl SignInTargetReads {
 
     /// The target of a sign-in to `binding`, its whole address, the callback the provider's own
     /// client sends and the secret of a client its owner issued read through the provider's driver
-    /// in one read of the server's entry, made only once the metadata address passes. Refuses
-    /// `mcp.server.signInUnsupported` for a connector, whose sign-in is its account's own, for a
-    /// metadata address that is no `https:` address (`unusableMetadata`), before any secret is
-    /// read or helper run, for a server whose declared address does not read and for an owner's
-    /// callback that is no address, and
-    /// `mcp.server.notFound` when no provider declares the binding; answers an inventory or driver
-    /// failure, a secret or a callback that does not read among them, as each answers a call, and
-    /// an accounts, settings or project read that fails, or a stored project root that is no
-    /// path, as a fault.
+    /// in one read of the server's entry, made only once the metadata address passes. Refuses, in
+    /// this order: `mcp.server.notFound` when no provider lists the binding, a connector included;
+    /// `mcp.server.signInUnsupported` for a metadata address its sign-in settings name that is no
+    /// `https:` address (`metadataAddressNotHttps`), before every other check, any secret read or
+    /// helper run; then `mcp.server.signInUnsupported` for a connector, whose sign-in is its
+    /// account's own (`notReachedAtAddress`), for a WebSocket server and a server whose declared
+    /// address does not read (`addressUnreadable`) and for an owner's callback that is no address
+    /// (`ownerCallbackUnserved`). Answers an inventory or driver failure, a secret or a callback
+    /// that does not read among them, as each answers a call, and an accounts, settings or project
+    /// read that fails, or a stored project root that is no path, as a fault.
     pub(crate) async fn read(
         &self,
         binding: &McpServerBindingRef,
@@ -137,10 +139,8 @@ impl SignInTargetReads {
                 .into(),
             )
         };
-        if matches!(binding, McpServerBindingRef::Connector { .. }) {
-            return Err(unsupported(SignInUnsupportedReason::NotReachedAtAddress));
-        }
         let provider = binding.provider();
+        // The inventory lists each account's connectors too, so a connector is looked up here.
         let declaration = self
             .inventory
             .read_declarations(provider)
@@ -148,6 +148,29 @@ impl SignInTargetReads {
             .into_iter()
             .find(|declaration| declaration.binding == *binding)
             .ok_or_else(not_found)?;
+        let settings = declaration.sign_in_settings;
+        // Checked before every other check, the entry's read among them, which reads the owner's
+        // secret and may run the administrator's helper.
+        let authorization_server_metadata = match settings
+            .as_ref()
+            .and_then(|settings| settings.authorization_server_metadata_url.as_deref())
+            .map(Url::parse)
+        {
+            None => None,
+            Some(Ok(metadata_address)) if metadata_address.scheme() == "https" => {
+                Some(metadata_address)
+            }
+            Some(Ok(_) | Err(_)) => {
+                return Err(unsupported(
+                    McpServerSignInUnsupportedReason::MetadataAddressNotHttps,
+                ));
+            }
+        };
+        if matches!(binding, McpServerBindingRef::Connector { .. }) {
+            return Err(unsupported(
+                McpServerSignInUnsupportedReason::NotReachedAtAddress,
+            ));
+        }
         let provider_accounts = self.read_provider_accounts().await?;
         let root_folder = root_folder_of(binding);
         let (server, scopes, every_project_rows, project_rows) = match declaration.config {
@@ -156,7 +179,9 @@ impl SignInTargetReads {
             }
             // A WebSocket address is never an `http:` or `https:` one, so it reads no address.
             McpServerConfigView::Ws { .. } => {
-                return Err(unsupported(SignInUnsupportedReason::AddressUnreadable));
+                return Err(unsupported(
+                    McpServerSignInUnsupportedReason::AddressUnreadable,
+                ));
             }
             McpServerConfigView::Http {
                 oauth_scopes,
@@ -170,22 +195,6 @@ impl SignInTargetReads {
             } => {
                 let Ok(driver) = self.providers.lookup(provider) else {
                     return Err(not_found());
-                };
-                let settings = declaration.sign_in_settings;
-                // Checked before the entry's read, which reads the owner's secret and may run the
-                // administrator's helper.
-                let authorization_server_metadata = match settings
-                    .as_ref()
-                    .and_then(|settings| settings.authorization_server_metadata_url.as_deref())
-                    .map(Url::parse)
-                {
-                    None => None,
-                    Some(Ok(metadata_address)) if metadata_address.scheme() == "https" => {
-                        Some(metadata_address)
-                    }
-                    Some(Ok(_) | Err(_)) => {
-                        return Err(unsupported(SignInUnsupportedReason::UnusableMetadata));
-                    }
                 };
                 let (every_project_rows, project_rows) = EnvironmentRowReads::read(self)
                     .await?
@@ -214,7 +223,9 @@ impl SignInTargetReads {
                 let address: McpServerAddress = match entry.address {
                     McpServerAddressReading::Declared(address) => address,
                     McpServerAddressReading::Unreadable => {
-                        return Err(unsupported(SignInUnsupportedReason::AddressUnreadable));
+                        return Err(unsupported(
+                            McpServerSignInUnsupportedReason::AddressUnreadable,
+                        ));
                     }
                 };
                 let asks_offline_access_where_listed = settings
@@ -223,7 +234,9 @@ impl SignInTargetReads {
                 let mut owner_client = match owner_client_of(settings, entry.callback) {
                     Ok(owner_client) => owner_client,
                     Err(OwnerCallbackUnparsed) => {
-                        return Err(unsupported(SignInUnsupportedReason::OwnerCallbackUnserved));
+                        return Err(unsupported(
+                            McpServerSignInUnsupportedReason::OwnerCallbackUnserved,
+                        ));
                     }
                 };
                 if let Some(owner) = owner_client.as_mut() {
@@ -258,9 +271,10 @@ impl SignInTargetReads {
 
     /// The whole address a sign-out of `binding` reaches, as its driver reads it: `None` where it
     /// no longer reads, as one whose variable lost its value. No metadata address or owner's client
-    /// is read, so a held sign-in is always removable. Refuses as [`Self::read`] does a binding no
-    /// provider declares, a connector or a program (`NotReachedAtAddress`) and a WebSocket server
-    /// (`AddressUnreadable`); fails as the inventory, the accounts, the rows or the driver fail.
+    /// is read, so a held sign-in is always removable. Refuses `mcp.server.signInUnsupported` for
+    /// a connector before any lookup and for a program (`notReachedAtAddress`) and a WebSocket
+    /// server (`addressUnreadable`), and `mcp.server.notFound` for a binding no provider lists;
+    /// fails as the inventory, the accounts, the rows or the driver fail.
     pub(crate) async fn read_sign_out_address(
         &self,
         binding: &McpServerBindingRef,
@@ -278,7 +292,9 @@ impl SignInTargetReads {
             })
         };
         if matches!(binding, McpServerBindingRef::Connector { .. }) {
-            return Err(unsupported(SignInUnsupportedReason::NotReachedAtAddress));
+            return Err(unsupported(
+                McpServerSignInUnsupportedReason::NotReachedAtAddress,
+            ));
         }
         let declaration = self
             .inventory
@@ -288,12 +304,12 @@ impl SignInTargetReads {
             .find(|declaration| declaration.binding == *binding)
             .ok_or_else(not_found)?;
         match declaration.config {
-            McpServerConfigView::Stdio { .. } => {
-                Err(unsupported(SignInUnsupportedReason::NotReachedAtAddress))
-            }
-            McpServerConfigView::Ws { .. } => {
-                Err(unsupported(SignInUnsupportedReason::AddressUnreadable))
-            }
+            McpServerConfigView::Stdio { .. } => Err(unsupported(
+                McpServerSignInUnsupportedReason::NotReachedAtAddress,
+            )),
+            McpServerConfigView::Ws { .. } => Err(unsupported(
+                McpServerSignInUnsupportedReason::AddressUnreadable,
+            )),
             McpServerConfigView::Http { .. } | McpServerConfigView::Sse { .. } => {
                 let driver = self.providers.lookup(binding.provider())?;
                 let provider_accounts = self.read_provider_accounts().await?;

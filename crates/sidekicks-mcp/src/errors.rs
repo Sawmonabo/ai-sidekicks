@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::governance::{
     McpBindingStoreUnavailableCause, McpReceiptKeyCause, McpServerConfigFileInvalidDetails,
-    McpServerConfigWriteConflictReason,
+    McpServerConfigWriteConflictReason, McpServerSignInUnsupportedReason,
 };
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_ipc::domain_error::{DomainError, refusal_fields};
@@ -54,36 +54,6 @@ pub struct McpConfigFileInvalid {
     /// The paths of the config's layers the read before the write reported, never a path read
     /// from the provider's words.
     pub(crate) config_files: Vec<String>,
-}
-
-/// Why no sign-in the daemon or a provider can run reaches a server, which the refusal's message
-/// names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum SignInUnsupportedReason {
-    /// The binding is a program the provider starts or a provider account's connector.
-    #[error("it is not reached at an address")]
-    NotReachedAtAddress,
-    /// The address the binding's entry declares does not read as a web address once its
-    /// variables are filled.
-    #[error(
-        "the address its entry declares names a variable with no value or is not a web address"
-    )]
-    AddressUnreadable,
-    /// The server publishes no protected-resource or authorization-server metadata.
-    #[error("it publishes no sign-in route")]
-    NoSignInRoute,
-    /// The authorization server's metadata names endpoints or a flow the daemon cannot use.
-    #[error("its authorization server's metadata names nothing the daemon's client can use")]
-    UnusableMetadata,
-    /// The authorization server's metadata does not list `S256` among its PKCE methods.
-    #[error("its authorization server does not say it takes S256 PKCE challenges")]
-    NoS256Challenge,
-    /// The client the server's owner issued names a callback the daemon cannot serve.
-    #[error("the callback its owner registered is not one the daemon can serve")]
-    OwnerCallbackUnserved,
-    /// The server does not admit the daemon's own client, and no provider's flow signs in to it.
-    #[error("no provider's own client can sign in to it")]
-    NoProviderFlow,
 }
 
 /// A refusal of an `mcp.*` call, converted into the reply's error by its code. Each arm boxes the
@@ -177,13 +147,17 @@ pub enum McpRefusal {
         #[source]
         source: Box<dyn Error + Send + Sync>,
     },
-    /// The server publishes no sign-in route, or one the daemon cannot read.
-    #[error("{} offers no sign-in the daemon can use: {reason}", binding_words(.binding))]
+    /// The daemon cannot sign in to the server, or sign out of it, for `reason`.
+    #[error(
+        "{} offers no sign-in the daemon can use: {}",
+        binding_words(.binding),
+        sign_in_unsupported_words(*.reason)
+    )]
     ServerSignInUnsupported {
         /// The binding being signed in to.
         binding: Box<McpServerBindingRef>,
-        /// Why no sign-in reaches it.
-        reason: SignInUnsupportedReason,
+        /// Why no sign-in reaches it, sent as the detail's `reason`.
+        reason: McpServerSignInUnsupportedReason,
     },
     /// The keychain refused to delete the sign-in, so the server stays signed in.
     #[error("the sign-out of {} did not finish: {source}", binding_words(.binding))]
@@ -275,9 +249,9 @@ impl From<McpRefusal> for DomainError {
                 Some(binding_fields(&binding)),
                 Some(source),
             ),
-            McpRefusal::ServerSignInUnsupported { binding, .. } => (
+            McpRefusal::ServerSignInUnsupported { binding, reason } => (
                 RefusalCode::McpServerSignInUnsupported,
-                Some(binding_fields(&binding)),
+                Some(sign_in_unsupported_fields(&binding, reason)),
                 None,
             ),
             McpRefusal::ServerSignOutFailed { binding, source } => {
@@ -349,6 +323,43 @@ fn write_conflict_fields(
     let mut fields = binding_fields(binding);
     fields.extend(refusal_fields(conflict_fields));
     fields
+}
+
+// The audit ref with why no sign-in reaches the server.
+fn sign_in_unsupported_fields(
+    binding: &McpServerBindingRef,
+    reason: McpServerSignInUnsupportedReason,
+) -> Map<String, Value> {
+    let mut fields = binding_fields(binding);
+    fields.extend(refusal_fields(json!({ "reason": reason })));
+    fields
+}
+
+// Why no sign-in reaches a server, as the refusal's message names it for the service log.
+fn sign_in_unsupported_words(reason: McpServerSignInUnsupportedReason) -> &'static str {
+    match reason {
+        McpServerSignInUnsupportedReason::NotReachedAtAddress => "it is not reached at an address",
+        McpServerSignInUnsupportedReason::MetadataAddressNotHttps => {
+            "the address its sign-in settings name for its authorization server's metadata is not \
+             an https address"
+        }
+        McpServerSignInUnsupportedReason::AddressUnreadable => {
+            "the address its entry declares names a variable with no value or is not a web address"
+        }
+        McpServerSignInUnsupportedReason::NoSignInRoute => "it publishes no sign-in route",
+        McpServerSignInUnsupportedReason::UnusableMetadata => {
+            "its authorization server's metadata names nothing the daemon's client can use"
+        }
+        McpServerSignInUnsupportedReason::NoS256Challenge => {
+            "its authorization server does not say it takes S256 PKCE challenges"
+        }
+        McpServerSignInUnsupportedReason::OwnerCallbackUnserved => {
+            "the callback its owner registered is not one the daemon can serve"
+        }
+        McpServerSignInUnsupportedReason::NoProviderFlow => {
+            "no provider's own client can sign in to it"
+        }
+    }
 }
 
 // The audit ref with the config's layer paths, the one detail that names a path on this machine.

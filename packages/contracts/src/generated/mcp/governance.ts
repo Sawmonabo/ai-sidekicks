@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The `mcp.*` method table, the sign-in event payload, the status notice, the refusal codes, a write conflict's reason, the binding store's cause and a config file refusal's details.
+// The `mcp.*` method table, the sign-in event payload, the status notice, the refusal codes, a write conflict's reason, a refused sign-in's reason, the binding store's cause and a config file refusal's details.
 
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { KeychainRefusalCause } from "../keychain.js";
@@ -228,6 +228,19 @@ export type McpServerConfigWriteConflictReason =
   | "staleVersion"
   | "configFileChanged"
   | "entryChanged";
+/**
+ * Why the daemon cannot sign in to a binding's server, or sign out of it: the
+ * `mcp.server.signInUnsupported` refusal's `data.fields.reason`.
+ */
+export type McpServerSignInUnsupportedReason =
+  | "notReachedAtAddress"
+  | "metadataAddressNotHttps"
+  | "addressUnreadable"
+  | "noSignInRoute"
+  | "unusableMetadata"
+  | "noS256Challenge"
+  | "ownerCallbackUnserved"
+  | "noProviderFlow";
 /**
  * Why the daemon's receipt key could not be used: one `mcp.bindingStoreUnavailable` cause.
  */

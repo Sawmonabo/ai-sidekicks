@@ -280,6 +280,9 @@ refusal_codes! {
     /// keychain's `locked` or `unavailable`, or `receiptKeyLost`, which a retry under the same
     /// idempotency key answers again.
     McpBindingStoreUnavailable = "mcp.bindingStoreUnavailable" (Unavailable, 503);
+    /// The registry search could not leave this machine: the registry's name did not resolve, or
+    /// this machine has no route to any of the registry's addresses.
+    McpRegistryNoNetwork = "mcp.registry.noNetwork" (Unavailable, 503);
     /// The provider's own config does not load, so nothing was written and only an edit of the file
     /// fixes it; the message is the provider's words, with no config value (`data.fields`:
     /// `McpServerConfigFileInvalidDetails`).
@@ -307,8 +310,10 @@ refusal_codes! {
     /// The server or network was unreachable during discovery or registration, or the provider's
     /// flow failed to start for a passing cause; retry under a new key.
     McpServerSignInFailed = "mcp.server.signInFailed" (Unavailable, 503);
-    /// The server publishes no sign-in route: no protected-resource or authorization-server
-    /// metadata, or metadata the daemon cannot read.
+    /// The daemon cannot sign in to the server, or sign out of it (`data.fields`: `provider`,
+    /// `scope`, `serverName` and `reason`, an `McpServerSignInUnsupportedReason`): it is not
+    /// reached at an address, its sign-in settings name a metadata address that is not `https:`,
+    /// its address does not read, or it publishes no sign-in route or none the daemon can use.
     McpServerSignInUnsupported = "mcp.server.signInUnsupported" (Unimplemented, 422);
     /// A `fresh` verdict handed the plan off but a step after that did not finish; the plan stays
     /// handed off and the next `fresh` runs the unfinished steps again (`data.fields`:

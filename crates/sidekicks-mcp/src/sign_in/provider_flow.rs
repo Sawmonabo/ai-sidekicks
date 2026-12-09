@@ -36,6 +36,7 @@ use rmcp::transport::auth::{
     VendorExtraTokenFields,
 };
 use secrecy::ExposeSecret as _;
+use sidekicks_contracts::mcp::governance::McpServerSignInUnsupportedReason;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -51,7 +52,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::binding::store::McpBindingKey;
-use crate::errors::{McpRefusal, SignInLaunchError, SignInUnsupportedReason};
+use crate::errors::{McpRefusal, SignInLaunchError};
 use crate::oauth::redirect_receiver::{
     CallbackAnswer, CallbackPath, RedirectCallback, RedirectCallbackOwner, RedirectListener,
     RedirectReceiver, ResultPage,
@@ -269,7 +270,7 @@ impl SignInService {
                     self.end_provider_flow(digest, Some(flow_id));
                     return Err(McpRefusal::ServerSignInUnsupported {
                         binding: Box::new(target.binding.clone()),
-                        reason: SignInUnsupportedReason::UnusableMetadata,
+                        reason: McpServerSignInUnsupportedReason::UnusableMetadata,
                     });
                 };
                 let running = RunningFlow {
@@ -347,7 +348,9 @@ impl SignInService {
                 admitted_provider,
                 refusal_if_none_admits,
             } => (admitted_provider, refusal_if_none_admits),
-            SignInClient::OwnClientUnfinished => (None, SignInUnsupportedReason::NoProviderFlow),
+            SignInClient::OwnClientUnfinished => {
+                (None, McpServerSignInUnsupportedReason::NoProviderFlow)
+            }
         };
         let failure = match std::mem::replace(tried, ProviderFlowsTried::No) {
             ProviderFlowsTried::NoneAdmitted(failure) => failure,

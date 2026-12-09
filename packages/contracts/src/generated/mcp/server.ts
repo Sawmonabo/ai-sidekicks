@@ -1815,6 +1815,113 @@ export type McpStoreUnavailableInventoryEntry =
  */
 export type McpServerInventoryEntry = McpAnsweredInventoryEntry | McpStoreUnavailableInventoryEntry;
 /**
+ * Why a project root's MCP config could not be read.
+ */
+export type McpRootReadFailureCause = "noAccess";
+/**
+ * One part of a template, in the order the registry writes it, tagged on `kind`.
+ */
+export type McpRegistryTemplatePart =
+  | {
+      kind: "text";
+      /**
+       * The text.
+       */
+      text: string;
+      /**
+       * Never present: fixed text names no variable.
+       */
+      name?: never;
+    }
+  | {
+      kind: "variable";
+      /**
+       * Its name, as its template's `variables` names it.
+       */
+      name: string;
+      /**
+       * Never present: the person fills a variable.
+       */
+      text?: never;
+    };
+/**
+ * One command-line argument of a registry package, tagged on `type` as the registry tags it:
+ * a positional argument is its value alone, a named one its flag with its value.
+ */
+export type McpRegistryArgument =
+  | {
+      type: "positional";
+      /**
+       * The registry's label for a value the person gives.
+       */
+      valueHint?: string;
+      /**
+       * Never present: a positional argument has no flag.
+       */
+      name?: never;
+      /**
+       * The value as a template, or as fixed text (text parts and no variables);
+       * absent where the value is the person's to give, and on a secret argument whose
+       * value names no declared variable; a placeholder naming no declared variable
+       * stays in the fixed text.
+       */
+      value?: McpRegistryTemplate;
+      /**
+       * What it is for.
+       */
+      description?: string;
+      /**
+       * Whether the server needs it.
+       */
+      isRequired: boolean;
+      /**
+       * Whether it is a secret, which the form masks.
+       */
+      isSecret: boolean;
+      /**
+       * The values the server names to pick from, in the registry's order; absent
+       * where it names none, more than the search keeps, or one the search cannot keep,
+       * which is longer than a request value holds or not text, so the person types it.
+       */
+      choices?: string[];
+    }
+  | {
+      type: "named";
+      /**
+       * The flag, its leading dashes included.
+       */
+      name: string;
+      /**
+       * Never present: the flag labels the value.
+       */
+      valueHint?: never;
+      /**
+       * The value as a template, or as fixed text (text parts and no variables);
+       * absent where the value is the person's to give, and on a secret argument whose
+       * value names no declared variable; a placeholder naming no declared variable
+       * stays in the fixed text.
+       */
+      value?: McpRegistryTemplate;
+      /**
+       * What it is for.
+       */
+      description?: string;
+      /**
+       * Whether the server needs it.
+       */
+      isRequired: boolean;
+      /**
+       * Whether it is a secret, which the form masks.
+       */
+      isSecret: boolean;
+      /**
+       * The values the server names to pick from, in the registry's order; absent
+       * where it names none, more than the search keeps, or one the search cannot keep,
+       * which is longer than a request value holds or not text, so the person types it.
+       */
+      choices?: string[];
+    };
+/**
  * Adds a binding or changes its declaration, at any writable scope on any provider. Every
  * scope takes what the person typed, values included, written in that provider's own file
  * format; a plugin's, connector's or organization's server is refused, and so is a transport
@@ -3004,6 +3111,10 @@ export interface McpRootReadFailure {
    * The root, with the distribution it is in.
    */
   root: PlacedPath;
+  /**
+   * Why the root's config could not be read; absent where the provider's driver does not know.
+   */
+  cause?: McpRootReadFailureCause;
 }
 /**
  * What `mcp.server.list` answers with: the bindings of every provider whose read answered, each
@@ -3052,8 +3163,55 @@ export interface McpRegistrySearchRequest {
   cursor?: string;
 }
 /**
- * What a registry server asks the person to fill (an environment variable, a header or a
- * placeholder in its address): its name and how to ask, never a value or a default.
+ * A value as the registry writes it, split into its parts in order, so no client reads the
+ * registry's `{name}` placeholders itself. A placeholder that names no declared variable stays in
+ * the fixed text as written, a value with no variables is fixed text, and an empty value has no
+ * parts.
+ */
+export interface McpRegistryTemplate {
+  /**
+   * The parts, in order.
+   */
+  parts: McpRegistryTemplatePart[];
+  /**
+   * Each declared variable the parts name, once, in the registry's order; empty when they name
+   * none.
+   */
+  variables: McpRegistryVariable[];
+}
+/**
+ * A variable a template names, which the person fills: how to ask for it, never its own value or
+ * default.
+ */
+export interface McpRegistryVariable {
+  /**
+   * The variable's name.
+   */
+  name: string;
+  /**
+   * What it is for.
+   */
+  description?: string;
+  /**
+   * Whether the server needs it.
+   */
+  isRequired: boolean;
+  /**
+   * Whether it is a secret, which the form masks.
+   */
+  isSecret: boolean;
+  /**
+   * The values the server names to pick from, in the registry's order; absent where it names
+   * none, more than the search keeps, or one the search cannot keep, which is longer than a
+   * request value holds or not text, so the person types it.
+   */
+  choices?: string[];
+}
+/**
+ * What a registry server asks the person to fill, an environment variable or a header: its name,
+ * how to ask, and its value's template where the registry writes one whose every placeholder
+ * names a declared variable. Never a default, a variable's own value or default, or a value with
+ * no placeholder.
  */
 export interface McpRegistryInput {
   /**
@@ -3072,6 +3230,18 @@ export interface McpRegistryInput {
    * Whether it is a secret, which the form masks.
    */
   isSecret: boolean;
+  /**
+   * The values the server names to pick from, in the registry's order; absent where it names
+   * none, more than the search keeps, or one the search cannot keep, which is longer than a
+   * request value holds or not text, so the person types it.
+   */
+  choices?: string[];
+  /**
+   * The value as a template of fixed text and the variables the person fills, a secret's
+   * included; absent where the registry writes no placeholder or one naming no declared
+   * variable, so the person types the whole value.
+   */
+  template?: McpRegistryTemplate;
 }
 /**
  * A registry server that runs as a package the person's machine installs.
@@ -3094,20 +3264,13 @@ export interface McpRegistryPackage {
    */
   runtimeHint?: string;
   /**
-   * The runtime's arguments, each as the registry describes it (its kind, name, value and
-   * whether it is required); a secret argument, or a secret variable of one, carries no `value`
-   * or `default`.
+   * The runtime's arguments, in the registry's order.
    */
-  runtimeArguments?: {
-    [k: string]: unknown | undefined;
-  }[];
+  runtimeArguments?: McpRegistryArgument[];
   /**
-   * The package's own arguments, each as the registry describes it; a secret argument, or a
-   * secret variable of one, carries no `value` or `default`.
+   * The package's own arguments, in the registry's order.
    */
-  packageArguments?: {
-    [k: string]: unknown | undefined;
-  }[];
+  packageArguments?: McpRegistryArgument[];
 }
 /**
  * A registry server reached at an address.
@@ -3118,15 +3281,11 @@ export interface McpRegistryRemote {
    */
   type: string;
   /**
-   * The address as the registry writes it: an `http:` or `https:` address, or a template whose
-   * `{name}` placeholders its `variables` fill. The form asks for each variable and checks the
-   * filled address, which the upsert reads as a server address.
+   * The address as the registry writes it, as a template: a plain address is one text part,
+   * and an address with parts to fill names its variables. The form fills each variable, and
+   * the upsert reads the filled address as a server address.
    */
-  url: string;
-  /**
-   * The placeholders in its address the person fills.
-   */
-  variables?: McpRegistryInput[];
+  url: McpRegistryTemplate;
   /**
    * The headers its requests carry, which the person fills.
    */
@@ -3134,8 +3293,9 @@ export interface McpRegistryRemote {
 }
 /**
  * One registry search result. Untrusted data from a public registry anyone can publish to: it
- * fills the add form and nothing else. No environment variable, header or address input carries
- * a value or a default, and neither does a secret argument.
+ * fills the add form and nothing else. A value written as a template keeps its parts and
+ * variables, a secret's included; no default, no variable's own value or default, and no
+ * header's or environment variable's value with no placeholder is copied.
  */
 export interface McpRegistryServer {
   /**

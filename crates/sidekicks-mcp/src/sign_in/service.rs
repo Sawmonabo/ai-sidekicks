@@ -38,6 +38,7 @@ use rmcp::transport::auth::{AuthorizationManager, AuthorizationMetadata, OAuthHt
 use secrecy::{SecretBox, SecretString};
 use sidekicks_contracts::dpop::DPOP_PROOF_ALGORITHM;
 use sidekicks_contracts::machine::settings::EnvironmentRow;
+use sidekicks_contracts::mcp::governance::McpServerSignInUnsupportedReason;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -50,7 +51,7 @@ use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::errors::{McpRefusal, SignInLaunchError, SignInUnsupportedReason};
+use crate::errors::{McpRefusal, SignInLaunchError};
 use crate::oauth::dpop_proof::DpopKey;
 use crate::oauth::pushed_authorization::{AuthorizationRequestEndpoints, PushedAuthorizationError};
 use crate::oauth::redirect_receiver::{RedirectListener, RedirectReceiver};
@@ -324,7 +325,9 @@ impl SignInService {
             })
         };
         let Some(server) = addressed_server(target) else {
-            return Err(unsupported(SignInUnsupportedReason::NotReachedAtAddress));
+            return Err(unsupported(
+                McpServerSignInUnsupportedReason::NotReachedAtAddress,
+            ));
         };
         let digest = self
             .custody
@@ -491,7 +494,9 @@ impl SignInService {
         };
         // The daemon's own client with an owner's callback it cannot serve.
         let Some(listener) = listener else {
-            return Err(unsupported(SignInUnsupportedReason::OwnerCallbackUnserved));
+            return Err(unsupported(
+                McpServerSignInUnsupportedReason::OwnerCallbackUnserved,
+            ));
         };
         let endpoints = match endpoints {
             Ok(endpoints) => endpoints,
@@ -500,7 +505,9 @@ impl SignInService {
                     error = &error as &(dyn std::error::Error + 'static),
                     "the authorization server's metadata names endpoints the sign-in cannot use"
                 );
-                return Err(unsupported(SignInUnsupportedReason::UnusableMetadata));
+                return Err(unsupported(
+                    McpServerSignInUnsupportedReason::UnusableMetadata,
+                ));
             }
         };
 
@@ -552,9 +559,9 @@ impl SignInService {
                 {
                     ControlFlow::Break(answer) => answer,
                     // A refused pushed request never leaves the daemon's own client to use.
-                    ControlFlow::Continue(_own_client) => {
-                        Err(unsupported(SignInUnsupportedReason::NoProviderFlow))
-                    }
+                    ControlFlow::Continue(_own_client) => Err(unsupported(
+                        McpServerSignInUnsupportedReason::NoProviderFlow,
+                    )),
                 };
             }
             Err(error) => return Err(failed(Box::new(error))),
@@ -564,7 +571,9 @@ impl SignInService {
             tracing::warn!(
                 "the authorization server's metadata names a sign-in page that is no web address"
             );
-            return Err(unsupported(SignInUnsupportedReason::UnusableMetadata));
+            return Err(unsupported(
+                McpServerSignInUnsupportedReason::UnusableMetadata,
+            ));
         };
 
         // Scopes the daemon picked may be refused; scopes the entry pins are the entry's to fix.

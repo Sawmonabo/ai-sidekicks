@@ -11,12 +11,14 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
+use sidekicks_contracts::mcp::server::requests::McpRootReadFailureCause;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::plugin::PluginToken;
@@ -24,17 +26,15 @@ use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::mcp_server::address::{ServerAddressIdentity, read_server_address};
 use sidekicks_provider::driver::mcp_server::read::{McpServerPolicy, McpServerSignInSettings};
 use sidekicks_provider::inbound_json::decode_inbound_json;
+use sidekicks_std::missing_entry::is_gone;
 
 use self::policy::read_server_policy;
-use self::project_key::resolve_claude_config_project_key;
+use self::root::read_claude_mcp_root;
 use crate::DESCRIPTOR;
 use crate::account::credentials::{CONFIG_FOLDER_VARIABLE, CUSTOM_SIGN_IN_HOST_VARIABLE};
-use crate::session::rules::{
-    CLAUDE_SHARED_SETTINGS_FILE, CLAUDE_USER_SETTINGS_FILE, compose_claude_tool_server_name,
-    local_settings_path, settings_path,
-};
+use crate::session::rules::{CLAUDE_USER_SETTINGS_FILE, compose_claude_tool_server_name};
 use crate::session::settings_file::{
-    ClaudeSettingsReadError, find_claude_setting, is_unreadable_path, list_managed_settings_files,
+    ClaudeSettingsReadError, find_claude_setting, list_managed_settings_files,
     read_claude_settings_file,
 };
 
@@ -46,6 +46,7 @@ mod lock;
 mod observe;
 mod policy;
 mod project_key;
+mod root;
 mod write;
 
 pub(crate) use self::account_switch_offs::add_claude_switch_offs;
@@ -72,7 +73,7 @@ const WS_TYPE: &str = "ws";
 pub(crate) const MCP_SERVERS_MEMBER: &str = "mcpServers";
 
 /// The member of the person's config that holds each project's own settings, by the key
-/// [`resolve_claude_config_project_key`] finds for its root.
+/// [`project_key::resolve_claude_config_project_key`] finds for its root.
 pub(crate) const PROJECTS_MEMBER: &str = "projects";
 
 /// The member of a server entry naming the address an `http` or `sse` entry reaches.
@@ -116,8 +117,9 @@ pub(super) struct ClaudeServerOAuth {
 /// One attached project root and the folder its files are read at on this computer.
 #[derive(Clone, Debug)]
 pub(crate) struct ClaudeMcpRoot {
-    /// The root, with the distribution it is in; [`resolve_claude_config_project_key`] finds the
-    /// key `.claude.json` files the project under from its path.
+    /// The root, with the distribution it is in;
+    /// [`project_key::resolve_claude_config_project_key`] finds the key `.claude.json` files the
+    /// project under from its path.
     pub(crate) root: PlacedPath,
     /// The folder the root's `.mcp.json` and settings files are read at.
     pub(crate) folder: PathBuf,
@@ -202,10 +204,27 @@ pub(crate) struct ClaudeMcpRootConfig {
     pub(crate) kept_out_server_names: Vec<McpServerName>,
     /// The names Claude Code's own per-project switch turns off at the root.
     pub(crate) switched_off_server_names: Vec<McpServerName>,
-    /// The key `.claude.json` files the root under, as [`resolve_claude_config_project_key`] finds
-    /// it; `None` where it could not be worked out, so no entry there, with its `local` servers and
-    /// its lists of names, is read for the root.
+    /// The key `.claude.json` files the root under, as
+    /// [`project_key::resolve_claude_config_project_key`] finds it; `None` where it could not be
+    /// worked out, so no entry there, with its `local` servers and its lists of names, is read for
+    /// the root.
     pub(crate) project_key: Option<String>,
+    /// Whether the read took all of the root's config.
+    pub(crate) read: ClaudeRootRead,
+}
+
+/// Whether the read took all of a root's config, and where it did not, why where it knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeRootRead {
+    /// All of it.
+    Whole,
+    /// Part of it: the root's key in `.claude.json` could not be worked out, or the system refused
+    /// access to its `.mcp.json`, which reads as holding no servers.
+    Partial {
+        /// `NoAccess` where the system refused access to the key's folder or to the `.mcp.json`;
+        /// `None` where the key failed for another reason.
+        cause: Option<McpRootReadFailureCause>,
+    },
 }
 
 /// The person's Claude Code MCP config as the read found it.
@@ -378,8 +397,9 @@ impl ClaudePersonConfigFiles {
 
 /// Reads the person's Claude Code MCP config from `sources`. A file that is absent, not the
 /// daemon's to read or not JSON of the expected shape declares nothing; a root whose key in
-/// `.claude.json` cannot be worked out is marked so, logged, and read without its entry there.
-/// Fails with the path and the system's error on any other read failure.
+/// `.claude.json` cannot be worked out, or whose `.mcp.json` the system refused access to, is read
+/// as [`read_claude_mcp_root`] reads it and marked read in part. Fails with the path and the
+/// system's error on any other read failure.
 pub(crate) async fn read_claude_mcp_config(
     sources: &ClaudeMcpConfigSources<'_>,
 ) -> Result<ClaudeMcpConfigReading, ClaudeSettingsReadError> {
@@ -407,84 +427,7 @@ pub(crate) async fn read_claude_mcp_config(
     let projects = person_config.projects.read();
     let mut roots = Vec::with_capacity(sources.roots.len());
     for root in sources.roots {
-        // A root whose key cannot be worked out has no entry the read can find; the other roots
-        // are read all the same, and the list names this one.
-        let project_key = resolve_claude_config_project_key(root.root.path.as_str())
-            .await
-            .inspect_err(|error| {
-                tracing::warn!(
-                    error = error as &(dyn std::error::Error + 'static),
-                    "a root's key in the Claude Code config could not be worked out, so its \
-                     entry there is not read"
-                );
-            })
-            .ok();
-        let project_entry = project_key.as_deref().and_then(|project_key| {
-            projects
-                .and_then(|projects| projects.get(project_key))
-                .and_then(Tolerated::read)
-        });
-        let project_file: ClaudeMcpServersFile = read_json_file(&root.folder.join(SERVERS_FILE))
-            .await?
-            .unwrap_or_default();
-        let project_settings =
-            read_settings(&settings_path(&root.folder, CLAUDE_SHARED_SETTINGS_FILE)).await?;
-        let local_settings = read_settings(&local_settings_path(&root.folder)).await?;
-
-        // Claude Code's approval of a `.mcp.json` server rejects one the merged settings'
-        // `disabledMcpjsonServers` name, and otherwise approves it by the settings or leaves it
-        // pending. A pending one is approved `non_interactive` when the process is not interactive
-        // and the project settings source is on. A session's processes run `-p` with every
-        // settings source on, so a server loads unless it is rejected, whatever trust or approval
-        // the folder holds. A side question's locked-down copy turns every source off and loads
-        // none of the person's MCP files, so this list does not reach it.
-        let mut kept_out_server_names = person_wide_kept_out.clone();
-        for name in project_settings
-            .iter()
-            .chain(&local_settings)
-            .flat_map(|settings| read_setting_names(settings, DISABLED_MCPJSON_SERVERS_KEY))
-            .chain(
-                project_entry
-                    .into_iter()
-                    .flat_map(|entry| read_names(&entry.disabled_mcpjson_servers)),
-            )
-        {
-            if !kept_out_server_names.contains(&name) {
-                kept_out_server_names.push(name);
-            }
-        }
-        let rooted = |scope_is_local: bool| {
-            let provider = provider.clone();
-            move |server_name| {
-                let scope_ref = root.root.path.clone();
-                let place = root.root.place.clone();
-                if scope_is_local {
-                    McpServerBindingRef::Local {
-                        provider: provider.clone(),
-                        scope_ref,
-                        place,
-                        server_name,
-                    }
-                } else {
-                    McpServerBindingRef::Project {
-                        provider: provider.clone(),
-                        scope_ref,
-                        place,
-                        server_name,
-                    }
-                }
-            }
-        };
-        roots.push(ClaudeMcpRootConfig {
-            root: root.root.clone(),
-            local_servers: project_entry
-                .map_or_default(|entry| read_servers(&entry.mcp_servers, rooted(true))),
-            project_servers: read_servers(&project_file.mcp_servers, rooted(false)),
-            kept_out_server_names,
-            switched_off_server_names: project_entry
-                .map_or_default(|entry| read_names(&entry.disabled_mcp_servers)),
-            project_key,
-        });
+        roots.push(read_claude_mcp_root(root, &provider, projects, &person_wide_kept_out).await?);
     }
 
     let (plugin_servers, plugin_roots) = read_plugin_servers(sources.installed_plugins).await;
@@ -572,15 +515,24 @@ fn value_at<'value>(value: &'value Value, keys: &[impl AsRef<str>]) -> Option<&'
 pub(super) async fn read_json_file<File: DeserializeOwned>(
     path: &Path,
 ) -> Result<Option<File>, ClaudeSettingsReadError> {
+    match read_json_file_reporting_refusal(path).await {
+        Err(failure) if failure.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        read => read.map_err(|failure| ClaudeSettingsReadError {
+            path: path.to_path_buf(),
+            failure,
+        }),
+    }
+}
+
+/// A JSON file read into `File` as [`read_json_file`] reads it, except that one the system
+/// refused access to fails with `PermissionDenied`, for a read that names it.
+pub(super) async fn read_json_file_reporting_refusal<File: DeserializeOwned>(
+    path: &Path,
+) -> io::Result<Option<File>> {
     let bytes = match tokio::fs::read(path).await {
         Ok(bytes) => bytes,
-        Err(failure) if is_unreadable_path(&failure) => return Ok(None),
-        Err(failure) => {
-            return Err(ClaudeSettingsReadError {
-                path: path.to_path_buf(),
-                failure,
-            });
-        }
+        Err(failure) if is_gone(&failure) => return Ok(None),
+        Err(failure) => return Err(failure),
     };
     Ok(serde_json::from_str(&decode_inbound_json(&bytes)).ok())
 }

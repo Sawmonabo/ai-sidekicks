@@ -20,12 +20,12 @@ use std::error::Error;
 use reqwest::StatusCode;
 use rmcp::transport::auth::{AuthorizationManager, AuthorizationMetadata, OAuthClientConfig};
 use secrecy::{ExposeSecret as _, SecretString};
+use sidekicks_contracts::mcp::governance::McpServerSignInUnsupportedReason;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_provider::driver::contract::sign_in::RedirectAddress;
 use sidekicks_std::port_registration::PortRegistration;
 use url::{Host, Url};
 
-use crate::errors::SignInUnsupportedReason;
 use crate::oauth::address::is_loopback_address;
 use crate::oauth::client_authentication::TOKEN_ENDPOINT_AUTH_METHODS;
 use crate::oauth::pushed_authorization::PushedAuthorizationRefusal;
@@ -92,7 +92,7 @@ pub(crate) enum SignInClient {
     /// (`mcp.server.signInUnsupported`).
     Unsupported {
         /// Why, which the refusal names.
-        reason: SignInUnsupportedReason,
+        reason: McpServerSignInUnsupportedReason,
     },
     /// The daemon's own client's last attempt here did not finish, so a provider's own flow signs
     /// in, and where none admits the server the daemon's own client is chosen again.
@@ -102,7 +102,7 @@ pub(crate) enum SignInClient {
         /// The provider whose client the server admitted before, when one did.
         admitted_provider: Option<ProviderId>,
         /// Why the sign-in is refused where no provider's flow admits the server.
-        refusal_if_none_admits: SignInUnsupportedReason,
+        refusal_if_none_admits: McpServerSignInUnsupportedReason,
     },
 }
 
@@ -146,7 +146,7 @@ pub(crate) async fn choose_client(
         })) => {
             return SignInClient::ProviderFlow {
                 admitted_provider: Some(provider),
-                refusal_if_none_admits: SignInUnsupportedReason::NoProviderFlow,
+                refusal_if_none_admits: McpServerSignInUnsupportedReason::NoProviderFlow,
             };
         }
         Ok(Some(AdmittedClient {
@@ -158,7 +158,7 @@ pub(crate) async fn choose_client(
     // Endpoints rmcp made up from the server's address are no sign-in the server publishes.
     if !is_published {
         return SignInClient::Unsupported {
-            reason: SignInUnsupportedReason::NoSignInRoute,
+            reason: McpServerSignInUnsupportedReason::NoSignInRoute,
         };
     }
     if !is_loopback_address(request.redirect_address.url()) {
@@ -174,7 +174,7 @@ pub(crate) async fn choose_client(
     if !takes_s256 {
         return SignInClient::ProviderFlow {
             admitted_provider: None,
-            refusal_if_none_admits: SignInUnsupportedReason::NoS256Challenge,
+            refusal_if_none_admits: McpServerSignInUnsupportedReason::NoS256Challenge,
         };
     }
     let has_registration_endpoint = metadata.registration_endpoint.is_some();
@@ -274,7 +274,7 @@ async fn register(
                     "the authorization server's metadata names no flow the sign-in can run"
                 );
                 SignInClient::Unsupported {
-                    reason: SignInUnsupportedReason::UnusableMetadata,
+                    reason: McpServerSignInUnsupportedReason::UnusableMetadata,
                 }
             }
             RegistrationOutcome::Answered { status, .. } if is_refusal(status) => provider_flow(),
@@ -293,7 +293,7 @@ async fn register(
 fn provider_flow() -> SignInClient {
     SignInClient::ProviderFlow {
         admitted_provider: None,
-        refusal_if_none_admits: SignInUnsupportedReason::NoProviderFlow,
+        refusal_if_none_admits: McpServerSignInUnsupportedReason::NoProviderFlow,
     }
 }
 
@@ -308,7 +308,7 @@ fn configure(manager: &mut AuthorizationManager, config: OAuthClientConfig) -> S
                 "the authorization server's metadata names endpoints the sign-in cannot use"
             );
             SignInClient::Unsupported {
-                reason: SignInUnsupportedReason::UnusableMetadata,
+                reason: McpServerSignInUnsupportedReason::UnusableMetadata,
             }
         }
     }

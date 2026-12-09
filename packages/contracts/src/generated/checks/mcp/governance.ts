@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The `mcp.*` method table, the sign-in event payload, the status notice, the refusal codes, a write conflict's reason, the binding store's cause and a config file refusal's details.
+// The `mcp.*` method table, the sign-in event payload, the status notice, the refusal codes, a write conflict's reason, a refused sign-in's reason, the binding store's cause and a config file refusal's details.
 
 import { type CompiledSchemaCheck, ucs2length } from "../../../schema-check.js";
 import type {

@@ -2,27 +2,41 @@
 //! types, read within a time and size bound, and kept no longer than the page it answers.
 //!
 //! The registry is untrusted data anyone can publish to. A result keeps what fills the add form
-//! and nothing else: no environment variable, header or address variable keeps a value or a
-//! default, and a secret argument keeps neither. A remote whose address is a template is kept as
-//! written only while each of its placeholders names one of its variables, so the form can ask for
-//! every one.
+//! and nothing else. A value is split into fixed text and the variables the person fills, a
+//! placeholder that names no declared variable staying in the fixed text as the registry reads it.
+//! An environment variable's or a header's value is kept only as a template that names a declared
+//! variable and no undeclared one, a secret one's too, since the secret is the variable the person
+//! types. An address is kept as a web address, or as a template whose every placeholder is
+//! declared. An argument that is not secret keeps its value as written; a secret one keeps it only
+//! while it names a declared variable. Never copied: any default, a variable's own value, and an
+//! environment variable's or a header's value with no placeholder. Each input, variable and
+//! argument carries the choices the registry names, unless the list is longer than
+//! [`MCP_REGISTRY_CHOICES_MAX_COUNT`] or a choice is not text of at most
+//! [`MCP_REQUEST_TEXT_MAX_LEN`](sidekicks_contracts::mcp::server::config::MCP_REQUEST_TEXT_MAX_LEN)
+//! code points: then it carries none and is asked as a typed value, so the form never offers
+//! fewer choices than the server names. A member of a list that does not read leaves only itself
+//! out, and a member that only shapes how a value is asked reads as absent when it does not read.
 
 use std::error::Error;
+use std::io;
+use std::iter;
 use std::time::Duration;
 
 use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use serde_with::{DefaultOnError, serde_as};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::mcp::server::requests::{
-    MCP_REGISTRY_MIN_QUERY_LENGTH, McpRegistryInput, McpRegistryPackage, McpRegistryRemote,
-    McpRegistrySearchRequest, McpRegistrySearchResponse, McpRegistryServer,
+use sidekicks_contracts::mcp::server::config::McpRequestValue;
+use sidekicks_contracts::mcp::server::registry::{
+    MCP_REGISTRY_MIN_QUERY_LENGTH, McpRegistryArgument, McpRegistryInput, McpRegistryPackage,
+    McpRegistryRemote, McpRegistrySearchRequest, McpRegistrySearchResponse, McpRegistryServer,
+    McpRegistryTemplate, McpRegistryTemplatePart, McpRegistryVariable,
 };
 use sidekicks_contracts::web_address::WebAddress;
-use sidekicks_contracts::wire::AnyValue;
-use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::wire::text::{NonEmptyText, is_ecmascript_whitespace, is_within_length};
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_platforms::{has_network_route, is_no_route};
 use sidekicks_std::outbound_http::{CappedBodyError, KeptOutboundClient, read_capped_body};
 
 /// The public MCP Registry the daemon searches.
@@ -37,6 +51,9 @@ pub const MCP_REGISTRY_REPLY_MAX_BYTES: usize = 256 * 1024;
 /// The servers one search asks the registry for.
 pub const MCP_REGISTRY_PAGE_SIZE: usize = 30;
 
+/// The most choices one input, variable or argument carries; a longer list carries none.
+pub const MCP_REGISTRY_CHOICES_MAX_COUNT: usize = 256;
+
 /// The registry's list of servers, under its address.
 const SERVERS_PATH: &str = "/v0.1/servers";
 
@@ -49,8 +66,13 @@ pub enum McpRegistrySearchError {
     /// The registry did not answer within [`MCP_REGISTRY_SEARCH_TIMEOUT`].
     #[error("the MCP Registry did not answer in time")]
     TimedOut(#[source] reqwest::Error),
-    /// The registry could not be reached, redirected, answered with a failure, or answered with a
-    /// page past the size bound or one that does not read.
+    /// The search could not leave this machine: the registry's name did not resolve, or a connect
+    /// found no route and this machine has a route to none of the registry's addresses.
+    #[error("this machine has no network to reach the MCP Registry")]
+    NoNetwork(#[source] reqwest::Error),
+    /// The registry could not be reached for any other cause (a refused connection among them),
+    /// redirected, answered with a failure, or answered with a page past the size bound or one
+    /// that does not read.
     #[error("the MCP Registry could not be reached")]
     Unavailable(#[source] Box<dyn Error + Send + Sync>),
 }
@@ -95,27 +117,35 @@ struct RegistryEntry {
     server: ServerRecord,
 }
 
-/// A server's record.
+/// A server's record. Its name, description and version read strictly, since the server is
+/// nothing without them; any other member that does not read is absent, and each list is read
+/// member by member, so a member that does not read leaves only itself out.
+#[serde_as]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ServerRecord {
     /// Its registry name.
     name: Option<String>,
     /// The name a person reads.
+    #[serde_as(deserialize_as = "DefaultOnError")]
+    #[serde(default)]
     title: Option<String>,
     /// What it does.
     description: Option<String>,
     /// Its version.
     version: Option<String>,
-    /// The packages it runs as.
+    /// The packages it runs as, each a [`PackageRecord`].
+    #[serde_as(deserialize_as = "DefaultOnError")]
     #[serde(default)]
-    packages: Vec<PackageRecord>,
-    /// The addresses it is reached at.
+    packages: Vec<Value>,
+    /// The addresses it is reached at, each a [`RemoteRecord`].
+    #[serde_as(deserialize_as = "DefaultOnError")]
     #[serde(default)]
-    remotes: Vec<RemoteRecord>,
+    remotes: Vec<Value>,
 }
 
-/// A package's record.
+/// A package's record, left out when its registry or name does not read.
+#[serde_as]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PackageRecord {
@@ -124,19 +154,29 @@ struct PackageRecord {
     /// The package's name there.
     identifier: Option<String>,
     /// The package's version.
+    #[serde_as(deserialize_as = "DefaultOnError")]
+    #[serde(default)]
     version: Option<String>,
     /// The runtime that runs it.
-    runtime_hint: Option<String>,
-    /// The runtime's arguments.
-    runtime_arguments: Option<Vec<Map<String, Value>>>,
-    /// The package's own arguments.
-    package_arguments: Option<Vec<Map<String, Value>>>,
-    /// The environment variables it reads.
+    #[serde_as(deserialize_as = "DefaultOnError")]
     #[serde(default)]
-    environment_variables: Vec<InputRecord>,
+    runtime_hint: Option<String>,
+    /// The runtime's arguments, each an [`InputRecord`].
+    #[serde_as(deserialize_as = "DefaultOnError")]
+    #[serde(default)]
+    runtime_arguments: Vec<Value>,
+    /// The package's own arguments, each an [`InputRecord`].
+    #[serde_as(deserialize_as = "DefaultOnError")]
+    #[serde(default)]
+    package_arguments: Vec<Value>,
+    /// The environment variables it reads, each an [`InputRecord`].
+    #[serde_as(deserialize_as = "DefaultOnError")]
+    #[serde(default)]
+    environment_variables: Vec<Value>,
 }
 
-/// A remote's record.
+/// A remote's record, left out when its transport or address does not read.
+#[serde_as]
 #[derive(Deserialize)]
 struct RemoteRecord {
     /// How it is reached.
@@ -144,29 +184,64 @@ struct RemoteRecord {
     transport: Option<String>,
     /// Its address or address template.
     url: Option<String>,
-    /// The placeholders of its address, by name, in the registry's order.
+    /// The variables its address template names, by name, in the registry's order.
+    #[serde_as(deserialize_as = "DefaultOnError")]
     #[serde(default)]
     variables: Map<String, Value>,
-    /// The headers its requests carry.
+    /// The headers its requests carry, each an [`InputRecord`].
+    #[serde_as(deserialize_as = "DefaultOnError")]
     #[serde(default)]
-    headers: Vec<InputRecord>,
+    headers: Vec<Value>,
 }
 
-/// An input's record with only what the form asks by: its `value`, `default` and `variables` are
-/// never read.
+/// An input's record (an environment variable, a header, a template's variable or an argument)
+/// with only what the form asks by: its `default` is never read, and its `value` is kept only as
+/// a template or an argument's fixed text. A member that only shapes how it is asked reads as
+/// absent when it does not read; one whose `isSecret` is not a boolean does not read, so a secret
+/// is never read as not secret.
+#[serde_as]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct InputRecord {
-    /// Its name; an address variable is named by its key instead.
+    /// An argument's kind, `positional` or `named`.
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    /// Its name, or a named argument's flag; a template's variable is named by its key instead.
     name: Option<String>,
     /// What it is for.
+    #[serde_as(deserialize_as = "DefaultOnError")]
+    #[serde(default)]
     description: Option<String>,
     /// Whether the server needs it.
+    #[serde_as(deserialize_as = "DefaultOnError")]
     #[serde(default)]
     is_required: bool,
     /// Whether it is a secret.
     #[serde(default)]
     is_secret: bool,
+    /// The values the person picks from, read by hand so a list that does not read leaves the
+    /// rest of the record standing.
+    choices: Option<Value>,
+    /// Its value as the registry writes it.
+    #[serde_as(deserialize_as = "DefaultOnError")]
+    #[serde(default)]
+    value: Option<String>,
+    /// The variables its value names, by name, in the registry's order.
+    #[serde_as(deserialize_as = "DefaultOnError")]
+    #[serde(default)]
+    variables: Map<String, Value>,
+    /// A positional argument's label.
+    #[serde_as(deserialize_as = "DefaultOnError")]
+    #[serde(default)]
+    value_hint: Option<String>,
+}
+
+/// A value read as a template, and whether it holds a placeholder no variable declares.
+struct TemplateReading {
+    /// The value's parts, an undeclared placeholder kept in its fixed text.
+    template: McpRegistryTemplate,
+    /// Whether a placeholder names a variable no key declares, or one whose record does not read.
+    names_undeclared: bool,
 }
 
 impl McpRegistryClient {
@@ -182,8 +257,10 @@ impl McpRegistryClient {
     /// One page of the registry's servers whose names hold `request`'s query, trimmed of the
     /// whitespace JavaScript's `trim()` takes. A query under [`MCP_REGISTRY_MIN_QUERY_LENGTH`] code
     /// points answers no servers and sends nothing.
-    /// Fails [`McpRegistrySearchError::TimedOut`] with no whole reply in time, and
-    /// [`McpRegistrySearchError::Unavailable`] on any other failure.
+    /// Fails [`McpRegistrySearchError::TimedOut`] with no whole reply in time,
+    /// [`McpRegistrySearchError::NoNetwork`] when the registry's name did not resolve, or a connect
+    /// found no route and this machine has a route to none of the registry's addresses, and
+    /// [`McpRegistrySearchError::Unavailable`] on any other failure, a doubt among them.
     pub async fn search(
         &self,
         request: &McpRegistrySearchRequest,
@@ -210,29 +287,31 @@ impl McpRegistryClient {
                 pairs.append_pair("cursor", cursor.as_str());
             }
         }
-        let response = self
+        let sent = self
             .client
             .client()
             .map_err(|error| McpRegistrySearchError::Unavailable(Box::new(error)))?
-            .get(target)
+            .get(target.clone())
             .timeout(MCP_REGISTRY_SEARCH_TIMEOUT)
             .send()
-            .await
-            .map_err(request_failure)?;
+            .await;
+        let response = match sent {
+            Ok(response) => response,
+            Err(error) => return Err(request_failure(error, &target).await),
+        };
         let status = response.status();
         if !status.is_success() {
             return Err(McpRegistrySearchError::Unavailable(Box::new(
                 UnexpectedStatus(status),
             )));
         }
-        let body = read_capped_body(response, MCP_REGISTRY_REPLY_MAX_BYTES)
-            .await
-            .map_err(|error| match error {
-                CappedBodyError::Read(error) => request_failure(error),
-                too_large @ CappedBodyError::TooLarge { .. } => {
-                    McpRegistrySearchError::Unavailable(Box::new(too_large))
-                }
-            })?;
+        let body = match read_capped_body(response, MCP_REGISTRY_REPLY_MAX_BYTES).await {
+            Ok(body) => body,
+            Err(CappedBodyError::Read(error)) => return Err(request_failure(error, &target).await),
+            Err(too_large @ CappedBodyError::TooLarge { .. }) => {
+                return Err(McpRegistrySearchError::Unavailable(Box::new(too_large)));
+            }
+        };
         let page: RegistryPage = serde_json::from_slice(&body)
             .map_err(|error| McpRegistrySearchError::Unavailable(Box::new(error)))?;
         Ok(McpRegistrySearchResponse {
@@ -247,13 +326,19 @@ impl McpRegistryClient {
 }
 
 impl From<McpRegistrySearchError> for DomainError {
-    /// A timeout answers `provider.timeout` and every other failure `provider.unavailable`, each
-    /// in plain words naming no address, the failure underneath kept as the source.
+    /// A timeout answers `provider.timeout`, no network `mcp.registry.noNetwork` and every other
+    /// failure `provider.unavailable`, each in plain words naming no address, the failure
+    /// underneath kept as the source.
     fn from(error: McpRegistrySearchError) -> Self {
         match error {
             McpRegistrySearchError::TimedOut(source) => DomainError::new(
                 "The MCP Registry didn't answer in time.",
                 RefusalCode::ProviderTimeout,
+            )
+            .with_source(source),
+            McpRegistrySearchError::NoNetwork(source) => DomainError::new(
+                "This machine has no network to reach the MCP Registry.",
+                RefusalCode::McpRegistryNoNetwork,
             )
             .with_source(source),
             McpRegistrySearchError::Unavailable(source) => DomainError::new(
@@ -265,26 +350,72 @@ impl From<McpRegistrySearchError> for DomainError {
     }
 }
 
-// A request's failure, its address dropped: a timeout as such, anything else as unavailable.
-fn request_failure(error: reqwest::Error) -> McpRegistrySearchError {
+// A request's failure, its address dropped: a timeout as such; a failed name lookup, which
+// reqwest tags in the error's chain, as no network; a connect that found no route as no network
+// only once this machine has a route to none of `registry`'s addresses; anything else, a refused
+// connection and a doubt among them, as unavailable.
+async fn request_failure(error: reqwest::Error, registry: &Url) -> McpRegistrySearchError {
     let error = error.without_url();
     if error.is_timeout() {
-        McpRegistrySearchError::TimedOut(error)
-    } else {
-        McpRegistrySearchError::Unavailable(Box::new(error))
+        return McpRegistrySearchError::TimedOut(error);
+    }
+    if error.is_dns() {
+        return McpRegistrySearchError::NoNetwork(error);
+    }
+    if !names_no_route(&error) {
+        return McpRegistrySearchError::Unavailable(Box::new(error));
+    }
+    match has_no_route_to(registry).await {
+        Ok(true) => McpRegistrySearchError::NoNetwork(error),
+        Ok(false) => McpRegistrySearchError::Unavailable(Box::new(error)),
+        Err(check) => {
+            tracing::warn!(
+                error = &check as &(dyn Error + 'static),
+                "the route check after a registry search's failed connect failed"
+            );
+            McpRegistrySearchError::Unavailable(Box::new(error))
+        }
     }
 }
 
-// The contract's server from one listed entry, or `None` when it has no name, description or
-// version.
+// Whether `error`'s chain holds a connect the system answered with no route.
+fn names_no_route(error: &(dyn Error + 'static)) -> bool {
+    iter::successors(Some(error), |&error| error.source())
+        .any(|error| error.downcast_ref::<io::Error>().is_some_and(is_no_route))
+}
+
+// Whether this machine has a route to none of `registry`'s addresses, its name looked up again: a
+// name that no longer resolves has none. Fails as the route check fails.
+async fn has_no_route_to(registry: &Url) -> io::Result<bool> {
+    let (Some(host), Some(port)) = (registry.host_str(), registry.port_or_known_default()) else {
+        return Ok(false);
+    };
+    let Ok(addresses) = tokio::net::lookup_host(format!("{host}:{port}")).await else {
+        return Ok(true);
+    };
+    for address in addresses {
+        if has_network_route(address)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// The contract's server from one listed entry, or `None` when its name, description or version
+// does not read. Environment variables are gathered across packages by name: the first one's
+// description, template and choices stand, and its flags take every package's.
 fn registry_server(entry: Value) -> Option<McpRegistryServer> {
     let RegistryEntry { server } = serde_json::from_value(entry).ok()?;
-    let mut environment_variables: Vec<McpRegistryInput> = Vec::new();
-    let package_inputs = server
+    let mut packages: Vec<PackageRecord> = server
         .packages
-        .iter()
-        .flat_map(|package| &package.environment_variables);
-    for input in package_inputs.filter_map(|record| registry_input(record.name.clone(), record)) {
+        .into_iter()
+        .filter_map(|package| serde_json::from_value(package).ok())
+        .collect();
+    let mut environment_variables: Vec<McpRegistryInput> = Vec::new();
+    let package_inputs = packages
+        .iter_mut()
+        .flat_map(|package| std::mem::take(&mut package.environment_variables));
+    for input in package_inputs.filter_map(registry_input) {
         match environment_variables
             .iter_mut()
             .find(|gathered| gathered.name == input.name)
@@ -301,13 +432,7 @@ fn registry_server(entry: Value) -> Option<McpRegistryServer> {
         title: server.title,
         description: server.description?,
         version: server.version?,
-        packages: non_empty(
-            server
-                .packages
-                .into_iter()
-                .filter_map(registry_package)
-                .collect(),
-        ),
+        packages: non_empty(packages.into_iter().filter_map(registry_package).collect()),
         remotes: non_empty(
             server
                 .remotes
@@ -326,128 +451,222 @@ fn registry_package(package: PackageRecord) -> Option<McpRegistryPackage> {
         identifier: NonEmptyText::new(package.identifier?)?,
         version: package.version,
         runtime_hint: package.runtime_hint,
-        runtime_arguments: package.runtime_arguments.and_then(argument_records),
-        package_arguments: package.package_arguments.and_then(argument_records),
-    })
-}
-
-// Each argument with no value or default where it, or one of its variables, is secret; an
-// argument a record cannot hold (one naming `__proto__`) is left out.
-fn argument_records(arguments: Vec<Map<String, Value>>) -> Option<Vec<JsonRecord>> {
-    let records = arguments.into_iter().filter_map(|mut argument| {
-        drop_secret_value(&mut argument);
-        if let Some(Value::Object(variables)) = argument.get_mut("variables") {
-            for variable in variables.values_mut() {
-                if let Value::Object(variable) = variable {
-                    drop_secret_value(variable);
-                }
-            }
-        }
-        JsonRecord::new(
-            argument
+        runtime_arguments: non_empty(
+            package
+                .runtime_arguments
                 .into_iter()
-                .map(|(name, value)| (name, AnyValue(value)))
+                .filter_map(registry_argument)
                 .collect(),
-        )
-    });
-    non_empty(records.collect())
-}
-
-// Removes `input`'s value and default when it is secret.
-fn drop_secret_value(input: &mut Map<String, Value>) {
-    if input.get("isSecret") == Some(&Value::Bool(true)) {
-        input.remove("value");
-        input.remove("default");
-    }
-}
-
-// The contract's remote, or `None` when it names no transport, its address is neither a web
-// address nor a template, or its template names a placeholder its variables do not declare.
-fn registry_remote(remote: RemoteRecord) -> Option<McpRegistryRemote> {
-    let variables: Vec<McpRegistryInput> = remote
-        .variables
-        .into_iter()
-        .filter_map(|(name, variable)| {
-            let record: InputRecord = serde_json::from_value(variable).ok()?;
-            registry_input(Some(name), &record)
-        })
-        .collect();
-    let address = remote.url?;
-    let placeholders = placeholder_names(&address);
-    let url = if placeholders.is_empty() {
-        NonEmptyText::new(WebAddress::new(&address)?.as_str().to_owned())?
-    } else {
-        let is_declared = |placeholder: &&str| {
-            variables
-                .iter()
-                .any(|variable| variable.name.as_str() == *placeholder)
-        };
-        if !is_template(&address) || !placeholders.iter().all(is_declared) {
-            return None;
-        }
-        NonEmptyText::new(address)?
-    };
-    Some(McpRegistryRemote {
-        transport: remote.transport?,
-        url,
-        variables: non_empty(variables),
-        headers: non_empty(
-            remote
-                .headers
-                .iter()
-                .filter_map(|header| registry_input(header.name.clone(), header))
+        ),
+        package_arguments: non_empty(
+            package
+                .package_arguments
+                .into_iter()
+                .filter_map(registry_argument)
                 .collect(),
         ),
     })
 }
 
-// The input named `name` with `record`'s description and flags, or `None` with no name.
-fn registry_input(name: Option<String>, record: &InputRecord) -> Option<McpRegistryInput> {
-    Some(McpRegistryInput {
-        name: NonEmptyText::new(name?)?,
-        description: record.description.clone(),
-        is_required: record.is_required,
-        is_secret: record.is_secret,
+// The contract's argument, or `None` when its record does not read, its kind is neither
+// `positional` nor `named`, a positional one has neither a value nor a label, or a named one has
+// no flag. A value that is not secret is kept as the template reads it, an undeclared placeholder
+// as fixed text; a secret one only while it names a declared variable.
+fn registry_argument(argument: Value) -> Option<McpRegistryArgument> {
+    let record: InputRecord = serde_json::from_value(argument).ok()?;
+    let value = record.value.as_deref().and_then(|value| {
+        let template = registry_template(value, &record.variables).template;
+        let is_secret_text = record.is_secret && template.variables.is_empty();
+        (!is_secret_text).then_some(template)
+    });
+    let choices = registry_choices(record.choices);
+    match record.kind.as_deref()? {
+        "positional" => {
+            if record.value.is_none() && record.value_hint.is_none() {
+                return None;
+            }
+            Some(McpRegistryArgument::Positional {
+                value_hint: record.value_hint.filter(|_| value.is_none()),
+                value,
+                description: record.description,
+                is_required: record.is_required,
+                is_secret: record.is_secret,
+                choices,
+                name: None,
+            })
+        }
+        "named" => Some(McpRegistryArgument::Named {
+            name: NonEmptyText::new(record.name?)?,
+            value,
+            value_hint: None,
+            description: record.description,
+            is_required: record.is_required,
+            is_secret: record.is_secret,
+            choices,
+        }),
+        _ => None,
+    }
+}
+
+// The contract's remote, or `None` when its record does not read, its address with no
+// placeholder is not a web address, or its address template holds whitespace, starts with
+// neither `http://`, `https://` nor a placeholder, or names a variable no key declares.
+fn registry_remote(remote: Value) -> Option<McpRegistryRemote> {
+    let remote: RemoteRecord = serde_json::from_value(remote).ok()?;
+    let address = remote.url?;
+    let TemplateReading {
+        template,
+        names_undeclared,
+    } = registry_template(&address, &remote.variables);
+    if names_undeclared {
+        return None;
+    }
+    let url = if template.variables.is_empty() {
+        let address = WebAddress::new(&address)?;
+        McpRegistryTemplate {
+            parts: vec![text_part(address.as_str())?],
+            variables: Vec::new(),
+        }
+    } else {
+        let starts_as_address = address.starts_with("http://")
+            || address.starts_with("https://")
+            || matches!(
+                template.parts.first(),
+                Some(McpRegistryTemplatePart::Variable { .. })
+            );
+        if address.chars().any(char::is_whitespace) || !starts_as_address {
+            return None;
+        }
+        template
+    };
+    Some(McpRegistryRemote {
+        transport: remote.transport?,
+        url,
+        headers: non_empty(
+            remote
+                .headers
+                .into_iter()
+                .filter_map(registry_input)
+                .collect(),
+        ),
     })
 }
 
-// Whether `address` is written as the registry's address template: no whitespace, starting with
-// `http://`, `https://` or a placeholder.
-fn is_template(address: &str) -> bool {
-    !address.chars().any(char::is_whitespace)
-        && (address.starts_with("http://")
-            || address.starts_with("https://")
-            || placeholder_at_start(address).is_some())
+// The contract's environment variable or header, or `None` when its record does not read or it
+// has no name. Its value is kept only as a template that names a declared variable and no
+// undeclared one.
+fn registry_input(input: Value) -> Option<McpRegistryInput> {
+    let record: InputRecord = serde_json::from_value(input).ok()?;
+    let template = record.value.as_deref().and_then(|value| {
+        let reading = registry_template(value, &record.variables);
+        let is_asked_whole = reading.names_undeclared || reading.template.variables.is_empty();
+        (!is_asked_whole).then_some(reading.template)
+    });
+    Some(McpRegistryInput {
+        name: NonEmptyText::new(record.name?)?,
+        description: record.description,
+        is_required: record.is_required,
+        is_secret: record.is_secret,
+        choices: registry_choices(record.choices),
+        template,
+    })
 }
 
-// The name of each `{name}` placeholder in `template`, a name being a letter or `_` followed by
-// letters, digits or `_`; braces around anything else are literal text.
-fn placeholder_names(template: &str) -> Vec<&str> {
-    let mut names = Vec::new();
-    let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        rest = &rest[open..];
-        match placeholder_at_start(rest) {
-            Some(name) => {
-                names.push(name);
-                rest = &rest[name.len() + 2..];
-            }
-            None => rest = &rest[1..],
+// `value` split into fixed text and its placeholders, each placeholder read as the registry reads
+// one: `{`, one or more characters other than `}`, then `}`, left to right with no overlap; `{}`
+// is text. A placeholder naming a variable no key of `variables` declares, or one whose record
+// does not read, stays in the fixed text as written, and the reading says it met one. The
+// template's variables are the declared ones its placeholders name, each once, in `variables`'
+// order.
+fn registry_template(value: &str, variables: &Map<String, Value>) -> TemplateReading {
+    let declared: Vec<McpRegistryVariable> = variables
+        .iter()
+        .filter_map(|(name, record)| registry_variable(name, record))
+        .collect();
+    let mut parts = Vec::new();
+    let mut named: Vec<&str> = Vec::new();
+    let mut names_undeclared = false;
+    let mut text_start = 0;
+    let mut search_start = 0;
+    while let Some(open) = value[search_start..].find('{').map(|at| search_start + at) {
+        let Some(close) = value[open + 1..].find('}').map(|at| open + 1 + at) else {
+            break;
+        };
+        if close == open + 1 {
+            search_start = close;
+            continue;
         }
+        search_start = close + 1;
+        let name = &value[open + 1..close];
+        if !declared
+            .iter()
+            .any(|variable| variable.name.as_str() == name)
+        {
+            names_undeclared = true;
+            continue;
+        }
+        parts.extend(text_part(&value[text_start..open]));
+        parts.push(McpRegistryTemplatePart::Variable {
+            name: NonEmptyText::new(name.to_owned())
+                .expect("a placeholder names at least one character"),
+            text: None,
+        });
+        if !named.contains(&name) {
+            named.push(name);
+        }
+        text_start = search_start;
     }
-    names
+    parts.extend(text_part(&value[text_start..]));
+    let variables = declared
+        .into_iter()
+        .filter(|variable| named.contains(&variable.name.as_str()))
+        .collect();
+    TemplateReading {
+        template: McpRegistryTemplate { parts, variables },
+        names_undeclared,
+    }
 }
 
-// The placeholder's name when `text` starts with one.
-fn placeholder_at_start(text: &str) -> Option<&str> {
-    let inner = text.strip_prefix('{')?;
-    let name = &inner[..inner.find('}')?];
-    let mut characters = name.chars();
-    let is_name = characters
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-        && characters.all(|character| character.is_ascii_alphanumeric() || character == '_');
-    is_name.then_some(name)
+// `text` as a template's fixed text, or `None` when it is empty.
+fn text_part(text: &str) -> Option<McpRegistryTemplatePart> {
+    NonEmptyText::new(text.to_owned())
+        .map(|text| McpRegistryTemplatePart::Text { text, name: None })
+}
+
+// The template variable `name` with `record`'s description, flags and choices, or `None` when
+// its record does not read.
+fn registry_variable(name: &str, record: &Value) -> Option<McpRegistryVariable> {
+    let record = InputRecord::deserialize(record).ok()?;
+    Some(McpRegistryVariable {
+        name: NonEmptyText::new(name.to_owned())?,
+        description: record.description,
+        is_required: record.is_required,
+        is_secret: record.is_secret,
+        choices: registry_choices(record.choices),
+    })
+}
+
+// The registry's choices in its order, or `None` when there are none, more than
+// `MCP_REGISTRY_CHOICES_MAX_COUNT`, or one is not text a request value holds: a cut list would
+// offer fewer choices than the server names.
+fn registry_choices(choices: Option<Value>) -> Option<Vec<McpRequestValue>> {
+    let Some(Value::Array(choices)) = choices else {
+        return None;
+    };
+    if choices.len() > MCP_REGISTRY_CHOICES_MAX_COUNT {
+        return None;
+    }
+    let choices = choices
+        .into_iter()
+        .map(|choice| {
+            if let Value::String(choice) = choice {
+                McpRequestValue::new(choice)
+            } else {
+                None
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    non_empty(choices)
 }
 
 // `items`, or `None` when there are none.
@@ -456,222 +675,4 @@ fn non_empty<T>(items: Vec<T>) -> Option<Vec<T>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::io;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use axum::Router;
-    use axum::body::Body;
-    use axum::http::header;
-    use axum::response::IntoResponse as _;
-    use axum::routing::get;
-    use futures::stream;
-    use rstest::rstest;
-    use serde_json::json;
-    use sidekicks_contracts::mcp::server::config::McpRequestText;
-    use sidekicks_contracts::mcp::server::requests::McpRegistrySearchRequest;
-
-    use super::{McpRegistryClient, McpRegistrySearchError, SERVERS_PATH};
-
-    /// A registry on a local port that answers every list with `page`, counting the requests;
-    /// a streamed page goes as one chunk of a body that declares no length.
-    async fn serve_page(page: String, is_streamed: bool) -> (McpRegistryClient, Arc<AtomicUsize>) {
-        let requests = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&requests);
-        let router = Router::new().route(
-            SERVERS_PATH,
-            get(move || async move {
-                counted.fetch_add(1, Ordering::SeqCst);
-                let body = if is_streamed {
-                    Body::from_stream(stream::iter([Ok::<_, io::Error>(page)]))
-                } else {
-                    Body::from(page)
-                };
-                ([(header::CONTENT_TYPE, "application/json")], body).into_response()
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("a local port");
-        let address = listener.local_addr().expect("the port's address");
-        tokio::spawn(async move { axum::serve(listener, router).await });
-        (
-            McpRegistryClient::new(&format!("http://{address}")),
-            requests,
-        )
-    }
-
-    fn search_request(query: &str) -> McpRegistrySearchRequest {
-        McpRegistrySearchRequest {
-            query: McpRequestText::new(query.to_owned()).expect("a search text"),
-            cursor: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn no_value_is_copied_and_a_templated_address_is_kept() {
-        let page = json!({
-            "servers": [{
-                "server": {
-                    "name": "io.example/weather",
-                    "title": "Weather",
-                    "description": "Forecasts.",
-                    "version": "1.2.0",
-                    "packages": [{
-                        "registryType": "npm",
-                        "identifier": "@example/weather",
-                        "version": "1.2.0",
-                        "runtimeHint": "npx",
-                        "runtimeArguments": [
-                            {
-                                "type": "named",
-                                "name": "--api-key",
-                                "isSecret": true,
-                                "value": "SECRET-ARG",
-                                "default": "SECRET-DEFAULT"
-                            },
-                            { "type": "positional", "value": "--stdio" }
-                        ],
-                        "packageArguments": [{
-                            "type": "named",
-                            "name": "--key",
-                            "value": "{key}",
-                            "variables": {
-                                "key": { "isSecret": true, "value": "SECRET-ARG-VAR" }
-                            }
-                        }],
-                        "environmentVariables": [{
-                            "name": "WEATHER_TOKEN",
-                            "description": "The service's token.",
-                            "isRequired": true,
-                            "isSecret": true,
-                            "value": "SECRET-ENV",
-                            "default": "SECRET-ENV-DEFAULT"
-                        }]
-                    }],
-                    "remotes": [
-                        {
-                            "type": "streamable-http",
-                            "url": "https://{tenant}.example.com/mcp",
-                            "variables": {
-                                "tenant": {
-                                    "description": "Your tenant.",
-                                    "isRequired": true,
-                                    "value": "SECRET-URL-VALUE",
-                                    "default": "SECRET-URL-DEFAULT"
-                                },
-                                "token": { "isSecret": true, "value": "SECRET-URL-TOKEN" }
-                            },
-                            "headers": [{
-                                "name": "Authorization",
-                                "description": "A bearer token.",
-                                "isRequired": true,
-                                "isSecret": true,
-                                "value": "SECRET-HEADER",
-                                "default": "SECRET-HEADER-DEFAULT",
-                                "variables": { "token": { "value": "SECRET-HEADER-VAR" } }
-                            }]
-                        },
-                        { "type": "streamable-http", "url": "https://{region}.example.com/mcp" }
-                    ]
-                },
-                "_meta": {}
-            }],
-            "metadata": { "nextCursor": "next", "count": 1 }
-        });
-        let (client, requests) = serve_page(page.to_string(), false).await;
-
-        let answer = client
-            .search(&search_request("weather"))
-            .await
-            .expect("the page answers");
-
-        assert_eq!(requests.load(Ordering::SeqCst), 1);
-        let written = serde_json::to_string(&answer).expect("the answer writes");
-        assert!(
-            !written.contains("SECRET-"),
-            "a value was copied: {written}"
-        );
-        let written = serde_json::to_value(&answer).expect("the answer writes");
-        assert_eq!(
-            written,
-            json!({
-                "servers": [{
-                    "name": "io.example/weather",
-                    "title": "Weather",
-                    "description": "Forecasts.",
-                    "version": "1.2.0",
-                    "packages": [{
-                        "registryType": "npm",
-                        "identifier": "@example/weather",
-                        "version": "1.2.0",
-                        "runtimeHint": "npx",
-                        "runtimeArguments": [
-                            { "isSecret": true, "name": "--api-key", "type": "named" },
-                            { "type": "positional", "value": "--stdio" }
-                        ],
-                        "packageArguments": [{
-                            "name": "--key",
-                            "type": "named",
-                            "value": "{key}",
-                            "variables": { "key": { "isSecret": true } }
-                        }]
-                    }],
-                    "remotes": [{
-                        "type": "streamable-http",
-                        "url": "https://{tenant}.example.com/mcp",
-                        "variables": [
-                            {
-                                "name": "tenant",
-                                "description": "Your tenant.",
-                                "isRequired": true,
-                                "isSecret": false
-                            },
-                            { "name": "token", "isRequired": false, "isSecret": true }
-                        ],
-                        "headers": [{
-                            "name": "Authorization",
-                            "description": "A bearer token.",
-                            "isRequired": true,
-                            "isSecret": true
-                        }]
-                    }],
-                    "environmentVariables": [{
-                        "name": "WEATHER_TOKEN",
-                        "description": "The service's token.",
-                        "isRequired": true,
-                        "isSecret": true
-                    }]
-                }],
-                "nextCursor": "next"
-            })
-        );
-    }
-
-    /// A reply past the bound is refused whether its length is declared or only read.
-    #[rstest]
-    #[case::declared(false)]
-    #[case::streamed(true)]
-    #[tokio::test]
-    async fn a_reply_past_the_size_bound_is_refused(#[case] is_streamed: bool) {
-        let page = json!({
-            "servers": [{
-                "server": {
-                    "name": "io.example/large",
-                    "description": "x".repeat(300 * 1024),
-                    "version": "1.0.0"
-                }
-            }]
-        });
-        let (client, requests) = serve_page(page.to_string(), is_streamed).await;
-
-        let answer = client.search(&search_request("large")).await;
-
-        assert!(matches!(
-            answer,
-            Err(McpRegistrySearchError::Unavailable(_))
-        ));
-        assert_eq!(requests.load(Ordering::SeqCst), 1);
-    }
-}
+mod tests;

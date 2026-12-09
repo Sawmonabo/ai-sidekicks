@@ -4,9 +4,11 @@ use futures::future::ready;
 use rstest::rstest;
 use rusqlite::params;
 use serde_json::json;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::{EnvironmentRow, MachineSettings};
 use sidekicks_contracts::mcp::server::config::{McpServerAddress, McpServerConfigView};
 use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerBindingRef, McpServerName};
+use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::sign_in::{
@@ -14,7 +16,8 @@ use sidekicks_provider::driver::contract::sign_in::{
 };
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
 use sidekicks_provider::driver::mcp_server::read::{
-    McpServerDeclaration, McpServerPolicy, McpServerToolDefaults, ProviderMcpServersReading,
+    McpServerDeclaration, McpServerPolicy, McpServerSignInSettings, McpServerToolDefaults,
+    ProviderMcpServersReading,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::test_registry::{
@@ -241,6 +244,47 @@ async fn a_target_read_carries_its_bindings_environment_rows(
     assert_eq!(read.target.project_rows, expected_project_rows);
 }
 
+// A sign-in is refused not found first, a connector included, and then for a metadata address
+// that is not `https:`, ahead of the WebSocket check, with its reason beside the binding's fields;
+// a listed connector still reaches its own refusal. Killed by the connector check made before the
+// lookup, by the metadata check made after the WebSocket one, and by the reason left out of the
+// refusal's fields.
+#[rstest]
+#[case::unlisted_connector(connector_binding(), Vec::new(), RefusalCode::McpServerNotFound, None)]
+#[case::listed_connector(
+    connector_binding(),
+    vec![remote_declaration(&connector_binding(), "https://docs.example.test/")],
+    RefusalCode::McpServerSignInUnsupported,
+    Some("notReachedAtAddress")
+)]
+#[case::websocket_with_an_http_metadata_address(
+    docs_binding(),
+    vec![websocket_declaration("http://auth.example.test/.well-known/oauth-authorization-server")],
+    RefusalCode::McpServerSignInUnsupported,
+    Some("metadataAddressNotHttps")
+)]
+#[tokio::test]
+async fn a_sign_in_is_refused_not_found_first_then_for_a_metadata_address_not_https(
+    #[case] binding: McpServerBindingRef,
+    #[case] declarations: Vec<McpServerDeclaration>,
+    #[case] code: RefusalCode,
+    #[case] reason: Option<&'static str>,
+) {
+    let sources = test_sources(vec![Arc::new(driver_declaring(declarations))]).await;
+
+    let Err(HandlerError::Refused(refusal)) = sources.target_reads().read(&binding).await else {
+        panic!("the sign-in is refused");
+    };
+
+    assert_eq!(refusal.code, code);
+    let fields = refusal.detail.expect("the refusal names its binding");
+    assert_eq!(fields.get("serverName"), Some(&json!("docs")));
+    assert_eq!(
+        fields.get("reason"),
+        reason.map(|reason| json!(reason)).as_ref()
+    );
+}
+
 fn declared(address: &str) -> McpServerAddressReading {
     McpServerAddressReading::Declared(McpServerAddress::new(address).expect("a server address"))
 }
@@ -257,6 +301,36 @@ fn declaration(binding: &McpServerBindingRef, config: McpServerConfigView) -> Mc
         tool_defaults: McpServerToolDefaults::with_approval_mode(McpApprovalMode::Auto),
         organization_managed: None,
         plugin_verdict: None,
+    }
+}
+
+// The first provider's connector `docs` of the test account.
+fn connector_binding() -> McpServerBindingRef {
+    McpServerBindingRef::Connector {
+        provider: first_provider(),
+        scope_ref: test_provider_account_id(),
+        server_name: server_name("docs"),
+    }
+}
+
+// A declaration of the `user` binding `docs` reached over a WebSocket, whose sign-in settings
+// name `metadata_address` for its authorization server's metadata.
+fn websocket_declaration(metadata_address: &str) -> McpServerDeclaration {
+    McpServerDeclaration {
+        sign_in_settings: Some(McpServerSignInSettings {
+            client_id: None,
+            callback_url: None,
+            authorization_server_metadata_url: Some(metadata_address.to_owned()),
+            asks_offline_access_where_listed: false,
+        }),
+        ..declaration(
+            &docs_binding(),
+            McpServerConfigView::Ws {
+                url: "wss://docs.example.test/".to_owned(),
+                url_query_param_names: None,
+                header_names: None,
+            },
+        )
     }
 }
 
