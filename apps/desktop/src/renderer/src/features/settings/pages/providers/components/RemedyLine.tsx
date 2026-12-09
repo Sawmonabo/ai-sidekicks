@@ -46,9 +46,9 @@ export function RemedyLine(props: {
 }): ReactNode {
   const { remedy, state, provider, onStartSignIn, startBlockedReason, startRefusal } = props;
   const providerName = useProviderName(provider);
-  if (remedy.kind === "chooseCurrent" || remedy.kind === "register") {
-    // The row's state chip already reads these remedies' whole sentence, and their acts live on
-    // the account rows and the sign-in and paste forms, so the line would only repeat it.
+  if (remedy.kind === "register") {
+    // The row's state chip already reads this remedy's whole sentence, and its acts live on the
+    // account rows and the sign-in and paste forms, so the line would only repeat it.
     return null;
   }
   const sentence = <p>{accountPlaneRemedySentence(remedy.kind, state, providerName)}</p>;

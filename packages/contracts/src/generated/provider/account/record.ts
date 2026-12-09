@@ -81,7 +81,6 @@ export const PROVIDER_READINESS_STATES = [
   "homeMissing",
   "indeterminate",
   "noAccount",
-  "noCurrent",
 ] as const;
 
 /**
@@ -333,19 +332,19 @@ export type ProviderAccount =
     };
 /**
  * The pre-computed answer to what run admission will ask. The first four are the resolved
- * account's stored health state; `noAccount` and `noCurrent` stand where resolution reached no
- * account. It authorizes nothing: admission checks again.
+ * account's stored health state; `noAccount` stands where the provider has no account. It
+ * authorizes nothing: admission checks again.
  */
 export type ProviderReadinessState =
   | "authenticated"
   | "reauthRequired"
   | "homeMissing"
   | "indeterminate"
-  | "noAccount"
-  | "noCurrent";
+  | "noAccount";
 /**
  * The next step shown for a readiness state that is not `authenticated`. A client renders
- * off `kind`, not `state`, since `reauthRequired` takes `signIn` or `pasteToken`.
+ * off `kind`, not `state`, since `reauthRequired` and `homeMissing` take `signIn` or
+ * `pasteToken`.
  */
 export type ProviderRemedy =
   | {
@@ -370,16 +369,6 @@ export type ProviderRemedy =
       provider: ProviderId;
     }
   | {
-      kind: "chooseCurrent";
-      /**
-       * The candidates; the daemon lists them and never picks one. One account that is not
-       * current is still listed rather than elected.
-       *
-       * @minItems 1
-       */
-      candidateAccountIds: [ProviderAccountId, ...ProviderAccountId[]];
-    }
-  | {
       kind: "lookAgain";
       /**
        * The resolved account.
@@ -387,10 +376,11 @@ export type ProviderRemedy =
       accountId: ProviderAccountId;
     };
 /**
- * The remedy of one account whose sign-in is gone: the provider's own sign-in, or, on a
- * token or API-key account, a freshly minted token pasted in.
+ * How one account whose sign-in is gone or whose home is missing gets its credential
+ * back: the provider's own sign-in, or, on a token or API-key account, a freshly minted
+ * token pasted in.
  */
-export type ProviderSignInExpiredRemedy =
+export type ProviderCredentialRemedy =
   | {
       kind: "signIn";
       /**
@@ -447,7 +437,7 @@ export type ProviderReadiness =
       /**
        * Sign in again, or paste a fresh token; which applies is the producer's call.
        */
-      remedy: ProviderSignInExpiredRemedy;
+      remedy: ProviderCredentialRemedy;
     })
   | ({
       remedy?: {
@@ -468,9 +458,9 @@ export type ProviderReadiness =
        */
       observedAt?: WireInstant;
       /**
-       * Sign in again.
+       * Sign in again, or paste a fresh token; which applies is the producer's call.
        */
-      remedy: ProviderSignInRemedy;
+      remedy: ProviderCredentialRemedy;
     })
   | ({
       remedy?: {
@@ -513,25 +503,6 @@ export type ProviderReadiness =
        * Register an account.
        */
       remedy: ProviderRegisterRemedy;
-    }
-  | {
-      state: "noCurrent";
-      /**
-       * The provider.
-       */
-      provider: ProviderId;
-      /**
-       * The account resolution reached, when it reached exactly one.
-       */
-      resolvedAccountId?: ProviderAccountId;
-      /**
-       * When the stored observation the state was read from was made.
-       */
-      observedAt?: WireInstant;
-      /**
-       * Choose the current account.
-       */
-      remedy: ProviderChooseCurrentRemedy;
     };
 /**
  * How a brokered sign-in attempt ended.
@@ -579,7 +550,8 @@ export type ProviderAccountNotification =
        */
       outcome: ProviderSignInOutcome;
       /**
-       * Text for the person, with no credential, provider error body or home path.
+       * Text for the person, with no credential, provider error body or home path, on a failed
+       * attempt; absent on any other end and on a failed one a newer start ended.
        */
       failureReason?: string;
     }
@@ -613,23 +585,6 @@ export interface ProviderRegisterRemedy {
   provider: ProviderId;
 }
 /**
- * Remedy for `noCurrent`: the person picks one of the listed accounts as the provider's
- * current account.
- */
-export interface ProviderChooseCurrentRemedy {
-  /**
-   * What the person does.
-   */
-  kind: "chooseCurrent";
-  /**
-   * The candidates; the daemon lists them and never picks one. One account that is not
-   * current is still listed rather than elected.
-   *
-   * @minItems 1
-   */
-  candidateAccountIds: [ProviderAccountId, ...ProviderAccountId[]];
-}
-/**
  * Remedy for a resolved account that is not authenticated: run the provider's own
  * sign-in.
  */
@@ -644,8 +599,9 @@ export interface ProviderSignInRemedy {
   accountId: ProviderAccountId;
 }
 /**
- * Remedy for `reauthRequired` on a token or API-key account: it cannot refresh itself,
- * so the person mints a fresh token at the provider and pastes it.
+ * Remedy for `reauthRequired` or `homeMissing` on a token or API-key account: it cannot
+ * sign in or refresh itself, so the person mints a fresh token at the provider and
+ * pastes it.
  */
 export interface ProviderPasteTokenRemedy {
   /**

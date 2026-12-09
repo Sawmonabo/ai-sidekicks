@@ -8,7 +8,7 @@
 
 import "./AccountPlaneRefusal.css";
 
-import type { ProviderSignInExpiredRemedy } from "@ai-sidekicks/contracts/provider/account/record";
+import type { ProviderCredentialRemedy } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ReactNode } from "react";
 
@@ -29,7 +29,7 @@ export function AccountPlaneRefusal(props: {
    * The remedy the refusal's own data named, read from it at the wire boundary. A refused account
    * move carries the account's own; a code routed by it offers no handoff without one.
    */
-  readonly carriedRemedy?: ProviderSignInExpiredRemedy | undefined;
+  readonly carriedRemedy?: ProviderCredentialRemedy | undefined;
   /**
    * Opens the settings section the handoff names. Absent where the refusal renders on that very
    * section, which `currentSection` then names.

@@ -24,9 +24,8 @@ export const PROVIDER_READINESS_STATE_WORDS: Readonly<
   reauthRequired: () => "Login expired · Sign in again",
   homeMissing: () => "No credential in this account's folder",
   indeterminate: () => "Cannot tell right now",
-  // These two states each read as one whole sentence, the one their remedy carries.
+  // This state reads as one whole sentence, the one its remedy carries.
   noAccount: (providerName) => noAccountsSentence(providerName),
-  noCurrent: (providerName) => noDefaultSentence(providerName),
 };
 
 /**
@@ -56,7 +55,6 @@ export const ACCOUNT_PLANE_REMEDY_SENTENCES: Readonly<
   Record<AccountPlaneRemedySentenceKind, (providerName: string) => string>
 > = {
   register: (providerName) => noAccountsSentence(providerName),
-  chooseCurrent: (providerName) => noDefaultSentence(providerName),
   signIn: () =>
     "Sign in again through the provider's own sign-in, against this account's own folder.",
   signInToEmptyFolder: () =>
@@ -81,11 +79,4 @@ export function accountPlaneRemedySentence(
 
 function noAccountsSentence(providerName: string): string {
   return `No accounts for ${providerName}. Sign in to run work on this provider.`;
-}
-
-function noDefaultSentence(providerName: string): string {
-  return (
-    "No account is marked the default, so new work on " +
-    `${providerName} will not start. Mark one.`
-  );
 }

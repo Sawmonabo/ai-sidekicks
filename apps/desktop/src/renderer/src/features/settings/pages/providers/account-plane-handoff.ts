@@ -8,7 +8,7 @@
 // lives; nothing runs a sign-in or re-derives admission.
 //
 // The table maps into the contract's `ProviderRemedy` union, so a new upstream arm is a compile
-// error here. A code with no remedy is a real answer: seven of the thirteen are refusals no
+// error here. A code with no remedy is a real answer: seven of the twelve are refusals no
 // Providers act closes (a pinned account the registry no longer carries, a session asking for an
 // account verb, a lost current-account race that retries, a token this machine's keychain refused to
 // seal, a token the provider did not accept, a name another account of the provider has, an
@@ -16,12 +16,11 @@
 
 import {
   PROVIDER_ACCOUNT_IN_USE_CODE,
-  PROVIDER_ACCOUNT_CURRENT_NOT_SET_CODE,
   PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE,
   PROVIDER_ACCOUNT_NOT_REGISTERED_CODE,
 } from "@ai-sidekicks/contracts/provider/account/methods";
 import type {
-  ProviderSignInExpiredRemedy,
+  ProviderCredentialRemedy,
   ProviderRemedy,
 } from "@ai-sidekicks/contracts/provider/account/record";
 import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
@@ -41,7 +40,6 @@ import type { SettingsPageId } from "#renderer/routing/settings-page-ids.js";
 export type AccountPlaneRefusalCode = Extract<
   RefusalCode,
   | typeof PROVIDER_ACCOUNT_NOT_REGISTERED_CODE
-  | typeof PROVIDER_ACCOUNT_CURRENT_NOT_SET_CODE
   | "provider.account.notFound"
   | "provider.account.credentialHome.unavailable"
   | typeof PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE
@@ -81,9 +79,6 @@ const ACCOUNT_PLANE_HANDOFFS: Readonly<
 > = {
   // Nothing is registered for the provider, so the act is registration.
   [PROVIDER_ACCOUNT_NOT_REGISTERED_CODE]: { section: "providers", remedyKind: "register" },
-  // Accounts exist and none is the provider's current account; the daemon lists candidates and elects
-  // none.
-  [PROVIDER_ACCOUNT_CURRENT_NOT_SET_CODE]: { section: "providers", remedyKind: "chooseCurrent" },
   // An account resolved and its home is unusable; `signIn` is the arm the readiness projection
   // puts on `homeMissing` and the one that names a home.
   "provider.account.credentialHome.unavailable": { section: "providers", remedyKind: "signIn" },
@@ -131,7 +126,7 @@ export function isAccountPlaneRefusalCode(code: string): code is AccountPlaneRef
  */
 export function accountPlaneHandoffFor(
   code: string,
-  carriedRemedy?: ProviderSignInExpiredRemedy,
+  carriedRemedy?: ProviderCredentialRemedy,
 ): AccountPlaneHandoff | undefined {
   const route = isAccountPlaneRefusalCode(code) ? ACCOUNT_PLANE_HANDOFFS[code] : null;
   if (route === null) {

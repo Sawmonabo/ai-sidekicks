@@ -254,7 +254,6 @@ Each scenario is a screen state to reach and what must be true once it is reache
 | Accounts reading | The account list still being read |
 | Accounts none | No accounts registered for any provider |
 | Accounts failed | The account list that could not be read, with a try-again |
-| Accounts with no default | Accounts registered and none marked, so new work will not start |
 | Accounts undecided | A sign-in that cannot be decided, with when it was last checked |
 | Accounts signed out | An account that signs in again through the provider's own flow, carrying that one remedy |
 | Accounts stale reading | A usage reading taken before that account's credential changed |

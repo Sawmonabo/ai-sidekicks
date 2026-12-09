@@ -1,13 +1,12 @@
 // The refusal is never suppressed, and the handoff never becomes an act.
 
 import {
-  PROVIDER_ACCOUNT_CURRENT_NOT_SET_CODE,
   PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE,
   PROVIDER_ACCOUNT_NOT_REGISTERED_CODE,
 } from "@ai-sidekicks/contracts/provider/account/methods";
 import type {
   ProviderAccountId,
-  ProviderSignInExpiredRemedy,
+  ProviderCredentialRemedy,
 } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import { cleanup, render } from "@testing-library/react";
@@ -28,22 +27,20 @@ afterEach(() => {
 
 function renderRefusal(
   code: string,
-  carriedRemedy?: ProviderSignInExpiredRemedy,
+  carriedRemedy?: ProviderCredentialRemedy,
 ): {
   /** The refusal as drawn, apart from the announcer's regions. */
   readonly shown: HTMLElement;
   /** What the announcer's assertive lane says. */
   readonly announced: () => string;
-  readonly openPage: ReturnType<typeof vi.fn>;
 } {
-  const openPage = vi.fn();
   const { container } = render(
     <div className="account-plane-refusal-under-test">
       <AccountPlaneRefusal
         refusal={refuse("provider-account", code, DAEMON_SENTENCE)}
         provider={"claude" as ProviderId}
         carriedRemedy={carriedRemedy}
-        openPage={openPage}
+        openPage={vi.fn()}
       />
     </div>,
     { wrapper: withAnnouncer(ServedProviderSections) },
@@ -52,7 +49,7 @@ function renderRefusal(
   if (shown === null) {
     throw new Error("the refusal was not drawn");
   }
-  return { shown, announced: () => liveRegionText(container, "assertive"), openPage };
+  return { shown, announced: () => liveRegionText(container, "assertive") };
 }
 
 describe("an account-plane refusal on a console screen", () => {
@@ -68,14 +65,6 @@ describe("an account-plane refusal on a console screen", () => {
     const drawnRemedy = shown.querySelector(".meridian-account-handoff__sentence")?.textContent;
     expect(drawnRemedy).toContain(remedy);
     expect(announced()).toBe(`${words} ${drawnRemedy ?? ""}`);
-  });
-
-  it("offers one navigation, and moving is all pressing it does", () => {
-    const { shown, openPage } = renderRefusal(PROVIDER_ACCOUNT_CURRENT_NOT_SET_CODE);
-    const actions = shown.querySelectorAll<HTMLButtonElement>(".meridian-account-handoff__action");
-    expect(actions).toHaveLength(1);
-    actions[0]?.click();
-    expect(openPage.mock.calls).toStrictEqual([["providers"]]);
   });
 
   it("offers a refused account move the remedy that account carries, and none without it", () => {

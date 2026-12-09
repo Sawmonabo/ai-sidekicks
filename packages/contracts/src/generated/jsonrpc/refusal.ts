@@ -121,7 +121,6 @@ export const REFUSAL_CODE_CATEGORIES = {
   "provider.account.credentialHome.unavailable": "unavailable",
   "provider.account.credentialSealRefused": "unavailable",
   "provider.account.current.conflict": "aborted",
-  "provider.account.current.notSet": "failedPrecondition",
   "provider.account.displayLabelTaken": "alreadyExists",
   "provider.account.inUse": "failedPrecondition",
   "provider.account.memory.alreadyImported": "failedPrecondition",
@@ -399,7 +398,6 @@ export type RefusalCode =
   | "provider.account.credentialHome.unavailable"
   | "provider.account.credentialSealRefused"
   | "provider.account.current.conflict"
-  | "provider.account.current.notSet"
   | "provider.account.displayLabelTaken"
   | "provider.account.inUse"
   | "provider.account.memory.alreadyImported"

@@ -260,20 +260,6 @@ export interface ProviderAccountSignInResponse {
   isBrowserOpenedByProvider: boolean;
 }
 /**
- * The sign-in a `provider.account.signInInFlight` refusal names: the open attempt and the account
- * it signs in.
- */
-export interface ProviderAccountSignInInFlightDetails {
-  /**
-   * The account the open attempt signs in.
-   */
-  accountId: ProviderAccountId;
-  /**
-   * The open attempt, which `provider.account.signInAttempt.cancel` cancels.
-   */
-  attemptId: string;
-}
-/**
  * Cancels one sign-in attempt by the id its `provider.account.signIn` reply returned.
  */
 export interface ProviderAccountSignInAttemptCancelRequest {

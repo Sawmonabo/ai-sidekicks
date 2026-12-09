@@ -21,7 +21,7 @@ import type {
   ProviderAccountListResponse,
   ProviderAccountMemoryImportOutcome,
   ProviderAccountNotification,
-  ProviderSignInExpiredRemedy,
+  ProviderCredentialRemedy,
 } from "./record.js";
 import type {
   ProviderAccountCredentialHomeResetRequest,
@@ -50,12 +50,6 @@ export const PROVIDER_ACCOUNT_RENAME_REFUSED_CODE = "provider.account.renameRefu
 
 /** No account is registered for the provider a run needs, so the run is not admitted. */
 export const PROVIDER_ACCOUNT_NOT_REGISTERED_CODE = "provider.account.notRegistered" as const;
-
-/**
- * The provider has accounts but none is current, so a run's account is ambiguous and it is
- * not admitted.
- */
-export const PROVIDER_ACCOUNT_CURRENT_NOT_SET_CODE = "provider.account.current.notSet" as const;
 
 /**
  * A run bound to the account is live, or a workflow step waits on it, so it is not removed;
@@ -139,8 +133,8 @@ export type ProviderAccountCurrentUpdateResponse = {
    */
   account: ProviderAccount;
   /**
-   * The sessions the switch is moving; empty when nothing ran on that provider or the account
-   * was already current.
+   * The sessions the switch is moving; empty where no session of the provider runs on another
+   * account.
    */
   movingSessions: ProviderAccountMovingSession[];
 };
@@ -262,13 +256,16 @@ export interface ProviderAccountMovingSession {
   sessionId: SessionId;
 }
 /**
- * The refused account's own remedy, so the refusal points at the one way back for it.
+ * The refused account's own remedy, so the refusal points at the one way back for it: carried by
+ * `provider.account.notAuthenticated` where `provider.account.current.update` refuses an account
+ * to make current, and by `provider.account.credentialHome.unavailable` where it or
+ * `provider.account.register` does.
  */
-export interface ProviderAccountNotAuthenticatedDetails {
+export interface ProviderAccountRemedyDetails {
   /**
    * The remedy.
    */
-  remedy: ProviderSignInExpiredRemedy;
+  remedy: ProviderCredentialRemedy;
 }
 /**
  * Checks one account's health now.

@@ -23,13 +23,13 @@ import type {
   ProviderAccountId,
   ProviderAccountListResponse,
   ProviderReadiness,
-  ProviderSignInExpiredRemedy,
+  ProviderCredentialRemedy,
 } from "@ai-sidekicks/contracts/provider/account/record";
 import {
   PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE,
   type ProviderAccountCurrentUpdateResponse,
-  type ProviderAccountNotAuthenticatedDetails,
   type ProviderAccountProbeResponse,
+  type ProviderAccountRemedyDetails,
 } from "@ai-sidekicks/contracts/provider/account/methods";
 import {
   PROVIDER_ACCOUNT_TOKEN_NOT_ACCEPTED_CODE,
@@ -320,7 +320,7 @@ function answerSetCurrent(
   if (account.healthState === "reauthRequired" || account.healthState === "homeMissing") {
     const details = {
       remedy: signInRemedyFor(account),
-    } satisfies ProviderAccountNotAuthenticatedDetails;
+    } satisfies ProviderAccountRemedyDetails;
     // A thrown wire envelope is the scenario's way to script a daemon refusal.
     const refusal: ScenarioRefusalEnvelope = {
       code: PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE,
@@ -380,24 +380,9 @@ function readinessOf(
   provider: ProviderId,
   accounts: readonly ProviderAccount[],
 ): ProviderReadiness {
-  const providerAccounts = accounts.filter((account) => account.provider === provider);
-  const [firstAccount, ...otherAccounts] = providerAccounts;
-  if (firstAccount === undefined) {
-    return { provider, state: "noAccount", remedy: { kind: "register", provider } };
-  }
-  const resolved = providerAccounts.find((account) => account.isDefault);
+  const resolved = accounts.find((account) => account.provider === provider && account.isDefault);
   if (resolved === undefined) {
-    return {
-      provider,
-      state: "noCurrent",
-      remedy: {
-        kind: "chooseCurrent",
-        candidateAccountIds: [
-          firstAccount.accountId,
-          ...otherAccounts.map((account) => account.accountId),
-        ],
-      },
-    };
+    return { provider, state: "noAccount", remedy: { kind: "register", provider } };
   }
   const entry = {
     provider,
@@ -433,7 +418,7 @@ function readinessOf(
  * refresh itself, so a fresh token is pasted; every other account signs in again through the
  * provider.
  */
-function signInRemedyFor(account: ProviderAccount): ProviderSignInExpiredRemedy {
+function signInRemedyFor(account: ProviderAccount): ProviderCredentialRemedy {
   const isPastedCredential =
     account.observedAuthMode === "oauthToken" || account.observedAuthMode === "apiKey";
   return isPastedCredential && account.healthState === "reauthRequired"

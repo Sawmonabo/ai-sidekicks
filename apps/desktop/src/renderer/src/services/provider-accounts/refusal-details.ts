@@ -2,7 +2,7 @@
 // remedy a refused default move names, and why the keychain would not seal a pasted token. A
 // refusal of another code carries neither, and still renders its code and sentence.
 
-import type { ProviderSignInExpiredRemedy } from "@ai-sidekicks/contracts/provider/account/record";
+import type { ProviderCredentialRemedy } from "@ai-sidekicks/contracts/provider/account/record";
 import { PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE } from "@ai-sidekicks/contracts/provider/account/methods";
 import type { KeychainRefusalCause } from "@ai-sidekicks/contracts/keychain";
 import { PROVIDER_ACCOUNT_CREDENTIAL_SEAL_REFUSED_CODE } from "@ai-sidekicks/contracts/provider/account/sign-in";
@@ -15,9 +15,9 @@ import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
  */
 export function readCarriedLoginRemedy(
   refusal: ExtendedRefusal,
-): ProviderSignInExpiredRemedy | undefined {
+): ProviderCredentialRemedy | undefined {
   return refusal.code === PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE
-    ? (refusal.remedy as ProviderSignInExpiredRemedy | undefined)
+    ? (refusal.remedy as ProviderCredentialRemedy | undefined)
     : undefined;
 }
 
