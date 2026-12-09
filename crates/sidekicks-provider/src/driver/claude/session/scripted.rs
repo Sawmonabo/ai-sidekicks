@@ -35,6 +35,8 @@ use self::driver::{ScriptedDriver, create_params};
 use self::starts::SCRIPTED_BUILD_VERSION;
 use crate::background_work::BackgroundWorkForms;
 use crate::command::running_set::RunningCommandSets;
+use crate::driver::DriverServices;
+use crate::driver::claude::DESCRIPTOR;
 use crate::driver::claude::delivery::requests::ClaudeInboundRequests;
 use crate::driver::claude::delivery::stream::ClaudeSessionStream;
 use crate::driver::claude::event_normalizer::is_claude_result_frame_kind;
@@ -64,14 +66,16 @@ use crate::driver::claude::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::driver::claude::spawn::settings::ClaudeSessionAdvisor;
 use crate::driver::contract::ProviderDriver;
 use crate::driver::session_control::CreateSessionParams;
-use crate::driver::test_registry::{new_agent_id, new_run_id, new_session_id};
-use crate::driver::{DriverServices, PROVIDERS};
+use crate::driver::test_registry::{
+    new_agent_id, new_run_id, new_session_id, test_driver_services,
+};
 use crate::port::run_host::test_host::RecordingRunEngine;
 use crate::pricing::store::HeldPriceList;
 use crate::pricing::test_fixture::{ListServer, started_list};
 use crate::process_identity::ProviderProcessIdentity;
 use crate::run::posture::compose_execution_posture;
 use crate::runtime_binding::test_store::{spawned_build, test_provider_account_id};
+use crate::spawn_environment::ReservedEnvironmentNames;
 
 pub(crate) mod channel;
 pub(crate) mod daemon_services;
@@ -144,6 +148,16 @@ pub(crate) fn scripted_posture() -> ExecutionPosture {
     )
 }
 
+/// The shared services [`test_driver_services`] gives, with Claude Code's own reserved names and
+/// background work in place of the stand-in providers'. Called on a tokio runtime.
+pub(crate) fn claude_test_driver_services() -> DriverServices {
+    DriverServices {
+        reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(&[&DESCRIPTOR])),
+        background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),
+        ..test_driver_services()
+    }
+}
+
 /// A live session at Ask on the scripted process `channel`.
 pub(crate) fn scripted_live_session(
     session_id: SessionId,
@@ -173,7 +187,7 @@ pub(crate) fn scripted_live_session(
             on_mcp_server_status: None,
             credential_deny_paths: Vec::new(),
             memory_folders: Vec::new(),
-            background_work: Arc::new(BackgroundWorkForms::of_providers(PROVIDERS)),
+            background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),
             spawn_environment: Vec::new(),
             advisor: ClaudeSessionAdvisor::Unpicked,
             output_style: None,

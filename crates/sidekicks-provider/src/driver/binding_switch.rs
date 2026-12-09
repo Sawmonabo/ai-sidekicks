@@ -177,15 +177,16 @@ mod tests {
     use sidekicks_ipc::registry::HandlerError;
 
     use super::check_binding_switch;
-    use crate::driver::PROVIDERS;
     use crate::driver::capabilities::{
         DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
     };
     use crate::driver::contract::params_and_results::{LeadBindingCheckParams, ListModelsParams};
     use crate::driver::contract::{MockProviderDriver, ProviderDriver};
     use crate::driver::registry::test_token;
+    use crate::driver::stand_in_providers::STAND_IN_PROVIDERS;
     use crate::driver::test_registry::{
         first_provider, fixed_session_id, new_agent_id, registry_of_first_providers,
+        second_provider,
     };
 
     type ExpectedRefusal = (RefusalCode, Option<(&'static str, Value)>);
@@ -233,14 +234,14 @@ mod tests {
     #[rstest]
     #[case::unregistered_provider(
         AgentBindingSwitchTarget {
-            provider_name: Some(PROVIDERS[1].provider_id()),
+            provider_name: Some(second_provider()),
             effort: Some(test_token("high")),
             ..no_move()
         },
         1, false, None,
         Err((
             RefusalCode::AgentProviderAxisInvalid,
-            Some(("providerName", json!(PROVIDERS[1].provider_id())))
+            Some(("providerName", json!(second_provider())))
         ))
     )]
     #[case::speed_without_the_flag(
@@ -278,7 +279,7 @@ mod tests {
     )]
     #[case::provider_move_with_an_effort(
         AgentBindingSwitchTarget {
-            provider_name: Some(PROVIDERS[1].provider_id()),
+            provider_name: Some(second_provider()),
             effort: Some(test_token("high")),
             ..no_move()
         },
@@ -294,7 +295,7 @@ mod tests {
         #[case] expected: Result<AgentBindingSwitchBoundary, ExpectedRefusal>,
     ) {
         let session_id = fixed_session_id();
-        let catalog_reader = PROVIDERS
+        let catalog_reader = STAND_IN_PROVIDERS
             .iter()
             .position(|descriptor| target.provider_name == Some(descriptor.provider_id()))
             .unwrap_or(0);
@@ -327,7 +328,7 @@ mod tests {
             })
             .collect();
         let providers = registry_of_first_providers(drivers);
-        for descriptor in &PROVIDERS[..registered] {
+        for descriptor in &STAND_IN_PROVIDERS[..registered] {
             providers
                 .record_capabilities(
                     &descriptor.provider_id(),

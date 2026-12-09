@@ -148,7 +148,7 @@ impl ProviderSignInLegs for EndlessSignIn {
     ) -> BoxFuture<'_, Result<ProviderSignInHandle, DriverError>> {
         async {
             Ok(ProviderSignInHandle {
-                verification_uri: HttpsAddress::new("https://claude.ai/oauth/authorize")
+                verification_uri: HttpsAddress::new("https://example.test/oauth/authorize")
                     .expect("an https address"),
                 user_code: None,
                 expires_at: None,

@@ -16,6 +16,7 @@ use sidekicks_mcp::status::open_test_tracker;
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::ports::SessionRelaunchListener;
 use sidekicks_provider::driver::session_control::DriverResumeResult;
+use sidekicks_provider::driver::stand_in_providers::stand_in_descriptor_of;
 use sidekicks_provider::left_conversations::read_left_conversations;
 use sidekicks_provider::runtime_binding::store::{
     CreateRuntimeBindingInput, RUNTIME_BINDING_STORE_STATEMENT_CAPACITY, RuntimeBindingSpawnConfig,
@@ -355,6 +356,7 @@ async fn port_over_a_leg(
         provider_accounts,
         mcp_attribution: Arc::clone(&mcp_attribution),
         mcp_tool_servers: Arc::new(McpSessionToolServers::new(mcp_attribution, mcp_store)),
+        find_descriptor: stand_in_descriptor_of,
     });
     PortOverLeg {
         port,

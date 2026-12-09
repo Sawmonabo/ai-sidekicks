@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 use rusqlite::Connection;
 use sidekicks_contracts::place::wsl_place;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::settings::{ProviderInstallation, ProviderVersion};
 use sidekicks_contracts::wire::instant::instant;
 use sidekicks_store::database::statement::{WriteStatement, run_statement};
@@ -13,6 +12,7 @@ use super::{
     record_check, record_marker,
 };
 use crate::driver::schema::schema_parts;
+use crate::driver::test_registry::first_provider;
 
 // Runs `statement` as the writer runs it, holding it to its expected row count.
 fn run(connection: &Connection, statement: &WriteStatement) {
@@ -20,10 +20,6 @@ fn run(connection: &Connection, statement: &WriteStatement) {
     if let Some(expected) = statement.expected_row_count {
         assert_eq!(ran.row_count, expected);
     }
-}
-
-fn provider() -> ProviderId {
-    ProviderId::new("claude".to_owned()).expect("a provider id")
 }
 
 fn version(text: &str) -> ProviderVersion {
@@ -51,7 +47,7 @@ fn target(path: &str, identity: &str) -> CommandTarget {
 fn a_place_keeps_its_own_installation_and_marker_until_forgotten() {
     let database = TestDatabase::new(schema_parts());
     let connection = database.opener()().expect("the test creates its database");
-    let provider = provider();
+    let provider = first_provider();
     let place = wsl_place("Ubuntu");
     run(
         &connection,
@@ -59,7 +55,7 @@ fn a_place_keeps_its_own_installation_and_marker_until_forgotten() {
             &provider,
             None,
             &installed("2.1.316"),
-            Some(&target("/opt/claude", "3:4")),
+            Some(&target("/opt/stand-in-a", "3:4")),
             &instant("2026-11-01T10:00:00.000Z"),
         ),
     );
@@ -74,12 +70,12 @@ fn a_place_keeps_its_own_installation_and_marker_until_forgotten() {
     assert_eq!(one_place.installation, installed("2.1.316"));
 
     let installation = ProviderInstallation::Installed {
-        raw_version: version("2.1.309 (Claude Code)"),
+        raw_version: version("2.1.309 (Stand-in A)"),
         parsed_version: Some(version("2.1.309")),
         latest_version: Some(version("2.1.316")),
     };
     let file = target(
-        "/home/me/.local/share/claude/versions/2.1.309",
+        "/home/me/.local/share/stand-in-a/versions/2.1.309",
         "64769:340282366920938463463374607431768211455",
     );
     run(

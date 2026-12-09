@@ -70,3 +70,34 @@ pub(super) const CLAUDE_WRITTEN_NAME_FORMS: [WrittenNameForm; 7] = [
         fit: None,
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::CLAUDE_WRITTEN_NAME_FORMS;
+    use crate::driver::written_name::WrittenNameKind;
+
+    #[test]
+    fn tool_names_fit_the_wire_spelling() {
+        for (kind, server, name, expected) in [
+            (
+                WrittenNameKind::ToolServerPrompt,
+                "my.server",
+                "review",
+                &["/my.server:review (MCP)", "/mcp__my_server__review"][..],
+            ),
+            (
+                WrittenNameKind::ToolServerTool,
+                "my-server",
+                "list-prs",
+                &["mcp__my-server__list-prs"],
+            ),
+        ] {
+            let written: Vec<_> = CLAUDE_WRITTEN_NAME_FORMS
+                .iter()
+                .filter(|form| form.kind == kind)
+                .map(|form| form.write(Some(server), name))
+                .collect();
+            assert_eq!(written, expected, "{name}");
+        }
+    }
+}

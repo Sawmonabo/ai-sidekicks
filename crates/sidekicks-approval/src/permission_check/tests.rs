@@ -18,8 +18,8 @@ use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_policy::authorizer::Authorizer;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::callback_tools::host::CallbackToolApprovalOutcome;
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::session_control::RevokeRuleParams;
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::port::permission_ask::{
     ProviderAnswerRule, ProviderAskAction, ProviderPermissionAsk,
 };
@@ -290,7 +290,7 @@ impl CheckFixture {
 /// One provider ask the check decides, after the rules and answers its case sets up.
 #[derive(Clone, Copy, Debug)]
 enum AskCase {
-    /// A provider's background work, an allow over it in force.
+    /// The first stand-in provider's background work, an allow over it in force.
     BackgroundWorkUnderAllow,
     /// A host a block in force names.
     BlockedHost,
@@ -330,13 +330,13 @@ async fn a_provider_ask_is_answered_by_the_first_step_that_settles_it(
         AskCase::BackgroundWorkUnderAllow => {
             fixture
                 .remember(
-                    command("claude daemon"),
-                    "claude daemon",
+                    command("stand-in-a daemon"),
+                    "stand-in-a daemon",
                     RememberedRuleSense::Allow,
                     false,
                 )
                 .await;
-            vec![fixture.ask("ask-1", command("claude daemon"))]
+            vec![fixture.ask("ask-1", command("stand-in-a daemon"))]
         }
         AskCase::BlockedHost => {
             let host = ProviderAskAction::Network {
@@ -409,11 +409,11 @@ async fn a_provider_ask_is_answered_by_the_first_step_that_settles_it(
         verdicts.push(fixture.verdict(ask).await);
     }
     // The background-work refusal is the provider's own words, read from its descriptor.
-    let background_work_refusal = PROVIDERS
-        .iter()
-        .find_map(|descriptor| descriptor.background_work.as_ref())
+    let background_work_refusal = STAND_IN_PROVIDERS[0]
+        .background_work
+        .as_ref()
         .map(|work| format!("denied: {}", work.refusal))
-        .expect("a provider declares background work");
+        .expect("the first stand-in declares background work");
     let expected: Vec<String> = expected
         .iter()
         .map(|verdict| match *verdict {
@@ -472,7 +472,7 @@ mod step_actions {
     use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerName, McpToolName};
     use sidekicks_contracts::session::controls::methods::PermissionLevel;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
-    use sidekicks_provider::driver::PROVIDERS;
+    use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
     use sidekicks_workflow::runs::step_action::StepAction;
 
     use super::{CheckFixture, STEP_ASKER, command};
@@ -727,17 +727,17 @@ mod step_actions {
     // own words: by a subcommand, by a flag, and by a line a shell string hands on. Killed by
     // skipping the refusal, by refusing only where the level asks, and by raising the card first.
     #[rstest]
-    #[case::subcommand("claude agents")]
-    #[case::flag("claude --bg x")]
-    #[case::shell_string("sh -c 'claude --bg x'")]
+    #[case::subcommand("stand-in-a agents")]
+    #[case::flag("stand-in-a --bg x")]
+    #[case::shell_string("sh -c 'stand-in-a --bg x'")]
     #[tokio::test]
     async fn a_command_step_starting_background_work_is_refused_at_every_level(#[case] line: &str) {
         let fixture = CheckFixture::new().await;
-        let refusal = PROVIDERS
-            .iter()
-            .find_map(|descriptor| descriptor.background_work.as_ref())
+        let refusal = STAND_IN_PROVIDERS[0]
+            .background_work
+            .as_ref()
             .map(|work| format!("denied: {}", work.refusal))
-            .expect("a provider declares background work");
+            .expect("the first stand-in declares background work");
         let mut verdicts = Vec::new();
         for level in LEVELS {
             verdicts.push(fixture.step_verdict(level, &command_step(line)).await);

@@ -261,9 +261,9 @@ mod tests {
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
     use sidekicks_provider::driver::CurrentProviderAccount;
-    use sidekicks_provider::driver::PROVIDERS;
     use sidekicks_provider::driver::contract::MockProviderDriver;
     use sidekicks_provider::driver::contract::error::DriverError;
+    use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
     use sidekicks_provider::driver::test_registry::{
         TestProviderAccounts, registry_of_first_provider,
     };
@@ -340,7 +340,11 @@ mod tests {
             project(
                 &database.reader(),
                 session_id,
-                &session_created(session_id, &agent_id, &binding(PROVIDERS[0].id, MODEL)),
+                &session_created(
+                    session_id,
+                    &agent_id,
+                    &binding(STAND_IN_PROVIDERS[0].id, MODEL),
+                ),
             );
             let agent_id = AgentId::new(&agent_id).expect("a minted UUID is an agent id");
             let driver = driver_of(SeededAgent {
@@ -461,7 +465,7 @@ mod tests {
         assert_eq!(fixture.pending_id(), Some(second.clone()));
 
         let refused = fixture
-            .accept(json!({ "providerName": PROVIDERS[1].id }))
+            .accept(json!({ "providerName": STAND_IN_PROVIDERS[1].id }))
             .await;
         assert!(
             matches!(
@@ -538,8 +542,8 @@ mod tests {
                             seeded.session_id,
                             seeded.agent_id.text().as_str(),
                             &mint_uuid_v7().to_string(),
-                            &binding(PROVIDERS[0].id, MODEL),
-                            &binding(PROVIDERS[0].id, "model-b"),
+                            &binding(STAND_IN_PROVIDERS[0].id, MODEL),
+                            &binding(STAND_IN_PROVIDERS[0].id, "model-b"),
                             "account-1",
                         ),
                     );

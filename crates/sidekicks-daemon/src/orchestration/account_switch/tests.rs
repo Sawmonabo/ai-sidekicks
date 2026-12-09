@@ -34,13 +34,13 @@ use sidekicks_provider::account::registry::{
 };
 use sidekicks_provider::account::resolver::ProviderAccounts;
 use sidekicks_provider::account::sign_in::AccountsInFlight;
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::account::{
     FirstRequestAfterMove, ProviderSwitchLegs, SessionAccountMove, SessionToMove,
     SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_descriptor_of};
 use sidekicks_provider::driver::test_registry::{first_provider, registry_of_first_provider};
 use sidekicks_provider::runtime_binding::store::{CreateRuntimeBindingInput, RuntimeBindingStore};
 use sidekicks_provider::runtime_binding::test_store::{
@@ -231,7 +231,13 @@ async fn a_dead_switch_target_is_refused_before_anything_moves(
         .register(ProviderAccountHealthState::Authenticated)
         .await;
     fixture
-        .session(PROVIDERS[0].id, &current, None, PermissionLevel::Ask, true)
+        .session(
+            STAND_IN_PROVIDERS[0].id,
+            &current,
+            None,
+            PermissionLevel::Ask,
+            true,
+        )
         .await;
     let target = match target {
         DeadTarget::Unregistered => {
@@ -291,17 +297,30 @@ async fn a_switch_moves_each_session_off_the_target_and_settles_each_lead_at_its
     let to = fixture
         .register(ProviderAccountHealthState::Authenticated)
         .await;
-    let follower = |level, has_run| fixture.session(PROVIDERS[0].id, &old, None, level, has_run);
+    let follower =
+        |level, has_run| fixture.session(STAND_IN_PROVIDERS[0].id, &old, None, level, has_run);
     let reviewed = follower(PermissionLevel::Reviewed, true).await;
     let refused = follower(PermissionLevel::Ask, true).await;
     let handed_back = follower(PermissionLevel::Ask, true).await;
     let hand_back_failed = follower(PermissionLevel::Ask, true).await;
     let never_ran = follower(PermissionLevel::Ask, false).await;
     let on_target = fixture
-        .session(PROVIDERS[0].id, &to, None, PermissionLevel::Reviewed, true)
+        .session(
+            STAND_IN_PROVIDERS[0].id,
+            &to,
+            None,
+            PermissionLevel::Reviewed,
+            true,
+        )
         .await;
     let elsewhere = fixture
-        .session(PROVIDERS[1].id, &old, None, PermissionLevel::Reviewed, true)
+        .session(
+            STAND_IN_PROVIDERS[1].id,
+            &old,
+            None,
+            PermissionLevel::Reviewed,
+            true,
+        )
         .await;
     lock(&fixture.legs.script).extend([
         (refused, ScriptedMove::Refused),
@@ -402,7 +421,7 @@ async fn a_pinned_session_gets_nothing_from_a_switch() {
         .await;
     let pinned = fixture
         .session(
-            PROVIDERS[0].id,
+            STAND_IN_PROVIDERS[0].id,
             &old,
             Some(&old),
             PermissionLevel::Ask,
@@ -438,7 +457,13 @@ async fn a_switch_to_the_current_account_moves_a_session_left_on_another() {
         .register(ProviderAccountHealthState::Authenticated)
         .await;
     let left_behind = fixture
-        .session(PROVIDERS[0].id, &other, None, PermissionLevel::Ask, true)
+        .session(
+            STAND_IN_PROVIDERS[0].id,
+            &other,
+            None,
+            PermissionLevel::Ask,
+            true,
+        )
         .await;
 
     let made = fixture
@@ -474,11 +499,21 @@ async fn a_session_a_stop_left_on_the_old_account_moves_at_the_start() {
         .register(ProviderAccountHealthState::Authenticated)
         .await;
     let left_behind = fixture
-        .session(PROVIDERS[0].id, &old, None, PermissionLevel::Ask, true)
+        .session(
+            STAND_IN_PROVIDERS[0].id,
+            &old,
+            None,
+            PermissionLevel::Ask,
+            true,
+        )
         .await;
     let unreadable = json!({
         "agentId": "not-an-agent-id",
-        "binding": { "providerName": PROVIDERS[0].id, "modelId": "model-1", "effort": null },
+        "binding": {
+            "providerName": STAND_IN_PROVIDERS[0].id,
+            "modelId": "model-1",
+            "effort": null,
+        },
     });
     fixture
         .session_led_by(unreadable, &old, PermissionLevel::Ask, true)
@@ -525,7 +560,13 @@ async fn a_switch_holds_its_account_in_flight_until_every_move_has_landed() {
         .register(ProviderAccountHealthState::Authenticated)
         .await;
     let session = fixture
-        .session(PROVIDERS[0].id, &old, None, PermissionLevel::Ask, true)
+        .session(
+            STAND_IN_PROVIDERS[0].id,
+            &old,
+            None,
+            PermissionLevel::Ask,
+            true,
+        )
         .await;
     lock(&fixture.legs.script).insert(session, ScriptedMove::FirstRequestNeverComes);
     let (open_gate, gate) = oneshot::channel();
@@ -597,6 +638,7 @@ async fn fixture_switching_through(switch_legs: Option<Arc<dyn ProviderSwitchLeg
         Arc::clone(&reads),
         Arc::clone(&log.writer),
         data_folder.path().to_path_buf(),
+        stand_in_descriptor_of,
     ));
     let mut driver = MockProviderDriver::new();
     driver.expect_list_modes().returning(|_params| {
@@ -629,6 +671,7 @@ async fn fixture_switching_through(switch_legs: Option<Arc<dyn ProviderSwitchLeg
             Arc::clone(&reads),
             Arc::new(NoTokens),
             accounts.observed_auth_modes(),
+            stand_in_descriptor_of,
         )),
         switch_legs: HashMap::from([(
             first_provider(),

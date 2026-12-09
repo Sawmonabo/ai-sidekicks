@@ -508,11 +508,12 @@ mod tests {
     use super::WINDOW_START_JOB;
     use crate::account::observer::ladder::wire_instant;
     use crate::account::observer::test_fixture::{
-        Fixture, ScriptedLegs, TestClock, claude, codex, new_clock, usage_rows,
+        Fixture, ScriptedLegs, TestClock, new_clock, usage_rows,
     };
     use crate::account::registry::{AccountSettingsChange, RegisteredAccount};
     use crate::account::wake_helper::WakeHelperCall;
     use crate::driver::schema::schema_parts;
+    use crate::driver::test_registry::{first_provider, second_provider};
 
     const FIVE_HOURS: i64 = 300;
     const WEEK: i64 = 10_080;
@@ -583,16 +584,16 @@ mod tests {
     // (a turn on the running cases), by a weekly window skipped (none on the weekly cases), by a
     // turn sent again for one reset (two), and by a row never handed over.
     #[rstest]
-    #[case::a_passed_weekly_reset_on_claude_code(claude(), WEEK, Reset::Passed, 1)]
-    #[case::no_stored_reset_on_codex(codex(), FIVE_HOURS, Reset::Absent, 1)]
+    #[case::a_passed_weekly_reset_on_the_first_provider(first_provider(), WEEK, Reset::Passed, 1)]
+    #[case::no_stored_reset_on_the_second_provider(second_provider(), FIVE_HOURS, Reset::Absent, 1)]
     #[case::a_reset_within_five_hours_reads_as_started(
-        codex(),
+        second_provider(),
         FIVE_HOURS,
         Reset::Ahead(Duration::from_mins(299)),
         0
     )]
     #[case::a_running_weekly_window_is_not_closed(
-        claude(),
+        first_provider(),
         WEEK,
         Reset::Ahead(Duration::from_hours(80)),
         0
@@ -620,10 +621,10 @@ mod tests {
         look(&fixture, &account).await;
 
         assert_eq!(window_starts(&fixture, &provider), turns);
-        let other = if provider == claude() {
-            codex()
+        let other = if provider == first_provider() {
+            second_provider()
         } else {
-            claude()
+            first_provider()
         };
         assert_eq!(window_starts(&fixture, &other), 0);
         assert_eq!(
@@ -662,12 +663,12 @@ mod tests {
         )
         .await;
         look(&before, &account).await;
-        assert_eq!(window_starts(&before, &claude()), 1);
+        assert_eq!(window_starts(&before, &first_provider()), 1);
         drop(before);
 
         let after = open(&database, data_folder.path(), Arc::clone(&clock)).await;
         look(&after, &account).await;
-        assert_eq!(window_starts(&after, &claude()), 0);
+        assert_eq!(window_starts(&after, &first_provider()), 0);
 
         store_window(
             &after,
@@ -678,7 +679,7 @@ mod tests {
         .await;
         clock.advance(Duration::from_hours(6));
         look(&after, &account).await;
-        assert_eq!(window_starts(&after, &claude()), 1);
+        assert_eq!(window_starts(&after, &first_provider()), 1);
         assert_eq!(usage_rows(&database, &account).len(), 2);
     }
 
@@ -714,7 +715,7 @@ mod tests {
                 .expect("the switch changes");
 
             look(&fixture, &account).await;
-            assert_eq!(window_starts(&fixture, &claude()), 0);
+            assert_eq!(window_starts(&fixture, &first_provider()), 0);
             assert_eq!(
                 usage_rows(&database, &account),
                 [] as [(Option<String>, i64); 0]
@@ -772,6 +773,6 @@ mod tests {
                 WakeHelperCall::Cancel(stored_reset),
             ]
         );
-        assert_eq!(window_starts(&fixture, &claude()), 0);
+        assert_eq!(window_starts(&fixture, &first_provider()), 0);
     }
 }

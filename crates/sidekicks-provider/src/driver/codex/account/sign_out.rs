@@ -98,10 +98,11 @@ mod tests {
     use crate::driver::codex::rate_limits::CodexRateLimitFiling;
     use crate::driver::codex::service::registry::CodexServiceRegistry;
     use crate::driver::codex::service::supervisor::test_service::start_scripted_codex_service;
+    use crate::driver::codex::session::test_fixture::codex_test_driver_services;
     use crate::driver::contract::account::{HelperModeAccountLegs, ProviderAccountLegs};
     use crate::driver::helper_mode_services_over;
     use crate::driver::schema::schema_parts;
-    use crate::driver::test_registry::{NothingServed, test_driver_services};
+    use crate::driver::test_registry::NothingServed;
     use crate::runtime_binding::test_store::test_provider_account_id;
 
     // Killed by a sign-out sent on a service other than the named home's, the person's own folder
@@ -111,7 +112,12 @@ mod tests {
         let mut scripted = start_scripted_codex_service();
         let accounts = tempfile::tempdir().expect("a scratch folder is made");
         let database = TestDatabase::new(schema_parts());
-        let (registry, _writer) = open_test_registry(&database, accounts.path()).await;
+        let (registry, _writer) = open_test_registry(
+            &database,
+            accounts.path(),
+            crate::driver::codex::descriptor::find_codex_descriptor,
+        )
+        .await;
         let accounts = Arc::new(PortRegistration::new("provider account registry"));
         assert!(accounts.register(Arc::new(registry)).is_ok());
         let legs = CodexAccountLegs::new(
@@ -181,7 +187,7 @@ mod tests {
         )
         .await
         .expect("the stand-in is written");
-        let mut services = test_driver_services();
+        let mut services = codex_test_driver_services();
         services.data_folder = root.path().join("data");
         services.home_folder = root.path().join("home");
         services.base_environment = Arc::from([(

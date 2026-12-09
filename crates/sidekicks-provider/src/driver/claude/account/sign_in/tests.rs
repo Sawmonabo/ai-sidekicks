@@ -12,9 +12,9 @@ use sidekicks_std::file::atomic_write::write_file_atomically;
 
 use crate::account::credential_home::CredentialHome;
 use crate::driver::claude::account::{ClaudeAccountLegs, test_account_legs};
+use crate::driver::claude::session::scripted::claude_test_driver_services;
 use crate::driver::contract::account::{ProviderSignInEnd, ProviderSignInLegs};
 use crate::driver::diagnostics::RecordedEvents;
-use crate::driver::test_registry::test_driver_services;
 use crate::runtime_binding::test_store::test_provider_account_id;
 
 mod failed_stop;
@@ -61,7 +61,7 @@ async fn legs_running(root: &Path, script: String) -> ClaudeAccountLegs {
     write_file_atomically(&programs.join("claude"), script, 0o755)
         .await
         .expect("the stand-in is written");
-    let mut services = test_driver_services();
+    let mut services = claude_test_driver_services();
     services.data_folder = root.join("data");
     services.home_folder = root.join("own-home");
     let base_environment = [

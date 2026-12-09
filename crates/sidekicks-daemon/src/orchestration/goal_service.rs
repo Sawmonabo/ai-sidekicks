@@ -243,12 +243,12 @@ mod tests {
     };
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::text::FreeFormText;
-    use sidekicks_provider::driver::PROVIDERS;
     use sidekicks_provider::driver::capabilities::{
         DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
     };
     use sidekicks_provider::driver::contract::MockProviderDriver;
     use sidekicks_provider::driver::session_control::{DriverGoalResult, SetSessionGoalParams};
+    use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
     use sidekicks_provider::driver::test_registry::{
         bind_run_to_first_provider, first_provider, new_agent_id, new_run_id,
         registry_of_first_provider,
@@ -332,10 +332,10 @@ mod tests {
             let database = TestDatabase::new(schema_parts());
             // The daemon's own open creates the file and its schema, which every later read needs.
             let reader = database.opener()().expect("the test creates its database");
-            let agent_binding = binding(PROVIDERS[0].id, MODEL);
+            let agent_binding = binding(STAND_IN_PROVIDERS[0].id, MODEL);
             let session_id = test_session_id();
             insert_session_row(&reader, session_id.text().as_str(), None, None);
-            let lead = insert_lead(&database, session_id, PROVIDERS[0].id);
+            let lead = insert_lead(&database, session_id, STAND_IN_PROVIDERS[0].id);
             project(
                 &reader,
                 session_id,

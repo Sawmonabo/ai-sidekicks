@@ -73,7 +73,12 @@ impl Fixture {
     async fn new() -> Self {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder is made");
-        let (registry, writer) = open_test_registry(&database, data_folder.path()).await;
+        let (registry, writer) = open_test_registry(
+            &database,
+            data_folder.path(),
+            crate::driver::codex::descriptor::find_codex_descriptor,
+        )
+        .await;
         let minted = registry
             .mint(DESCRIPTOR.provider_id())
             .expect("the account is minted");

@@ -18,6 +18,7 @@ use crate::account::home_lock::AccountHomeLock;
 use crate::account::registry::{
     AccountAdmission, ProviderAccountRegistry, RegisteredAccount, open_test_registry,
 };
+use crate::driver::ProviderDescriptorLookup;
 use crate::driver::contract::account::ProviderMemoryImportLegs;
 use crate::driver::schema::schema_parts;
 
@@ -32,12 +33,13 @@ pub(crate) struct Fixture {
 }
 
 impl Fixture {
-    /// The two folders and the registry.
-    pub(crate) async fn new() -> Self {
+    /// The two folders and the registry, whose homes are furnished as `find_descriptor` names.
+    pub(crate) async fn new(find_descriptor: ProviderDescriptorLookup) -> Self {
         let own_home = tempfile::tempdir().expect("the person's own home is made");
         let data_folder = tempfile::tempdir().expect("the data folder is made");
         let database = TestDatabase::new(schema_parts());
-        let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
+        let (registry, _writer) =
+            open_test_registry(&database, data_folder.path(), find_descriptor).await;
         Self {
             own_home,
             data_folder,

@@ -88,6 +88,8 @@ pub mod schema;
 pub mod session_control;
 pub mod session_inspector;
 pub mod session_messages;
+#[cfg(any(test, feature = "test-support"))]
+pub mod stand_in_providers;
 pub(crate) mod streamed_text;
 mod table_checks;
 pub mod task_list;
@@ -586,6 +588,10 @@ pub struct ProviderRegistration {
     pub recorded_services: Option<RecordedServices>,
 }
 
+/// Finds the descriptor of the provider whose id it is given, `None` for an id it does not hold:
+/// what a reader of a provider's fixed facts that holds no registry is handed by its caller.
+pub type ProviderDescriptorLookup = fn(&str) -> Option<&'static ProviderDescriptor>;
+
 /// The bundle a helper mode builds, over the handles a driver's `services` hold, for code that
 /// serves both; it clones handles and does no I/O.
 pub(crate) fn helper_mode_services_over(services: &DriverServices) -> HelperModeServices {
@@ -599,15 +605,19 @@ pub(crate) fn helper_mode_services_over(services: &DriverServices) -> HelperMode
     }
 }
 
-/// The shell prefix contract of the provider whose id is `provider_id`; `None` for an unknown id or
-/// a provider that prefixes no command.
-pub(crate) fn shell_prefix_command_of(provider_id: &str) -> Option<&'static ShellPrefixCommand> {
-    descriptor_of(provider_id).and_then(|descriptor| descriptor.shell_prefix_command.as_ref())
+/// The descriptor in the table of the provider whose id is `provider_id`; `None` for an id no
+/// provider has. The daemon hands it to each reader that holds no registry, as its
+/// [`ProviderDescriptorLookup`].
+pub fn descriptor_of(provider_id: &str) -> Option<&'static ProviderDescriptor> {
+    descriptor_in(PROVIDERS, provider_id)
 }
 
-/// The descriptor of the provider whose id is `provider_id`; `None` for an id no provider has.
-pub fn descriptor_of(provider_id: &str) -> Option<&'static ProviderDescriptor> {
-    PROVIDERS
+/// The descriptor among `providers` whose id is `provider_id`; `None` where none has it.
+pub(crate) fn descriptor_in(
+    providers: &[&'static ProviderDescriptor],
+    provider_id: &str,
+) -> Option<&'static ProviderDescriptor> {
+    providers
         .iter()
         .copied()
         .find(|descriptor| descriptor.id == provider_id)

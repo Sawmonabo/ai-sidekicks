@@ -1,10 +1,13 @@
-//! The driver registry other areas' tests build on: the shared services every driver's build takes,
-//! the table's first providers answered by stand-in drivers, a run bound to the first one, every
-//! provider answered by a mock driver, the session inbox addresser the table's own drivers answer,
-//! an accounts reader answering the current account and every account's folders it holds, the table
-//! with Codex's driver over a scripted service, and the stand-in Codex service a test program runs
-//! as itself; the run, session and message ids the drivers' tests mint, and the run queue's intake
-//! as a driver tells it.
+//! The driver registry other areas' tests build on. Over the stand-in providers: the shared
+//! services every driver's build takes, the first stand-ins answered by the drivers a test hands
+//! over, a run bound to the first one, and every stand-in answered by a mock driver. Beside them,
+//! an accounts reader answering the current account and every account's folders it holds; the run,
+//! session and message ids the drivers' tests mint; and the run queue's intake as a driver tells
+//! it.
+//!
+//! Over the real table of providers: the session inbox addresser the table's own drivers answer,
+//! for the daemon's session read tests, and the table with Codex's driver over a scripted service.
+//! Beside the imports, the Codex service a test program runs as itself, re-exported.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -65,6 +68,7 @@ use crate::driver::ports::{
 };
 use crate::driver::registry::ProviderRegistry;
 use crate::driver::session_control::SessionToolServer;
+use crate::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_registration};
 use crate::driver::{
     AccountFoldersError, CurrentProviderAccount, DriverServices, PROVIDER_REGISTRATIONS, PROVIDERS,
     ProviderAccountFolders, ProviderAccountReader, ProviderRegistration, codex,
@@ -94,7 +98,7 @@ const TEST_POOL_STATEMENT_CAPACITY: usize = 16;
 const TEST_SHELL_LINE_LIMIT: usize = 1 << 20;
 
 thread_local! {
-    // The drivers the next registry this thread builds registers, in the table's order.
+    // The drivers the next registry this thread builds registers, in the stand-ins' order.
     static NEXT_DRIVERS: RefCell<VecDeque<Arc<dyn ProviderDriver>>> =
         const { RefCell::new(VecDeque::new()) };
 }
@@ -281,10 +285,11 @@ pub fn registered_test_accounts(
 
 /// The shared services every driver's build takes, with every port unregistered, the spawn
 /// contexts among them, no attachment or binding rebind served, no child recorded, the read pool
-/// on a database no test opens, every folder under a relative one that no test makes, and a set of
-/// held provider services of its own, which a test reads through its field, and a scheduler on a
-/// test wall clock set to the present and never moved, so no job a driver sets for an instant
-/// falls due. Called on a tokio runtime, which the spawner thread and the scheduler start on.
+/// on a database no test opens, every folder under a relative one that no test makes, the reserved
+/// names and background work of the stand-in providers, and a set of held provider services of its
+/// own, which a test reads through its field, and a scheduler on a test wall clock set to the
+/// present and never moved, so no job a driver sets for an instant falls due. Called on a tokio
+/// runtime, which the spawner thread and the scheduler start on.
 pub fn test_driver_services() -> DriverServices {
     let spawner = Spawner::new(Handle::current()).expect("the spawner thread starts");
     let folder = PathBuf::from("driver-services");
@@ -314,7 +319,7 @@ pub fn test_driver_services() -> DriverServices {
             folder.join("session-token"),
         )),
         base_environment,
-        reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(PROVIDERS)),
+        reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(STAND_IN_PROVIDERS)),
         command_search: Arc::new(ProviderCommandSearch::new(spawner.clone())),
         pending_compactions: PendingCompactionRegistry::default(),
         processes: Arc::new(ProviderProcessRegistry::default()),
@@ -322,7 +327,7 @@ pub fn test_driver_services() -> DriverServices {
         provider_services: Arc::new(ProviderServiceProcesses::default()),
         runtime_bindings: Arc::new(NothingServed),
         shell_lines: Arc::new(ShellLineReadingBound::new(TEST_SHELL_LINE_LIMIT)),
-        background_work: Arc::new(BackgroundWorkForms::of_providers(PROVIDERS)),
+        background_work: Arc::new(BackgroundWorkForms::of_providers(STAND_IN_PROVIDERS)),
         scheduler: Arc::new(Scheduler::start(clock, None, watch::channel(0).1)),
         dispatches_hook_mode: false,
         caller_processes: Arc::new(
@@ -341,51 +346,51 @@ fn take_next_driver(_services: &DriverServices) -> Arc<dyn ProviderDriver> {
         .expect("the registry is built right after its drivers are queued")
 }
 
-/// The table's first provider, the one [`registry_of_first_provider`] registers; unlike the
-/// registry's own test provider, the table holds it.
+/// The first stand-in provider, the one [`registry_of_first_provider`] registers; unlike the
+/// registry's own test provider, the stand-ins' table holds it.
 pub fn first_provider() -> ProviderId {
-    PROVIDERS[0].provider_id()
+    STAND_IN_PROVIDERS[0].provider_id()
 }
 
-/// A registry holding only the table's first provider, answered by `driver`. Called on a tokio
+/// The second stand-in provider, the one [`registry_of_first_providers`] registers after the first
+/// when it is handed two drivers.
+pub fn second_provider() -> ProviderId {
+    STAND_IN_PROVIDERS[1].provider_id()
+}
+
+/// A registry holding only the first stand-in provider, answered by `driver`. Called on a tokio
 /// runtime, which the spawner thread is started on.
 pub fn registry_of_first_provider(driver: Arc<dyn ProviderDriver>) -> ProviderRegistry {
     registry_of_first_providers(vec![driver])
 }
 
-/// A registry holding the table's first providers in its order, one for each of `drivers`, each
+/// A registry holding the first stand-in providers in their order, one for each of `drivers`, each
 /// answered by its driver. Called on a tokio runtime, which the spawner thread is started on.
 pub fn registry_of_first_providers(drivers: Vec<Arc<dyn ProviderDriver>>) -> ProviderRegistry {
     let services = test_driver_services();
     ProviderRegistry::register_from(&registrations_of_first_providers(drivers), &services)
 }
 
-/// The table's first providers in its order, one for each of `drivers`, each built as its driver;
-/// the registry is built from it next, on the same thread.
+/// The first stand-in providers in their order, one for each of `drivers`, each built as its
+/// driver; the registry is built from it next, on the same thread.
 pub fn registrations_of_first_providers(
     drivers: Vec<Arc<dyn ProviderDriver>>,
 ) -> Vec<ProviderRegistration> {
-    let table = PROVIDER_REGISTRATIONS[..drivers.len()]
+    let table = STAND_IN_PROVIDERS[..drivers.len()]
         .iter()
-        .map(|registration| ProviderRegistration {
-            build: take_next_driver,
-            recorded_services: None,
-            ..*registration
-        })
+        .map(|&descriptor| stand_in_registration(descriptor, take_next_driver))
         .collect();
     NEXT_DRIVERS.with_borrow_mut(|next| *next = drivers.into());
     table
 }
 
-/// Every provider of the table in its order, each built as a mock driver with no expectations, so
-/// any call to one fails the test.
+/// Every stand-in provider in its order, each built as a mock driver with no expectations, so any
+/// call to one fails the test.
 pub fn registrations_of_mock_drivers() -> Vec<ProviderRegistration> {
-    PROVIDER_REGISTRATIONS
+    STAND_IN_PROVIDERS
         .iter()
-        .map(|registration| ProviderRegistration {
-            build: |_| Arc::new(MockProviderDriver::new()),
-            recorded_services: None,
-            ..*registration
+        .map(|&descriptor| {
+            stand_in_registration(descriptor, |_| Arc::new(MockProviderDriver::new()))
         })
         .collect()
 }
@@ -412,8 +417,8 @@ pub fn registrations_over_scripted_codex(
         .leak()
 }
 
-/// Binds `run_id` in `database` to the table's first provider, as a live runtime binding does, so a
-/// test may bind several runs, and answers the binding's id.
+/// Binds `run_id` in `database` to the first stand-in provider, as a live runtime binding does,
+/// so a test may bind several runs, and answers the binding's id.
 pub fn bind_run_to_first_provider(database: &TestDatabase, run_id: RunId) -> RuntimeBindingId {
     let binding_id = mint_uuid_v7().to_string();
     let spawn_config = compose_spawn_config_text(
@@ -429,7 +434,7 @@ pub fn bind_run_to_first_provider(database: &TestDatabase, run_id: RunId) -> Run
             params![
                 binding_id.as_str(),
                 run_id.text().as_str(),
-                PROVIDERS[0].id,
+                STAND_IN_PROVIDERS[0].id,
                 spawn_config
             ],
         )
@@ -438,11 +443,16 @@ pub fn bind_run_to_first_provider(database: &TestDatabase, run_id: RunId) -> Run
 }
 
 /// The session inbox addresser of the first provider in the table whose sessions answer an inbox,
-/// its driver built on [`test_driver_services`], which registers no session place, so each POSIX
-/// inbox sits in that provider's default folder. Called on a tokio runtime, which the spawner
-/// thread starts on.
+/// its driver built on [`test_driver_services`] with the table's reserved names and background
+/// work, which registers no session place, so each POSIX inbox sits in that provider's default
+/// folder. Called on a tokio runtime, which the spawner thread starts on.
 pub fn session_inbox_addresser() -> Arc<dyn SessionInboxAddresser> {
-    ProviderRegistry::register_from(PROVIDER_REGISTRATIONS, &test_driver_services())
+    let services = DriverServices {
+        reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(PROVIDERS)),
+        background_work: Arc::new(BackgroundWorkForms::of_providers(PROVIDERS)),
+        ..test_driver_services()
+    };
+    ProviderRegistry::register_from(PROVIDER_REGISTRATIONS, &services)
         .drivers()
         .find_map(|(_, driver)| driver.session_inbox_addresser())
         .expect("a provider in the table answers a session inbox")

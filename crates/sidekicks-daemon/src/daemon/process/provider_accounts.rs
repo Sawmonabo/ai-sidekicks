@@ -42,13 +42,13 @@ use sidekicks_provider::account::sign_in::{
 };
 use sidekicks_provider::account::token_custody::ProviderTokenCustody;
 use sidekicks_provider::account::wake_helper::{MachineWakeHelper, SystemWakeHelper};
-use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::contract::account::{
     ProviderAccountLegs, ProviderMemoryImportLegs, ProviderObserveLegs, ProviderSignInLegs,
     ProviderSwitchLegs, ProviderTokenLimitsLegs, ProviderTokenStatusLegs, ProviderWindowTurnLegs,
 };
 use sidekicks_provider::driver::ports::RequestHeldListener;
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::{ProviderAccountReader, descriptor_of};
 use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_recovery::account_homes::LeftoverMintedHomes;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
@@ -211,11 +211,13 @@ pub(crate) async fn build_provider_account_plane(
         Arc::clone(&reads),
         Arc::clone(&writer),
         data_folder.to_path_buf(),
+        descriptor_of,
     ));
     let reader: Arc<dyn ProviderAccountReader> = Arc::new(ProviderAccounts::new(
         Arc::clone(&reads),
         Arc::clone(&provider_tokens),
         registry.observed_auth_modes(),
+        descriptor_of,
     ));
     let ProviderAccountLegSet {
         account: account_legs,

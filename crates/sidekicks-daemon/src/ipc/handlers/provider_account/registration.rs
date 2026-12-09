@@ -153,7 +153,8 @@ async fn register_account(
         }
         ProviderAccountRegisterRequest::Token(registration) => {
             let minted = mint(sources, &registration.provider)?;
-            let folders = credential_home_folders(minted.provider(), minted.home());
+            let descriptor = sources.accounts.provider_descriptor(minted.provider());
+            let folders = credential_home_folders(descriptor, minted.home());
             let token = registration.non_interactive_token.into_secret();
             let admitted = sources
                 .token_custody
@@ -422,13 +423,14 @@ mod tests {
 
     use rstest::rstest;
     use sidekicks_contracts::keychain::KeychainRefusalCause;
-    use sidekicks_contracts::provider::id::ProviderId;
     use sidekicks_provider::account::credential_home::test_legs::RecordedSignOuts;
     use sidekicks_provider::account::errors::ProviderAccountRegistryError;
     use sidekicks_provider::account::registry::open_test_registry;
     use sidekicks_provider::account::token_custody::TokenCustodyError;
     use sidekicks_provider::driver::contract::account::ProviderAccountLegs;
     use sidekicks_provider::driver::contract::error::DriverError;
+    use sidekicks_provider::driver::stand_in_providers::stand_in_descriptor_of;
+    use sidekicks_provider::driver::test_registry::first_provider;
     use sidekicks_store::credential_store::KeychainRefusal;
     use sidekicks_store::database::writer::test_file::TestDatabase;
 
@@ -460,14 +462,15 @@ mod tests {
     ) {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
-        let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
-        let claude = ProviderId::new("claude".to_owned()).expect("the Claude Code provider id");
+        let (registry, _writer) =
+            open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+        let provider = first_provider();
         let recorded = Arc::new(RecordedSignOuts::default());
         let legs = HashMap::from([(
-            claude.clone(),
+            provider.clone(),
             Arc::clone(&recorded) as Arc<dyn ProviderAccountLegs>,
         )]);
-        let minted = registry.mint(claude).expect("a new account is minted");
+        let minted = registry.mint(provider).expect("a new account is minted");
         let home = minted.home().path().to_path_buf();
         let admitted: Result<(), TokenCustodyError> = Err(refusal);
 

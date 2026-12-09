@@ -8,6 +8,7 @@ use sidekicks_std::port_registration::PortRegistration;
 use crate::account::memory_import::test_fixture::{Fixture, imported_count, snapshot, write};
 use crate::account::registry::open_test_registry;
 use crate::driver::codex::account::CodexAccountLegs;
+use crate::driver::codex::descriptor::find_codex_descriptor;
 use crate::driver::codex::rate_limits::CodexRateLimitFiling;
 use crate::driver::codex::service::registry::{CodexServiceRegistry, OneHome, switching_home};
 use crate::driver::codex::service::supervisor::test_service::{
@@ -21,7 +22,7 @@ use crate::driver::test_registry::NothingServed;
 // a config read sent with a folder.
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_memories_land_in_the_account_and_switching_homes_and_count_once() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::new(find_codex_descriptor).await;
     let (legs, switching_home, mut scripted) = codex_legs(&fixture).await;
     let own = scripted.service.home().codex_home.clone();
     write(&own.join("memories/one.md"), b"one");
@@ -66,8 +67,12 @@ async fn codex_legs(
         Arc::new(OneHome(scripted.service.home().clone())),
     );
     let accounts = Arc::new(PortRegistration::new("provider account registry"));
-    let (account_registry, _writer) =
-        open_test_registry(&fixture.database, fixture.data_folder.path()).await;
+    let (account_registry, _writer) = open_test_registry(
+        &fixture.database,
+        fixture.data_folder.path(),
+        find_codex_descriptor,
+    )
+    .await;
     assert!(accounts.register(Arc::new(account_registry)).is_ok());
     let legs: Arc<dyn ProviderMemoryImportLegs> = CodexAccountLegs::new(
         registry,

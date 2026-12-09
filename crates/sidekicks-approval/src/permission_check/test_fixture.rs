@@ -11,9 +11,9 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_policy::authorizer::Authorizer;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::background_work::BackgroundWorkForms;
-use sidekicks_provider::driver::PROVIDERS;
 #[cfg(test)]
 use sidekicks_provider::driver::session_control::RevokeRuleParams;
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -88,7 +88,7 @@ pub fn test_permission_check(
         approvals: Arc::clone(approvals),
         rules: Arc::clone(&rules),
         shell_lines: Arc::clone(&shell_lines),
-        background_work: Arc::new(BackgroundWorkForms::of_providers(PROVIDERS)),
+        background_work: Arc::new(BackgroundWorkForms::of_providers(STAND_IN_PROVIDERS)),
         postures: Arc::clone(&postures),
         machine: Arc::new(MachineRegistry::new(
             Arc::new(DatabaseReadPool::new(

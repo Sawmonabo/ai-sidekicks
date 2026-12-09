@@ -32,7 +32,7 @@ use crate::command::channel::party::{
     ChannelParty, PartyRecords, PartyRequests, PartyStart, RequestError, own_arguments,
 };
 use crate::command::channel::{DaemonRequest, PARTY_SECRET_VARIABLE, PartyRecord};
-use crate::driver::shell_prefix_command_of;
+use crate::driver::ProviderDescriptorLookup;
 
 mod terminal;
 
@@ -111,25 +111,28 @@ pub fn command_wrapper_program_path(program_link_folder: &Path) -> PathBuf {
     program_link_folder.join(format!("{COMMAND_WRAPPER_PROGRAM_NAME}{EXE_SUFFIX}"))
 }
 
-/// Runs the wrapper with this process's own arguments, answering the exit code its command ended
-/// with.
-pub fn run_command_wrapper() -> ExitCode {
+/// Runs the wrapper with this process's own arguments, reading a line's provider through
+/// `find_descriptor`, answering the exit code its command ended with.
+pub fn run_command_wrapper(find_descriptor: ProviderDescriptorLookup) -> ExitCode {
     let process_arguments: Vec<OsString> = std::env::args_os().collect();
     run_command_wrapper_with(
         &process_arguments,
         own_arguments(&process_arguments),
         std::env::current_exe,
+        find_descriptor,
     )
 }
 
 /// Runs the wrapper over `own_arguments`, the arguments its form is read from, restarting through
 /// `process_arguments`, all of this process's own, and through the program `inner_program` reads
-/// for the inner form in a command's terminal; answers the exit code the command ended with, `64`
-/// for arguments of no form and `126` for a command that could not start.
+/// for the inner form in a command's terminal, a line's provider and its shell prefix contract
+/// found through `find_descriptor`; answers the exit code the command ended with, `64` for
+/// arguments of no form and `126` for a command that could not start.
 pub(crate) fn run_command_wrapper_with(
     process_arguments: &[OsString],
     own_arguments: &[OsString],
     inner_program: fn() -> io::Result<PathBuf>,
+    find_descriptor: ProviderDescriptorLookup,
 ) -> ExitCode {
     let Some(form) = read_form(own_arguments) else {
         write_error_line(
@@ -149,7 +152,8 @@ pub(crate) fn run_command_wrapper_with(
         WrapperForm::Line(line) => {
             let agent_command = std::env::var(COMMAND_PROVIDER_VARIABLE)
                 .ok()
-                .and_then(|provider| shell_prefix_command_of(&provider))
+                .and_then(|provider| find_descriptor(&provider))
+                .and_then(|descriptor| descriptor.shell_prefix_command.as_ref())
                 .zip(line.to_str())
                 .and_then(|(prefix, line)| {
                     (prefix.read_agent_command)(line)

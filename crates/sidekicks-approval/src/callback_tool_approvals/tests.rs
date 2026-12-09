@@ -24,13 +24,13 @@ use sidekicks_provider::callback_tools::host::{
     CallbackToolApprovalBasis, CallbackToolApprovalOutcome, CallbackToolApprovalSeam,
     CallbackToolPortError,
 };
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
 use sidekicks_provider::driver::capabilities::{
     DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
 };
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::registry_of_first_providers;
 use sidekicks_provider::port::permission_ask::ProviderAskAction;
 use sidekicks_provider::run::posture::CURATED_CREDENTIAL_POLICY_REF;
@@ -78,7 +78,7 @@ impl SeamFixture {
 
     fn over(asks: AsksFixture) -> Self {
         let providers = Arc::new(registry_of_first_providers(
-            PROVIDERS
+            STAND_IN_PROVIDERS
                 .iter()
                 .map(|_descriptor| Arc::new(MockProviderDriver::new()) as _)
                 .collect(),
@@ -99,10 +99,10 @@ impl SeamFixture {
             gates,
         ));
         let provider_where = |asks_itself: bool| {
-            let descriptor = PROVIDERS
+            let descriptor = STAND_IN_PROVIDERS
                 .iter()
                 .find(|descriptor| descriptor.callback_tools_asked == asks_itself)
-                .expect("the table holds a provider of each kind");
+                .expect("the stand-ins hold a provider of each kind");
             descriptor.provider_id()
         };
         Self {

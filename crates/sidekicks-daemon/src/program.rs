@@ -23,6 +23,7 @@ use sidekicks_platforms::ISOLATED_HOME_OPTION;
 use sidekicks_platforms::{DaemonInstance, ISOLATED_SERVICE_MODE, run_command_console_helper};
 use sidekicks_provider::command::askpass::{COMMAND_ASKPASS_PROGRAM_NAME, run_command_askpass};
 use sidekicks_provider::command::wrapper::{COMMAND_WRAPPER_PROGRAM_NAME, run_command_wrapper};
+use sidekicks_provider::driver::descriptor_of;
 use sidekicks_recovery::database_file::copy::{DATABASE_COPY_MODE, run_database_copy};
 use sidekicks_recovery::database_file::restore::run_database_restore;
 use sidekicks_recovery::database_file::sqlite_shell::DATABASE_SHELL_MODE;
@@ -65,7 +66,7 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
         return exit;
     }
     if program_stem.is_some_and(|stem| stem == COMMAND_WRAPPER_PROGRAM_NAME) {
-        return run_command_wrapper();
+        return run_command_wrapper(descriptor_of);
     }
     if let [mode, home] = arguments.as_slice()
         && mode == ISOLATED_SERVICE_MODE

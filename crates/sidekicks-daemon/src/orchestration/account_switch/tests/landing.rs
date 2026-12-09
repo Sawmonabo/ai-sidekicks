@@ -5,8 +5,8 @@ use sidekicks_contracts::provider::account::record::ProviderAccountHealthState;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::contract::account::{FirstRequestAfterMove, SessionAccountMove};
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 
@@ -29,7 +29,7 @@ async fn a_move_no_switch_waits_on_lands_as_a_switch_lead_does() {
         .await;
     let reviewed = fixture
         .session(
-            PROVIDERS[0].id,
+            STAND_IN_PROVIDERS[0].id,
             &left,
             None,
             PermissionLevel::Reviewed,
@@ -37,7 +37,13 @@ async fn a_move_no_switch_waits_on_lands_as_a_switch_lead_does() {
         )
         .await;
     let by_machine = fixture
-        .session(PROVIDERS[0].id, &left, None, PermissionLevel::Ask, true)
+        .session(
+            STAND_IN_PROVIDERS[0].id,
+            &left,
+            None,
+            PermissionLevel::Ask,
+            true,
+        )
         .await;
     let no_lead = SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
     insert_session_row(

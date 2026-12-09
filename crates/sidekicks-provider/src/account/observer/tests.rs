@@ -20,7 +20,7 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, Semaphore};
 
-use super::test_fixture::{Fixture, ScriptedLegs, claude, figures, new_clock, read_reading};
+use super::test_fixture::{Fixture, ScriptedLegs, figures, new_clock, read_reading};
 use super::window_store::read_usage_windows;
 use super::{AccountReadAnswer, AccountTurnObserver as _, ProviderAccountObserver, ReadAsker};
 use crate::account::registry::{HealthObservation, HealthObserver};
@@ -33,6 +33,7 @@ use crate::driver::contract::account::{
     ProviderSignInLegs,
 };
 use crate::driver::schema::schema_parts;
+use crate::driver::test_registry::first_provider;
 
 fn generation(value: u64) -> CredentialGeneration {
     CredentialGeneration::new(value).expect("a test generation")
@@ -222,7 +223,7 @@ async fn a_probe_during_a_sign_in_writes_nothing_and_the_sign_in_saves() {
     let broker = ProviderSignInBroker::new(
         Arc::clone(&fixture.registry),
         HashMap::from([(
-            claude(),
+            first_provider(),
             Arc::new(ScriptedSignIns {
                 status: SignInStatus::Read {
                     is_account_named: true,

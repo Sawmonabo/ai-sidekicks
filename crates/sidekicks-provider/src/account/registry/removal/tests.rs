@@ -36,7 +36,8 @@ use crate::driver::ProviderAccountFolders;
 use crate::driver::contract::MockProviderDriver;
 use crate::driver::registry::ProviderRegistry;
 use crate::driver::schema::schema_parts;
-use crate::driver::test_registry::{new_session_id, registry_of_first_provider};
+use crate::driver::stand_in_providers::stand_in_descriptor_of;
+use crate::driver::test_registry::{first_provider, new_session_id, registry_of_first_provider};
 
 // The sessions a test says have a turn live on every account.
 struct LiveSessions(Vec<SessionId>);
@@ -66,12 +67,13 @@ impl Fixture {
     async fn new() -> Self {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
-        let (registry, writer) = open_test_registry(&database, data_folder.path()).await;
+        let (registry, writer) =
+            open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
         let registry = Arc::new(registry);
         let (keychain_folder, _, keychain) = test_keychain(KeychainService::ProviderTokens);
         let custody =
             ProviderTokenCustody::new(Arc::clone(&registry), Arc::clone(&keychain), HashMap::new());
-        let account = register(&registry, "claude").await;
+        let account = register(&registry, first_provider()).await;
         let fixture = Self {
             database,
             data_folder,

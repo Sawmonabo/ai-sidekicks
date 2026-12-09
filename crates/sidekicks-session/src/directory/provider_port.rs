@@ -36,8 +36,8 @@ use sidekicks_provider::driver::session_control::{
     CreateSessionParams, DriverResumeResult, SessionAccountPin, SessionToolServer, SubagentPolicy,
 };
 use sidekicks_provider::driver::{
-    AccountFoldersError, ProviderAccountFolders, ProviderAccountReader, SessionSpawnContext,
-    SessionSpawnContextResolver, descriptor_of,
+    AccountFoldersError, ProviderAccountFolders, ProviderAccountReader, ProviderDescriptorLookup,
+    SessionSpawnContext, SessionSpawnContextResolver,
 };
 use sidekicks_provider::left_conversations::LeftConversation;
 use sidekicks_provider::run::posture::compose_execution_posture;
@@ -243,6 +243,9 @@ pub struct SessionDirectoryProviderPortDeps {
     pub mcp_attribution: Arc<McpAttributionTable>,
     /// The set of tool servers each opening sends.
     pub mcp_tool_servers: Arc<McpSessionToolServers>,
+    /// Finds the descriptor of a lead's provider, which says whether its driver takes a set of
+    /// tool servers.
+    pub find_descriptor: ProviderDescriptorLookup,
 }
 
 /// The session directory's reads and records that the provider side calls: the spawn context of
@@ -298,7 +301,7 @@ impl SessionDirectoryProviderPort {
             .project_records
             .read_project_root_of_session(session_id)
             .await?;
-        let takes_tool_servers = descriptor_of(binding.provider_name.as_str())
+        let takes_tool_servers = (self.deps.find_descriptor)(binding.provider_name.as_str())
             .is_some_and(|descriptor| descriptor.takes_session_tool_servers);
         let tool_servers = match tool_servers {
             OpeningToolServers::Stored(stored) => stored,

@@ -30,7 +30,7 @@ use sidekicks_provider::driver::mcp_server::write::{
     McpServerWriteOutcome,
 };
 use sidekicks_provider::driver::test_registry::{first_provider, registry_of_first_providers};
-use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
+use sidekicks_provider::tool_server_name::{DAEMON_TOOL_SERVER_NAME, McpServerNameRefusal};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::credential_store::service::KeychainService;
 use sidekicks_store::credential_store::test_keychain::test_keychain;
@@ -70,7 +70,7 @@ pub(crate) enum ScriptedServer {
 /// What a scripted write awaits before it is applied.
 pub(crate) type WriteHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
-/// A mutation service over a fresh database and keychain, the table's first providers answered by
+/// A mutation service over a fresh database and keychain, the first stand-in providers answered by
 /// a test's drivers in order, with the real inventory, binding store and receipts under it, and a
 /// feed reading the board its tracker and the service send on.
 pub(super) struct Fixture {
@@ -324,10 +324,11 @@ async fn a_landed_write_whose_commit_failed_is_committed_by_the_start() {
 }
 
 /// A change the preflight refuses writes no receipt and reaches no driver call past the
-/// declarations read, whose driver answers that read alone with nothing declared; a connector's
-/// switch, which the daemon keeps per project, is refused before its commit. Killed by the receipt
-/// begun or the daemon-kept switch committed before the check, and by the observe, the compose or
-/// the write moved ahead of it.
+/// declarations read, whose driver answers that read alone with nothing declared: the upsert for
+/// the name the registered provider's rule keeps for the daemon, the removal and the switch for a
+/// binding it does not declare; a connector's switch, which the daemon keeps per project, is
+/// refused before its commit. Killed by the receipt begun or the daemon-kept switch committed
+/// before the check, and by the observe, the compose or the write moved ahead of it.
 #[tokio::test]
 async fn a_change_the_preflight_refuses_writes_no_receipt() {
     let provider = first_provider();
@@ -373,6 +374,16 @@ async fn a_change_the_preflight_refuses_writes_no_receipt() {
         .await;
 
     assert_eq!(code(&upserted), Some(RefusalCode::McpServerConfigInvalid));
+    assert_eq!(
+        upserted
+            .as_ref()
+            .err()
+            .map(|refusal| refusal.message.clone()),
+        Some(format!(
+            "the MCP server configuration is invalid: {}",
+            McpServerNameRefusal::KeptByDaemon
+        ))
+    );
     for answer in [code(&deleted), code(&switched), code(&connector_switched)] {
         assert_eq!(answer, Some(RefusalCode::McpServerNotFound));
     }

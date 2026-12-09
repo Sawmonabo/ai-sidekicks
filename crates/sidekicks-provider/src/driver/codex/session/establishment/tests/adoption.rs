@@ -11,6 +11,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 
+use crate::driver::codex::DESCRIPTOR;
 use crate::driver::codex::session::establishment::CodexEstablishedSession;
 use crate::driver::codex::session::test_fixture::TestCodexSession;
 use crate::driver::codex::transport::connection::scripted_service::ScriptedService;
@@ -159,6 +160,7 @@ pub(super) async fn adopt_continuing(
         spawn_config_on(test_provider_account_id()),
         spawned_build("0.163.0", "/opt/codex/bin"),
     );
+    input.provider_name = DESCRIPTOR.provider_id();
     input.resume_handle = Some(ADOPTED_THREAD.to_owned());
     let binding = session
         .bindings

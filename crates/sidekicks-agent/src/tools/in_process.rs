@@ -417,9 +417,8 @@ mod tests {
     use futures::future::BoxFuture;
     use serde_json::value::RawValue;
     use serde_json::{Value, json};
-    use sidekicks_contracts::provider::id::ProviderId;
     use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_provider::driver::PROVIDERS;
+    use sidekicks_provider::driver::test_registry::first_provider;
     use sidekicks_provider::port::in_process_tool_servers::{
         InProcessToolServerError, InProcessToolServerOutbound, InProcessToolServers,
         SpawnInProcessToolServers,
@@ -428,7 +427,8 @@ mod tests {
     use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 
     use super::InProcessAgentToolServers;
-    use crate::tools::server::tests::{CLAUDE_SESSION, fixture};
+    use crate::tools::listener::tests::FIRST_SESSION;
+    use crate::tools::server::tests::fixture;
     use crate::tools::session::{list, wait};
 
     /// The provider's channel, which takes every message the server sends of its own.
@@ -490,12 +490,12 @@ mod tests {
         drop(fixture.spawns[0].1.take());
         let servers =
             InProcessAgentToolServers::new(Arc::clone(&fixture.entries), (fixture.server)());
-        let session_id = SessionId::new(CLAUDE_SESSION).expect("the text is a UUID");
+        let session_id = SessionId::new(FIRST_SESSION).expect("the text is a UUID");
         let spawn = servers
             .open(ToolServerSpawn {
                 session_id,
                 conversation: ToolServerConversation::of_session(session_id),
-                provider: ProviderId::new(PROVIDERS[0].id.to_owned()).expect("a table id"),
+                provider: first_provider(),
                 dispatcher: Arc::clone(fixture.spawns[0].0.dispatcher()),
                 hook_tools: None,
             })
@@ -537,21 +537,21 @@ mod tests {
         assert!(is_dropped.is_ok(), "the canceled call's work is dropped");
     }
 
-    // A Claude Code connection lists and calls the daemon's tools in process, a second handshake
-    // on it is served, and once a later spawn of the conversation replaced its entry the earlier
-    // spawn's connection is refused while the new one is served. Killed by the in-process path
-    // skipping the entry's secret, which serves the replaced spawn's connection.
+    // A connection lists and calls the daemon's tools in process, a second handshake on it is
+    // served, and once a later spawn of the conversation replaced its entry the earlier spawn's
+    // connection is refused while the new one is served. Killed by the in-process path skipping the
+    // entry's secret, which serves the replaced spawn's connection.
     #[tokio::test]
     async fn a_connection_lists_and_calls_in_process_and_a_replaced_spawns_is_refused() {
         let mut fixture = fixture();
         drop(fixture.spawns[0].1.take());
         let servers =
             InProcessAgentToolServers::new(Arc::clone(&fixture.entries), (fixture.server)());
-        let session_id = SessionId::new(CLAUDE_SESSION).expect("the text is a UUID");
+        let session_id = SessionId::new(FIRST_SESSION).expect("the text is a UUID");
         let spawn = || ToolServerSpawn {
             session_id,
             conversation: ToolServerConversation::of_session(session_id),
-            provider: ProviderId::new(PROVIDERS[0].id.to_owned()).expect("a table id"),
+            provider: first_provider(),
             dispatcher: Arc::clone(fixture.spawns[0].0.dispatcher()),
             hook_tools: None,
         };

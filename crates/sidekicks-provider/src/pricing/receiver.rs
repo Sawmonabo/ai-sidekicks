@@ -456,6 +456,7 @@ mod tests {
         EXPORT_BODY_LIMIT, RpcStatus, TelemetryExport, TelemetryExportReader, TelemetryReceiver,
         TelemetrySignal, receive,
     };
+    use crate::driver::test_registry::{first_provider, second_provider};
     use crate::port::raw_provider_messages::RawProviderMessages;
     use crate::port::raw_provider_messages::test_port::KeptRawMessages;
     use crate::pricing::receiver::bearers::{TelemetryBearer, TelemetryBearers, TelemetryHolderId};
@@ -464,8 +465,8 @@ mod tests {
     #[derive(Default)]
     struct KeptExports(Mutex<Vec<(TelemetryHolderId, TelemetryExport)>>);
 
-    // A receiver for `codex` alone, with the fakes it hands to, its registry, and one live codex
-    // bearer with its token.
+    // A receiver for the first stand-in provider alone, with the fakes it hands to, its registry,
+    // and one live bearer of that provider with its token.
     struct Fixture {
         receiver: TelemetryReceiver,
         exports: Arc<KeptExports>,
@@ -487,8 +488,9 @@ mod tests {
         client: reqwest::Client,
     }
 
-    fn codex() -> ProviderId {
-        ProviderId::new("codex".to_owned()).expect("a provider id")
+    // The address the first stand-in provider's exporters post their logs to.
+    fn logs_path() -> String {
+        format!("/telemetry/{}/v1/logs", first_provider())
     }
 
     // The token a bearer's exporters present, read back from its headers setting.
@@ -503,12 +505,12 @@ mod tests {
     fn fixture() -> Fixture {
         let bearers = Arc::new(TelemetryBearers::default());
         let bearer = bearers
-            .mint(codex(), TelemetryHolderId::new(1))
+            .mint(first_provider(), TelemetryHolderId::new(1))
             .expect("a token mints");
         let exports = Arc::new(KeptExports::default());
         let raw_messages = Arc::new(KeptRawMessages::default());
         let readers = HashMap::from([(
-            codex(),
+            first_provider(),
             Arc::clone(&exports) as Arc<dyn TelemetryExportReader>,
         )]);
         Fixture {
@@ -605,17 +607,14 @@ mod tests {
             bearers,
             ..
         } = fixture();
-        let mint = |provider: &str| {
+        let mint = |provider: ProviderId| {
             bearers
-                .mint(
-                    ProviderId::new(provider.to_owned()).expect("a provider id"),
-                    TelemetryHolderId::new(2),
-                )
+                .mint(provider, TelemetryHolderId::new(2))
                 .expect("a token mints")
         };
         let receiver = Arc::new(receiver);
-        let other_provider = mint("claude");
-        let revoked = mint("codex");
+        let other_provider = mint(second_provider());
+        let revoked = mint(first_provider());
         let revoked_token = token_of(&revoked);
         drop(revoked);
         for token in [
@@ -632,7 +631,7 @@ mod tests {
             .chain(futures::stream::pending());
             let request = Request::builder()
                 .method(Method::POST)
-                .uri("/telemetry/codex/v1/logs")
+                .uri(logs_path())
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .header(header::CONTENT_TYPE, "application/x-protobuf")
                 .body(Body::from_stream(body))
@@ -641,7 +640,7 @@ mod tests {
                 Duration::from_secs(5),
                 receive(
                     Arc::clone(&receiver),
-                    Ok(Path("codex".to_owned())),
+                    Ok(Path(first_provider().to_string())),
                     TelemetrySignal::Logs,
                     request,
                 ),
@@ -676,7 +675,7 @@ mod tests {
         let unknown_provider = unknown_provider.bytes().await.expect("the refusal's body");
         assert_eq!(status_of(&unknown_provider), (5, true));
         let too_long = served
-            .export("/telemetry/codex/v1/logs")
+            .export(&logs_path())
             .body(vec![0_u8; EXPORT_BODY_LIMIT + 1])
             .send()
             .await
@@ -685,7 +684,7 @@ mod tests {
         let too_long = too_long.bytes().await.expect("the refusal's body");
         assert_eq!(status_of(&too_long), (8, true));
         let gzip = served
-            .export("/telemetry/codex/v1/logs")
+            .export(&logs_path())
             .header(header::CONTENT_ENCODING, "gzip")
             .body(logs_body())
             .send()
@@ -697,11 +696,11 @@ mod tests {
         assert!(lock(&served.exports.0).is_empty());
         let second = served
             .bearers
-            .mint(codex(), TelemetryHolderId::new(2))
+            .mint(first_provider(), TelemetryHolderId::new(2))
             .expect("a token mints");
         let identity = served
             .client
-            .post(format!("{}/telemetry/codex/v1/logs", served.base))
+            .post(format!("{}{}", served.base, logs_path()))
             .bearer_auth(token_of(&second))
             .header(header::CONTENT_TYPE, "application/x-protobuf")
             .header(header::CONTENT_ENCODING, "identity")
@@ -728,7 +727,7 @@ mod tests {
     async fn the_whole_export_is_recorded_only_while_raw_messages_are_on() {
         let served = serve().await;
         let off = served
-            .export("/telemetry/codex/v1/logs")
+            .export(&logs_path())
             .body(logs_body())
             .send()
             .await
@@ -739,7 +738,7 @@ mod tests {
 
         served.raw_messages.set_recording(true);
         let on = served
-            .export("/telemetry/codex/v1/logs")
+            .export(&logs_path())
             .body(logs_body())
             .send()
             .await
@@ -748,7 +747,7 @@ mod tests {
         let messages = served.raw_messages.messages();
         assert_eq!(messages.len(), 1);
         let (provider, message) = &messages[0];
-        assert_eq!(provider, &codex());
+        assert_eq!(provider, &first_provider());
         let json: serde_json::Value = serde_json::from_str(message).expect("the message is JSON");
         assert!(json.get("resourceLogs").is_some(), "{message}");
     }
@@ -761,30 +760,30 @@ mod tests {
     fn a_kept_token_is_admitted_again_under_the_joining_daemons_holder() {
         let former = Arc::new(TelemetryBearers::default());
         let minted = former
-            .mint(codex(), TelemetryHolderId::new(3))
+            .mint(first_provider(), TelemetryHolderId::new(3))
             .expect("the random source is readable");
         let token = minted.token_text();
         let authorization = format!("Bearer {token}");
         drop(minted);
         let joining = Arc::new(TelemetryBearers::default());
         let restored = joining
-            .restore(codex(), TelemetryHolderId::new(0), &token)
+            .restore(first_provider(), TelemetryHolderId::new(0), &token)
             .expect("the kept text is a token");
         assert_eq!(
             joining
-                .resolve(&codex(), Some(authorization.as_bytes()))
+                .resolve(&first_provider(), Some(authorization.as_bytes()))
                 .map(|admission| admission.holder()),
             Some(TelemetryHolderId::new(0))
         );
         assert!(
             joining
-                .restore(codex(), TelemetryHolderId::new(1), "not-a-token")
+                .restore(first_provider(), TelemetryHolderId::new(1), "not-a-token")
                 .is_none()
         );
         drop(restored);
         assert!(
             joining
-                .resolve(&codex(), Some(authorization.as_bytes()))
+                .resolve(&first_provider(), Some(authorization.as_bytes()))
                 .is_none()
         );
     }

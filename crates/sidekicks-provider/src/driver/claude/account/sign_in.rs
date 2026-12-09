@@ -267,7 +267,7 @@ impl SignInScope {
 
 // The folders of the account whose home is `home`.
 fn claude_home_folders(home: &CredentialHome) -> ClaudeAccountFolders {
-    ClaudeAccountFolders::from(&credential_home_folders(&DESCRIPTOR.provider_id(), home))
+    ClaudeAccountFolders::from(&credential_home_folders(Some(&DESCRIPTOR), home))
 }
 
 // The kind of sign-in the sources name, as `claude auth status` reads them: a claude.ai

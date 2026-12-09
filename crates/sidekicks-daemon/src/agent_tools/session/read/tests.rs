@@ -13,8 +13,8 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::content::TranscriptBodyReadResponse;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::registry_of_first_providers;
 use sidekicks_session::auto_title::message_first_words;
 use sidekicks_session::service::{SESSION_SERVICE_STATEMENT_CAPACITY, SessionService};
@@ -43,7 +43,7 @@ async fn session_read_on_an_ambiguous_name_answers_the_choices_and_reads_nothing
     let builders: [SessionId; 2] = [test_session_id(), test_session_id()];
     for builder in builders {
         insert_session_row(&reader, builder.text().as_str(), Some("builder"), None);
-        insert_lead(&database, builder, PROVIDERS[0].id);
+        insert_lead(&database, builder, STAND_IN_PROVIDERS[0].id);
     }
     let (directory, sessions) = directory_and_sessions(&database);
     let arguments = SessionReadArguments {
@@ -94,7 +94,7 @@ async fn an_answer_past_a_page_reads_on_by_its_lines() {
     let caller: SessionId = test_session_id();
     let builder: SessionId = test_session_id();
     insert_session_row(&reader, builder.text().as_str(), Some("builder"), None);
-    insert_lead(&database, builder, PROVIDERS[0].id);
+    insert_lead(&database, builder, STAND_IN_PROVIDERS[0].id);
     let lines: Vec<String> = (1..=20_000).map(|line| format!("line {line:05}")).collect();
     let body = lines.join("\n");
     insert_test_event(
@@ -180,7 +180,7 @@ async fn a_message_past_a_page_reads_on_by_its_lines_to_its_last() {
     let caller: SessionId = test_session_id();
     let builder: SessionId = test_session_id();
     insert_session_row(&reader, builder.text().as_str(), Some("builder"), None);
-    insert_lead(&database, builder, PROVIDERS[0].id);
+    insert_lead(&database, builder, STAND_IN_PROVIDERS[0].id);
     // A line of 150,000 bytes of one-, two- and three-byte characters, so pages cut between the
     // bytes of a character unless the cut finds its boundary, then about 66 KB of short lines.
     let long_line = "é漢a".repeat(25_000);
@@ -298,7 +298,7 @@ async fn a_search_finds_text_past_a_long_lines_first_page_across_two_parts() {
     let caller: SessionId = test_session_id();
     let builder: SessionId = test_session_id();
     insert_session_row(&reader, builder.text().as_str(), Some("builder"), None);
-    insert_lead(&database, builder, PROVIDERS[0].id);
+    insert_lead(&database, builder, STAND_IN_PROVIDERS[0].id);
     let first_line = "line one NEEDLE\n";
     let long_line = "x".repeat(1_200_000);
     let third_line = "\nline three NEEDLE";

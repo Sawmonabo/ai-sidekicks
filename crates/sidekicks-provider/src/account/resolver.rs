@@ -37,7 +37,7 @@ use crate::account::registry::record::query_registered_account;
 use crate::account::token_custody::read_sealed_token;
 use crate::driver::{
     AccountFoldersError, CurrentProviderAccount, ProviderAccountFolders, ProviderAccountReader,
-    descriptor_of,
+    ProviderDescriptor, ProviderDescriptorLookup,
 };
 
 /// The statements the accounts reader prepares on a read connection: the current account,
@@ -56,26 +56,31 @@ const CURRENT_ACCOUNT_GUARD_SQL: &str = "SELECT 1 FROM provider_accounts
     AND removal_intent = 0";
 
 /// The daemon's accounts reader, over its read connections, its keychain service for provider
-/// tokens and the registry's cache of each account's kind of sign-in.
+/// tokens, the registry's cache of each account's kind of sign-in and the lookup of each
+/// provider's descriptor, which names an account's credential store.
 pub struct ProviderAccounts {
     reads: Arc<DatabaseReadPool>,
     provider_tokens: Arc<dyn SecretKeychain>,
     observed_auth_modes: Arc<ObservedAuthModes>,
+    find_descriptor: ProviderDescriptorLookup,
 }
 
 impl ProviderAccounts {
     /// A reader over `reads`, sized with [`PROVIDER_ACCOUNTS_STATEMENT_CAPACITY`] among the rest,
-    /// reading sealed tokens from `provider_tokens` and caching each account's kind of sign-in in
-    /// `observed_auth_modes`, which the registry writing the same database drops.
+    /// reading sealed tokens from `provider_tokens`, caching each account's kind of sign-in in
+    /// `observed_auth_modes`, which the registry writing the same database drops, and finding an
+    /// account's provider through `find_descriptor`.
     pub fn new(
         reads: Arc<DatabaseReadPool>,
         provider_tokens: Arc<dyn SecretKeychain>,
         observed_auth_modes: Arc<ObservedAuthModes>,
+        find_descriptor: ProviderDescriptorLookup,
     ) -> Self {
         Self {
             reads,
             provider_tokens,
             observed_auth_modes,
+            find_descriptor,
         }
     }
 }
@@ -123,15 +128,16 @@ pub fn current_account_guard(
     }
 }
 
-/// The folders of `provider`'s account whose home is `home`: the home is its configuration folder,
-/// and its credential store is the folder its provider names under the home, the home itself
-/// where it names none. Looks at no folder.
+/// The folders of the account whose home is `home` and whose provider `descriptor` describes: the
+/// home is its configuration folder, and its credential store is the folder the descriptor names
+/// under the home, the home itself where it names none or no descriptor is given. Looks at no
+/// folder.
 pub fn credential_home_folders(
-    provider: &ProviderId,
+    descriptor: Option<&ProviderDescriptor>,
     home: &CredentialHome,
 ) -> ProviderAccountFolders {
     let configuration_folder = home.path().to_path_buf();
-    let store_components = descriptor_of(provider.as_str()).map_or(&[][..], |descriptor| {
+    let store_components = descriptor.map_or(&[][..], |descriptor| {
         descriptor.account_home_credential_store_folder
     });
     let credential_store_folder = store_components
@@ -150,6 +156,7 @@ impl ProviderAccountReader for ProviderAccounts {
         &self,
         provider_account_id: ProviderAccountId,
     ) -> BoxFuture<'_, Result<ProviderAccountFolders, AccountFoldersError>> {
+        let find_descriptor = self.find_descriptor;
         async move {
             self.reads
                 .read(ReadLength::Short, move |connection| {
@@ -163,7 +170,7 @@ impl ProviderAccountReader for ProviderAccounts {
                         }
                         Ok(CredentialHomeCondition::Husked | CredentialHomeCondition::SignedIn) => {
                             Ok(credential_home_folders(
-                                &account.provider,
+                                find_descriptor(account.provider.as_str()),
                                 &account.credential_home,
                             ))
                         }
@@ -280,6 +287,8 @@ mod tests {
         HealthObservation, HealthObserver, ProviderAccountRegistry, open_test_registry,
     };
     use crate::driver::schema::schema_parts;
+    use crate::driver::stand_in_providers::stand_in_descriptor_of;
+    use crate::driver::test_registry::{first_provider, second_provider};
     use crate::driver::{AccountFoldersError, CurrentProviderAccount, ProviderAccountReader};
 
     fn accounts_over(
@@ -294,12 +303,9 @@ mod tests {
             )),
             keychain,
             registry.observed_auth_modes(),
+            stand_in_descriptor_of,
         );
         (keychain_folder, accounts)
-    }
-
-    fn claude() -> ProviderId {
-        ProviderId::new("claude".to_owned()).expect("a test provider id")
     }
 
     // A default marked for removal is current neither for a session's create nor for a run's
@@ -309,9 +315,10 @@ mod tests {
     async fn a_default_marked_for_removal_is_not_current_for_create_and_admission_alike() {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
-        let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
-        let marked = register(&registry, "claude").await;
-        register(&registry, "claude").await;
+        let (registry, _writer) =
+            open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+        let marked = register(&registry, first_provider()).await;
+        register(&registry, first_provider()).await;
         assert!(marked.is_default, "the first account is current");
         let connection = Connection::open(database.path()).expect("the test opens the database");
         connection
@@ -322,10 +329,10 @@ mod tests {
             .expect("the current account is marked for removal");
         let (_keychain_folder, accounts) = accounts_over(&database, &registry);
 
-        let for_create =
-            select_current_account(&connection, &claude()).expect("the current account is read");
+        let for_create = select_current_account(&connection, &first_provider())
+            .expect("the current account is read");
         let for_admission = accounts
-            .current_account(claude())
+            .current_account(first_provider())
             .await
             .expect("the current account is read");
         assert_eq!(for_create, CurrentProviderAccount::NoneCurrent);
@@ -347,9 +354,10 @@ mod tests {
     async fn folders_resolve_for_a_registered_account_with_its_home_whatever_its_sign_in() {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
-        let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
-        let current = register(&registry, "claude").await;
-        let removed_home = register(&registry, "claude").await;
+        let (registry, _writer) =
+            open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+        let current = register(&registry, first_provider()).await;
+        let removed_home = register(&registry, first_provider()).await;
         registry
             .record_health(
                 &current.account_id,
@@ -391,19 +399,21 @@ mod tests {
     }
 
     // An account's configuration folder is its home, and its credential store the folder its
-    // provider names under the home: Claude Code's store folder, Codex's home itself. Killed by
-    // the store folder read as the home, and by Claude Code's store folder given to Codex.
+    // provider names under the home: the first stand-in's store folder, the second's home itself.
+    // Killed by the store folder read as the home, and by the first's store folder given to the
+    // second.
     #[rstest]
-    #[case::claude_code("claude", &["store"])]
-    #[case::codex("codex", &[])]
+    #[case::a_store_folder(first_provider(), &["store"])]
+    #[case::the_home_itself(second_provider(), &[])]
     #[tokio::test]
     async fn an_accounts_credential_store_is_the_folder_its_provider_keeps_under_its_home(
-        #[case] provider: &str,
+        #[case] provider: ProviderId,
         #[case] store_components: &[&str],
     ) {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
-        let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
+        let (registry, _writer) =
+            open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
         let account = register(&registry, provider).await;
         let home = account.credential_home.path();
 
@@ -429,9 +439,10 @@ mod tests {
     async fn two_accounts_of_one_provider_resolved_at_once_each_answer_their_own_folders() {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
-        let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
-        let first = register(&registry, "claude").await;
-        let second = register(&registry, "claude").await;
+        let (registry, _writer) =
+            open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+        let first = register(&registry, first_provider()).await;
+        let second = register(&registry, first_provider()).await;
         let (_keychain_folder, accounts) = accounts_over(&database, &registry);
 
         let (first_folders, second_folders) = tokio::join!(
@@ -458,8 +469,9 @@ mod tests {
     async fn registry_changes_invalidate_the_cached_sign_in_mode() {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
-        let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
-        let account = register(&registry, "codex").await;
+        let (registry, _writer) =
+            open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+        let account = register(&registry, second_provider()).await;
         let (_keychain_folder, accounts) = accounts_over(&database, &registry);
         let account_id = &account.account_id;
         assert_eq!(

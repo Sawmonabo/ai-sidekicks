@@ -27,7 +27,7 @@ use sidekicks_contracts::keychain::KeychainRefusalCause;
 use sidekicks_platforms::{
     KeychainItemRefusal, KeychainSignIn, SignInMoveError, Spawner, sign_in_move,
 };
-use sidekicks_provider::driver::{PROVIDER_REGISTRATIONS, ProviderDescriptor};
+use sidekicks_provider::driver::{PROVIDER_REGISTRATIONS, ProviderDescriptor, descriptor_of};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::HeldWorkEnd;
 
@@ -165,7 +165,7 @@ async fn name_keychain_sign_ins(
             .filter(|home| home.provider == registration.descriptor.id)
         {
             let account_folders = home
-                .folders()
+                .folders(descriptor_of)
                 .map_err(|failure| not_started("an account's folders are not known", &failure))?;
             let sign_in = legs.keychain_sign_in(&account_folders).map_err(|failure| {
                 not_started("an account's sign-in could not be named", &failure)

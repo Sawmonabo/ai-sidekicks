@@ -52,7 +52,11 @@ tempfile.workspace = true
 
 [features]
 # Helpers other crates' tests use: the approval service's and the permission check's fixtures.
-test-support = ["sidekicks-store/test-support", "sidekicks-workspace/test-support"]
+test-support = [
+  "sidekicks-provider/test-support",
+  "sidekicks-store/test-support",
+  "sidekicks-workspace/test-support",
+]
 
 [lints]
 workspace = true

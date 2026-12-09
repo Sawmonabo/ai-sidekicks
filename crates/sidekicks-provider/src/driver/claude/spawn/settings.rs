@@ -451,7 +451,6 @@ mod tests {
 
     use super::{ClaudePermissionsRequest, ClaudeSpawnSettings, compose_claude_permissions};
     use crate::background_work::BackgroundWorkForms;
-    use crate::driver::PROVIDERS;
     use crate::driver::claude::DESCRIPTOR;
     use crate::pricing::receiver::TelemetryTarget;
     use crate::pricing::receiver::bearers::{TelemetryBearers, TelemetryHolderId};
@@ -493,7 +492,7 @@ mod tests {
             memory_folders: &[],
             session_rules: &[],
             path_rules: PathRules::Posix,
-            background_work: &BackgroundWorkForms::of_providers(PROVIDERS),
+            background_work: &BackgroundWorkForms::of_providers(&[&DESCRIPTOR]),
         };
 
         let document = compose_claude_permissions(&request, &[], Some(PermissionLevel::Ask))

@@ -116,7 +116,7 @@ mod tests {
     use axum::http::header::{ORIGIN, WWW_AUTHENTICATE};
 
     use crate::tools::listener::tests::{
-        CLAUDE_SESSION, CODEX_SESSION, add_spawn, initialize, mcp_session_of, serve_stub,
+        FIRST_SESSION, SECOND_SESSION, add_spawn, initialize, mcp_session_of, serve_stub,
         standing_get,
     };
 
@@ -132,10 +132,10 @@ mod tests {
     #[tokio::test]
     async fn each_way_a_request_presents_its_secret_is_admitted_or_refused() {
         let served = serve_stub().await;
-        let (_replaced, path, replaced_secret) = add_spawn(&served.entries, CODEX_SESSION);
-        let (_live, same_path, secret) = add_spawn(&served.entries, CODEX_SESSION);
+        let (_replaced, path, replaced_secret) = add_spawn(&served.entries, SECOND_SESSION);
+        let (_live, same_path, secret) = add_spawn(&served.entries, SECOND_SESSION);
         assert_eq!(path, same_path);
-        let (dropped, dropped_path, dropped_secret) = add_spawn(&served.entries, CLAUDE_SESSION);
+        let (dropped, dropped_path, dropped_secret) = add_spawn(&served.entries, FIRST_SESSION);
         drop(dropped);
 
         let admitted = initialize(&served, &path, REVISION)

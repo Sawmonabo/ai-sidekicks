@@ -29,8 +29,8 @@ use sidekicks_contracts::mcp::server::{McpApplicationGrade, McpServerBindingRef}
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_provider::driver::descriptor_of;
 use sidekicks_provider::driver::mcp_server::read::McpServerDeclaration;
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerObserved, McpServerObservedEntry, McpServerWrite, McpServerWriteOutcome,
@@ -309,11 +309,12 @@ impl McpMutationService {
             } => (receipt_key, request_digest, hold),
         };
         let declarations = self.parts.read_declarations(&binding).await?;
+        let descriptor = self.parts.descriptor(&binding);
         let check = McpMutationCheck::Upsert {
             binding: &writable,
             config,
         };
-        check_mutation(&check, &bindings_of(&declarations))?;
+        check_mutation(&check, descriptor, &bindings_of(&declarations))?;
         let driver = self.parts.driver(&binding)?;
         let before = observe_before(driver, &binding).await?;
         let entry = driver
@@ -338,7 +339,7 @@ impl McpMutationService {
             binding: key,
             request_digest,
             after_digest: Some(after_digest),
-            wanted_enabled: emulated_local_switch(&binding, config, &before),
+            wanted_enabled: emulated_local_switch(&binding, descriptor, config, &before),
         };
         let write = McpServerWrite::Upsert {
             binding: writable,
@@ -391,7 +392,11 @@ impl McpMutationService {
         };
         let declarations = self.parts.read_declarations(&binding).await?;
         let check = McpMutationCheck::Remove { binding: &writable };
-        check_mutation(&check, &bindings_of(&declarations))?;
+        check_mutation(
+            &check,
+            self.parts.descriptor(&binding),
+            &bindings_of(&declarations),
+        )?;
         let driver = self.parts.driver(&binding)?;
         let before = observe_before(driver, &binding).await?;
         let owed = match &self.removal_sign_out {
@@ -512,6 +517,12 @@ impl McpMutationService {
 }
 
 impl McpMutationParts {
+    // The fixed facts of `binding`'s provider as the registry holds them; `None` where it holds
+    // none.
+    fn descriptor(&self, binding: &McpServerBindingRef) -> Option<&'static ProviderDescriptor> {
+        self.providers.descriptor(binding.provider()).ok()
+    }
+
     // The driver of `binding`'s provider; refused as not found where it is not registered.
     fn driver(&self, binding: &McpServerBindingRef) -> Result<&dyn ProviderDriver, McpRefusal> {
         self.providers
@@ -780,17 +791,18 @@ async fn observe_before(
         })
 }
 
-// The daemon's switch an upsert of `binding` sets where its provider keeps a `local` server as
-// an off user entry: the switch `config` asks for, on for a server not there `before`, else the
-// one kept; `None` for every other binding, whose switch the provider keeps.
+// The daemon's switch an upsert of `binding` sets where its provider, which `descriptor`
+// describes, keeps a `local` server as an off user entry: the switch `config` asks for, on for a
+// server not there `before`, else the one kept; `None` for every other binding, whose switch the
+// provider keeps.
 fn emulated_local_switch(
     binding: &McpServerBindingRef,
+    descriptor: Option<&ProviderDescriptor>,
     config: &McpServerConfigInput,
     before: &McpServerObserved,
 ) -> Option<bool> {
     let is_emulated = matches!(binding, McpServerBindingRef::Local { .. })
-        && descriptor_of(binding.provider().as_str())
-            .is_some_and(|descriptor| descriptor.is_mcp_local_scope_emulated);
+        && descriptor.is_some_and(|descriptor| descriptor.is_mcp_local_scope_emulated);
     if !is_emulated {
         return None;
     }

@@ -36,9 +36,9 @@ use sidekicks_mcp::client::McpClient;
 use sidekicks_mcp::client::dispatch::McpToolDispatch;
 use sidekicks_mcp::client::dispatch::restart_sweep::McpRestartSweep;
 use sidekicks_platforms::{Spawner, harness_test_name, pass_through_start};
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::{
     registry_of_first_providers, test_driver_services,
 };
@@ -682,7 +682,7 @@ impl PassFixture {
         id
     }
 
-    /// Records `run_id`'s binding on the table's provider at `provider_index`, holding the
+    /// Records `run_id`'s binding on the stand-in provider at `provider_index`, holding the
     /// conversation a resume brings back, and answers its id.
     pub(crate) async fn bind_resumable(
         &self,
@@ -692,7 +692,7 @@ impl PassFixture {
         bind_resumable(
             &self.bindings,
             run_id,
-            PROVIDERS[provider_index].provider_id(),
+            STAND_IN_PROVIDERS[provider_index].provider_id(),
         )
         .await
     }

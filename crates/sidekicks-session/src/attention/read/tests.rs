@@ -6,6 +6,7 @@ use sidekicks_contracts::attention::{
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::stand_in_providers::stand_in_descriptor_of;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::events::session::appender::SessionEventLinkage;
 
@@ -120,7 +121,8 @@ async fn named_session_log() -> AttentionTestLog {
 }
 
 fn read(log: &AttentionTestLog, request: &AttentionSubscribeRequest) -> AttentionProjection {
-    read_attention_projection(&log.database.reader(), request).expect("the projection reads")
+    read_attention_projection(&log.database.reader(), request, stand_in_descriptor_of)
+        .expect("the projection reads")
 }
 
 /// The session's aggregate as its severity and seen fact, `None` when nothing contributes.

@@ -14,8 +14,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 
 use super::{
-    RecordingPublisher, RecordingWatcher, ScriptedLegs, Status, provider, refusal_of,
-    register_with_kind,
+    RecordingPublisher, RecordingWatcher, ScriptedLegs, Status, refusal_of, register_with_kind,
 };
 use crate::account::registry::open_test_registry;
 use crate::account::registry::tests::register;
@@ -24,14 +23,17 @@ use crate::account::sign_in::{
 };
 use crate::driver::contract::account::ProviderSignInLegs;
 use crate::driver::schema::schema_parts;
+use crate::driver::stand_in_providers::stand_in_descriptor_of;
+use crate::driver::test_registry::first_provider;
 
 #[tokio::test]
 async fn a_sign_in_on_a_pasted_credential_account_is_refused_before_anything_starts() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
+    let (registry, _writer) =
+        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
     let registry = Arc::new(registry);
-    let signed_in = register(&registry, "claude").await;
+    let signed_in = register(&registry, first_provider()).await;
     let (flow_sender, mut flows) = mpsc::unbounded();
     let legs = Arc::new(ScriptedLegs {
         status: Status::Read {
@@ -46,7 +48,7 @@ async fn a_sign_in_on_a_pasted_credential_account_is_refused_before_anything_sta
     let broker = ProviderSignInBroker::new(
         Arc::clone(&registry),
         HashMap::from([(
-            provider("claude"),
+            first_provider(),
             Arc::clone(&legs) as Arc<dyn ProviderSignInLegs>,
         )]),
         HashMap::new(),

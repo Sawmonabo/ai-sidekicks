@@ -58,3 +58,36 @@ fn read_bash_command(line: &str) -> Option<String> {
     }
     Some(captures.get(2)?.as_str().to_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::read_bash_command;
+
+    // The agent's command a Bash tool call's line runs is read back whole, its quotes unescaped,
+    // with or without setup parts before its `eval`, and a line that is no Bash tool call's, such
+    // as a hook's, reads as none. Killed by a hook line read as an agent's command, and by a line
+    // with setup parts left unread.
+    #[test]
+    fn a_bash_line_reads_back_to_its_command_and_a_hook_line_to_none() {
+        for (line, expected) in [
+            (
+                "eval 'yes | head -1' < /dev/null && pwd -P >| /tmp/x/cwd",
+                Some("yes | head -1"),
+            ),
+            (
+                r#"eval 'echo '"'"'ran'"'"'' < /dev/null && pwd -P >| /tmp/x/cwd"#,
+                Some("echo 'ran'"),
+            ),
+            (
+                concat!(
+                    r#"{ \builtin test -n "${X-}" && \builtin export Y="$X"; } && "#,
+                    "eval 'echo $Y' < /dev/null && pwd -P >| /tmp/x/cwd",
+                ),
+                Some("echo $Y"),
+            ),
+            ("yes | head -1", None),
+        ] {
+            assert_eq!(read_bash_command(line).as_deref(), expected, "{line}");
+        }
+    }
+}

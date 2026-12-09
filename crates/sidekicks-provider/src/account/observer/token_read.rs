@@ -73,12 +73,13 @@ mod tests {
 
     use crate::account::observer::ReadAsker;
     use crate::account::observer::test_fixture::{
-        Fixture, ScriptedLegs, claude, figures, new_clock, read_reading, usage_rows,
+        Fixture, ScriptedLegs, figures, new_clock, read_reading, usage_rows,
     };
     use crate::driver::contract::account::ProviderObservation;
     use crate::driver::schema::schema_parts;
+    use crate::driver::test_registry::first_provider;
 
-    // The five-minute read of a pasted Claude token sends a turn on the sealed token in place of
+    // The five-minute read of a pasted token sends a turn on the sealed token in place of
     // the limits read, takes its answer as the reading, records its windows as a partial set, and
     // writes its spend as one row with no session. Killed by the limits read run on the token (a
     // read counted, no token handed), by the turn's windows recorded as the whole set (which
@@ -95,7 +96,7 @@ mod tests {
         )
         .await;
         let account = fixture
-            .register_on(claude(), Some(ProviderAuthMode::OauthToken))
+            .register_on(first_provider(), Some(ProviderAuthMode::OauthToken))
             .await;
         fixture
             .keychain
@@ -118,7 +119,10 @@ mod tests {
             [(account.account_id.clone(), figures().windows)]
         );
         assert_eq!(fixture.usage.whole_sets(), Vec::new());
-        assert_eq!(fixture.turns[&claude()].tokens_read(), ["pasted-token"]);
+        assert_eq!(
+            fixture.turns[&first_provider()].tokens_read(),
+            ["pasted-token"]
+        );
         assert_eq!(usage_rows(&database, &account), [(None::<String>, 1_i64)]);
     }
 }

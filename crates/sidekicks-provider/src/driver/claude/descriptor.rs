@@ -267,3 +267,64 @@ pub(crate) const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     shell_prefix_command: Some(CLAUDE_SHELL_PREFIX_COMMAND),
     terminal_resume_command: "claude --resume",
 };
+
+/// Claude Code's descriptor for its own id, `None` for any other: the lookup the driver's tests
+/// hand an account registry, so a home they mint is furnished as Claude Code's.
+#[cfg(test)]
+pub(crate) fn find_claude_descriptor(provider_id: &str) -> Option<&'static ProviderDescriptor> {
+    (provider_id == DESCRIPTOR.id).then_some(&DESCRIPTOR)
+}
+
+#[cfg(test)]
+mod tests {
+    use sidekicks_policy::shell_commands::ShellLineReader;
+
+    use super::DESCRIPTOR;
+    use crate::background_work::{BackgroundWorkForms, refuse_background_work};
+    use crate::driver::agent_tools::{AgentToolInstructions, AgentToolLoading};
+
+    // Claude Code's own background-work forms, by a subcommand, by a flag and by a line a shell
+    // string hands on, are refused in its own words. Killed by `daemon`, `agents` or `--bg`
+    // dropped from its forms.
+    #[test]
+    fn claude_codes_background_work_is_refused_in_its_own_words() {
+        let forms = BackgroundWorkForms::of_providers(&[&DESCRIPTOR]);
+        let refusal = DESCRIPTOR
+            .background_work
+            .as_ref()
+            .map(|work| work.refusal)
+            .expect("Claude Code declares background work");
+        let mut reader = ShellLineReader::new(4096);
+        for line in [
+            "claude daemon",
+            "claude agents",
+            "claude --bg x",
+            "sh -c 'claude --bg x'",
+        ] {
+            let reading = reader.read(line);
+            assert_eq!(
+                refuse_background_work(&forms, &mut reader, &reading),
+                Some(refusal),
+                "{line}"
+            );
+        }
+    }
+
+    // Claude Code loads a tool up front by the `_meta` mark the daemon's tool server sets on its
+    // listing, takes the tools' shared rules on connection, and keeps a wake-up tool of its own, so
+    // the server's listing leaves out its reminder tool.
+    #[test]
+    fn claude_code_loads_the_agent_tools_by_their_mark_and_takes_their_rules_on_connection() {
+        assert_eq!(
+            DESCRIPTOR.agent_tool_loading,
+            AgentToolLoading::MarkedOnListing {
+                meta_key: "anthropic/alwaysLoad",
+            }
+        );
+        assert_eq!(
+            DESCRIPTOR.agent_tool_instructions,
+            AgentToolInstructions::OnConnection
+        );
+        assert!(DESCRIPTOR.own_wake_up_tool.is_some());
+    }
+}

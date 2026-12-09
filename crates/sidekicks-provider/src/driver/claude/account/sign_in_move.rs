@@ -45,7 +45,7 @@ pub(crate) async fn remove_claude_sign_in_move_leftovers(
         .iter()
         .map(|account| {
             sign_in_file(&credential_home_folders(
-                &account.provider,
+                Some(&DESCRIPTOR),
                 &account.credential_home,
             ))
         })

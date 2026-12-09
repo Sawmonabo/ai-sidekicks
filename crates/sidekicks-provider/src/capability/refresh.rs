@@ -284,13 +284,14 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use super::CapabilityRefresher;
+    use crate::driver::DriverServices;
     use crate::driver::capabilities::writer::{NoRecordReaders, test_capabilities_writer};
     use crate::driver::contract::error::DriverError;
     use crate::driver::contract::{MockProviderDriver, ProviderDriver};
     use crate::driver::registry::ProviderRegistry;
     use crate::driver::schema::schema_parts;
+    use crate::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_registration};
     use crate::driver::test_registry::test_driver_services;
-    use crate::driver::{DriverServices, PROVIDER_REGISTRATIONS, ProviderRegistration};
 
     // A permit for each capability read the driver starts.
     static READS_STARTED: Semaphore = Semaphore::const_new(0);
@@ -334,11 +335,7 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_caller_loses_no_trigger_a_queued_caller_waits_and_the_stop_ends_the_pass() {
         let services = test_driver_services();
-        let table = [ProviderRegistration {
-            build: gated_driver,
-            recorded_services: None,
-            ..PROVIDER_REGISTRATIONS[0]
-        }];
+        let table = [stand_in_registration(STAND_IN_PROVIDERS[0], gated_driver)];
         let database = TestDatabase::new(schema_parts());
         let (refresher, refreshing) = CapabilityRefresher::start(
             Arc::new(ProviderRegistry::register_from(&table, &services)),

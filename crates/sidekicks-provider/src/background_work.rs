@@ -180,23 +180,23 @@ mod tests {
     use sidekicks_policy::shell_commands::ShellLineReader;
 
     use super::{BackgroundWorkForms, refuse_background_work};
-    use crate::driver::PROVIDERS;
+    use crate::driver::stand_in_providers::STAND_IN_PROVIDERS;
 
     #[test]
     fn background_work_is_distinguished_from_text_and_found_in_nested_commands() {
-        let forms = BackgroundWorkForms::of_providers(PROVIDERS);
+        let forms = BackgroundWorkForms::of_providers(STAND_IN_PROVIDERS);
         let mut reader = ShellLineReader::new(4096);
         for (line, is_refused) in [
-            ("claude --model opus agents", true),
-            ("claude --background=yes x", true),
-            (r#"claude "list the agents""#, false),
-            (r#"sh -c "bash -c 'claude agents'""#, true),
-            ("env -S'-u HOME claude --bg x'", true),
-            (r#"claude --bg x && echo "unterminated"#, true),
-            ("sh <<E\nclaude --bg x\nE", true),
-            ("git -c alias.x='!claude --bg' x", true),
-            ("xargs sh <<< 'claude --bg x'", false),
-            ("xargs -a f sh <<< 'claude --bg x'", true),
+            ("stand-in-a --model opus agents", true),
+            ("stand-in-a --background=yes x", true),
+            (r#"stand-in-a "list the agents""#, false),
+            (r#"sh -c "bash -c 'stand-in-a agents'""#, true),
+            ("env -S'-u HOME stand-in-a --bg x'", true),
+            (r#"stand-in-a --bg x && echo "unterminated"#, true),
+            ("sh <<E\nstand-in-a --bg x\nE", true),
+            ("git -c alias.x='!stand-in-a --bg' x", true),
+            ("xargs sh <<< 'stand-in-a --bg x'", false),
+            ("xargs -a f sh <<< 'stand-in-a --bg x'", true),
         ] {
             let reading = reader.read(line);
             assert_eq!(

@@ -22,7 +22,6 @@ use sidekicks_mcp::status::normalizer::{McpSessionAttribution, open_mcp_leg_stat
 use sidekicks_mcp::status::open_test_tracker;
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::account::registry::open_test_registry;
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::mcp_server::resources::McpResourceSource;
 use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
@@ -30,6 +29,7 @@ use sidekicks_provider::driver::mcp_server::status::{
     McpServerReading, McpServerStatusEmission, McpServerStatusProducer,
 };
 use sidekicks_provider::driver::session_control::SessionToolServer;
+use sidekicks_provider::driver::stand_in_providers::stand_in_descriptor_of;
 use sidekicks_provider::driver::test_registry::{first_provider, registry_of_first_provider};
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStore;
 use sidekicks_provider::runtime_binding::test_store::{open_store, resumable_binding_input};
@@ -249,7 +249,7 @@ async fn session_reading(
     let schema = database.opener()().expect("the test creates its database");
     let session_id = test_session_id();
     insert_session_row(&schema, session_id.text().as_str(), None, None);
-    insert_lead(&database, session_id, PROVIDERS[0].id);
+    insert_lead(&database, session_id, first_provider().as_str());
     let provider = first_provider();
     let server_name = McpServerName::new("tracker".to_owned()).expect("a server name");
     let binding = McpServerBindingRef::User {
@@ -306,9 +306,13 @@ async fn session_reading(
             price_list: Arc::new(PortRegistration::new("price list")),
             // No account is read, so the homes' folder is never made.
             accounts: Arc::new(
-                open_test_registry(&database, &database.path().with_file_name("data"))
-                    .await
-                    .0,
+                open_test_registry(
+                    &database,
+                    &database.path().with_file_name("data"),
+                    stand_in_descriptor_of,
+                )
+                .await
+                .0,
             ),
         }),
         statuses,

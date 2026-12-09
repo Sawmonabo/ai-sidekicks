@@ -14,9 +14,9 @@ use sidekicks_contracts::plan::{PlanId, PlanResolveResponse};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::plan_verdict::PlanVerdictAnswer;
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::registry_of_first_provider;
 use sidekicks_provider::port::plan::mint_plan_id;
 use sidekicks_store::database::writer::test_file::{insert_lead, test_session_id};
@@ -237,14 +237,14 @@ async fn keep_answers_the_plan_its_driver_left(
     assert_eq!(kept_devices(&fixture).len(), kept_events);
 }
 
-/// The fixture with its session's lead on the table's first provider, written before any plan so
+/// The fixture with its session's lead on the first stand-in provider, written before any plan so
 /// the plan's events follow the lead's `session.created`.
 async fn fixture_with_lead() -> Fixture {
     let fixture = Fixture::new().await;
     insert_lead(
         &fixture.store.database,
         fixture.store.session_id,
-        PROVIDERS[0].id,
+        STAND_IN_PROVIDERS[0].id,
     );
     fixture
 }

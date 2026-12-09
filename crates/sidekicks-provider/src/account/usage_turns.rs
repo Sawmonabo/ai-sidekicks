@@ -390,6 +390,7 @@ pub(crate) mod tests {
     };
 
     use super::*;
+    use crate::driver::test_registry::first_provider;
 
     /// The lead run's model.
     pub(crate) const LEAD_MODEL: &str = "claude-opus-4-5";
@@ -411,10 +412,12 @@ pub(crate) mod tests {
         pub(crate) counts: [u64; 5],
     }
 
-    /// A session log beside the accounts `account-a` and `account-b`.
+    /// A session log beside the accounts `account-a` and `account-b`, both of the first stand-in
+    /// provider.
     pub(crate) fn log_with_accounts() -> SessionTestLog {
         let log = SessionTestLog::new(schema_parts());
-        for (account, provider) in [("account-a", "claude"), ("account-b", "claude")] {
+        let provider = first_provider().to_string();
+        for account in ["account-a", "account-b"] {
             log.writer
                 .execute(
                     "INSERT INTO provider_accounts (account_id, provider, credential_home_path,
@@ -611,7 +614,7 @@ pub(crate) mod tests {
                 let mut row = vec![
                     text(envelope.id.as_str()),
                     text("account-a"),
-                    text("claude"),
+                    text(first_provider().as_str()),
                     text(envelope.occurred_at.as_str()),
                     text(log.session_id.text().as_str()),
                     text(log.run_id.text().as_str()),
@@ -725,8 +728,13 @@ pub(crate) mod tests {
                 "INSERT INTO provider_account_usage_turns (turn_id, account_id, provider,
                    occurred_at, model_id, input_tokens, output_tokens,
                    observed_credential_generation)
-                 VALUES (?1, 'account-a', 'claude', ?2, ?3, 8, 1, 1)",
-                params![mint_uuid_v7().to_string(), AT, HELPER_MODEL],
+                 VALUES (?1, 'account-a', ?2, ?3, ?4, 8, 1, 1)",
+                params![
+                    mint_uuid_v7().to_string(),
+                    first_provider().as_str(),
+                    AT,
+                    HELPER_MODEL
+                ],
             )
             .expect("the observer's sessionless row is written");
         let live = rows(&log);
@@ -739,9 +747,9 @@ pub(crate) mod tests {
     }
 
     // Fails when a helper conversation's spend is left out of the rows or folded into the lead's
-    // model: summed by model, a Claude turn's rows match the provider's per-model block.
+    // model: summed by model, a turn's rows match the per-model block the provider reports for it.
     #[test]
-    fn a_claude_turn_with_a_helper_sums_to_the_per_model_block() {
+    fn a_turn_with_a_helper_sums_to_the_per_model_block() {
         let log = log_with_accounts();
         let per_model_block = json!({
             LEAD_MODEL: {"inputTokens": 30, "outputTokens": 12, "cacheReadInputTokens": 500,

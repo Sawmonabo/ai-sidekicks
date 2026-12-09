@@ -35,6 +35,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_ipc::presence::PresenceRegister;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_std::failure_episode::FailureEpisode;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_std::scheduler::armed_instant::ArmedInstant;
@@ -167,6 +168,8 @@ pub struct AttentionServiceDependencies {
     pub machine_device_id: DeviceId,
     /// The daemon's scheduler, whose wall-clock timer retires a provider build's line on its day.
     pub scheduler: Arc<Scheduler>,
+    /// Finds the descriptor a provider's build entry is named by.
+    pub find_descriptor: ProviderDescriptorLookup,
 }
 
 /// Decides, settles and marks seen the attention entries, and sweeps what a stop left behind.
@@ -178,6 +181,7 @@ pub struct AttentionService {
     presence: Arc<PresenceRegister>,
     launcher: Arc<BannerLauncher>,
     machine_device_id: DeviceId,
+    find_descriptor: ProviderDescriptorLookup,
     // The retirement of the next provider build line, armed on the wall clock.
     retirement: ArmedInstant,
 }
@@ -294,6 +298,7 @@ impl AttentionService {
             presence: dependencies.presence,
             launcher: dependencies.launcher,
             machine_device_id: dependencies.machine_device_id,
+            find_descriptor: dependencies.find_descriptor,
             retirement: ArmedInstant::new(
                 dependencies.scheduler,
                 PROVIDER_BUILD_RETIREMENT_JOB,
@@ -389,10 +394,11 @@ impl AttentionService {
         request: &AttentionSubscribeRequest,
     ) -> Result<AttentionProjection, AttentionServiceError> {
         let request = request.clone();
+        let find_descriptor = self.find_descriptor;
         Ok(self
             .pool
             .read(ReadLength::Short, move |connection| {
-                read_attention_projection(connection, &request)
+                read_attention_projection(connection, &request, find_descriptor)
             })
             .await?)
     }

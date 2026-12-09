@@ -604,7 +604,7 @@ mod tests {
     use rusqlite::params;
     use sidekicks_contracts::run::id::RunId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
-    use sidekicks_provider::driver::PROVIDERS;
+    use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
     use sidekicks_provider::driver::test_registry::bind_run_to_first_provider;
     use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
 
@@ -647,7 +647,7 @@ mod tests {
                 .expect("the read runs")
                 .map(|bound| bound.provider.as_str().to_owned())
                 .as_deref(),
-            Some(PROVIDERS[0].id)
+            Some(STAND_IN_PROVIDERS[0].id)
         );
         assert_eq!(
             read_run_provider(&connection, &bridge_run).expect("the read runs"),

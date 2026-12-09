@@ -6,7 +6,6 @@ use serde_json::json;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -18,6 +17,8 @@ use sidekicks_provider::account::registry::{
 };
 use sidekicks_provider::account::sign_in::ProviderAccountNotificationPublisher;
 use sidekicks_provider::driver::contract::account::ProviderAccountLegs;
+use sidekicks_provider::driver::stand_in_providers::stand_in_descriptor_of;
+use sidekicks_provider::driver::test_registry::first_provider;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
@@ -43,11 +44,12 @@ const SWEEP_WAIT: Duration = Duration::from_secs(10);
 async fn a_start_goes_on_while_the_sign_outs_of_new_accounts_homes_hang() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
-    let claude = ProviderId::new("claude".to_owned()).expect("a provider id");
+    let (registry, _writer) =
+        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let provider = first_provider();
     for _ in 0..2 {
         registry
-            .mint(claude.clone())
+            .mint(provider.clone())
             .expect("a new account is minted");
     }
     let legs = Arc::new(RecordedSignOuts::hanging());
@@ -56,7 +58,7 @@ async fn a_start_goes_on_while_the_sign_outs_of_new_accounts_homes_hang() {
         SWEEP_WAIT,
         start_minted_home_sweep(
             &registry,
-            &HashMap::from([(claude, Arc::clone(&legs) as Arc<dyn ProviderAccountLegs>)]),
+            &HashMap::from([(provider, Arc::clone(&legs) as Arc<dyn ProviderAccountLegs>)]),
             data_folder.path().to_path_buf(),
             ACCOUNT_SIGN_OUT_BOUND,
         ),

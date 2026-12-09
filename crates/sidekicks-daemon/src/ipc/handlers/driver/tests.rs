@@ -16,12 +16,12 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::account::registry::open_test_registry;
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::capabilities::{
     DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
 };
 use sidekicks_provider::driver::contract::params_and_results::{ListModelsParams, ListModesParams};
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
+use sidekicks_provider::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_descriptor_of};
 use sidekicks_provider::driver::test_registry::registry_of_first_providers;
 use sidekicks_session::run::engine::test_fixture::insert_run;
 use sidekicks_std::port_registration::PortRegistration;
@@ -96,7 +96,7 @@ async fn only_the_sessions_own_provider_reads_its_account_and_model() {
                     "mainAgent": {
                         "agentId": mint_uuid_v7().to_string(),
                         "binding": {
-                            "providerName": PROVIDERS[1].id,
+                            "providerName": STAND_IN_PROVIDERS[1].id,
                             "modelId": "model-1",
                             "effort": null,
                             "providerAccountId": account,
@@ -182,7 +182,7 @@ async fn every_binding_is_admitted_before_any_command_list_is_read() {
             .sources
             .providers
             .record_capabilities(
-                &PROVIDERS[index].provider_id(),
+                &STAND_IN_PROVIDERS[index].provider_id(),
                 DriverCapabilities {
                     flags: DriverCapabilityFlags::from_fn(|flag| {
                         offers_commands && flag == DriverCapabilityFlag::ProviderCommands
@@ -211,7 +211,8 @@ async fn every_binding_is_admitted_before_any_command_list_is_read() {
 async fn fixture(drivers: Vec<MockProviderDriver>) -> Fixture {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("the test makes a data folder");
-    let (accounts, _writer) = open_test_registry(&database, data_folder.path()).await;
+    let (accounts, _writer) =
+        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
     let session_id = test_session_id();
     insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
     let drivers = drivers
@@ -239,7 +240,7 @@ async fn fixture(drivers: Vec<MockProviderDriver>) -> Fixture {
     }
 }
 
-// Writes a live run of `agent_id`, queued for it, bound to the table's provider at `index`.
+// Writes a live run of `agent_id`, queued for it, bound to the stand-in provider at `index`.
 fn live_run_of_agent(fixture: &Fixture, agent_id: &AgentId, index: usize) {
     let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
     insert_run(&fixture.database, fixture.session_id, run_id, "running");
@@ -268,7 +269,7 @@ fn live_run_of_agent(fixture: &Fixture, agent_id: &AgentId, index: usize) {
             params![
                 format!("binding-{index}"),
                 run_id.text().as_str(),
-                PROVIDERS[index].id,
+                STAND_IN_PROVIDERS[index].id,
                 json!({
                     "providerAccountId": "account-1",
                     "resolvedExecutablePath": "/bin/provider"

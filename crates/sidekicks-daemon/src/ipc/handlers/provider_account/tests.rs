@@ -61,6 +61,7 @@ use sidekicks_provider::account::wake_helper::{MachineWakeHelper, ScriptedWakeHe
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::account::{ProviderSignInLegs, ProviderTokenStatusLegs};
+use sidekicks_provider::driver::stand_in_providers::stand_in_descriptor_of;
 use sidekicks_provider::driver::test_registry::{first_provider, registry_of_first_provider};
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
@@ -479,6 +480,7 @@ impl MethodInputs {
             Arc::clone(&reads),
             Arc::clone(&log.writer),
             data_folder.path().to_path_buf(),
+            stand_in_descriptor_of,
         ));
         let (keychain_folder, _, keychain) = test_keychain(KeychainService::ProviderTokens);
         let provider_tokens = Arc::new(CountingKeychain::new(keychain));
@@ -487,6 +489,7 @@ impl MethodInputs {
             Arc::clone(&reads),
             Arc::clone(&keychain),
             accounts.observed_auth_modes(),
+            stand_in_descriptor_of,
         ));
         let token_custody = Arc::new(ProviderTokenCustody::new(
             Arc::clone(&accounts),

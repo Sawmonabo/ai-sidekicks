@@ -496,13 +496,13 @@ mod tests {
     use sidekicks_contracts::wire::id::mint_uuid_v7;
     use sidekicks_contracts::wire::instant::WireInstant;
     use sidekicks_contracts::wire::text::ComposedText;
-    use sidekicks_provider::driver::PROVIDERS;
     use sidekicks_provider::driver::contract::MockProviderDriver;
     use sidekicks_provider::driver::contract::error::DriverError;
     use sidekicks_provider::driver::contract::params_and_results::{
         StandaloneTerminalActivity, StandaloneTerminalSession,
     };
     use sidekicks_provider::driver::session_messages::no_session_named;
+    use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
     use sidekicks_provider::driver::test_registry::registry_of_first_providers;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::schema::session_directory::insert_session_row;
@@ -517,7 +517,7 @@ mod tests {
     use crate::daemon::schema::schema_parts;
 
     fn provider(index: usize) -> ProviderId {
-        ProviderId::new(PROVIDERS[index].id.to_owned()).expect("a table id")
+        STAND_IN_PROVIDERS[index].provider_id()
     }
 
     fn entry(id: &str, name: &str, project: &str) -> SessionDirectoryEntry {
@@ -637,10 +637,10 @@ mod tests {
             .expect("the test records this machine");
         let planner: SessionId = test_session_id();
         insert_session_row(&reader, planner.text().as_str(), Some("planner"), None);
-        insert_lead(&database, planner, PROVIDERS[0].id);
+        insert_lead(&database, planner, STAND_IN_PROVIDERS[0].id);
         let archived: SessionId = test_session_id();
         insert_session_row(&reader, archived.text().as_str(), Some("reviewer"), None);
-        insert_lead(&database, archived, PROVIDERS[1].id);
+        insert_lead(&database, archived, STAND_IN_PROVIDERS[1].id);
         reader
             .execute(
                 "UPDATE sessions SET state = 'archived' WHERE id = ?1",
@@ -650,7 +650,7 @@ mod tests {
         // Killed by dropping the purge condition, which would list a session being deleted.
         let purged: SessionId = test_session_id();
         insert_session_row(&reader, purged.text().as_str(), Some("purged"), None);
-        insert_lead(&database, purged, PROVIDERS[0].id);
+        insert_lead(&database, purged, STAND_IN_PROVIDERS[0].id);
         reader
             .execute(
                 "UPDATE sessions SET state = ?2 WHERE id = ?1",
@@ -722,7 +722,7 @@ mod tests {
                 cause: format!(
                     "{}'s sessions typed in a terminal could not be read: the provider driver \
                      failed: starting",
-                    PROVIDERS[0].name()
+                    STAND_IN_PROVIDERS[0].name()
                 ),
             }]
         );

@@ -46,7 +46,7 @@ impl TestStart {
         }
     }
 
-    /// The providers of `drivers`, registered as the table's first providers in order and built as
+    /// The providers of `drivers`, registered as the first stand-in providers in order and built as
     /// the daemon's start builds them, on this start's database and home; each driver keeps no
     /// private folder.
     pub(crate) async fn build(&self, drivers: Vec<MockProviderDriver>) -> Providers {

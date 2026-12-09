@@ -41,8 +41,8 @@ use super::daemon_services::{
 use super::held_calls::init;
 use super::starts::{ScriptedStartRecord, ScriptedStarts};
 use super::{
-    SCRIPTED_PROVIDER_SESSION_ID, binding_id, exit_scripted_process, hand_scripted_frame,
-    scripted_posture, scripted_staged_changes,
+    SCRIPTED_PROVIDER_SESSION_ID, binding_id, claude_test_driver_services, exit_scripted_process,
+    hand_scripted_frame, scripted_posture, scripted_staged_changes,
 };
 use crate::bounded_poll::poll_until;
 use crate::command::channel::test_support::link_command_helpers;
@@ -60,9 +60,7 @@ use crate::driver::session_control::{
     CloseSessionParams, CreateSessionParams, DriverResumeResult, ResumeSessionParams,
     SessionAccountPin, SessionCloseCause,
 };
-use crate::driver::test_registry::{
-    new_agent_id, new_run_id, new_session_id, test_driver_services,
-};
+use crate::driver::test_registry::{new_agent_id, new_run_id, new_session_id};
 use crate::driver::{
     AccountFoldersError, CurrentProviderAccount, DriverServices, ProviderAccountFolders,
     ProviderAccountReader, SessionSpawnContext, SessionSpawnContextResolver,
@@ -411,7 +409,7 @@ impl ScriptedDriver {
                 None,
                 watch::channel(0).1,
             )),
-            ..test_driver_services()
+            ..claude_test_driver_services()
         };
         let ports = &base.ports;
         let default_folder = home.join(".claude");

@@ -15,10 +15,10 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::unanswered;
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort as _;
 use sidekicks_store::database::writer::test_file::test_session_id;
 
@@ -276,7 +276,7 @@ async fn a_press_reaches_the_blocked_runs_own_provider_with_the_whole_record() {
             "INSERT INTO runtime_bindings (id, run_id, provider_name, contract_version,
                cli_version_raw, created_at, updated_at)
              VALUES ('helper-binding', ?1, ?2, '1.0.0', '1.0.0', '', '')",
-            params![helper_run.text().as_str(), PROVIDERS[1].id],
+            params![helper_run.text().as_str(), STAND_IN_PROVIDERS[1].id],
         )
         .expect("the test binds the helper's run to the second provider");
     fixture.open_call(helper_run, "call-1").await;

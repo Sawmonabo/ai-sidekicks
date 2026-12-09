@@ -16,7 +16,6 @@ use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::command::CommandId;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
@@ -28,10 +27,9 @@ use sidekicks_provider::command::channel::stop::StoppedCommandParties;
 use sidekicks_provider::command::running_set::{
     RunningCommandSets, TestCommandStart, test_bound_running_command_sets,
 };
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::run_control::HelperStopOutcome;
-use sidekicks_provider::driver::test_registry::registry_of_first_provider;
+use sidekicks_provider::driver::test_registry::{first_provider, registry_of_first_provider};
 use sidekicks_provider::port::running_command_publisher::CommandStopCause;
 use sidekicks_session::agent_tree::schema::schema_parts as agent_tree_schema_parts;
 use sidekicks_session::agent_tree::store::{NewAgentTreeNode, insert_node};
@@ -177,7 +175,7 @@ async fn scene() -> Scene {
     let log = open_log(&database, None).await;
     let session_id = test_session_id();
     insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
-    let lead = insert_lead(&database, session_id, PROVIDERS[0].id);
+    let lead = insert_lead(&database, session_id, first_provider().as_str());
     let lead_run = test_run_id();
     insert_run(&database, session_id, lead_run, "running");
     Scene {
@@ -269,7 +267,7 @@ impl Scene {
         let started = json!({
             "sessionId": self.session_id,
             "runId": self.lead_run,
-            "provider": PROVIDERS[0].id,
+            "provider": first_provider().as_str(),
             "subagentId": subagent_id,
             "childRunId": own_run,
         });
@@ -283,7 +281,7 @@ impl Scene {
         let node = insert_node(&NewAgentTreeNode {
             child_handle: ChildHandle::new(mint_uuid_v7().to_string()).expect("a child handle"),
             session_id: self.session_id,
-            provider_name: ProviderId::new(PROVIDERS[0].id.to_owned()).expect("a provider id"),
+            provider_name: first_provider(),
             subagent_id: subagent_id.to_owned(),
             parent_subagent_id: None,
             parent_child_handle: None,

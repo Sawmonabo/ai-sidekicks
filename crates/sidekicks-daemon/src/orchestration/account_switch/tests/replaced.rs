@@ -14,12 +14,12 @@ use sidekicks_contracts::provider::account::record::{
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::contract::account::{
     FirstRequestAfterMove, ProviderSwitchLegs, SessionAccountMove, SessionToMove,
     SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 
@@ -107,7 +107,13 @@ async fn two_switches_during_held_moves_record_each_landing_once_on_the_newest_a
     for _ in 0..2 {
         sessions.push(
             fixture
-                .session(PROVIDERS[0].id, &old, None, PermissionLevel::Ask, true)
+                .session(
+                    STAND_IN_PROVIDERS[0].id,
+                    &old,
+                    None,
+                    PermissionLevel::Ask,
+                    true,
+                )
                 .await,
         );
     }
@@ -158,7 +164,13 @@ async fn a_switch_back_during_held_moves_lands_each_session_on_the_account_it_ra
         .register(ProviderAccountHealthState::Authenticated)
         .await;
     let session = fixture
-        .session(PROVIDERS[0].id, &ran_on, None, PermissionLevel::Ask, true)
+        .session(
+            STAND_IN_PROVIDERS[0].id,
+            &ran_on,
+            None,
+            PermissionLevel::Ask,
+            true,
+        )
         .await;
 
     let away = fixture

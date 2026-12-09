@@ -24,10 +24,8 @@ use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::resolver::credential_home_folders;
 use crate::driver::contract::account::ProviderAccountLegs;
 use crate::driver::schema::schema_parts;
-
-fn provider(id: &str) -> ProviderId {
-    ProviderId::new(id.to_owned()).expect("a test provider id")
-}
+use crate::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_descriptor_of};
+use crate::driver::test_registry::{first_provider, second_provider};
 
 fn observation(state: ProviderAccountHealthState) -> HealthObservation {
     HealthObservation {
@@ -50,14 +48,12 @@ pub(crate) fn create_workflow_steps_table(database: &TestDatabase) {
         .expect("the test makes the workflow steps' table");
 }
 
-/// Mints a `provider_id` account and admits it signed in.
+/// Mints an account of `provider` and admits it signed in.
 pub(crate) async fn register(
     registry: &ProviderAccountRegistry,
-    provider_id: &str,
+    provider: ProviderId,
 ) -> RegisteredAccount {
-    let minted = registry
-        .mint(provider(provider_id))
-        .expect("the account is minted");
+    let minted = registry.mint(provider).expect("the account is minted");
     registry
         .admit(
             &minted,
@@ -87,8 +83,9 @@ fn generation(value: u64) -> CredentialGeneration {
 async fn only_a_probe_crossing_from_the_last_told_state_moves_the_generation() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, writer) = open_test_registry(&database, data_folder.path()).await;
-    let account = register(&registry, "claude").await;
+    let (registry, writer) =
+        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let account = register(&registry, first_provider()).await;
     let id = &account.account_id;
     assert_eq!(account.credential_generation, generation(1));
 
@@ -188,11 +185,12 @@ fn statement(sql: &'static str) -> WriteStatement {
 async fn concurrent_handovers_leave_one_current_account() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, writer) = open_test_registry(&database, data_folder.path()).await;
-    let first = register(&registry, "claude").await;
-    let second = register(&registry, "claude").await;
-    let third = register(&registry, "claude").await;
-    let other_provider = register(&registry, "codex").await;
+    let (registry, writer) =
+        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let first = register(&registry, first_provider()).await;
+    let second = register(&registry, first_provider()).await;
+    let third = register(&registry, first_provider()).await;
+    let other_provider = register(&registry, second_provider()).await;
     assert!(first.is_default && !second.is_default && !third.is_default);
 
     let (to_second, to_third) = tokio::join!(
@@ -203,7 +201,7 @@ async fn concurrent_handovers_leave_one_current_account() {
     to_third.expect("the second handover lands");
 
     let current: Vec<ProviderAccountId> = registry
-        .list(Some(provider("claude")))
+        .list(Some(first_provider()))
         .await
         .expect("the accounts read")
         .into_iter()
@@ -259,9 +257,10 @@ async fn concurrent_handovers_leave_one_current_account() {
 async fn every_registered_home_is_the_one_minted_under_the_data_folder() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
-    register(&registry, "claude").await;
-    register(&registry, "codex").await;
+    let (registry, _writer) =
+        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    register(&registry, first_provider()).await;
+    register(&registry, second_provider()).await;
 
     let accounts = registry.list(None).await.expect("the accounts read");
     assert_eq!(accounts.len(), 2);
@@ -283,15 +282,16 @@ async fn every_registered_home_is_the_one_minted_under_the_data_folder() {
 async fn no_refusal_or_printed_account_carries_a_home_path() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
-    let account = register(&registry, "claude").await;
+    let (registry, _writer) =
+        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
+    let account = register(&registry, first_provider()).await;
     let home = account
         .credential_home
         .path()
         .to_string_lossy()
         .into_owned();
     let minted = registry
-        .mint(provider("claude"))
+        .mint(first_provider())
         .expect("a second account is minted");
     let minted_home = minted.home().path().to_string_lossy().into_owned();
 
@@ -302,9 +302,10 @@ async fn no_refusal_or_printed_account_carries_a_home_path() {
         .expect_err("an unknown account is refused");
     let full_folder = tempfile::tempdir().expect("a data folder whose homes folder is a file");
     std::fs::write(full_folder.path().join("accounts"), b"").expect("the file is made");
-    let (blocked, _blocked_writer) = open_test_registry(&database, full_folder.path()).await;
+    let (blocked, _blocked_writer) =
+        open_test_registry(&database, full_folder.path(), stand_in_descriptor_of).await;
     let unmade = blocked
-        .mint(provider("claude"))
+        .mint(first_provider())
         .expect_err("a home under a file cannot be made");
     assert!(matches!(
         unmade,
@@ -353,21 +354,22 @@ fn error_chain(error: &(dyn Error + 'static)) -> Vec<String> {
 async fn a_new_account_s_home_is_signed_out_before_it_goes_and_kept_when_refused() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
+    let (registry, _writer) =
+        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
     let [signed_out, refused, unsigned] = [(); 3].map(|()| {
         let minted = registry
-            .mint(provider("claude"))
+            .mint(first_provider())
             .expect("the account is minted");
         fs::write(minted.home().path().join("settings.json"), "{}").expect("a file in the home");
         minted
     });
     let sign_outs = Arc::new(RecordedSignOuts::refusing([refused.account_id().clone()]));
     let legs = HashMap::from([(
-        provider("claude"),
+        first_provider(),
         Arc::clone(&sign_outs) as Arc<dyn ProviderAccountLegs>,
     )]);
     let expected = [&signed_out, &refused].map(|minted| {
-        let folders = credential_home_folders(minted.provider(), minted.home());
+        let folders = credential_home_folders(Some(STAND_IN_PROVIDERS[0]), minted.home());
         (minted.account_id().clone(), folders)
     });
     let gone = [&signed_out, &unsigned].map(|minted| minted.home().path().to_path_buf());

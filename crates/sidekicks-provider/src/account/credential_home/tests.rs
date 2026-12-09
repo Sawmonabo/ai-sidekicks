@@ -8,7 +8,6 @@ use sidekicks_contracts::daemon::data::DataEraseAccountListing;
 use sidekicks_contracts::provider::account::record::{
     BillingMode, ProviderAccountHealthState, ProviderAccountId,
 };
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::{has_file_mode, real_path};
 use sidekicks_store::data_folder::agent_memory_folder;
@@ -31,14 +30,15 @@ use crate::account::resolver::credential_home_folders;
 use crate::driver::ProviderAccountFolders;
 use crate::driver::contract::account::ProviderAccountLegs;
 use crate::driver::schema::schema_parts;
+use crate::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_descriptor_of};
+use crate::driver::test_registry::first_provider;
 
-fn claude() -> ProviderId {
-    ProviderId::new("claude".to_owned()).expect("the Claude Code provider id")
-}
-
-// A Claude Code account admitted signed in.
+// An account of the first stand-in provider, which keeps an agent-memory folder and a credential
+// store folder in its home, admitted signed in.
 async fn admit_signed_in(registry: &ProviderAccountRegistry) -> RegisteredAccount {
-    let minted = registry.mint(claude()).expect("the account is minted");
+    let minted = registry
+        .mint(first_provider())
+        .expect("the account is minted");
     registry
         .admit(
             &minted,
@@ -64,7 +64,8 @@ async fn admit_signed_in(registry: &ProviderAccountRegistry) -> RegisteredAccoun
 async fn a_reset_leaves_a_husked_home_that_reads_signed_out_and_keeps_its_folder() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
+    let (registry, _writer) =
+        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
     let account = admit_signed_in(&registry).await;
     let home = account.credential_home.path();
     fs::create_dir_all(home.join("projects/a-project")).expect("a project folder is made");
@@ -113,17 +114,17 @@ async fn a_reset_leaves_a_husked_home_that_reads_signed_out_and_keeps_its_folder
     );
 }
 
-// A Claude Code home's `agent-memory` is the daemon's one all-projects memory folder, and its
-// credential store folder stands from the mint, readable by its owner alone. Killed by the link
-// aimed at the person's own Claude Code memory folder, or at none, or by a mint that leaves the
-// store folder to the provider.
+// A home's `agent-memory`, where its provider keeps its agents' memory, is the daemon's one
+// all-projects memory folder, and its credential store folder stands from the mint, readable by its
+// owner alone. Killed by the link aimed at the person's own memory folder, or at none, or by a mint
+// that leaves the store folder to the provider.
 #[test]
-fn a_claude_code_home_s_agent_memory_resolves_to_the_all_projects_folder() {
+fn a_home_s_agent_memory_resolves_to_the_all_projects_folder() {
     let data_folder = tempfile::tempdir().expect("a data folder");
     let account_id = ProviderAccountId::new("0123456789abcdef0123456789abcdef".to_owned())
         .expect("a test account id");
 
-    let home = create_credential_home(data_folder.path(), &claude(), &account_id)
+    let home = create_credential_home(data_folder.path(), Some(STAND_IN_PROVIDERS[0]), &account_id)
         .expect("the home is made");
 
     assert_eq!(
@@ -151,7 +152,8 @@ fn a_claude_code_home_s_agent_memory_resolves_to_the_all_projects_folder() {
 async fn every_home_the_erase_deletes_is_signed_out_and_a_refused_one_is_answered() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, writer) = open_test_registry(&database, data_folder.path()).await;
+    let (registry, writer) =
+        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
     // The workflow crate's table, cut to the columns the removal's guard reads.
     writer
         .write(vec![WriteStatement {
@@ -180,9 +182,12 @@ async fn every_home_the_erase_deletes_is_signed_out_and_a_refused_one_is_answere
         .delete_marked_account(&removed.account_id)
         .await
         .expect("the row goes");
-    let unfinished = registry.mint(claude()).expect("an account is minted");
+    let unfinished = registry
+        .mint(first_provider())
+        .expect("an account is minted");
     let gone = ProviderAccountId::new("account-gone".to_owned()).expect("a test account id");
-    mark_removed(data_folder.path(), &gone, &claude()).expect("a home with no folder is marked");
+    mark_removed(data_folder.path(), &gone, &first_provider())
+        .expect("a home with no folder is marked");
     writer
         .write(vec![WriteStatement {
             sql: Cow::Borrowed(
@@ -209,7 +214,11 @@ async fn every_home_the_erase_deletes_is_signed_out_and_a_refused_one_is_answere
     let answered = sign_out_every_home(
         &reads,
         data_folder.path(),
-        &HashMap::from([(claude(), Arc::clone(&legs) as Arc<dyn ProviderAccountLegs>)]),
+        stand_in_descriptor_of,
+        &HashMap::from([(
+            first_provider(),
+            Arc::clone(&legs) as Arc<dyn ProviderAccountLegs>,
+        )]),
         Duration::from_secs(5),
     )
     .await
@@ -233,7 +242,7 @@ async fn every_home_the_erase_deletes_is_signed_out_and_a_refused_one_is_answere
             DataEraseAccountListing::SignInUnfinished,
         ),
     ]
-    .map(|(account_id, listing)| (account_id, claude(), listing));
+    .map(|(account_id, listing)| (account_id, first_provider(), listing));
     expected_failed.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
     assert_eq!(failed, expected_failed);
     let mut signed_out = legs.signed_out();
@@ -244,7 +253,12 @@ async fn every_home_the_erase_deletes_is_signed_out_and_a_refused_one_is_answere
         (removed.account_id, removed.credential_home),
         (unfinished.account_id().clone(), unfinished.home().clone()),
     ]
-    .map(|(account_id, home)| (account_id, credential_home_folders(&claude(), &home)));
+    .map(|(account_id, home)| {
+        (
+            account_id,
+            credential_home_folders(Some(STAND_IN_PROVIDERS[0]), &home),
+        )
+    });
     expected.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
     assert_eq!(signed_out, expected);
 }

@@ -21,11 +21,11 @@ use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_mcp::client::McpClient;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::SessionCloseCause;
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::{
     registrations_of_mock_drivers, registry_of_first_provider, test_driver_services,
 };
@@ -368,7 +368,7 @@ async fn a_purge_keeps_rows_and_stop_intent_until_its_provider_steps_succeed() {
                      '{\"providerAccountId\":\"account-1\",
                        \"resolvedExecutablePath\":\"/bin/provider\"}',
                      '2026-10-19T09:00:00.000Z', '2026-10-19T09:00:00.000Z')",
-            params![mint_uuid_v7().to_string(), run_id, PROVIDERS[0].id],
+            params![mint_uuid_v7().to_string(), run_id, STAND_IN_PROVIDERS[0].id,],
         )
         .expect("the test writes the binding");
     stop_intent

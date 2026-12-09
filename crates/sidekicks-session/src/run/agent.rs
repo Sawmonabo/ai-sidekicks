@@ -500,7 +500,7 @@ mod tests {
     use sidekicks_contracts::run::id::RunId;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
-    use sidekicks_provider::driver::PROVIDERS;
+    use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
     use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
     use sidekicks_store::events::session::read::session_read_bound;
 
@@ -599,7 +599,7 @@ mod tests {
     // from the binding alone.
     #[test]
     fn the_lead_moves_with_its_own_switches_and_session_long_reroutes_only() {
-        let (first, second) = (PROVIDERS[0].id, PROVIDERS[1].id);
+        let (first, second) = (STAND_IN_PROVIDERS[0].id, STAND_IN_PROVIDERS[1].id);
         let lead = mint_uuid_v7().to_string();
         let other = mint_uuid_v7().to_string();
         let mut log = Log::new();

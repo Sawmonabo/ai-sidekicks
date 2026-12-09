@@ -381,8 +381,8 @@ mod tests {
 
     use rusqlite::types::Value;
     use sidekicks_provider::account::homes::{account_home_diagnostic_folders, switching_homes};
-    use sidekicks_provider::driver::PROVIDERS;
     use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
+    use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
     use sidekicks_provider::driver::test_registry::registry_of_first_providers;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
@@ -418,7 +418,7 @@ mod tests {
     }
 
     // A pass deletes whole every diagnostic file past the bound and keeps a newer one of each kind:
-    // the service log, each bucket, the crash dumps and reports, and every folder each provider's
+    // the service log, each bucket, the crash dumps and reports, and every folder each stand-in's
     // descriptor names in its account home, where a session's file of the same age stays; a file in
     // `logs/` that is no log stays too, and so do a partial dump and a write's temporary file, the
     // crash pass's; each account home's driver is asked once to expire what its provider keeps
@@ -460,15 +460,15 @@ mod tests {
             expired.push(bucket.join("2026-10-01.ndjson"));
             kept_new.push(bucket.join("2026-10-21.ndjson"));
         }
-        let homes: Vec<tempfile::TempDir> = PROVIDERS
+        let homes: Vec<tempfile::TempDir> = STAND_IN_PROVIDERS
             .iter()
             .map(|_| tempfile::tempdir().expect("an account home is made"))
             .collect();
-        // The last provider has no driver in the registry.
-        let driven_count = PROVIDERS.len() - 1;
+        // The last stand-in provider has no driver in the registry.
+        let driven_count = STAND_IN_PROVIDERS.len() - 1;
         let started = SystemTime::now();
         let mut drivers: Vec<Arc<dyn ProviderDriver>> = Vec::new();
-        for (index, (descriptor, home)) in PROVIDERS.iter().zip(&homes).enumerate() {
+        for (index, (descriptor, home)) in STAND_IN_PROVIDERS.iter().zip(&homes).enumerate() {
             let home = home.path();
             log.writer
                 .write(vec![WriteStatement {
@@ -545,7 +545,7 @@ mod tests {
             assert!(path.exists(), "{} is kept", path.display());
         }
     }
-    // A pass expires each provider's switching home as it does an account home, with no account
+    // A pass expires each stand-in's switching home as it does an account home, with no account
     // registered: the folders its descriptor names in it lose what is past the bound and keep
     // what is newer, a session's file of the same age stays, and its driver is asked once about
     // that home. Killed by the switching homes left out of the pass, and by the driver never asked
@@ -566,7 +566,8 @@ mod tests {
         let data_folder = tempfile::tempdir().expect("the data folder is made");
         let data = data_folder.path();
         let unasked = || -> Arc<dyn ProviderDriver> { Arc::new(MockProviderDriver::new()) };
-        let named = registry_of_first_providers(PROVIDERS.iter().map(|_| unasked()).collect());
+        let named =
+            registry_of_first_providers(STAND_IN_PROVIDERS.iter().map(|_| unasked()).collect());
         let homes = switching_homes(&named, data);
         assert!(!homes.is_empty(), "a provider keeps a switching home");
         let (mut expired, mut kept_old, mut kept_new) = (Vec::new(), Vec::new(), Vec::new());
@@ -582,7 +583,7 @@ mod tests {
             }
         }
         let started = SystemTime::now();
-        let drivers: Vec<Arc<dyn ProviderDriver>> = PROVIDERS
+        let drivers: Vec<Arc<dyn ProviderDriver>> = STAND_IN_PROVIDERS
             .iter()
             .map(|descriptor| {
                 let mut driver = MockProviderDriver::new();

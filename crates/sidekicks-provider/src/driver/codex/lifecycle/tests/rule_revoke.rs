@@ -8,10 +8,12 @@ use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 
 use super::super::CodexDriver;
+use crate::driver::codex::DESCRIPTOR;
+use crate::driver::codex::session::test_fixture::codex_test_driver_services;
 use crate::driver::codex::session::test_fixture::one_folder::OneFolder;
 use crate::driver::schema::schema_parts;
 use crate::driver::session_control::RevokeRuleParams;
-use crate::driver::test_registry::{new_session_id, test_driver_services};
+use crate::driver::test_registry::new_session_id;
 use crate::port::run_host::test_host::RecordingRunEngine;
 use crate::runtime_binding::test_store::{record_session_leg, test_provider_account_id};
 
@@ -38,7 +40,7 @@ async fn a_revoke_reads_the_rules_of_the_sessions_own_account_home() {
     std::fs::create_dir_all(project_folder.join(".codex/rules")).expect("the project's rules");
     std::fs::write(&own_file, KEPT_RULE_LINE).expect("the project's rule is written");
 
-    let services = test_driver_services();
+    let services = codex_test_driver_services();
     let engine = Arc::new(RecordingRunEngine::default());
     assert!(
         services
@@ -61,6 +63,7 @@ async fn a_revoke_reads_the_rules_of_the_sessions_own_account_home() {
         &database,
         &engine,
         session_id,
+        DESCRIPTOR.provider_id(),
         test_provider_account_id(),
         "thread",
     )

@@ -263,6 +263,7 @@ pub(super) mod tests {
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_platforms::NEEDS_LOOPBACK_HOLDER_PROBE;
     use sidekicks_provider::bearer_token::BearerToken;
+    use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
     use sidekicks_provider::port::tool_server_route::ToolServerConversation;
     use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
     use tempfile::TempDir;
@@ -275,11 +276,11 @@ pub(super) mod tests {
     use crate::tools::entries::{ToolServerEntries, ToolServerEntryGuard};
     use crate::tools::server::ToolServerPath;
 
-    /// A Codex session the tests route to.
-    pub(in crate::tools) const CODEX_SESSION: &str = "0192f3a4-5b6c-7d8e-9f01-23456789abce";
+    /// A session the tests route to.
+    pub(in crate::tools) const FIRST_SESSION: &str = "0192f3a4-5b6c-7d8e-9f01-23456789abcd";
 
-    /// A Claude Code session the tests route to.
-    pub(in crate::tools) const CLAUDE_SESSION: &str = "0192f3a4-5b6c-7d8e-9f01-23456789abcd";
+    /// A second session the tests route to.
+    pub(in crate::tools) const SECOND_SESSION: &str = "0192f3a4-5b6c-7d8e-9f01-23456789abce";
 
     /// A tool server that answers only the handshake and pings.
     struct Stub;
@@ -361,8 +362,8 @@ pub(super) mod tests {
         }
     }
 
-    /// Adds a Codex spawn's entry for `session` on the daemon's own server. Answers its guard,
-    /// its route's path and its secret.
+    /// Adds the second stand-in provider's spawn entry for `session` on the daemon's own server.
+    /// Answers its guard, its route's path and its secret.
     pub(in crate::tools) fn add_spawn(
         entries: &ToolServerEntries,
         session: &str,
@@ -376,7 +377,7 @@ pub(super) mod tests {
             server_name: DAEMON_TOOL_SERVER_NAME.to_owned(),
         };
         let guard = entries.insert(
-            spawn_at(&path, "codex"),
+            spawn_at(&path, STAND_IN_PROVIDERS[1].id),
             vec![(DAEMON_TOOL_SERVER_NAME, token)],
         );
         (guard, path.to_string(), secret)
@@ -451,7 +452,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn either_revision_is_handed_an_id_and_served_with_no_kept_session() {
         let served = serve_stub().await;
-        let (_spawn, path, secret) = add_spawn(&served.entries, CODEX_SESSION);
+        let (_spawn, path, secret) = add_spawn(&served.entries, SECOND_SESSION);
         let calls = ["2025-11-25", "2025-06-18"]
             .into_iter()
             .flat_map(|revision| {

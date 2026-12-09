@@ -24,10 +24,10 @@ use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::real_path;
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::registry::test_token;
 use sidekicks_provider::driver::session_control::StartingLevel;
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::{first_provider, registry_of_first_provider};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::TestDatabase;
@@ -151,7 +151,7 @@ impl Fixture {
                  '2026-10-21T09:00:00.000Z')",
                 params![
                     account,
-                    PROVIDERS[0].id,
+                    STAND_IN_PROVIDERS[0].id,
                     scratch_root.join(account).to_string_lossy(),
                     is_default
                 ],

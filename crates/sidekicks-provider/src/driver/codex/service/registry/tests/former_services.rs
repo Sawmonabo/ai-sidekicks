@@ -12,12 +12,11 @@ use super::stand_in::{
     is_running, send_signal, services_on, stand_in_services, this_daemon,
     wait_for_end_and_record_removal, wait_until_gone,
 };
-use crate::driver::PROVIDER_REGISTRATIONS;
-use crate::driver::codex::DESCRIPTOR;
 use crate::driver::codex::service::home::CodexHomeKind;
 use crate::driver::codex::service::record::{LastingServiceRecord, LastingServiceRecordFile};
 use crate::driver::codex::service::registry::home_socket_path;
 use crate::driver::codex::service::supervisor::test_service::{ProgramPerHome, STOP_IGNORED_NAME};
+use crate::driver::codex::stop_recorded_services;
 use crate::driver::daemon_stop::{DaemonStopIntent, daemon_stop_deadline};
 use crate::runtime_binding::test_store::test_provider_account_id;
 
@@ -173,8 +172,8 @@ async fn a_daemon_stop_kills_a_service_that_ignores_its_stop_at_the_deadline() {
 }
 
 // Fails when the erase leaves a draining service to a drain whose record it deletes, leaves a
-// record behind, only logs a failure, such as a record whose file cannot be read, signals a
-// recorded id a later process took, or when Codex's entry in the table ends no recorded service.
+// record behind, only logs a failure, such as a record whose file cannot be read, or signals a
+// recorded id a later process took.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_erase_ends_every_recorded_service_a_draining_one_too_and_answers_each_failure() {
     if !CAN_LINK_A_SOCKET || !CAN_BIND_A_SOCKET_LISTENER {
@@ -223,13 +222,6 @@ async fn the_erase_ends_every_recorded_service_a_draining_one_too_and_answers_ea
     // A folder where the record's file belongs fails every read, unlike a file that only does not
     // parse, which the read removes.
     std::fs::create_dir(unreadable_record.path()).expect("the folder is made");
-    let stop_recorded_services = PROVIDER_REGISTRATIONS
-        .iter()
-        .find(|registration| registration.descriptor.id == DESCRIPTOR.id)
-        .and_then(|registration| registration.recorded_services)
-        .map(|services| services.stop)
-        .expect("Codex's entry ends its recorded services");
-
     let stopped = stop_recorded_services(&services.dependencies.data_folder).await;
     let is_first_gone = wait_until_gone(first_process).await;
     let is_second_gone = wait_until_gone(second_process).await;

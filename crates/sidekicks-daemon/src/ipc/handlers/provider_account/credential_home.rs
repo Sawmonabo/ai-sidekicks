@@ -55,7 +55,8 @@ pub(super) fn register_provider_account_credential_home_reset(
                         provider: account.provider.clone(),
                     }))
                 })?;
-                let folders = credential_home_folders(&account.provider, &account.credential_home);
+                let descriptor = sources.accounts.provider_descriptor(&account.provider);
+                let folders = credential_home_folders(descriptor, &account.credential_home);
                 let credential_generation = reset_credential_home(
                     &sources.accounts,
                     &sources.home_lock,

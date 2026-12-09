@@ -53,7 +53,8 @@ use crate::driver::contract::error::DriverError;
 use crate::driver::ports::{
     HeldRequest, RequestHeldListener, SessionlessOutcome, SessionlessRequest,
 };
-use crate::driver::test_registry::new_session_id;
+use crate::driver::stand_in_providers::stand_in_descriptor_of;
+use crate::driver::test_registry::{first_provider, new_session_id, second_provider};
 use crate::driver::{
     AccountFoldersError, CurrentProviderAccount, ProviderAccountFolders, ProviderAccountReader,
 };
@@ -136,7 +137,7 @@ pub(super) struct Fixture {
 
 impl Fixture {
     // An observer over `database` reading through `legs`, on `clock`, with scripted turns on
-    // Claude Code and Codex.
+    // both stand-in providers.
     pub(super) async fn open(
         database: &TestDatabase,
         data_folder: &Path,
@@ -156,6 +157,7 @@ impl Fixture {
             Arc::clone(&reads),
             Arc::clone(&writer),
             data_folder.to_owned(),
+            stand_in_descriptor_of,
         ));
         let home_lock = Arc::new(AccountHomeLock::default());
         let accounts_in_flight = Arc::new(AccountsInFlight::default());
@@ -167,7 +169,7 @@ impl Fixture {
         ));
         let (keychain_folder, _, keychain) = test_keychain(KeychainService::ProviderTokens);
         let legs = Arc::new(legs);
-        let turns: HashMap<ProviderId, Arc<ScriptedTurns>> = [claude(), codex()]
+        let turns: HashMap<ProviderId, Arc<ScriptedTurns>> = [first_provider(), second_provider()]
             .into_iter()
             .map(|provider| (provider, Arc::default()))
             .collect();
@@ -181,8 +183,8 @@ impl Fixture {
             })
             .collect();
         let token_limits_legs = HashMap::from([(
-            claude(),
-            Arc::clone(&turns[&claude()]) as Arc<dyn ProviderTokenLimitsLegs>,
+            first_provider(),
+            Arc::clone(&turns[&first_provider()]) as Arc<dyn ProviderTokenLimitsLegs>,
         )]);
         let usage = Arc::new(RecordedQuotaSets::default());
         let wakes = Arc::new(ScriptedWakeHelper::new(WakeHelperStatus::Installed));
@@ -195,7 +197,10 @@ impl Fixture {
         let observer = ProviderAccountObserver::new(ProviderAccountObserverDeps {
             registry: Arc::clone(&registry),
             account_reader: Arc::new(HomeFolders(Arc::clone(&registry))),
-            legs: HashMap::from([(claude(), Arc::clone(&legs) as Arc<dyn ProviderObserveLegs>)]),
+            legs: HashMap::from([(
+                first_provider(),
+                Arc::clone(&legs) as Arc<dyn ProviderObserveLegs>,
+            )]),
             window_turn_legs,
             token_limits_legs,
             token_custody: Arc::new(ProviderTokenCustody::new(
@@ -236,9 +241,9 @@ impl Fixture {
         }
     }
 
-    // Admits a signed-in Claude Code account, observed at the clock's time.
+    // Admits a signed-in account of the first stand-in provider, observed at the clock's time.
     pub(super) async fn register(&self) -> RegisteredAccount {
-        self.register_on(claude(), None).await
+        self.register_on(first_provider(), None).await
     }
 
     // Admits a signed-in `provider` account whose status read reported `observed_auth_mode`.
@@ -553,7 +558,7 @@ impl ProviderAccountReader for HomeFolders {
                 .await
                 .map_err(|_unregistered| AccountFoldersError::NotFound)?;
             Ok(credential_home_folders(
-                &account.provider,
+                self.0.provider_descriptor(&account.provider),
                 &account.credential_home,
             ))
         }
@@ -588,14 +593,6 @@ impl ProviderAccountReader for HomeFolders {
     ) -> BoxFuture<'_, Result<Option<SecretString>, Box<dyn Error + Send + Sync>>> {
         async { Ok(None) }.boxed()
     }
-}
-
-pub(super) fn claude() -> ProviderId {
-    ProviderId::new("claude".to_owned()).expect("the Claude Code provider id")
-}
-
-pub(super) fn codex() -> ProviderId {
-    ProviderId::new("codex".to_owned()).expect("the Codex provider id")
 }
 
 // Each usage row of `account`: its session and the generation it was charged to.

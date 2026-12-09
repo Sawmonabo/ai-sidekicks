@@ -236,9 +236,9 @@ mod tests {
     use sidekicks_contracts::wire::text::FreeFormText;
     use sidekicks_ipc::registry::HandlerError;
     use sidekicks_provider::account::registry::open_test_registry;
-    use sidekicks_provider::driver::PROVIDERS;
     use sidekicks_provider::driver::capabilities::{DriverCapabilities, DriverCapabilityFlags};
     use sidekicks_provider::driver::contract::MockProviderDriver;
+    use sidekicks_provider::driver::stand_in_providers::stand_in_descriptor_of;
     use sidekicks_provider::driver::test_registry::{first_provider, registry_of_first_provider};
     use sidekicks_std::port_registration::PortRegistration;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -259,7 +259,7 @@ mod tests {
         let schema = database.opener()().expect("the test creates its database");
         let session_id = test_session_id();
         insert_session_row(&schema, session_id.text().as_str(), None, None);
-        insert_lead(&database, session_id, PROVIDERS[0].id);
+        insert_lead(&database, session_id, first_provider().as_str());
         let mut driver = MockProviderDriver::new();
         driver.expect_subscribe_provider_commands().never();
         let providers = registry_of_first_provider(Arc::new(driver));
@@ -282,9 +282,13 @@ mod tests {
             price_list: Arc::new(PortRegistration::new("price list")),
             // No account is read, so the homes' folder is never made.
             accounts: Arc::new(
-                open_test_registry(&database, &database.path().with_file_name("data"))
-                    .await
-                    .0,
+                open_test_registry(
+                    &database,
+                    &database.path().with_file_name("data"),
+                    stand_in_descriptor_of,
+                )
+                .await
+                .0,
             ),
         };
 

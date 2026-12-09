@@ -125,7 +125,6 @@ mod tests {
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::text::FreeFormText;
     use sidekicks_ipc::registry::HandlerError;
-    use sidekicks_provider::driver::PROVIDERS;
     use sidekicks_provider::driver::test_registry::first_provider;
     use sidekicks_queue::provider_session::errors::ProviderSessionError;
 
@@ -155,7 +154,7 @@ mod tests {
         Failure::ResumeRefused(RecoveryCondition::RecoveryNeeded),
         RefusalCode::ProviderUnavailable,
         json!({
-            "providerId": PROVIDERS[0].id,
+            "providerId": first_provider().as_str(),
             "recoveryCondition": "recoveryNeeded",
             "providerFailureDetail": "the process exited",
         })
@@ -164,7 +163,7 @@ mod tests {
         Failure::ResumeRefused(RecoveryCondition::ReauthRequired),
         RefusalCode::ProviderAccountNotAuthenticated,
         json!({
-            "providerId": PROVIDERS[0].id,
+            "providerId": first_provider().as_str(),
             "providerFailureDetail": "the process exited",
         })
     )]

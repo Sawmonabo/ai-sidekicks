@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 
 use super::start_params;
 use crate::driver::ProviderAccountFolders;
+use crate::driver::claude::DESCRIPTOR;
 use crate::driver::claude::account::credentials::SECURE_STORAGE_FOLDER_VARIABLE;
 use crate::driver::claude::account::{ClaudeAccountLegs, test_account_legs};
 use crate::driver::claude::session::restart::ClaudeSessionStanding;
@@ -61,6 +62,7 @@ impl SwitchFixture {
             store
                 .create(CreateRuntimeBindingInput {
                     id: binding_id(name),
+                    provider_name: DESCRIPTOR.provider_id(),
                     runtime_metadata: kept_by_another_writer(),
                     ..binding_input(
                         spawn_config_on(test_provider_account_id()),

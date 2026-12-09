@@ -46,3 +46,30 @@ fn matched_part(name: &str) -> Option<&str> {
     let part = &name[..end];
     (!part.is_empty()).then_some(part)
 }
+
+#[cfg(test)]
+mod tests {
+    use sidekicks_contracts::mcp::server::McpServerName;
+
+    use super::CLAUDE_MCP_SERVER_NAMES;
+    use crate::tool_server_name::McpServerNameRefusal::{Characters, KeptByDaemon, KeptByProvider};
+
+    #[test]
+    fn tool_server_names_cannot_claim_a_reserved_namespace() {
+        for (name, expected) in [
+            ("workspace__x", Err(KeptByProvider)),
+            ("workspace_x", Ok(())),
+            ("sidekicks__x", Err(KeptByDaemon)),
+            ("sidekicks_hooks", Err(KeptByDaemon)),
+            (
+                "a.b",
+                Err(Characters {
+                    allowed: "letters, digits, hyphens and underscores",
+                }),
+            ),
+        ] {
+            let name = McpServerName::new(name.to_owned()).expect("a server name");
+            assert_eq!(CLAUDE_MCP_SERVER_NAMES.check(&name), expected, "{name:?}");
+        }
+    }
+}

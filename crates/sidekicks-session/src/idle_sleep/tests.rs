@@ -11,9 +11,9 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::WallClockTimer;
 use sidekicks_provider::command::running_set::{CommandEndingAppender, RunningCommandSets};
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
 use sidekicks_provider::driver::idle_sleep::{IdleSleepHolds, KeptSchedule, SessionSleepState};
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::registry_of_first_provider;
 use sidekicks_provider::port::session_wake::SessionWaker as _;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -243,7 +243,7 @@ async fn fixture(driver: MockProviderDriver) -> Fixture {
 }
 
 impl Fixture {
-    /// A new active session whose lead runs on the table's first provider.
+    /// A new active session whose lead runs on the first stand-in provider.
     fn add_session(&self) -> SessionId {
         let session_id = test_session_id();
         insert_session_row(
@@ -252,7 +252,7 @@ impl Fixture {
             None,
             None,
         );
-        insert_lead(&self.database, session_id, PROVIDERS[0].id);
+        insert_lead(&self.database, session_id, STAND_IN_PROVIDERS[0].id);
         session_id
     }
 

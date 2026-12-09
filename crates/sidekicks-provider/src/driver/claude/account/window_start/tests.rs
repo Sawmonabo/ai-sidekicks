@@ -10,9 +10,10 @@ use super::{CLAUDE_WINDOW_TURN_ARGUMENTS, CLAUDE_WINDOW_TURN_FOLDER, CLAUDE_WIND
 use crate::driver::claude::DESCRIPTOR;
 use crate::driver::claude::account::test_account_legs;
 use crate::driver::claude::mcp::organization::has_readable_managed_mcp_file;
+use crate::driver::claude::session::scripted::claude_test_driver_services;
 use crate::driver::claude::spawn::arguments::CLAUDE_NO_MCP_SERVERS;
 use crate::driver::contract::account::{ProviderWindowTurnLegs, WindowTurnAnswer};
-use crate::driver::test_registry::{TestProviderAccounts, test_driver_services};
+use crate::driver::test_registry::TestProviderAccounts;
 use crate::driver::{CurrentProviderAccount, ProviderAccountFolders, ProviderAccountReader};
 use crate::runtime_binding::test_store::test_provider_account_id;
 
@@ -70,7 +71,7 @@ async fn the_smallest_turn_runs_its_one_command_line_on_the_account_s_store_and_
     write_file_atomically(&programs.join("claude"), stand_in(&record), 0o755)
         .await
         .expect("the stand-in is written");
-    let mut services = test_driver_services();
+    let mut services = claude_test_driver_services();
     services.data_folder = root.join("data");
     services.home_folder = root.join("home");
     services.base_environment = Arc::from([(

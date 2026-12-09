@@ -34,14 +34,13 @@ use crate::driver::codex::session::inbound::codex_session_inbound;
 use crate::driver::codex::session::state::{CodexTurnInput, CodexTurnMessage};
 use crate::driver::codex::session::test_fixture::one_folder::OneFolder;
 use crate::driver::codex::session::test_fixture::{
-    TEST_THREAD, TestDaemonTurnBindings, open_test_record, turn_completed,
+    TEST_THREAD, TestDaemonTurnBindings, codex_test_driver_services, open_test_record,
+    turn_completed,
 };
 use crate::driver::codex::transport::connection::scripted_service::ScriptedService;
 use crate::driver::schema::schema_parts;
 use crate::driver::session_control::SessionToolServer;
-use crate::driver::test_registry::{
-    RecordedQueue, new_agent_id, new_run_id, new_session_id, test_driver_services,
-};
+use crate::driver::test_registry::{RecordedQueue, new_agent_id, new_run_id, new_session_id};
 use crate::port::question::QuestionPort;
 use crate::port::run_host::test_host::RecordingRunEngine;
 use crate::run::posture::ExecutionPostureService;
@@ -137,7 +136,7 @@ impl LiveCodexSession {
         let engine = Arc::new(RecordingRunEngine::default());
         let session_id = new_session_id();
         let agent_id = new_agent_id();
-        let mut services = test_driver_services();
+        let mut services = codex_test_driver_services();
         // The retry's fork points the run's binding at the conversation it moves onto.
         let bindings = Arc::new(open_store(&database).await);
         services.runtime_bindings = Arc::new(DatabaseHeldBindings {
@@ -183,6 +182,7 @@ impl LiveCodexSession {
         let binding_id = bindings
             .create(CreateRuntimeBindingInput {
                 run_id,
+                provider_name: DESCRIPTOR.provider_id(),
                 ..binding_input(
                     spawn_config_on(test_provider_account_id()),
                     spawned_build("0.130.0", "/opt/codex/bin"),
@@ -324,7 +324,7 @@ pub(super) fn driver_on_codex_folder(folder: &Path) -> (CodexDriver, DriverServi
     }
     // Found first on the search path as Codex's command.
     write_failing_codex(&programs);
-    let mut services = test_driver_services();
+    let mut services = codex_test_driver_services();
     services.data_folder = folder.join("data");
     services.home_folder = folder.join("home");
     services.base_environment = Arc::from([
@@ -359,7 +359,7 @@ pub(super) fn listen_on_codex_folder(folder: &Path) {
 /// session running in `folder`'s `work`, its runs on a recording engine.
 pub(super) fn driver_holding(scripted: &ScriptedCodexService, folder: &Path) -> CodexDriver {
     let engine = Arc::new(RecordingRunEngine::default());
-    let mut services = test_driver_services();
+    let mut services = codex_test_driver_services();
     let one_folder = Arc::new(OneFolder(folder.join("work")));
     services
         .ports

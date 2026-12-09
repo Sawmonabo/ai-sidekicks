@@ -213,7 +213,7 @@ async fn sign_out_account_homes(
             home.home.account_id.clone(),
             home.listing,
         );
-        match home.sign_out() {
+        match home.sign_out(descriptor_of) {
             Ok(account) => accounts.push(account),
             Err(unnamed) => failures.push(left_signed_in(
                 provider_name(&provider),

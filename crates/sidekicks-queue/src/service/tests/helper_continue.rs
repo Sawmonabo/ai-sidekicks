@@ -16,12 +16,12 @@ use sidekicks_contracts::run::control::{AgentRunResumeRequest, RunFailureCategor
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{
     DriverResumeResult, ProviderTurnAnswer, ResumedRunAnswer,
 };
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::bind_run_to_first_provider;
 use sidekicks_session::queue_store::RecordedQueueItemState;
 use sidekicks_std::mutex_lock::lock;
@@ -62,7 +62,7 @@ async fn a_failed_helper_continue_halts_and_pauses_the_helper_with_its_message_w
         &json!({
             "sessionId": fixture.session_id.text().as_str(),
             "runId": lead.text().as_str(),
-            "provider": PROVIDERS[0].id,
+            "provider": STAND_IN_PROVIDERS[0].id,
             "subagentId": "helper-1",
             "childRunId": helper.text().as_str(),
         }),

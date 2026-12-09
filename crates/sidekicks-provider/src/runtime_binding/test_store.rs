@@ -83,7 +83,7 @@ pub fn spawn_config_on(provider_account_id: ProviderAccountId) -> RuntimeBinding
     }
 }
 
-/// A binding of a fresh run on the table's first provider, on conversation `conversation-1`.
+/// A binding of a fresh run on the first stand-in provider, on conversation `conversation-1`.
 pub fn binding_input(
     spawn_config: RuntimeBindingSpawnConfig,
     spawned_version: SpawnedVersionBindingCarriers,
@@ -160,14 +160,15 @@ pub(crate) fn compose_test_resume_params(
     .expect("the binding resumes")
 }
 
-/// Records the leg of a session that ran and now rests: a binding of a fresh run naming
-/// conversation `resume_handle` on `provider_account_id`'s account, which `host` then answers as
-/// `session_id`'s stored leg.
+/// Records the leg of a session that ran and now rests: a binding of a fresh run on
+/// `provider_name` naming conversation `resume_handle` on `provider_account_id`'s account, which
+/// `host` then answers as `session_id`'s stored leg.
 #[cfg(test)]
 pub(crate) async fn record_session_leg(
     database: &TestDatabase,
     host: &RecordingRunEngine,
     session_id: SessionId,
+    provider_name: ProviderId,
     provider_account_id: ProviderAccountId,
     resume_handle: &str,
 ) {
@@ -175,6 +176,7 @@ pub(crate) async fn record_session_leg(
         spawn_config_on(provider_account_id),
         spawned_build("1.0.0", "/opt/provider/bin"),
     );
+    input.provider_name = provider_name;
     input.resume_handle = Some(resume_handle.to_owned());
     let leg = open_store(database)
         .await

@@ -29,11 +29,12 @@ use sidekicks_platforms::{Spawner, WallClockTimer};
 use sidekicks_policy::authorizer::Authorizer;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::background_work::BackgroundWorkForms;
+use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::contract::MockProviderDriver;
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::{
     registered_test_accounts, registry_of_first_provider,
 };
-use sidekicks_provider::driver::{CurrentProviderAccount, PROVIDERS};
 use sidekicks_provider::process_identity::{ProviderProcessIdentity, ProviderProcessIds};
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_provider::runtime_binding::store::CreateRuntimeBindingInput;
@@ -372,7 +373,7 @@ async fn fixture() -> Fixture {
         )),
         machine,
         shell_lines: Arc::new(ShellLineReadingBound::new(1 << 20)),
-        background_work: Arc::new(BackgroundWorkForms::of_providers(PROVIDERS)),
+        background_work: Arc::new(BackgroundWorkForms::of_providers(STAND_IN_PROVIDERS)),
         authorizer: Arc::new(Authorizer::load_built_in().expect("the built-in rules load")),
         data_folder: home.path().join("data"),
         working_folders: Arc::clone(&folder_watch),

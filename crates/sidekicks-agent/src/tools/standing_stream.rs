@@ -74,7 +74,7 @@ mod tests {
     use tokio::time::timeout;
 
     use crate::tools::listener::tests::{
-        CODEX_SESSION, Served, add_spawn, close, serve_stub, standing_get,
+        SECOND_SESSION, Served, add_spawn, close, serve_stub, standing_get,
     };
     use crate::tools::secret_key::ToolServerSecretKey;
     use crate::tools::server::ToolServerPath;
@@ -114,8 +114,8 @@ mod tests {
     #[tokio::test]
     async fn a_raised_change_reaches_every_stream_and_the_next_one_opened_on_its_path() {
         let served = serve_stub().await;
-        let (spawn, path, secret) = add_spawn(&served.entries, CODEX_SESSION);
-        let session_id = SessionId::new(CODEX_SESSION).expect("the text is a UUID");
+        let (spawn, path, secret) = add_spawn(&served.entries, SECOND_SESSION);
+        let session_id = SessionId::new(SECOND_SESSION).expect("the text is a UUID");
 
         let unadmitted = standing_get(&served, &path, REVISION)
             .send()

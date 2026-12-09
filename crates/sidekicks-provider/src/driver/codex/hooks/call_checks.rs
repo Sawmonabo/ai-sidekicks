@@ -473,7 +473,7 @@ mod tests {
 
     use super::{CodexCallChecks, CodexCallChecksDependencies, CodexCallRuns, CodexHookCallRun};
     use crate::background_work::BackgroundWorkForms;
-    use crate::driver::PROVIDERS;
+    use crate::driver::codex::DESCRIPTOR;
     use crate::driver::codex::hooks::server::{
         CodexHookAnswer, CodexHookCall, CodexHookDispatch, CodexHookEvent,
     };
@@ -568,7 +568,7 @@ mod tests {
             permission_asks,
             session_rules,
             shell_lines: Arc::new(ShellLineReadingBound::new(4096)),
-            background_work: Arc::new(BackgroundWorkForms::of_providers(PROVIDERS)),
+            background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),
             line_shells: Arc::new([]),
             runs: Arc::new(OneRun(CodexHookCallRun { session_id, run_id })),
             tasks: TaskTracker::new(),

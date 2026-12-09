@@ -35,6 +35,7 @@ use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, safe_int_column, text_column,
@@ -155,13 +156,15 @@ impl From<AttentionReadError> for HandlerError {
 }
 
 /// The projection `request` asks for, read on `reader` in one snapshot: with no session, every
-/// stored entry and then every provider build the record lists; a session alone, its entries and
-/// its aggregate; a session's `session` scope, the aggregate alone; its `run` scope, that run's
-/// entries. Fails with [`AttentionReadError::Refused`] (`session.notFound`) for a named session
-/// this daemon holds no row for.
+/// stored entry and then every provider build the record lists of a provider `find_descriptor`
+/// finds; a session alone, its entries and its aggregate; a session's `session` scope, the
+/// aggregate alone; its `run` scope, that run's entries. Fails with
+/// [`AttentionReadError::Refused`] (`session.notFound`) for a named session this daemon holds no
+/// row for.
 pub fn read_attention_projection(
     reader: &Connection,
     request: &AttentionSubscribeRequest,
+    find_descriptor: ProviderDescriptorLookup,
 ) -> Result<AttentionProjection, AttentionReadError> {
     let snapshot = reader.unchecked_transaction()?;
     let session_name = request
@@ -193,7 +196,7 @@ pub fn read_attention_projection(
     // A provider's build belongs to no session, so only the whole projection lists it.
     if request.session_id.is_none() {
         items.extend(
-            provider_build_items(&snapshot)?
+            provider_build_items(&snapshot, find_descriptor)?
                 .into_iter()
                 .map(AttentionItem::ProviderBuild),
         );

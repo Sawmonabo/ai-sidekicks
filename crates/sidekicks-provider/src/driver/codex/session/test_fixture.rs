@@ -26,9 +26,11 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 
+use crate::background_work::BackgroundWorkForms;
 use crate::compaction_wait::PendingCompactionRegistry;
-use crate::driver::PROVIDERS;
+use crate::driver::DriverServices;
 use crate::driver::attachments::{AttachmentResolver, ProviderAttachment};
+use crate::driver::codex::DESCRIPTOR;
 use crate::driver::codex::commands::CodexProviderCommandCache;
 use crate::driver::codex::delivery::frames::{
     CodexFrameDelivery, CodexFrameDeliveryDependencies, CodexFrameEffects,
@@ -99,7 +101,9 @@ use crate::driver::ports::{DriverPorts, ProcessGoneListener, SessionRelaunchList
 use crate::driver::run_control::{DaemonTurnBindingResolver, RunToolBoundary};
 use crate::driver::schema::schema_parts;
 use crate::driver::session_control::{CreateSessionParams, SessionAccountPin};
-use crate::driver::test_registry::{RecordedQueue, new_agent_id, new_session_id};
+use crate::driver::test_registry::{
+    RecordedQueue, new_agent_id, new_session_id, test_driver_services,
+};
 use crate::port::question::ProviderQuestion;
 use crate::port::reviewer_denial::ReviewerDenialPort;
 use crate::port::run_host::RunHost;
@@ -107,7 +111,7 @@ use crate::port::run_host::test_host::RecordingRunEngine;
 use crate::pricing::live::LivePricing;
 use crate::process_registry::ProviderProcessRegistry;
 use crate::run::posture::{ExecutionPostureService, compose_execution_posture};
-use crate::runtime_binding::store::RuntimeBindingStore;
+use crate::runtime_binding::store::{CreateRuntimeBindingInput, RuntimeBindingStore};
 use crate::runtime_binding::test_store::{
     binding_input, open_store, spawn_config_on, spawned_build, test_provider_account_id,
 };
@@ -346,13 +350,16 @@ impl TestCodexSession {
             .collect()
     }
 
-    /// Records a binding on conversation `conversation-1` and answers its id.
+    /// Records a binding of Codex on conversation `conversation-1` and answers its id.
     pub(crate) async fn record_binding(&self) -> RuntimeBindingId {
         self.bindings
-            .create(binding_input(
-                spawn_config_on(test_provider_account_id()),
-                spawned_build("0.130.0", "/opt/codex/bin"),
-            ))
+            .create(CreateRuntimeBindingInput {
+                provider_name: DESCRIPTOR.provider_id(),
+                ..binding_input(
+                    spawn_config_on(test_provider_account_id()),
+                    spawned_build("0.130.0", "/opt/codex/bin"),
+                )
+            })
             .await
             .expect("the binding is recorded")
             .id
@@ -391,7 +398,7 @@ impl TestCodexSession {
                 folder.join("session-token"),
             )),
             base_environment: Arc::from([]),
-            reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(PROVIDERS)),
+            reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(&[&DESCRIPTOR])),
             helper_roles_folder: folder.join("roles"),
             tool_server_route: Arc::new(PortRegistration::new("tool server route")),
             callback_tool_host: Arc::new(PortRegistration::new("callback tool host")),
@@ -640,6 +647,16 @@ pub(crate) async fn open_test_record(
         )
         .await;
     (record, routing)
+}
+
+/// The shared services [`test_driver_services`] gives, with Codex's own reserved names and
+/// background work in place of the stand-in providers'. Called on a tokio runtime.
+pub(crate) fn codex_test_driver_services() -> DriverServices {
+    DriverServices {
+        reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(&[&DESCRIPTOR])),
+        background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),
+        ..test_driver_services()
+    }
 }
 
 /// The settings of a test session's conversation at Ask.

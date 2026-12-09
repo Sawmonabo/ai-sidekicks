@@ -24,10 +24,10 @@ use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::controls::events::{ProviderWarningSource, SessionNotice};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::session_control::held_run_continue::{
     ContinueAnswer, ContinueEntry, HeldRunContinue,
 };
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::new_run_id;
 use sidekicks_session::run::engine::test_fixture::insert_run;
 use sidekicks_std::mutex_lock::lock;
@@ -477,7 +477,7 @@ fn make_cut_helper(
         &json!({
             "sessionId": opening.session_id.text().as_str(),
             "runId": lead.text().as_str(),
-            "provider": PROVIDERS[0].id,
+            "provider": STAND_IN_PROVIDERS[0].id,
             "subagentId": subagent_id,
             "childRunId": run_id.text().as_str(),
         }),

@@ -17,6 +17,7 @@ use super::stand_in::{
     recorded_requests, services_on, this_daemon, wait_for_end_and_record_removal,
 };
 use crate::driver::ProviderAccountReader;
+use crate::driver::codex::DESCRIPTOR;
 use crate::driver::codex::service::home::CodexHomeKind;
 use crate::driver::codex::service::supervisor::test_service::{
     CONVERSATION_WRITERS_NAME, HANG_UP_GRACE_NAME, RESUMED_TURN_NAME, WRITER_LET_GO_NAME,
@@ -89,6 +90,7 @@ async fn a_restart_during_a_build_move_joins_the_second_account_service_and_drai
         spawn_config_on(test_provider_account_id()),
         spawned_build("0.130.0", "/opt/codex/bin"),
     );
+    unmoved.provider_name = DESCRIPTOR.provider_id();
     unmoved.resume_handle = Some(UNMOVED_THREAD.to_owned());
     let unmoved = session
         .bindings

@@ -5,6 +5,7 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionReadRequest;
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::{
@@ -17,10 +18,11 @@ use crate::agents::projection::test_fixture::{
 };
 use crate::questions::schema::schema_parts;
 
-/// The session's lead, on `claude` until a move in the log takes it off.
+/// The session's lead, on the first stand-in provider until a move in the log takes it off.
 const LEAD: &str = "019a0000-0000-7000-8000-000000000002";
 
-/// A second agent of the session, on `codex` until a move in the log takes it off.
+/// A second agent of the session, on the second stand-in provider until a move in the log takes it
+/// off.
 const REVIEWER: &str = "019a0000-0000-7000-8000-000000000003";
 
 /// A crash loop stands until the restart, the build move or the new start's reading that ends it,
@@ -30,43 +32,44 @@ const REVIEWER: &str = "019a0000-0000-7000-8000-000000000003";
 /// file's clean load that ends it.
 #[tokio::test]
 async fn a_crash_loop_stands_until_its_restart() {
-    let restarted = json!({ "kind": "providerRestarted", "provider": "codex" });
+    let (lead, reviewer) = (STAND_IN_PROVIDERS[0].id, STAND_IN_PROVIDERS[1].id);
+    let restarted = json!({ "kind": "providerRestarted", "provider": reviewer });
     let moved = json!({
         "kind": "providerUpdated",
-        "provider": "codex",
+        "provider": reviewer,
         "fromVersion": "0.166.0",
         "toVersion": "0.167.0",
     });
-    let started = json!({ "kind": "settingsLoaded", "provider": "codex" });
+    let started = json!({ "kind": "settingsLoaded", "provider": reviewer });
     let file_loaded =
-        json!({ "kind": "settingsLoaded", "provider": "codex", "file": "/c/config.toml" });
+        json!({ "kind": "settingsLoaded", "provider": reviewer, "file": "/c/config.toml" });
     // The build move ends the loop and stands itself until a send.
     assert_eq!(
-        standing_notices(&[crash_loop("codex"), moved.clone()]).await,
+        standing_notices(&[crash_loop(reviewer), moved.clone()]).await,
         [moved]
     );
     assert_eq!(
-        standing_notices(&[crash_loop("codex"), started]).await,
+        standing_notices(&[crash_loop(reviewer), started]).await,
         Vec::<Value>::new()
     );
     assert_eq!(
-        standing_notices(&[crash_loop("codex"), file_loaded]).await,
-        [crash_loop("codex")]
+        standing_notices(&[crash_loop(reviewer), file_loaded]).await,
+        [crash_loop(reviewer)]
     );
     assert_eq!(
-        standing_notices(&[crash_loop("codex"), crash_loop("claude"), restarted.clone(),]).await,
-        [crash_loop("claude")]
+        standing_notices(&[crash_loop(reviewer), crash_loop(lead), restarted.clone()]).await,
+        [crash_loop(lead)]
     );
     assert_eq!(
-        standing_notices(&[crash_loop("codex"), restarted, crash_loop("codex")]).await,
-        [crash_loop("codex")]
+        standing_notices(&[crash_loop(reviewer), restarted, crash_loop(reviewer)]).await,
+        [crash_loop(reviewer)]
     );
 }
 
-/// A session with the lead on `claude` and the reviewer on `codex`, whose log holds `notices`,
-/// each a `session.notice.posted` payload but its session, or a whole event where it names its
-/// `type`, in order, a binding change also moving its agent; answers the notice payloads of its
-/// read's standing events, in sequence order.
+/// A session with the lead on the first stand-in provider and the reviewer on the second, whose log
+/// holds `notices`, each a `session.notice.posted` payload but its session, or a whole event where
+/// it names its `type`, in order, a binding change also moving its agent; answers the notice
+/// payloads of its read's standing events, in sequence order.
 async fn standing_notices(notices: &[Value]) -> Vec<Value> {
     let database =
         TestDatabase::new(schema_parts().with_parts(crate::agents::schema::schema_parts()));
@@ -76,7 +79,11 @@ async fn standing_notices(notices: &[Value]) -> Vec<Value> {
     project(
         &writer,
         session_id,
-        &session_created(session_id, LEAD, &binding("claude", "model-a")),
+        &session_created(
+            session_id,
+            LEAD,
+            &binding(STAND_IN_PROVIDERS[0].id, "model-a"),
+        ),
     );
     project(
         &writer,
@@ -85,7 +92,7 @@ async fn standing_notices(notices: &[Value]) -> Vec<Value> {
             session_id,
             "019a0000-0000-7000-8000-000000000004",
             REVIEWER,
-            &binding("codex", "model-a"),
+            &binding(STAND_IN_PROVIDERS[1].id, "model-a"),
         ),
     );
     for notice in notices {

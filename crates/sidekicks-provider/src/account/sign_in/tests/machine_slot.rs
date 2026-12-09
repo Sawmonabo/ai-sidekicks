@@ -19,7 +19,6 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 
 use super::{
     RecordingPublisher, RecordingWatcher, ScriptedFlow, ScriptedLegs, Status, next_notification,
-    provider,
 };
 use crate::account::credential_home::CredentialHome;
 use crate::account::registry::open_test_registry;
@@ -29,6 +28,8 @@ use crate::driver::contract::account::{
 };
 use crate::driver::contract::error::DriverError;
 use crate::driver::schema::schema_parts;
+use crate::driver::stand_in_providers::stand_in_descriptor_of;
+use crate::driver::test_registry::second_provider;
 
 /// Legs whose first start fails as a flow that could not start, and whose every later start runs
 /// as `inner`'s.
@@ -63,8 +64,8 @@ impl ProviderSignInLegs for FirstStartFails {
     }
 }
 
-// Scripted legs of `codex` whose browser sign-ins hold the machine's one slot, each flow started
-// going to the answered receiver.
+// Scripted legs of the second stand-in provider whose browser sign-ins hold the machine's one
+// slot, each flow started going to the answered receiver.
 fn machine_slot_legs() -> (ScriptedLegs, mpsc::UnboundedReceiver<ScriptedFlow>) {
     let (flow_sender, flows) = mpsc::unbounded();
     let legs = ScriptedLegs {
@@ -78,8 +79,9 @@ fn machine_slot_legs() -> (ScriptedLegs, mpsc::UnboundedReceiver<ScriptedFlow>) 
     (legs, flows)
 }
 
-// A broker over a fresh registry whose one provider, `codex`, signs in through `legs`, with the
-// notifications it publishes and the registry's database and data folder, kept for the test.
+// A broker over a fresh registry whose one provider, the second stand-in, signs in through `legs`,
+// with the notifications it publishes and the registry's database and data folder, kept for the
+// test.
 async fn broker_over(
     legs: Arc<dyn ProviderSignInLegs>,
 ) -> (
@@ -89,11 +91,12 @@ async fn broker_over(
 ) {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
+    let (registry, _writer) =
+        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
     let (published_sender, published) = mpsc::unbounded();
     let broker = ProviderSignInBroker::new(
         Arc::new(registry),
-        HashMap::from([(provider("codex"), legs)]),
+        HashMap::from([(second_provider(), legs)]),
         HashMap::new(),
         Arc::new(RecordingPublisher(published_sender)),
         Arc::new(RecordingWatcher::default()),
@@ -103,9 +106,9 @@ async fn broker_over(
     (broker, published, (database, data_folder))
 }
 
-fn new_codex_account() -> ProviderAccountSignInRequest {
+fn new_account() -> ProviderAccountSignInRequest {
     ProviderAccountSignInRequest::New(NewAccountSignIn {
-        provider: provider("codex"),
+        provider: second_provider(),
         arm: None,
     })
 }
@@ -123,7 +126,7 @@ async fn one_sign_in_at_this_machine_holds_the_machine_s_slot_until_it_ends() {
     let (broker, mut published, _kept) = broker_over(Arc::new(legs)).await;
 
     let open = broker
-        .start(new_codex_account(), SignInOrigin::ThisMachine)
+        .start(new_account(), SignInOrigin::ThisMachine)
         .await
         .expect("the first sign-in at this machine starts");
     let open_flow = flows.next().await.expect("the first flow started");
@@ -139,7 +142,7 @@ async fn one_sign_in_at_this_machine_holds_the_machine_s_slot_until_it_ends() {
     std::fs::set_permissions(homes_folder, read_only).expect("the homes folder is made read-only");
 
     let refused = broker
-        .start(new_codex_account(), SignInOrigin::ThisMachine)
+        .start(new_account(), SignInOrigin::ThisMachine)
         .await
         .expect_err("a second sign-in at this machine is refused");
     std::fs::set_permissions(homes_folder, writable).expect("the homes folder is writable again");
@@ -159,7 +162,7 @@ async fn one_sign_in_at_this_machine_holds_the_machine_s_slot_until_it_ends() {
     );
 
     broker
-        .start(new_codex_account(), SignInOrigin::AnotherDevice)
+        .start(new_account(), SignInOrigin::AnotherDevice)
         .await
         .expect("a sign-in from another device starts while the slot is held");
     flows.next().await.expect("the other device's flow started");
@@ -174,7 +177,7 @@ async fn one_sign_in_at_this_machine_holds_the_machine_s_slot_until_it_ends() {
     assert_eq!(attempt_id, open.attempt_id);
 
     broker
-        .start(new_codex_account(), SignInOrigin::ThisMachine)
+        .start(new_account(), SignInOrigin::ThisMachine)
         .await
         .expect("a sign-in at this machine starts once the open one has ended");
 }
@@ -191,11 +194,11 @@ async fn a_failed_start_at_this_machine_frees_the_machine_s_slot() {
     let (broker, _published, _kept) = broker_over(Arc::new(legs)).await;
 
     broker
-        .start(new_codex_account(), SignInOrigin::ThisMachine)
+        .start(new_account(), SignInOrigin::ThisMachine)
         .await
         .expect_err("the first flow could not start");
     broker
-        .start(new_codex_account(), SignInOrigin::ThisMachine)
+        .start(new_account(), SignInOrigin::ThisMachine)
         .await
         .expect("the next sign-in at this machine starts");
     flows.next().await.expect("the next flow started");

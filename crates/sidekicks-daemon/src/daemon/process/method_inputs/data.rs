@@ -7,6 +7,7 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sidekicks_artifact::payload_store::PayloadStore;
 use sidekicks_provider::account::credential_home::{ACCOUNT_SIGN_OUT_BOUND, sign_out_every_home};
+use sidekicks_provider::driver::descriptor_of;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_store::credential_store::items::SecretItems;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -80,7 +81,14 @@ pub(super) fn build_data_methods(start: DataMethodsStart<'_>) -> DataMethodsDeps
                 let (pool, legs) = (Arc::clone(&erase_reads), erase_legs.clone());
                 let folder = erase_data_folder.clone();
                 async move {
-                    sign_out_every_home(&pool, &folder, &legs, ACCOUNT_SIGN_OUT_BOUND).await
+                    sign_out_every_home(
+                        &pool,
+                        &folder,
+                        descriptor_of,
+                        &legs,
+                        ACCOUNT_SIGN_OUT_BOUND,
+                    )
+                    .await
                 }
                 .boxed()
             }),

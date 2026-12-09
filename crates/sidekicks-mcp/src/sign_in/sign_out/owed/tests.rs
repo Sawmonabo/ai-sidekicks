@@ -9,13 +9,11 @@ use rusqlite::types::ValueRef;
 use secrecy::ExposeSecret as _;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::CredentialStore as PlatformCredentialStore;
-use sidekicks_provider::driver::PROVIDER_REGISTRATIONS;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::sign_in::McpServerAddressReading;
 use sidekicks_provider::driver::mcp_server::write::McpServerWriteOutcome;
-use sidekicks_provider::driver::test_registry::first_provider;
+use sidekicks_provider::driver::test_registry::{first_provider, second_provider};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::credential_store::service::KeychainService;
 use sidekicks_store::credential_store::test_keychain::test_keychain;
@@ -530,8 +528,7 @@ fn no_wait() -> WriteHook {
 /// The second provider's `user` binding of the server `notes`.
 fn notes_binding() -> McpServerBindingRef {
     McpServerBindingRef::User {
-        provider: ProviderId::new(PROVIDER_REGISTRATIONS[1].descriptor.id.to_owned())
-            .expect("a provider id"),
+        provider: second_provider(),
         server_name: McpServerName::new("notes".to_owned()).expect("a server name"),
     }
 }

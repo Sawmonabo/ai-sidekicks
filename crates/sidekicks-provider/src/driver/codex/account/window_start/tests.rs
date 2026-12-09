@@ -128,7 +128,12 @@ async fn one_exec_runs_in_the_account_s_home_and_its_counts_are_the_spend(
     }
     let exports = Arc::clone(&dependencies.exports);
     let database = TestDatabase::new(schema_parts());
-    let (registry, _writer) = open_test_registry(&database, &root.join("data")).await;
+    let (registry, _writer) = open_test_registry(
+        &database,
+        &root.join("data"),
+        crate::driver::codex::descriptor::find_codex_descriptor,
+    )
+    .await;
     let accounts = Arc::new(PortRegistration::new("provider account registry"));
     assert!(accounts.register(Arc::new(registry)).is_ok());
     let sessions_home = OneHome(CodexServiceHome {

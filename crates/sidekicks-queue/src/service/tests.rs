@@ -26,6 +26,7 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
@@ -39,7 +40,6 @@ use sidekicks_provider::driver::test_registry::registered_test_accounts;
 use sidekicks_provider::driver::test_registry::{
     NothingServed, first_provider, new_run_id, registry_of_first_provider,
 };
-use sidekicks_provider::driver::{CurrentProviderAccount, PROVIDERS};
 use sidekicks_provider::process_identity::{ProcessStandIn, ProviderProcessIds};
 use sidekicks_provider::runtime_binding::test_store::{
     resumable_binding_input, spawned_build, test_provider_account_id,
@@ -286,7 +286,7 @@ async fn fixture(driver: MockProviderDriver) -> Fixture {
     let home = tempfile::tempdir().expect("the test makes a home folder");
     let session_id = test_session_id();
     insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
-    insert_lead(&database, session_id, PROVIDERS[0].id);
+    insert_lead(&database, session_id, first_provider().as_str());
     let process = Arc::new(ProcessStandIn::default());
     let halted_runs = Arc::new(HaltedRunsStandIn::default());
     let orphaned_approvals = Arc::new(OrphanedAnswersStandIn::default());

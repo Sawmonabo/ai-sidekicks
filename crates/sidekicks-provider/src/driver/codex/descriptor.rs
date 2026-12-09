@@ -197,3 +197,32 @@ pub(crate) const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     shell_prefix_command: None,
     terminal_resume_command: "codex resume",
 };
+
+/// Codex's descriptor for its own id, `None` for any other: the lookup the driver's tests hand an
+/// account registry, so a home they mint is furnished as Codex's.
+#[cfg(test)]
+pub(crate) fn find_codex_descriptor(provider_id: &str) -> Option<&'static ProviderDescriptor> {
+    (provider_id == DESCRIPTOR.id).then_some(&DESCRIPTOR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DESCRIPTOR;
+    use crate::driver::agent_tools::{AgentToolInstructions, AgentToolLoading};
+
+    // Codex defers whole tool-server entries, so the daemon's tool server marks no tool on its
+    // listing; takes the tools' shared rules with the conversation, so the server sends it none on
+    // connection; and has no wake-up tool of its own, so it is listed the server's reminder tool.
+    #[test]
+    fn codex_loads_the_agent_tools_by_entry_and_takes_their_rules_with_the_conversation() {
+        assert_eq!(
+            DESCRIPTOR.agent_tool_loading,
+            AgentToolLoading::EntryPerLoading
+        );
+        assert_eq!(
+            DESCRIPTOR.agent_tool_instructions,
+            AgentToolInstructions::OnConversation
+        );
+        assert_eq!(DESCRIPTOR.own_wake_up_tool, None);
+    }
+}

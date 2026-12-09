@@ -7,13 +7,14 @@ use sidekicks_store::data_folder::agent_memory_folder;
 use crate::account::memory_import::MemoryImportError;
 use crate::account::memory_import::test_fixture::{Fixture, imported_count, snapshot, write};
 use crate::driver::claude::account::test_account_legs;
+use crate::driver::claude::descriptor::find_claude_descriptor;
+use crate::driver::claude::session::scripted::claude_test_driver_services;
 use crate::driver::contract::account::ProviderMemoryImportLegs;
-use crate::driver::test_registry::test_driver_services;
 
 // Claude Code's legs reading the person's own configuration folder through the environment's
 // `CLAUDE_CONFIG_DIR`, as the person's own Claude Code reads it.
 fn claude_legs(fixture: &Fixture) -> Arc<dyn ProviderMemoryImportLegs> {
-    let mut services = test_driver_services();
+    let mut services = claude_test_driver_services();
     services.data_folder = fixture.data_folder.path().to_owned();
     services.home_folder = fixture.own_home.path().to_owned();
     services.base_environment = Arc::from([(
@@ -29,7 +30,7 @@ fn claude_folder(fixture: &Fixture) -> PathBuf {
 
 #[tokio::test]
 async fn memory_import_preserves_both_stores_and_can_only_run_once() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::new(find_claude_descriptor).await;
     let own = claude_folder(&fixture);
     write(&own.join("projects/-work-app/memory/MEMORY.md"), b"index");
     write(

@@ -42,7 +42,7 @@ use crate::account::registry::ProviderAccountRegistry;
 use crate::account::resolver::credential_home_folders;
 use crate::driver::contract::account::ProviderAccountLegs;
 use crate::driver::contract::error::DriverError;
-use crate::driver::{ProviderAccountFolders, descriptor_of};
+use crate::driver::{ProviderAccountFolders, ProviderDescriptor, ProviderDescriptorLookup};
 
 pub mod marks;
 #[cfg(any(test, feature = "test-support"))]
@@ -178,20 +178,20 @@ pub fn classify_credential_home(
 }
 
 /// Makes `account_id`'s home under `data_folder`, readable by its owner alone from the moment it
-/// exists, with the folder of homes above it where that is missing, and `provider`'s memory link
-/// and credential store folder in it. Fails with the system's error, `AlreadyExists` when a folder
-/// already stands there, which is never taken over; a home whose contents could not be made is
-/// removed again.
+/// exists, with the folder of homes above it where that is missing, and the memory link and
+/// credential store folder its provider's `descriptor` names in it, none where none is given.
+/// Fails with the system's error, `AlreadyExists` when a folder already stands there, which is
+/// never taken over; a home whose contents could not be made is removed again.
 pub(super) fn create_credential_home(
     data_folder: &Path,
-    provider: &ProviderId,
+    descriptor: Option<&ProviderDescriptor>,
     account_id: &ProviderAccountId,
 ) -> io::Result<CredentialHome> {
     let homes = data_folder.join(ACCOUNT_HOMES_FOLDER_NAME);
     create_missing_private_folders(&homes)?;
     let home = CredentialHome(homes.join(account_id.as_str()));
     create_new_private_folder(home.path())?;
-    if let Err(error) = furnish_credential_home(data_folder, provider, &home) {
+    if let Err(error) = furnish_credential_home(data_folder, descriptor, &home) {
         remove_tree(home.path())?;
         return Err(error);
     }
@@ -199,11 +199,12 @@ pub(super) fn create_credential_home(
 }
 
 /// Signs `home` out through its provider's legs among `legs`, where they are given and the home
-/// was made, within `bound`, then removes it, answering whether it is gone; a home whose sign-out
-/// fails or overruns stays.
+/// was made, within `bound`, in the folders its provider's `descriptor` names, then removes it,
+/// answering whether it is gone; a home whose sign-out fails or overruns stays.
 pub async fn remove_unadmitted_home<S: BuildHasher>(
     account_id: &ProviderAccountId,
     provider: &ProviderId,
+    descriptor: Option<&ProviderDescriptor>,
     home: &CredentialHome,
     legs: Option<&HashMap<ProviderId, Arc<dyn ProviderAccountLegs>, S>>,
     bound: Duration,
@@ -224,7 +225,7 @@ pub async fn remove_unadmitted_home<S: BuildHasher>(
         return true;
     }
     if let Some(legs) = legs.and_then(|legs| legs.get(provider)) {
-        let folders = credential_home_folders(provider, home);
+        let folders = credential_home_folders(descriptor, home);
         match tokio::time::timeout(bound, legs.sign_out_home(account_id.clone(), folders)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
@@ -289,12 +290,12 @@ pub async fn reset_credential_home(
     legs.sign_out_home(account_id.clone(), folders)
         .await
         .map_err(CredentialHomeResetError::SignOut)?;
-    let provider = account.provider;
+    let descriptor = registry.provider_descriptor(&account.provider);
     run_on_blocking_thread(move || {
         for entry in fs::read_dir(home.path())? {
             remove_tree(&entry?.path())?;
         }
-        furnish_credential_home(&data_folder, &provider, &home)
+        furnish_credential_home(&data_folder, descriptor, &home)
     })
     .await
     .map_err(ProviderAccountRegistryError::CredentialHome)?;
@@ -346,15 +347,17 @@ pub async fn sign_out_homes<'legs>(
 }
 
 /// Signs every home `Erase all data` deletes out through its provider's legs among `legs`, as
-/// [`sign_out_homes`] does: each listed account's, each whose removal has begun, each removed
-/// account's kept home and each home minted for a sign-in that did not finish, read from the
-/// accounts table on `reads` and the marks under the daemon's `data_folder`. Answers each account
-/// it could not sign out, with why. A row that names no valid account or provider id is left
-/// signed in, told in the service log and answered as [`HomesSignOut::has_unnamed_home`], and the
-/// rest sign out. Fails when the rows or the marks cannot be read at all, with nothing signed out.
+/// [`sign_out_homes`] does, in the folders its provider's descriptor names, found through
+/// `find_descriptor`: each listed account's, each whose removal has begun, each removed account's
+/// kept home and each home minted for a sign-in that did not finish, read from the accounts table
+/// on `reads` and the marks under the daemon's `data_folder`. Answers each account it could not
+/// sign out, with why. A row that names no valid account or provider id is left signed in, told in
+/// the service log and answered as [`HomesSignOut::has_unnamed_home`], and the rest sign out.
+/// Fails when the rows or the marks cannot be read at all, with nothing signed out.
 pub async fn sign_out_every_home<S: BuildHasher>(
     reads: &DatabaseReadPool,
     data_folder: &Path,
+    find_descriptor: ProviderDescriptorLookup,
     legs: &HashMap<ProviderId, Arc<dyn ProviderAccountLegs>, S>,
     bound: Duration,
 ) -> Result<HomesSignOut, AccountHomesReadError> {
@@ -368,7 +371,7 @@ pub async fn sign_out_every_home<S: BuildHasher>(
     let mut has_unnamed_home = false;
     let mut accounts = Vec::new();
     for home in homes {
-        match home.sign_out() {
+        match home.sign_out(find_descriptor) {
             Ok(account) => accounts.push(account),
             Err(unnamed) => {
                 tracing::warn!(
@@ -406,27 +409,28 @@ impl fmt::Debug for CredentialHome {
     }
 }
 
-// Makes what an empty `home` holds before any sign-in: `provider`'s memory link and the folder it
-// keeps the account's sign-in in, readable by its owner alone.
+// Makes what an empty `home` holds before any sign-in: the memory link and the folder its
+// provider's `descriptor` keeps the account's sign-in in, readable by its owner alone.
 fn furnish_credential_home(
     data_folder: &Path,
-    provider: &ProviderId,
+    descriptor: Option<&ProviderDescriptor>,
     home: &CredentialHome,
 ) -> io::Result<()> {
-    link_agent_memory(data_folder, provider, home)?;
-    create_missing_private_folders(&credential_home_folders(provider, home).credential_store_folder)
+    link_agent_memory(data_folder, descriptor, home)?;
+    create_missing_private_folders(
+        &credential_home_folders(descriptor, home).credential_store_folder,
+    )
 }
 
-// Links the folder `provider` keeps its agents' memory in under `home` to the daemon's own
-// agent-memory folder in `data_folder`, made where it is missing; a provider that keeps none in
-// its home gets no link.
+// Links the folder its provider's `descriptor` keeps its agents' memory in under `home` to the
+// daemon's own agent-memory folder in `data_folder`, made where it is missing; a provider that
+// keeps none in its home, or no descriptor, gets no link.
 fn link_agent_memory(
     data_folder: &Path,
-    provider: &ProviderId,
+    descriptor: Option<&ProviderDescriptor>,
     home: &CredentialHome,
 ) -> io::Result<()> {
-    let Some(components) = descriptor_of(provider.as_str())
-        .and_then(|descriptor| descriptor.account_home_memory_folder)
+    let Some(components) = descriptor.and_then(|descriptor| descriptor.account_home_memory_folder)
     else {
         return Ok(());
     };

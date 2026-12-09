@@ -328,6 +328,7 @@ mod tests {
     use crate::account::usage_turns::tests::{
         EARLIER_START, LEAD_MODEL, Turn, append, log_with_accounts, priced, recorded_with, turn_id,
     };
+    use crate::driver::test_registry::first_provider;
 
     const OTHER_MODEL: &str = "claude-sonnet-4-5";
     // The start the reads run as, after the one that wrote every row, so every unpriced row is
@@ -442,7 +443,7 @@ mod tests {
 
     fn fast_us_key() -> UnpricedUsageKey {
         UnpricedUsageKey {
-            provider: ProviderId::new("claude".to_owned()).expect("a provider id"),
+            provider: first_provider(),
             account_id: ProviderAccountId::new("account-a".to_owned()).expect("an account id"),
             model_id: Some(FreeFormText::new(LEAD_MODEL.to_owned()).expect("a model id")),
             speed: BoundedText::new("fast".to_owned()),
@@ -506,7 +507,7 @@ mod tests {
             .collect();
         let held = |model: &str, speed: Option<&str>, region: Option<&str>| {
             (
-                "claude".to_owned(),
+                first_provider().to_string(),
                 "account-a".to_owned(),
                 Some(model.to_owned()),
                 speed.map(str::to_owned),

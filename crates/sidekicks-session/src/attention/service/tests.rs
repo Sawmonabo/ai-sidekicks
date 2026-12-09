@@ -17,6 +17,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::presence::PresenceRegister;
 use sidekicks_platforms::{WallClock, WallClockTimer};
+use sidekicks_provider::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_descriptor_of};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_std::scheduler::armed_instant::ARM_RETRY_DELAY;
@@ -186,7 +187,7 @@ async fn a_refused_retirement_is_armed_again_by_its_retry_a_minute_later() {
         - SignedDuration::from_hours(23);
     insert_build(
         &fixture.log,
-        "codex",
+        STAND_IN_PROVIDERS[1].id,
         "0.164.0",
         Some("0.163.0"),
         within_day,
@@ -296,6 +297,7 @@ impl Fixture {
             )),
             machine_device_id: device(MACHINE_DEVICE),
             scheduler: Arc::clone(&scheduler),
+            find_descriptor: stand_in_descriptor_of,
         }));
         Self {
             log,

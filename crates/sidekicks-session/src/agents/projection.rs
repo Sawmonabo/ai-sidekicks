@@ -545,7 +545,7 @@ mod tests {
     };
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
-    use sidekicks_provider::driver::PROVIDERS;
+    use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
     use sidekicks_store::database::writer::test_file::{
         TestDatabase, test_envelope, test_session_id,
     };
@@ -616,7 +616,7 @@ mod tests {
     #[test]
     fn a_rebuild_keeps_a_born_agents_switch_and_drops_an_unborn_one() {
         let agents = Agents::new();
-        let provider = PROVIDERS[0].id;
+        let provider = STAND_IN_PROVIDERS[0].id;
         let (lead, helper) = (mint_uuid_v7().to_string(), mint_uuid_v7().to_string());
         let created = session_created(agents.session_id, &lead, &binding(provider, "model-a"));
         project(&agents.connection, agents.session_id, &created);

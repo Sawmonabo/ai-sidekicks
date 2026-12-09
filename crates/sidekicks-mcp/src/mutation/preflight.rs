@@ -7,7 +7,7 @@ use std::path::Path;
 
 use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpWritableBindingRef};
-use sidekicks_provider::driver::descriptor_of;
+use sidekicks_provider::driver::ProviderDescriptor;
 
 use crate::errors::McpRefusal;
 
@@ -32,19 +32,26 @@ pub(crate) enum McpMutationCheck<'a> {
     },
 }
 
-/// Whether `check` may go ahead, given `declared`, every binding its provider declares across
-/// every root. Refuses an upsert as `ServerConfigInvalid` and a removal or switch of a binding not
-/// declared as `ServerNotFound`; it reads nothing and writes nothing.
+/// Whether `check` may go ahead, given `descriptor`, the fixed facts of its binding's provider as
+/// the registry holds them, `None` for a provider it does not hold, and `declared`, every binding
+/// that provider declares across every root. Refuses an upsert as `ServerConfigInvalid` and a
+/// removal or switch of a binding not declared as `ServerNotFound`; it reads nothing and writes
+/// nothing.
 pub(crate) fn check_mutation(
     check: &McpMutationCheck<'_>,
+    descriptor: Option<&ProviderDescriptor>,
     declared: &[McpServerBindingRef],
 ) -> Result<(), McpRefusal> {
     match check {
-        McpMutationCheck::Upsert { binding, config } => check_upsert(binding, config, declared),
-        McpMutationCheck::Remove { binding } => {
-            check_declared_binding(&binding.binding(), declared)
+        McpMutationCheck::Upsert { binding, config } => {
+            check_upsert(binding, config, descriptor, declared)
         }
-        McpMutationCheck::SetEnabled { binding } => check_declared_binding(binding, declared),
+        McpMutationCheck::Remove { binding } => {
+            check_declared_binding(&binding.binding(), descriptor, declared)
+        }
+        McpMutationCheck::SetEnabled { binding } => {
+            check_declared_binding(binding, descriptor, declared)
+        }
     }
 }
 
@@ -53,10 +60,11 @@ pub(crate) fn check_mutation(
 fn check_upsert(
     binding: &McpWritableBindingRef,
     config: &McpServerConfigInput,
+    descriptor: Option<&ProviderDescriptor>,
     declared: &[McpServerBindingRef],
 ) -> Result<(), McpRefusal> {
     let binding = binding.binding();
-    let Some(descriptor) = descriptor_of(binding.provider().as_str()) else {
+    let Some(descriptor) = descriptor else {
         return Err(config_invalid("no provider has this id".to_owned()));
     };
     descriptor
@@ -85,9 +93,10 @@ fn check_upsert(
 // A removal's or a switch's binding, which must be one its provider declares.
 fn check_declared_binding(
     binding: &McpServerBindingRef,
+    descriptor: Option<&ProviderDescriptor>,
     declared: &[McpServerBindingRef],
 ) -> Result<(), McpRefusal> {
-    if descriptor_of(binding.provider().as_str()).is_some() && declared.contains(binding) {
+    if descriptor.is_some() && declared.contains(binding) {
         Ok(())
     } else {
         Err(McpRefusal::ServerNotFound {

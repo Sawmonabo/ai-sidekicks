@@ -18,7 +18,6 @@ use sidekicks_contracts::provider::account::sign_in::{
     ProviderSignInArm, ProviderSignInCancelStatus, ProviderSignInCodeSubmitStatus,
     RegisteredAccountSignIn,
 };
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::web_address::HttpsAddress;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -46,6 +45,8 @@ use crate::driver::contract::account::{
 };
 use crate::driver::contract::error::DriverError;
 use crate::driver::schema::schema_parts;
+use crate::driver::stand_in_providers::stand_in_descriptor_of;
+use crate::driver::test_registry::first_provider;
 
 mod machine_slot;
 mod pasted_credential;
@@ -65,7 +66,7 @@ const HELD_HOME_WAIT: Duration = Duration::from_millis(50);
 
 /// The provider's own words for why a scripted flow failed, quoting a code and an address.
 const PROVIDER_FAILURE_REASON: &str =
-    "Login failed for code Xa9fQ2bT7kLm3nPq#state-4e1b at https://claude.com/cai/oauth?code=true";
+    "Login failed for code Xa9fQ2bT7kLm3nPq#state-4e1b at https://example.test/oauth?code=true";
 
 /// Those words as the person reads them, the code and the address replaced.
 const SHOWN_FAILURE_REASON: &str = "Login failed for code *** at ***";
@@ -185,7 +186,7 @@ impl ProviderSignInLegs for ScriptedLegs {
             })
             .expect("the test holds the flows");
         let handle = ProviderSignInHandle {
-            verification_uri: HttpsAddress::new("https://claude.ai/oauth/authorize?code=true")
+            verification_uri: HttpsAddress::new("https://example.test/oauth/authorize?code=true")
                 .expect("an https address"),
             user_code: None,
             expires_at: None,
@@ -276,13 +277,13 @@ async fn account_ids(registry: &ProviderAccountRegistry) -> Vec<ProviderAccountI
         .collect()
 }
 
-// Mints a Claude Code account and admits it signed in with `kind`.
+// Mints an account of the first stand-in provider and admits it signed in with `kind`.
 async fn register_with_kind(
     registry: &ProviderAccountRegistry,
     kind: ProviderAuthMode,
 ) -> RegisteredAccount {
     let minted = registry
-        .mint(provider("claude"))
+        .mint(first_provider())
         .expect("the account is minted");
     let admission = AccountAdmission {
         display_label: None,
@@ -308,10 +309,6 @@ fn failed(reason: Option<&str>) -> ProviderSignInEnd {
 
 fn code(text: &str) -> Code {
     Code::new(text.to_owned()).expect("a test code")
-}
-
-fn provider(id: &str) -> ProviderId {
-    ProviderId::new(id.to_owned()).expect("a test provider id")
 }
 
 // The refusal code `error` answers on the wire, and its details.
@@ -365,7 +362,8 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
 ) {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
+    let (registry, _writer) =
+        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
     let registry = Arc::new(registry);
     let existing = if is_registered {
         Some(register_with_kind(&registry, EARLIER_AUTH_MODE).await)
@@ -388,11 +386,11 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
     let broker = ProviderSignInBroker::new(
         Arc::clone(&registry),
         HashMap::from([(
-            provider("claude"),
+            first_provider(),
             Arc::clone(&legs) as Arc<dyn ProviderSignInLegs>,
         )]),
         HashMap::from([(
-            provider("claude"),
+            first_provider(),
             Arc::clone(&sign_outs) as Arc<dyn ProviderAccountLegs>,
         )]),
         Arc::new(RecordingPublisher(published_sender)),
@@ -407,7 +405,7 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
             arm: None,
         }),
         None => ProviderAccountSignInRequest::New(NewAccountSignIn {
-            provider: provider("claude"),
+            provider: first_provider(),
             arm: None,
         }),
     };
@@ -635,9 +633,10 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
 async fn a_sign_in_whose_home_changed_under_it_writes_nothing() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
+    let (registry, _writer) =
+        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
     let registry = Arc::new(registry);
-    let account = register(&registry, "claude").await;
+    let account = register(&registry, first_provider()).await;
     let (flow_sender, mut flows) = mpsc::unbounded();
     let legs = Arc::new(ScriptedLegs {
         status: Status::Read {
@@ -652,7 +651,7 @@ async fn a_sign_in_whose_home_changed_under_it_writes_nothing() {
     let home_lock = Arc::new(AccountHomeLock::default());
     let broker = ProviderSignInBroker::new(
         Arc::clone(&registry),
-        HashMap::from([(provider("claude"), legs as Arc<dyn ProviderSignInLegs>)]),
+        HashMap::from([(first_provider(), legs as Arc<dyn ProviderSignInLegs>)]),
         HashMap::new(),
         Arc::new(RecordingPublisher(published_sender)),
         Arc::clone(&watcher) as Arc<dyn SignedInAccountWatcher>,
@@ -730,9 +729,10 @@ async fn a_sign_in_whose_home_changed_under_it_writes_nothing() {
 async fn a_cancel_while_the_flow_starts_cancels_it_once_started() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
+    let (registry, _writer) =
+        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
     let registry = Arc::new(registry);
-    let account = register(&registry, "claude").await;
+    let account = register(&registry, first_provider()).await;
     let (flow_sender, _flows) = mpsc::unbounded();
     let legs = Arc::new(ScriptedLegs {
         status: Status::Read {
@@ -747,7 +747,7 @@ async fn a_cancel_while_the_flow_starts_cancels_it_once_started() {
     let accounts_in_flight = Arc::new(AccountsInFlight::default());
     let broker = ProviderSignInBroker::new(
         registry,
-        HashMap::from([(provider("claude"), legs as Arc<dyn ProviderSignInLegs>)]),
+        HashMap::from([(first_provider(), legs as Arc<dyn ProviderSignInLegs>)]),
         HashMap::new(),
         Arc::new(RecordingPublisher(published_sender)),
         Arc::new(RecordingWatcher::default()),
@@ -799,9 +799,10 @@ async fn a_cancel_while_the_flow_starts_cancels_it_once_started() {
 async fn a_sign_in_waits_out_a_renewal_and_marks_its_home_while_the_flow_runs() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
+    let (registry, _writer) =
+        open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
     let registry = Arc::new(registry);
-    let account = register(&registry, "claude").await;
+    let account = register(&registry, first_provider()).await;
     let (flow_sender, mut flows) = mpsc::unbounded();
     let legs = Arc::new(ScriptedLegs {
         status: Status::Read {
@@ -815,7 +816,7 @@ async fn a_sign_in_waits_out_a_renewal_and_marks_its_home_while_the_flow_runs() 
     let home_lock = Arc::new(AccountHomeLock::default());
     let broker = ProviderSignInBroker::new(
         registry,
-        HashMap::from([(provider("claude"), legs as Arc<dyn ProviderSignInLegs>)]),
+        HashMap::from([(first_provider(), legs as Arc<dyn ProviderSignInLegs>)]),
         HashMap::new(),
         Arc::new(RecordingPublisher(published_sender)),
         Arc::new(RecordingWatcher::default()),

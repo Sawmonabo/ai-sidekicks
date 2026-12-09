@@ -19,7 +19,7 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 
 use super::{
     RecordingPublisher, RecordingWatcher, ScriptedFlow, ScriptedLegs, Status, account_ids,
-    next_notification, provider,
+    next_notification,
 };
 use crate::account::credential_home::CredentialHome;
 use crate::account::credential_home::marks::read_minted_homes;
@@ -30,6 +30,8 @@ use crate::account::resolver::credential_home_folders;
 use crate::account::sign_in::{ProviderSignInBroker, ProviderSignInError, SignInOrigin};
 use crate::driver::contract::account::{ProviderAccountLegs, ProviderSignInLegs};
 use crate::driver::schema::schema_parts;
+use crate::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_descriptor_of};
+use crate::driver::test_registry::first_provider;
 
 // The longest the stop waits for the attempts to settle.
 const STOP_BOUND: Duration = Duration::from_secs(5);
@@ -46,7 +48,8 @@ struct StopFixture {
 }
 
 async fn stop_fixture(database: &TestDatabase, data_folder: &Path) -> StopFixture {
-    let (registry, _writer) = open_test_registry(database, data_folder).await;
+    let (registry, _writer) =
+        open_test_registry(database, data_folder, stand_in_descriptor_of).await;
     let registry = Arc::new(registry);
     let (flow_sender, flows) = mpsc::unbounded();
     let legs = Arc::new(ScriptedLegs {
@@ -62,11 +65,11 @@ async fn stop_fixture(database: &TestDatabase, data_folder: &Path) -> StopFixtur
     let broker = ProviderSignInBroker::new(
         Arc::clone(&registry),
         HashMap::from([(
-            provider("claude"),
+            first_provider(),
             Arc::clone(&legs) as Arc<dyn ProviderSignInLegs>,
         )]),
         HashMap::from([(
-            provider("claude"),
+            first_provider(),
             Arc::clone(&sign_outs) as Arc<dyn ProviderAccountLegs>,
         )]),
         Arc::new(RecordingPublisher(published_sender)),
@@ -86,7 +89,7 @@ async fn stop_fixture(database: &TestDatabase, data_folder: &Path) -> StopFixtur
 
 fn new_account_start() -> ProviderAccountSignInRequest {
     ProviderAccountSignInRequest::New(NewAccountSignIn {
-        provider: provider("claude"),
+        provider: first_provider(),
         arm: None,
     })
 }
@@ -120,7 +123,10 @@ async fn a_stop_cancels_a_new_accounts_open_flow_and_signs_out_and_removes_its_h
         fixture.sign_outs.signed_out(),
         [(
             flow.account_id.clone(),
-            credential_home_folders(&provider("claude"), &CredentialHome::at(flow.home.clone())),
+            credential_home_folders(
+                Some(STAND_IN_PROVIDERS[0]),
+                &CredentialHome::at(flow.home.clone()),
+            ),
         )],
         "the home is signed out in its own folders"
     );

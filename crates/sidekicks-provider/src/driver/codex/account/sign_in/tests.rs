@@ -175,7 +175,12 @@ async fn legs_holding(
 ) -> (Arc<CodexAccountLegs>, (TestDatabase, tempfile::TempDir)) {
     let folder = tempfile::tempdir().expect("a scratch folder is made");
     let database = TestDatabase::new(schema_parts());
-    let (registry, _writer) = open_test_registry(&database, folder.path()).await;
+    let (registry, _writer) = open_test_registry(
+        &database,
+        folder.path(),
+        crate::driver::codex::descriptor::find_codex_descriptor,
+    )
+    .await;
     let accounts = Arc::new(PortRegistration::new("provider account registry"));
     assert!(accounts.register(Arc::new(registry)).is_ok());
     let legs = CodexAccountLegs::new(

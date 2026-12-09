@@ -17,7 +17,9 @@ use super::{COMMAND_PROVIDER_VARIABLE, GO_WAIT, run_command_wrapper_with};
 use crate::command::channel::{
     CommandChannel, DaemonRequest, PartyId, PartyRecord, ReceivedRecord, record_name,
 };
-use crate::driver::PROVIDERS;
+use crate::driver::stand_in_providers::{
+    STAND_IN_AGENT_LINE_START, STAND_IN_PROVIDERS, stand_in_descriptor_of,
+};
 
 /// A command that prints `ready` and then a line every 50 ms until it is stopped.
 const TICKING_COMMAND: &str = "echo ready; while :; do echo tick; sleep 0.05; done";
@@ -71,7 +73,12 @@ fn a_wrapper_process_runs_its_arguments() {
         .map(OsString::from)
         .collect();
     assert_eq!(
-        run_command_wrapper_with(&process_arguments, &own, stand_in_program),
+        run_command_wrapper_with(
+            &process_arguments,
+            &own,
+            stand_in_program,
+            stand_in_descriptor_of,
+        ),
         ExitCode::SUCCESS
     );
 }
@@ -122,9 +129,9 @@ fn open_channel(folder: &Path) -> CommandChannel {
     channel
 }
 
-/// The id of a provider that runs its commands through a shell prefix, from the providers' table.
+/// The id of a stand-in provider that runs its commands through a shell prefix.
 fn prefixing_provider() -> &'static str {
-    PROVIDERS
+    STAND_IN_PROVIDERS
         .iter()
         .find(|descriptor| descriptor.shell_prefix_command.is_some())
         .expect("a provider prefixes its commands")
@@ -141,14 +148,9 @@ fn line_wrapper(line: &str) -> Command {
     command
 }
 
-/// An agent's Bash line running `command` as the provider writes it, its working folder kept in
-/// `folder`.
-fn bash_line(command: &str, folder: &Path) -> String {
-    format!(
-        "eval '{}' < /dev/null && pwd -P >| {}",
-        command.replace('\'', r#"'"'"'"#),
-        folder.join("cwd").display()
-    )
+/// An agent's line running `command` as that provider writes it.
+fn agent_line(command: &str) -> String {
+    format!("{STAND_IN_AGENT_LINE_START}{command}")
 }
 
 /// Runs `command` to its end, answering its exit's success, its output and its errors.
@@ -316,7 +318,7 @@ async fn an_acknowledged_line_waits_past_the_deadline_for_go_and_runs_covered() 
     let folder = tempfile::tempdir().expect("a folder");
     let channel = open_channel(folder.path());
     let mut watch = channel.watch().await.expect("the channel is watched");
-    let mut command = line_wrapper(&bash_line("echo ran", folder.path()));
+    let mut command = line_wrapper(&agent_line("echo ran"));
     with_channel(&mut command, &channel);
     let child = command.spawn().expect("the wrapper starts");
     let party = starting_party(&channel, &mut watch).await;
@@ -349,10 +351,11 @@ async fn a_line_runs_uncovered_without_an_acknowledgment_and_never_once_stopped(
     let folder = tempfile::tempdir().expect("a folder");
     let channel = open_channel(folder.path());
     let mut watch = channel.watch().await.expect("the channel is watched");
-    let marker = folder.path().join("cwd");
+    let marker = folder.path().join("ran");
+    let marking_line = agent_line(&format!("echo ran >| {}", marker.display()));
 
     // No acknowledgment: the command runs, marked uncovered.
-    let mut command = line_wrapper(&bash_line("echo ran", folder.path()));
+    let mut command = line_wrapper(&marking_line);
     with_channel(&mut command, &channel);
     let child = command.spawn().expect("the wrapper starts");
     let party = starting_party(&channel, &mut watch).await;
@@ -364,7 +367,7 @@ async fn a_line_runs_uncovered_without_an_acknowledgment_and_never_once_stopped(
     std::fs::remove_file(&marker).expect("the marker is removed");
 
     // The daemon's stop before `go`: the wrapper ends as its stop ends a command, running none.
-    let mut command = line_wrapper(&bash_line("echo ran", folder.path()));
+    let mut command = line_wrapper(&marking_line);
     with_channel(&mut command, &channel);
     let mut child = command.spawn().expect("the wrapper starts");
     let party = starting_party(&channel, &mut watch).await;
@@ -378,7 +381,7 @@ async fn a_line_runs_uncovered_without_an_acknowledgment_and_never_once_stopped(
     assert!(!marker.exists(), "the stopped command ran");
 
     // A request it cannot read, a folder under a request's name, is noted and the wait goes on.
-    let mut command = line_wrapper(&bash_line("echo ran", folder.path()));
+    let mut command = line_wrapper(&agent_line("echo ran"));
     with_channel(&mut command, &channel);
     let child = command.spawn().expect("the wrapper starts");
     let party = starting_party(&channel, &mut watch).await;
@@ -415,7 +418,7 @@ async fn a_running_line_command_takes_the_daemon_s_stop() {
     let channel = open_channel(folder.path());
     let mut watch = channel.watch().await.expect("the channel is watched");
     // A ticking command dies on its closed output once the test drops its reader, on any path.
-    let mut command = line_wrapper(&bash_line(TICKING_COMMAND, folder.path()));
+    let mut command = line_wrapper(&agent_line(TICKING_COMMAND));
     with_channel(&mut command, &channel);
     let mut child = command.spawn().expect("the wrapper starts");
     let party = starting_party(&channel, &mut watch).await;
@@ -435,16 +438,16 @@ async fn a_running_line_command_takes_the_daemon_s_stop() {
     assert_eq!(ended_by(&mut child).as_deref(), Some("SIGKILL"));
 }
 
-// Fails when a line that is no agent's command writes a record or waits for `go`, when an agent's
-// Bash line is not told to the daemon, or when the command runs with `SIGPIPE` ignored, which
+// Fails when a line that is no agent's command writes a record or waits for `go`, when an agent
+// line is not told to the daemon, or when the command runs with `SIGPIPE` ignored, which
 // makes `yes` report a broken pipe.
 #[tokio::test]
-async fn a_hook_line_runs_unchanged_and_a_bash_line_waits_for_go_both_with_sigpipe_back() {
+async fn a_hook_line_runs_unchanged_and_an_agent_line_waits_for_go_both_with_sigpipe_back() {
     let folder = tempfile::tempdir().expect("a folder");
     let channel = open_channel(folder.path());
     let mut watch = channel.watch().await.expect("the channel is watched");
-    let bash_line = bash_line("yes | head -1", folder.path());
-    for (line, is_agent_command) in [("yes | head -1", false), (bash_line.as_str(), true)] {
+    let agent_line = agent_line("yes | head -1");
+    for (line, is_agent_command) in [("yes | head -1", false), (agent_line.as_str(), true)] {
         let mut command = line_wrapper(line);
         with_channel(&mut command, &channel);
         let mut child = command.spawn().expect("the wrapper starts");
@@ -791,7 +794,7 @@ fn a_terminal_command_s_exit_wakes_the_output_copier_past_a_background_holder() 
 #[test]
 fn a_channel_the_wrapper_cannot_join_says_its_command_runs_uncovered() {
     let folder = tempfile::tempdir().expect("a folder");
-    let mut command = line_wrapper(&bash_line("echo ran", folder.path()));
+    let mut command = line_wrapper(&agent_line("echo ran"));
     command
         .env("SIDEKICKS_COMMAND_CHANNEL", folder.path())
         .env("SIDEKICKS_COMMAND_CHANNEL_KEY", "not a key");
@@ -824,11 +827,7 @@ fn an_agent_line_runs_with_the_shell_the_provider_named() {
     if !DOES_POSIX_SHELL_LACK_BUILTIN {
         return;
     }
-    let folder = tempfile::tempdir().expect("a folder");
-    let line = format!(
-        "{{ \\builtin test -n \"${{X-}}\" && \\builtin export Y=\"$X\"; }} && {}",
-        bash_line("echo $Y", folder.path())
-    );
+    let line = agent_line(r#"{ \builtin test -n "${X-}" && \builtin export Y="$X"; } && echo $Y"#);
     let mut command = line_wrapper(&line);
     command.env("SHELL", "/bin/bash").env("X", "carried");
     let (is_success, output, errors) = run_to_end(command);

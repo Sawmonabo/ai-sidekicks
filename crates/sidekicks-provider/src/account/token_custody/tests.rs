@@ -13,7 +13,6 @@ use sidekicks_contracts::provider::account::record::{
     BillingMode, ProviderAccountHealthState, ProviderAccountId, ProviderAuthMode,
 };
 use sidekicks_contracts::provider::account::sign_in::ProviderAccountCredentialSealRefusedDetails;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::credential_store::SecretKeychain;
@@ -32,8 +31,8 @@ use crate::driver::ProviderAccountFolders;
 use crate::driver::contract::account::ProviderTokenStatusLegs;
 use crate::driver::contract::error::DriverError;
 use crate::driver::schema::schema_parts;
-
-const PROVIDER: &str = "claude";
+use crate::driver::stand_in_providers::stand_in_descriptor_of;
+use crate::driver::test_registry::first_provider;
 
 // What the scripted status read answers.
 #[derive(Clone, Copy)]
@@ -82,7 +81,8 @@ impl Fixture {
     async fn new() -> Self {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
-        let (registry, writer) = open_test_registry(&database, data_folder.path()).await;
+        let (registry, writer) =
+            open_test_registry(&database, data_folder.path(), stand_in_descriptor_of).await;
         let registry = Arc::new(registry);
         let (keychain_folder, _, keychain) = test_keychain(KeychainService::ProviderTokens);
         let keychain = Arc::new(CountingKeychain::new(keychain));
@@ -99,7 +99,7 @@ impl Fixture {
             Arc::clone(&registry),
             Arc::clone(&keychain) as _,
             HashMap::from([(
-                provider(),
+                first_provider(),
                 Arc::clone(&status_legs) as Arc<dyn ProviderTokenStatusLegs>,
             )]),
         ));
@@ -121,7 +121,7 @@ impl Fixture {
 
     fn mint(&self) -> MintedAccount {
         self.registry
-            .mint(provider())
+            .mint(first_provider())
             .expect("the account is minted")
     }
 
@@ -223,10 +223,6 @@ async fn sealed_value(
         .await
         .expect("the sealed token reads")
         .map(|value| value.expose_secret().to_owned())
-}
-
-fn provider() -> ProviderId {
-    ProviderId::new(PROVIDER.to_owned()).expect("a test provider id")
 }
 
 fn secret(text: &str) -> SecretString {

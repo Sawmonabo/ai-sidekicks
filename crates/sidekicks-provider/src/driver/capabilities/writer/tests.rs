@@ -18,12 +18,12 @@ use super::{
     test_capabilities_writer,
 };
 use crate::build_record::{BuildRecordReaders, RecordedProviderBuild, record_statements};
-use crate::driver::PROVIDERS;
 use crate::driver::capabilities::{
     DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
 };
 use crate::driver::contract::params_and_results::{DriverCliVersionReport, GetCapabilitiesResult};
 use crate::driver::schema::schema_parts;
+use crate::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use crate::driver::test_registry::first_provider;
 
 const SENTINEL: &str = "2000-01-01T00:00:00.000Z";
@@ -130,7 +130,7 @@ async fn a_version_update_leaves_the_capability_snapshot_and_a_partial_snapshot_
         )
         .expect("the test removes one flag row");
 
-    let rebuilt = writer.hydrate(&provider, PROVIDERS[0]).await;
+    let rebuilt = writer.hydrate(&provider, STAND_IN_PROVIDERS[0]).await;
     assert!(
         matches!(
             &rebuilt,

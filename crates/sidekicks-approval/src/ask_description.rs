@@ -440,13 +440,16 @@ mod tests {
     #[case::manual_pager("man -P 'git push --force' ls", Some("man"))]
     #[case::runner_alone("npm run", None)]
     // Only a first argument that reads as a subcommand becomes part of the subject.
-    #[case::provider_expanded_prompt(r#"claude -p "$PROMPT""#, Some("claude"))]
-    #[case::provider_prompt_naming_a_subcommand(r#"claude "list the agents""#, Some("claude"))]
-    #[case::provider_subcommand_after_the_prompt(
-        r#"claude "explain" agents"#,
-        Some("claude explain")
+    #[case::provider_expanded_prompt(r#"stand-in-a -p "$PROMPT""#, Some("stand-in-a"))]
+    #[case::provider_prompt_naming_a_subcommand(
+        r#"stand-in-a "list the agents""#,
+        Some("stand-in-a")
     )]
-    #[case::provider_rebase_exec("git rebase --exec 'claude --bg x' HEAD~1", None)]
+    #[case::provider_subcommand_after_the_prompt(
+        r#"stand-in-a "explain" agents"#,
+        Some("stand-in-a explain")
+    )]
+    #[case::provider_rebase_exec("git rebase --exec 'stand-in-a --bg x' HEAD~1", None)]
     #[case::clone_upload_pack_letter("git clone -u 'touch x; git-upload-pack' file:///r d", None)]
     #[case::push_receive_pack_by_prefix(
         "git push --receive-p='touch x; git-receive-pack' origin",

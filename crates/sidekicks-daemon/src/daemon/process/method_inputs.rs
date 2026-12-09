@@ -33,6 +33,7 @@ use sidekicks_platforms::{
 };
 use sidekicks_policy::authorizer::Authorizer;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
+use sidekicks_provider::driver::descriptor_of;
 use sidekicks_provider::port::run_pause::ContinuedMessages;
 use sidekicks_provider::port::session_wake::SessionWaker;
 use sidekicks_queue::memory_gate::{
@@ -370,6 +371,7 @@ pub(crate) async fn register_method_inputs(
         launcher: Arc::new(BannerLauncher::new(Arc::new(spawner.clone()))),
         machine_device_id: machine_device_id.clone(),
         scheduler: Arc::clone(&scheduler),
+        find_descriptor: descriptor_of,
     }));
     let web_address_sender = Arc::new(WebAddressSender::new(WebAddressSenderDependencies {
         writer: Arc::clone(&writer),

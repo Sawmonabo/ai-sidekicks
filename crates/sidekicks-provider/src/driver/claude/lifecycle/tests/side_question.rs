@@ -20,7 +20,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::session_controls::{FULL_MODEL_ID, one_turn_outcome, one_turn_reply};
 use crate::background_work::BackgroundWorkForms;
+use crate::driver::CurrentProviderAccount;
 use crate::driver::child_records::UnrecordedChildren;
+use crate::driver::claude::DESCRIPTOR;
 use crate::driver::claude::session::conversation_home::claude_conversation_home_metadata;
 use crate::driver::claude::session::scripted::binding_id;
 use crate::driver::claude::session::scripted::driver::{ScriptedDriver, resume_params};
@@ -35,7 +37,6 @@ use crate::driver::session_control::{
     AskSideQuestionParams, ResumeSessionParams, SideQuestionPurpose,
 };
 use crate::driver::test_registry::{new_session_id, registered_test_accounts};
-use crate::driver::{CurrentProviderAccount, PROVIDERS};
 use crate::outbound_text::{OutboundText, OutboundTextOrigin};
 use crate::port::in_process_tool_servers::{
     InProcessToolServerError, InProcessToolServerOutbound, InProcessToolServers,
@@ -234,7 +235,7 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         on_mcp_server_status: None,
         credential_deny_paths: Vec::new(),
         memory_folders: Vec::new(),
-        background_work: Arc::new(BackgroundWorkForms::of_providers(PROVIDERS)),
+        background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),
         spawn_environment: Vec::new(),
         advisor: ClaudeSessionAdvisor::Unpicked,
         output_style: None,

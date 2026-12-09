@@ -27,10 +27,10 @@ use sidekicks_provider::callback_tools::host::{
 use sidekicks_provider::callback_tools::spawn_binding::{
     CallbackToolSpawnBinding, bind_callback_tools_for_spawn,
 };
-use sidekicks_provider::driver::PROVIDERS;
-use sidekicks_provider::driver::agent_tools::AgentToolCaller;
+use sidekicks_provider::driver::agent_tools::{AgentToolCaller, AgentToolLoading};
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
 use sidekicks_provider::driver::contract::MockProviderDriver;
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::{new_run_id, registry_of_first_providers};
 use sidekicks_provider::port::tool_server_route::{ToolServerConversation, ToolServerSpawn};
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
@@ -38,11 +38,9 @@ use tokio::sync::Notify;
 
 use super::{AgentToolServer, ToolServerPath};
 use crate::tools::entries::{ToolServerEntries, ToolServerEntryGuard};
+use crate::tools::listener::tests::{FIRST_SESSION, SECOND_SESSION};
 use crate::tools::session::rules::SHARED_RULES;
 use crate::tools::session::{TOOLS, group, list, remind, search, wait};
-
-pub(in crate::tools) const CLAUDE_SESSION: &str = "0192f3a4-5b6c-7d8e-9f01-23456789abcd";
-const CODEX_SESSION: &str = "0192f3a4-5b6c-7d8e-9f01-23456789abce";
 
 /// The approval seam, executor and activity sink at once: the seam allows every call, and the
 /// executor counts the calls it runs and holds `session_wait` open until it is dropped.
@@ -98,9 +96,9 @@ impl CallbackToolActivitySink for Ports {
     }
 }
 
-/// The host, the entry table and the two providers' drivers every connection shares, and the
-/// spawns of one Claude Code session and one Codex session, each a callback-tool binding, its
-/// entry's guard and its secret.
+/// The host, the entry table and the two stand-in providers' drivers every connection shares,
+/// and the spawns of one session on each stand-in, each a callback-tool binding, its entry's guard
+/// and its secret.
 pub(in crate::tools) struct Fixture {
     pub(in crate::tools) ports: Arc<Ports>,
     pub(in crate::tools) entries: Arc<ToolServerEntries>,
@@ -124,12 +122,12 @@ pub(in crate::tools) fn fixture() -> Fixture {
         Arc::new(driver_answering(new_run_id())),
     ]));
     let entries = Arc::new(ToolServerEntries::default());
-    let spawns = [CLAUDE_SESSION, CODEX_SESSION]
+    let spawns = [FIRST_SESSION, SECOND_SESSION]
         .into_iter()
-        .zip(PROVIDERS)
+        .zip(STAND_IN_PROVIDERS)
         .map(|(session, descriptor)| {
             let session_id = SessionId::new(session).expect("the text is a UUID");
-            let provider = ProviderId::new(descriptor.id.to_owned()).expect("a table id");
+            let provider = descriptor.provider_id();
             let binding = bind_callback_tools_for_spawn(
                 &host,
                 CallbackToolSpawnRequest {
@@ -177,38 +175,45 @@ pub(in crate::tools) fn fixture() -> Fixture {
 
 // Each provider gets the listing its descriptor asks for, the rules where it takes them on
 // connection, and a call that reaches the daemon's handler. Killed by listing `session_remind`
-// for Claude Code, whose own wake-up tool stands in for it, or by an up-front tool without the
-// mark Claude Code loads it by.
+// for the first stand-in, whose own wake-up tool stands in for it, or by an up-front tool without
+// the mark the first stand-in loads it by.
 #[tokio::test]
 async fn each_provider_lists_its_tools_as_it_loads_them_and_a_call_reaches_the_handler() {
     let fixture = fixture();
-    let claude = connect(&fixture, 0, CLAUDE_SESSION).await;
-    let codex = connect(&fixture, 1, CODEX_SESSION).await;
+    let first = connect(&fixture, 0, FIRST_SESSION).await;
+    let second = connect(&fixture, 1, SECOND_SESSION).await;
 
-    let claude_tools = claude
+    let AgentToolLoading::MarkedOnListing { meta_key } = STAND_IN_PROVIDERS[0].agent_tool_loading
+    else {
+        panic!("the first stand-in marks the tools it loads up front");
+    };
+    let first_tools = first
         .list_all_tools()
         .await
-        .expect("Claude Code's listing");
+        .expect("the first stand-in's listing");
     assert!(
-        claude_tools
+        first_tools
             .iter()
             .all(|tool| tool.name != remind::DESCRIPTION.name)
     );
-    for tool in &claude_tools {
+    for tool in &first_tools {
         let meta = tool
             .meta
             .as_ref()
             .expect("an up-front tool carries its mark");
-        assert_eq!(meta.get("anthropic/alwaysLoad"), Some(&Value::Bool(true)));
+        assert_eq!(meta.get(meta_key), Some(&Value::Bool(true)));
     }
-    let codex_tools = codex.list_all_tools().await.expect("Codex's listing");
+    let second_tools = second
+        .list_all_tools()
+        .await
+        .expect("the second stand-in's listing");
     assert!(
-        codex_tools
+        second_tools
             .iter()
             .any(|tool| tool.name == remind::DESCRIPTION.name)
     );
-    assert!(codex_tools.iter().all(|tool| tool.meta.is_none()));
-    for tools in [&claude_tools, &codex_tools] {
+    assert!(second_tools.iter().all(|tool| tool.meta.is_none()));
+    for tools in [&first_tools, &second_tools] {
         let schema = &tools
             .iter()
             .find(|tool| tool.name == search::DESCRIPTION.name)
@@ -226,10 +231,10 @@ async fn each_provider_lists_its_tools_as_it_loads_them_and_a_call_reaches_the_h
         let schema = serde_json::to_string(schema).expect("the published schema writes");
         assert!(!schema.contains(r#""$ref""#));
     }
-    let claude_info = claude.peer_info().expect("Claude Code was answered");
-    assert_eq!(claude_info.instructions.as_deref(), Some(SHARED_RULES));
-    let codex_info = codex.peer_info().expect("Codex was answered");
-    assert_eq!(codex_info.instructions, None);
+    let first_info = first.peer_info().expect("the first stand-in's answer");
+    assert_eq!(first_info.instructions.as_deref(), Some(SHARED_RULES));
+    let second_info = second.peer_info().expect("the second stand-in's answer");
+    assert_eq!(second_info.instructions, None);
 
     let executed = &fixture.ports.executed;
     for (arguments, detail) in [
@@ -243,7 +248,7 @@ async fn each_provider_lists_its_tools_as_it_loads_them_and_a_call_reaches_the_h
         ),
     ] {
         let arguments: JsonObject = serde_json::from_value(arguments).expect("tool arguments");
-        let refused = codex
+        let refused = second
             .call_tool(
                 CallToolRequestParams::new(group::DESCRIPTION.name).with_arguments(arguments),
             )
@@ -254,7 +259,7 @@ async fn each_provider_lists_its_tools_as_it_loads_them_and_a_call_reaches_the_h
     }
     assert_eq!(executed.load(Ordering::SeqCst), 0);
 
-    let listed = claude
+    let listed = first
         .call_tool(CallToolRequestParams::new(list::DESCRIPTION.name))
         .await
         .expect("the call is answered");
@@ -269,8 +274,8 @@ async fn each_provider_lists_its_tools_as_it_loads_them_and_a_call_reaches_the_h
 #[tokio::test]
 async fn a_held_call_is_canceled_and_its_work_dropped_when_its_process_is_gone() {
     let mut fixture = fixture();
-    let codex = connect(&fixture, 1, CODEX_SESSION).await;
-    let call = codex.call_tool(CallToolRequestParams::new(wait::DESCRIPTION.name));
+    let second = connect(&fixture, 1, SECOND_SESSION).await;
+    let call = second.call_tool(CallToolRequestParams::new(wait::DESCRIPTION.name));
     tokio::pin!(call);
 
     tokio::select! {
@@ -292,7 +297,7 @@ async fn a_held_call_is_canceled_and_its_work_dropped_when_its_process_is_gone()
         fixture
             .entries
             .admitted(
-                &session_path(CODEX_SESSION),
+                &session_path(SECOND_SESSION),
                 Some(format!("Bearer {}", fixture.spawns[1].2).as_bytes()),
             )
             .is_none()

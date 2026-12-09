@@ -11,6 +11,7 @@ use sidekicks_store::events::test_log::{
 };
 
 use super::{UsageWindowsProjection, usage_window_projection_statements};
+use crate::driver::test_registry::first_provider;
 use crate::port::usage_sink::ProviderQuotaWindow;
 
 const ACCOUNT: &str = "account-a";
@@ -39,15 +40,16 @@ pub(crate) type StoredRow = (
     String,
 );
 
-/// A database holding the account [`ACCOUNT`], whose windows the readings fill.
+/// A database holding the first stand-in provider's account [`ACCOUNT`], whose windows the
+/// readings fill.
 pub(crate) fn log_with_account() -> SessionTestLog {
     let log = SessionTestLog::new(schema_parts());
     log.writer
         .execute(
             "INSERT INTO provider_accounts (account_id, provider, credential_home_path,
                billing_mode, created_at, updated_at)
-             VALUES (?1, 'codex', '/homes/a', 'subscription', ?2, ?2)",
-            params![ACCOUNT, AT],
+             VALUES (?1, ?2, '/homes/a', 'subscription', ?3, ?3)",
+            params![ACCOUNT, first_provider().as_str(), AT],
         )
         .expect("the test registers its account");
     log
@@ -62,7 +64,7 @@ pub(crate) fn file(reading: &Reading) -> Vec<UnsequencedEventEnvelope> {
         .iter()
         .map(|window| {
             let mut payload = window_key(window);
-            payload["provider"] = json!("codex");
+            payload["provider"] = json!(first_provider());
             payload["providerAccountId"] = json!(ACCOUNT);
             payload["credentialGeneration"] = json!(1);
             payload["usedPercent"] = json!(window.used_percent);

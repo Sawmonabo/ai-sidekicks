@@ -556,6 +556,7 @@ pub(super) mod tests {
     use sidekicks_provider::driver::callback_tool::{
         CallbackToolDispatcher, CallbackToolInvocation, CallbackToolResult,
     };
+    use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
     use sidekicks_provider::port::tool_server_route::{ToolServerConversation, ToolServerSpawn};
 
     use super::ToolServerEntries;
@@ -602,7 +603,10 @@ pub(super) mod tests {
         let entries = ToolServerEntries::default();
         let first_token = BearerToken::mint().expect("the system's random source reads");
         let first_header = first_token.header_value();
-        let first = entries.insert(spawn_at(&path, "codex"), vec![(SERVER, first_token)]);
+        let first = entries.insert(
+            spawn_at(&path, STAND_IN_PROVIDERS[1].id),
+            vec![(SERVER, first_token)],
+        );
         assert!(
             entries
                 .admitted(&path, Some(first_header.as_bytes()))
@@ -620,7 +624,10 @@ pub(super) mod tests {
 
         let second_token = BearerToken::mint().expect("the system's random source reads");
         let second_header = second_token.header_value();
-        let second = entries.insert(spawn_at(&path, "claude-code"), vec![(SERVER, second_token)]);
+        let second = entries.insert(
+            spawn_at(&path, STAND_IN_PROVIDERS[0].id),
+            vec![(SERVER, second_token)],
+        );
         assert!(
             entries
                 .admitted(&path, Some(first_header.as_bytes()))
@@ -630,7 +637,7 @@ pub(super) mod tests {
         let live = entries
             .admitted(&path, Some(second_header.as_bytes()))
             .expect("the new spawn's token answers its entry");
-        assert_eq!(live.provider().as_str(), "claude-code");
+        assert_eq!(live.provider().as_str(), STAND_IN_PROVIDERS[0].id);
         drop(live);
 
         let copy_path = ToolServerPath {
@@ -640,7 +647,7 @@ pub(super) mod tests {
         let copy_token = BearerToken::mint().expect("the system's random source reads");
         let copy_header = copy_token.header_value();
         let copy = entries.insert(
-            spawn_at(&copy_path, "claude-code"),
+            spawn_at(&copy_path, STAND_IN_PROVIDERS[0].id),
             vec![(SERVER, copy_token)],
         );
         assert!(

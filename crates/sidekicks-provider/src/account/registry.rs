@@ -50,6 +50,7 @@ use crate::account::credential_home::{
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::observed_auth_modes::ObservedAuthModes;
 use crate::driver::contract::account::{ObservedAccountIdentity, ProviderAccountLegs};
+use crate::driver::{ProviderDescriptor, ProviderDescriptorLookup};
 
 mod health;
 pub(crate) mod read_hold;
@@ -264,6 +265,7 @@ pub struct ProviderAccountRegistry {
     writer: Arc<DatabaseWriter>,
     data_folder: PathBuf,
     observed_auth_modes: Arc<ObservedAuthModes>,
+    find_descriptor: ProviderDescriptorLookup,
 }
 
 /// A stored value its type refuses: a damaged row, never a caller's input.
@@ -273,17 +275,20 @@ pub(crate) struct StoredValueRefused(pub(crate) &'static str);
 
 impl ProviderAccountRegistry {
     /// A registry reading through `reads`, writing through `writer`, and minting homes under
-    /// `data_folder`, the daemon's absolute data folder.
+    /// `data_folder`, the daemon's absolute data folder, each furnished as its provider's
+    /// descriptor, found through `find_descriptor`, names.
     pub fn new(
         reads: Arc<DatabaseReadPool>,
         writer: Arc<DatabaseWriter>,
         data_folder: PathBuf,
+        find_descriptor: ProviderDescriptorLookup,
     ) -> Self {
         Self {
             reads,
             writer,
             data_folder,
             observed_auth_modes: Arc::default(),
+            find_descriptor,
         }
     }
 
@@ -307,7 +312,8 @@ impl ProviderAccountRegistry {
         // cannot tell from a removed account's.
         mark_minted(&self.data_folder, &account_id, &provider)
             .map_err(ProviderAccountRegistryError::CredentialHome)?;
-        let home = match create_credential_home(&self.data_folder, &provider, &account_id) {
+        let descriptor = self.provider_descriptor(&provider);
+        let home = match create_credential_home(&self.data_folder, descriptor, &account_id) {
             Ok(home) => home,
             Err(error) => {
                 clear_minted_mark(&self.data_folder, &account_id)
@@ -385,6 +391,15 @@ impl ProviderAccountRegistry {
         &self.data_folder
     }
 
+    /// The descriptor of `provider`, which names what its accounts' homes hold; `None` for a
+    /// provider the registry's lookup does not find.
+    pub fn provider_descriptor(
+        &self,
+        provider: &ProviderId,
+    ) -> Option<&'static ProviderDescriptor> {
+        (self.find_descriptor)(provider.as_str())
+    }
+
     /// Signs out the home of `minted`, an account no sign-in admitted, through its provider's
     /// entry in `legs`, where its provider ran there, and removes it, then its mark. A home whose
     /// sign-out or removal fails stays with its mark, logged, for the next start to sweep. Fails
@@ -395,7 +410,9 @@ impl ProviderAccountRegistry {
         legs: Option<&HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>>,
     ) -> Result<(), ProviderAccountRegistryError> {
         let (bound, provider, home) = (ACCOUNT_SIGN_OUT_BOUND, &minted.provider, &minted.home);
-        if !remove_unadmitted_home(&minted.account_id, provider, home, legs, bound).await {
+        let descriptor = self.provider_descriptor(provider);
+        let account_id = &minted.account_id;
+        if !remove_unadmitted_home(account_id, provider, descriptor, home, legs, bound).await {
             return Ok(());
         }
         let data_folder = self.data_folder.clone();
@@ -710,12 +727,14 @@ pub fn credential_generation(index: usize, stored: i64) -> rusqlite::Result<Cred
         })
 }
 
-/// A registry over the test `database` with homes minted under `data_folder`, and the writer it
-/// shares, for the account tests here and in the crates above.
+/// A registry over the test `database` with homes minted under `data_folder`, each furnished as
+/// the descriptor `find_descriptor` gives its provider names, and the writer it shares, for the
+/// account tests here and in the crates above.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn open_test_registry(
     database: &sidekicks_store::database::writer::test_file::TestDatabase,
     data_folder: &std::path::Path,
+    find_descriptor: ProviderDescriptorLookup,
 ) -> (ProviderAccountRegistry, Arc<DatabaseWriter>) {
     let writer = Arc::new(
         DatabaseWriter::open(
@@ -729,8 +748,12 @@ pub async fn open_test_registry(
         database.path(),
         PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY,
     );
-    let registry =
-        ProviderAccountRegistry::new(Arc::new(reads), Arc::clone(&writer), data_folder.to_owned());
+    let registry = ProviderAccountRegistry::new(
+        Arc::new(reads),
+        Arc::clone(&writer),
+        data_folder.to_owned(),
+        find_descriptor,
+    );
     (registry, writer)
 }
 

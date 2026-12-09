@@ -329,8 +329,8 @@ mod tests {
     use crate::command::running_set::unbound_running_command_sets;
     use crate::command::waiting_checks::SystemInputWaitReader;
     use crate::driver::CurrentProviderAccount;
-    use crate::driver::PROVIDERS;
     use crate::driver::child_records::UnrecordedChildren;
+    use crate::driver::claude::DESCRIPTOR;
     use crate::driver::claude::delivery::commands::{ClaudeCommandChannels, ClaudeCommandPrograms};
     use crate::driver::claude::session::process::{
         ClaudeProcessEnd, ClaudeProcessListener, ClaudeStreamFrame,
@@ -435,7 +435,7 @@ mod tests {
             on_mcp_server_status: None,
             credential_deny_paths: Vec::new(),
             memory_folders: Vec::new(),
-            background_work: Arc::new(BackgroundWorkForms::of_providers(PROVIDERS)),
+            background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),
             spawn_environment: Vec::new(),
             advisor: ClaudeSessionAdvisor::Unpicked,
             output_style: None,

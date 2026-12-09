@@ -114,8 +114,8 @@ mod tests {
 
     use reqwest::StatusCode;
     use reqwest::header::WWW_AUTHENTICATE;
-    use sidekicks_contracts::provider::id::ProviderId;
     use sidekicks_contracts::session::id::SessionId;
+    use sidekicks_provider::driver::test_registry::second_provider;
     use sidekicks_provider::port::tool_server_route::{
         OpenedToolServerRoute, ToolServerConversation, ToolServerRoute, ToolServerSpawn,
     };
@@ -126,18 +126,18 @@ mod tests {
 
     use super::AgentToolServerRoute;
     use crate::tools::entries::tests::dispatcher;
-    use crate::tools::listener::tests::{CODEX_SESSION, Served, initialize, ping, serve_stub};
+    use crate::tools::listener::tests::{SECOND_SESSION, Served, initialize, ping, serve_stub};
     use crate::tools::secret_key::ToolServerSecretKey;
     use crate::tools::server::ToolServerPath;
 
     const REVISION: &str = "2025-11-25";
 
-    /// A Codex spawn of `session_id` under a key of its own.
-    fn codex_spawn(session_id: SessionId) -> ToolServerSpawn {
+    /// The second stand-in provider's spawn of `session_id` under a key of its own.
+    fn stand_in_spawn(session_id: SessionId) -> ToolServerSpawn {
         ToolServerSpawn {
             session_id,
             conversation: ToolServerConversation::mint(),
-            provider: ProviderId::new("codex".to_owned()).expect("the id is well formed"),
+            provider: second_provider(),
             dispatcher: dispatcher(),
             hook_tools: None,
         }
@@ -177,10 +177,10 @@ mod tests {
     async fn an_adopted_conversation_only_accepts_its_original_secret() {
         let (_data_folder, _platform_store, keychain) =
             test_keychain(KeychainService::ToolServerKey);
-        let session_id = SessionId::new(CODEX_SESSION).expect("the text is a UUID");
+        let session_id = SessionId::new(SECOND_SESSION).expect("the text is a UUID");
 
         let earlier = serve_stub().await;
-        let spawn = codex_spawn(session_id);
+        let spawn = stand_in_spawn(session_id);
         let earlier_path = ToolServerPath {
             session_id,
             conversation: spawn.conversation,
@@ -195,7 +195,7 @@ mod tests {
 
         let later = serve_stub().await;
         let route = route_over(&later, keychain.as_ref()).await;
-        let adopted = route.adopt(codex_spawn(session_id), &[DAEMON_TOOL_SERVER_NAME]);
+        let adopted = route.adopt(stand_in_spawn(session_id), &[DAEMON_TOOL_SERVER_NAME]);
         let answered = ping(&later, &path, &kept_session, REVISION)
             .bearer_auth(&secret)
             .send()

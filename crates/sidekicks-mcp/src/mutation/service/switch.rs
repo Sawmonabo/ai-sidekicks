@@ -78,7 +78,11 @@ impl McpMutationService {
         };
         let declarations = self.parts.read_declarations(&binding).await?;
         let check = McpMutationCheck::SetEnabled { binding: &binding };
-        check_mutation(&check, &bindings_of(&declarations))?;
+        check_mutation(
+            &check,
+            self.parts.descriptor(&binding),
+            &bindings_of(&declarations),
+        )?;
         let key = McpBindingKey::of(&binding);
         let mut intent = McpIntentReceipt {
             idempotency_key: idempotency_key.clone(),

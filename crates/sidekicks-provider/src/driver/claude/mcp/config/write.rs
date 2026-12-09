@@ -303,12 +303,12 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::driver::claude::lifecycle::ClaudeDriver;
+    use crate::driver::claude::session::scripted::claude_test_driver_services;
     use crate::driver::claude::spawn::settings::compose_claude_export_off_settings;
     use crate::driver::mcp_server::write::{
         McpServerEntry, McpServerObserved, McpServerObservedEntry, McpServerWrite,
         McpServerWriteOutcome, McpServerWriteRefusal,
     };
-    use crate::driver::test_registry::test_driver_services;
 
     // A driver whose `claude` is a stand-in under a scratch folder: it appends its physical
     // working folder, its `CLAUDE_CONFIG_DIR` and its arguments to the folder's `commands`
@@ -345,7 +345,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let mut services = test_driver_services();
+            let mut services = claude_test_driver_services();
             services.data_folder = root.path().join("data");
             services.home_folder = root.path().join("home");
             services.base_environment = Arc::from([

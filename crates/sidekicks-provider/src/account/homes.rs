@@ -20,7 +20,7 @@ use crate::account::credential_home::marks::{MarkedHome, read_minted_homes, read
 use crate::account::credential_home::{CredentialHome, HomeSignOut};
 use crate::account::resolver::credential_home_folders;
 use crate::driver::registry::ProviderRegistry;
-use crate::driver::{ProviderAccountFolders, ProviderDescriptor};
+use crate::driver::{ProviderAccountFolders, ProviderDescriptor, ProviderDescriptorLookup};
 
 const ACCOUNT_HOMES_SQL: &str =
     "SELECT account_id, provider, credential_home_path, removal_intent FROM provider_accounts";
@@ -76,18 +76,22 @@ pub struct HomeToErase {
 }
 
 impl AccountHome {
-    /// The account's folders, by the path rule every provider's account runs on. Fails with
+    /// The account's folders, by the path rule every provider's account runs on, as its
+    /// provider's descriptor, found through `find_descriptor`, names them. Fails with
     /// [`AccountHomesReadError::UnnamedHome`] when the row's provider is no provider id.
-    pub fn folders(&self) -> Result<ProviderAccountFolders, AccountHomesReadError> {
+    pub fn folders(
+        &self,
+        find_descriptor: ProviderDescriptorLookup,
+    ) -> Result<ProviderAccountFolders, AccountHomesReadError> {
         let provider = ProviderId::new(self.provider.clone()).ok_or_else(|| self.unnamed())?;
-        Ok(self.folders_of(&provider))
+        Ok(self.folders_of(find_descriptor(provider.as_str())))
     }
 
-    // The account's folders as `provider`'s account.
-    fn folders_of(&self, provider: &ProviderId) -> ProviderAccountFolders {
+    // The account's folders as the account of the provider `descriptor` describes.
+    fn folders_of(&self, descriptor: Option<&ProviderDescriptor>) -> ProviderAccountFolders {
         // The home was read as text, so the round trip back to text loses nothing.
         let home = CredentialHome::from_stored(self.home.to_string_lossy().into_owned());
-        credential_home_folders(provider, &home)
+        credential_home_folders(descriptor, &home)
     }
 
     fn unnamed(&self) -> AccountHomesReadError {
@@ -139,9 +143,13 @@ pub fn query_account_homes(
 }
 
 impl HomeToErase {
-    /// The home's sign-out, its account and provider read as ids. Fails with
+    /// The home's sign-out, its account and provider read as ids, in the folders its provider's
+    /// descriptor, found through `find_descriptor`, names. Fails with
     /// [`AccountHomesReadError::UnnamedHome`] when the row's account id or provider is no valid id.
-    pub fn sign_out(self) -> Result<HomeSignOut, AccountHomesReadError> {
+    pub fn sign_out(
+        self,
+        find_descriptor: ProviderDescriptorLookup,
+    ) -> Result<HomeSignOut, AccountHomesReadError> {
         let home = &self.home;
         let (Some(account_id), Some(provider)) = (
             ProviderAccountId::new(home.account_id.clone()),
@@ -150,7 +158,7 @@ impl HomeToErase {
             return Err(home.unnamed());
         };
         Ok(HomeSignOut {
-            folders: home.folders_of(&provider),
+            folders: home.folders_of(find_descriptor(provider.as_str())),
             account_id,
             provider,
             listing: self.listing,

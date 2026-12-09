@@ -14,7 +14,7 @@ use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::web_address::HttpsAddress;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::build_record::{BuildRecordReaders, RecordedProviderBuild, listed_builds};
-use sidekicks_provider::driver::{ProviderDescriptor, descriptor_of};
+use sidekicks_provider::driver::{ProviderDescriptor, ProviderDescriptorLookup};
 use sidekicks_store::database::statement::WriteStatement;
 
 use crate::attention::changes::AttentionChanges;
@@ -46,17 +46,18 @@ impl BuildRecordReaders for AttentionChanges {
     }
 }
 
-/// One entry per build the record lists of a provider a driver describes, the newest recorded
-/// first, each named by its driver's descriptor; a build of a provider no driver describes is left
-/// out; a moved-to one still retires on its day, an only-available one stays. Fails when the read
-/// fails, or when a listed version is one the wire cannot carry.
+/// One entry per build the record lists of a provider `find_descriptor` finds, the newest recorded
+/// first, each named by its descriptor; a build of a provider it does not find is left out; a
+/// moved-to one still retires on its day, an only-available one stays. Fails when the read fails,
+/// or when a listed version is one the wire cannot carry.
 pub(crate) fn provider_build_items(
     reader: &Connection,
+    find_descriptor: ProviderDescriptorLookup,
 ) -> Result<Vec<AttentionProviderBuildItem>, AttentionReadError> {
     listed_builds(reader)?
         .into_iter()
         .filter_map(|build| {
-            let descriptor = descriptor_of(build.provider.as_str())?;
+            let descriptor = find_descriptor(build.provider.as_str())?;
             Some(provider_build_item(build, descriptor))
         })
         .collect()

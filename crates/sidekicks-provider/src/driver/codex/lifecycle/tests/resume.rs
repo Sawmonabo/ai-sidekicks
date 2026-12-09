@@ -10,16 +10,19 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 use tempfile::TempDir;
 
 use super::super::CodexDriver;
+use crate::driver::codex::DESCRIPTOR;
 use crate::driver::codex::service::registry::CodexServiceRegistry;
 use crate::driver::codex::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_codex_service,
 };
 use crate::driver::codex::session::test_fixture::one_folder::OneFolder;
-use crate::driver::codex::session::test_fixture::{TEST_THREAD, TestDaemonTurnBindings, no_turns};
+use crate::driver::codex::session::test_fixture::{
+    TEST_THREAD, TestDaemonTurnBindings, codex_test_driver_services, no_turns,
+};
 use crate::driver::codex::transport::connection::scripted_service::ScriptedService;
 use crate::driver::schema::schema_parts;
 use crate::driver::session_control::{DriverResumeResult, LiveRunResume, ResumeSessionParams};
-use crate::driver::test_registry::{new_agent_id, new_session_id, test_driver_services};
+use crate::driver::test_registry::{new_agent_id, new_session_id};
 use crate::port::run_host::test_host::RecordingRunEngine;
 use crate::runtime_binding::store::RuntimeBinding;
 use crate::runtime_binding::test_store::{
@@ -101,7 +104,7 @@ impl ResumeHarness {
         let database = TestDatabase::new(schema_parts());
         let bindings = Arc::new(open_store(&database).await);
         let engine = Arc::new(RecordingRunEngine::default());
-        let mut services = test_driver_services();
+        let mut services = codex_test_driver_services();
         services.runtime_bindings = Arc::clone(&bindings) as _;
         let ports = &services.ports;
         assert!(ports.run_engine.register(Arc::clone(&engine) as _).is_ok());
@@ -130,6 +133,7 @@ impl ResumeHarness {
             spawn_config_on(test_provider_account_id()),
             spawned_build("0.130.0", "/opt/codex/bin"),
         );
+        input.provider_name = DESCRIPTOR.provider_id();
         input.resume_handle = Some(TEST_THREAD.to_owned());
         input.runtime_metadata = runtime_metadata;
         let binding = bindings

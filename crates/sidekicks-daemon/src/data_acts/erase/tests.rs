@@ -14,7 +14,6 @@ use sidekicks_contracts::daemon::data::{
 use sidekicks_contracts::daemon::secrets_place::{PlaceRecord, SecretsPlace};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{CredentialStore, read_volume, real_path};
 use sidekicks_provider::account::credential_home::{
@@ -23,7 +22,7 @@ use sidekicks_provider::account::credential_home::{
 use sidekicks_provider::account::homes::AccountHomesReadError;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
-use sidekicks_provider::driver::test_registry::registry_of_first_provider;
+use sidekicks_provider::driver::test_registry::{first_provider, registry_of_first_provider};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::credential_store::items::{SecretItems, SecretItemsStart, os_service_name};
 use sidekicks_store::credential_store::os::TestStoreAccess;
@@ -153,7 +152,7 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
                 Ok(HomesSignOut {
                     left_signed_in: vec![HomeLeftSignedIn {
                         account_id: signed_in_account(),
-                        provider: claude(),
+                        provider: first_provider(),
                         listing: DataEraseAccountListing::Removed,
                         cause: HomeSignOutError::Overran,
                     }],
@@ -204,7 +203,7 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
         DaemonDataEraseResponse {
             signed_in_accounts: vec![DataEraseSignedInAccount {
                 account_id: signed_in_account(),
-                provider: claude(),
+                provider: first_provider(),
                 listing: DataEraseAccountListing::Removed,
                 cause: DataEraseSignOutFailure::TimedOut,
             }],
@@ -430,10 +429,6 @@ fn record(calls: &CallLog, call: String) {
 
 fn signed_in_account() -> ProviderAccountId {
     ProviderAccountId::new("account-1".to_owned()).expect("a test account id")
-}
-
-fn claude() -> ProviderId {
-    ProviderId::new("claude".to_owned()).expect("the Claude Code provider id")
 }
 
 fn write_file(path: &Path) {

@@ -14,7 +14,7 @@ use sidekicks_contracts::session::cost::AgentSpend;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::instant;
-use sidekicks_provider::driver::PROVIDERS;
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_run_id, test_session_id};
 use sidekicks_store::events::session::read::session_read_bound;
 
@@ -78,7 +78,7 @@ impl SessionLog {
         let connection = database.opener()().expect("the test opens its database");
         let session_id = test_session_id();
         let lead = agent_id();
-        let mut lead_binding = binding(PROVIDERS[0].id, "model-lead");
+        let mut lead_binding = binding(STAND_IN_PROVIDERS[0].id, "model-lead");
         lead_binding["effort"] = json!("medium");
         project(
             &connection,

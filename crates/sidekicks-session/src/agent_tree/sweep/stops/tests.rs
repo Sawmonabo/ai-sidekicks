@@ -15,11 +15,11 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::unanswered;
 use sidekicks_provider::driver::run_control::HelperStopOutcome;
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::registry_of_first_provider;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::events::log_service::EventLogService;
@@ -103,7 +103,7 @@ async fn every_helper_is_stopped_at_once_and_answered_in_dispatch_order() {
     log.connection
         .execute(
             "UPDATE agent_tree_nodes SET provider_name = ?1",
-            [PROVIDERS[0].id],
+            [STAND_IN_PROVIDERS[0].id],
         )
         .expect("the test names the helpers' provider");
     let barrier = Arc::new(Barrier::new(HELPER_STOPS.len()));

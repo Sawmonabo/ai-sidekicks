@@ -33,13 +33,14 @@ use sidekicks_platforms::{
     process_identity, replace_file_atomically,
 };
 use sidekicks_provider::account::credential_home::HomesSignOut;
+use sidekicks_provider::driver::PROVIDER_REGISTRATIONS;
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::{
     registry_of_first_providers, test_driver_services,
 };
-use sidekicks_provider::driver::{PROVIDER_REGISTRATIONS, PROVIDERS};
 use sidekicks_provider::port::file_tool_write::{
     FileToolWriteClaim, FileToolWriteOpened, FileToolWriteOutcome, FileToolWriteSettled,
 };
@@ -676,7 +677,7 @@ async fn a_system_stop_restarts_the_drivers() {
         .await
         .expect("the daemon starts");
     let told: Arc<Mutex<Vec<DaemonStopIntent>>> = Arc::default();
-    let drivers = PROVIDERS
+    let drivers = STAND_IN_PROVIDERS
         .iter()
         .map(|_| {
             let told = Arc::clone(&told);
@@ -707,7 +708,7 @@ async fn a_system_stop_restarts_the_drivers() {
     assert_eq!(reason, DaemonStopReason::Restart);
     assert_eq!(
         *lock(&told),
-        vec![DaemonStopIntent::Restart; PROVIDERS.len()]
+        vec![DaemonStopIntent::Restart; STAND_IN_PROVIDERS.len()]
     );
 }
 

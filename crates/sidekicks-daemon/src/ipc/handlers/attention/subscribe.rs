@@ -90,6 +90,7 @@ mod tests {
     use sidekicks_ipc::presence::PresenceRegister;
     use sidekicks_ipc::registry::{Dispatch as _, MethodRegistryBuilder, Reply};
     use sidekicks_platforms::WallClockTimer;
+    use sidekicks_provider::driver::stand_in_providers::stand_in_descriptor_of;
     use sidekicks_session::attention::banner_launcher::counting_starter::CountingStarter;
     use sidekicks_session::attention::banner_launcher::{BannerLauncher, WindowlessAppStarter};
     use sidekicks_session::attention::service::{AttentionService, AttentionServiceDependencies};
@@ -139,6 +140,7 @@ mod tests {
                 None,
                 watch::channel(0).1,
             )),
+            find_descriptor: stand_in_descriptor_of,
         }));
         let mut builder = MethodRegistryBuilder::new();
         register_attention_subscribe(&mut builder, attention)

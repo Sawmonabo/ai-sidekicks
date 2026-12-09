@@ -71,13 +71,14 @@ mod tests {
     use std::time::Duration;
 
     use super::{compose_reads_folder, run_in_read_folder};
+    use crate::driver::stand_in_providers::STAND_IN_PROVIDERS;
 
     // A read the bound drops mid-read leaves no folder behind. Killed by the drop's removal taken
     // away, which leaves the folder and the file the read wrote in it.
     #[tokio::test]
     async fn a_dropped_read_leaves_no_folder() {
         let data_folder = tempfile::tempdir().expect("a data folder");
-        let reads_folder = ["claude", "window-start"];
+        let reads_folder = [STAND_IN_PROVIDERS[0].id, "window-start"];
 
         let dropped = tokio::time::timeout(
             Duration::from_millis(100),

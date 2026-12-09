@@ -113,9 +113,9 @@ mod tests {
     use sidekicks_std::file::atomic_write::write_file_atomically;
 
     use crate::driver::claude::account::test_account_legs;
+    use crate::driver::claude::session::scripted::claude_test_driver_services;
     use crate::driver::claude::spawn::settings::compose_claude_export_off_settings;
     use crate::driver::contract::account::ProviderAccountLegs;
-    use crate::driver::test_registry::test_driver_services;
     use crate::driver::{DriverServices, ProviderAccountFolders};
     use crate::runtime_binding::test_store::test_provider_account_id;
 
@@ -147,7 +147,7 @@ mod tests {
         )
         .await
         .expect("the stand-in is written");
-        let mut services = test_driver_services();
+        let mut services = claude_test_driver_services();
         services.data_folder = root.join("data");
         services.home_folder = root.join("home");
         services.base_environment = Arc::from([(

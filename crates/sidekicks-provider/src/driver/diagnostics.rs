@@ -418,15 +418,15 @@ pub use recorded_events::RecordedEvents;
 #[cfg(test)]
 mod tests {
     use serde_json::Map;
-    use sidekicks_contracts::provider::id::ProviderId;
 
     use super::{
         DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics, RecordedEvents,
     };
+    use crate::driver::test_registry::first_provider;
 
     fn unmapped(wire_kind: &str) -> DriverDiagnosticRecord {
         DriverDiagnosticRecord {
-            provider: ProviderId::new("codex".to_owned()).expect("a valid provider id"),
+            provider: first_provider(),
             provider_account_id: None,
             kind: DriverDiagnosticKind::UnmappedWireKind,
             raw_wire_type: Some(wire_kind.to_owned()),

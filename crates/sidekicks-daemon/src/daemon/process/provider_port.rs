@@ -10,8 +10,8 @@ use futures::FutureExt as _;
 use sidekicks_mcp::binding::resolver::McpAttributionTable;
 use sidekicks_mcp::binding::session_tool_servers::McpSessionToolServers;
 use sidekicks_mcp::status::McpServerStatusTracker;
-use sidekicks_provider::driver::SessionSpawnContextResolver;
 use sidekicks_provider::driver::ports::{DriverPorts, SessionRelaunchListener};
+use sidekicks_provider::driver::{SessionSpawnContextResolver, descriptor_of};
 use sidekicks_queue::provider_session::{
     GitFolderReadError, ProviderSessionGitFolderReader, ProviderSessionOpening,
     ProviderSessionOpeningComposer,
@@ -97,6 +97,7 @@ pub(crate) fn build_provider_port(
             mcp_status,
             mcp_attribution,
             mcp_tool_servers,
+            find_descriptor: descriptor_of,
         },
     ));
     ports

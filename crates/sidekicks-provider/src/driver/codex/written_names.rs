@@ -211,3 +211,19 @@ fn fit_name_parts_with_hash(namespace: &str, name: &str, hash_input: &str) -> (S
         suffix,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::CODEX_WRITTEN_NAME_FORMS;
+    use crate::driver::written_name::WrittenNameKind;
+
+    #[test]
+    fn tool_names_fit_the_wire_spelling() {
+        let written: Vec<_> = CODEX_WRITTEN_NAME_FORMS
+            .iter()
+            .filter(|form| form.kind == WrittenNameKind::ToolServerTool)
+            .map(|form| form.write(Some("my-server"), "list-prs"))
+            .collect();
+        assert_eq!(written, ["mcp__my_server__list_prs"]);
+    }
+}
