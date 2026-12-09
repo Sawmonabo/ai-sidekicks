@@ -31,7 +31,6 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::events::session::append_lock::SessionAppendHold;
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
 use sidekicks_store::events::session::pending::PendingSessions;
 use sidekicks_workspace::run_setup_gates::{
@@ -258,12 +257,11 @@ impl RunSetupGate for ApprovalRunEnd {
     fn on_run_terminal<'a>(
         &'a self,
         context: &'a RunTerminalContext,
-        hold: Option<&'a SessionAppendHold>,
     ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
         Box::pin(async move {
             self.permission_asks.forget_run(context.run_id);
             self.service
-                .cancel_pending_for_run(context.run_id, hold)
+                .cancel_pending_for_run(context.run_id)
                 .await
                 .map_err(|failures| RunSetupGateError::Failed(Box::new(failures)))
         })

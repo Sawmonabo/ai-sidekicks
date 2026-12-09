@@ -21,6 +21,7 @@ use sidekicks_std::port_registration::PortRegistrationError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::database::writer::WriteError;
 use sidekicks_store::events::session::read::SessionLogReadError;
+use sidekicks_workspace::lost_folder::LostFolderError;
 
 use crate::delivery::DeliveryError;
 use crate::memory_gate::MemoryAdmissionError;
@@ -91,6 +92,9 @@ pub enum QueueError {
     /// A queue's items could not be read as their rows, with their messages' files.
     #[error("the queue's rows could not be read")]
     Summaries(#[from] QueueItemSummaryReadError),
+    /// A send's session has lost its working folder, or the check could not read whether it has.
+    #[error(transparent)]
+    LostFolder(#[from] LostFolderError),
 }
 
 impl From<RunRefusal> for QueueError {
@@ -110,6 +114,7 @@ impl From<QueueError> for HandlerError {
             QueueError::RunDriver(run_driver) => run_driver.into(),
             QueueError::ProviderSession(provider_session) => provider_session.into(),
             QueueError::NotAwake(failure) => not_awake_answer(&failure),
+            QueueError::LostFolder(lost_folder) => lost_folder.into(),
             fault @ (QueueError::Read(_)
             | QueueError::Pool(_)
             | QueueError::EventRead(_)

@@ -430,7 +430,8 @@ session_events! {
     /// Emitted when a worktree removal moves a session back to the repository root.
     SessionSweptToCheckout(SessionSweptToCheckoutPayload) = "session.sweptToCheckout",
     /// Emitted with the working-folder move that waits for the session's run to end each time it
-    /// is left, replaced, canceled, applied, dropped or cleared by a worktree removal.
+    /// is left, replaced, canceled, applied, dropped, carried by a moved tree or cleared by a
+    /// worktree removal, naming the move a removed tree cleared.
     SessionPendingWorkingFolderChanged(SessionPendingWorkingFolderChangedPayload) =
         "session.pendingWorkingFolder.changed",
     /// Emitted when an agent's provider binding is switched.

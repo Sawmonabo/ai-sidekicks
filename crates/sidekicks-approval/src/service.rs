@@ -546,7 +546,7 @@ impl ApprovalService {
             return Ok(());
         };
         if stored.state == ApprovalState::Pending
-            && self.cancel(&stored, None).await?
+            && self.cancel(&stored).await?
             && let Some(run_id) = stored.holder.run_id()
         {
             self.run_holds.spawn_reconcile(run_id);

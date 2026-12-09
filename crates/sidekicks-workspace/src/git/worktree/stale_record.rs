@@ -23,10 +23,9 @@ use crate::git::process::GitRunner;
 use crate::git::worktree::claims::{KeptCopyClaims, KeptCopyClaimsReadError};
 use crate::git::worktree::folder_names::read_folder_names;
 use crate::git::worktree::kept_copy::KEPT_REF_STORE_ENTRY;
-use crate::git::worktree::kept_copy::folder_move::{
-    LeftoverKind, is_leftover_name, leftover_name, rename_folder,
-};
+use crate::git::worktree::kept_copy::folder_move::rename_folder;
 use crate::git::worktree::kept_copy::saved_state::{RepositoryStoreSettings, SavedStateError};
+use crate::git::worktree::leftover_name::{LeftoverKind, is_leftover_name, leftover_name};
 use crate::git::worktree::path_holds::PathHolds;
 use crate::git::worktree::reads::{
     RECORD_GITDIR_FILE_NAME, common_folder_of_record, read_record_git_file, read_record_named_by,

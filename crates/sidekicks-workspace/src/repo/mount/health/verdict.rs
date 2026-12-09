@@ -37,12 +37,31 @@ pub(super) struct MountVerdict {
     captures_held: Option<CapturesHeld>,
 }
 
-// The root's health without its instant.
+/// A mount root's health without its instant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RootVerdict {
+pub(crate) enum RootVerdict {
+    /// The root holds the repository the mount was attached as.
     Healthy,
+    /// The root cannot be reached.
     Unreachable,
-    IdentityMismatch { is_repository: bool },
+    /// The root holds another repository, or none.
+    IdentityMismatch {
+        /// Whether git still answers for the root.
+        is_repository: bool,
+    },
+}
+
+impl RootVerdict {
+    /// The verdict of `health`.
+    pub(crate) fn of(health: &RepoMountHealth) -> Self {
+        match health {
+            RepoMountHealth::Healthy { .. } => Self::Healthy,
+            RepoMountHealth::Unreachable { .. } => Self::Unreachable,
+            RepoMountHealth::IdentityMismatch { is_repository, .. } => Self::IdentityMismatch {
+                is_repository: *is_repository,
+            },
+        }
+    }
 }
 
 impl MountVerdict {
@@ -54,19 +73,15 @@ impl MountVerdict {
 
     /// The verdict of `health` with its captures held.
     pub(super) fn of(health: &RepoMountHealth, captures_held: Option<CapturesHeld>) -> Self {
-        let root = match health {
-            RepoMountHealth::Healthy { .. } => RootVerdict::Healthy,
-            RepoMountHealth::Unreachable { .. } => RootVerdict::Unreachable,
-            RepoMountHealth::IdentityMismatch { is_repository, .. } => {
-                RootVerdict::IdentityMismatch {
-                    is_repository: *is_repository,
-                }
-            }
-        };
         Self {
-            root,
+            root: RootVerdict::of(health),
             captures_held,
         }
+    }
+
+    /// The root's health, whatever holds its captures.
+    pub(super) fn root(&self) -> RootVerdict {
+        self.root
     }
 
     /// Whether the root reads `healthy`, whatever holds its captures.

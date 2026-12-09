@@ -621,10 +621,21 @@ refusal_codes! {
     /// A `session.search` `afterCursor` the daemon did not write, one written for another query, or
     /// one whose search the daemon no longer holds.
     SessionSearchCursorUnresolvable = "session.search.cursorUnresolvable" (InvalidArgument, 400);
+    /// An `agent.queueItem.create` send to a session whose project folder now holds another
+    /// repository, nothing being written (`data.fields`:
+    /// `SessionWorkingFolderIdentityMismatchDetails`).
+    SessionWorkingFolderIdentityMismatch = "session.workingFolder.identityMismatch"
+        (FailedPrecondition, 409);
     /// A `session.file.search` whose session has no working folder in place, yet or any more,
-    /// nothing being listed, or a `session.workingFolder.update` whose session works in no folder
-    /// any more, nothing being moved.
+    /// nothing being listed, a `session.workingFolder.update` whose session works in no folder any
+    /// more, nothing being moved, or an `agent.queueItem.create` send to a session whose working
+    /// folder is lost and cannot be rebuilt, nothing being written (`data.fields`:
+    /// `SessionWorkingFolderMissingDetails`).
     SessionWorkingFolderMissing = "session.workingFolder.missing" (FailedPrecondition, 409);
+    /// An `agent.queueItem.create` send to a session whose own worktree folder is gone and whose
+    /// branch is gone too, so the tree cannot be rebuilt, nothing being written (`data.fields`:
+    /// `SessionWorktreeBranchGoneDetails`).
+    SessionWorktreeBranchGone = "session.worktree.branchGone" (FailedPrecondition, 409);
     /// A save would rename a folder of ours onto a name another folder of ours already holds in the
     /// same place.
     SkillNameTaken = "skill.nameTaken" (AlreadyExists, 409);

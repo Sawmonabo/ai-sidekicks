@@ -468,8 +468,10 @@ impl RunEngine {
     /// wins over the run, read by the caller before any run of its session settled, since a lead's
     /// own settle discharges the stop its helper waits on. An interrupt that moved or appeared
     /// since the facts were read refuses the write, and the run and its facts are read again once.
-    /// Every write goes under `hold` where the caller holds the run's session. Fails as
-    /// [`RunEngine::transition`] does, the second refusal returned.
+    /// Every write goes under `hold` where the caller holds the run's session, and an end written
+    /// under it owes its terminal hooks until the caller hands the hold to
+    /// [`RunEngine::release_session_hold`]. Fails as [`RunEngine::transition`] does, the second
+    /// refusal returned.
     pub async fn settle_run_after_restart(
         &self,
         run: &LiveRun,

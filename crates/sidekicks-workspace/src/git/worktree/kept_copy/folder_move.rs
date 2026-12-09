@@ -7,7 +7,6 @@
 
 use std::collections::HashSet;
 use std::error::Error;
-use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -19,62 +18,13 @@ use sidekicks_platforms::{entry_identity, is_held_file_error, rename_replacing};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::tree_copy::{TreeCopyError, TreeCopyFollower, TreeCopyPolicy, copy_tree};
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::random_hex::random_hex;
 use tokio::task::JoinError;
 
 use crate::git::worktree::copy_progress::{WorktreeCopiesUnderWay, WorktreeCopyReport};
 use crate::git::worktree::folder_names::read_folder_names;
+use crate::git::worktree::leftover_name::{LeftoverKind, is_leftover_name, leftover_name};
 use crate::git::worktree::naming::REMOVED_WORKTREES_FOLDER_NAME;
 use crate::git::worktree::path_holds::PathHolds;
-
-// The random bytes a leftover's name ends in, written as twice as many hex digits.
-const LEFTOVER_SUFFIX_BYTES: usize = 16;
-
-/// What a leftover folder is, by the word its name carries before its random suffix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LeftoverKind {
-    /// A folder's copy in flight, or a folder renamed aside to be removed.
-    Copying,
-    /// Git's record of a kept tree renamed aside to be removed.
-    Removing,
-}
-
-impl LeftoverKind {
-    fn infix(self) -> &'static str {
-        match self {
-            Self::Copying => ".copying-",
-            Self::Removing => ".removing-",
-        }
-    }
-}
-
-/// The leftover name beside `folder` for `kind`: its name with the kind's word and 32 random hex
-/// digits added. Fails when the system gives no random bytes.
-pub(crate) fn leftover_name(
-    folder: &Path,
-    kind: LeftoverKind,
-) -> Result<PathBuf, getrandom::Error> {
-    let mut name = OsString::from(folder.as_os_str());
-    name.push(kind.infix());
-    name.push(random_hex(LEFTOVER_SUFFIX_BYTES)?);
-    Ok(PathBuf::from(name))
-}
-
-/// Whether `name` is a leftover of `kind` made beside a folder named `base`; with no `base`, beside
-/// any folder. A name that is not UTF-8 is none.
-pub(crate) fn is_leftover_name(name: &OsStr, base: Option<&str>, kind: LeftoverKind) -> bool {
-    let Some(name) = name.to_str() else {
-        return false;
-    };
-    let Some((before, suffix)) = name.rsplit_once(kind.infix()) else {
-        return false;
-    };
-    base.is_none_or(|base| before == base)
-        && suffix.len() == LEFTOVER_SUFFIX_BYTES * 2
-        && suffix
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
 
 /// Where a copy across volumes reports, and the names in use it holds while it runs.
 #[derive(Clone, Copy)]
@@ -456,7 +406,8 @@ mod tests {
     use std::fs;
     use std::sync::Arc;
 
-    use super::{LeftoverKind, leftover_name, list_leftover_copies};
+    use super::list_leftover_copies;
+    use crate::git::worktree::leftover_name::{LeftoverKind, leftover_name};
     use crate::git::worktree::naming::REMOVED_WORKTREES_FOLDER_NAME;
     use crate::git::worktree::path_holds::PathHolds;
 

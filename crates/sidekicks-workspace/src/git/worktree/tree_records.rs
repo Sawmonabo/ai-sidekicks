@@ -2,20 +2,45 @@
 //! from inside the tree, so a tree git left without its `.git` file, or one already removed, still
 //! has its records found. A record naming any other tree is never touched. The daemon's own adds,
 //! its put-backs' records and the cleanup's reads and removals of records and their refs take one
-//! hold per repository, so none reads a record another is between writing.
+//! hold per repository, so none reads a record another is between writing. git's id for a tree is
+//! its record's name, read from inside the tree.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use sidekicks_contracts::place::Place;
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::missing_entry::is_missing_entry;
 use tokio::io::AsyncReadExt as _;
 
+use crate::git::process::GitRunner;
 use crate::git::worktree::folder_names::read_folder_names;
-use crate::git::worktree::reads::{LINKED_RECORDS_FOLDER_NAME, read_record_git_file};
+use crate::git::worktree::reads::{
+    LINKED_RECORDS_FOLDER_NAME, LinkedTreeRecordError, read_linked_tree_record,
+    read_record_git_file,
+};
 use crate::trust_envelope::is_contained_within;
+
+/// git's id for the linked tree at `tree_folder`: the name of its record folder in the repository's
+/// `worktrees/`, which `git worktree move` and a repair keep. It tells a tree apart only while git
+/// keeps that record: once the record is pruned, git gives its name to the next tree added at a
+/// folder of the same name. `None` wherever [`read_linked_tree_record`] names no record. Fails as
+/// it does.
+pub(crate) async fn read_tree_git_id(
+    git: &GitRunner,
+    place: Option<&Place>,
+    tree_folder: &Path,
+) -> Result<Option<String>, LinkedTreeRecordError> {
+    Ok(read_linked_tree_record(git, place, tree_folder)
+        .await?
+        .and_then(|record| {
+            record
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        }))
+}
 
 /// The file in a git folder holding its index, the staging area.
 pub(crate) const INDEX_FILE_NAME: &str = "index";

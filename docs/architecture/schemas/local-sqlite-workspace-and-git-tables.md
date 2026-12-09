@@ -144,6 +144,7 @@ CREATE TABLE worktrees (
   branch_name           TEXT NOT NULL,
   base_ref              TEXT NOT NULL,              -- the base the branch was cut from, as given
   fs_root               TEXT NOT NULL,              -- filesystem path to worktree (under the daemon execution-roots dir, D-007-6)
+  git_worktree_id       TEXT,                       -- git's own id for the tree, its folder name under <common dir>/worktrees/, which a move and a repair keep, so a tree that moved is told from one the person made on the same branch while git keeps that record; once it is pruned, git gives the name to the next tree added at a folder of the same name; written at the daemon's add and at a put-back with the row, again by a rebuild, which gives the tree a record of its own, and by a bind of the tree standing at its folder again; NULL matches no tree
   state                 TEXT NOT NULL DEFAULT 'creating'
                         CHECK(state IN ('creating', 'ready', 'dirty', 'merged', 'retired', 'failed')),
   created_at            TEXT NOT NULL,

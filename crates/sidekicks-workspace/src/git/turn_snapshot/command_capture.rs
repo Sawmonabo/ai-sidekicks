@@ -433,9 +433,10 @@ async fn remove_large_paths(
     Ok(())
 }
 
-// What changed from `before_tree` to `after_tree`, read in the checkout at `root` with the capture
-// folder attached, renames off so each path reads on its own.
-async fn read_tree_changes(
+/// What changed from `before_tree` to `after_tree`, two trees or the commits holding them, read in
+/// the checkout at `root` with the capture folder attached, renames off so each path reads on its
+/// own. Fails as git does, or when its listing is no `diff-tree` record.
+pub(crate) async fn read_tree_changes(
     git: &GitRunner,
     place: Option<&Place>,
     root: &Path,

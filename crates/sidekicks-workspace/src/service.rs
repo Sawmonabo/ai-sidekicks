@@ -83,7 +83,7 @@ use crate::trust_envelope::{
     AdmittedExecutionRoot, WorkspaceExecutionRootCandidate, validate_execution_root,
 };
 
-mod list;
+pub(crate) mod list;
 pub(crate) mod preparation;
 
 /// The statements the service's reads keep prepared on each read connection: a session's live
@@ -498,7 +498,6 @@ impl WorkspaceService {
                                 actor: None,
                             },
                             linkage,
-                            None,
                         )
                         .await
                 },

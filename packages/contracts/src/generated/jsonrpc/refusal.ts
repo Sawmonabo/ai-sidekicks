@@ -205,7 +205,9 @@ export const REFUSAL_CODE_CATEGORIES = {
   "session.reviewNote.notFound": "notFound",
   "session.search.cursorUnresolvable": "invalidArgument",
   "session.sideQuestion.refused": "failedPrecondition",
+  "session.workingFolder.identityMismatch": "failedPrecondition",
   "session.workingFolder.missing": "failedPrecondition",
+  "session.worktree.branchGone": "failedPrecondition",
   "skill.nameTaken": "alreadyExists",
   "skill.nameTooLong": "invalidArgument",
   "skill.pathRefused": "invalidArgument",
@@ -481,7 +483,9 @@ export type RefusalCode =
   | "session.reviewNote.notFound"
   | "session.sideQuestion.refused"
   | "session.search.cursorUnresolvable"
+  | "session.workingFolder.identityMismatch"
   | "session.workingFolder.missing"
+  | "session.worktree.branchGone"
   | "skill.nameTaken"
   | "skill.nameTooLong"
   | "skill.pathRefused"

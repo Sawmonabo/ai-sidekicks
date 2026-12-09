@@ -368,7 +368,7 @@ async fn one_answer_settles_a_card(
         SecondAnswer::AfterCancel => {
             fixture
                 .service
-                .cancel_pending_for_run(fixture.run_id, None)
+                .cancel_pending_for_run(fixture.run_id)
                 .await
                 .expect("the run's asks are canceled");
             None
@@ -624,7 +624,7 @@ async fn a_runs_end_settles_a_card_whose_row_was_dropped() {
     fixture.execute("DELETE FROM approval_requests WHERE state = 'pending'");
     fixture
         .service
-        .cancel_pending_for_run(fixture.run_id, None)
+        .cancel_pending_for_run(fixture.run_id)
         .await
         .expect("the run's asks are canceled");
     assert_eq!(

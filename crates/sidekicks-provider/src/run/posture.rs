@@ -21,7 +21,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_std::file::real_location::resolve_real_path;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_store::events::session::append_lock::SessionAppendHold;
 use sidekicks_workspace::run_setup_gates::{
     RunSetupContext, RunSetupGate, RunSetupGateError, RunTerminalContext,
 };
@@ -457,7 +456,6 @@ impl RunSetupGate for ExecutionPostureService {
     fn on_run_terminal<'a>(
         &'a self,
         context: &'a RunTerminalContext,
-        _hold: Option<&'a SessionAppendHold>,
     ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
         self.postures().by_run.remove(&context.run_id);
         Box::pin(std::future::ready(Ok(())))

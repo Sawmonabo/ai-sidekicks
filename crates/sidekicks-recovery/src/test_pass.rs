@@ -477,6 +477,7 @@ impl PassFixture {
             writer: Arc::clone(&store.writer),
             projection_rebuild: Arc::clone(&projection_rebuild),
             restart_settle: Arc::clone(&restart_settle),
+            run_engine: Arc::clone(&self.engine),
             purge: Arc::clone(&self.purges) as Arc<dyn SessionDeletePurge>,
             status,
             stop_intent: Arc::clone(&stop_intent),

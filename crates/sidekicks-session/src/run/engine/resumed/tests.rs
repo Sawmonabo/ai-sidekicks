@@ -18,7 +18,6 @@ use sidekicks_store::database::writer::test_file::{
     TestDatabase, insert_test_event, test_session_id,
 };
 use sidekicks_store::events::log_service::test_fixture::open_log;
-use sidekicks_store::events::session::append_lock::SessionAppendHold;
 use sidekicks_workspace::run_setup_gates::{
     RunSetupContext, RunSetupGate, RunSetupGateError, RunTerminalContext,
 };
@@ -416,7 +415,6 @@ impl RunSetupGate for TerminalRecorder {
     fn on_run_terminal<'a>(
         &'a self,
         context: &'a RunTerminalContext,
-        _hold: Option<&'a SessionAppendHold>,
     ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
         lock(&self.ends).push((context.run_id, context.terminal_state));
         Box::pin(std::future::ready(Ok(())))

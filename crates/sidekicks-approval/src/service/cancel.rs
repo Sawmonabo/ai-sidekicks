@@ -9,7 +9,6 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
-use sidekicks_store::events::session::append_lock::SessionAppendHold;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 
 use super::{
@@ -20,20 +19,19 @@ use crate::store::{ApprovalSettlement, StoredApprovalRequest, settle_pending_sta
 
 impl ApprovalService {
     /// Cancels every ask the run still holds pending, one `approval.canceled` each and no
-    /// resolution row, appending under `hold` where the caller already holds the session's
-    /// appends; an ask answered meanwhile keeps its answer. A failed cancel does not stop the
-    /// rest, and whatever the cancels returned, every wait on a card of the run settles canceled,
-    /// a card whose row is gone among them. Fails with every cancel's failure once all have run.
+    /// resolution row; an ask answered meanwhile keeps its answer. A failed cancel does not stop
+    /// the rest, and whatever the cancels returned, every wait on a card of the run settles
+    /// canceled, a card whose row is gone among them. Fails with every cancel's failure once all
+    /// have run.
     pub async fn cancel_pending_for_run(
         &self,
         run_id: RunId,
-        hold: Option<&SessionAppendHold>,
     ) -> Result<(), SettleFailures<ApprovalServiceError>> {
         let canceled = match self
             .read(move |reader| reader.list_pending_for_run(&run_id))
             .await
         {
-            Ok(pending) => self.cancel_all(&pending, hold).await,
+            Ok(pending) => self.cancel_all(&pending).await,
             Err(failure) => Err(SettleFailures::One(failure)),
         };
         self.raised_cards.settle_where(
@@ -55,7 +53,7 @@ impl ApprovalService {
             .read(move |reader| reader.list_pending_for_session(&session_id))
             .await
             .map_err(SettleFailures::One)?;
-        self.cancel_all(&pending, None).await
+        self.cancel_all(&pending).await
     }
 
     /// Cancels every pending card of the session whose workflow wait no one holds any more, its
@@ -70,28 +68,25 @@ impl ApprovalService {
             .read(move |reader| reader.list_unheld_wait_requests(&session_id))
             .await
             .map_err(SettleFailures::One)?;
-        self.cancel_all(&unheld, None).await
+        self.cancel_all(&unheld).await
     }
 
     async fn cancel_all(
         &self,
         pending: &[StoredApprovalRequest],
-        hold: Option<&SessionAppendHold>,
     ) -> Result<(), SettleFailures<ApprovalServiceError>> {
         let mut outcomes = Vec::with_capacity(pending.len());
         for request in pending {
-            outcomes.push(self.cancel(request, hold).await.map(drop));
+            outcomes.push(self.cancel(request).await.map(drop));
         }
         settle_all(outcomes, "canceling pending approval requests").map(drop)
     }
 
-    /// Cancels one pending ask with one `approval.canceled`, under `hold` where the caller holds
-    /// the session's appends, and answers whether this cancel settled it; an answer that landed
-    /// first keeps it. Fails when the cancel was not kept.
+    /// Cancels one pending ask with one `approval.canceled`, and answers whether this cancel
+    /// settled it; an answer that landed first keeps it. Fails when the cancel was not kept.
     pub(crate) async fn cancel(
         &self,
         request: &StoredApprovalRequest,
-        hold: Option<&SessionAppendHold>,
     ) -> Result<bool, ApprovalServiceError> {
         let canceled_at = WireInstant::now();
         let payload = ApprovalCanceledPayload {
@@ -111,11 +106,7 @@ impl ApprovalService {
             )],
             ..SessionEventLinkage::default()
         };
-        let appended = match hold {
-            Some(hold) => self.events.append_held(hold, draft, linkage).await,
-            None => self.events.append(draft, linkage).await,
-        };
-        match appended {
+        match self.events.append(draft, linkage).await {
             Ok(_receipt) => {
                 // Only a run's card is waited on in process; a wait's card closes with its wait.
                 if let ApprovalHolder::Run { run_id } = request.holder {

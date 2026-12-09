@@ -13,7 +13,6 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
-use sidekicks_store::events::session::append_lock::SessionAppendHold;
 
 pub mod execution_root;
 
@@ -99,12 +98,11 @@ pub trait RunSetupGate: Send + Sync {
         context: &'a RunSetupContext,
     ) -> BoxFuture<'a, Result<(), RunSetupGateError>>;
 
-    /// Releases what the gate held for the run once it ended, appending under `hold` where the
-    /// run's end was written under the caller's hold of its session; holds nothing by default.
+    /// Releases what the gate held for the run once it ended; holds nothing by default. It runs
+    /// with no hold of the run's session, so it may take a workspace's preparation hold.
     fn on_run_terminal<'a>(
         &'a self,
         _context: &'a RunTerminalContext,
-        _hold: Option<&'a SessionAppendHold>,
     ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
         Box::pin(std::future::ready(Ok(())))
     }
@@ -137,15 +135,14 @@ impl RunSetupGates {
 
     /// Runs every terminal hook in reverse registration order. A hook that fails does not stop the
     /// rest; once all have run, their failures return together, beside the run and how it ended.
-    /// Each hook appends under `hold` where the caller holds the run's session.
+    /// The caller holds no session's appends.
     pub async fn release_for_terminal(
         &self,
         context: &RunTerminalContext,
-        hold: Option<&SessionAppendHold>,
     ) -> Result<(), RunTerminalReleaseError> {
         let mut outcomes = Vec::with_capacity(self.gates.len());
         for gate in self.gates.iter().rev() {
-            outcomes.push(gate.on_run_terminal(context, hold).await);
+            outcomes.push(gate.on_run_terminal(context).await);
         }
         settle_all(
             outcomes,

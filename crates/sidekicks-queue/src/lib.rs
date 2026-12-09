@@ -1,7 +1,7 @@
 //! The run queue: sending, ordering, admitting, delivering and recording runs per session, the
 //! memory gate that holds a start while the processes' peak use leaves no room, and the stops an
-//! undo makes before its cut. It sits over std, store, ipc, provider and session and is taken by
-//! the program.
+//! undo makes before its cut. It sits over std, store, ipc, workspace, provider, session and
+//! approval and is taken by the program.
 
 pub mod admission;
 pub mod changes;

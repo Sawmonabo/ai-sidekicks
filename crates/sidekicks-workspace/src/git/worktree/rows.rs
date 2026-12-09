@@ -109,6 +109,8 @@ pub(crate) struct NewWorktreeRow {
     pub(crate) base_ref: GitRefName,
     /// The tree's folder.
     pub(crate) fs_root: FilesystemPath,
+    /// git's id for the tree git made there; `None` for a folder git reads as no linked tree.
+    pub(crate) git_worktree_id: Option<String>,
     /// When it is made, written as both its creation and its last change.
     pub(crate) now: WireInstant,
 }
@@ -174,10 +176,10 @@ pub(crate) static MARK_READY_SQL: LazyLock<String> = LazyLock::new(|| {
 // `state` is left to the column DEFAULT ('creating'); naming it would copy that fact.
 const INSERT_WORKTREE_SQL: &str = "INSERT INTO worktrees (
     id, repo_mount_id, created_by_session_id, created_by_run_id,
-    branch_name, base_ref, fs_root, created_at, updated_at
+    branch_name, base_ref, fs_root, git_worktree_id, created_at, updated_at
   ) VALUES (
     @id, @repo_mount_id, @created_by_session_id, @created_by_run_id,
-    @branch_name, @base_ref, @fs_root, @now, @now
+    @branch_name, @base_ref, @fs_root, @git_worktree_id, @now, @now
   )";
 
 /// The `creating` row's insert, for a write that also appends its `worktree.created`.
@@ -201,9 +203,32 @@ pub(crate) fn insert_worktree_statement(row: &NewWorktreeRow) -> WriteStatement 
             text_binding("@branch_name", row.branch_name.as_str()),
             text_binding("@base_ref", row.base_ref.as_str()),
             text_binding("@fs_root", row.fs_root.as_str()),
+            nullable_text_binding("@git_worktree_id", row.git_worktree_id.as_deref()),
             text_binding("@now", row.now.as_str()),
         ]),
         expected_row_count: None,
+    }
+}
+
+const STAMP_GIT_WORKTREE_ID_SQL: &str = "UPDATE worktrees
+    SET git_worktree_id = @git_worktree_id, updated_at = @now
+  WHERE id = @worktree_id";
+
+/// Stamps `git_worktree_id`, git's id for the tree now at the worktree row `worktree_id`'s folder,
+/// on that row: a rebuilt tree's new record, or the record of a tree bound as it stands again. The
+/// write is refused unless it changes that one row.
+pub(crate) fn stamp_git_worktree_id_statement(
+    worktree_id: &WorktreeId,
+    git_worktree_id: Option<&str>,
+) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(STAMP_GIT_WORKTREE_ID_SQL),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@worktree_id", worktree_id.text().as_str()),
+            nullable_text_binding("@git_worktree_id", git_worktree_id),
+            text_binding("@now", WireInstant::now().as_str()),
+        ]),
+        expected_row_count: Some(1),
     }
 }
 

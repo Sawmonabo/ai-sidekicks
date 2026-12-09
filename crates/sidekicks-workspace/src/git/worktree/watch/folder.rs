@@ -4,7 +4,9 @@
 //! worktree `-> dirty` or back to `ready` before the change goes out and `-> merged` or back from
 //! it after. The
 //! folder-change receivers hear each change, the watch's start and each fall to the slow tick, with
-//! the mode.
+//! the mode. The daemon's own tree here is held open, and once its root goes, a tree found in
+//! another folder is sent on to be followed there, unannounced; a tree standing here again is
+//! watched again.
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -22,6 +24,7 @@ use sidekicks_std::scheduler::{JobCondition, ScheduledJobHandle};
 use tokio::sync::{Notify, watch};
 
 use super::branch_write_back::BranchWriteBack;
+use super::held_tree::{HeldTree, TreeWhereabouts, follow_tree, hold_tree};
 use super::ignored_paths::{
     IGNORE_FILE_NAME, IgnoredPaths, TreeCoverage, count_git_folder_watches, count_kept_folders,
     git_folder_roots, is_git_pointer, may_move_head, read_ignored_paths,
@@ -54,7 +57,7 @@ pub(super) async fn run_folder<W: Watcher + Send + 'static>(
         target,
         signals,
         coverage: None,
-        tree_watch: None,
+        tree_watch: TreeWatch::Off,
         git_watch: None,
         git_folders: Vec::new(),
         tick: None,
@@ -65,6 +68,7 @@ pub(super) async fn run_folder<W: Watcher + Send + 'static>(
         is_merged_check_due: false,
         ignored_read: None,
         is_ignored_read_due: false,
+        held: None,
     };
     let outcome = tokio::select! {
         biased;
@@ -99,7 +103,7 @@ struct WatchedFolder<W> {
     signals: Arc<FolderSignals>,
     // What the tree's watch covers, set once the start read what git ignores.
     coverage: Option<(IgnoredPaths, TreeCoverage)>,
-    tree_watch: Option<FileWatch<W>>,
+    tree_watch: TreeWatch<W>,
     git_watch: Option<FileWatch<W>>,
     // The folders the git-folder watch covers: the tree's own git folder, then the repository's
     // common one where it is another folder.
@@ -115,6 +119,35 @@ struct WatchedFolder<W> {
     // Reads of what git ignores run one at a time; one more is due when a change asked meanwhile.
     ignored_read: Option<IgnoredRead>,
     is_ignored_read_due: bool,
+    // The daemon's own tree here, held open while it may be followed.
+    held: Option<HeldTree>,
+}
+
+// The tree's own watch.
+enum TreeWatch<W> {
+    // Not watching: not started yet, or on the slow tick for the watch limit or a failed watch.
+    Off,
+    // Watching the tree; boxed, since a watch is far larger than the other states.
+    On(Box<FileWatch<W>>),
+    // Stopped because the tree's root went, moved or not, so a tree standing here again is
+    // watched again.
+    RootGone,
+}
+
+impl<W> TreeWatch<W> {
+    fn watch(&self) -> Option<&FileWatch<W>> {
+        match self {
+            Self::On(watch) => Some(&**watch),
+            Self::Off | Self::RootGone => None,
+        }
+    }
+
+    fn watch_mut(&mut self) -> Option<&mut FileWatch<W>> {
+        match self {
+            Self::On(watch) => Some(&mut **watch),
+            Self::Off | Self::RootGone => None,
+        }
+    }
 }
 
 // The slow tick: the scheduler's job, which only wakes the task, and the last reading compared.
@@ -130,6 +163,7 @@ enum FolderEvent {
     Tree(Option<FileWatchNotice>),
     GitFolder(Option<FileWatchNotice>),
     Raise,
+    Rearm,
     Tick,
     IgnoredRead(Result<HashSet<Vec<u8>>, GitError>),
     Flush,
@@ -163,12 +197,13 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         if !git_folders.contains(&common_folder) {
             git_folders.push(common_folder);
         }
+        let held = hold_tree(&self.shared, &self.target, &key).await;
+        let ignored_read = read_ignored_paths(git, place, &key).await;
+        // Shared once the reads that borrow the folder's git and place are done, and before a
+        // failed read ends the start, so a slow tick can still follow the tree.
+        self.share_held(held);
         let ignored = IgnoredPaths::default();
-        ignored.replace(
-            read_ignored_paths(git, place, &key)
-                .await
-                .map_err(FolderStartError::IgnoredPaths)?,
-        );
+        ignored.replace(ignored_read.map_err(FolderStartError::IgnoredPaths)?);
         let is_linked_tree = match tokio::fs::symlink_metadata(key.join(GIT_ENTRY_NAME)).await {
             Ok(metadata) => metadata.is_file(),
             Err(error) => {
@@ -207,9 +242,10 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         loop {
             let event = tokio::select! {
                 biased;
-                notice = next_notice(&mut self.tree_watch) => FolderEvent::Tree(notice),
-                notice = next_notice(&mut self.git_watch) => FolderEvent::GitFolder(notice),
+                notice = next_notice(self.tree_watch.watch_mut()) => FolderEvent::Tree(notice),
+                notice = next_notice(self.git_watch.as_mut()) => FolderEvent::GitFolder(notice),
                 () = self.signals.raise.notified() => FolderEvent::Raise,
+                () = self.signals.rearm.notified() => FolderEvent::Rearm,
                 // A pending change goes out before the next tick is taken; its wake-up waits.
                 () = tick_due(self.tick.as_ref()), if !self.is_raise_pending => FolderEvent::Tick,
                 read = ignored_read_done(&mut self.ignored_read) => FolderEvent::IgnoredRead(read),
@@ -219,6 +255,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                 FolderEvent::Tree(notice) => self.take_tree_notice(notice).await,
                 FolderEvent::GitFolder(notice) => self.take_git_folder_notice(notice).await,
                 FolderEvent::Raise => self.is_raise_pending = true,
+                FolderEvent::Rearm => self.rearm().await,
                 FolderEvent::Tick => self.take_tick().await,
                 FolderEvent::IgnoredRead(read) => self.take_ignored_read(read).await,
                 FolderEvent::Flush => {
@@ -248,14 +285,26 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                 self.is_raise_pending = true;
             }
             Some(FileWatchNotice::Failed(error)) => {
+                let is_root_gone = matches!(error, FileWatchError::RootRemoved { .. });
+                // A tree followed elsewhere is no root that went: its holders follow it, so the
+                // folder waits unwatched and unannounced, and its follow watches it again where it
+                // leaves the moved copy apart.
+                if is_root_gone && self.follow_held_tree().await {
+                    self.stop_tree_watch();
+                    self.tree_watch = TreeWatch::RootGone;
+                    return;
+                }
                 self.announce_repository_change();
                 tracing::warn!(
                     error = &error as &(dyn Error + 'static),
                     "a working folder's watch failed, so it is checked on a slow tick"
                 );
                 self.fall_back_to_slow_tick();
+                if is_root_gone {
+                    self.tree_watch = TreeWatch::RootGone;
+                }
             }
-            None => self.tree_watch = None,
+            None => self.tree_watch = TreeWatch::Off,
         }
     }
 
@@ -264,7 +313,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
     async fn take_tree_changes(&mut self, paths: Vec<PathBuf>) {
         let Some(root) = self
             .tree_watch
-            .as_ref()
+            .watch()
             .and_then(|watch| watch.roots().first().cloned())
         else {
             return;
@@ -344,23 +393,33 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
             &self.folder.key,
         )
         .await;
-        let tick = self
-            .tick
-            .as_mut()
-            .expect("a tick is taken only while the folder has its slow tick");
         match digest {
             Ok(digest) => {
+                let tick = self
+                    .tick
+                    .as_mut()
+                    .expect("a tick is taken only while the folder has its slow tick");
                 let has_changed = tick
                     .last_digest
                     .as_ref()
                     .is_some_and(|last| *last != digest);
                 tick.last_digest = Some(digest);
                 self.is_raise_pending |= has_changed;
+                // A tree stands again where the root went, put back by hand or made again.
+                if matches!(self.tree_watch, TreeWatch::RootGone) {
+                    self.rearm().await;
+                }
             }
-            Err(error) => tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                "a working folder on the slow tick could not be read; the next tick reads it again"
-            ),
+            // A tree moved away fails the read at its old folder.
+            Err(error) => {
+                if !self.follow_held_tree().await {
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "a working folder on the slow tick could not be read; the next tick reads \
+                         it again"
+                    );
+                }
+            }
         }
         #[cfg(test)]
         self.shared
@@ -378,7 +437,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                     .coverage
                     .as_ref()
                     .is_some_and(|(ignored, _)| ignored.replace(paths));
-                if is_changed && self.tree_watch.is_some() {
+                if is_changed && matches!(self.tree_watch, TreeWatch::On(_)) {
                     self.stop_tree_watch();
                     self.start_tree_watch().await;
                     self.is_raise_pending = true;
@@ -452,6 +511,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         match take {
             WatchTake::Taken => {}
             WatchTake::OverCeiling => {
+                self.tree_watch = TreeWatch::Off;
                 self.start_slow_tick();
                 return;
             }
@@ -470,7 +530,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                 }
                 #[cfg(not(test))]
                 drop(tree_feed);
-                self.tree_watch = Some(tree_watch);
+                self.tree_watch = TreeWatch::On(Box::new(tree_watch));
                 self.mode = WorkingTreeChangeMode::Watch;
             }
             Err(error) => {
@@ -479,7 +539,10 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                     error,
                     FileWatchError::RootUnresolved { .. } | FileWatchError::RootRemoved { .. }
                 ) {
+                    self.tree_watch = TreeWatch::RootGone;
                     self.announce_repository_change();
+                } else {
+                    self.tree_watch = TreeWatch::Off;
                 }
                 tracing::warn!(
                     error = &error as &(dyn Error + 'static),
@@ -525,11 +588,12 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
     }
 
     fn stop_tree_watch(&mut self) {
-        self.tree_watch = None;
+        self.tree_watch = TreeWatch::Off;
         self.give_back_watches();
     }
 
-    // Drops the tree watch and its count for the rest of the folder's life, and ticks instead.
+    // Drops the tree watch and its count, and ticks instead, until a tree standing here again after
+    // its root went is watched again.
     fn fall_back_to_slow_tick(&mut self) {
         self.stop_tree_watch();
         self.start_slow_tick();
@@ -580,6 +644,72 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         if let Some(job) = self.tick.take().and_then(|tick| tick.job) {
             job.cancel();
         }
+    }
+
+    // Starts the folder's watches again once a tree stands here after its root went, as its start
+    // does, and stops its slow tick once the tree is watched; a folder still watched is left alone.
+    // A start that fails keeps the folder on its slow tick.
+    async fn rearm(&mut self) {
+        if matches!(self.tree_watch, TreeWatch::On(_)) {
+            return;
+        }
+        // A moved tree's copy points at its new folder; the start holds what stands here, if any.
+        self.share_held(None);
+        let mode = self.mode;
+        self.git_watch = None;
+        match self.start().await {
+            Ok(clean) => {
+                if matches!(self.tree_watch, TreeWatch::On(_)) {
+                    self.stop_tick();
+                    if mode == WorkingTreeChangeMode::SlowTick {
+                        self.announce_mode(&mut self.shared.lock_state());
+                    }
+                }
+                if let Some(clean) = clean {
+                    self.check_merged_back(&clean.tree).await;
+                }
+                // What changed while nothing watched reaches the subscribers once.
+                self.is_raise_pending = true;
+            }
+            Err(error) => {
+                // No tree stands here after all, so the repository there may have gone.
+                self.announce_repository_change();
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "a working folder's tree could not be watched again, so it is checked on a \
+                     slow tick"
+                );
+                self.start_slow_tick();
+            }
+        }
+    }
+
+    // Sends the held tree on to be followed where its root went, and answers whether it moved.
+    // The task lets its own copy go once the tree moved or went, so it sends no move twice. The
+    // entry keeps a moved tree's copy, so a run's setup reads the move for the whole hand-off,
+    // until the folder closes or a re-arm holds what stands here; a gone tree's goes with the
+    // task's.
+    async fn follow_held_tree(&mut self) -> bool {
+        let Some(held) = &self.held else {
+            return false;
+        };
+        match follow_tree(&self.shared, &self.folder.key, held).await {
+            TreeWhereabouts::InPlace => false,
+            TreeWhereabouts::Moved => {
+                self.held = None;
+                true
+            }
+            TreeWhereabouts::Gone => {
+                self.share_held(None);
+                false
+            }
+        }
+    }
+
+    // Keeps `held` as the folder's tree, its copy in the folder's entry for a run's setup to read.
+    fn share_held(&mut self, held: Option<HeldTree>) {
+        self.with_entry(|entry| entry.held.clone_from(&held));
+        self.held = held;
     }
 
     // Takes the folder exclusively, since what it keeps is not shared across threads.
@@ -651,7 +781,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         }
     }
 
-    #[cfg(test)]
+    // Changes this folder's entry, while it is still this folder's.
     fn with_entry(&self, change: impl FnOnce(&mut super::FolderEntry)) {
         if let Some(entry) = self
             .shared
@@ -666,7 +796,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
 }
 
 async fn next_notice<W: Watcher + Send + 'static>(
-    watch: &mut Option<FileWatch<W>>,
+    watch: Option<&mut FileWatch<W>>,
 ) -> Option<FileWatchNotice> {
     match watch {
         Some(watch) => watch.next_notice().await,

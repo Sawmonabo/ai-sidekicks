@@ -28,7 +28,6 @@ use sidekicks_store::database::schema::SchemaParts;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
-use sidekicks_store::events::session::append_lock::SessionAppendHold;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -37,6 +36,7 @@ use super::{
     WorkspacePreparationHold,
 };
 use crate::event_emitter::WorkspaceEventEmitter;
+use crate::folder::moved_path::rebased_path;
 use crate::git::process::test_repository::{git_in, make_test_repository};
 use crate::git::process::{GitRunner, test_git_runner};
 use crate::git::turn_snapshot::capture::GitFloorReports;
@@ -44,11 +44,15 @@ use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::git::worktree::creation::test_sources::{FixedNaming, NoSetupSteps, ScriptedLiveRuns};
 use crate::git::worktree::creation::{WorktreeCreator, WorktreeCreatorDeps};
 use crate::git::worktree::event_emitter::WorktreeEventEmitter;
+use crate::git::worktree::moved_tree::{
+    MovedTreeFollower, MovedTreeFollowerDeps, PendingFolderMoves,
+};
 use crate::git::worktree::naming::WorktreeNaming;
 use crate::git::worktree::occupancy::MountOccupancyReader;
 use crate::git::worktree::schema::schema_parts;
 use crate::git::worktree::service::{WorktreeService, WorktreeServiceDeps};
-use crate::git::worktree::setup::test_runner::test_setup_runner;
+use crate::git::worktree::setup::test_runner::{test_folder_watcher, test_setup_runner};
+use crate::git::worktree::watch::WorkingFolderWatcher;
 use crate::project::list_feed::ProjectListFeed;
 use crate::project::records::{ProjectRecords, ProjectSessionActivity};
 use crate::repo::mount::health::RepoMountHealthReprobe;
@@ -94,6 +98,12 @@ pub struct ExecutionRootFixture {
     pub workspaces: Arc<WorkspaceService>,
     /// The execution roots.
     pub service: Arc<ExecutionRootService<NullWatcher>>,
+    /// The captures' packing every service opens capture folders through.
+    pub packing: Arc<CapturePacking>,
+    /// The daemon's data folder, which holds each session's capture folders.
+    pub data_folder: PathBuf,
+    /// The working-folder watch the execution roots and the tree-move follower share.
+    pub folder_watch: Arc<WorkingFolderWatcher<NullWatcher>>,
 }
 
 impl ExecutionRootFixture {
@@ -157,6 +167,17 @@ impl ExecutionRootFixture {
             live_run_folders: Arc::new(ScriptedLiveRuns::default()),
             checkout_lock: Arc::new(KeyedLock::new()),
         }));
+        let packing = Arc::new(CapturePacking::new(
+            test_git_runner(),
+            Arc::new(GitFloorReports::default()),
+        ));
+        let data_folder = scratch_root.join("data");
+        let folder_watch = test_folder_watcher(
+            git.clone(),
+            Arc::clone(&reads),
+            Arc::clone(&log.writer),
+            Arc::new(WorktreeEventEmitter::new(Arc::clone(&log.service))),
+        );
         let service = Arc::new(ExecutionRootService::new(ExecutionRootServiceDeps {
             writer: Arc::clone(&log.writer),
             reads: Arc::clone(&reads),
@@ -165,6 +186,10 @@ impl ExecutionRootFixture {
             worktrees,
             creator,
             setup,
+            packing: Arc::clone(&packing),
+            data_folder: data_folder.clone(),
+            folder_watch: Arc::clone(&folder_watch),
+            preparation_lock: Arc::new(KeyedLock::new()),
         }));
         Self {
             database,
@@ -176,6 +201,9 @@ impl ExecutionRootFixture {
             reads,
             workspaces,
             service,
+            packing,
+            data_folder,
+            folder_watch,
         }
     }
 
@@ -279,9 +307,9 @@ impl ExecutionRootFixture {
     /// The run setup gate over these execution roots, driving `moves`, its projects list counting
     /// each project's sessions through `sessions`, its mount recording the repository's common
     /// folder as its anchor.
-    pub fn setup_gate(
+    pub fn setup_gate<M: SessionFolderMoves + PendingFolderMoves + 'static>(
         &self,
-        moves: Arc<dyn SessionFolderMoves>,
+        moves: Arc<M>,
         sessions: Arc<dyn ProjectSessionActivity>,
     ) -> ExecutionRootSetupGate<NullWatcher> {
         self.rows
@@ -291,10 +319,6 @@ impl ExecutionRootFixture {
                 params![self.repository.join(".git").to_string_lossy(), MOUNT_ID],
             )
             .expect("the mount records its anchor");
-        let packing = Arc::new(CapturePacking::new(
-            test_git_runner(),
-            Arc::new(GitFloorReports::default()),
-        ));
         let reattach = Arc::new(RepoMountReattachService::new(
             RepoMountReattachServiceDeps {
                 writer: Arc::clone(&self.log.writer),
@@ -307,17 +331,27 @@ impl ExecutionRootFixture {
                 holders: Arc::new(RunsTableHolders {
                     reads: Arc::clone(&self.reads),
                 }),
-                packing: Arc::clone(&packing),
-                data_folder: self.scratch.path().join("data"),
+                packing: Arc::clone(&self.packing),
+                data_folder: self.data_folder.clone(),
                 common_folder_columns: Vec::new(),
                 attach_notice: Arc::default(),
                 health: self.mount_health(
                     Arc::new(WorkspaceEventEmitter::new(Arc::clone(&self.log.service))),
-                    packing,
+                    Arc::clone(&self.packing),
                 ),
             },
         ));
         let records = Arc::new(ProjectRecords::new(Arc::clone(&self.reads), sessions));
+        let list_feed = Arc::new(ProjectListFeed::new(records, &self.log.followers));
+        let tree_moves = Arc::new(MovedTreeFollower::new(MovedTreeFollowerDeps {
+            reads: Arc::clone(&self.reads),
+            writer: Arc::clone(&self.log.writer),
+            git: test_git_runner(),
+            execution_roots: Arc::clone(&self.service),
+            list_feed: Arc::clone(&list_feed),
+            pending_moves: Arc::clone(&moves) as _,
+            folder_watch: Arc::clone(&self.folder_watch),
+        }));
         ExecutionRootSetupGate::new(ExecutionRootSetupGateDeps {
             writer: Arc::clone(&self.log.writer),
             reads: Arc::clone(&self.reads),
@@ -327,7 +361,8 @@ impl ExecutionRootFixture {
             reattach,
             moves,
             checkout_lock: Arc::new(KeyedLock::new()),
-            list_feed: Arc::new(ProjectListFeed::new(records, &self.log.followers)),
+            list_feed,
+            tree_moves,
         })
     }
 
@@ -355,7 +390,7 @@ impl ExecutionRootFixture {
         folder: &Path,
     ) -> Result<PreparedExecutionRoot, ExecutionRootError> {
         let hold = self.service.hold_preparation(workspace_id).await;
-        self.service.move_to_folder_held(&hold, folder, None).await
+        self.service.move_to_folder_held(&hold, folder).await
     }
 
     /// Puts a new repository in the mount's folder, its git folder kept beside it, so the mount
@@ -443,8 +478,8 @@ impl RunningHolderLookup for RunsTableHolders {
 }
 
 /// Stands in for the session's working-folder moves: a pending move is applied under the gate's
-/// hold through the execution roots' held move, as the session crate applies one; sweeps are
-/// counted.
+/// hold through the execution roots' held move, and follows a moved tree, as the session crate's
+/// do; sweeps are counted.
 pub struct StandInMoves {
     execution_roots: Arc<ExecutionRootService<NullWatcher>>,
     /// The folder the next held move applies, taken when it is applied.
@@ -463,7 +498,7 @@ impl SessionFolderMoves for StandInMoves {
         async move {
             if let Some(folder) = pending {
                 self.execution_roots
-                    .move_to_folder_held(hold, &folder, None)
+                    .move_to_folder_held(hold, &folder)
                     .await?;
             }
             Ok(())
@@ -474,7 +509,6 @@ impl SessionFolderMoves for StandInMoves {
     fn apply_pending<'a>(
         &'a self,
         _session_id: &'a SessionId,
-        _hold: Option<&'a SessionAppendHold>,
     ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
         async { Ok(()) }.boxed()
     }
@@ -482,9 +516,25 @@ impl SessionFolderMoves for StandInMoves {
     fn sweep_from_removed_tree<'a>(
         &'a self,
         _session_id: &'a SessionId,
-        _hold: Option<&'a SessionAppendHold>,
     ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
         self.sweeps.fetch_add(1, Ordering::SeqCst);
+        async { Ok(()) }.boxed()
+    }
+}
+
+impl PendingFolderMoves for StandInMoves {
+    fn follow_tree_move<'a>(
+        &'a self,
+        old_root: &'a Path,
+        new_root: &'a Path,
+    ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
+        let mut pending = lock(&self.pending);
+        if let Some(moved) = pending
+            .as_deref()
+            .and_then(|folder| rebased_path(folder, old_root, new_root))
+        {
+            *pending = Some(PathBuf::from(moved));
+        }
         async { Ok(()) }.boxed()
     }
 }

@@ -18,12 +18,12 @@ use sidekicks_store::database::stored_column::text_column;
 
 use super::write::RebasedWorkspace;
 use super::{ReattachTarget, RepoMountReattachError, RepoMountReattachService};
+use crate::folder::moved_path::rebased_path;
 use crate::repo::errors::{RepoRefusal, refuse_distribution};
 use crate::repo::mount::service::wire_root;
 use crate::row_guards::{
     BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, ROOT_COMMIT_METADATA_PATH,
 };
-use crate::trust_envelope::is_contained_within;
 
 static SELECT_ROOT_COMMIT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -153,17 +153,6 @@ fn rebase_workspace(
         fs_root,
         metadata_patch: Value::Object(metadata_patch).to_string(),
     })
-}
-
-// `path` in `new_root` where it sits in `old_root`, compared by components as the trust envelope
-// compares them, its components below the root kept as they are.
-fn rebased_path(path: &Path, old_root: &Path, new_root: &Path) -> Option<String> {
-    if !is_contained_within(path, old_root) {
-        return None;
-    }
-    let mut rebased = new_root.to_path_buf();
-    rebased.extend(path.components().skip(old_root.components().count()));
-    Some(rebased.to_string_lossy().into_owned())
 }
 
 fn read_recorded_root_commit(

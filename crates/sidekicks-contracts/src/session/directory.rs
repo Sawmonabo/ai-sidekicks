@@ -1,8 +1,9 @@
 //! The session directory as a client reads and moves it: the live sessions list and its entries,
 //! creating a session (where it works and who leads it), converting a chat to a project, forking a
-//! session, moving its working folder, the terminal pane's overview, and the method table for these
-//! verbs and for `session.event.subscribe`, whose frames carry each event as its envelope, so a
-//! type the wire has no payload variant for still parses.
+//! session, moving its working folder and the details of the refusals a lost one raises, the
+//! terminal pane's overview, and the method table for these verbs and for
+//! `session.event.subscribe`, whose frames carry each event as its envelope, so a type the wire has
+//! no payload variant for still parses.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,7 @@ use strum::IntoStaticStr;
 
 use crate::agent::definition::binding::{AgentProviderBinding, provider_binding};
 use crate::free_form_string::FilesystemPath;
+use crate::git::shared::GitRefName;
 use crate::jsonrpc::page::{PAGE_MAX_BYTES, fits_one_page};
 use crate::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use crate::method::KeyedRequest;
@@ -19,7 +21,7 @@ use crate::place::Place;
 use crate::project::ProjectId;
 use crate::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
 use crate::provider::id::ProviderId;
-use crate::repo::mount::ExecutionMode;
+use crate::repo::mount::{ExecutionMode, RepoMountId};
 use crate::session::convert::{SessionConvertRequest, SessionConvertResponse};
 use crate::session::event_cursor::EventCursor;
 use crate::session::groups::SessionGroupId;
@@ -502,9 +504,73 @@ pub struct SessionWorkingFolderUpdateResponse {
     pub path: FilesystemPath,
 }
 
+/// The details of a `session.workingFolder.missing` refusal: the session, and on a send's refusal
+/// either the mount whose own folder cannot be reached, which `repoMount.move` takes, or, while
+/// that folder reads healthy, the folder itself as `session.workingFolder.update` takes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionWorkingFolderMissingDetails {
+    /// The session.
+    pub session_id: SessionId,
+    /// The project's mount, present only on a send's refusal whose mount reads `unreachable`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "RepoMountId")]
+    pub repo_mount_id: Option<RepoMountId>,
+    /// The project's own folder, present only on a send's refusal whose mount reads healthy;
+    /// absent for a mount no longer stored.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FilesystemPath")]
+    pub path: Option<FilesystemPath>,
+}
+
+/// The details of a `session.workingFolder.identityMismatch` refusal: the session, the mount that
+/// `repoMount.reattach` and `repoMount.move` take, and whether its folder is still a repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionWorkingFolderIdentityMismatchDetails {
+    /// The session.
+    pub session_id: SessionId,
+    /// The project's mount.
+    pub repo_mount_id: RepoMountId,
+    /// Whether git still answers for the folder; a re-attach needs a repository there.
+    pub is_repository: bool,
+}
+
+/// The details of a `session.worktree.branchGone` refusal: the session, its branch, and the
+/// project's own folder as `session.workingFolder.update` takes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionWorktreeBranchGoneDetails {
+    /// The session.
+    pub session_id: SessionId,
+    /// The branch the tree was on.
+    pub branch: GitRefName,
+    /// The project's own folder.
+    pub path: FilesystemPath,
+}
+
+/// A pending working-folder move the run boundary dropped because the tree it went to was
+/// removed or deleted outside the app.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(inline)]
+pub struct SessionRemovedTreeMove {
+    /// The folder the dropped move went to, the removed tree's.
+    pub path: FilesystemPath,
+}
+
 /// The `session.pendingWorkingFolder.changed` payload: the move that waits for the session's run
 /// to end, as `session.read`'s `pendingWorkingFolder` reads it after the change, so every window
-/// of the session follows one value.
+/// of the session follows one value, and the move the run boundary dropped for a tree removed or
+/// deleted outside the app.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionPendingWorkingFolderChangedPayload {
@@ -514,6 +580,17 @@ pub struct SessionPendingWorkingFolderChangedPayload {
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<SessionPendingWorkingFolder>")]
     pub pending_working_folder: Option<SessionPendingWorkingFolder>,
+    /// The move the run boundary dropped because the tree it went to was removed or deleted
+    /// outside the app, present only on such a drop, whose `pendingWorkingFolder` is `null`; a
+    /// removal through the app reports its clear in `session.sweptToCheckout`'s
+    /// `pendingMoveCleared` instead.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionRemovedTreeMove")]
+    pub removed_tree_move: Option<SessionRemovedTreeMove>,
 }
 
 /// The terminal pane's held read. The daemon answers once its sessions list or any session's agent
@@ -690,8 +767,8 @@ methods! {
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "session/directory",
     doc: "The session directory as a client reads and moves it: the live sessions list, creating, \
-          converting and forking a session, moving its working folder, and the terminal pane's \
-          overview.",
+          converting and forking a session, moving its working folder and the details of the \
+          refusals a lost one raises, and the terminal pane's overview.",
     definitions: &[
         Definition::read::<SessionActivity>(),
         Definition::read::<SessionExchange>(),
@@ -710,6 +787,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionWorkingFolderUpdateRequest>(),
         Definition::read::<SessionWorkingFolderDisposition>(),
         Definition::read::<SessionWorkingFolderUpdateResponse>(),
+        Definition::read::<SessionWorkingFolderMissingDetails>(),
+        Definition::read::<SessionWorkingFolderIdentityMismatchDetails>(),
+        Definition::read::<SessionWorktreeBranchGoneDetails>(),
         Definition::read::<SessionPendingWorkingFolderChangedPayload>(),
         Definition::read::<SessionOverviewReadRequest>(),
         Definition::read::<SessionOverviewAgent>(),

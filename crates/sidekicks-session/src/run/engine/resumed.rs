@@ -142,9 +142,10 @@ impl RunEngine {
     /// other gone turn settles the run by its stops, else interrupted with `daemonRestart`, its
     /// open turns ended interrupted and its asks let go by the run's end. Each move is written from
     /// the state `run` read, under `hold` where the caller holds the run's session, so a run that
-    /// moved since is left as it now is. `companions` ride the write of a pause or a gone turn's
-    /// settle, and the answer says whether that write landed; where it did not, the caller writes
-    /// them itself. Fails as [`RunEngine::transition`] does.
+    /// moved since is left as it now is; an end written under `hold` owes its terminal hooks until
+    /// the caller hands the hold to [`RunEngine::release_session_hold`]. `companions` ride the
+    /// write of a pause or a gone turn's settle, and the answer says whether that write landed;
+    /// where it did not, the caller writes them itself. Fails as [`RunEngine::transition`] does.
     pub async fn finalize_resumed_run(
         self: &Arc<Self>,
         run: &LiveRun,

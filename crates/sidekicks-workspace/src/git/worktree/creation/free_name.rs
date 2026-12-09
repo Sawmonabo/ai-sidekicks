@@ -361,10 +361,10 @@ fn without_git_preamble(stderr: &str) -> String {
         .to_owned()
 }
 
-// Whether `folder` holds a tree git finished making: its own record stands with no `locked` file,
-// and its HEAD resolves. A git ended by its time bound leaves the record locked, so it reads as not
-// made. Fails when the record, the lock or HEAD cannot be read.
-async fn is_tree_made(
+/// Whether `folder` holds a tree git finished making: its own record stands with no `locked` file,
+/// and its HEAD resolves. A git ended by its time bound leaves the record locked, so it reads as
+/// not made. Fails when the record, the lock or HEAD cannot be read.
+pub(super) async fn is_tree_made(
     git: &GitRunner,
     place: Option<&Place>,
     folder: &Path,

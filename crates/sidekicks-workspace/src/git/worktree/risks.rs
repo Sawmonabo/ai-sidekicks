@@ -11,6 +11,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::worktree::lifecycle::WorktreeRemovalRisks;
 
 use crate::git::process::{GitCall, GitError, GitRunner, background_read};
+use crate::git::turn_snapshot::capture_steps::UNRESOLVED_NAME_EXIT_CODE;
 use crate::git::worktree::reads::commit_count;
 
 // The status code porcelain v1 gives an ignored entry.
@@ -150,21 +151,33 @@ fn is_rename_or_copy(entry: &str) -> bool {
         .any(|status| status == b'R' || status == b'C')
 }
 
-// The commits `HEAD` reaches that no remote-tracking branch does.
+// The commits `HEAD` reaches that no remote-tracking branch does, none on an unborn branch, which
+// holds no commit.
 async fn read_unpushed_commit_count(
     git: &GitRunner,
     place: Option<&Place>,
     folder: &Path,
 ) -> Result<SafeInt<0>, RemovalRiskReadError> {
-    let unpushed = git
-        .run(
-            place,
-            GitCall::read(background_read(
+    let count_call = GitCall::read(background_read(
+        folder,
+        &["rev-list", "--count", "HEAD", "--not", "--remotes"],
+    ));
+    let unpushed = match git.run(place, count_call).await {
+        Ok(unpushed) => unpushed,
+        Err(failure) => {
+            // Asked only after the count failed, so a tree with commits pays no second call.
+            let head_call = GitCall::read(background_read(
                 folder,
-                &["rev-list", "--count", "HEAD", "--not", "--remotes"],
-            )),
-        )
-        .await?;
+                &["rev-parse", "--verify", "-q", "HEAD"],
+            ));
+            return match git.run(place, head_call).await {
+                Err(unresolved) if unresolved.exit_code() == Some(UNRESOLVED_NAME_EXIT_CODE) => {
+                    Ok(commit_count(0))
+                }
+                Ok(_) | Err(_) => Err(failure.into()),
+            };
+        }
+    };
     let printed = String::from_utf8_lossy(&unpushed.stdout).trim().to_owned();
     let count = printed
         .parse()

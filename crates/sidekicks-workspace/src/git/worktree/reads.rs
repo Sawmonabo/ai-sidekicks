@@ -1,10 +1,9 @@
 //! The git reads behind the switcher's rows, the branch list, the working-folder watch, creation
 //! and Put back: the trees git lists for a repository, each branch's distance from its upstream,
-//! refs' commits, a branch's holding tree and its upstream, every branch's name, the paths a tree
-//! has uncommitted and whether it has any, the branch a folder is on, its own git folder, a linked
-//! tree's record, the record a `.git` file names and the `.git` a record names. Every answer but
-//! the last two is git's own; those read git's files themselves, so they answer even when what the
-//! file names is gone.
+//! refs' commits, a branch's holding tree and its upstream, every branch's name, the branch a
+//! folder is on, its own git folder, a linked tree's record, the record a `.git` file names and
+//! the `.git` a record names. Every answer but the last two is git's own; those read git's files
+//! themselves, so they answer even when what the file names is gone.
 //!
 //! Each git read runs in the background with no optional lock, so it never rewrites the index
 //! under a run working in the same tree. Output stays bytes, and a path git prints is read back as
@@ -570,75 +569,6 @@ pub(crate) async fn read_remote_default_branch(
         .find(|(remote, _)| *remote == CLONE_REMOTE_NAME)
         .or(defaults.first())
         .map(|(_, branch)| String::from_utf8_lossy(branch).into_owned()))
-}
-
-/// Lists the paths `git status` reports in `folder`, relative to it: changed, staged, unmerged and
-/// untracked files, each untracked file named on its own, a rename by its new path alone; ignored
-/// files are not listed. Fails as [`GitRunner::run`] does, with `PathText` for a path this system
-/// cannot name and `Read` for an entry git printed that does not parse.
-pub(crate) async fn read_uncommitted_paths(
-    git: &GitRunner,
-    place: Option<&Place>,
-    folder: &Path,
-) -> Result<Vec<PathBuf>, GitError> {
-    let output = git
-        .run(
-            place,
-            GitCall::live_index_read(
-                folder,
-                &["status", "--porcelain=v2", "-z", "--untracked-files=all"],
-            ),
-        )
-        .await?;
-    let mut paths = Vec::new();
-    let mut fields = output.stdout.split(|byte| *byte == 0);
-    while let Some(field) = fields.next() {
-        // `1` ordinary, `2` renamed or copied (its original path follows in the next field),
-        // `u` unmerged, `?` untracked; the path is the last of a fixed count of space-separated
-        // parts, so a path holding a space stays whole.
-        let path = match field.first() {
-            Some(b'1') => last_part(field, 9)?,
-            Some(b'2') => {
-                fields.next();
-                last_part(field, 10)?
-            }
-            Some(b'u') => last_part(field, 11)?,
-            Some(b'?') => field
-                .get(2..)
-                .ok_or_else(|| malformed("git listed an untracked file without its path"))?,
-            Some(_) | None => continue,
-        };
-        paths.push(path_from_program_output(path.to_vec()).map_err(GitError::PathText)?);
-    }
-    Ok(paths)
-}
-
-/// Whether `git status` lists anything in `folder`: a changed, staged or unmerged file, or an
-/// untracked one, a new folder counted once; ignored files are not. Fails as [`GitRunner::run`]
-/// does.
-pub(crate) async fn has_uncommitted_work(
-    git: &GitRunner,
-    place: Option<&Place>,
-    folder: &Path,
-) -> Result<bool, GitError> {
-    let output = git
-        .run(
-            place,
-            GitCall::live_index_read(
-                folder,
-                &["status", "--porcelain=v2", "-z", "--untracked-files=normal"],
-            ),
-        )
-        .await?;
-    Ok(!output.stdout.is_empty())
-}
-
-// The last of `part_count` space-separated parts of a status entry, the path.
-fn last_part(entry: &[u8], part_count: usize) -> Result<&[u8], GitError> {
-    entry
-        .splitn(part_count, |byte| *byte == b' ')
-        .nth(part_count - 1)
-        .ok_or_else(|| malformed("git listed a status entry with fewer parts than its kind has"))
 }
 
 /// The branch `folder` has checked out, or `None` while its HEAD is detached or names no branch.

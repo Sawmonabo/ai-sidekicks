@@ -2,7 +2,7 @@
 
 Part of [API Payload Contracts](./api-payload-contracts.md), which holds the shared types, the error envelope and the conventions every shape here uses.
 
-Each kind of `session.notice.posted`, a notice the daemon records on a session about its provider or the place the provider runs. The driver interface they come through is in [Provider Driver Payload Contracts](./provider-driver-payloads.md).
+Each kind of `session.notice.posted`, a notice the daemon records on a session about its provider, the place the provider runs or the session's worktree folder. The driver interface they come through is in [Provider Driver Payload Contracts](./provider-driver-payloads.md).
 
 **A provider's warnings draw no flow row.** The Codex driver maps Codex's warnings and deprecations onto the first shape below, the Claude Code driver maps Claude Code's `system` message of subtype `informational` at level `warning`, such as the one it sends when auto mode at `Reviewed` falls back to billed classifier requests, onto it with `source: 'warning'`, and the daemon maps onto it too a provider's refusal to continue a lead its restart held and a provider's refusal of the settings a new session's starting level is read from; it is no row in the flow. The names and their categories are [Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md)'s.
 
@@ -180,5 +180,15 @@ interface SessionNoticeFastOutputUnavailable {
   kind: "fastOutputUnavailable";
   runId: RunId; // the run whose turn asked for fast output
   reason?: string; // the provider's own words, absent when it sent none
+}
+
+// session.notice.posted of kind `worktreeRebuilt`: a run's setup rebuilt the session's own worktree
+// folder, deleted outside the app, from its branch at the same place before the run started
+// (Spec-008 §Fallback Behavior). One quiet row at the message that started the run,
+// `Worktree rebuilt from <branch>`.
+interface SessionNoticeWorktreeRebuilt {
+  sessionId: SessionId;
+  kind: "worktreeRebuilt";
+  branch: string; // the branch the tree was added again on, as git names it
 }
 ```

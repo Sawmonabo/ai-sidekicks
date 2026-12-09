@@ -404,7 +404,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             // retired over a failure that would pass; a tree the new folder's repository never
             // held stays unlisted and is retired below.
             self.resolver
-                .repair_working_trees(&target.canonical_root)
+                .repair_working_trees(None, &target.canonical_root)
                 .await?;
         }
         let old_common_dir = old_anchor.to_string_lossy().into_owned();

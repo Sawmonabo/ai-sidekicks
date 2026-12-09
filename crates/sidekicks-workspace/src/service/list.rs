@@ -1,5 +1,10 @@
 //! A workspace's health as the list and the write gate read it: a ready workspace's root is probed
-//! on each read, and one found gone moves to `rootLost` there, so both agree on its state.
+//! on each read, and one found gone moves to `rootLost` there, so both agree on its state. The
+//! write gate can answer an unreached root before it parks it, so a run's setup may rebuild a
+//! deleted tree first.
+
+use std::borrow::Cow;
+use std::io;
 
 use sidekicks_contracts::repo::mount::{RepoMountHealth, WorkspaceId, WorkspaceState};
 use sidekicks_contracts::repo::workspace::{
@@ -13,7 +18,9 @@ use super::{WorkspaceRow, WorkspaceService, WorkspaceServiceError, root_mismatch
 use crate::errors::{
     WorkspaceRefusal, WorkspaceServiceInvariantError, WorkspaceServiceInvariantKind,
 };
-use crate::projector::{WorkspaceHealthRow, compute_workspace_health, is_probe_bearing};
+use crate::projector::{
+    WorkspaceHealthProjection, WorkspaceHealthRow, compute_workspace_health, is_probe_bearing,
+};
 use crate::row_guards::{probe_filesystem_path, read_last_error};
 
 // A session's own workspaces with their mounts' places, narrowed to one mount when one is named;
@@ -29,6 +36,23 @@ const LIST_WORKSPACES_SQL: &str = "SELECT workspace.id, workspace.session_id,
 
 /// The `lastError` a probe that found a ready workspace's root gone records; it names no path.
 const ROOT_UNREACHABLE_DETAIL: &str = "the workspace's working folder can no longer be reached";
+
+/// What the write gate found at a workspace's root.
+pub(crate) enum RootCheck {
+    /// The root is in place and its mount holds the repository attached there.
+    Writable,
+    /// The root could not be reached, nothing written yet; [`WorkspaceService::refuse_unreached`]
+    /// parks the workspace and refuses it.
+    Unreached(UnreachedRoot),
+}
+
+/// A workspace whose root the write gate could not reach: a `ready` one whose probe failed, or one
+/// already `rootLost`.
+pub(crate) struct UnreachedRoot {
+    workspace_id: WorkspaceId,
+    // A `ready` workspace whose probe failed, which parking moves to `rootLost`.
+    is_root_lost_move_owed: bool,
+}
 
 impl WorkspaceService {
     /// A session's workspaces, narrowed to one mount when `request` names it, each read through
@@ -81,13 +105,30 @@ impl WorkspaceService {
         &self,
         workspace_id: WorkspaceId,
     ) -> Result<(), WorkspaceServiceError> {
+        match self.check_writable(workspace_id).await? {
+            RootCheck::Writable => Ok(()),
+            RootCheck::Unreached(unreached) => Err(self.refuse_unreached(unreached, None).await),
+        }
+    }
+
+    /// The write gate as [`WorkspaceService::assert_writable`] runs it, but answering a root it
+    /// could not reach as [`RootCheck::Unreached`] before anything is written. Fails as that gate
+    /// does otherwise.
+    pub(crate) async fn check_writable(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<RootCheck, WorkspaceServiceError> {
         let row = self.require_workspace_row(workspace_id).await?;
-        match self.observe_state(&row).await? {
-            WorkspaceState::Ready => self.assert_mount_identity(&row).await,
-            WorkspaceState::RootLost => Err(WorkspaceRefusal::RootUnavailable {
-                workspace_id: Some(workspace_id),
-            }
-            .into()),
+        let projection = self.project_health(&row).await?;
+        match projection.observed_state {
+            WorkspaceState::Ready => self
+                .assert_mount_identity(&row)
+                .await
+                .map(|()| RootCheck::Writable),
+            WorkspaceState::RootLost => Ok(RootCheck::Unreached(UnreachedRoot {
+                workspace_id,
+                is_root_lost_move_owed: projection.is_root_lost_transition_required,
+            })),
             state @ (WorkspaceState::Preparing | WorkspaceState::Archived) => {
                 Err(WorkspaceServiceInvariantError {
                     message: format!(
@@ -101,6 +142,30 @@ impl WorkspaceService {
                 .into())
             }
         }
+    }
+
+    /// Parks `unreached`'s workspace as the write gate does, a `ready` one moving to `rootLost`
+    /// with `cause`, the read that failed at its root, in its last error, and answers its refusal:
+    /// `workspace.rootUnavailable`, or the failure to keep the move.
+    pub(crate) async fn refuse_unreached(
+        &self,
+        unreached: UnreachedRoot,
+        cause: Option<&io::Error>,
+    ) -> WorkspaceServiceError {
+        let workspace_id = unreached.workspace_id;
+        let detail = match cause {
+            Some(cause) => Cow::Owned(format!("{ROOT_UNREACHABLE_DETAIL}: {cause}")),
+            None => Cow::Borrowed(ROOT_UNREACHABLE_DETAIL),
+        };
+        if unreached.is_root_lost_move_owed
+            && let Err(error) = self.mark_root_lost(workspace_id, &detail).await
+        {
+            return root_lost_not_kept(workspace_id, error);
+        }
+        WorkspaceRefusal::RootUnavailable {
+            workspace_id: Some(workspace_id),
+        }
+        .into()
     }
 
     // The row as the wire lists it, read through its health.
@@ -147,6 +212,20 @@ impl WorkspaceService {
         &self,
         row: &WorkspaceRow,
     ) -> Result<WorkspaceState, WorkspaceServiceError> {
+        let projection = self.project_health(row).await?;
+        if projection.is_root_lost_transition_required {
+            self.mark_root_lost(row.id, ROOT_UNREACHABLE_DETAIL)
+                .await
+                .map_err(|error| root_lost_not_kept(row.id, error))?;
+        }
+        Ok(projection.observed_state)
+    }
+
+    // The row's health from a probe of its root where its state owes one; nothing is written.
+    async fn project_health(
+        &self,
+        row: &WorkspaceRow,
+    ) -> Result<WorkspaceHealthProjection, WorkspaceServiceError> {
         // A missing root under a state that owes a probe reaches the projector with no probe,
         // which names that defect.
         let probe = match row.fs_root.as_deref() {
@@ -160,14 +239,8 @@ impl WorkspaceService {
             fs_root: row.fs_root.as_deref(),
             place: row.place.as_ref(),
         };
-        let projection = compute_workspace_health(&health_row, probe.as_ref())
-            .map_err(|error| unprojectable_row(row.id, "its health", Box::new(error)))?;
-        if projection.is_root_lost_transition_required {
-            self.mark_root_lost(row.id, ROOT_UNREACHABLE_DETAIL)
-                .await
-                .map_err(|error| root_lost_not_kept(row.id, error))?;
-        }
-        Ok(projection.observed_state)
+        compute_workspace_health(&health_row, probe.as_ref())
+            .map_err(|error| unprojectable_row(row.id, "its health", Box::new(error)))
     }
 
     // Refuses a run on a mount whose folder is out of reach (no move: it may come back) or holds

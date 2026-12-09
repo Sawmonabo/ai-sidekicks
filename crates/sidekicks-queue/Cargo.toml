@@ -22,6 +22,7 @@ sidekicks-provider.workspace = true
 sidekicks-session.workspace = true
 sidekicks-std.workspace = true
 sidekicks-store.workspace = true
+sidekicks-workspace.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -42,8 +43,9 @@ sidekicks-session = { workspace = true, features = ["test-support"] }
 sidekicks-std = { workspace = true, features = ["test-support"] }
 # The test database and the session rows the tests build on.
 sidekicks-store = { workspace = true, features = ["test-support"] }
-# The setup gate a level move's test passes a run through.
-sidekicks-workspace.workspace = true
+# The setup gate a level move's test passes a run through, and the git runner, the repository and
+# the project rows a lost folder's send is checked against.
+sidekicks-workspace = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 # The paused clock the memory gate's and the delivery's tests drive.
 tokio = { workspace = true, features = ["test-util"] }

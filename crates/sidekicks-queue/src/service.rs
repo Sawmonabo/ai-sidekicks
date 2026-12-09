@@ -53,6 +53,7 @@ use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
+use sidekicks_workspace::lost_folder::LostFolderCheck;
 use tokio_util::task::TaskTracker;
 
 use self::answer_continue::HaltedRunRecord;
@@ -137,6 +138,8 @@ pub struct RunQueueDeps {
     pub attachments: Arc<dyn AttachmentResolver>,
     /// Holds a session's provider process up through a compaction.
     pub awake: Arc<dyn HoldSessionAwake>,
+    /// Refuses a person's message to a session whose working folder is lost.
+    pub lost_folders: Arc<LostFolderCheck>,
 }
 
 /// The daemon's one run queue: the handlers' sends and changes, the interventions' interrupts, and
@@ -177,6 +180,8 @@ pub struct RunQueue {
     attachments: Arc<dyn AttachmentResolver>,
     // The compactions asked at rest still running, by session and key.
     compactions_at_rest: CompactionsAtRest,
+    // Refuses a send to a session whose working folder is lost.
+    lost_folders: Arc<LostFolderCheck>,
     _following: FollowerAttachment,
 }
 
@@ -202,6 +207,7 @@ impl RunQueue {
                 halted_runs,
                 attachments,
                 awake,
+                lost_folders,
             } = deps;
             let recorder = Arc::new(QueueRecorder::new(QueueRecorderDeps {
                 event_log,
@@ -302,6 +308,7 @@ impl RunQueue {
                 awake,
                 attachments: list_attachments,
                 compactions_at_rest: CompactionsAtRest::default(),
+                lost_folders,
                 _following: following,
             }
         })
@@ -339,8 +346,10 @@ impl RunQueue {
     /// review as the same review. Refuses a session the daemon does not hold, one whose provider
     /// has no account to run on (`provider.account.notRegistered`,
     /// `provider.account.current.notSet`), one closed (`session.alreadyClosed`) or being purged
-    /// (`session.changeRefused`), an edit of a message the agent has taken or its provider did not
-    /// give back, an edit of a waiting review, a retry of a message in other words, a review's
+    /// (`session.changeRefused`), one whose working folder is lost
+    /// (`session.workingFolder.missing`, `session.workingFolder.identityMismatch`,
+    /// `session.worktree.branchGone`), an edit of a message the agent has taken or its provider did
+    /// not give back, an edit of a waiting review, a retry of a message in other words, a review's
     /// retry carrying files, skills, an answered question or a speed, a skill pick the provider
     /// does not list or whose read waited past the delivery timeout, a send the store cannot keep
     /// and one whose lead run kept moving under it, writing nothing. A send into a paused run while
@@ -357,6 +366,9 @@ impl RunQueue {
             return Ok(created_response_of(saved));
         }
         self.refuse_unchangeable(session_id).await?;
+        self.lost_folders
+            .refuse_lost_folder(session_id, request.workspace_id)
+            .await?;
         let (provider, provider_account_id, driver) =
             self.admission.admit_session_account(session_id).await?;
         let run_config = self.admission.lead_run_config(session_id).await?;

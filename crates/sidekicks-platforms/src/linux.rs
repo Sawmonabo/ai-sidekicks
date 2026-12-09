@@ -3,13 +3,14 @@
 //! process's files under `/proc` and the fields of its stat file, a local connection's caller
 //! pinned, the bounds on a program's argument and on its environment's entries and total, a
 //! process's memory and the machine's available memory, one user's processes and the arguments and
-//! environment a process started with, an open descriptor's path, the wakes of a folder's and a
-//! file's watch, whether a terminal's program waits for input, the daemon's process containment and
-//! its shell start's writer check, a session child's start, whether the machine runs on AC power,
-//! the machine's wakes from sleep, a wall-clock timer, an address's opening in the application
-//! registered for it and whether a browser opened from the process reaches its person, whether the
-//! kernel is WSL's, the mark on a running program's path once its file is replaced, the volume
-//! holding a path: its top and its id, and the shells the live test opens on a folder.
+//! environment a process started with, an open descriptor's path and a folder held open for it,
+//! whether a path lies in a trash, the wakes of a folder's and a file's watch, whether a terminal's
+//! program waits for input, the daemon's process containment and its shell start's writer check, a
+//! session child's start, whether the machine runs on AC power, the machine's wakes from sleep, a
+//! wall-clock timer, an address's opening in the application registered for it and whether a
+//! browser opened from the process reaches its person, whether the kernel is WSL's, the mark on a
+//! running program's path once its file is replaced, the volume holding a path: its top and its id,
+//! and the shells the live test opens on a folder.
 
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};
@@ -45,6 +46,7 @@ pub(crate) mod running_program;
 pub(crate) mod scratch_volume;
 pub(crate) mod session_child;
 pub(crate) mod shell_start_confirmation;
+pub(crate) mod trash;
 pub(crate) mod user_namespace;
 pub(crate) mod user_scope;
 pub(crate) mod volume;

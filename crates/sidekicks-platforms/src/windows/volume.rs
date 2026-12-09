@@ -5,17 +5,17 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::windows::ffi::OsStringExt;
-use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDriveTypeW, GetFinalPathNameByHandleW, GetVolumePathNameW, VOLUME_NAME_GUID,
+    GetDriveTypeW, GetVolumePathNameW, VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::WindowsProgramming::{
     DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
 };
 
 use crate::volume::{Volume, VolumeId};
+use crate::windows::descriptor_path::read_final_path;
 use crate::windows::file_facts::open_for_attributes;
 use crate::windows::real_path::{strip_verbatim_prefix, verbatim_path};
 
@@ -23,9 +23,6 @@ pub(crate) mod folder;
 
 // The UTF-16 units a volume GUID path's prefix takes before its first separator: `\\?\`.
 const VERBATIM_PREFIX_UNITS: usize = 4;
-
-// Room for a volume GUID path and a short path under it, grown when the path is longer.
-const FIRST_PATH_UNITS: usize = 128;
 
 /// The root of a volume, read by a verbatim path, so it comes back verbatim too (`\\?\C:\`,
 /// `\\?\UNC\server\share\`): UTF-16 units ending in one NUL, the form a system call takes it in.
@@ -129,31 +126,7 @@ pub(crate) fn is_local_drive_path(path: &Path) -> bool {
 /// on one volume read the same. Fails with the system's error, as a network share's file does, and
 /// with `InvalidData` for a path with no separator past the prefix.
 pub(crate) fn volume_guid_path(file: &File) -> io::Result<Vec<u16>> {
-    let mut path = vec![0_u16; FIRST_PATH_UNITS];
-    loop {
-        let room = u32::try_from(path.len()).map_err(io::Error::other)?;
-        // SAFETY: the handle is the open file's, alive for the call, and `path` is a live buffer
-        // of the length given.
-        let written = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                path.as_mut_ptr(),
-                room,
-                VOLUME_NAME_GUID,
-            )
-        };
-        if written == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let written = usize::try_from(written).map_err(io::Error::other)?;
-        // A path that fits comes back without its NUL; one that does not answers the room it
-        // needs, its NUL included.
-        if written < path.len() {
-            path.truncate(written);
-            break;
-        }
-        path.resize(written, 0);
-    }
+    let mut path = read_final_path(file, VOLUME_NAME_GUID)?;
     let separator = path
         .iter()
         .skip(VERBATIM_PREFIX_UNITS)

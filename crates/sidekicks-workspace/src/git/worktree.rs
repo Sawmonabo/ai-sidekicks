@@ -6,11 +6,13 @@
 //! switcher's status read and the ordered branch list; the background fetch that keeps their
 //! figures current; git's reads of trees and branches, and what a removal would lose; the index's
 //! staged change checked out on its own; the discards a crash cut short; who stands and runs in
-//! each folder; the watch of each working folder; how a tree and its branch are named; the owners
+//! each folder; the watch of each working folder, and the following of a tree moved while the
+//! service runs; how a tree and its branch are named; the owners
 //! whose processes a removal ends; git's records of a daemon-made tree, found by what they name;
 //! the paths held in use; and the folder reads and flushes their services share.
 
 pub mod branch_list;
+pub(crate) mod branch_standing;
 pub mod carry;
 pub(crate) mod claims;
 pub mod copy_progress;
@@ -21,6 +23,8 @@ pub mod fetch;
 pub(crate) mod flush;
 pub(crate) mod folder_names;
 pub mod kept_copy;
+pub(crate) mod leftover_name;
+pub mod moved_tree;
 pub mod naming;
 pub mod occupancy;
 pub mod path_holds;
@@ -40,5 +44,6 @@ pub mod status;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_rows;
 pub mod tree_records;
+pub(crate) mod uncommitted;
 pub mod unfinished_discards;
 pub mod watch;

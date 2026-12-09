@@ -26,7 +26,7 @@ use crate::mutex_lock::lock;
 use crate::wall_clock_deadline::deadline_after;
 
 /// How long a bounded read may take before its caller is answered without it.
-pub(crate) const FILE_READ_CEILING: Duration = Duration::from_secs(10);
+pub const FILE_READ_CEILING: Duration = Duration::from_secs(10);
 
 /// The most reads in flight at once, abandoned ones included, which bounds the reader threads.
 const READS_IN_FLIGHT_MAX: usize = 512;

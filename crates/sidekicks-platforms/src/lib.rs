@@ -54,11 +54,14 @@
               loopback listener's exclusive address on Windows (`setsockopt` of \
               `SO_EXCLUSIVEADDRUSE`), the \
               run folder's owner and access list (`GetSecurityInfo`, `GetAce`, `IsWellKnownSid`), \
-              Windows' volume GUID path read of an open file or folder \
-              (`GetFinalPathNameByHandleW`), macOS's volume reads (`statfs`'s mount point and \
-              `getattrlist`'s volume UUID), access list removal (`filesec_init`, \
-              `filesec_set_property`, `fchmodx_np`, `filesec_free`) and access list read \
-              (`acl_get_fd_np`, `acl_get_entry` and its entry reads, `acl_free`, \
+              Windows' path reads of an open file or folder (`GetFinalPathNameByHandleW`), \
+              macOS's trash read (`NSFileManager`'s \
+              `getRelationship:ofDirectory:inDomain:toItemAtURL:error:`) and Windows' Recycle Bin \
+              listing (`CoInitializeEx`, `SHGetKnownFolderItem`, its items' enumeration and \
+              file-system names, `CoTaskMemFree`, `CoUninitialize`), macOS's volume reads \
+              (`statfs`'s mount point and `getattrlist`'s volume UUID), access list removal \
+              (`filesec_init`, `filesec_set_property`, `fchmodx_np`, `filesec_free`) and access \
+              list read (`acl_get_fd_np`, `acl_get_entry` and its entry reads, `acl_free`, \
               `mbr_uid_to_uuid`), the Windows user folder's \
               make with its security descriptor (`CreateDirectoryW`) and its hidden mark \
               (`SetFileInformationByHandle`), \
@@ -96,6 +99,7 @@ mod file_watch;
 #[cfg(any(test, feature = "test-support"))]
 mod footprint;
 mod held_file;
+mod held_folder;
 mod hidden_entry;
 mod input_wait;
 mod keep_awake;
@@ -206,6 +210,7 @@ pub use file_watch::{
 #[cfg(any(test, feature = "test-support"))]
 pub use footprint::ProcessFootprint;
 pub use held_file::{create_held_file, is_held, remove_unless_held};
+pub use held_folder::{HeldFolder, HeldFolderPlace};
 pub use hidden_entry::is_hidden_entry;
 #[cfg(any(test, feature = "test-support"))]
 pub use input_wait::SELECT_READER_SCRIPT;

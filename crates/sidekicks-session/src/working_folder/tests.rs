@@ -10,7 +10,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_store::database::writer::test_file::test_run_id;
-use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
 use sidekicks_workspace::execution_root::test_fixture::{
     ExecutionRootFixture, MOUNT_ID, SESSION_ID,
 };
@@ -28,9 +27,6 @@ use super::{SessionWorkingFolders, SessionWorkingFoldersDeps};
 use crate::directory::run_activity::ProjectSessionActivityReader;
 use crate::plan_holds::NoPlanHolds;
 use crate::questions::schema::schema_parts;
-// Far past any git call these tests make, so only an append waiting on the hold the test holds
-// reaches it.
-const DEADLOCK_BOUND: Duration = Duration::from_secs(60);
 
 // Long enough for a call the test's preparation hold does not hold to finish, so one still running
 // then waits on that hold.
@@ -38,36 +34,6 @@ const REACH_BOUND: Duration = Duration::from_secs(1);
 
 // A workflow run of the session, which the run engine's runs table never holds.
 const WORKFLOW_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4eb2";
-
-#[tokio::test]
-async fn a_pending_move_applied_under_the_callers_session_hold_never_waits_on_it() {
-    // Catches a plain append inside the held move: a ready workspace's move appends
-    // `workspace.preparing` and `workspace.prepared`, and either would wait on the hold forever.
-    let fixture = Fixture::new().await;
-    let workspace_id = fixture.ready_at_repository().await;
-    let feature = fixture.roots.add_tree("feature").await;
-    fixture.hold_move_to(&feature, workspace_id);
-
-    let hold = SESSION_APPEND_LOCK.acquire(session_id()).await;
-    tokio::time::timeout(
-        DEADLOCK_BOUND,
-        fixture.folders.apply_pending(&session_id(), Some(&hold)),
-    )
-    .await
-    .expect("the move never waits on the session hold its caller holds")
-    .expect("the move lands");
-    drop(hold);
-
-    assert_eq!(
-        fixture.roots.workspace(workspace_id).bound_root,
-        Some(path_text(&feature))
-    );
-    assert_eq!(
-        fixture.prepared_count(),
-        2,
-        "the first preparation and the move each end prepared"
-    );
-}
 
 // Dies to the pending move taken before its workspace's hold, or to the live run read outside
 // it: a run bound by its gate while the apply waited for that hold would have its folder moved
@@ -80,7 +46,7 @@ async fn a_run_bound_while_a_pending_move_waits_for_the_hold_keeps_it_pending() 
     fixture.hold_move_to(&feature, workspace_id);
     let gate_hold = fixture.roots.service.hold_preparation(workspace_id).await;
     let session = session_id();
-    let mut apply = fixture.folders.apply_pending(&session, None);
+    let mut apply = fixture.folders.apply_pending(&session);
     assert!(
         tokio::time::timeout(REACH_BOUND, &mut apply).await.is_err(),
         "the apply waits for the gate's hold"
@@ -116,7 +82,7 @@ async fn two_appliers_of_one_pending_move_try_it_once() {
     let apply = |folders: Arc<SessionWorkingFolders<NullWatcher>>| {
         tokio::spawn(async move {
             folders
-                .apply_pending(&session_id(), None)
+                .apply_pending(&session_id())
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -134,7 +100,9 @@ async fn two_appliers_of_one_pending_move_try_it_once() {
             .is_err(),
         "the second applier reads the move and waits for the hold"
     );
+    // A plain folder where the tree stood fails the move; a gone one would clear it unsurfaced.
     std::fs::remove_dir_all(&feature).expect("the tree's folder is removed");
+    std::fs::create_dir(&feature).expect("a plain folder stands in its place");
     first_take
         .release
         .send(())
@@ -143,7 +111,7 @@ async fn two_appliers_of_one_pending_move_try_it_once() {
     first
         .await
         .expect("the first applier ends")
-        .expect_err("the move to a removed folder fails");
+        .expect_err("the move to a folder no tree stands in fails");
     second
         .await
         .expect("the second applier ends")
@@ -250,7 +218,7 @@ impl Fixture {
             worktree_events: Arc::new(WorktreeEventEmitter::new(Arc::clone(&roots.log.service))),
         }));
         let gate = roots.setup_gate(
-            Arc::clone(&folders) as _,
+            Arc::clone(&folders),
             Arc::new(ProjectSessionActivityReader::new(&NoPlanHolds)),
         );
         Self {

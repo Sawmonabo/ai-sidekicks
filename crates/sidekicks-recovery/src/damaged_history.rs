@@ -25,6 +25,8 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_session::directory::lookups::{is_unfinished_create, session_exists};
+use sidekicks_session::run::engine::RunEngine;
+use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::service::{
     EventsReadAfterSequenceRequest, SessionService, SessionServiceError,
 };
@@ -122,6 +124,9 @@ pub struct DamagedHistoryDeps {
     pub projection_rebuild: Arc<ProjectionRebuildService>,
     /// What the restart left in a continued session, settled.
     pub restart_settle: Arc<RestartSettle>,
+    /// The engine a continue hands its hold of the session's appends back to, which then lets go
+    /// what each run it ended held.
+    pub run_engine: Arc<RunEngine>,
     /// The purge `Delete session` runs.
     pub purge: Arc<dyn SessionDeletePurge>,
     /// The recovery state that says which sessions are damaged.
@@ -180,6 +185,9 @@ pub enum RecoveryActionError {
     /// stale so the next start rebuilds it past the skip, the mark's own failure beside it.
     #[error(transparent)]
     Unfinished(Box<CleanupFailures<RecoveryActionError, WriteError>>),
+    /// A continue failed, and letting go what the runs it ended held failed too, beside it.
+    #[error(transparent)]
+    Unreleased(Box<CleanupFailures<RecoveryActionError, RunEngineError>>),
     /// The purge refused the session for a reason other than its state, or failed.
     #[error("the session was not deleted")]
     Purge(#[source] Box<dyn Error + Send + Sync>),
@@ -217,7 +225,8 @@ impl DamagedHistory {
     /// settles what its ended runs left, and it takes work again. Refuses a session not held
     /// [`RecoveryActionError::NotFound`], and one not damaged or with no readable event
     /// [`RecoveryActionError::Refused`]; a failure after the skip leaves the session at its point
-    /// and keeps the skip, so the next start rebuilds past it.
+    /// and keeps the skip, so the next start rebuilds past it. Whatever the held work answers, the
+    /// hold goes back to the run engine, which then lets go what each run it ended held.
     pub async fn continue_from_last_good_point(
         &self,
         session_id: SessionId,
@@ -238,38 +247,22 @@ impl DamagedHistory {
             });
         };
         let hold = SESSION_APPEND_LOCK.acquire(session_id).await;
-        // An append that let the lock go before its commit lands first, so the head names it.
-        self.deps.writer.flush().await;
-        let head = self
-            .deps
-            .projection_rebuild
-            .read_head_sequence(session_id)
-            .await?;
-        let skip = SessionEvent::SessionDamagedEventsSkipped(SessionDamagedEventsSkippedPayload {
-            session_id,
-            from_sequence: point.damaged_from_sequence,
-            to_sequence: sequence_of(head).expect("a damaged log's head is a sequence"),
-        });
-        self.deps
-            .appender
-            .append_held(
-                &hold,
-                SessionEventDraft::of_session(session_id, &skip)?,
-                SessionEventLinkage::default(),
-            )
-            .await
-            .map_err(RecoveryActionError::Skip)?;
-        status.mark_session_continuing(&session_id);
-        let continued = self.continue_held(session_id, &hold).await;
-        drop(hold);
-        let continued = match continued {
-            Ok(()) => self
-                .deps
-                .restart_settle
-                .settle_ended(session_id, None)
-                .await
-                .map_err(RecoveryActionError::from),
-            Err(failure) => Err(failure),
+        // Every exit of the held work returns here, and the hold is only let go by the release.
+        let held = self.skip_and_continue_held(session_id, &point, &hold).await;
+        let released = self.deps.run_engine.release_session_hold(hold).await;
+        let continued = match held {
+            // Nothing was skipped, so the session stays as it was.
+            Err(before_skip) => return Err(with_release_failure(before_skip, released)),
+            Ok(Err(failure)) => Err(with_release_failure(failure, released)),
+            Ok(Ok(())) => match released {
+                Ok(()) => self
+                    .deps
+                    .restart_settle
+                    .settle_ended(session_id, None)
+                    .await
+                    .map_err(RecoveryActionError::from),
+                Err(release) => Err(RestartSettleError::from(release).into()),
+            },
         };
         match continued {
             Ok(()) => {
@@ -321,6 +314,39 @@ impl DamagedHistory {
                 Err(RecoveryActionError::Purge(failure))
             }
         }
+    }
+
+    // Skips the session's damaged events through its head under `hold`, then continues it past
+    // them; the outer failure is one before the skip landed, the inner one any after it.
+    async fn skip_and_continue_held(
+        &self,
+        session_id: SessionId,
+        point: &LastGoodPoint,
+        hold: &SessionAppendHold,
+    ) -> Result<Result<(), RecoveryActionError>, RecoveryActionError> {
+        // An append that let the lock go before its commit lands first, so the head names it.
+        self.deps.writer.flush().await;
+        let head = self
+            .deps
+            .projection_rebuild
+            .read_head_sequence(session_id)
+            .await?;
+        let skip = SessionEvent::SessionDamagedEventsSkipped(SessionDamagedEventsSkippedPayload {
+            session_id,
+            from_sequence: point.damaged_from_sequence,
+            to_sequence: sequence_of(head).expect("a damaged log's head is a sequence"),
+        });
+        self.deps
+            .appender
+            .append_held(
+                hold,
+                SessionEventDraft::of_session(session_id, &skip)?,
+                SessionEventLinkage::default(),
+            )
+            .await
+            .map_err(RecoveryActionError::Skip)?;
+        self.deps.status.mark_session_continuing(&session_id);
+        Ok(self.continue_held(session_id, hold).await)
     }
 
     // The rebuild past the skip and the settle of the live runs, under the continue's hold. Where
@@ -526,8 +552,25 @@ impl From<RecoveryActionError> for HandlerError {
             | RecoveryActionError::Settle(_)
             | RecoveryActionError::StopIntent(_)
             | RecoveryActionError::Unfinished(_)
+            | RecoveryActionError::Unreleased(_)
             | RecoveryActionError::Purge(_)) => Self::Internal(Box::new(fault)),
         }
+    }
+}
+
+// `failure`, with the release's own failure beside it when letting go what the continue's ended
+// runs held failed too.
+fn with_release_failure(
+    failure: RecoveryActionError,
+    released: Result<(), RunEngineError>,
+) -> RecoveryActionError {
+    match released {
+        Ok(()) => failure,
+        Err(release) => RecoveryActionError::Unreleased(Box::new(CleanupFailures::new(
+            failure,
+            vec![release],
+            "continuing a damaged session",
+        ))),
     }
 }
 

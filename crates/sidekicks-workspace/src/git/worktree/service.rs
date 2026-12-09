@@ -153,6 +153,8 @@ pub(crate) struct RestoredWorktree {
     pub(crate) base_ref: GitRefName,
     /// The tree's folder.
     pub(crate) fs_root: FilesystemPath,
+    /// git's id for the tree the put-back made there.
+    pub(crate) git_worktree_id: Option<String>,
     /// The kept copy the tree came from, carried on `worktree.created`.
     pub(crate) restored_from: RemovedWorktreeId,
 }
@@ -437,6 +439,7 @@ impl WorktreeService {
                 branch_name: restored.branch_name,
                 base_ref: restored.base_ref,
                 fs_root: restored.fs_root,
+                git_worktree_id: restored.git_worktree_id,
                 now: now.clone(),
             }),
             transition_statement(MARK_READY_SQL.as_str(), &worktree_id, &now, Some(1)),

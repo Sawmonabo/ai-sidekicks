@@ -1,7 +1,8 @@
 //! Workspace and mount events: the one seam every workspace state transition appends its event
 //! through, for `workspace.preparing`, `workspace.prepared`, `workspace.rootLost` and
-//! `workspace.archived` (which also names the mount whose detach caused it), and the
-//! `repoMount.health.changed` a session on a mount hears when the mount's health changes. A mount's
+//! `workspace.archived` (which also names the mount whose detach caused it), the
+//! `repoMount.health.changed` a session on a mount hears when the mount's health changes, and the
+//! `worktreeRebuilt` notice a session hears when a run's setup rebuilt its deleted tree. A mount's
 //! attach and detach are project changes, not session events, so nothing here records them.
 //!
 //! No caller gives a state: each event sets the one state it names, so a `workspace.prepared`
@@ -10,13 +11,14 @@
 use std::sync::Arc;
 
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::repo::mount::{
     CapturesHeld, LifecycleActor, RepoMountHealth, RepoMountHealthChangedPayload, RepoMountId,
     WorkspaceId, WorkspaceLifecyclePayload, WorkspaceState,
 };
+use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_store::events::log_service::{EventLogAppendReceipt, EventLogService};
-use sidekicks_store::events::session::append_lock::SessionAppendHold;
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
 };
@@ -60,40 +62,36 @@ impl WorkspaceEventEmitter {
         }
     }
 
-    /// Appends `workspace.preparing`: the workspace's preparation began; under `append_hold` where
-    /// the caller holds the session. Fails as [`SessionEventEmitError`] says.
+    /// Appends `workspace.preparing`: the workspace's preparation began. Fails as
+    /// [`SessionEventEmitError`] says.
     pub(crate) async fn emit_workspace_preparing(
         &self,
         input: EmitWorkspaceEventInput,
         linkage: SessionEventLinkage,
-        append_hold: Option<&SessionAppendHold>,
     ) -> Result<EventLogAppendReceipt, SessionEventEmitError> {
-        self.append_workspace_event(WorkspaceTransition::Preparing, input, linkage, append_hold)
+        self.append_workspace_event(WorkspaceTransition::Preparing, input, linkage)
             .await
     }
 
-    /// Appends `workspace.prepared`: the workspace is ready for runs; under `append_hold` where the
-    /// caller holds the session. Fails as [`SessionEventEmitError`] says.
+    /// Appends `workspace.prepared`: the workspace is ready for runs. Fails as
+    /// [`SessionEventEmitError`] says.
     pub(crate) async fn emit_workspace_prepared(
         &self,
         input: EmitWorkspaceEventInput,
         linkage: SessionEventLinkage,
-        append_hold: Option<&SessionAppendHold>,
     ) -> Result<EventLogAppendReceipt, SessionEventEmitError> {
-        self.append_workspace_event(WorkspaceTransition::Prepared, input, linkage, append_hold)
+        self.append_workspace_event(WorkspaceTransition::Prepared, input, linkage)
             .await
     }
 
     /// Appends `workspace.rootLost`: the workspace's working root became unavailable, and it needs
-    /// preparing again before further use; under `append_hold` where the caller holds the session.
-    /// Fails as [`SessionEventEmitError`] says.
+    /// preparing again before further use. Fails as [`SessionEventEmitError`] says.
     pub(crate) async fn emit_workspace_root_lost(
         &self,
         input: EmitWorkspaceEventInput,
         linkage: SessionEventLinkage,
-        append_hold: Option<&SessionAppendHold>,
     ) -> Result<EventLogAppendReceipt, SessionEventEmitError> {
-        self.append_workspace_event(WorkspaceTransition::RootLost, input, linkage, append_hold)
+        self.append_workspace_event(WorkspaceTransition::RootLost, input, linkage)
             .await
     }
 
@@ -104,7 +102,7 @@ impl WorkspaceEventEmitter {
         input: EmitWorkspaceEventInput,
         linkage: SessionEventLinkage,
     ) -> Result<EventLogAppendReceipt, SessionEventEmitError> {
-        self.append_workspace_event(WorkspaceTransition::Archived, input, linkage, None)
+        self.append_workspace_event(WorkspaceTransition::Archived, input, linkage)
             .await
     }
 
@@ -133,12 +131,29 @@ impl WorkspaceEventEmitter {
         Ok(self.appender.append(draft, linkage).await?)
     }
 
+    /// Appends `session.notice.posted` of kind `worktreeRebuilt` on `session_id`'s log: a run's
+    /// setup rebuilt the session's deleted tree from `branch`. Fails as [`SessionEventEmitError`]
+    /// says.
+    pub(crate) async fn emit_worktree_rebuilt(
+        &self,
+        session_id: SessionId,
+        branch: GitRefName,
+    ) -> Result<EventLogAppendReceipt, SessionEventEmitError> {
+        let event = SessionEvent::SessionNoticePosted(SessionNoticePostedPayload::Notice(
+            SessionNotice::WorktreeRebuilt { session_id, branch },
+        ));
+        let draft = SessionEventDraft::of_session(session_id, &event)?;
+        Ok(self
+            .appender
+            .append(draft, SessionEventLinkage::default())
+            .await?)
+    }
+
     async fn append_workspace_event(
         &self,
         transition: WorkspaceTransition,
         input: EmitWorkspaceEventInput,
         linkage: SessionEventLinkage,
-        append_hold: Option<&SessionAppendHold>,
     ) -> Result<EventLogAppendReceipt, SessionEventEmitError> {
         let payload = WorkspaceLifecyclePayload {
             session_id: input.session_id,
@@ -150,10 +165,7 @@ impl WorkspaceEventEmitter {
             actor: Some(input.actor),
         };
         let draft = SessionEventDraft::new(payload, transition.event())?;
-        Ok(match append_hold {
-            Some(hold) => self.appender.append_held(hold, draft, linkage).await?,
-            None => self.appender.append(draft, linkage).await?,
-        })
+        Ok(self.appender.append(draft, linkage).await?)
     }
 }
 

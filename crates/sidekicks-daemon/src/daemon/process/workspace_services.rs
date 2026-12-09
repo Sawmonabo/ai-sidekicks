@@ -2,8 +2,9 @@
 //! Before the run engine: the workspace lifecycle, the execution roots, the re-attach, the
 //! sessions' working-folder moves and the run setup gate they make up. After the session services
 //! and the terminals: the kept worktrees and the removal, the switcher's status read, the folders'
-//! usage, the session create and convert, and the one worktree cleanup job. Here too is their work
-//! at the start, which finishes what a stop cut off, and its end at the stop.
+//! usage, the session create and convert, the following of a worktree moved while the service runs,
+//! and the one worktree cleanup job. Here too is their work at the start, which finishes what a
+//! stop cut off, and its end at the stop.
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -12,6 +13,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::FutureExt as _;
+use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_session::changes::SessionChanges;
 use sidekicks_session::checkpoints::store::CHECKPOINT_COMMON_FOLDER;
@@ -40,6 +42,7 @@ use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
 use sidekicks_workspace::git::worktree::copy_progress::WorktreeCopiesUnderWay;
 use sidekicks_workspace::git::worktree::creation::WorktreeCreator;
+use sidekicks_workspace::git::worktree::moved_tree::{MovedTreeFollower, MovedTreeFollowerDeps};
 use sidekicks_workspace::git::worktree::path_holds::PathHolds;
 use sidekicks_workspace::git::worktree::removal::{
     FolderProcessOwner, WorktreeRemoval, WorktreeRemovalDeps,
@@ -51,6 +54,7 @@ use sidekicks_workspace::git::worktree::service::WorktreeService;
 use sidekicks_workspace::git::worktree::service::cleanup::WorktreeCleanupReport;
 use sidekicks_workspace::git::worktree::setup::WorktreeSetupRunner;
 use sidekicks_workspace::git::worktree::status::{WorktreeStatusReader, WorktreeStatusReaderDeps};
+use sidekicks_workspace::git::worktree::watch::MovedTree;
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::records::ProjectRecords;
@@ -148,6 +152,8 @@ pub(crate) struct ExecutionRootStart<'start> {
     pub(crate) live_run_folders: Arc<SessionLiveRunFolders>,
     /// The creator's per-checkout lock, which the gate holds around a run's context write.
     pub(crate) checkout_lock: Arc<KeyedLock<PathBuf>>,
+    /// Each workspace's preparation hold, which a send's lost-folder check also tries.
+    pub(crate) preparation_lock: Arc<KeyedLock<WorkspaceId>>,
     /// The live projects list, told when a run's held root changes.
     pub(crate) project_list_feed: Arc<ProjectListFeed>,
     /// The daemon's data folder, whose owners' captures a move carries.
@@ -167,6 +173,8 @@ pub(crate) struct ExecutionRootServices {
     pub(crate) session_working_folders: Arc<SessionWorkingFolders>,
     /// Binds each repository-bound run to its working folder.
     pub(crate) gate: Arc<ExecutionRootSetupGate>,
+    /// Follows each worktree moved while the service runs, as the watch or a run's setup finds it.
+    pub(crate) tree_moves: Arc<MovedTreeFollower>,
 }
 
 /// Requests the one worktree cleanup job. Requests made before a pass begins share it, one made
@@ -191,16 +199,20 @@ struct WorktreeCleanup {
 }
 
 /// The workspace services' work at the start and its end at the stop: the finishing of the creates
-/// and conversions a stop cut off, the carry of the moved mounts' captures, the worktree cleanup
-/// job's requests, and the kept worktrees' background reads.
+/// and conversions a stop cut off, the carry of the moved mounts' captures, the following of moved
+/// worktrees, the worktree cleanup job's requests, and the kept worktrees' background reads.
 pub(crate) struct WorkspaceWork {
     creation: Arc<SessionCreation>,
     conversion: Arc<SessionConversion>,
     reattach: Arc<RepoMountReattachService>,
     // The carries the start held pending, until the start's background carry takes them.
     moved_captures: Option<UncarriedCaptures>,
-    // Ends the carry of the captures an opener's ask made, at the stop.
-    carry_stop: CancellationToken,
+    // Follows each worktree moved while the service runs, with the watch's moves it reads, until
+    // the start's task takes them.
+    tree_moves: Option<(Arc<MovedTreeFollower>, broadcast::Receiver<MovedTree>)>,
+    // Ends the carry of the captures an opener's ask made and the following of moved worktrees, at
+    // the stop.
+    background_stop: CancellationToken,
     cleanup: WorktreeCleanupRequests,
     removed: Arc<RemovedWorktreeStore>,
     start_tasks: Vec<(&'static str, JoinHandle<()>)>,
@@ -313,6 +325,7 @@ pub(crate) fn build_execution_root_services(
         setup,
         live_run_folders,
         checkout_lock,
+        preparation_lock,
         project_list_feed,
         data_folder,
     } = start;
@@ -331,6 +344,10 @@ pub(crate) fn build_execution_root_services(
         worktrees: Arc::clone(&repo.worktrees),
         creator,
         setup,
+        packing: Arc::clone(&repo.packing),
+        data_folder: data_folder.clone(),
+        folder_watch: Arc::clone(&repo.folder_watch),
+        preparation_lock,
     }));
     let reattach = Arc::new(RepoMountReattachService::new(
         RepoMountReattachServiceDeps {
@@ -356,6 +373,15 @@ pub(crate) fn build_execution_root_services(
         execution_roots: Arc::clone(&execution_roots),
         worktree_events: Arc::clone(&repo.worktree_events),
     }));
+    let tree_moves = Arc::new(MovedTreeFollower::new(MovedTreeFollowerDeps {
+        reads: Arc::clone(&reads),
+        writer: Arc::clone(&writer),
+        git: git.clone(),
+        execution_roots: Arc::clone(&execution_roots),
+        list_feed: Arc::clone(&project_list_feed),
+        pending_moves: Arc::clone(&session_working_folders) as _,
+        folder_watch: Arc::clone(&repo.folder_watch),
+    }));
     let gate = Arc::new(ExecutionRootSetupGate::new(ExecutionRootSetupGateDeps {
         writer,
         reads,
@@ -366,6 +392,7 @@ pub(crate) fn build_execution_root_services(
         moves: Arc::clone(&session_working_folders) as _,
         checkout_lock,
         list_feed: project_list_feed,
+        tree_moves: Arc::clone(&tree_moves),
     }));
     ExecutionRootServices {
         workspaces,
@@ -373,6 +400,7 @@ pub(crate) fn build_execution_root_services(
         reattach,
         session_working_folders,
         gate,
+        tree_moves,
     }
 }
 
@@ -399,6 +427,11 @@ pub(crate) fn build_workspace_services(start: WorkspaceServiceStart<'_>) -> Work
         scheduler,
     } = start;
     let copies = WorktreeCopiesUnderWay::default();
+    // Subscribed now, so a move the watch finds before the start waits for it.
+    let tree_moves = (
+        Arc::clone(&roots.tree_moves),
+        repo.folder_watch.on_tree_move(),
+    );
     let removed = Arc::new(RemovedWorktreeStore::new(RemovedWorktreeStoreDeps {
         git: git.clone(),
         reads: Arc::clone(&reads),
@@ -483,7 +516,8 @@ pub(crate) fn build_workspace_services(start: WorkspaceServiceStart<'_>) -> Work
             conversion,
             reattach: Arc::clone(&roots.reattach),
             moved_captures: None,
-            carry_stop: CancellationToken::new(),
+            tree_moves: Some(tree_moves),
+            background_stop: CancellationToken::new(),
             cleanup,
             removed,
             start_tasks: Vec::new(),
@@ -620,8 +654,8 @@ impl WorkspaceWork {
 
     /// Begins in the background the finish of the creates, the removal of the copies and the carry
     /// of the moved mounts' captures a stop cut off, then the carry of each one an opener's ask
-    /// makes until the stop, and the worktree cleanup, now and on each wake. Called once the
-    /// start's recovery pass has ended.
+    /// makes until the stop, the following of moved worktrees until the stop, and the worktree
+    /// cleanup, now and on each wake. Called once the start's recovery pass has ended.
     pub(crate) fn start(&mut self) {
         let creation = Arc::clone(&self.creation);
         self.start_tasks.push((
@@ -639,7 +673,7 @@ impl WorkspaceWork {
         ));
         let reattach = Arc::clone(&self.reattach);
         let moved_captures = self.moved_captures.take();
-        let carry_stop = self.carry_stop.clone();
+        let carry_stop = self.background_stop.clone();
         self.start_tasks.push((
             "moved projects' capture carry",
             tokio::spawn(async move {
@@ -658,14 +692,21 @@ impl WorkspaceWork {
                 reattach.carry_lifted_captures(&carry_stop).await;
             }),
         ));
+        if let Some((tree_moves, moves)) = self.tree_moves.take() {
+            self.start_tasks.push((
+                "moved worktrees' following",
+                tokio::spawn(tree_moves.run(moves, self.background_stop.clone())),
+            ));
+        }
         self.cleanup.start();
     }
 
-    /// Ends the carry of the captures an opener's ask makes and the cleanup's requests, then waits
-    /// within `bound` for the start's background tasks; one still running then is ended. Answers
-    /// each task that ended abnormally or ran past the bound. Run before the scheduler stops.
+    /// Ends the carry of the captures an opener's ask makes, the following of moved worktrees and
+    /// the cleanup's requests, then waits within `bound` for the start's background tasks; one
+    /// still running then is ended. Answers each task that ended abnormally or ran past the bound.
+    /// Run before the scheduler stops.
     pub(crate) async fn stop(&mut self, bound: Duration) -> Vec<DaemonStopFailure> {
-        self.carry_stop.cancel();
+        self.background_stop.cancel();
         let mut failures: Vec<DaemonStopFailure> = self
             .cleanup
             .stop()

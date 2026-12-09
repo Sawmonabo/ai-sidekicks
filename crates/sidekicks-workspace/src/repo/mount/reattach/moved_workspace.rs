@@ -66,7 +66,6 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                             actor: None,
                         },
                         SessionEventLinkage::default(),
-                        None,
                     )
                     .await
                     .map_err(WorkspaceServiceError::Append)?;
@@ -77,7 +76,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                 if workspace.execution_mode == ExecutionMode::BoundRoot =>
             {
                 self.workspaces
-                    .begin_root_preparation(workspace.id, ExecutionMode::BoundRoot, None)
+                    .begin_root_preparation(workspace.id, ExecutionMode::BoundRoot)
                     .await?;
                 self.admit_root(&workspace, &bound_root, Admission::Completing)
                     .await
@@ -117,7 +116,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                     bound_root: None,
                 };
                 self.workspaces
-                    .complete_root_preparation(workspace.id, &completed, None)
+                    .complete_root_preparation(workspace.id, &completed)
                     .await?;
             }
             Ok::<(), WorkspaceServiceError>(())

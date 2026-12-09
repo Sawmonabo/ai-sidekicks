@@ -22,7 +22,8 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeSignedInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_platforms::{
-    FileAppendWatch, FolderArrivalWatch, InputTerminal, exit_code_from_status,
+    FileAppendWatch, FolderArrivalWatch, InputTerminal, WATCHES_ARRIVALS_AND_APPENDS,
+    exit_code_from_status,
 };
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::utf8_stream::Utf8StreamDecoder;
@@ -207,6 +208,8 @@ impl RecordFollower {
                         .wrapper_started(session_id, party, self.apart_run, command)
                 });
                 let (exited, ended) = watch::channel(false);
+                // A system with no append watch cannot follow the output file, so no tail starts.
+                let stdout_path = stdout_path.filter(|_| WATCHES_ARRIVALS_AND_APPENDS);
                 let tail = paired.zip(stdout_path).map(|(paired, path)| {
                     let set = Arc::clone(&self.set);
                     tokio::spawn(tail_output(path, set, session_id, party, paired, ended))

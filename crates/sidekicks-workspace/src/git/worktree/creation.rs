@@ -7,7 +7,8 @@
 //!   exist. A refusal of the name carries the line refusing it and writes nothing.
 //! - The main checkout is never changed: in it git runs only reads, `worktree add -b` and, to undo
 //!   a tree this call made, `worktree remove` and `branch -D`; a failed tree's own record is the
-//!   one record removed from the repository's git folder.
+//!   one record removed from the repository's git folder. A rebuild of a deleted tree runs
+//!   `worktree remove` on that tree's stale record and `worktree add` on its own branch.
 //! - Carried work is stashed and its stash handed back to the caller, who drops it only once the
 //!   tree is adopted, so every failure before that keeps the stash and names the command that
 //!   recovers it.
@@ -63,10 +64,12 @@ use crate::git::worktree::rows::{
 use crate::git::worktree::service::{WorktreeService, WorktreeServiceError};
 use crate::git::worktree::setup::{MadeWorktree, WorktreeSetupError, WorktreeSetupRunner};
 use crate::git::worktree::status::NewWorktreeSuggestionSource;
+use crate::git::worktree::tree_records::read_tree_git_id;
 use crate::trust_envelope::is_contained_within;
 
 mod free_name;
 pub mod interrupted;
+pub mod rebuild;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_sources;
 mod undo;
@@ -503,9 +506,9 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         .await?)
     }
 
-    // Writes the `creating` row and `worktree.created` in one write; undoes the tree on failure. A
-    // row the active-branch index refuses is the typed collision; any other refusal, a CHECK's
-    // among them, stays the write's failure.
+    // Writes the `creating` row, with git's id for the tree, and `worktree.created` in one write;
+    // undoes the tree on failure. A row the active-branch index refuses is the typed collision;
+    // any other refusal, a CHECK's among them, stays the write's failure.
     async fn record_created_row(
         &self,
         input: &CreateWorktreeInput,
@@ -526,6 +529,20 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                     ));
                 }
             };
+        let git_worktree_id =
+            match read_tree_git_id(&self.deps.git, mount.place.as_ref(), &tree.name.folder_path)
+                .await
+            {
+                Ok(git_worktree_id) => git_worktree_id,
+                Err(failure) => {
+                    let undo_failures =
+                        undo_unrecorded_tree(&self.deps.git, mount, &tree.name, true).await;
+                    return Err(with_undo_failures(
+                        create_failed(WorktreeCreateFailureReason::GitInvocationFailed, failure),
+                        undo_failures,
+                    ));
+                }
+            };
         let now = WireInstant::now();
         let row = NewWorktreeRow {
             id: worktree_id,
@@ -535,6 +552,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             branch_name: branch_ref_name(&tree.name),
             base_ref: base_ref.clone(),
             fs_root,
+            git_worktree_id,
             now: now.clone(),
         };
         let recorded = self

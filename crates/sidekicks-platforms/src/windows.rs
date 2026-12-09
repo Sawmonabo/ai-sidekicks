@@ -45,6 +45,7 @@ pub(crate) mod process_start;
 pub(crate) mod process_user;
 pub(crate) mod processes;
 pub(crate) mod real_path;
+pub(crate) mod recycle_bin;
 pub(crate) mod run_folder;
 pub(crate) mod secret_pipe;
 pub(crate) mod session_child;

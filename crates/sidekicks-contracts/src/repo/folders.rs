@@ -443,7 +443,9 @@ pub struct RepoMountDetachResponse {
 pub enum RepoMountOutsideTrustEnvelopeReason {
     /// No admitted root of the project.
     OutsideProject,
-    /// A tree whose removal is committed while its folder still waits for deletion.
+    /// A tree whose removal is committed while its folder still waits for deletion, or one deleted
+    /// outside the app: a folder that does not exist which the daemon's tree records or git's
+    /// worktree list of the repository still name.
     WorktreeRemoved,
 }
 

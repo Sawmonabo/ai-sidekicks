@@ -29,6 +29,7 @@ use crate::git::worktree::put_back::{
     put_worktree_back_at_free_name,
 };
 use crate::git::worktree::service::RestoredWorktree;
+use crate::git::worktree::tree_records::read_tree_git_id;
 
 // A project mount that records no git common folder, so no put-back can know its repository.
 #[derive(Debug, thiserror::Error)]
@@ -180,7 +181,8 @@ impl RemovedWorktreeStore {
         })
     }
 
-    // Records the tree put back, in the write that links the kept copy to it and clears its mark.
+    // Records the tree put back, with git's id for it, in the write that links the kept copy to it
+    // and clears its mark.
     async fn record_put_back(
         &self,
         kept: &RemovedWorktreeRow,
@@ -194,6 +196,10 @@ impl RemovedWorktreeStore {
         };
         let fs_root = FilesystemPath::new(placed.target_folder.to_string_lossy().into_owned())
             .map_err(RemovedWorktreeStoreError::failed)?;
+        let git_worktree_id =
+            read_tree_git_id(&self.deps.git, mount.place.as_ref(), &placed.target_folder)
+                .await
+                .map_err(RemovedWorktreeStoreError::failed)?;
         let worktree_id = self
             .deps
             .worktrees
@@ -204,6 +210,7 @@ impl RemovedWorktreeStore {
                     branch_name: branch.clone(),
                     base_ref: kept.base_ref.clone(),
                     fs_root: fs_root.clone(),
+                    git_worktree_id,
                     restored_from: kept.removed_worktree_id,
                 },
                 |worktree_id| {

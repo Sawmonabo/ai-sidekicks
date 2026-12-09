@@ -149,6 +149,7 @@ pub(crate) fn build_stored_data_methods(start: StoredDataMethodsStart<'_>) -> St
         writer: Arc::clone(&database.writer),
         projection_rebuild,
         restart_settle,
+        run_engine: Arc::clone(&session_services.engine),
         purge: Arc::clone(&purge) as Arc<dyn SessionDeletePurge>,
         status: Arc::clone(&database.status),
         stop_intent,

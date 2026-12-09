@@ -20,9 +20,9 @@ type RepoMountHealth =
   | { status: "healthy" | "unreachable"; checkedAt: string }
   | {
       status: "identityMismatch";
-      // true: git answers for the root with a common directory other than the anchor, so the banner
-      // offers `Re-attach`; false: its `.git` entry is gone or broken, so the banner offers
-      // `Open folder…`.
+      // true: git answers for the root with a common directory other than the anchor, so a failed
+      // send's line offers `Re-attach`; false: its `.git` entry is gone or broken, so the line
+      // offers `Open folder…`.
       isRepository: boolean;
       checkedAt: string;
     };
@@ -124,7 +124,7 @@ interface RepoMountDetachResponse {
   archivedWorkspaceIds: WorkspaceId[]; // dependent workspaces archived by the cascade
 }
 
-// RepoMountReattach — the banner's `Re-attach` (Spec-007 §Repo Mount Health). In one transaction
+// RepoMountReattach — a failed send's `Re-attach` (Spec-007 §Repo Mount Health). In one transaction
 // the old row turns 'detached' and a new 'attached' row is written at the same canonical root under
 // the same project record, carrying the common directory just derived as its anchor; none of the
 // detach's cascade runs, and each workspace on the old mount moves to the new one keeping its id.
@@ -138,7 +138,7 @@ interface RepoMountReattachResponse {
   repoMountId: RepoMountId; // the new mount
 }
 
-// RepoMountMove — the banner's `Open folder…` on a mount reading unreachable or identityMismatch
+// RepoMountMove — a failed send's `Open folder…` on a mount reading unreachable or identityMismatch
 // (Spec-007 §Repo Mount Health). Where the picked folder's repository holds the first commit the
 // attach recorded (repo_mounts.metadata.rootCommit), it commits as a re-attach does with the new
 // row at the picked root: git's `worktree repair` points the daemon's worktrees at the moved

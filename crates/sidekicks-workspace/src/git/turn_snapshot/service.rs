@@ -50,7 +50,7 @@ pub mod run_refs;
 pub(crate) mod test_support;
 
 /// The random bytes in a scratch index's name, enough that two captures never meet.
-const SCRATCH_INDEX_NAME_BYTES: usize = 16;
+pub(crate) const SCRATCH_INDEX_NAME_BYTES: usize = 16;
 
 /// The cause a capture refused for an old git answers; the floor itself is logged once per place
 /// and feature.

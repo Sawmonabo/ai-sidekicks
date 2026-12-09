@@ -610,15 +610,12 @@ impl RunEngine {
         run: &RunRead,
     ) -> Result<(), RunTerminalReleaseError> {
         self.gates
-            .release_for_terminal(
-                &RunTerminalContext {
-                    run_id,
-                    session_id: run.session_id,
-                    terminal_state: run.state,
-                    run_version: run.version,
-                },
-                None,
-            )
+            .release_for_terminal(&RunTerminalContext {
+                run_id,
+                session_id: run.session_id,
+                terminal_state: run.state,
+                run_version: run.version,
+            })
             .await
     }
 }

@@ -53,6 +53,7 @@ use sidekicks_session::plan_holds::PlanHolds;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
 use sidekicks_session::run::engine::test_fixture::insert_run;
 use sidekicks_session::run::epochs::ExecutionEpochs;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -298,6 +299,7 @@ async fn fixture() -> Fixture {
         command_captures,
         packing,
         occupancy,
+        mount_health,
         ..
     } = repo;
     let (writes, workspace_writes) = mpsc::channel(8);
@@ -378,6 +380,8 @@ async fn fixture() -> Fixture {
         data_folder: home.path().join("data"),
         working_folders: Arc::clone(&folder_watch),
         git,
+        mount_health,
+        preparation_lock: Arc::new(KeyedLock::new()),
         snapshots,
         command_captures,
         packing,

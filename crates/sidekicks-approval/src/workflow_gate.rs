@@ -325,7 +325,7 @@ impl ApprovalService {
         let open_cards = self.read_open_wait_cards(session_id, wait_ids).await?;
         Ok(join_all(open_cards.iter().map(|open| async move {
             match open {
-                Some(open) => self.cancel(open, None).await.map(drop),
+                Some(open) => self.cancel(open).await.map(drop),
                 None => Ok(()),
             }
         }))
@@ -382,7 +382,7 @@ impl ApprovalService {
                 Ok(resolved_answer_of(stored, resolution, false))
             }
             ApprovalWaitOutcome::NotWaiting => {
-                if self.cancel(&stored, None).await? {
+                if self.cancel(&stored).await? {
                     return Err(approval_request_canceled(stored.approval_request_id).into());
                 }
                 self.read_back_settled(answer).await

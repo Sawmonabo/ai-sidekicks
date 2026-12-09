@@ -581,6 +581,9 @@ methods! {
                 SkillPathRefused,
                 SessionMessageResetRefused,
                 SessionMessageTooLarge,
+                SessionWorkingFolderMissing,
+                SessionWorkingFolderIdentityMismatch,
+                SessionWorktreeBranchGone,
             ],
         },
         /// Reads a queue in the daemon's order.

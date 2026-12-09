@@ -346,7 +346,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionRunBinder for ExecutionRootSetup
     ) -> BoxFuture<'_, Result<(), RunSetupGateError>> {
         Box::pin(async move {
             self.moves
-                .sweep_from_removed_tree(&session_id, None)
+                .sweep_from_removed_tree(&session_id)
                 .await
                 .map_err(RunSetupGateError::Failed)
         })

@@ -64,7 +64,15 @@ use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::{TestDatabase, insert_lead, test_session_id};
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
+use sidekicks_workspace::event_emitter::WorkspaceEventEmitter;
+use sidekicks_workspace::git::process::test_git_runner;
+use sidekicks_workspace::git::turn_snapshot::capture::GitFloorReports;
+use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
+use sidekicks_workspace::lost_folder::LostFolderCheck;
+use sidekicks_workspace::repo::mount::health::RepoMountHealthReprobe;
+use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 use super::answer_continue::HaltedRunRecord;
 use super::compaction::HoldSessionAwake;
@@ -87,6 +95,7 @@ mod sends;
 mod starts;
 mod undo;
 mod withdrawal;
+mod working_folder;
 
 /// The statements the tests' read pool prepares, every reader's together.
 const READ_STATEMENT_CAPACITY: usize = 32;
@@ -386,6 +395,24 @@ fn queue_over(
     ));
     let read_damaged_from_sequence: Arc<DamagedFromSequenceReader> =
         Arc::new(|_: &SessionId| None::<i64>);
+    let git = test_git_runner();
+    let mount_health = Arc::new(RepoMountHealthReprobe::new(
+        Arc::clone(&pool),
+        Arc::clone(&log.writer),
+        Arc::new(WorkspaceEventEmitter::new(Arc::clone(&log.service))),
+        RepoRootResolver::new(git.clone()),
+        Arc::new(CapturePacking::new(
+            git.clone(),
+            Arc::new(GitFloorReports::default()),
+        )),
+        CancellationToken::new(),
+    ));
+    let lost_folders = Arc::new(LostFolderCheck::new(
+        Arc::clone(&pool),
+        git,
+        mount_health,
+        Arc::new(sidekicks_std::keyed_lock::KeyedLock::new()),
+    ));
     RunQueue::new(RunQueueDeps {
         pool: Arc::clone(&pool),
         event_log: Arc::clone(&log.service),
@@ -410,6 +437,7 @@ fn queue_over(
         halted_runs,
         attachments: Arc::new(NothingServed),
         awake: Arc::new(AlwaysAwake),
+        lost_folders,
     })
 }
 

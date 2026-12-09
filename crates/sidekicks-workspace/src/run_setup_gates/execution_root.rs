@@ -14,6 +14,16 @@
 //!   whose parent is bound in no workspace binds nothing.
 //! - A workspace a re-attach moved waits `preparing` with its root kept; the gate admits it again
 //!   first, so a run never binds the old repository's root.
+//! - A worktree workspace whose tree folder is gone has its tree followed first where it stands at
+//!   another folder, as the working-folder watch reads it or git lists its branch, before any hold
+//!   is taken, since the follow takes every hold in the old folder; a tree only moved is never
+//!   rebuilt. One deleted outside the app, `ready` or `rootLost`, gets the tree back on its branch
+//!   at the same folder before the run starts, with one `worktreeRebuilt` notice; any other root
+//!   out of reach refuses the run, the workspace parked `rootLost`. A send whose tree is in place
+//!   reads its folder once more for it.
+//! - A worktree workspace a stop left `preparing` with no root, with the daemon's standing tree at
+//!   the checkout it recorded, is settled `rootLost` at that tree's folder first, under its hold,
+//!   so the send binds or rebuilds that tree rather than making a new one.
 //! - Only the binding holds the workspace's preparation hold, and everything it calls takes that
 //!   hold, never the lock. The context write also holds the checkout's lock, taken second, so a
 //!   carry out of that checkout never stashes between its last check and its stash while a run is
@@ -37,12 +47,10 @@ use std::sync::{Arc, LazyLock};
 
 use futures::future::BoxFuture;
 use notify::{RecommendedWatcher, Watcher};
-use rusqlite::{Connection, OptionalExtension, named_params};
-use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, WorkspaceId, WorkspaceState};
+use rusqlite::{OptionalExtension, named_params};
+use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceId, WorkspaceState};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
@@ -53,58 +61,40 @@ use sidekicks_std::file::real_location::resolve_real_path;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 #[cfg(test)]
 use sidekicks_std::pause_point::PausePoint;
-use sidekicks_store::database::connection::read_pool::{
-    DatabaseReadError, DatabaseReadPool, ReadLength,
-};
-use sidekicks_store::database::stored_column::{
-    closed_word, optional_text_column, place_column, text_column,
-};
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
+use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::database::writer::DatabaseWriter;
-use sidekicks_store::events::session::append_lock::SessionAppendHold;
 
 use self::context::{RunContextBinding, context_statement, release_run_context_statement};
+use self::run_workspace::{
+    RunBindingReadError, RunWorkspace, read_run_workspace, read_tree_branch,
+};
 use super::{RunSetupContext, RunSetupGate, RunSetupGateError, RunTerminalContext};
 use crate::errors::{
     WorkspaceRefusal, WorkspaceServiceInvariantError, WorkspaceServiceInvariantKind,
 };
 use crate::execution_root::{ExecutionRootError, ExecutionRootService, WorkspacePreparationHold};
+use crate::folder::absence::is_folder_gone;
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::process::{GitRunner, read_git_common_folder};
 use crate::git::worktree::errors::WorktreeRefusal;
+use crate::git::worktree::moved_tree::{GoneTree, MovedTreeFollower};
 use crate::git::worktree::naming::{derive_run_tail, suggest_tail_for};
 use crate::git::worktree::rows::standing_worktree_state_predicate;
 use crate::project::list_feed::ProjectListFeed;
 use crate::repo::mount::reattach::RepoMountReattachService;
-use crate::row_guards::{CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH};
-use crate::service::{WorkspaceService, root_mismatch};
+use crate::service::list::RootCheck;
+use crate::service::{WorkspaceService, WorkspaceServiceError, root_mismatch};
 use crate::trust_envelope::components_equal;
 
 pub mod context;
+mod cut_preparation;
+pub(crate) mod run_workspace;
 
 /// The statements the gate's reads keep prepared on each read connection: the run's workspace,
-/// the session's newest workspace of any state, the session's title, the root's ids and a
-/// helper's parent's context.
-pub const EXECUTION_ROOT_SETUP_GATE_STATEMENT_CAPACITY: usize = 5;
-
-// The session's live workspace the run names, else its newest, when a detach left an older one
-// archived, among the session's own or, for a run-owned workspace, its run's; with its mount's
-// anchor, place and whether the mount is a chat's own.
-static SELECT_RUN_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT workspace.id, workspace.repo_mount_id, workspace.execution_mode, workspace.state,
-        workspace.fs_root, json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}'),
-        json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}'), mount.place,
-        mount.managed_session_id IS NOT NULL
-   FROM workspaces AS workspace
-   JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
-  WHERE workspace.session_id = @session_id AND workspace.state <> '{archived}'
-    AND workspace.workflow_run_id IS @workflow_run_id
-    AND (@workspace_id IS NULL OR workspace.id = @workspace_id)
-  ORDER BY workspace.created_at DESC, workspace.id DESC
-  LIMIT 1",
-        archived = <&'static str>::from(WorkspaceState::Archived),
-    )
-});
+/// the session's newest workspace of any state, the session's title, the root's ids, a helper's
+/// parent's context and the standing tree at a worktree workspace's root with its branch.
+pub const EXECUTION_ROOT_SETUP_GATE_STATEMENT_CAPACITY: usize = 6;
 
 // The session's newest workspace of its own, archived ones included, which a start finding none
 // live names.
@@ -153,22 +143,18 @@ pub trait SessionFolderMoves: Send + Sync {
     ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>>;
 
     /// Applies the move `session_id` held during a run that has ended, taking the workspace's hold
-    /// itself; does nothing when none is held. `hold` is the caller's hold on the session's append
-    /// lock, which the move's events are appended under.
+    /// itself; does nothing when none is held. The caller holds no session's appends.
     fn apply_pending<'a>(
         &'a self,
         session_id: &'a SessionId,
-        hold: Option<&'a SessionAppendHold>,
     ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>>;
 
     /// Moves `session_id` out of a tree removed under it, back to its repository's checkout,
     /// taking each swept workspace's hold itself; does nothing while it works in no removed tree.
-    /// `hold` is the caller's hold on the session's append lock, which that session's events are
-    /// appended under.
+    /// The caller holds no session's appends.
     fn sweep_from_removed_tree<'a>(
         &'a self,
         session_id: &'a SessionId,
-        hold: Option<&'a SessionAppendHold>,
     ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>>;
 }
 
@@ -194,6 +180,8 @@ pub struct ExecutionRootSetupGateDeps<W = RecommendedWatcher> {
     pub checkout_lock: Arc<KeyedLock<PathBuf>>,
     /// The projects list, told when a run's held root changes.
     pub list_feed: Arc<ProjectListFeed>,
+    /// Follows a tree whose folder a run's setup finds gone to where it stands now.
+    pub tree_moves: Arc<MovedTreeFollower<W>>,
 }
 
 /// Binds each repository-bound run to its working folder; registered on the run engine's setup
@@ -208,25 +196,10 @@ pub struct ExecutionRootSetupGate<W = RecommendedWatcher> {
     moves: Arc<dyn SessionFolderMoves>,
     checkout_lock: Arc<KeyedLock<PathBuf>>,
     list_feed: Arc<ProjectListFeed>,
+    tree_moves: Arc<MovedTreeFollower<W>>,
     /// Where a test holds a binding between its root's read and its context write.
     #[cfg(test)]
     write_pause: PausePoint,
-}
-
-/// The run's workspace as the binding reads it.
-#[derive(Clone, Debug)]
-struct RunWorkspace {
-    id: WorkspaceId,
-    repo_mount_id: RepoMountId,
-    execution_mode: ExecutionMode,
-    state: WorkspaceState,
-    fs_root: Option<PathBuf>,
-    checkout_root: Option<PathBuf>,
-    // The repository the mount was attached as; `None` on a mount that records none.
-    mount_common_folder: Option<PathBuf>,
-    place: Option<Place>,
-    // A chat's own folder, whose runs write no context.
-    is_managed: bool,
 }
 
 /// Why the run's workspace could not be found where the binding looked.
@@ -270,17 +243,6 @@ struct RootFacts {
     branch_context_id: BranchContextId,
 }
 
-/// Why a read of the binding failed.
-#[derive(Debug, thiserror::Error)]
-enum RunBindingReadError {
-    /// The database could not be read.
-    #[error("the run's workspace rows could not be read")]
-    Read(#[from] DatabaseReadError),
-    /// A stored row could not be read into its typed facts.
-    #[error("a run's workspace row could not be read")]
-    Row(#[from] rusqlite::Error),
-}
-
 impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
     /// The gate over `deps`.
     pub fn new(deps: ExecutionRootSetupGateDeps<W>) -> Self {
@@ -294,12 +256,14 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
             moves: deps.moves,
             checkout_lock: deps.checkout_lock,
             list_feed: deps.list_feed,
+            tree_moves: deps.tree_moves,
             #[cfg(test)]
             write_pause: PausePoint::default(),
         }
     }
 
-    // Binds `run` in `before`'s workspace: the sweep, then under the hold the pending move and the
+    // Binds `run` in `before`'s workspace: the sweep, the settling of a preparation a stop cut
+    // short and the follow of a tree that moved, then under the hold the pending move and the
     // binding of the held workspace, answered with the hold still held. Every failure is the cause
     // the gate wraps.
     async fn bind_run(
@@ -310,9 +274,19 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         // Before the hold: a sweep takes each swept workspace's own hold, one at a time. A run's
         // setup holds no session.
         self.moves
-            .sweep_from_removed_tree(&run.session_id, None)
+            .sweep_from_removed_tree(&run.session_id)
             .await
             .map_err(RunSetupGateError::Failed)?;
+        // Before the follow, which reads the root the settling puts back.
+        let settled;
+        let before = if self.settle_cut_preparation(run, before).await? {
+            settled = self.require_workspace(run).await?;
+            &settled
+        } else {
+            before
+        };
+        // Before the hold too: the follow takes the hold of every workspace in the old folder.
+        self.follow_moved_tree(before).await?;
         let hold = self.execution_roots.hold_preparation(before.id).await;
         self.moves
             .apply_pending_held(&run.session_id, &hold)
@@ -348,17 +322,90 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                 .prepare_for_run_held(hold, run.agent_run_id, tail)
                 .await
                 .map_err(cause_of_root)?;
-        } else {
-            self.workspaces
-                .assert_writable(workspace.id)
+        } else if let RootCheck::Unreached(unreached) = self
+            .workspaces
+            .check_writable(workspace.id)
+            .await
+            .map_err(|error| cause_of_root(error.into()))?
+        {
+            let tree = self
+                .reads
+                .read(ReadLength::Short, move |connection| {
+                    read_tree_branch(connection, &workspace)
+                })
                 .await
-                .map_err(|error| cause_of_root(error.into()))?;
+                .map_err(failed)?;
+            self.execution_roots
+                .rebuild_or_refuse_held(hold, unreached, tree)
+                .await
+                .map_err(cause_of_root)?;
         }
         let workspace = self.require_workspace(run).await?;
         if workspace.is_managed {
             return Ok(None);
         }
         Ok(Some(self.resolve_run_context(run, &workspace).await?))
+    }
+
+    // Follows `workspace`'s tree to where it stands now when its root is gone and its mount reads
+    // healthy, waiting for the follow to end; a tree found nowhere is left for the binding to
+    // rebuild or refuse. A root that stands costs one read.
+    async fn follow_moved_tree(&self, workspace: &RunWorkspace) -> Result<(), RunSetupGateError> {
+        let (ExecutionMode::ProvisionedWorktree, Some(old_root)) =
+            (workspace.execution_mode, &workspace.fs_root)
+        else {
+            return Ok(());
+        };
+        match is_folder_gone(old_root).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            // Not known gone, so not looked for elsewhere; the binding reads the root again.
+            Err(error) => {
+                tracing::warn!(
+                    workspace_id = %workspace.id,
+                    error = &error as &(dyn Error + 'static),
+                    "a worktree workspace's folder could not be read, so its tree is not looked \
+                     for elsewhere"
+                );
+                return Ok(());
+            }
+        }
+        // A mount out of reach or holding another repository lists no tree to follow; the binding
+        // refuses it under the hold.
+        let healthy_mount = async {
+            self.workspaces.assert_mount_healthy(workspace.id).await?;
+            self.workspaces
+                .require_attached_mount(workspace.repo_mount_id)
+                .await
+        };
+        let mount = match healthy_mount.await {
+            Ok(mount) => mount,
+            Err(WorkspaceServiceError::Refused(_)) => return Ok(()),
+            Err(fault) => return Err(cause_of_root(fault.into())),
+        };
+        let read_workspace = workspace.clone();
+        let Some(tree) = self
+            .reads
+            .read(ReadLength::Short, move |connection| {
+                read_tree_branch(connection, &read_workspace)
+            })
+            .await
+            .map_err(failed)?
+        else {
+            return Ok(());
+        };
+        self.tree_moves
+            .follow_gone_tree(&GoneTree {
+                worktree_id: tree.worktree_id,
+                branch: tree.branch.as_str().to_owned(),
+                git_worktree_id: tree.git_worktree_id,
+                repo_mount_id: workspace.repo_mount_id,
+                old_root: old_root.clone(),
+                repository: mount.canonical_root,
+                place: workspace.place.clone(),
+            })
+            .await;
+        Ok(())
     }
 
     // The tail the session's title, or before it has one its first message (what a message of
@@ -702,7 +749,6 @@ impl<W: Watcher + Send + Sync + 'static> RunSetupGate for ExecutionRootSetupGate
     fn on_run_terminal<'a>(
         &'a self,
         context: &'a RunTerminalContext,
-        hold: Option<&'a SessionAppendHold>,
     ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
         Box::pin(async move {
             self.writer
@@ -712,13 +758,12 @@ impl<W: Watcher + Send + Sync + 'static> RunSetupGate for ExecutionRootSetupGate
                 )])
                 .await
                 .map_err(failed)?;
-            // The run may end under the engine's hold of its session, which the moves append under.
             self.moves
-                .sweep_from_removed_tree(&context.session_id, hold)
+                .sweep_from_removed_tree(&context.session_id)
                 .await
                 .map_err(RunSetupGateError::Failed)?;
             self.moves
-                .apply_pending(&context.session_id, hold)
+                .apply_pending(&context.session_id)
                 .await
                 .map_err(RunSetupGateError::Failed)?;
             self.list_feed.refresh_sessions(&[context.session_id]);
@@ -758,39 +803,6 @@ fn named_workspace(context: &RunSetupContext) -> Option<WorkspaceId> {
     context
         .workspace_id
         .or(context.parent_run.and_then(|parent| parent.workspace_id))
-}
-
-fn read_run_workspace(
-    connection: &Connection,
-    session_id: SessionId,
-    named: Option<WorkspaceId>,
-    workflow_run_id: Option<WorkflowRunId>,
-) -> Result<Option<RunWorkspace>, RunBindingReadError> {
-    let named = named.map(|workspace_id| workspace_id.text());
-    let workflow_run_id = workflow_run_id.map(|workflow_run_id| workflow_run_id.text());
-    Ok(connection
-        .prepare_cached(&SELECT_RUN_WORKSPACE_SQL)?
-        .query_row(
-            named_params! {
-                "@session_id": session_id.text().as_str(),
-                "@workspace_id": named.as_ref().map(UuidText::as_str),
-                "@workflow_run_id": workflow_run_id.as_ref().map(UuidText::as_str),
-            },
-            |row| {
-                Ok(RunWorkspace {
-                    id: text_column(row, 0, |text| WorkspaceId::new(&text))?,
-                    repo_mount_id: text_column(row, 1, |text| RepoMountId::new(&text))?,
-                    execution_mode: text_column(row, 2, closed_word)?,
-                    state: text_column(row, 3, closed_word)?,
-                    fs_root: row.get::<_, Option<String>>(4)?.map(PathBuf::from),
-                    checkout_root: row.get::<_, Option<String>>(5)?.map(PathBuf::from),
-                    mount_common_folder: row.get::<_, Option<String>>(6)?.map(PathBuf::from),
-                    place: place_column(row, 7)?,
-                    is_managed: row.get(8)?,
-                })
-            },
-        )
-        .optional()?)
 }
 
 // A preparation's failure as the gate's cause: a refusal keeps its code wherever it is wrapped.

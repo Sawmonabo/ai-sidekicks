@@ -16,6 +16,7 @@ use sidekicks_artifact::payload_store::PayloadStore;
 use sidekicks_artifact::plans::service::PlansService;
 use sidekicks_artifact::publish::ArtifactPublishService;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_platforms::{Spawner, WallClock};
@@ -71,6 +72,7 @@ use sidekicks_session::service::SessionService;
 use sidekicks_session::tags::SessionTagService;
 use sidekicks_session::usage_record::UsageRecord;
 use sidekicks_shell::console::CONSOLE_MODE;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -88,8 +90,10 @@ use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
 use sidekicks_workspace::git::turn_snapshot::service::TurnSnapshotService;
 use sidekicks_workspace::git::worktree::occupancy::MountOccupancyReader;
 use sidekicks_workspace::git::worktree::watch::WorkingFolderWatcher;
+use sidekicks_workspace::lost_folder::LostFolderCheck;
 use sidekicks_workspace::managed::service::ManagedWorkspaceService;
 use sidekicks_workspace::managed::write_watcher::{ManagedWorkspaceReport, ManagedWritesWatermark};
+use sidekicks_workspace::repo::mount::health::RepoMountHealthReprobe;
 use sidekicks_workspace::run_setup_gates::RunSetupGate;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -148,8 +152,13 @@ pub(crate) struct SessionServiceStart {
     pub(crate) data_folder: PathBuf,
     /// The working folders an answer marks stale.
     pub(crate) working_folders: Arc<WorkingFolderWatcher>,
-    /// The daemon's git, which lists a working folder for the `@` file search.
+    /// The daemon's git, which lists a working folder for the `@` file search and reads whether a
+    /// lost worktree's branch stands.
     pub(crate) git: GitRunner,
+    /// The mounts' health re-probe, whose verdicts a send reads of its session's project folder.
+    pub(crate) mount_health: Arc<RepoMountHealthReprobe>,
+    /// Each workspace's preparation hold, which a send tries for a preparation a stop cut short.
+    pub(crate) preparation_lock: Arc<KeyedLock<WorkspaceId>>,
     /// The turn snapshots, which each turn end's capture records through.
     pub(crate) snapshots: Arc<TurnSnapshotService>,
     /// The two captures around each command, which the command windows take.
@@ -349,6 +358,8 @@ pub(crate) fn build_session_services(
         data_folder,
         working_folders,
         git,
+        mount_health,
+        preparation_lock,
         snapshots,
         command_captures,
         packing,
@@ -565,6 +576,12 @@ pub(crate) fn build_session_services(
         halted_runs,
         attachments,
         awake: Arc::clone(&idle_sleep) as Arc<dyn HoldSessionAwake>,
+        lost_folders: Arc::new(LostFolderCheck::new(
+            Arc::clone(&reads),
+            git.clone(),
+            mount_health,
+            preparation_lock,
+        )),
     });
     engine
         .set_interrupt_queue(Arc::downgrade(&queue) as Weak<_>)

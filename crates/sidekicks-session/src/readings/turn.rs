@@ -14,7 +14,6 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::stream::latest_value::LatestValueOutlet;
 use sidekicks_provider::port::turn_reading_publisher::TurnReadingPublisher;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-use sidekicks_store::events::session::append_lock::SessionAppendHold;
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
 use sidekicks_workspace::run_setup_gates::{
     RunSetupContext, RunSetupGate, RunSetupGateError, RunTerminalContext,
@@ -153,7 +152,6 @@ impl RunSetupGate for TurnReadings {
     fn on_run_terminal<'a>(
         &'a self,
         context: &'a RunTerminalContext,
-        _hold: Option<&'a SessionAppendHold>,
     ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
         let run = (context.session_id, context.run_id);
         self.usage.release(&run);

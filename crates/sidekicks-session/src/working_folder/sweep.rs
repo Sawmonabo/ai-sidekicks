@@ -27,7 +27,6 @@ use sidekicks_contracts::worktree::lifecycle::{WorktreeId, WorktreeState};
 use sidekicks_std::settle_all::settle_all;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::text_column;
-use sidekicks_store::events::session::append_lock::SessionAppendHold;
 use sidekicks_store::events::session::appender::{SessionEventEmitError, SessionEventLinkage};
 use sidekicks_workspace::execution_root::WorkspacePreparationHold;
 use sidekicks_workspace::git::worktree::occupancy::{
@@ -39,10 +38,8 @@ use sidekicks_workspace::git::worktree::rows::{
     live_worktree_state_predicate, read_unreleased_runs,
 };
 
-use super::pending::{CLEAR_INDEX, PendingClear};
-use super::{
-    SessionSweepFailure, SessionWorkingFolderError, SessionWorkingFolders, canonical, held_for,
-};
+use super::pending::{CLEAR_INDEX, PendingClear, PendingClearCause};
+use super::{SessionSweepFailure, SessionWorkingFolderError, SessionWorkingFolders, canonical};
 
 // Every pending move, with the mount of the session's own workspace it moves, whose row goes only
 // with its session or its managed mount's last holder.
@@ -80,13 +77,12 @@ static SELECT_REMOVED_TREE_OF_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
 impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
     /// Moves every session standing in the removed tree to its mount's own checkout and clears
     /// every pending move to it, as the module doc says. Each session is tried, each under its own
-    /// workspace's hold, and the failures answered together. Events of the session `append_hold`
-    /// holds go under it. Under `held`, the caller's hold of one workspace, only that workspace
-    /// moves, since taking another's while holding one could wait on a holder waiting on this one.
+    /// workspace's hold, and the failures answered together. Under `held`, the caller's hold of
+    /// one workspace, only that workspace moves, since taking another's while holding one could
+    /// wait on a holder waiting on this one.
     pub(super) async fn sweep(
         &self,
         sweep: &WorktreeSweep,
-        append_hold: Option<&SessionAppendHold>,
         held: Option<&WorkspacePreparationHold<'_>>,
     ) -> Result<(), SessionWorkingFolderError> {
         let folder = canonical(Path::new(sweep.folder.as_str())).await?;
@@ -133,7 +129,6 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
                         held,
                     }),
                     is_pending_cleared,
-                    held_for(append_hold, session_id),
                 )
                 .await;
             outcomes.push(swept.map_err(|failure| sweep_failure(session_id, failure)));
@@ -149,7 +144,6 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
                     },
                     None,
                     true,
-                    held_for(append_hold, session_id),
                 )
                 .await;
             outcomes.push(swept.map_err(|failure| sweep_failure(session_id, failure)));
@@ -159,15 +153,14 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
     }
 
     /// Sweeps `session_id` out of the removed tree its own live workspace stands in, if any, as the
-    /// sweep of that tree does under `append_hold` and `held`.
+    /// sweep of that tree does under `held`.
     pub(super) async fn sweep_session_from_removed_tree(
         &self,
         session_id: SessionId,
-        append_hold: Option<&SessionAppendHold>,
         held: Option<&WorkspacePreparationHold<'_>>,
     ) -> Result<(), SessionWorkingFolderError> {
         if let Some(sweep) = self.read_removed_tree_of(session_id).await? {
-            self.sweep(&sweep, append_hold, held).await?;
+            self.sweep(&sweep, held).await?;
         }
         Ok(())
     }
@@ -208,20 +201,17 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         swept_on: SweptOn,
         moved: Option<SweptMove<'_, '_>>,
         is_pending_cleared: bool,
-        append_hold: Option<&SessionAppendHold>,
     ) -> Result<(), SessionWorkingFolderError> {
         let is_moved = match moved {
             Some(moved) => {
                 if let Some(held) = moved.held {
-                    self.move_if_standing(held, moved.checkout, folder, append_hold)
-                        .await?
+                    self.move_if_standing(held, moved.checkout, folder).await?
                 } else {
                     let hold = self
                         .execution_roots
                         .hold_preparation(moved.workspace_id)
                         .await;
-                    self.move_if_standing(&hold, moved.checkout, folder, append_hold)
-                        .await?
+                    self.move_if_standing(&hold, moved.checkout, folder).await?
                 }
             }
             None => false,
@@ -230,20 +220,23 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         if is_pending_cleared {
             // The clear names the stored spelling, which the sweep matched by its resolved form.
             if let Some(Some(pending)) = self.read_pending(swept_on.session_id).await?
-                && canonical(Path::new(&pending.path)).await?.as_path() == folder
+                && canonical(Path::new(pending.path.as_str())).await?.as_path() == folder
             {
-                clear = Some(PendingClear::of(swept_on.session_id, &pending)?);
+                clear = Some(PendingClear::of(
+                    swept_on.session_id,
+                    &pending,
+                    PendingClearCause::Unnamed,
+                )?);
             }
         }
         if !is_moved && clear.is_none() {
             return Ok(());
         }
         let is_clearing = clear.is_some();
-        match self.record_sweep(sweep, swept_on, clear, append_hold).await {
+        match self.record_sweep(sweep, swept_on, clear).await {
             Err(error) if is_clearing && error.refused_statement_index() == Some(CLEAR_INDEX) => {
                 if is_moved {
-                    self.record_sweep(sweep, swept_on, None, append_hold)
-                        .await?;
+                    self.record_sweep(sweep, swept_on, None).await?;
                 }
                 Ok(())
             }
@@ -258,7 +251,6 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         sweep: &WorktreeSweep,
         swept_on: SweptOn,
         clear: Option<PendingClear>,
-        append_hold: Option<&SessionAppendHold>,
     ) -> Result<(), SessionEventEmitError> {
         let payload = SessionSweptToCheckoutPayload {
             session_id: swept_on.session_id,
@@ -275,7 +267,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             None => SessionEventLinkage::default(),
         };
         self.worktree_events
-            .emit_session_swept_to_checkout(payload, linkage, append_hold)
+            .emit_session_swept_to_checkout(payload, linkage)
             .await?;
         Ok(())
     }
@@ -312,7 +304,9 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         Ok(bound)
     }
 
-    async fn read_every_pending(
+    /// Every session's pending move: the session, its folder as stored, and the mount of the
+    /// workspace it moves.
+    pub(super) async fn read_every_pending(
         &self,
     ) -> Result<Vec<(SessionId, PathBuf, RepoMountId)>, SessionWorkingFolderError> {
         self.reads
@@ -351,7 +345,6 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         hold: &WorkspacePreparationHold<'_>,
         checkout: &Path,
         folder: &Path,
-        append_hold: Option<&SessionAppendHold>,
     ) -> Result<bool, SessionWorkingFolderError> {
         let workspace_id = hold.workspace_id();
         let standing = self
@@ -370,7 +363,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             return Ok(false);
         }
         self.execution_roots
-            .move_to_folder_held(hold, checkout, append_hold)
+            .move_to_folder_held(hold, checkout)
             .await?;
         Ok(true)
     }
@@ -398,7 +391,7 @@ impl<W: Watcher + Send + Sync + 'static> WorktreeSessionSweep for SessionWorking
         sweep: &'a WorktreeSweep,
     ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
         async move {
-            self.sweep(sweep, None, None).await?;
+            self.sweep(sweep, None).await?;
             Ok(())
         }
         .boxed()

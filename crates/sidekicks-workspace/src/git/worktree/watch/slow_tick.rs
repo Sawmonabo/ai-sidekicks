@@ -10,7 +10,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_std::missing_entry::is_gone;
 
 use crate::git::process::{GitError, GitRunner};
-use crate::git::worktree::reads::read_uncommitted_paths;
+use crate::git::worktree::uncommitted::{IgnoredFiles, read_uncommitted_paths};
 
 /// One listed path and what its entry holds: its length and modified time, `None` for a path
 /// status lists that names nothing (a deleted file).
@@ -37,7 +37,7 @@ pub(super) async fn read_status_digest(
     place: Option<&Place>,
     folder: &Path,
 ) -> Result<Vec<StatusEntry>, StatusDigestError> {
-    let mut paths = read_uncommitted_paths(git, place, folder)
+    let mut paths = read_uncommitted_paths(git, place, folder, IgnoredFiles::LeftOut)
         .await
         .map_err(StatusDigestError::Status)?;
     paths.sort();

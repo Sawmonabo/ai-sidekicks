@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// A session's notices and flow rows: the rows its controls write, the notices about its provider and about the WSL 2 distribution it runs in, the flag from a provider's own reviewer, and the live frame of a provider's safety hold on a turn.
+// A session's notices and flow rows: the rows its controls write, the notices about its provider and about the WSL 2 distribution it runs in, the rebuild of its worktree folder, the flag from a provider's own reviewer, and the live frame of a provider's safety hold on a turn.
 
 import type { AgentId } from "../../agent/definition.js";
 import type { DistroName, Place } from "../../place.js";
@@ -330,6 +330,17 @@ export type SessionNoticePostedPayload =
            * The error the last start gave; absent where it printed nothing before its deadline.
            */
           error?: string;
+        }
+      | {
+          kind: "worktreeRebuilt";
+          /**
+           * The session.
+           */
+          sessionId: SessionId;
+          /**
+           * The branch the tree was rebuilt from.
+           */
+          branch: string;
         }
     );
 /**

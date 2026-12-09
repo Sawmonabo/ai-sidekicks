@@ -1,6 +1,10 @@
 //! A run's end and what it lets go: the terminal write kept in flight for whoever waits on it, the
 //! engine's own hold of the run forgotten, the run queue's holds of the interrupts it settled let
 //! go and the terminal hooks run.
+//!
+//! A terminal hook may take a workspace's preparation hold, in the order `hold_preparation` sets
+//! for it, so a run ended under its caller's hold of its session has its hooks owed to that
+//! caller, which runs them once it lets the hold go.
 
 use std::sync::{Arc, Mutex};
 
@@ -33,8 +37,9 @@ impl RunEngine {
     /// in flight for a continue to wait on and carries the settle of every intervention left with
     /// no outcome on the run; once it has committed, the run queue's holds of the interrupts it
     /// settled go and the terminal hooks run, every failure returned after all have run, with the
-    /// end kept. A move to `running` and an end, once written, wake whoever waits for the run to
-    /// read `running` again.
+    /// end kept. Under `hold` the hooks are owed instead, until the caller hands the hold to
+    /// [`RunEngine::release_session_hold`]. A move to `running` and an end, once written, wake
+    /// whoever waits for the run to read `running` again.
     pub(super) async fn change(
         &self,
         change: RunStateChange,
@@ -59,24 +64,60 @@ impl RunEngine {
         self.forget_ended_run(&run_id);
         self.wake_running_waiters(&run_id);
         let released = self.release_interrupt_holds(run_id, released_choices).await;
-        let hooks = self
-            .gates
-            .release_for_terminal(
-                &RunTerminalContext {
-                    run_id,
-                    session_id: run.session_id,
-                    terminal_state: run.state,
-                    run_version: run.version,
-                },
-                hold,
-            )
-            .await
-            .map_err(RunEngineError::from);
+        let context = RunTerminalContext {
+            run_id,
+            session_id: run.session_id,
+            terminal_state: run.state,
+            run_version: run.version,
+        };
+        let hooks = match hold {
+            Some(hold) => {
+                lock(&self.live)
+                    .held_ends
+                    .entry(*hold.key())
+                    .or_default()
+                    .push(context);
+                Ok(())
+            }
+            None => self
+                .gates
+                .release_for_terminal(&context)
+                .await
+                .map_err(RunEngineError::from),
+        };
         settled(
             vec![released, hooks],
             "ending a run and letting go what it held",
         )?;
         Ok(run)
+    }
+
+    /// Lets go `hold`, the caller's hold of a session's appends, then runs the terminal hooks of
+    /// every run that ended under it, in the order they ended, with no hold. A hook that fails
+    /// does not stop the rest; fails with every failure once all have run.
+    pub async fn release_session_hold(
+        &self,
+        hold: SessionAppendHold,
+    ) -> Result<(), RunEngineError> {
+        // Taken while the hold is still held, so no later holder's ends are taken with these.
+        let owed = lock(&self.live)
+            .held_ends
+            .remove(hold.key())
+            .unwrap_or_default();
+        drop(hold);
+        let mut outcomes = Vec::with_capacity(owed.len());
+        for context in &owed {
+            outcomes.push(
+                self.gates
+                    .release_for_terminal(context)
+                    .await
+                    .map_err(RunEngineError::from),
+            );
+        }
+        settled(
+            outcomes,
+            "letting go what runs ended under a session's hold held",
+        )
     }
 
     /// Waits until every terminal write of `run_id` in flight now has landed or been refused.

@@ -2,7 +2,8 @@
 //! with the `session.pendingWorkingFolder.changed` that carries the move waiting after it, so every
 //! window of the session follows the row. A write that changes nothing appends nothing, and nor
 //! does one that changes only the workspace a move waiting at the same folder was asked for, which
-//! no event carries.
+//! no event carries. A clear because the move's tree was removed or deleted since names the move in
+//! its one event.
 
 use std::borrow::Cow;
 
@@ -11,7 +12,9 @@ use rusqlite::{OptionalExtension, named_params};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::repo::mount::WorkspaceId;
-use sidekicks_contracts::session::directory::SessionPendingWorkingFolderChangedPayload;
+use sidekicks_contracts::session::directory::{
+    SessionPendingWorkingFolderChangedPayload, SessionRemovedTreeMove,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionPendingWorkingFolder;
 use sidekicks_contracts::wire::id::UuidText;
@@ -20,7 +23,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
-use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::database::stored_column::{optional_text_column, text_column};
 use sidekicks_store::events::session::append_lock::{SESSION_APPEND_LOCK, SessionAppendHold};
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
@@ -54,6 +57,15 @@ const CLEAR_PENDING_AT_SQL: &str = "UPDATE sessions
   WHERE id = @session_id AND pending_working_folder = @path
     AND pending_working_folder_workspace_id = @workspace_id";
 
+// Rewrites the pending move to `@old_path`, as stored, to `@path`, only while it still names
+// `@old_path`, so a newer request survives.
+const REBASE_PENDING_SQL: &str = "UPDATE sessions SET pending_working_folder = @path
+  WHERE id = @session_id AND pending_working_folder = @old_path";
+
+// Where a rebase's write puts the rewrite, refused when another caller cleared or replaced the move
+// first.
+const REBASE_INDEX: usize = 0;
+
 // Where a store's write puts the session's check, refused for a session with no row.
 const STORE_SESSION_CHECK_INDEX: usize = 0;
 
@@ -67,36 +79,51 @@ pub(super) const CLEAR_INDEX: usize = 0;
 /// A move held on the session's row: the folder, as stored, and the workspace it was asked for.
 pub(super) struct PendingMove {
     /// The folder, as stored.
-    pub(super) path: String,
+    pub(super) path: FilesystemPath,
     /// The workspace it was asked for.
     pub(super) workspace_id: WorkspaceId,
+}
+
+/// Why a move as read is cleared, which the clear's event says.
+#[derive(Clone, Copy)]
+pub(super) enum PendingClearCause {
+    /// No cause the event names: the move was taken, or the sweep's own event names its tree.
+    Unnamed,
+    /// The tree the move went to was removed or deleted outside the app since it was asked for.
+    TreeRemoved,
 }
 
 /// The clear of a move as read and the event saying none waits, which go in one write.
 pub(super) struct PendingClear {
     /// The clear, which holds only while the row still names the move.
     pub(super) statement: WriteStatement,
-    /// The event saying no move waits.
+    /// The event saying no move waits, and naming the move where `cause` is its removed tree.
     pub(super) event: SessionEventDraft,
 }
 
 impl PendingClear {
-    /// The clear of `pending`, the session's move as read. Fails when the event cannot be drafted.
+    /// The clear of `pending`, the session's move as read, for `cause`. Fails when the event cannot
+    /// be drafted.
     pub(super) fn of(
         session_id: SessionId,
         pending: &PendingMove,
+        cause: PendingClearCause,
     ) -> Result<Self, SessionEventEmitError> {
+        let removed_tree_move = match cause {
+            PendingClearCause::Unnamed => None,
+            PendingClearCause::TreeRemoved => Some(pending.path.clone()),
+        };
         Ok(Self {
             statement: WriteStatement {
                 sql: Cow::Borrowed(CLEAR_PENDING_AT_SQL),
                 bindings: StatementBindings::Named(vec![
                     text_binding("@session_id", session_id.text().as_str()),
-                    text_binding("@path", &pending.path),
+                    text_binding("@path", pending.path.as_str()),
                     text_binding("@workspace_id", pending.workspace_id.text().as_str()),
                 ]),
                 expected_row_count: Some(1),
             },
-            event: draft_pending_changed(session_id, None)?,
+            event: draft_pending_changed(session_id, None, removed_tree_move)?,
         })
     }
 }
@@ -114,7 +141,8 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
                     .query_row(
                         named_params! { "@session_id": session_id.text().as_str() },
                         |row| {
-                            let Some(path) = row.get::<_, Option<String>>(0)? else {
+                            let Some(path) = optional_text_column(row, 0, FilesystemPath::new)?
+                            else {
                                 return Ok(None);
                             };
                             Ok(Some(PendingMove {
@@ -151,7 +179,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             ]),
             expected_row_count,
         };
-        let event = draft_pending_changed(session_id, pending.map(|(path, _)| path.clone()))?;
+        let event = draft_pending_changed(session_id, pending.map(|(path, _)| path.clone()), None)?;
         let prelude = vec![
             session_exists_statement(&session_id),
             statement(STORE_PENDING_SQL, Some(1)),
@@ -177,22 +205,47 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         }
     }
 
-    /// Clears `pending`, the session's pending move as read, with the event saying so, under
-    /// `append_hold` where the caller holds the session; `false` when another caller cleared or
-    /// replaced it first, so nothing was written.
+    /// Clears `pending`, the session's pending move as read, for `cause`, with the event saying so;
+    /// `false` when another caller cleared or replaced it first, so nothing was written.
     pub(super) async fn clear_pending(
         &self,
         session_id: SessionId,
         pending: &PendingMove,
-        append_hold: Option<&SessionAppendHold>,
+        cause: PendingClearCause,
     ) -> Result<bool, SessionWorkingFolderError> {
-        let clear = PendingClear::of(session_id, pending)?;
+        let clear = PendingClear::of(session_id, pending, cause)?;
         match self
-            .append_pending(clear.event, vec![clear.statement], append_hold)
+            .append_pending(clear.event, vec![clear.statement], None)
             .await
         {
             Ok(()) => Ok(true),
             Err(error) if error.refused_statement_index() == Some(CLEAR_INDEX) => Ok(false),
+            Err(error) => Err(SessionEventEmitError::from(error).into()),
+        }
+    }
+
+    /// Rewrites the session's pending move to `old_path`, as stored, to `new_path`, its workspace
+    /// kept, with the event saying so; `false` when another caller cleared or replaced it first, so
+    /// nothing was written.
+    pub(super) async fn rebase_pending(
+        &self,
+        session_id: SessionId,
+        old_path: &str,
+        new_path: &FilesystemPath,
+    ) -> Result<bool, SessionWorkingFolderError> {
+        let rebase = WriteStatement {
+            sql: Cow::Borrowed(REBASE_PENDING_SQL),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@session_id", session_id.text().as_str()),
+                text_binding("@old_path", old_path),
+                text_binding("@path", new_path.as_str()),
+            ]),
+            expected_row_count: Some(1),
+        };
+        let event = draft_pending_changed(session_id, Some(new_path.clone()), None)?;
+        match self.append_pending(event, vec![rebase], None).await {
+            Ok(()) => Ok(true),
+            Err(error) if error.refused_statement_index() == Some(REBASE_INDEX) => Ok(false),
             Err(error) => Err(SessionEventEmitError::from(error).into()),
         }
     }
@@ -216,14 +269,17 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
     }
 }
 
-// `session.pendingWorkingFolder.changed` on the session's log, naming the move that waits now.
+// `session.pendingWorkingFolder.changed` on the session's log, naming the move that waits now and
+// the move a removed tree cleared, if that cleared it.
 fn draft_pending_changed(
     session_id: SessionId,
     path: Option<FilesystemPath>,
+    removed_tree_move: Option<FilesystemPath>,
 ) -> Result<SessionEventDraft, SessionEventEmitError> {
     let payload = SessionPendingWorkingFolderChangedPayload {
         session_id,
         pending_working_folder: path.map(|path| SessionPendingWorkingFolder { path }),
+        removed_tree_move: removed_tree_move.map(|path| SessionRemovedTreeMove { path }),
     };
     Ok(SessionEventDraft::of_session(
         session_id,

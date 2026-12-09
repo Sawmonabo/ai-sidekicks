@@ -1,9 +1,9 @@
-//! The switcher's list: a project's own checkout and every tree git lists for its repository, each
-//! with its base, its distance from its upstream, its uncommitted and unpushed counts and the
-//! sessions standing in it, from one read so no row shows a tree free that another read calls
-//! occupied. A tree this daemon made carries its record; one the person made carries none. A
-//! record git no longer lists (a tree that failed before git made it) still has its row, with no
-//! figures to read.
+//! The switcher's list: a project's own checkout and every tree git lists for its repository but
+//! one a rebuild cut short left half made, each with its base, its distance from its upstream, its
+//! uncommitted and unpushed counts and the sessions standing in it, from one read so no row shows
+//! a tree free that another read calls occupied. A tree this daemon made carries its record; one
+//! the person made carries none. A record git no longer lists (a tree that failed before git made
+//! it) still has its row, with no figures to read.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -40,6 +40,7 @@ use sidekicks_store::database::stored_column::{
 
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::process::{GitError, GitRunner};
+use crate::git::worktree::creation::rebuild::is_rebuild_leftover;
 use crate::git::worktree::fetch::read_counts_as_of;
 use crate::git::worktree::occupancy::{MountOccupancy, MountOccupancyReader, OccupancyReadError};
 use crate::git::worktree::projector::{
@@ -229,11 +230,16 @@ impl WorktreeStatusReader {
         }
         let occupancy = self.deps.occupancy.read(&rows.repo_mount_id).await?;
 
-        // Trees git lists, in its order; the checkout itself is the separate root row, and a bare
-        // repository's own record has no folder to stand in.
+        // Trees git lists, in its order; the checkout itself is the separate root row, a bare
+        // repository's own record has no folder to stand in, and a tree a rebuild cut short left
+        // half made is the daemon's own, never a place to work.
         let mut listed_trees = Vec::new();
         for tree in &listed {
-            if tree.is_main_checkout || tree.is_bare || tree.is_prunable {
+            if tree.is_main_checkout
+                || tree.is_bare
+                || tree.is_prunable
+                || is_rebuild_leftover(tree)
+            {
                 continue;
             }
             let folder = canonical_folder_path(&tree.path)

@@ -61,6 +61,7 @@ use sidekicks_session::search::index::live::LiveIndex;
 use sidekicks_shell::orphan::guard::OrphanGuard;
 use sidekicks_shell::table::ShellTable;
 use sidekicks_std::error_description::describe_error;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::credential_store::items::SecretItems;
@@ -362,6 +363,8 @@ pub(crate) async fn register_method_inputs(
     });
     // The creator's, the run setup gate's around a run's context write, and the turn snapshots'.
     let checkout_lock = Arc::clone(&repo.checkout_lock);
+    // Each workspace's preparation hold: the execution roots take it, a send's check tries it.
+    let preparation_lock = Arc::new(KeyedLock::new());
     let attention = Arc::new(AttentionService::new(AttentionServiceDependencies {
         writer: Arc::clone(&writer),
         pool: Arc::clone(&reads),
@@ -396,6 +399,7 @@ pub(crate) async fn register_method_inputs(
         setup: Arc::clone(&worktree_setup),
         live_run_folders,
         checkout_lock,
+        preparation_lock: Arc::clone(&preparation_lock),
         project_list_feed: Arc::clone(&project_list_feed),
         data_folder: data_folder.to_path_buf(),
     });
@@ -432,6 +436,8 @@ pub(crate) async fn register_method_inputs(
         data_folder: data_folder.to_path_buf(),
         working_folders: Arc::clone(&repo.folder_watch),
         git: git.clone(),
+        mount_health: Arc::clone(&repo.mount_health),
+        preparation_lock,
         snapshots: Arc::clone(&repo.snapshots),
         command_captures: Arc::clone(&repo.command_captures),
         packing: Arc::clone(&repo.packing),

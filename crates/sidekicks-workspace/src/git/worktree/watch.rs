@@ -18,6 +18,13 @@
 //!   receivers.
 //! - Every folder's changes, its watch's start and its end also reach the folder-change
 //!   receivers by its key, whether or not a session subscribes, with how its tree is followed.
+//! - The daemon's own tree at a folder is held open, so once its root goes the watch reads where it
+//!   went: a tree moved while the service runs reaches the tree-move receivers, which follow it,
+//!   and its old folder waits unwatched, ticking nothing, until its holders follow it too; a tree
+//!   removed, put in the trash or not readable goes on as a root that went, on the slow tick. A
+//!   run's setup that finds the root gone before the watch does reads the same handle.
+//! - A folder whose root went is watched again once a tree stands there: when its slow tick first
+//!   reads it, or when a caller that put one there asks.
 //! - The daemon's worktree at a folder moves `-> dirty` or back to `ready` with its event, checked
 //!   at the watch's start and before each change goes out, so a reader the change wakes reads it;
 //!   it moves `-> merged` with its event once its branch merged back, and from `merged` back to
@@ -37,6 +44,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::{WorkingTreeChange, WorkingTreeChangeMode};
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::Scheduler;
@@ -48,6 +56,7 @@ use tokio::sync::{Notify, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use self::held_tree::{HeldTree, TreeLocation, locate_tree};
 use crate::file_watch::FileWatchError;
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::process::{GitError, GitRunner};
@@ -57,6 +66,7 @@ use crate::working_folder::{WorkingFolderReadError, read_working_folder};
 
 mod branch_write_back;
 mod folder;
+mod held_tree;
 mod ignored_paths;
 mod merged;
 mod slow_tick;
@@ -69,6 +79,10 @@ pub const SLOW_TICK_INTERVAL: Duration = Duration::from_secs(180);
 // Repository changes a receiver may fall behind before it reads a lag, which it answers by
 // probing every mount.
 const REPOSITORY_CHANGE_CAPACITY: usize = 16;
+
+// Tree moves a receiver may fall behind before it reads a lag; a move is rare, so a lag is only
+// logged.
+const TREE_MOVE_CAPACITY: usize = 16;
 
 /// The statements the watch prepares on a read connection: a session's working folder, which a
 /// subscription and a follow read, and the standing worktree at a folder, which the state moves
@@ -107,6 +121,22 @@ pub enum FolderWatchChangeKind {
     },
     /// The watch no longer follows the folder.
     Unwatched,
+}
+
+/// A worktree the daemon made, moved while the service runs: its folder stands at `new_root`, and
+/// git's record of it and its rows still name the old one, unless `git worktree move` moved it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovedTree {
+    /// The tree.
+    pub worktree_id: WorktreeId,
+    /// The mount the tree belongs to.
+    pub repo_mount_id: RepoMountId,
+    /// Its folder as its row stores it.
+    pub old_root: PathBuf,
+    /// The folder it stands in now, each link resolved.
+    pub new_root: PathBuf,
+    /// Where every git call on it runs: `None` on macOS and Linux.
+    pub place: Option<Place>,
 }
 
 /// What a folder-change receiver starts from: how the watch follows each folder whose watch has
@@ -204,6 +234,7 @@ struct WatcherShared {
     deps: WorkingFolderWatcherDeps,
     state: Mutex<WatcherState>,
     repository_changes: broadcast::Sender<PathBuf>,
+    tree_moves: broadcast::Sender<MovedTree>,
     folder_changes: broadcast::Sender<FolderWatchChange>,
     tasks: TaskTracker,
 }
@@ -235,6 +266,9 @@ struct FolderEntry {
     tree_watch_count: u64,
     // How its tree is followed, once its watch started.
     mode: Option<WorkingTreeChangeMode>,
+    // The daemon's tree held open here, as its task holds it, kept past a move until the folder
+    // closes or is armed again, so a run's setup reads the move while its holders follow it.
+    held: Option<HeldTree>,
     #[cfg(test)]
     feeds: tests::FolderFeeds,
 }
@@ -242,6 +276,7 @@ struct FolderEntry {
 // What the watcher tells a folder's task.
 struct FolderSignals {
     raise: Notify,
+    rearm: Notify,
     close: CancellationToken,
 }
 
@@ -279,6 +314,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
                 deps,
                 state: Mutex::new(WatcherState::default()),
                 repository_changes: broadcast::channel(REPOSITORY_CHANGE_CAPACITY).0,
+                tree_moves: broadcast::channel(TREE_MOVE_CAPACITY).0,
                 folder_changes: broadcast::channel(FOLDER_CHANGE_CAPACITY).0,
                 tasks: TaskTracker::new(),
             }),
@@ -392,10 +428,56 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
         Ok(())
     }
 
+    /// Watches `folder` again once a tree stands there after its root went: its git folders and
+    /// what git ignores read again, the tree watched and its daemon tree held again, and its slow
+    /// tick stopped once the machine's watch limit lets the tree be watched. A folder the watch
+    /// does not keep, or one still watched, is left as it is. Fails with `Folder` when the folder's
+    /// key cannot be resolved.
+    pub async fn rearm_folder(&self, folder: &Path) -> Result<(), WorkingFolderError> {
+        let key = canonical_folder_path(folder)
+            .await
+            .map_err(WorkingFolderError::Folder)?;
+        if let Some(entry) = self.shared.lock_state().folders.get(&key) {
+            entry.signals.rearm.notify_one();
+        }
+        Ok(())
+    }
+
+    /// The move of the daemon's tree whose root `folder` was, read through the handle the watch
+    /// holds open on it: `None` when the watch holds no tree there or the tree stands nowhere else.
+    /// Fails with `Folder` when the folder's key cannot be resolved.
+    pub(crate) async fn locate_held_tree(
+        &self,
+        folder: &Path,
+    ) -> Result<Option<MovedTree>, WorkingFolderError> {
+        let key = canonical_folder_path(folder)
+            .await
+            .map_err(WorkingFolderError::Folder)?;
+        let held = self
+            .shared
+            .lock_state()
+            .folders
+            .get(&key)
+            .and_then(|entry| entry.held.clone());
+        let Some(held) = held else {
+            return Ok(None);
+        };
+        Ok(match locate_tree(&key, &held).await {
+            TreeLocation::Elsewhere(moved) => Some(moved),
+            TreeLocation::InPlace | TreeLocation::Gone => None,
+        })
+    }
+
     /// A receiver of each watched folder whose repository may have moved or gone, from now on;
     /// on a lag, every mount is to be probed, since a folder was missed.
     pub fn on_repository_change(&self) -> broadcast::Receiver<PathBuf> {
         self.shared.repository_changes.subscribe()
+    }
+
+    /// A receiver of each daemon-made tree the watch found moved to another folder, from now on;
+    /// with no receiver listening, a moved tree reads as a root that went.
+    pub fn on_tree_move(&self) -> broadcast::Receiver<MovedTree> {
+        self.shared.tree_moves.subscribe()
     }
 
     /// Opens, on each call, a receiver of each watched folder's changes, its watch's start and its
@@ -473,6 +555,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
         let (started_sender, started) = watch::channel(None);
         let signals = Arc::new(FolderSignals {
             raise: Notify::new(),
+            rearm: Notify::new(),
             close: CancellationToken::new(),
         });
         state.folders.insert(
@@ -484,6 +567,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
                 signals: Arc::clone(&signals),
                 tree_watch_count: 0,
                 mode: None,
+                held: None,
                 #[cfg(test)]
                 feeds: tests::FolderFeeds::default(),
             },

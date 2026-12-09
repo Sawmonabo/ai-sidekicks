@@ -1,7 +1,8 @@
 //! A session's notices and flow rows: the rows its controls write, the notices about its provider
 //! (its build, its restarts, its warnings, its ignored settings, a level that cannot run here), the
-//! moves of its level and mode, the notices about the WSL 2 distribution it runs in, the flag from
-//! a provider's own reviewer, and the live frame of a provider's safety hold on a turn.
+//! moves of its level and mode, the notices about the WSL 2 distribution it runs in, the rebuild of
+//! its worktree folder, the flag from a provider's own reviewer, and the live frame of a provider's
+//! safety hold on a turn.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,7 @@ use crate::agent::definition::AgentId;
 use crate::command::ExitCode;
 use crate::error::ERROR_MESSAGE_MAX_LEN;
 use crate::free_form_string::FilesystemPath;
+use crate::git::shared::GitRefName;
 use crate::place::{DistroName, Place};
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::driver::methods::{PROVIDER_WIRE_HANDLE_MAX_LEN, PROVIDER_WIRE_TOKEN_MAX_LEN};
@@ -435,6 +437,15 @@ pub enum SessionNotice {
         #[schemars(with = "FreeFormText<ERROR_MESSAGE_MAX_LEN>")]
         error: Option<FreeFormText<ERROR_MESSAGE_MAX_LEN>>,
     },
+    /// A run's setup rebuilt the session's own worktree folder, deleted outside the app, from its
+    /// branch at the same place before the run started; drawn as one quiet row at the message that
+    /// started the run.
+    WorktreeRebuilt {
+        /// The session.
+        session_id: SessionId,
+        /// The branch the tree was rebuilt from.
+        branch: GitRefName,
+    },
 }
 
 impl SessionNotice {
@@ -480,7 +491,8 @@ impl SessionNotice {
             | Self::ProviderMissing { .. }
             | Self::DistributionRemoved { .. }
             | Self::WslNotAnswering { .. }
-            | Self::DistributionRestartFailed { .. } => Ok(()),
+            | Self::DistributionRestartFailed { .. }
+            | Self::WorktreeRebuilt { .. } => Ok(()),
         }
     }
 }
@@ -534,8 +546,9 @@ pub struct ApprovalReviewerFlaggedPayload {
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "session/controls/events",
     doc: "A session's notices and flow rows: the rows its controls write, the notices about its \
-          provider and about the WSL 2 distribution it runs in, the flag from a provider's own \
-          reviewer, and the live frame of a provider's safety hold on a turn.",
+          provider and about the WSL 2 distribution it runs in, the rebuild of its worktree \
+          folder, the flag from a provider's own reviewer, and the live frame of a provider's \
+          safety hold on a turn.",
     definitions: &[
         Definition::read::<SessionSideQuestionAnsweredPayload>(),
         Definition::read::<AgentRunStepLimitReachedPayload>(),

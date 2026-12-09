@@ -25,12 +25,12 @@ use sidekicks_store::events::session::appender::SessionEventLinkage;
 use super::merged::{MergedCheck, own_work_commit_statement};
 use super::{WatchTarget, WatcherShared};
 use crate::git::worktree::event_emitter::EmitWorktreeEventInput;
-use crate::git::worktree::reads::has_uncommitted_work;
 use crate::git::worktree::rows::{
     WorktreeRow, newest_branch_context_join, standing_worktree_state_predicate,
     transition_statement,
 };
 use crate::git::worktree::service::{WORKTREE_ROW_COLUMNS, worktree_row_of};
+use crate::git::worktree::uncommitted::has_uncommitted_work;
 
 // The newest standing tree the daemon made at a folder, with the base its newest branch context
 // names, else its own, and the commit that holds its branch's own work.
@@ -120,11 +120,13 @@ enum TreeMove<'commit> {
     Reopened { commit: &'commit str },
 }
 
-// Why the standing tree at a folder could not be read.
+/// Why the standing tree at a folder could not be read.
 #[derive(Debug, thiserror::Error)]
-enum StandingTreeReadError {
+pub(super) enum StandingTreeReadError {
+    /// The read did not reach the database.
     #[error("the worktree rows did not reach the database")]
     Pool(#[from] DatabaseReadError),
+    /// The row could not be read.
     #[error("the worktree row at a working folder could not be read")]
     Row(#[from] rusqlite::Error),
 }
@@ -222,7 +224,8 @@ pub(super) async fn check_merged_back(
     }
 }
 
-async fn read_standing_tree(
+/// The newest standing tree the daemon made at `target`'s folder, `None` when there is none.
+pub(super) async fn read_standing_tree(
     shared: &WatcherShared,
     target: &WatchTarget,
 ) -> Result<Option<StandingTree>, StandingTreeReadError> {

@@ -1,18 +1,20 @@
 //! The preparation bracket's rows: a workspace enters `preparing`, then reaches `ready` with the
-//! root its preparation made or `rootLost` with why it failed; and the `rootLost` move a read or
-//! the write gate makes when a root is gone. Each move of a run-owned workspace writes its row
-//! alone, with none of the events each move's doc names.
+//! root its preparation made or `rootLost` with why it failed; the `rootLost` move a read or the
+//! write gate makes when a root is gone; and the notice of a deleted tree a run's setup rebuilt.
+//! Each move of a run-owned workspace writes its row alone, with none of the events each move's
+//! doc names.
 
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceId, WorkspaceState};
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
-use sidekicks_store::events::session::append_lock::SessionAppendHold;
 
 use super::{WorkspaceRow, WorkspaceService, WorkspaceServiceError, prelude};
 use crate::errors::{WorkspaceServiceInvariantError, WorkspaceServiceInvariantKind};
@@ -92,15 +94,13 @@ pub(crate) struct CompletedRootPreparation {
 
 impl WorkspaceService {
     /// Enters the preparation, `ready` or `rootLost` to `preparing`, in `target_mode`, with
-    /// `workspace.preparing`, appended under `append_hold` where the caller holds the workspace's
-    /// session. Refuses `workspace.notFound`, `repoMount.notFound` for a mount no longer attached
-    /// and `workspace.modeUnsupported`; fails with an illegal-transition invariant from any other
-    /// state, or when the row moved before the write committed.
+    /// `workspace.preparing`. Refuses `workspace.notFound`, `repoMount.notFound` for a mount no
+    /// longer attached and `workspace.modeUnsupported`; fails with an illegal-transition invariant
+    /// from any other state, or when the row moved before the write committed.
     pub(crate) async fn begin_root_preparation(
         &self,
         workspace_id: WorkspaceId,
         target_mode: ExecutionMode,
-        append_hold: Option<&SessionAppendHold>,
     ) -> Result<(), WorkspaceServiceError> {
         let row = self.require_workspace_row(workspace_id).await?;
         let mount = self.require_attached_mount(row.repo_mount_id).await?;
@@ -123,7 +123,7 @@ impl WorkspaceService {
         let appended = self
             .write_transition(row.is_run_owned, prelude(statement), async |linkage| {
                 self.events
-                    .emit_workspace_preparing(event_input(&row), linkage, append_hold)
+                    .emit_workspace_preparing(event_input(&row), linkage)
                     .await
             })
             .await;
@@ -132,8 +132,7 @@ impl WorkspaceService {
     }
 
     /// Finishes the preparation, `preparing` to `ready`, with `workspace.prepared`, keeping the
-    /// root, checkout, mode and bound folder `completed` names and clearing any recorded failure;
-    /// the event is appended under `append_hold` where the caller holds the workspace's session.
+    /// root, checkout, mode and bound folder `completed` names and clearing any recorded failure.
     /// Fails with a non-absolute-root invariant for a path that names no complete location, and
     /// with an illegal-transition invariant from any state but `preparing`; refuses
     /// `workspace.notFound`, and as [`Self::admit_folder`] refuses the root once it waited for the
@@ -142,7 +141,6 @@ impl WorkspaceService {
         &self,
         workspace_id: WorkspaceId,
         completed: &CompletedRootPreparation,
-        append_hold: Option<&SessionAppendHold>,
     ) -> Result<(), WorkspaceServiceError> {
         // Each path becomes a scope or a snapshot root, so none may need the daemon to complete it.
         assert_absolute_execution_root(&completed.execution_root, workspace_id)?;
@@ -188,7 +186,7 @@ impl WorkspaceService {
         let appended = self
             .write_transition(row.is_run_owned, prelude(statement), async |linkage| {
                 self.events
-                    .emit_workspace_prepared(event_input(&row), linkage, append_hold)
+                    .emit_workspace_prepared(event_input(&row), linkage)
                     .await
             })
             .await;
@@ -197,15 +195,15 @@ impl WorkspaceService {
     }
 
     /// Abandons the preparation, `preparing` to `rootLost`, with `workspace.rootLost`, keeping
-    /// `failure_detail` scrubbed and cut as `lastError` (none when nothing publishable is left);
-    /// the event is appended under `append_hold` where the caller holds the workspace's session.
-    /// Refuses `workspace.notFound`; fails with an illegal-transition invariant from any state but
-    /// `preparing`.
+    /// `failure_detail` scrubbed and cut as `lastError` (none when nothing publishable is left) and
+    /// `kept_root`, when named, as the root, as a gone root is parked; with none the root stays as
+    /// the preparation left it. Refuses `workspace.notFound`; fails with an illegal-transition
+    /// invariant from any state but `preparing`.
     pub(crate) async fn fail_root_preparation(
         &self,
         workspace_id: WorkspaceId,
         failure_detail: &str,
-        append_hold: Option<&SessionAppendHold>,
+        kept_root: Option<&Path>,
     ) -> Result<(), WorkspaceServiceError> {
         let row = self.require_workspace_row(workspace_id).await?;
         refuse_illegal_predecessor(
@@ -217,13 +215,14 @@ impl WorkspaceService {
         let statement = root_lost_statement(
             workspace_id,
             last_error.as_ref().map(AsRef::as_ref),
+            kept_root,
             &FAIL_ROOT_PREPARATION_WITH_DETAIL_SQL,
             &FAIL_ROOT_PREPARATION_WITHOUT_DETAIL_SQL,
         );
         let appended = self
             .write_transition(row.is_run_owned, prelude(statement), async |linkage| {
                 self.events
-                    .emit_workspace_root_lost(event_input(&row), linkage, append_hold)
+                    .emit_workspace_root_lost(event_input(&row), linkage)
                     .await
             })
             .await;
@@ -260,13 +259,14 @@ impl WorkspaceService {
         let statement = root_lost_statement(
             workspace_id,
             last_error.as_ref().map(AsRef::as_ref),
+            None,
             &MARK_ROOT_LOST_WITH_DETAIL_SQL,
             &MARK_ROOT_LOST_WITHOUT_DETAIL_SQL,
         );
         match self
             .write_transition(row.is_run_owned, prelude(statement), async |linkage| {
                 self.events
-                    .emit_workspace_root_lost(event_input(&row), linkage, None)
+                    .emit_workspace_root_lost(event_input(&row), linkage)
                     .await
             })
             .await
@@ -277,10 +277,24 @@ impl WorkspaceService {
             Err(error) => Err(WorkspaceServiceError::Append(error)),
         }
     }
+
+    /// Tells `session_id` its deleted tree was rebuilt from `branch` at its run's setup, with one
+    /// `worktreeRebuilt` notice. Fails as the append fails.
+    pub(crate) async fn post_worktree_rebuilt(
+        &self,
+        session_id: SessionId,
+        branch: GitRefName,
+    ) -> Result<(), WorkspaceServiceError> {
+        self.events
+            .emit_worktree_rebuilt(session_id, branch)
+            .await
+            .map(drop)
+            .map_err(WorkspaceServiceError::Append)
+    }
 }
 
 // The move to `rootLost` from `predecessors`, recording `@last_error` when `with_detail`, else
-// clearing any older one.
+// clearing any older one, and `@kept_root` as the root when one is bound.
 fn move_to_root_lost(predecessors: &[WorkspaceState], with_detail: bool) -> String {
     let predecessors = predecessors
         .iter()
@@ -294,22 +308,28 @@ fn move_to_root_lost(predecessors: &[WorkspaceState], with_detail: bool) -> Stri
     };
     format!(
         "UPDATE workspaces
-      SET state = '{}', metadata = {metadata}, updated_at = @now
+      SET state = '{}', fs_root = coalesce(@kept_root, fs_root), metadata = {metadata},
+          updated_at = @now
     WHERE id = @workspace_id AND state IN ({predecessors})",
         <&'static str>::from(WorkspaceState::RootLost)
     )
 }
 
-// The move's statement, with the detail when one is left after scrubbing.
+// The move's statement, with the detail when one is left after scrubbing and the root it keeps.
 fn root_lost_statement(
     workspace_id: WorkspaceId,
     last_error: Option<&str>,
+    kept_root: Option<&Path>,
     with_detail_sql: &'static str,
     without_detail_sql: &'static str,
 ) -> WriteStatement {
     let mut bindings = vec![
         text_binding("@workspace_id", workspace_id.text().as_str()),
         text_binding("@now", WireInstant::now().as_str()),
+        nullable_text_binding(
+            "@kept_root",
+            kept_root.map(Path::to_string_lossy).as_deref(),
+        ),
     ];
     let sql = match last_error {
         Some(last_error) => {

@@ -17,6 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::folders::{
     ROOT_RESOLUTION_DETAIL_MAX_LEN, RepoMountRootResolutionReason,
 };
@@ -290,15 +291,20 @@ impl RepoRootResolver {
         }
     }
 
-    /// Points the linked worktrees of the repository whose main checkout is `root` back at it, as
-    /// git's own `worktree repair` does once the main checkout has moved. Fails with `notReadable`
-    /// when the call passes its bound, and `vcsError` when git could not start or did not repair
-    /// every tree, the cause kept in the service log.
-    pub(crate) async fn repair_working_trees(&self, root: &Path) -> Result<(), RepoRefusal> {
+    /// Runs git's own `worktree repair` in the working tree `root` in `place`, once a tree has
+    /// moved: in a moved main checkout it points the linked worktrees back at it, and in a moved
+    /// linked worktree it points the repository's record of that tree at its new folder. Fails
+    /// with `notReadable` when the call passes its bound, and `vcsError` when git could not start
+    /// or did not repair every tree, the cause kept in the service log.
+    pub(crate) async fn repair_working_trees(
+        &self,
+        place: Option<&Place>,
+        root: &Path,
+    ) -> Result<(), RepoRefusal> {
         let call = GitCall::write(in_folder(root, &["worktree", "repair"]))
             .with_timeout(Some(ROOT_RESOLUTION_GIT_TIMEOUT));
         self.git
-            .run(None, call)
+            .run(place, call)
             .await
             .map(drop)
             .map_err(|error| vcs_refusal(&error))

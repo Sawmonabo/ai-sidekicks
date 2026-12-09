@@ -79,6 +79,7 @@ use sidekicks_workspace::execution_root::EXECUTION_ROOT_SERVICE_STATEMENT_CAPACI
 use sidekicks_workspace::folder::usage::REPO_FOLDER_USAGE_STATEMENT_CAPACITY;
 use sidekicks_workspace::git::turn_snapshot::service::prune::TURN_SNAPSHOT_PRUNE_STATEMENT_CAPACITY;
 use sidekicks_workspace::git::worktree::creation::WORKTREE_CREATOR_STATEMENT_CAPACITY;
+use sidekicks_workspace::git::worktree::moved_tree::MOVED_TREE_STATEMENT_CAPACITY;
 use sidekicks_workspace::git::worktree::occupancy::MOUNT_OCCUPANCY_STATEMENT_CAPACITY;
 use sidekicks_workspace::git::worktree::removed_store::REMOVED_WORKTREE_STORE_STATEMENT_CAPACITY;
 use sidekicks_workspace::git::worktree::rows::UNRELEASED_RUNS_STATEMENT_CAPACITY;
@@ -86,6 +87,7 @@ use sidekicks_workspace::git::worktree::service::WORKTREE_SERVICE_STATEMENT_CAPA
 use sidekicks_workspace::git::worktree::status::WORKTREE_STATUS_READER_STATEMENT_CAPACITY;
 use sidekicks_workspace::git::worktree::unfinished_discards::UNFINISHED_DISCARD_STATEMENT_CAPACITY;
 use sidekicks_workspace::git::worktree::watch::WORKING_FOLDER_WATCH_STATEMENT_CAPACITY;
+use sidekicks_workspace::lost_folder::LOST_FOLDER_CHECK_STATEMENT_CAPACITY;
 use sidekicks_workspace::project::records::PROJECT_RECORDS_STATEMENT_CAPACITY;
 use sidekicks_workspace::repo::mount::health::REPO_MOUNT_HEALTH_REPROBE_STATEMENT_CAPACITY;
 use sidekicks_workspace::repo::mount::reattach::REPO_MOUNT_REATTACH_SERVICE_STATEMENT_CAPACITY;
@@ -137,6 +139,7 @@ pub(super) const READ_POOL_STATEMENT_CAPACITY: usize = AGENT_TREE_LOOKUP_STATEME
     + IDLE_SLEEP_STATEMENT_CAPACITY
     + INTERVENTION_SERVICE_STATEMENT_CAPACITY
     + LIVE_RUN_BINDINGS_STATEMENT_CAPACITY
+    + LOST_FOLDER_CHECK_STATEMENT_CAPACITY
     + MACHINE_REGISTRY_STATEMENT_CAPACITY
     + MCP_ADMITTED_CLIENT_STATEMENT_CAPACITY
     + MCP_BINDING_STORE_STATEMENT_CAPACITY
@@ -144,6 +147,7 @@ pub(super) const READ_POOL_STATEMENT_CAPACITY: usize = AGENT_TREE_LOOKUP_STATEME
     + MCP_OWED_SIGN_OUT_STATEMENT_CAPACITY
     + MCP_RESTART_SWEEP_STATEMENT_CAPACITY
     + MOUNT_OCCUPANCY_STATEMENT_CAPACITY
+    + MOVED_TREE_STATEMENT_CAPACITY
     + OUTBOX_STATEMENT_CAPACITY
     + PLANS_STATEMENT_CAPACITY
     + PROJECT_RECORDS_STATEMENT_CAPACITY

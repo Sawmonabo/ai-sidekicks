@@ -423,7 +423,7 @@ async fn the_host_runs_an_acting_tool_only_once_its_card_is_approved() {
         .check
         .approvals
         .service
-        .cancel_pending_for_run(fixture.asks.check.approvals.run_id, None)
+        .cancel_pending_for_run(fixture.asks.check.approvals.run_id)
         .await
         .expect("the run's cards are canceled");
     assert!(matches!(
@@ -542,7 +542,7 @@ async fn a_steps_card_settles_a_decline_apart_from_a_refusal() {
     let approvals = &fixture.asks.check.approvals;
     approvals
         .service
-        .cancel_pending_for_run(approvals.run_id, None)
+        .cancel_pending_for_run(approvals.run_id)
         .await
         .expect("the run's cards are canceled");
     assert_eq!(

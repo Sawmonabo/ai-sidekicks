@@ -15,6 +15,7 @@ use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_workspace::run_setup_gates::RunTerminalContext;
 use tokio::sync::{Notify, SetOnce, SetOnceError};
 
 use crate::run::engine::turns::StepCount;
@@ -147,6 +148,9 @@ pub(super) struct LiveRuns {
     pub(super) rowed_cuts: HashSet<u64>,
     /// The identity the next limit stop's cut takes.
     pub(super) next_stop_id: AtomicU64,
+    /// Each run ended under its caller's hold of its session's appends, whose terminal hooks wait
+    /// until that caller lets the hold go through `RunEngine::release_session_hold`, by session.
+    pub(super) held_ends: HashMap<SessionId, Vec<RunTerminalContext>>,
 }
 
 impl LiveRuns {

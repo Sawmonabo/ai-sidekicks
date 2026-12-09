@@ -77,6 +77,7 @@ use crate::row_guards::{
 };
 use crate::trust_envelope::{components_equal, is_contained_within};
 
+pub(crate) mod current_verdict;
 pub(crate) mod first_verdict;
 mod hold_change;
 mod verdict;

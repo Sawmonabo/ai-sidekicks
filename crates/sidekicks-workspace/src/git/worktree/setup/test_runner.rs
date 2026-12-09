@@ -1,5 +1,5 @@
-//! A setup runner for tests: no file watch behind its warm step and the wall clock for the
-//! watch's slow ticks.
+//! A setup runner and a working-folder watch for tests: no file watch behind either and the wall
+//! clock for the watch's slow ticks.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,9 +28,26 @@ pub fn test_setup_runner(
     events: Arc<WorktreeEventEmitter>,
     sources: Arc<dyn WorktreeSetupSources>,
 ) -> WorktreeSetupRunner<NullWatcher> {
-    let watcher = Arc::new(WorkingFolderWatcher::<NullWatcher>::new(
+    WorktreeSetupRunner::new(WorktreeSetupRunnerDeps {
+        git: git.clone(),
+        spawner: Spawner::new(tokio::runtime::Handle::current())
+            .expect("the spawner thread starts"),
+        watcher: test_folder_watcher(git, reads, writer, events),
+        sources,
+    })
+}
+
+/// A working-folder watch over `git`, `reads`, `writer` and `events` with no file watch behind it.
+/// Panics when the timer cannot be had.
+pub fn test_folder_watcher(
+    git: GitRunner,
+    reads: Arc<DatabaseReadPool>,
+    writer: Arc<DatabaseWriter>,
+    events: Arc<WorktreeEventEmitter>,
+) -> Arc<WorkingFolderWatcher<NullWatcher>> {
+    Arc::new(WorkingFolderWatcher::<NullWatcher>::new(
         WorkingFolderWatcherDeps {
-            git: git.clone(),
+            git,
             reads: Arc::clone(&reads),
             occupancy: MountOccupancyReader::new(reads),
             writer,
@@ -43,12 +60,5 @@ pub fn test_setup_runner(
             read_watch_ceiling: no_ceiling,
             slow_tick_interval: SLOW_TICK_INTERVAL,
         },
-    ));
-    WorktreeSetupRunner::new(WorktreeSetupRunnerDeps {
-        git,
-        spawner: Spawner::new(tokio::runtime::Handle::current())
-            .expect("the spawner thread starts"),
-        watcher,
-        sources,
-    })
+    ))
 }

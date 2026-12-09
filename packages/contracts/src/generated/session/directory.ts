@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The session directory as a client reads and moves it: the live sessions list, creating, converting and forking a session, moving its working folder, and the terminal pane's overview.
+// The session directory as a client reads and moves it: the live sessions list, creating, converting and forking a session, moving its working folder and the details of the refusals a lost one raises, and the terminal pane's overview.
 
 import type { AgentProviderBinding } from "../agent/definition.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
@@ -11,7 +11,7 @@ import type { Place } from "../place.js";
 import type { ProjectId } from "../project.js";
 import type { ProviderOptionSetting } from "../provider/declaration.js";
 import type { ProviderId } from "../provider/id.js";
-import type { ExecutionMode } from "../repo/mount.js";
+import type { ExecutionMode, RepoMountId } from "../repo/mount.js";
 import type { WorktreeId } from "../worktree/lifecycle.js";
 import type { SessionConvertRequest, SessionConvertResponse } from "./convert.js";
 import type { SessionGroupId } from "./groups.js";
@@ -462,9 +462,66 @@ export interface SessionWorkingFolderUpdateResponse {
   path: string;
 }
 /**
+ * The details of a `session.workingFolder.missing` refusal: the session, and on a send's refusal
+ * either the mount whose own folder cannot be reached, which `repoMount.move` takes, or, while
+ * that folder reads healthy, the folder itself as `session.workingFolder.update` takes it.
+ */
+export interface SessionWorkingFolderMissingDetails {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The project's mount, present only on a send's refusal whose mount reads `unreachable`.
+   */
+  repoMountId?: RepoMountId;
+  /**
+   * The project's own folder, present only on a send's refusal whose mount reads healthy;
+   * absent for a mount no longer stored.
+   */
+  path?: string;
+}
+/**
+ * The details of a `session.workingFolder.identityMismatch` refusal: the session, the mount that
+ * `repoMount.reattach` and `repoMount.move` take, and whether its folder is still a repository.
+ */
+export interface SessionWorkingFolderIdentityMismatchDetails {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The project's mount.
+   */
+  repoMountId: RepoMountId;
+  /**
+   * Whether git still answers for the folder; a re-attach needs a repository there.
+   */
+  isRepository: boolean;
+}
+/**
+ * The details of a `session.worktree.branchGone` refusal: the session, its branch, and the
+ * project's own folder as `session.workingFolder.update` takes it.
+ */
+export interface SessionWorktreeBranchGoneDetails {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The branch the tree was on.
+   */
+  branch: string;
+  /**
+   * The project's own folder.
+   */
+  path: string;
+}
+/**
  * The `session.pendingWorkingFolder.changed` payload: the move that waits for the session's run
  * to end, as `session.read`'s `pendingWorkingFolder` reads it after the change, so every window
- * of the session follows one value.
+ * of the session follows one value, and the move the run boundary dropped for a tree removed or
+ * deleted outside the app.
  */
 export interface SessionPendingWorkingFolderChangedPayload {
   /**
@@ -480,6 +537,18 @@ export interface SessionPendingWorkingFolderChangedPayload {
      */
     path: string;
   } | null;
+  /**
+   * The move the run boundary dropped because the tree it went to was removed or deleted
+   * outside the app, present only on such a drop, whose `pendingWorkingFolder` is `null`; a
+   * removal through the app reports its clear in `session.sweptToCheckout`'s
+   * `pendingMoveCleared` instead.
+   */
+  removedTreeMove?: {
+    /**
+     * The folder the dropped move went to, the removed tree's.
+     */
+    path: string;
+  };
 }
 /**
  * The terminal pane's held read. The daemon answers once its sessions list or any session's agent

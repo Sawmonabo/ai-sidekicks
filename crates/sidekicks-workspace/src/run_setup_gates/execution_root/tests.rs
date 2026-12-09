@@ -13,14 +13,18 @@ use sidekicks_contracts::repo::workspace::WorkspaceBindRequest;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::writer::test_file::test_run_id;
 
 use super::ExecutionRootSetupGate;
 use crate::execution_root::test_fixture::{
     ExecutionRootFixture, MOUNT_ID, SESSION_ID, StandInMoves,
 };
-use crate::git::process::test_repository::{git_in, make_test_repository};
+use crate::git::process::test_repository::{commit_empty, git_in, make_test_repository};
+use crate::git::turn_snapshot::service::TurnSnapshotCaptureOutcome;
+use crate::git::turn_snapshot::service::test_support::{service_reading, turn_of};
 use crate::project::test_doubles::NoSessions;
 use crate::run_setup_gates::{ParentRun, RunSetupContext, RunSetupGate, RunSetupGateError};
 use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
@@ -48,7 +52,7 @@ impl GateFixture {
     async fn new() -> Self {
         let roots = ExecutionRootFixture::new().await;
         let moves = roots.stand_in_moves();
-        let gate = roots.setup_gate(Arc::clone(&moves) as _, Arc::new(NoSessions));
+        let gate = roots.setup_gate(Arc::clone(&moves), Arc::new(NoSessions));
         Self { roots, moves, gate }
     }
 
@@ -424,6 +428,294 @@ async fn a_preparing_workspace_with_a_pending_move_binds_under_the_gates_one_hol
             .as_deref(),
         Some(person_tree.to_string_lossy().as_ref())
     );
+}
+
+#[tokio::test]
+async fn a_deleted_tree_comes_back_on_its_branch_and_a_folder_standing_there_is_never_written() {
+    // Catches the rebuild dropped, which refuses the run on a tree deleted outside the app, its
+    // put-back of the newest capture dropped, which loses the session's uncommitted work, and
+    // `rebuild_or_refuse_held`'s gone-folder check dropped, which would make a tree in a folder
+    // that stands at the root, its check for the tree a stopped rebuild left at the folder
+    // dropped, which refuses every later run until the person deletes that folder, the settling of
+    // the preparation that stop left open dropped, which makes the session a new tree, and the
+    // finish of a rebuild a stop cut short after its checkout dropped, which loses the session's
+    // uncommitted work, and the finish's paths left as they stand dropped, which writes over what
+    // the person changed in the tree since its checkout.
+    let fixture = GateFixture::new().await;
+    let workspace_id = fixture.bind(ExecutionMode::ProvisionedWorktree).await;
+    let first_run = test_run_id();
+    fixture
+        .assert_ready(&run_context(first_run, None))
+        .await
+        .expect("the first run makes the tree");
+    let tree = PathBuf::from(
+        fixture
+            .text("SELECT fs_root FROM worktrees")
+            .expect("a tree"),
+    );
+    let branch = fixture
+        .text("SELECT branch_name FROM worktrees")
+        .expect("the tree's branch");
+    std::fs::write(tree.join("tracked.txt"), "committed").expect("the file is written");
+    git_in(&fixture.roots.git, &tree, &["add", "tracked.txt"]).await;
+    commit_empty(&fixture.roots.git, &tree, "tracked").await;
+    std::fs::write(tree.join("tracked.txt"), "changed").expect("the file is changed");
+    std::fs::write(tree.join("notes.txt"), "uncommitted").expect("the file is written");
+    std::fs::write(tree.join("plan.txt"), "planned").expect("the file is written");
+    let owner = session_storage_folder(&fixture.roots.data_folder, &session_id());
+    let snapshots = service_reading(
+        fixture.roots.git.clone(),
+        &fixture.roots.database,
+        Arc::new(KeyedLock::new()),
+        Arc::clone(&fixture.roots.packing),
+    );
+    let mut turn = turn_of(&tree, &owner, first_run, 1);
+    // Named for the lineage of the mount the tree's workspace is on, as a run's capture is.
+    turn.checkout.lineage_id = RepoMountId::new(MOUNT_ID).expect("the id is a UUID");
+    let captured = snapshots.capture_turn_snapshot(None, &turn).await;
+    assert!(
+        matches!(captured, TurnSnapshotCaptureOutcome::Captured { .. }),
+        "the turn's end captures the tree: {captured:?}"
+    );
+    std::fs::remove_dir_all(&tree).expect("the tree's folder is deleted outside the app");
+    let notices = || {
+        fixture.roots.count(
+            "SELECT count(*) FROM session_events WHERE type = 'session.notice.posted' \
+             AND json_extract(payload, '$.kind') = 'worktreeRebuilt'",
+        )
+    };
+
+    let second_run = test_run_id();
+    fixture
+        .assert_ready(&run_context(second_run, None))
+        .await
+        .expect("the tree is rebuilt and the run bound in it");
+
+    assert_eq!(
+        git_in(
+            &fixture.roots.git,
+            &tree,
+            &["symbolic-ref", "--short", "HEAD"]
+        )
+        .await,
+        branch
+    );
+    assert_eq!(
+        std::fs::read_to_string(tree.join("tracked.txt")).expect("the file reads"),
+        "changed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tree.join("notes.txt")).expect("the file reads"),
+        "uncommitted"
+    );
+    assert_eq!(
+        git_in(&fixture.roots.git, &tree, &["status", "--porcelain"]).await,
+        "M tracked.txt\n?? notes.txt\n?? plan.txt",
+        "the work comes back uncommitted, the tree's index at its branch"
+    );
+    assert_eq!(notices(), 1);
+    assert_eq!(
+        fixture
+            .text(&format!(
+                "SELECT execution_root FROM run_execution_contexts WHERE run_id = '{second_run}'"
+            ))
+            .as_deref(),
+        Some(tree.to_string_lossy().as_ref())
+    );
+
+    // A rebuild stopped after moving its tree into the folder, before the checkout finished, left
+    // it there on a branch of its own spelling that no ref holds, beside a file the cut checkout
+    // wrote, and its workspace `preparing` with no root, its checkout still the tree's folder.
+    let repository = &fixture.roots.repository;
+    let tree_text = tree.to_string_lossy().into_owned();
+    git_in(
+        &fixture.roots.git,
+        repository,
+        &["worktree", "remove", "--force", "--force", &tree_text],
+    )
+    .await;
+    git_in(
+        &fixture.roots.git,
+        repository,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            "--no-checkout",
+            &tree_text,
+            &branch,
+        ],
+    )
+    .await;
+    git_in(
+        &fixture.roots.git,
+        &tree,
+        &[
+            "symbolic-ref",
+            "HEAD",
+            "refs/heads/sidekicks-rebuilding-0123456789abcdef0123456789abcdef",
+        ],
+    )
+    .await;
+    std::fs::write(tree.join("tracked.txt"), "half").expect("the cut checkout's file is written");
+    fixture
+        .roots
+        .rows
+        .execute(
+            "UPDATE workspaces SET state = 'preparing', fs_root = NULL WHERE id = ?1",
+            [workspace_id.text().as_str()],
+        )
+        .expect("the stop leaves the bracket open");
+    assert_eq!(
+        fixture
+            .text("SELECT json_extract(metadata, '$.checkoutRoot') FROM workspaces")
+            .as_deref(),
+        Some(tree_text.as_str())
+    );
+
+    let third_run = test_run_id();
+    fixture
+        .assert_ready(&run_context(third_run, None))
+        .await
+        .expect("the cut rebuild's tree is removed and the tree rebuilt");
+
+    assert_eq!(
+        git_in(
+            &fixture.roots.git,
+            &tree,
+            &["symbolic-ref", "--short", "HEAD"]
+        )
+        .await,
+        branch
+    );
+    assert_eq!(
+        git_in(&fixture.roots.git, &tree, &["status", "--porcelain"]).await,
+        "M tracked.txt\n?? notes.txt\n?? plan.txt",
+        "the cut checkout's file is gone and the captured work is back"
+    );
+    assert_eq!(notices(), 2);
+    assert_eq!(fixture.roots.count("SELECT count(*) FROM worktrees"), 1);
+    assert_eq!(
+        fixture
+            .text(&format!(
+                "SELECT execution_root FROM run_execution_contexts WHERE run_id = '{third_run}'"
+            ))
+            .as_deref(),
+        Some(tree_text.as_str())
+    );
+
+    // A rebuild stopped after its checkout, before its work went back: the tree stands on its
+    // branch under the rebuild's own record name, which its row was never stamped with.
+    git_in(
+        &fixture.roots.git,
+        repository,
+        &["worktree", "remove", "--force", "--force", &tree_text],
+    )
+    .await;
+    let record_name = format!(
+        "{}.rebuilding-fedcba9876543210fedcba9876543210",
+        tree.file_name()
+            .expect("the tree's folder has a name")
+            .to_string_lossy()
+    );
+    let beside = tree.with_file_name(&record_name);
+    let beside_text = beside.to_string_lossy().into_owned();
+    git_in(
+        &fixture.roots.git,
+        repository,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            "--no-checkout",
+            &beside_text,
+            &branch,
+        ],
+    )
+    .await;
+    git_in(
+        &fixture.roots.git,
+        repository,
+        &["worktree", "move", &beside_text, &tree_text],
+    )
+    .await;
+    git_in(
+        &fixture.roots.git,
+        &tree,
+        &["checkout", "--no-guess", &branch, "--"],
+    )
+    .await;
+    // The person changed the tree since: a file the capture changed, and one where it adds a file.
+    std::fs::write(tree.join("tracked.txt"), "the person's edit").expect("the file is changed");
+    std::fs::write(tree.join("notes.txt"), "the person's notes").expect("the file is written");
+    fixture
+        .roots
+        .workspaces
+        .mark_root_lost(workspace_id, "the rebuild stopped")
+        .await
+        .expect("the workspace is parked");
+
+    fixture
+        .assert_ready(&run_context(test_run_id(), None))
+        .await
+        .expect("the cut rebuild is finished and the run bound in it");
+
+    assert_eq!(
+        git_in(&fixture.roots.git, &tree, &["status", "--porcelain"]).await,
+        "M tracked.txt\n?? notes.txt\n?? plan.txt",
+        "the stopped rebuild's work is put back"
+    );
+    for (file, content) in [
+        ("tracked.txt", "the person's edit"),
+        ("notes.txt", "the person's notes"),
+        ("plan.txt", "planned"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(tree.join(file)).expect("the file reads"),
+            content,
+            "the person's files stand and the capture's other work is written"
+        );
+    }
+    assert_eq!(notices(), 3);
+    assert_eq!(
+        fixture
+            .text("SELECT git_worktree_id FROM worktrees")
+            .as_deref(),
+        Some(record_name.as_str())
+    );
+
+    std::fs::remove_dir_all(&tree).expect("the tree's folder is deleted again");
+    fixture
+        .roots
+        .workspaces
+        .mark_root_lost(workspace_id, "the folder is gone")
+        .await
+        .expect("the workspace is parked");
+    std::fs::create_dir(&tree).expect("a folder of the person's stands at the root");
+    std::fs::write(tree.join("mine.txt"), "the person's").expect("the file is written");
+
+    let refused = fixture
+        .assert_ready(&run_context(test_run_id(), None))
+        .await
+        .expect_err("a folder stands where the tree was");
+
+    assert_eq!(
+        unresolved_cause_code(refused).as_deref(),
+        Some("workspace.rootUnavailable")
+    );
+    let entries: Vec<String> = std::fs::read_dir(&tree)
+        .expect("the folder lists")
+        .map(|entry| {
+            let name = entry.expect("the entry reads").file_name();
+            name.to_string_lossy().into_owned()
+        })
+        .collect();
+    assert_eq!(entries, ["mine.txt"]);
+    assert_eq!(
+        std::fs::read_to_string(tree.join("mine.txt")).expect("the file reads"),
+        "the person's"
+    );
+    assert_eq!(notices(), 3);
 }
 
 fn session_id() -> SessionId {

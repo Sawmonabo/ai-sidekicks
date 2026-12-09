@@ -67,12 +67,12 @@ Repo mount lifecycle:
 
 Workspace lifecycle:
 
-| State       | Meaning                                                              |
-| ----------- | -------------------------------------------------------------------- |
-| `preparing` | The execution root is being made ready, for either place.            |
-| `ready`     | The workspace is valid for execution.                                |
-| `rootLost`  | The workspace's root became unavailable; it needs repair before use. |
-| `archived`  | The workspace is historical only.                                    |
+| State | Meaning |
+| --- | --- |
+| `preparing` | The execution root is being made ready, for either place. |
+| `ready` | The workspace is valid for execution. |
+| `rootLost` | The workspace's root became unavailable; it needs repair before use, unless it is a worktree whose folder is gone, which its next run follows to where the tree stands or rebuilds. |
+| `archived` | The workspace is historical only. |
 
 Worktree lifecycle:
 

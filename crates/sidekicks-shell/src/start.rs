@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::session::directory::SessionWorkingFolderMissingDetails;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_ipc::domain_error::DomainError;
@@ -106,8 +107,13 @@ pub(crate) async fn check_working_folder(
 ) -> Result<PathBuf, HandlerError> {
     let refuse = |cause: &str| {
         HandlerError::Refused(
-            DomainError::new(cause, RefusalCode::SessionWorkingFolderMissing)
-                .with_detail(serde_json::json!({ "sessionId": session_id })),
+            DomainError::new(cause, RefusalCode::SessionWorkingFolderMissing).with_detail(
+                SessionWorkingFolderMissingDetails {
+                    session_id: *session_id,
+                    repo_mount_id: None,
+                    path: None,
+                },
+            ),
         )
     };
     if session.shape == SessionShape::Chat {

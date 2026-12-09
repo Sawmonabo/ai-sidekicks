@@ -1,5 +1,5 @@
-//! The undo of a tree a creation made and no row records: its folder, its record in the
-//! repository's git folder and the branch the creation made.
+//! The undo of a tree a creation or a rebuild made and no row records: its folder, its record in
+//! the repository's git folder and the branch a creation made.
 
 use std::error::Error;
 use std::ffi::OsString;
@@ -25,21 +25,38 @@ pub(super) async fn undo_unrecorded_tree(
     name: &WorktreeName,
     is_branch_new: bool,
 ) -> Vec<Box<dyn Error + Send + Sync>> {
-    let mut failures: Vec<Box<dyn Error + Send + Sync>> = Vec::new();
     let place = mount.place.as_ref();
     let repository = Path::new(mount.canonical_root.as_str());
-    match tokio::fs::try_exists(&name.folder_path).await {
+    let mut failures = remove_unrecorded_tree(git, place, repository, &name.folder_path).await;
+    if is_branch_new {
+        failures.extend(delete_new_branch(git, place, repository, &name.branch_name).await);
+    }
+    failures
+}
+
+/// Removes the tree git made at `folder` for the repository at `repository` that no row records:
+/// its folder and its record, while the folder is there, a record git left locked included. A
+/// folder `worktree remove` refuses goes only while a record of the repository names it. Answers
+/// each step's failure for the caller to carry.
+pub(super) async fn remove_unrecorded_tree(
+    git: &GitRunner,
+    place: Option<&Place>,
+    repository: &Path,
+    folder: &Path,
+) -> Vec<Box<dyn Error + Send + Sync>> {
+    let mut failures: Vec<Box<dyn Error + Send + Sync>> = Vec::new();
+    match tokio::fs::try_exists(folder).await {
         Ok(true) => {
             // Forced twice: once past the tree's changes, once past the lock a git ended before it
             // finished leaves on the record.
             let mut arguments =
                 in_folder(repository, &["worktree", "remove", "--force", "--force"]);
-            arguments.push(OsString::from(name.folder_path.as_os_str()));
+            arguments.push(OsString::from(folder.as_os_str()));
             if let Err(remove_failure) = git.run(place, GitCall::write(arguments)).await {
                 // A tree git left without its `.git` names no record git can find, so its folder
                 // goes and the records naming it are found by their `gitdir`. git writes the record
                 // before the folder, so a folder no record names is not this call's.
-                match remove_tree_without_git(git, place, repository, &name.folder_path).await {
+                match remove_tree_without_git(git, place, repository, folder).await {
                     Ok(true) => {}
                     Ok(false) => failures.push(remove_failure.into()),
                     Err(fallback_failures) => {
@@ -51,9 +68,6 @@ pub(super) async fn undo_unrecorded_tree(
         }
         Ok(false) => {}
         Err(read_failure) => failures.push(read_failure.into()),
-    }
-    if is_branch_new {
-        failures.extend(delete_new_branch(git, place, repository, &name.branch_name).await);
     }
     failures
 }

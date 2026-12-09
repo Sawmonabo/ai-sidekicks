@@ -1,6 +1,7 @@
 //! What a preparation materializes inside its bracket: the folder a `boundRoot` workspace binds,
-//! read and never changed, a new worktree, or a tree the daemon made that a move roots in; the
-//! branch context each one writes; and the `lastError` a failed preparation records.
+//! read and never changed, a new worktree, a tree the daemon made that a move roots in, or a
+//! deleted tree made again; the branch context each one writes; and the `lastError` a failed
+//! preparation records.
 
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::stored_column::parse_stored_json_object;
 
+use super::rebuild::RebuiltWorktree;
 use super::{ExecutionRootError, ExecutionRootService};
 use crate::errors::{WorkspaceServiceInvariantError, WorkspaceServiceInvariantKind};
 use crate::git::worktree::carry::CarriedStash;
@@ -67,6 +69,8 @@ pub(super) enum RootMaterialization {
     NewWorktree(NewWorktree),
     /// A standing tree the daemon made, which a move roots in.
     ExistingWorktree(ExistingWorktree),
+    /// A tree the daemon made whose folder was deleted, made again at its folder.
+    RebuiltWorktree(RebuiltWorktree),
 }
 
 impl RootMaterialization {
@@ -74,7 +78,21 @@ impl RootMaterialization {
     pub(super) fn execution_mode(&self) -> ExecutionMode {
         match self {
             Self::StoredBoundRoot | Self::MovedBoundRoot(_) => ExecutionMode::BoundRoot,
-            Self::NewWorktree(_) | Self::ExistingWorktree(_) => ExecutionMode::ProvisionedWorktree,
+            Self::NewWorktree(_) | Self::ExistingWorktree(_) | Self::RebuiltWorktree(_) => {
+                ExecutionMode::ProvisionedWorktree
+            }
+        }
+    }
+
+    /// The root a failure parks the workspace on: a rebuilt tree's folder, the workspace's own, so
+    /// its next run's setup rebuilds it again; `None` for every other root, which a failure clears.
+    pub(super) fn kept_root_on_failure(&self) -> Option<PathBuf> {
+        match self {
+            Self::RebuiltWorktree(rebuilt) => Some(rebuilt.fs_root.clone()),
+            Self::StoredBoundRoot
+            | Self::MovedBoundRoot(_)
+            | Self::NewWorktree(_)
+            | Self::ExistingWorktree(_) => None,
         }
     }
 }
@@ -141,7 +159,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
     /// Makes or reads `materialization`'s root for `workspace` on `mount`. Fails with an
     /// unreadable-row invariant for a folder the workspace's metadata does not record, a
     /// bound-root invariant when git cannot name a bound folder's branch or working tree, and as
-    /// the worktree creation fails.
+    /// the worktree creation or rebuild fails.
     pub(super) async fn materialize(
         &self,
         workspace: &WorkspaceRow,
@@ -171,6 +189,10 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                 bound_root: None,
                 carried_stash: None,
             }),
+            RootMaterialization::RebuiltWorktree(rebuilt) => {
+                self.materialize_rebuilt_tree(workspace, mount, rebuilt)
+                    .await
+            }
         }
     }
 
@@ -321,7 +343,8 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
 }
 
 /// The `lastError` a failed preparation records: a refusal's code and message, else the failure's
-/// own message, each free of paths; the cause underneath, which can name one, stays out.
+/// own message, each free of paths but a failed rebuild's git line, which can name the tree's own
+/// folder; the cause underneath, which can name one, stays out.
 pub(crate) fn last_error_detail(failure: &ExecutionRootError) -> String {
     if let Some(refusal) = failure.refusal() {
         return format!("{}: {}", refusal.code.as_str(), refusal.message);
@@ -333,10 +356,14 @@ pub(crate) fn last_error_detail(failure: &ExecutionRootError) -> String {
         ExecutionRootError::Refused(refusal) => refusal.message.clone(),
         ExecutionRootError::Workspace(_)
         | ExecutionRootError::Creation(_)
+        | ExecutionRootError::Rebuild(_)
         | ExecutionRootError::Read(_)
         | ExecutionRootError::Row(_)
         | ExecutionRootError::Write(_)
+        | ExecutionRootError::Stamp(_)
         | ExecutionRootError::Folder(_)
+        | ExecutionRootError::TreeList(_)
+        | ExecutionRootError::TreeRecord(_)
         | ExecutionRootError::RootText(_) => failure.to_string(),
     }
 }

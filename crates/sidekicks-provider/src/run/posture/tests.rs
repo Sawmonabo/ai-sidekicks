@@ -249,7 +249,7 @@ async fn a_run_read_before_its_session_moved_runs_at_the_moved_posture() {
     // The session's runs all end; the session is still open at the moved level.
     for run in [&live, &after, &across] {
         service
-            .on_run_terminal(&ended(run), None)
+            .on_run_terminal(&ended(run))
             .await
             .expect("the run's posture is released");
     }

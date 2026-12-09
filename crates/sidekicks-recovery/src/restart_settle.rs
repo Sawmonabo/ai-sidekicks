@@ -408,7 +408,7 @@ impl RestartSettle {
         for run in with_pending_asks {
             self.deps
                 .approvals
-                .cancel_pending_for_run(run.run_id, None)
+                .cancel_pending_for_run(run.run_id)
                 .await?;
         }
         // A workflow wait's card whose wait ended while the daemon was down, before its withdraw.
