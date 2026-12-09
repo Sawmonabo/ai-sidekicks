@@ -1,9 +1,10 @@
 //! The person's acts on a Codex command, and an undo's stop of one. A stop of a command the wrapper
 //! runs takes the wrapper's end ladder, then Codex's own terminate, so Codex records the terminal
-//! stopped; any other is Codex's own background terminal, read from the relay's record or, for a
-//! command the relay does not hold, from the session's open row, stopped through the service and
-//! answered done only when Codex says it terminated. Typed input goes to the executor, sent again
-//! under the same write id when its answer is late, which the executor takes once.
+//! stopped; any other is Codex's own background terminal, stopped through the service and answered
+//! done only when Codex says it terminated. Every terminate names the terminal by the conversation
+//! and the `processId` Codex reported on the command's item, read from the session's open row.
+//! Typed input goes to the executor, sent again under the same write id when its answer is late,
+//! which the executor takes once.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +36,7 @@ use crate::service::supervisor::CodexService;
 use crate::session::background_terminals::terminate_codex_running_command;
 use crate::session::errors::CodexError;
 use crate::session::lifecycle_call::CodexLifecycleCall;
+use crate::session::lifecycle_call::CodexRunningCommandReading;
 use crate::session::lifecycle_call::call_codex_lifecycle;
 
 /// How long one write waits for the executor's answer before it is sent again.
@@ -58,15 +60,40 @@ struct WriteAnswer {
     status: WriteStatus,
 }
 
+// A command's background terminal as Codex reported it on the command's item.
+struct CommandTerminal {
+    thread_id: String,
+    process_id: String,
+}
+
+impl CommandTerminal {
+    // The terminal `reading` names; `None` where the item named no process.
+    fn of(reading: CodexRunningCommandReading) -> Option<Self> {
+        Some(Self {
+            process_id: reading.terminal_process_id?,
+            thread_id: reading.thread_id,
+        })
+    }
+
+    // Asks `service`, the one the command runs on, to terminate the terminal, answering Codex's
+    // `terminated`. Fails as the service has no connection or its request fails.
+    async fn terminate(&self, service: &CodexService) -> Result<bool, CodexError> {
+        let connection = service.connection()?;
+        terminate_codex_running_command(&connection, &self.thread_id, &self.process_id).await
+    }
+}
+
 impl CodexDriver {
     /// Stops the command `params` names, whatever its cause, since Codex is told no words of it:
-    /// through its wrapper where one runs it, then with Codex's terminate, answered done once it
-    /// ended, a terminal Codex no longer holds included, with the parties the wrapper's stop
-    /// reached; otherwise as Codex's background terminal, answered done only on Codex's
-    /// `terminated: true`. A command whose item already ended, or whose process exited while its
-    /// item is still open, is answered done. Refused `agent.command.notStopped` when it still runs
-    /// or names no process to stop, as the session's live record is missing, and as the service's
-    /// request fails.
+    /// through its wrapper where one runs it, then with Codex's terminate of the terminal its
+    /// item's `processId` names, answered done once it ended, a terminal Codex no longer holds
+    /// included, with the parties the wrapper's stop reached; otherwise as Codex's background
+    /// terminal, answered done only on Codex's `terminated: true`. A command whose item already
+    /// ended, or whose process exited while its item is still open, is answered done, and so is
+    /// one whose item ended during the stop once its process ended within the wait. Refused
+    /// `agent.command.notStopped` when it still runs, or when its wrapper did not end it and its
+    /// open item names no terminal; fails as the session's live record is missing there, and as
+    /// the service's request fails.
     pub(crate) async fn stop_command(
         &self,
         params: StopCommandParams,
@@ -77,24 +104,25 @@ impl CodexDriver {
         else {
             match self.find_relayed(&params, CodexExecRelay::exited_command) {
                 // Its process ended on its own while its item is still open: the stop is done
-                // whatever Codex's terminate answers for the terminal it let go.
-                Some((service, _relay, command)) => {
-                    let connection = service.connection()?;
-                    terminate_codex_running_command(
-                        &connection,
-                        &command.thread_id,
-                        &command.terminal_process_id,
-                    )
-                    .await?;
+                // whatever Codex's terminate answers for the terminal it let go, and with none
+                // where the terminal cannot be named.
+                Some((service, _relay, _command)) => {
+                    let reading = self.read_running_command(&params).await;
+                    if let Some(terminal) = take_command_terminal(reading) {
+                        terminal.terminate(&service).await?;
+                    }
                 }
                 None => self.stop_background_terminal(&params).await?,
             }
             return Ok(StoppedCommandParties::default());
         };
         let executor = relay.executor();
+        // Taken first, so a process that ends during the read below is still seen.
         let exited = executor
             .as_ref()
             .and_then(|executor| executor.watch_started_exit(&command.executor_process_id));
+        // Read before the wrapper ends the command, since the item's end then drops its record.
+        let reading = self.read_running_command(&params).await;
         let (stop, parties) = match executor {
             Some(executor) => {
                 relay
@@ -108,18 +136,31 @@ impl CodexDriver {
             }
             None => (WrapperStop::UseExecutor, StoppedCommandParties::default()),
         };
-        // A command still running after its wrapper was asked is refused before Codex's terminate,
-        // which would kill the wrapper while it ends its command's group.
-        if matches!(stop, WrapperStop::StillRunning) {
-            return Err(not_stopped(&params.command_id).into());
-        }
-        let connection = service.connection()?;
-        let is_terminated = terminate_codex_running_command(
-            &connection,
-            &command.thread_id,
-            &command.terminal_process_id,
-        )
-        .await?;
+        let terminal = match stop {
+            // A command still running after its wrapper was asked is refused before Codex's
+            // terminate, which would kill the wrapper while it ends its command's group.
+            WrapperStop::StillRunning => return Err(not_stopped(&params.command_id).into()),
+            // The command ended: the terminate only has Codex record its terminal stopped.
+            WrapperStop::Ended => {
+                let Some(terminal) = take_command_terminal(reading) else {
+                    return Ok(parties);
+                };
+                Some(terminal)
+            }
+            // With no open row the item ended during the stop, so only the end checks below tell
+            // whether its process still runs.
+            WrapperStop::UseExecutor => match reading? {
+                Some(reading) => {
+                    let terminal = CommandTerminal::of(reading);
+                    Some(terminal.ok_or_else(|| not_stopped(&params.command_id))?)
+                }
+                None => None,
+            },
+        };
+        let is_terminated = match terminal {
+            Some(terminal) => terminal.terminate(&service).await?,
+            None => false,
+        };
         if is_terminated || matches!(stop, WrapperStop::Ended) {
             return Ok(parties);
         }
@@ -173,13 +214,7 @@ impl CodexDriver {
         &self,
         params: &RunningCommandParams,
     ) -> Result<(), DriverError> {
-        let inbound = self.slots.require_live(params.session_id)?;
-        let item_id = params.command_id.as_str().to_owned();
-        let reading = call_codex_lifecycle(&inbound, |reply| {
-            CodexLifecycleCall::ReadRunningCommand { item_id, reply }
-        })
-        .await?;
-        let Some(reading) = reading else {
+        let Some(reading) = self.read_running_command(params).await? else {
             return Ok(());
         };
         let Some(process_id) = reading.terminal_process_id else {
@@ -193,6 +228,22 @@ impl CodexDriver {
         } else {
             Err(not_stopped(&params.command_id).into())
         }
+    }
+
+    // The session's record of the command item `params` names, with the terminal id Codex
+    // reported for it; `None` where the session holds no open row for the item. Fails as the
+    // session's live record is missing or its task does not answer.
+    async fn read_running_command(
+        &self,
+        params: &RunningCommandParams,
+    ) -> Result<Option<CodexRunningCommandReading>, CodexError> {
+        let inbound = self.slots.require_live(params.session_id)?;
+        let item_id = params.command_id.as_str().to_owned();
+        call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::ReadRunningCommand {
+            item_id,
+            reply,
+        })
+        .await
     }
 
     // The service, relay and record of the command `params` names that `read` answers from a
@@ -257,6 +308,23 @@ pub(super) async fn write_input(
     )
     .with_detail(json!({ "commandId": command_id }))
     .into())
+}
+
+// The terminal `reading` names, for a stop whose answer does not depend on it; a failed read is
+// logged and names none.
+fn take_command_terminal(
+    reading: Result<Option<CodexRunningCommandReading>, CodexError>,
+) -> Option<CommandTerminal> {
+    match reading {
+        Ok(reading) => reading.and_then(CommandTerminal::of),
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "a stopped Codex command's terminal could not be read, so Codex is not told"
+            );
+            None
+        }
+    }
 }
 
 // The refusal of a stop whose command still runs.

@@ -79,8 +79,7 @@ pub(crate) enum CodexLifecycleCall {
     },
 }
 
-/// Where a running command runs, as the session's task read it, for a stop of its background
-/// terminal.
+/// Where a running command runs, as the session's task read it, for a stop of the command.
 pub(crate) struct CodexRunningCommandReading {
     /// The connection, or why the service has none.
     pub(crate) connection: Result<Arc<CodexAppServerConnection>, CodexError>,

@@ -21,7 +21,8 @@ use crate::exec_relay::executor::{QUEUE_STALL_BOUND, RelayConnectionId};
 // The first of two connections sends a request and closes; the executor answers it after the
 // close. The second's next request, under the same id, is answered, and the second never receives
 // the first's answer, which the executor wrote ahead of the second's. Killed by a detach that
-// removes every connection, and by an answer with no connection handed to another one.
+// removes every connection, by an answer with no connection handed to another one, and by a relay
+// that refuses a method its table does not name.
 #[tokio::test]
 async fn a_closed_connections_answer_reaches_no_one_and_the_other_goes_on() {
     let folder = tempfile::tempdir().expect("a test folder");
@@ -42,22 +43,22 @@ async fn a_closed_connections_answer_reaches_no_one_and_the_other_goes_on() {
     };
     assert_eq!(connections(), 2);
 
-    send_text(&mut closing, &metadata_request(2, "file:///closed")).await;
+    send_text(&mut closing, &metadata_batch_request(2, "file:///closed")).await;
     let orphan = next_forwarded(&mut fake).await;
     closing.close(None).await.expect("the client closes");
     poll_until(connections, |open| *open == 1).await;
-    fake.write(&json!({ "id": orphan["id"], "result": metadata(1) }))
+    fake.write(&json!({ "id": orphan["id"], "result": metadata_batch(1) }))
         .await;
 
-    send_text(&mut staying, &metadata_request(2, "file:///staying")).await;
+    send_text(&mut staying, &metadata_batch_request(2, "file:///staying")).await;
     let request = next_forwarded(&mut fake).await;
-    assert_eq!(request["params"]["path"], "file:///staying");
+    assert_eq!(request["params"]["paths"][0], "file:///staying");
     assert_ne!(request["id"], orphan["id"]);
-    fake.write(&json!({ "id": request["id"], "result": metadata(2) }))
+    fake.write(&json!({ "id": request["id"], "result": metadata_batch(2) }))
         .await;
     assert_eq!(
         next_text(&mut staying).await,
-        json!({ "id": 2, "result": metadata(2) }),
+        json!({ "id": 2, "result": metadata_batch(2) }),
         "the closed connection's answer reached the other"
     );
     assert_quiet(&mut staying).await;
@@ -132,19 +133,23 @@ async fn a_connection_that_stops_reading_holds_up_no_other_and_goes_only_past_it
         .expect("a queue its writer takes nothing from past the bound lets the connection go");
 }
 
-// A client's `fs/getMetadata` of `path` under `id`.
-fn metadata_request(id: u64, path: &str) -> Value {
-    json!({ "id": id, "method": "fs/getMetadata", "params": { "path": path, "sandbox": null } })
+// A client's `fs/getMetadataBatch` of the one `path` under `id`.
+fn metadata_batch_request(id: u64, path: &str) -> Value {
+    json!({
+        "id": id,
+        "method": "fs/getMetadataBatch",
+        "params": { "paths": [path], "sandbox": null },
+    })
 }
 
-// An `fs/getMetadata` result told apart by `modified_at_ms`.
-fn metadata(modified_at_ms: i64) -> Value {
-    json!({
+// An `fs/getMetadataBatch` result of one file, told apart by `modified_at_ms`.
+fn metadata_batch(modified_at_ms: i64) -> Value {
+    json!({ "results": [{ "Ok": {
         "isDirectory": false,
         "isFile": true,
         "isSymlink": false,
         "size": 1,
         "createdAtMs": 0,
         "modifiedAtMs": modified_at_ms,
-    })
+    }}] })
 }

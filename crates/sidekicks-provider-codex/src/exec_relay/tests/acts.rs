@@ -23,7 +23,7 @@ use sidekicks_provider::port::running_command_publisher::{
 };
 
 use super::{
-    CALL, EXECUTOR_PROCESS, THREAD, command_id, exited, initialized_executor, relay_reporting_to,
+    CALL, EXECUTOR_PROCESS, command_id, exited, initialized_executor, relay_reporting_to,
     session_threads,
 };
 use crate::exec_relay::RelayedCommand;
@@ -36,9 +36,7 @@ async fn resends_a_late_write_under_its_write_id() {
     let (executor, mut fake) = initialized_executor().await;
     let command = RelayedCommand {
         session_id: new_session_id(),
-        thread_id: THREAD.to_owned(),
         executor_process_id: EXECUTOR_PROCESS.to_owned(),
-        terminal_process_id: "7".to_owned(),
         accepts_input: true,
         has_terminal: true,
         service_start: 0,
@@ -87,9 +85,7 @@ async fn a_terminate_goes_to_the_owner_of_the_commands_tree() {
         CALL.to_owned(),
         RelayedCommand {
             session_id,
-            thread_id: THREAD.to_owned(),
             executor_process_id: EXECUTOR_PROCESS.to_owned(),
-            terminal_process_id: "7".to_owned(),
             accepts_input: false,
             has_terminal: false,
             service_start: 0,

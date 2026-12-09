@@ -1,6 +1,6 @@
-//! The methods the relay and its executor exchange: the one table of the methods a client may send,
-//! as the executor's router serves them, each with how the relay carries it, and the names of the
-//! executor's own messages the relay reads.
+//! The methods the relay and its executor exchange: the one table of the client methods the relay
+//! carries specially, each with how it carries it, every other passed on for the executor to
+//! answer, and the names of the executor's own messages the relay reads.
 
 /// The handshake every executor connection opens with.
 pub(super) const INITIALIZE_METHOD: &str = "initialize";
@@ -75,7 +75,7 @@ pub(super) enum ClientMethod {
     /// `fs/watchMissing`, joined into the one watch the relay keeps on the executor and answered
     /// by the relay.
     WatchMissing,
-    /// Any other method the executor serves, passed on under the relay's request id.
+    /// Any other method, passed on under the relay's request id for the executor to answer.
     Passed,
 }
 
@@ -117,9 +117,10 @@ impl ClientMethod {
         Some(NamedId { kind, mints })
     }
 
-    /// How the relay carries `method`; `None` for a method the executor does not serve.
-    pub(super) fn of(method: &str) -> Option<Self> {
-        Some(match method {
+    /// How the relay carries `method`: by its own name for one the relay carries specially, else
+    /// passed on, so the executor answers every method it does not, in its own words.
+    pub(super) fn of(method: &str) -> Self {
+        match method {
             INITIALIZE_METHOD => Self::Initialize,
             INITIALIZED_METHOD => Self::Initialized,
             "process/start" => Self::ProcessStart,
@@ -130,21 +131,7 @@ impl ClientMethod {
             FS_CLOSE_METHOD => Self::FileClose,
             "http/request" => Self::HttpRequest,
             FS_WATCH_MISSING_METHOD => Self::WatchMissing,
-            "environment/info"
-            | "environment/status"
-            | "environmentConfig/read"
-            | "capabilityRoots/discoverV1"
-            | "capabilities/discoverV2"
-            | "fs/readFile"
-            | "fs/writeFile"
-            | "fs/createDirectory"
-            | "fs/getMetadata"
-            | "fs/canonicalize"
-            | "fs/readDirectory"
-            | "fs/walk"
-            | "fs/remove"
-            | "fs/copy" => Self::Passed,
-            _ => return None,
-        })
+            _ => Self::Passed,
+        }
     }
 }

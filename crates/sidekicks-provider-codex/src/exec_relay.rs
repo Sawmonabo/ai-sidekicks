@@ -7,8 +7,9 @@
 //! processes a dropped connection's resume by the same environment takes back, and
 //! sends each one's requests, processes, open files and http requests on under ids of its own, so
 //! every connection's answers and the executor's messages naming its ids come back to it alone
-//! under its own ids; every connection's missing-path watch joins one on the executor. It refuses
-//! what the executor does not serve, so no connection's message closes the executor's one
+//! under its own ids; every connection's missing-path watch joins one on the executor. A method the
+//! relay does not carry specially goes on for the executor to answer, and a client's notification
+//! other than `initialized` is dropped, so no connection's message closes the executor's one
 //! connection. Every other message passes unchanged but two: a command's start, rewritten to run
 //! under the command wrapper, and a terminate, held until the wrapper ended the command.
 //! A command whose service was restarted while it ran is ended by the relay at its process's end,
@@ -51,7 +52,7 @@ use self::executor::{
     CodexExecutor, ConnectionHold, DETACHED_CONNECTION_HOLD, DetachedClient, ProcessEnd,
     RelayConnectionId,
 };
-use self::message::{MessageHead, RoutedMessage, text_of};
+use self::message::{MessageHead, RoutedMessage};
 use self::methods::{ClientMethod, INITIALIZED_METHOD};
 use crate::app_server_protocol::EnvironmentAddParams;
 use crate::service::home::CodexHomeKind;
@@ -108,17 +109,14 @@ pub(crate) struct RelayedThread {
     pub(crate) is_side_question: bool,
 }
 
-/// A command the relay started under its call's id: where it runs and what names it.
+/// A command the relay started under its call's id: its session and the executor's process. Its
+/// conversation and Codex's terminal id are the command item's, which the session's row keeps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RelayedCommand {
     /// The session.
     pub(crate) session_id: SessionId,
-    /// The conversation that ran it.
-    pub(crate) thread_id: String,
     /// The executor's handle on its process, the relay's own id for it.
     pub(crate) executor_process_id: String,
-    /// Codex's own id for its process, which its background terminal carries.
-    pub(crate) terminal_process_id: String,
     /// Whether the executor writes the person's input to it: it runs on a terminal or keeps its
     /// input open.
     pub(crate) accepts_input: bool,
@@ -353,13 +351,13 @@ impl CodexExecRelay {
     /// Carries one of the connection `connection`'s messages to `executor`: an `initialize` is
     /// answered to that connection with the executor's own under a session of the connection's,
     /// opened, or resumed with a dropped connection's processes, a missing-path watch joins the
-    /// executor's one on a task of its own, every other request the executor serves goes on under
-    /// a relay id and the relay's id for any process, file or http request it names, a start and a
-    /// terminate through their tasks, and an answer only to a request asked of the connection. A
-    /// request the executor does not serve is answered `-32601`, a line that is no message
-    /// `-32600`, and a relayed request once the executor ended the error naming its end; a
-    /// notification is dropped, since the relay sent its own `initialized` and the executor closes
-    /// its one connection at any other.
+    /// executor's one on a task of its own, every other request goes on under a relay id and the
+    /// relay's id for any process, file or http request it names, for the executor to answer, a
+    /// start and a terminate through their tasks, and an answer only to a request asked of the
+    /// connection. A request the relay carries specially whose params do not read is answered
+    /// `-32602`, a line that is no message `-32600`, and a relayed request once the executor ended
+    /// the error naming its end; a notification is dropped, since the relay sent its own
+    /// `initialized` and the executor closes its one connection at any other.
     async fn take_client_message(
         &self,
         executor: &Arc<CodexExecutor>,
@@ -368,24 +366,14 @@ impl CodexExecRelay {
     ) {
         let line = one_line(text);
         let Some(message) = RoutedMessage::read(&line) else {
-            refuse_unreadable(executor, connection, &line);
+            pass_or_refuse_unreadable(executor, connection, &line).await;
             return;
         };
         let Some(relay) = self.me.upgrade() else {
             return;
         };
         let (id, method) = match (message.id, message.method.as_deref()) {
-            (Some(id), Some(name)) => {
-                let Some(method) = ClientMethod::of(name) else {
-                    let refusal = json!({ "id": id, "error": {
-                        "code": JsonRpcErrorCode::MethodNotFound.code(),
-                        "message": format!("The Codex executor does not serve {name}."),
-                    }});
-                    executor.answer_connection(connection, refusal.to_string());
-                    return;
-                };
-                (id, method)
-            }
+            (Some(id), Some(name)) => (id, ClientMethod::of(name)),
             (Some(id), None) => {
                 if executor.takes_client_answer(connection, id) {
                     forward(executor, line).await;
@@ -406,7 +394,7 @@ impl CodexExecRelay {
                 return;
             }
             (None, None) => {
-                refuse_unreadable(executor, connection, &line);
+                pass_or_refuse_unreadable(executor, connection, &line).await;
                 return;
             }
         };
@@ -434,12 +422,6 @@ impl CodexExecRelay {
             tokio::spawn(executor.join_missing_watch(connection, id, message.params.as_ref()));
             return;
         }
-        let own_process_id = message
-            .params
-            .as_ref()
-            .and_then(|params| params.process_id)
-            .filter(|_started| method == ClientMethod::ProcessStart)
-            .and_then(text_of);
         let (line, is_minted) = match executor.relay_client_request(
             connection,
             &line,
@@ -457,17 +439,7 @@ impl CodexExecRelay {
             ClientMethod::ProcessStart => {
                 #[cfg(test)]
                 self.process_starts.fetch_add(1, Ordering::Relaxed);
-                match own_process_id {
-                    Some(own_process_id) => {
-                        tokio::spawn(relay.forward_process_start(
-                            Arc::clone(executor),
-                            line,
-                            own_process_id,
-                            is_minted,
-                        ));
-                    }
-                    None => forward(executor, line).await,
-                }
+                tokio::spawn(relay.forward_process_start(Arc::clone(executor), line, is_minted));
             }
             ClientMethod::ProcessTerminate => {
                 tokio::spawn(relay.forward_terminate(Arc::clone(executor), line));
@@ -797,13 +769,28 @@ fn one_line(text: String) -> String {
     }
 }
 
-// Answers the connection `connection`'s `line` the relay cannot read: a request whose id and
-// method read but whose params do not, under its own id as params the executor refuses, so its
-// caller is not left waiting; any other as the executor answers a line that is no JSON-RPC
-// message, under the id -1.
-fn refuse_unreadable(executor: &CodexExecutor, connection: RelayConnectionId, line: &str) {
+// Carries the connection `connection`'s `line` the relay cannot read: a request whose id and
+// method read and whose method the relay only passes on goes on under a relay id, whatever its
+// params, for the executor to answer; one the relay carries specially is answered under its own id
+// as params the executor refuses, so its caller is not left waiting; any other as the executor
+// answers a line that is no JSON-RPC message, under the id -1.
+async fn pass_or_refuse_unreadable(
+    executor: &CodexExecutor,
+    connection: RelayConnectionId,
+    line: &str,
+) {
     let request_id = MessageHead::read(line).and_then(|head| head.id.zip(head.method));
     let refusal = match request_id {
+        // A passed method names no id the relay mints, so none of its params is read.
+        Some((id, method)) if ClientMethod::of(&method) == ClientMethod::Passed => {
+            match executor.relay_client_request(connection, line, id, ClientMethod::Passed, None) {
+                Ok((relayed, _is_minted)) => forward(executor, relayed).await,
+                Err(answer) => {
+                    executor.answer_connection(connection, answer);
+                }
+            }
+            return;
+        }
         Some((id, _method)) => json!({ "id": id, "error": {
             "code": JsonRpcErrorCode::InvalidParams.code(),
             "message": "The request's params cannot be read.",
