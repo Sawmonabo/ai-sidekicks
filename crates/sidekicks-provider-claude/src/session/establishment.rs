@@ -8,6 +8,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use jiff::Timestamp;
 use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::machine::settings::ProviderRowValues;
@@ -160,6 +161,8 @@ struct ClaudeSessionStart {
     requested_spawn: ClaudeRequestedSpawn,
     // The turn a resume's process continues; `None` for any other start.
     continued_turn: Option<ClaudeContinuedTurn>,
+    // When the bring-up began, read once before its spawn.
+    began_at: Timestamp,
 }
 
 /// A resume's result, and whether the resume brought the process it answers up itself.
@@ -207,6 +210,8 @@ pub(crate) struct ClaudeSpawnRequest {
     pub(crate) continued_turn: Option<ClaudeContinuedTurn>,
     /// The home holding the resumed conversation, where it is not the account's own.
     pub(crate) conversation_home: Option<PathBuf>,
+    /// When the bring-up began, read once before its spawn.
+    pub(crate) began_at: Timestamp,
 }
 
 impl ClaudeSessionEstablishment {
@@ -244,6 +249,7 @@ impl ClaudeSessionEstablishment {
             effort: params.effort.map(FreeFormText::into_string),
             continued_turn: None,
             conversation_home: None,
+            began_at: Timestamp::now(),
         };
         let output_speed = params.output_speed.map(FreeFormText::into_string);
         let spawned_version = self
@@ -406,6 +412,7 @@ impl ClaudeSessionEstablishment {
             resumed_binding_id: None,
             requested_spawn,
             continued_turn: request.continued_turn,
+            began_at: request.began_at,
         })
     }
 
@@ -466,6 +473,7 @@ impl ClaudeSessionEstablishment {
             resumed_binding_id,
             requested_spawn,
             continued_turn,
+            began_at,
         } = start;
         let session_id = legs.session_id;
         let sources = &self.sources;
@@ -728,6 +736,9 @@ impl ClaudeSessionEstablishment {
             self.end_unadopted_live(&started, &live).await;
             return Err(ClaudeEstablishmentError::Closed);
         }
+        self.task_services
+            .idle_sleep
+            .note_awake(session_id, &live.channel, began_at);
         self.adopt(&live, stream, band, receiver, level_reports, &started)
             .await;
         self.task_services.ignored_settings.follow(
@@ -764,7 +775,6 @@ impl ClaudeSessionEstablishment {
         {
             channel.follow(pinned);
         }
-        self.task_services.idle_sleep.note_awake(session_id);
         self.inspector_reads.keep_spawn(
             live,
             started.settings_readback.auto_memory_enabled,

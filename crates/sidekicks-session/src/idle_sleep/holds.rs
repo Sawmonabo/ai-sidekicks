@@ -4,8 +4,10 @@
 //! The holds the daemon's own parts register are counted by the idle sleep itself.
 
 use jiff::Timestamp;
-use jiff::tz::TimeZone;
+use rusqlite::Connection;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemState;
+use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::driver::contract::ProviderDriver;
@@ -13,7 +15,7 @@ use sidekicks_provider::driver::idle_sleep::KeptSchedule;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
 use crate::idle_sleep::IdleSleepError;
-use crate::idle_sleep::kept_schedules::{final_hold_end, holds_awake};
+use crate::idle_sleep::kept_schedules::holds_awake;
 use crate::queue_store::QueueItemReader;
 use crate::run::live_count::is_live;
 use crate::run::read::RunStateReader;
@@ -28,26 +30,55 @@ pub(super) struct HoldSources<'sources> {
     pub(super) driver: &'sources dyn ProviderDriver,
 }
 
-/// What one read of a session's holds found: whether one holds the session awake, the timed fires
-/// its provider keeps, which the idle sleep stores for the session, and where a recurring job's
-/// final-run hold already ended.
+/// What one read of a session's holds found: whether one holds the session awake, and the timed
+/// fires its provider keeps, which the idle sleep stores for the session.
 pub(super) struct SessionHolds {
     /// Whether anything holds the session awake.
     pub(super) is_held: bool,
     /// The timed fires the provider keeps.
     pub(super) schedules: Vec<KeptSchedule>,
-    /// The latest end, at or before the read, of a recurring job's final-run hold, from which the
-    /// idle limit counts even where no check fell inside the hold; `None` where none has ended.
-    pub(super) final_hold_ended_at: Option<Timestamp>,
 }
 
-/// Reads every hold on `session_id` at `now`, its timed fires matched in `zone`. Fails as the
-/// driver's read, the pool or the read fails.
+/// A session's live runs as one read found them, each by its id and state in id order, so two
+/// reads compare equal only where no run started, ended or moved between them.
+pub(super) type LiveRunStates = Vec<(RunId, RunState)>;
+
+/// Reads `session_id`'s live runs on `reader`, each by its id and state in id order. Fails when
+/// SQLite refuses the read or a stored run does not read.
+fn read_live_run_states(
+    reader: &Connection,
+    session_id: &SessionId,
+) -> rusqlite::Result<LiveRunStates> {
+    let mut runs: LiveRunStates = RunStateReader::new(reader)
+        .list_live_runs(Some(session_id))?
+        .into_iter()
+        .map(|live| (live.run_id, live.run.state))
+        .collect();
+    runs.sort_unstable_by_key(|(run_id, _)| *run_id);
+    Ok(runs)
+}
+
+/// Reads `session_id`'s live runs on `pool`, as [`read_live_run_states`] does. Fails as the pool
+/// or the read fails.
+pub(super) async fn read_live_runs(
+    pool: &DatabaseReadPool,
+    session_id: SessionId,
+) -> Result<LiveRunStates, IdleSleepError> {
+    pool.read(
+        ReadLength::Short,
+        move |reader| -> Result<LiveRunStates, IdleSleepError> {
+            Ok(read_live_run_states(reader, &session_id)?)
+        },
+    )
+    .await
+}
+
+/// Reads every hold on `session_id` at `now`. Fails as the driver's read, the pool or the read
+/// fails.
 pub(super) async fn read_session_holds(
     sources: &HoldSources<'_>,
     session_id: SessionId,
     now: Timestamp,
-    zone: &TimeZone,
 ) -> Result<SessionHolds, IdleSleepError> {
     let provider_holds = sources.driver.idle_sleep_holds(session_id).await?;
     let is_held_in_store = sources
@@ -55,10 +86,9 @@ pub(super) async fn read_session_holds(
         .read(
             ReadLength::Short,
             move |reader| -> Result<bool, IdleSleepError> {
-                let is_turn_in_flight = RunStateReader::new(reader)
-                    .list_live_runs(Some(&session_id))?
+                let is_turn_in_flight = read_live_run_states(reader, &session_id)?
                     .iter()
-                    .any(|live| is_live(live.run.state));
+                    .any(|(_, state)| is_live(*state));
                 // A message the run has not taken yet; one not delivered is the person's to resend.
                 let is_message_waiting = !QueueItemReader::new(reader)
                     .list(&session_id, None, Some(QueueItemState::Queued))?
@@ -74,23 +104,9 @@ pub(super) async fn read_session_holds(
         || provider_holds
             .schedules
             .iter()
-            .any(|schedule| holds_awake(schedule, now, zone));
-    // A final-run hold ends after its job's expiry, so a job not yet expired is never read for it.
-    let final_hold_ended_at = provider_holds
-        .schedules
-        .iter()
-        .filter(|schedule| {
-            matches!(
-                schedule,
-                KeptSchedule::Recurring { expires_at: Some(expires_at), .. } if *expires_at < now
-            )
-        })
-        .filter_map(|schedule| final_hold_end(schedule, zone))
-        .filter(|hold_end| *hold_end <= now)
-        .max();
+            .any(|schedule| holds_awake(schedule, now));
     Ok(SessionHolds {
         is_held,
         schedules: provider_holds.schedules,
-        final_hold_ended_at,
     })
 }

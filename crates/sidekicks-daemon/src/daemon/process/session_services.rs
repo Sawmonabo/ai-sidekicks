@@ -713,10 +713,11 @@ pub(crate) async fn start_session_attachments(
 
 impl SessionAttachments {
     /// Stops the idle sleep, waiting for each session's stop or wake under way, so it runs before
-    /// the scheduler's stop and the drivers' shutdown; then stops every follow and waits for the
-    /// work under way, the file search's listings and the usage record's token-limit stops among
-    /// it, and ends `workspaces`' watch, then waits for every write it already sent to be
-    /// recorded; answers each task that ended abnormally, every one having stopped.
+    /// the scheduler's stop and the drivers' shutdown, the daemon's stop storing each awake
+    /// session's kept fires later, just before the drivers shut down; then stops every follow and
+    /// waits for the work under way, the file search's listings and the usage record's token-limit
+    /// stops among it, and ends `workspaces`' watch, then waits for every write it already sent to
+    /// be recorded; answers each task that ended abnormally, every one having stopped.
     pub(crate) async fn stop(
         self,
         services: &mut SessionServices,

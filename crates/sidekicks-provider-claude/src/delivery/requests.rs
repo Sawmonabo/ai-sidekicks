@@ -5,7 +5,8 @@
 //! attributed to its run's execution on the session's task and handed to its service on a task of
 //! its own once admitted; with no service registered an ask stays pending at Claude Code, while a
 //! question or a plan is refused. The pending requests are the session's open asks, which a
-//! `Send now` row waits out.
+//! `Send now` row waits out. The list of the session's jobs a turn's end reports goes to the idle
+//! sleep, answered at once with no decision.
 
 use std::error::Error;
 use std::io;
@@ -63,6 +64,7 @@ use crate::hooks::command_capture::ClaudeCommandWindows;
 use crate::hooks::registration::ClaudeHookCallback as RegisteredHook;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
 use crate::session::errors::ClaudeSessionError;
+use crate::session::idle_sleep::ClaudeIdleSleep;
 use crate::session::state::LiveClaudeSession;
 use crate::session::tool_server_calls::{ClaudeToolServerCallContext, ClaudeToolServerCalls};
 use crate::session::transport::channel::ClaudeProcessChannel;
@@ -98,6 +100,8 @@ pub(crate) struct ClaudeInboundRequestsDependencies {
     /// The windows of the commands that run with no wrapper, which a refusal before the call ran
     /// closes with no after-capture.
     pub(crate) command_windows: Arc<ClaudeCommandWindows>,
+    /// The idle sleep, which takes the list of the session's jobs each turn's end reports.
+    pub(crate) idle_sleep: Arc<ClaudeIdleSleep>,
 }
 
 /// The live session a request event came from, as the requests read it.
@@ -479,14 +483,28 @@ impl ClaudeInboundRequests {
         callback: &ClaudeHookCallback,
     ) {
         let session_id = session.stream.session_id();
-        let input = read_input(callback.input.as_deref());
-        let run = attribute_claude_request(
-            &self.dependencies.routes,
-            session_id,
-            read_non_empty_string(&input, "agent_id"),
-        );
+        // Read only by the hooks that take the input whole; a turn end's reads its job list alone.
+        let read_attributed = || {
+            let input = read_input(callback.input.as_deref());
+            let run = attribute_claude_request(
+                &self.dependencies.routes,
+                session_id,
+                read_non_empty_string(&input, "agent_id"),
+            );
+            (input, run)
+        };
         match callback.callback_id.as_deref().and_then(RegisteredHook::of) {
+            Some(RegisteredHook::ReadJobsAtStop) => {
+                self.dependencies.idle_sleep.take_turn_end_jobs(
+                    session_id,
+                    &session.channel,
+                    callback.input.as_deref(),
+                );
+                self.answer(session, request_id, &Value::Object(Map::new()))
+                    .await;
+            }
             Some(RegisteredHook::QuestionBridge) => {
+                let (input, run) = read_attributed();
                 if input.get("tool_name").and_then(Value::as_str) != Some(CLAUDE_QUESTION_TOOL_NAME)
                 {
                     // A daemon tool at Sandboxed runs only on this hook's allow.
@@ -513,6 +531,7 @@ impl ClaudeInboundRequests {
                 .await;
             }
             Some(RegisteredHook::PermissionDenied) => {
+                let (input, run) = read_attributed();
                 // Auto mode refused the call before it ran.
                 if let Some(tool_use_id) = read_non_empty_string(&input, "tool_use_id") {
                     self.close_unrun(session_id, tool_use_id);

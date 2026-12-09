@@ -71,6 +71,8 @@ pub(crate) enum ClaudeHookCallback {
     SettingsChanged,
     /// Refuses a message call aimed at another session, pointing the model at `session_send`.
     PeerSend,
+    /// Hands the idle sleep the session's jobs Claude Code lists as the session's turn ends.
+    ReadJobsAtStop,
 }
 
 /// A dialog the daemon declares it draws, by the choice it asks the person.
@@ -84,12 +86,12 @@ pub(crate) enum ClaudeDialogKind {
 
 /// The `initialize` request a session's process is brought up with: the daemon's hooks (a failed
 /// helper call's among them, which forgets what the call asked for, the send hook on the message
-/// tool, which refuses a message to another session, and a settings file's change, after which the
-/// dropped settings are read again), the session's helper
-/// definitions, the two dialogs the console draws, and the per-task stop the console offers, and
-/// the tool servers the daemon hosts in-process, by name, the daemon's own tool server's calls
-/// bounded only by Claude Code's own cap. The helper hold, on the helper and message tools, is
-/// registered only where the policy limits helpers at once.
+/// tool, which refuses a message to another session, a settings file's change, after which the
+/// dropped settings are read again, and a turn's end, whose list of the session's jobs the idle
+/// sleep reads), the session's helper definitions, the two dialogs the console draws, and the
+/// per-task stop the console offers, and the tool servers the daemon hosts in-process, by name,
+/// the daemon's own tool server's calls bounded only by Claude Code's own cap. The helper hold, on
+/// the helper and message tools, is registered only where the policy limits helpers at once.
 pub(crate) fn compose_claude_initialize_request(
     subagent_policy: Option<&SubagentPolicy>,
     in_process_servers: Vec<String>,
@@ -168,6 +170,7 @@ pub(crate) fn compose_claude_initialize_request(
                 Some(CLAUDE_SETTINGS_SOURCES_MATCHER.to_owned()),
                 ClaudeHookCallback::SettingsChanged,
             )],
+            stop: vec![unheld(None, ClaudeHookCallback::ReadJobsAtStop)],
         }),
         agents,
         supported_dialog_kinds: Some(
@@ -194,7 +197,7 @@ pub(crate) fn compose_claude_initialize_request(
 
 impl ClaudeHookCallback {
     /// Every hook, so a callback id is read back against each.
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::PauseBeforeTool,
         Self::PauseAfterBatch,
         Self::HelperLimit,
@@ -208,6 +211,7 @@ impl ClaudeHookCallback {
         Self::HelperCallFailed,
         Self::SettingsChanged,
         Self::PeerSend,
+        Self::ReadJobsAtStop,
     ];
 
     /// The callback id the hook is registered under.
@@ -226,6 +230,7 @@ impl ClaudeHookCallback {
             Self::HelperCallFailed => "sidekicks-helper-call-failed",
             Self::SettingsChanged => "sidekicks-settings-changed",
             Self::PeerSend => "sidekicks-peer-send",
+            Self::ReadJobsAtStop => "sidekicks-read-jobs-at-stop",
         }
     }
 

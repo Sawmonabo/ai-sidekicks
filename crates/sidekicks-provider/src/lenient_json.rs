@@ -55,7 +55,9 @@ struct KeyReplayingMap<A> {
 #[derive(Debug)]
 pub struct LenientList<T>(pub Vec<T>);
 
-/// One element of a lenient list: `None` when it reads as another shape.
+/// One element of a lenient list: `None` when it reads as another shape. As a list's element type,
+/// `LenientList<LenientElement<T>>`, it keeps every element of the array, each read or not, for a
+/// reader that takes a list only when all of it reads.
 pub struct LenientElement<T>(pub Option<T>);
 
 /// Reads a struct only from a JSON object, through its derived `Deserialize`, and any other shape
@@ -314,6 +316,12 @@ impl<'de, T: Lenient> Visitor<'de> for LenientVisitor<LenientList<T>> {
 impl<T: Lenient> Lenient for LenientList<T> {
     fn read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Self>, D::Error> {
         deserializer.deserialize_any(LenientVisitor::<Self>(PhantomData))
+    }
+}
+
+impl<T: Lenient> Lenient for LenientElement<T> {
+    fn read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Self>, D::Error> {
+        T::read(deserializer).map(|element| Some(Self(element)))
     }
 }
 

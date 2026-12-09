@@ -8,6 +8,7 @@
 use std::error::Error;
 use std::sync::Arc;
 
+use jiff::Timestamp;
 use serde_json::Map;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -118,6 +119,7 @@ impl ClaudeSessionEstablishment {
             resumed_binding_id: None,
             requested_spawn: predecessor.requested_spawn.clone(),
             continued_turn: None,
+            began_at: Timestamp::now(),
         };
         let rebind = |resume_handle: &str, left: Vec<LeftConversation>| RuntimeBindingRebind {
             binding_id: params.binding_id.clone(),

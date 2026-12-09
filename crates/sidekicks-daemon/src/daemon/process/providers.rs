@@ -486,6 +486,9 @@ pub(crate) fn register_driver_ports(
         .register(owners.tool_call_statuses)?;
     ports.held_tool_calls.register(owners.held_tool_calls)?;
     ports.agent_tree_lookup.register(owners.agent_tree_lookup)?;
+    ports
+        .session_schedule_stores
+        .register(Arc::clone(&owners.idle_sleep) as _)?;
     ports.session_wakes.register(owners.idle_sleep)?;
     ports.session_resumes.register(owners.session_resumes)?;
     ports.database_writer.register(Arc::clone(&owners.writer))?;

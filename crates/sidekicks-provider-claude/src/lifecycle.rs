@@ -376,6 +376,9 @@ impl ClaudeDriver {
         let reviewer = Arc::new(ClaudeReviewerCapture::new(Arc::clone(
             &ports.reviewer_denials,
         )));
+        let idle_sleep = Arc::new(ClaudeIdleSleep::new(Arc::clone(
+            &ports.session_schedule_stores,
+        )));
         let requests = Arc::new(ClaudeInboundRequests::new(
             ClaudeInboundRequestsDependencies {
                 dispatch: Arc::clone(dispatch),
@@ -392,6 +395,7 @@ impl ClaudeDriver {
                     path_rules: PathRules::NATIVE,
                 },
                 command_windows: Arc::clone(&command_windows),
+                idle_sleep: Arc::clone(&idle_sleep),
             },
         ));
         let message_taken = Arc::clone(&ports.message_taken);
@@ -452,7 +456,6 @@ impl ClaudeDriver {
                 Arc::clone(ports),
             );
             let slots = restarts.slots().clone();
-            let idle_sleep = Arc::new(ClaudeIdleSleep::default());
             let inboxes = Arc::new(ClaudeSessionInboxes::new(
                 Arc::clone(&self.inbox_addresser) as Arc<dyn SessionInboxAddresser>,
                 Arc::clone(&ports.session_wakes),

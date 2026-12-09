@@ -30,6 +30,7 @@ pub mod session_level_follower;
 pub mod session_message_reading_publisher;
 pub mod session_resume_reader;
 pub mod session_rules;
+pub mod session_schedule_store;
 pub mod session_wake;
 pub mod tool_call_status_publisher;
 pub mod tool_server_route;

@@ -18,8 +18,6 @@ base16ct.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 console.workspace = true
-# The cron matches of a provider's recurring job, which the idle sleep waits on.
-croner.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 hpke.workspace = true

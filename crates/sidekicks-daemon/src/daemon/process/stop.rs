@@ -171,11 +171,11 @@ pub(crate) enum CrashMonitorEndFailure {
 /// file recount, whose watermark a clean end stores, the renames' name pushes, the highlighter, the
 /// terminals, the provider accounts' sign-ins, the start's sweep of new accounts' homes and the
 /// account observer, the scheduler, the working-folder watch, the projects list, the search index,
-/// the MCP binding edits' settle pass, the MCP server sign-ins, the drivers, the person's Stop's
-/// drain of the live runs, the turn end captures under way, the git trees a failed call left and,
-/// last, the kept worktrees' reads. The drivers are told `reason`'s intent, once a stop the person
-/// asked for over the socket since has replaced a restart, which writes the intent there. Answers
-/// each step's failure, every step having run.
+/// the MCP binding edits' settle pass, the MCP server sign-ins, the store of each awake session's
+/// timed fires, the drivers, the person's Stop's drain of the live runs, the turn end captures
+/// under way, the git trees a failed call left and, last, the kept worktrees' reads. The drivers
+/// are told `reason`'s intent, once a stop the person asked for over the socket since has replaced
+/// a restart, which writes the intent there. Answers each step's failure, every step having run.
 pub(crate) async fn stop_work(
     process: &mut DaemonProcess,
     reason: DaemonStopReason,
@@ -523,6 +523,17 @@ pub(crate) async fn stop_work(
             .stop_record
             .write_step(DaemonStopStep::Providers)
             .await;
+        // Each awake session's timed fires, as its driver keeps them now, before it forgets them.
+        if let Some(session) = &process.session
+            && let Err(failure) = wait_within(
+                remaining(),
+                "session timed fires",
+                session.idle_sleep.store_awake_schedules(),
+            )
+            .await
+        {
+            failures.push(failure);
+        }
         shut_down_drivers(&drivers, reason.driver_intent(), remaining()).await;
     }
     // After the drivers, so no provider runs on; before the captures stop, so a drained turn end

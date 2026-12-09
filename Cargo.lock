@@ -8992,7 +8992,6 @@ dependencies = [
  "blake3",
  "bytes",
  "console",
- "croner",
  "futures",
  "getrandom 0.4.3",
  "hpke",

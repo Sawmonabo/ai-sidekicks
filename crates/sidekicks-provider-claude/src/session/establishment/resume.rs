@@ -76,7 +76,10 @@ impl ClaudeSessionEstablishment {
     ) -> Result<ClaudeResumeAnswer, DriverError> {
         let session_id = params.session_id;
         let schedules = std::mem::take(&mut params.kept_schedules);
-        let answer = match self.try_resume(params).await {
+        // One instant for the process's start and the schedules, read before the resume, so a job
+        // expiring during it is kept rather than dropped where Claude Code restored it.
+        let began_at = Timestamp::now();
+        let answer = match self.try_resume(params, began_at).await {
             Ok(answer) => answer,
             Err(
                 error @ ClaudeEstablishmentError::Port(PortRegistrationError::NotRegistered(_)),
@@ -94,15 +97,17 @@ impl ClaudeSessionEstablishment {
         if matches!(answer.result, DriverResumeResult::Resumed { .. }) {
             self.task_services
                 .idle_sleep
-                .seed_schedules(session_id, schedules, Timestamp::now());
+                .seed_schedules(session_id, schedules, began_at);
         }
         Ok(answer)
     }
 
-    // A resume's bring-up; its failures are the caller's to answer through the `Failed` arm.
+    // A resume's bring-up, begun at `began_at`; its failures are the caller's to answer through
+    // the `Failed` arm.
     async fn try_resume(
         &self,
         params: ResumeSessionParams,
+        began_at: Timestamp,
     ) -> Result<ClaudeResumeAnswer, ClaudeEstablishmentError> {
         let session_id = params.session_id;
         let binding_id = params.binding_id.clone();
@@ -192,6 +197,7 @@ impl ClaudeSessionEstablishment {
             effort: None,
             continued_turn,
             conversation_home: read_claude_conversation_home(&params.runtime_metadata),
+            began_at,
         };
         let output_speed = params.output_speed.map(FreeFormText::into_string);
         let (started, session_position) = self

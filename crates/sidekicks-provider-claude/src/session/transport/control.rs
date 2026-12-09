@@ -287,6 +287,9 @@ pub(crate) struct ClaudeHooks {
     /// When a settings file changes, before Claude Code loads it again.
     #[serde(rename = "ConfigChange", skip_serializing_if = "Vec::is_empty")]
     pub(crate) config_change: Vec<ClaudeHookMatcher>,
+    /// As the session's turn ends.
+    #[serde(rename = "Stop", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) stop: Vec<ClaudeHookMatcher>,
 }
 
 /// One hook matcher: which tool names it runs on, the callbacks it calls and how long Claude Code

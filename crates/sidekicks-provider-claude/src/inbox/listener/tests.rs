@@ -86,7 +86,9 @@ async fn a_frame_to_a_sleeping_session_wakes_it_and_arrives_from_the_daemon_s_in
         Arc::new(addresser),
         wakes,
         slots,
-        Arc::new(ClaudeIdleSleep::default()),
+        Arc::new(ClaudeIdleSleep::new(Arc::new(PortRegistration::new(
+            "session schedule stores",
+        )))),
         Arc::clone(&readings),
     ));
     inboxes.bind(session_id).await;

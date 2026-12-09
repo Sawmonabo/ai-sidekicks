@@ -58,6 +58,7 @@ use crate::port::session_level_follower::SessionLevelFollower;
 use crate::port::session_message_reading_publisher::SessionMessageReadingPublisher;
 use crate::port::session_resume_reader::SessionResumeReader;
 use crate::port::session_rules::SessionRulePort;
+use crate::port::session_schedule_store::SessionScheduleStore;
 use crate::port::session_wake::SessionWaker;
 use crate::port::tool_call_status_publisher::ToolCallStatusPublisher;
 use crate::port::tool_server_route::ToolServerRoute;
@@ -296,6 +297,9 @@ pub struct DriverPorts {
     /// The idle sleep's wake of a sleeping session for a message its inbox received; a driver that
     /// finds it unregistered refuses the message.
     pub session_wakes: Arc<PortRegistration<Arc<dyn SessionWaker>>>,
+    /// The idle sleep's store of a session's kept schedules, which a driver calls as the timed
+    /// fires it keeps change; a driver that finds it unregistered leaves them to the next check.
+    pub session_schedule_stores: Arc<PortRegistration<Arc<dyn SessionScheduleStore>>>,
     /// The stored resume and kept schedules of a sleeping session a driver holds nothing for in
     /// memory; a driver that finds it unregistered fails the wake.
     pub session_resumes: Arc<PortRegistration<Arc<dyn SessionResumeReader>>>,
@@ -397,6 +401,7 @@ impl DriverPorts {
             context_readings: Arc::new(PortRegistration::new("context readings")),
             session_message_readings: Arc::new(PortRegistration::new("session message readings")),
             session_wakes: Arc::new(PortRegistration::new("session wakes")),
+            session_schedule_stores: Arc::new(PortRegistration::new("session schedule stores")),
             session_resumes: Arc::new(PortRegistration::new("session resumes")),
             database_writer: Arc::new(PortRegistration::new("database writer")),
             permission_asks: Arc::new(PortRegistration::new("permission asks")),

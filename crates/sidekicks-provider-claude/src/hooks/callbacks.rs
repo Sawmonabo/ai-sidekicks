@@ -3,8 +3,8 @@
 //! pre-tool hook of a call that changes a file only once its file's copy is kept, that of a command
 //! that runs with no wrapper only once its window is open and that of a shell call the wrapper runs
 //! once the call is noted, the post-tool hooks of a command with no wrapper close its window, and
-//! every other request (tool asks, dialogs, the question hook, a reviewer's block) goes on to the
-//! event side, which answers it or leaves it pending at the provider.
+//! every other request (tool asks, dialogs, the question hook, a reviewer's block, a turn end's job
+//! list) goes on to the event side, which answers it or leaves it pending at the provider.
 
 use std::sync::Arc;
 
@@ -312,7 +312,7 @@ lenient_object!(HookInput, HookToolInput, HookToolResponse);
 /// command's post-tool and failure callbacks close its window, or pass where they name no call; the
 /// background-work callback is checked; the question hook goes on only at Sandboxed and the denial
 /// hook only at Reviewed, both registered at every level since a live process can move, and pass
-/// with no decision off them; anything else goes on.
+/// with no decision off them; a turn end's job list, and anything else, goes on.
 pub(crate) fn route_claude_request(
     event: ClaudeInboundRequestEvent,
     session_id: &SessionId,
@@ -464,6 +464,9 @@ pub(crate) fn route_claude_request(
         },
         RegisteredHook::QuestionBridge => pass_off_level(PermissionLevel::Sandboxed, request),
         RegisteredHook::PermissionDenied => pass_off_level(PermissionLevel::Reviewed, request),
+        RegisteredHook::ReadJobsAtStop => {
+            ClaudeRequestRoute::Forward(ClaudeInboundRequestEvent::Request(request))
+        }
     }
 }
 

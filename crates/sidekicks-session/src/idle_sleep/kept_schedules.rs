@@ -1,28 +1,31 @@
 //! The timed fires a provider keeps for a session: when each holds the session awake and when it
-//! wakes the session from its sleep, and their rows, kept so the daemon's next start wakes each
-//! session on its schedule. A one-shot fire holds the session until two minutes after it fires; a
-//! recurring job lets it sleep and wakes it two minutes before each run, its runs matched in the
-//! computer's own time zone. Where the provider named an expiry, the job holds the session from two
-//! minutes before it until two minutes after its final run's time (the later of the provider's
-//! stated time for that run and its schedule's first match at or after the expiry), since a resume
-//! after the expiry no longer restores the job.
+//! wakes the session from its sleep, and their rows, kept so the daemon's next start finds each
+//! sleeping session's fires. A one-shot fire holds the session until two minutes after it fires,
+//! and a sleeping session wakes two minutes before it. A recurring job holds the session for as
+//! long as the provider reports it, with no time of the daemon's own, since its runs are the
+//! provider's to make and a sleeping session's job makes none. The idle sleep stores a session's
+//! fires as its driver reports them, replacing its rows whole when they changed.
 
 use std::borrow::Cow;
+use std::error::Error;
 
-use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::Connection;
 use rusqlite::types::Value;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::{NotAnInstant, WireInstant};
 use sidekicks_provider::driver::idle_sleep::KeptSchedule;
+use sidekicks_provider::port::session_schedule_store::SessionScheduleStore;
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{optional_text_column, text_column};
 
-/// How long before a fire or a recurring job's expiry its session wakes, and how long after a
-/// one-shot fire or a recurring job's final run it stays held.
+use crate::idle_sleep::{IdleSleepError, SessionIdleSleep, SleepPhase};
+
+/// How long before a one-shot fire its sleeping session wakes, and how long after it the session
+/// stays held.
 pub(super) const FIRE_MARGIN: SignedDuration = SignedDuration::from_mins(2);
 
 const SELECT_KEPT_SCHEDULES_SQL: &str = "SELECT session_id, fires_at, cron, next_fire_at,
@@ -40,57 +43,184 @@ const INSERT_KEPT_SCHEDULE_SQL: &str = "INSERT INTO session_kept_schedules
     (session_id, position, job_id, fires_at, cron, next_fire_at, expires_at)
   VALUES (@sessionId, @position, @jobId, @firesAt, @cron, @nextFireAt, @expiresAt)";
 
-/// Whether `schedule` holds its session awake at `now`: a one-shot fire until two minutes after it
-/// fires, a recurring job from two minutes before its next run, so a sleep never lands on a run,
-/// and one with an expiry from two minutes before it until its final-run hold ends.
-pub(super) fn holds_awake(schedule: &KeptSchedule, now: Timestamp, zone: &TimeZone) -> bool {
-    match schedule {
-        KeptSchedule::Once { fires_at, .. } => now < shifted(*fires_at, FIRE_MARGIN),
-        KeptSchedule::Recurring { expires_at, .. } => {
-            let is_final_run_near = expires_at.is_some_and(|expires_at| {
-                now >= shifted(expires_at, -FIRE_MARGIN)
-                    && final_hold_end(schedule, zone).is_some_and(|hold_end| now < hold_end)
-            });
-            is_final_run_near
-                || schedule
-                    .next_fire(now, zone)
-                    .is_some_and(|fire| fire <= shifted(now, FIRE_MARGIN))
+impl SessionIdleSleep {
+    /// Stores each awake session's timed fires as its driver reports them, so the next start
+    /// resumes a session whose recurring job was made since the last store; the daemon's stop
+    /// awaits it just before its drivers shut down, since they forget their sessions then. A read
+    /// or a store that fails is written to the log.
+    pub async fn store_awake_schedules(&self) {
+        let awake: Vec<SessionId> = lock(&self.sessions)
+            .iter()
+            .filter(|(_, entry)| matches!(entry.phase, SleepPhase::Awake { .. }))
+            .map(|(session_id, _)| *session_id)
+            .collect();
+        for session_id in awake {
+            if let Err(error) = self.store_driver_schedules(session_id).await {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = &error as &(dyn Error + 'static),
+                    "a session's timed fires were not read at the daemon's stop, so its next start \
+                     may not resume it"
+                );
+            }
+        }
+    }
+
+    // Reads `session_id`'s timed fires from its driver and stores them. Fails as the driver's
+    // resolution or its read fails; a failed store is logged by the store itself.
+    pub(super) async fn store_driver_schedules(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(), IdleSleepError> {
+        let driver = self.session_driver(session_id).await?;
+        let holds = driver.idle_sleep_holds(session_id).await?;
+        self.keep_schedules(session_id, &holds.schedules).await;
+        Ok(())
+    }
+
+    // Keeps `schedules` as `session_id`'s timed fires, which its armed wake follows, and stores
+    // them when they differ from those stored; answers whether they are stored. A failed store is
+    // logged once and tried again at the session's next store.
+    pub(super) async fn keep_schedules(
+        &self,
+        session_id: SessionId,
+        schedules: &[KeptSchedule],
+    ) -> bool {
+        {
+            let mut sessions = lock(&self.sessions);
+            let Some(entry) = sessions.get_mut(&session_id) else {
+                return true;
+            };
+            if entry.are_schedules_stored && entry.kept_schedules == schedules {
+                return true;
+            }
+            entry.kept_schedules = schedules.to_vec();
+        }
+        let stored = self
+            .deps
+            .writer
+            .write(replace_schedules_statements(session_id, schedules))
+            .await;
+        // The guard ends with this block, before any wait.
+        let is_stored = {
+            let mut sessions = lock(&self.sessions);
+            sessions.get_mut(&session_id).map(|entry| match &stored {
+                // A newer read kept other fires while this one was written; the next store
+                // stores them.
+                Ok(_) => {
+                    entry.are_schedules_stored = entry.kept_schedules == schedules;
+                    entry.store_failures.mark_succeeded();
+                    true
+                }
+                Err(error) => {
+                    entry.are_schedules_stored = false;
+                    if entry.store_failures.is_first_failure() {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            error = error as &(dyn Error + 'static),
+                            "a session's timed fires were not stored; it is not slept until a \
+                             later store goes through"
+                        );
+                    }
+                    false
+                }
+            })
+        };
+        let Some(is_stored) = is_stored else {
+            // `forget` let the session go while this write ran, so its delete may have landed
+            // first; a forgotten session keeps no rows.
+            self.delete_forgotten_schedules(session_id).await;
+            return stored.is_ok();
+        };
+        is_stored
+    }
+
+    // Deletes the rows of `session_id`, which `forget` let go while a store of it ran. A delete
+    // that fails is written to the log; the next start, which forgets the closed session, deletes
+    // them.
+    async fn delete_forgotten_schedules(&self, session_id: SessionId) {
+        let deleted = self
+            .deps
+            .writer
+            .write(vec![delete_schedules_statement(session_id)])
+            .await;
+        if let Err(error) = deleted {
+            tracing::warn!(
+                session_id = %session_id,
+                error = &error as &(dyn Error + 'static),
+                "a closed session's timed fires were not removed; the next start removes them"
+            );
         }
     }
 }
 
-/// When a recurring job's final-run hold ends: two minutes after its final run's time, not the run
-/// itself; a run the provider starts later is covered by the idle limit, which counts from this
-/// end. `None` for a single fire, a job with no expiry, or a final run with no time.
-pub(super) fn final_hold_end(schedule: &KeptSchedule, zone: &TimeZone) -> Option<Timestamp> {
-    schedule
-        .final_fire_at(zone)
-        .map(|final_fire| shifted(final_fire, FIRE_MARGIN))
+impl SessionScheduleStore for SessionIdleSleep {
+    fn store_schedules(&self, session_id: SessionId) {
+        // Once the idle sleep stopped, the daemon's stop stores each awake session's fires itself
+        // just before the drivers shut down; they forget their sessions as they close, so a store
+        // then would write each session's fires away.
+        if self.transitions.is_closed() {
+            return;
+        }
+        let idle_sleep = self.shared();
+        // Two stores of one session may race, an older read stored last; `keep_schedules` then
+        // finds the fires it keeps unlike the next check's read, which stores them again.
+        self.transitions.spawn(async move {
+            if let Err(error) = idle_sleep.store_driver_schedules(session_id).await {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = &error as &(dyn Error + 'static),
+                    "a session's changed timed fires were not read; its next store, at a check \
+                     while it is awake and unheld, before its sleep or at the daemon's stop, \
+                     stores them"
+                );
+            }
+        });
+    }
+}
+
+/// Whether `schedule` holds its session awake at `now`: a one-shot fire until two minutes after it
+/// fires, and a recurring job always, since the provider reports one only while it keeps it.
+pub(super) fn holds_awake(schedule: &KeptSchedule, now: Timestamp) -> bool {
+    match schedule {
+        KeptSchedule::Once { fires_at, .. } => now < shifted(*fires_at, FIRE_MARGIN),
+        KeptSchedule::Recurring { .. } => true,
+    }
 }
 
 /// The earliest instant one of `schedules` wakes its sleeping session: two minutes before its next
-/// fire after `now`, or for a recurring job whose next fire is at or after its expiry, two minutes
-/// before the expiry while that is still ahead, since a resume after it no longer restores the job;
-/// `None` when none fires again.
-pub(super) fn next_wake_at(
-    schedules: &[KeptSchedule],
-    now: Timestamp,
-    zone: &TimeZone,
-) -> Option<Timestamp> {
+/// one-shot fire after `now`; `None` when none is ahead. A recurring job books no wake: its session
+/// is resumed at once instead.
+pub(super) fn next_wake_at(schedules: &[KeptSchedule], now: Timestamp) -> Option<Timestamp> {
     schedules
         .iter()
-        .filter_map(|schedule| {
-            let fire = schedule.next_fire(now, zone)?;
-            match schedule {
-                KeptSchedule::Recurring {
-                    expires_at: Some(expires_at),
-                    ..
-                } if fire >= *expires_at => (*expires_at > now).then_some(*expires_at),
-                KeptSchedule::Once { .. } | KeptSchedule::Recurring { .. } => Some(fire),
-            }
+        .filter_map(|schedule| match schedule {
+            KeptSchedule::Once { fires_at, .. } => (*fires_at > now).then_some(*fires_at),
+            KeptSchedule::Recurring { .. } => None,
         })
         .min()
         .map(|fire| shifted(fire, -FIRE_MARGIN))
+}
+
+/// Drops from `schedules` each recurring job whose expiry is at or before `now`, which a resume of
+/// the session's conversation no longer restores; answers whether one was dropped.
+pub(super) fn drop_expired_jobs(schedules: &mut Vec<KeptSchedule>, now: Timestamp) -> bool {
+    let count_before = schedules.len();
+    schedules.retain(|schedule| match schedule {
+        KeptSchedule::Recurring {
+            expires_at: Some(expires_at),
+            ..
+        } => *expires_at > now,
+        KeptSchedule::Once { .. } | KeptSchedule::Recurring { .. } => true,
+    });
+    schedules.len() < count_before
+}
+
+/// Whether `schedules` hold a recurring job, which holds its session awake.
+pub(super) fn holds_recurring_job(schedules: &[KeptSchedule]) -> bool {
+    schedules
+        .iter()
+        .any(|schedule| matches!(schedule, KeptSchedule::Recurring { .. }))
 }
 
 // `instant` moved by `margin`, held at the ends of time.
@@ -149,7 +279,7 @@ fn stored_schedule(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Ke
 /// The statements that replace `session_id`'s stored schedules with `schedules`, in one write. A
 /// fire or a recurring job's stated expiry before the year 0000, which no stored instant writes,
 /// is left out; a recurring job with no expiry is stored with none.
-pub(super) fn replace_schedules_statements(
+fn replace_schedules_statements(
     session_id: SessionId,
     schedules: &[KeptSchedule],
 ) -> Vec<WriteStatement> {

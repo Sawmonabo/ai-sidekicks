@@ -1,6 +1,8 @@
 //! The idle sleep's check, a job on the program's scheduler every five minutes: each followed
-//! session closed or deleted since is forgotten, and each awake one idle past the limit with
-//! nothing holding it has its stop begun. Its reads are metered against its processor budget.
+//! session closed or deleted since is forgotten, each sleeping one that keeps a live recurring job
+//! has its resume begun again unless its driver deferred it twice and its live runs have not
+//! changed since, and each awake one idle past the limit with nothing holding it has its stop
+//! begun. Its reads are metered against its processor budget.
 
 use std::error::Error;
 use std::time::Duration;
@@ -16,6 +18,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::schema::session_directory::read_session_state;
 use tokio::time::Instant;
 
+use crate::idle_sleep::holds::read_live_runs;
 use crate::idle_sleep::{IDLE_LIMIT, IdleSleepError, SessionIdleSleep, SessionSleep, SleepPhase};
 
 /// How often the one check looks at every awake session.
@@ -83,10 +86,12 @@ impl SessionIdleSleep {
         )
     }
 
-    /// The check: every followed session closed or deleted since is forgotten, and each awake one
-    /// idle past the limit with nothing holding it is stopped under its lock. A session whose
-    /// check fails is written to the log and checked again next time. Answers how many sessions it
-    /// looked at.
+    /// The check: every followed session closed or deleted since is forgotten, each sleeping one
+    /// that keeps a live recurring job is resumed, its expired jobs dropped first, unless its
+    /// driver deferred its last resume twice and its live runs have not changed since, and each
+    /// awake one idle past the limit with nothing holding it is stopped under its lock. A session
+    /// whose check fails is written to the log and checked again next time. Answers how many
+    /// sessions it looked at.
     pub(crate) async fn check(&self) -> usize {
         let now = Instant::now();
         let wall_now = Timestamp::now();
@@ -126,6 +131,21 @@ impl SessionIdleSleep {
             }
             Some(SessionState::Provisioning | SessionState::Active | SessionState::Archived) => {}
         }
+        self.release_changed_deferral(session_id).await?;
+        // A resume that failed is tried again here, as long as the session keeps a live job and
+        // no deferral of its driver stands.
+        let unstored = {
+            let mut sessions = lock(&self.sessions);
+            match sessions.get_mut(&session_id) {
+                Some(entry) if matches!(entry.phase, SleepPhase::Asleep) => {
+                    self.take_up_recurring_jobs(session_id, entry, wall_now)
+                }
+                Some(_) | None => None,
+            }
+        };
+        if let Some(schedules) = unstored {
+            self.keep_schedules(session_id, &schedules).await;
+        }
         if !self.is_awake_and_unheld(session_id) {
             return Ok(());
         }
@@ -144,16 +164,8 @@ impl SessionIdleSleep {
                         *idle_since = None;
                         false
                     } else {
-                        let since = idle_since.get_or_insert(now);
-                        // A final-run hold that ended between two checks starts the idle limit at
-                        // its end, so a run the provider starts late after it is still waited for.
-                        if let Some(hold_end) = holds
-                            .final_hold_ended_at
-                            .and_then(|hold_end| instant_at(hold_end, now, wall_now))
-                        {
-                            *since = (*since).max(hold_end);
-                        }
-                        now.duration_since(*since) >= IDLE_LIMIT
+                        let since = *idle_since.get_or_insert(now);
+                        now.duration_since(since) >= IDLE_LIMIT
                     }
                 }
                 Some(_) | None => false,
@@ -166,11 +178,25 @@ impl SessionIdleSleep {
         }
         Ok(())
     }
-}
 
-// The clock instant of wall-clock `instant`, read back from `now`, which `wall_now` was read
-// beside; one after `wall_now` reads as `now`, and `None` where it is before the clock can count.
-fn instant_at(instant: Timestamp, now: Instant, wall_now: Timestamp) -> Option<Instant> {
-    let elapsed = Duration::try_from(wall_now.duration_since(instant)).unwrap_or(Duration::ZERO);
-    now.checked_sub(elapsed)
+    // Lets go the deferral of sleeping `session_id`'s resume once its live runs differ from those
+    // the deferral found, as when the person stops the run held on them instead of answering, so
+    // the check takes its recurring job up again. Fails as the read of its runs fails.
+    async fn release_changed_deferral(&self, session_id: SessionId) -> Result<(), IdleSleepError> {
+        let deferred_runs = lock(&self.sessions)
+            .get(&session_id)
+            .filter(|entry| matches!(entry.phase, SleepPhase::Asleep))
+            .and_then(|entry| entry.deferred_runs.clone());
+        let Some(deferred_runs) = deferred_runs else {
+            return Ok(());
+        };
+        let live_runs = read_live_runs(&self.deps.pool, session_id).await?;
+        if live_runs != deferred_runs
+            && let Some(entry) = lock(&self.sessions).get_mut(&session_id)
+            && entry.deferred_runs.as_ref() == Some(&deferred_runs)
+        {
+            entry.deferred_runs = None;
+        }
+        Ok(())
+    }
 }

@@ -1,11 +1,14 @@
 //! The timed fires a provider keeps for each session, its one-shot wake-ups and jobs and its
-//! recurring jobs, kept so the daemon's next start wakes each sleeping session on its schedule.
+//! recurring jobs, kept so the daemon's next start resumes at once a sleeping session that keeps a
+//! live recurring job and wakes another for its one-shot fire ahead.
 
 /// The kept schedules' table, keyed by the session and each schedule's place in its list.
 pub(super) const SESSION_KEPT_SCHEDULES_SCHEMA_SQL: &str = "
 -- ---------------------------------------------------------------------------
 -- Kept schedules: each session's timed fires as its provider last reported
--- them, replaced whole at each change, read at the daemon's start.
+-- them, replaced whole at each change, read at the daemon's start to resume
+-- a sleeping session with a live recurring job at once and to wake another
+-- for its one-shot fire ahead.
 -- ---------------------------------------------------------------------------
 CREATE TABLE session_kept_schedules (
   session_id    TEXT NOT NULL,
