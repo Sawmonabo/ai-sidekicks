@@ -197,7 +197,8 @@ async fn a_wake_resumes_a_sleeping_session_once_with_its_kept_schedules() {
         [vec![KeptSchedule::Recurring {
             cron: CRON.to_owned(),
             next_fire_at: None,
-            expires_at: expires_at.parse().expect("a test instant"),
+            expires_at: Some(expires_at.parse().expect("a test instant")),
+            job_id: None,
         }]],
         "one process comes up for the session, with its own kept schedules"
     );

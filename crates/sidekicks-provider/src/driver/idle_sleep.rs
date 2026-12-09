@@ -24,17 +24,24 @@ pub enum KeptSchedule {
     Once {
         /// When it fires.
         fires_at: Timestamp,
+        /// The provider's id for the job, read only by the driver that made it; `None` for a
+        /// wake-up or a job whose id was not kept.
+        job_id: Option<String>,
     },
-    /// A job that fires on every match of its schedule until it is deleted or expires, restored
-    /// when the session's conversation resumes.
+    /// A job that fires on every match of its schedule until it is deleted or has made its first
+    /// run at or after its expiry, restored when the session's conversation resumes before its
+    /// expiry.
     Recurring {
         /// The job's schedule, a five-field cron expression in the computer's local time.
         cron: String,
         /// When it fires next, where the provider said.
         next_fire_at: Option<Timestamp>,
-        /// When the provider deletes it, a lifetime after it was made, however often the session's
-        /// processes stop and resume.
-        expires_at: Timestamp,
+        /// When the job expires, however often the session's processes stop and resume; `None`
+        /// where the provider named no expiry, so it is kept until it is deleted.
+        expires_at: Option<Timestamp>,
+        /// The provider's id for the job, read only by the driver that made it; `None` where it
+        /// was not kept.
+        job_id: Option<String>,
     },
 }
 
@@ -53,17 +60,20 @@ impl KeptSchedule {
     /// the provider named one; `None` for a job it named no time for.
     pub fn stated_fire_at(&self) -> Option<Timestamp> {
         match self {
-            Self::Once { fires_at } => Some(*fires_at),
+            Self::Once { fires_at, .. } => Some(*fires_at),
             Self::Recurring { next_fire_at, .. } => *next_fire_at,
         }
     }
 
-    /// Whether the provider still keeps the schedule for a fire at `fire`: a single fire always,
-    /// a recurring job only before it expires, since the provider deletes it then.
+    /// Whether the daemon counts the schedule for a fire at `fire`: a single fire and a recurring
+    /// job with no expiry always, a recurring job with an expiry only before it, since a resume
+    /// after its expiry no longer restores the job.
     pub fn is_kept_at(&self, fire: Timestamp) -> bool {
         match self {
             Self::Once { .. } => true,
-            Self::Recurring { expires_at, .. } => fire < *expires_at,
+            Self::Recurring { expires_at, .. } => {
+                expires_at.is_none_or(|expires_at| fire < expires_at)
+            }
         }
     }
 }

@@ -32,12 +32,6 @@ const CRON_DELETE_TOOL: &str = "CronDelete";
 /// Claude Code's tool that lists every job the session keeps.
 const CRON_LIST_TOOL: &str = "CronList";
 
-/// The key prefix of a job taken from the daemon's stored schedules, its Claude Code id unknown.
-const STORED_JOB_KEY_PREFIX: &str = "stored-";
-
-/// How long a recurring job lives: Claude Code deletes one seven days after it was made.
-const RECURRING_JOB_LIFETIME: SignedDuration = SignedDuration::from_hours(7 * 24);
-
 /// What the driver keeps of each Claude Code session's idle sleep, across its processes and its
 /// sleeps, until the session closes.
 #[derive(Default)]
@@ -50,8 +44,8 @@ pub(crate) struct ClaudeIdleSleep {
 struct SessionSleep {
     // When each pending wake-up fires.
     wakeups: Vec<Timestamp>,
-    // The jobs the session keeps, by Claude Code's id.
-    jobs: HashMap<String, KeptJob>,
+    // The jobs the session keeps, by their key.
+    jobs: HashMap<JobKey, KeptJob>,
     // The calls whose result has not come yet, by their tool-use id.
     pending_calls: HashMap<String, PendingScheduleCall>,
     // The side questions running.
@@ -60,12 +54,19 @@ struct SessionSleep {
     resume_on_wake: Option<ResumeSessionParams>,
 }
 
+// A job's key: its Claude Code id, or its place in the stored schedules where no id was kept.
+#[derive(PartialEq, Eq, Hash)]
+enum JobKey {
+    ClaudeCodeId(String),
+    StoredPlace(usize),
+}
+
 // One job, as its making and the latest list told it.
 struct KeptJob {
     cron: String,
     is_recurring: bool,
     next_fire_at: Option<Timestamp>,
-    expires_at: Timestamp,
+    expires_at: Option<Timestamp>,
 }
 
 // A call of one of the scheduling tools, kept until its result comes.
@@ -203,9 +204,11 @@ impl ClaudeIdleSleep {
     }
 
     /// Takes the schedules the daemon stored for a session it found asleep after its own restart,
-    /// as of `now`: each recurring job with the expiry it was stored with, and each single fire
-    /// still ahead as a one-shot job, since the resume restores jobs and no wake-up. A session
-    /// already holding jobs keeps its own, and a later list from Claude Code replaces them.
+    /// as of `now`: each recurring job with the expiry it was stored with, if any, and each single
+    /// fire still ahead as a one-shot job, since the resume restores jobs and no wake-up, each
+    /// keyed by the Claude Code id stored with it so a later delete or list finds it, or by its
+    /// place where none was kept. A session already holding jobs keeps its own, and a later list
+    /// from Claude Code replaces them.
     pub(crate) fn seed_schedules(
         &self,
         session_id: SessionId,
@@ -218,29 +221,35 @@ impl ClaudeIdleSleep {
             return;
         }
         for (index, schedule) in schedules.into_iter().enumerate() {
-            let job = match schedule {
+            let (job_id, job) = match schedule {
                 KeptSchedule::Recurring {
                     cron,
                     next_fire_at,
                     expires_at,
-                } => KeptJob {
-                    cron,
-                    is_recurring: true,
-                    next_fire_at,
-                    expires_at,
-                },
-                KeptSchedule::Once { fires_at } if fires_at > now => KeptJob {
-                    cron: String::new(),
-                    is_recurring: false,
-                    next_fire_at: Some(fires_at),
-                    expires_at: fires_at,
-                },
+                    job_id,
+                } => (
+                    job_id,
+                    KeptJob {
+                        cron,
+                        is_recurring: true,
+                        next_fire_at,
+                        expires_at,
+                    },
+                ),
+                KeptSchedule::Once { fires_at, job_id } if fires_at > now => (
+                    job_id,
+                    KeptJob {
+                        cron: String::new(),
+                        is_recurring: false,
+                        next_fire_at: Some(fires_at),
+                        expires_at: None,
+                    },
+                ),
                 KeptSchedule::Once { .. } => continue,
             };
-            // Claude Code's ids were not stored; a key of its own keeps each job apart.
-            session
-                .jobs
-                .insert(format!("{STORED_JOB_KEY_PREFIX}{index}"), job);
+            // A job stored with no Claude Code id is keyed by its place, which keeps it apart.
+            let key = job_id.map_or(JobKey::StoredPlace(index), JobKey::ClaudeCodeId);
+            session.jobs.insert(key, job);
         }
     }
 
@@ -249,7 +258,7 @@ impl ClaudeIdleSleep {
         lock(&self.sessions).remove(&session_id);
     }
 
-    // The session's holds as of `now`, the jobs expired by then let go.
+    // The session's holds as of `now`, the recurring jobs expired by then let go.
     fn holds(&self, session_id: SessionId, open_requests: u32, now: Timestamp) -> IdleSleepHolds {
         let mut sessions = lock(&self.sessions);
         let Some(session) = sessions.get_mut(&session_id) else {
@@ -258,9 +267,9 @@ impl ClaudeIdleSleep {
                 ..IdleSleepHolds::default()
             };
         };
-        session
-            .jobs
-            .retain(|_, job| !job.is_recurring || job.expires_at > now);
+        session.jobs.retain(|_, job| {
+            !job.is_recurring || job.expires_at.is_none_or(|expires_at| expires_at > now)
+        });
         IdleSleepHolds {
             open_requests,
             is_side_question_running: session.side_questions > 0,
@@ -292,18 +301,20 @@ impl SessionSleep {
                 let Some(job_id) = output.get("id").and_then(Value::as_str) else {
                     return;
                 };
+                let is_recurring = read_recurring(output);
                 self.jobs.insert(
-                    job_id.to_owned(),
+                    JobKey::ClaudeCodeId(job_id.to_owned()),
                     KeptJob {
                         cron,
-                        is_recurring: read_recurring(output),
+                        is_recurring,
                         next_fire_at: read_epoch_milliseconds(output.get("nextFireAt")),
-                        expires_at: now + RECURRING_JOB_LIFETIME,
+                        // Only a recurring job expires; a one-shot job is done once it runs.
+                        expires_at: read_job_expiry(output, now).filter(|_| is_recurring),
                     },
                 );
             }
             PendingScheduleCall::CronDelete { job_id } => {
-                self.jobs.remove(&job_id);
+                self.jobs.remove(&JobKey::ClaudeCodeId(job_id));
             }
             PendingScheduleCall::CronList => {
                 let Some(listed) = output.get("jobs").and_then(Value::as_array) else {
@@ -317,17 +328,20 @@ impl SessionSleep {
                     ) else {
                         continue;
                     };
-                    // A job made before the driver saw it expires at the latest a lifetime from
-                    // now.
+                    let is_recurring = read_recurring(listed_job);
+                    let key = JobKey::ClaudeCodeId(job_id.to_owned());
+                    // A list names no job's expiry, so a recurring job keeps the one its making
+                    // named, and one the driver never saw made has none.
                     let expires_at = self
                         .jobs
-                        .get(job_id)
-                        .map_or(now + RECURRING_JOB_LIFETIME, |known| known.expires_at);
+                        .get(&key)
+                        .and_then(|known| known.expires_at)
+                        .filter(|_| is_recurring);
                     jobs.insert(
-                        job_id.to_owned(),
+                        key,
                         KeptJob {
                             cron: cron.to_owned(),
-                            is_recurring: read_recurring(listed_job),
+                            is_recurring,
                             next_fire_at: read_epoch_milliseconds(listed_job.get("nextFireAt")),
                             expires_at,
                         },
@@ -351,17 +365,23 @@ impl SessionSleep {
     fn kept_schedules(&self, now: Timestamp) -> Vec<KeptSchedule> {
         let wakeups = self.wakeups.iter().map(|fires_at| KeptSchedule::Once {
             fires_at: *fires_at,
+            job_id: None,
         });
-        let jobs = self.jobs.values().map(|job| {
+        let jobs = self.jobs.iter().map(|(key, job)| {
+            let job_id = match key {
+                JobKey::ClaudeCodeId(job_id) => Some(job_id.clone()),
+                JobKey::StoredPlace(_) => None,
+            };
             let next_fire_at = job.next_fire_at.filter(|fires_at| *fires_at > now);
             match (job.is_recurring, job.next_fire_at) {
-                (false, Some(fires_at)) => KeptSchedule::Once { fires_at },
+                (false, Some(fires_at)) => KeptSchedule::Once { fires_at, job_id },
                 // A one-shot job whose fire Claude Code did not say fires at its schedule's next
                 // match, which a resume still restores, so it is kept by its schedule.
                 (true, _) | (false, None) => KeptSchedule::Recurring {
                     cron: job.cron.clone(),
                     next_fire_at,
                     expires_at: job.expires_at,
+                    job_id,
                 },
             }
         });
@@ -505,6 +525,16 @@ fn read_recurring(job: &Value) -> bool {
     job.get("recurring")
         .and_then(Value::as_bool)
         .unwrap_or(true)
+}
+
+// When a recurring job made at `made_at` expires, `maxAgeMs` after it as Claude Code reported;
+// `None` where its age is absent, `0` (never), not a positive whole number, or past the last
+// instant a timestamp holds.
+fn read_job_expiry(output: &Value, made_at: Timestamp) -> Option<Timestamp> {
+    let max_age = output.get("maxAgeMs")?.as_i64().filter(|age| *age > 0)?;
+    made_at
+        .checked_add(SignedDuration::from_millis(max_age))
+        .ok()
 }
 
 // An epoch-milliseconds member; `None` when absent or no whole instant.

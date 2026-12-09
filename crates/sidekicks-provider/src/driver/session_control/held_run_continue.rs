@@ -80,8 +80,9 @@ pub enum ContinueAnswer {
 impl HeldRunContinue {
     /// The continue of `lead_run_id` with `entries`, naming each of the session's
     /// `kept_schedules` whose fire, as the provider stated it, is already past at `now` while the
-    /// provider still kept it; a recurring job the provider named no time for has no run known to
-    /// have come due, and one due at or past its expiry was deleted before it could run.
+    /// daemon still counted it; a recurring job the provider named no time for has no run known to
+    /// have come due, and one due at or past its expiry is not counted, since a resume after its
+    /// expiry no longer restores the job.
     pub fn new(
         lead_run_id: RunId,
         entries: Vec<ContinueEntry>,
@@ -275,22 +276,31 @@ mod tests {
             },
         ];
         let schedules = [
-            KeptSchedule::Once { fires_at: past },
-            KeptSchedule::Once { fires_at: ahead },
+            KeptSchedule::Once {
+                fires_at: past,
+                job_id: None,
+            },
+            KeptSchedule::Once {
+                fires_at: ahead,
+                job_id: None,
+            },
             KeptSchedule::Recurring {
                 cron: "0 9 * * *".to_owned(),
                 next_fire_at: Some(past),
-                expires_at: ahead,
+                expires_at: Some(ahead),
+                job_id: None,
             },
             KeptSchedule::Recurring {
                 cron: "*/5 * * * *".to_owned(),
                 next_fire_at: None,
-                expires_at: ahead,
+                expires_at: Some(ahead),
+                job_id: None,
             },
             KeptSchedule::Recurring {
                 cron: "30 8 * * *".to_owned(),
                 next_fire_at: Some(past),
-                expires_at: past,
+                expires_at: Some(past),
+                job_id: None,
             },
         ];
 

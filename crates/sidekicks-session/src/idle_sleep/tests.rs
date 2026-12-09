@@ -97,7 +97,8 @@ async fn a_recurring_job_sleeps_and_wakes_the_session_before_its_run() {
         schedules: vec![KeptSchedule::Recurring {
             cron: "0 * * * *".to_owned(),
             next_fire_at: Some(next_run),
-            expires_at: next_run + SignedDuration::from_hours(24),
+            expires_at: Some(next_run + SignedDuration::from_hours(24)),
+            job_id: None,
         }],
         ..IdleSleepHolds::default()
     };
@@ -126,7 +127,8 @@ async fn a_session_whose_fires_were_not_stored_stays_awake_until_they_are() {
         schedules: vec![KeptSchedule::Recurring {
             cron: "0 * * * *".to_owned(),
             next_fire_at: Some(Timestamp::now() + SignedDuration::from_hours(3)),
-            expires_at: Timestamp::now() + SignedDuration::from_hours(24),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(24)),
+            job_id: None,
         }],
         ..IdleSleepHolds::default()
     };
