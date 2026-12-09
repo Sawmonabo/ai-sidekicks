@@ -4,16 +4,20 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 
 Each kind of `session.notice.posted`, a notice the daemon records on a session about its provider or the place the provider runs. The driver interface they come through is in [Provider Driver Payload Contracts](./provider-driver-payloads.md).
 
-**A provider's warnings draw no flow row.** The Codex driver maps Codex's warnings and deprecations onto the first shape below, and the daemon maps a provider's refusal to continue a lead its restart held onto it too; it is no row in the flow. The names and their categories are [Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md)'s.
+**A provider's warnings draw no flow row.** The Codex driver maps Codex's warnings and deprecations onto the first shape below, the Claude Code driver maps Claude Code's `system` message of subtype `informational` at level `warning`, such as the one it sends when auto mode at `Reviewed` falls back to billed classifier requests, onto it with `source: 'warning'`, and the daemon maps onto it too a provider's refusal to continue a lead its restart held and a provider's refusal of the settings a new session's starting level is read from; it is no row in the flow. The names and their categories are [Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md)'s.
 
 ```ts
 // session.notice.posted of kind `providerWarning` (Spec-005 §Session Lifecycle): Codex's `warning`,
 // whose `message` becomes `text`, or its `deprecationNotice`, whose `summary` becomes `text` and
-// whose `details` are kept beside it; or a provider's refusal to continue a lead the daemon's
-// restart held once its answers were given, its words as `text`. Recorded so the working line's
-// warnings count and its list survive a reload; it draws no flow row. `configWarning` and
-// `guardianWarning` are not this kind, nor is the `warning` right after `model/rerouted` in the
-// same turn, which is that switch's `sentence`.
+// whose `details` are kept beside it; Claude Code's `system` message of subtype `informational` at
+// level `warning`, such as the one it sends when auto mode at `Reviewed` falls back to billed
+// classifier requests, its words as `text` with `source: "warning"`; a provider's refusal to
+// continue a lead the daemon's restart held once its answers were given, its words as `text`; or a
+// provider's refusal of the settings a new session's starting level is read from, which starts the
+// session at `Read-only`, its words as `text` with `source: "warning"`, recorded once in the write
+// of its `session.activated`. Recorded so the working line's warnings count and its list survive a
+// reload; it draws no flow row. `configWarning` and `guardianWarning` are not this kind, nor is the
+// `warning` right after `model/rerouted` in the same turn, which is that switch's `sentence`.
 interface SessionNoticeProviderWarning {
   sessionId: SessionId;
   kind: "providerWarning";

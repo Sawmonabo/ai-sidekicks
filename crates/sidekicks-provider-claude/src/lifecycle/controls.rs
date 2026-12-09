@@ -114,6 +114,7 @@ impl ClaudeDriver {
         Ok(StartingLevel {
             level: starting.level,
             session_mode: starting.session_mode,
+            provider_warning: None,
         })
     }
 

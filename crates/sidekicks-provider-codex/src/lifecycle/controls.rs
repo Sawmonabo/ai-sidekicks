@@ -374,7 +374,9 @@ impl CodexDriver {
 
     /// The level and mode a new session starts at, as the person's own Codex settings for the
     /// folder set them, read on the person's own Codex folder since no account's home carries their
-    /// config. Fails as `read_on_personal_folder` and the read fail.
+    /// config; Read-only with Codex's words as the warning where Codex refuses the read. Fails as
+    /// `read_on_personal_folder` fails, a service that cannot be started or reached among them,
+    /// and as `read_codex_starting_level` fails.
     pub(crate) async fn read_starting_level(
         &self,
         params: StartingLevelParams,

@@ -383,12 +383,16 @@ pub struct StartingLevelParams {
 }
 
 /// The level and mode a new session starts at.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartingLevel {
     /// The level.
     pub level: PermissionLevel,
     /// Plan where the provider itself would start planning, else Build.
     pub session_mode: SessionMode,
+    /// The provider's own words where it refused the settings the level is read from, which the
+    /// daemon posts once as the session's provider warning; `None` where it refused none, and
+    /// where its refusal held no words, which posts no warning.
+    pub provider_warning: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
 }
 
 /// What a goal operation did: the provider took it for the target agent, or it did not and the
@@ -800,23 +804,15 @@ impl StartingLevelParams {
 }
 
 impl StartingLevel {
-    /// A session starting at `level` in `session_mode`, as a test's driver answers it.
+    /// A session starting at `level` in `session_mode` with no provider warning, as a test's
+    /// driver answers it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(level: PermissionLevel, session_mode: SessionMode) -> Self {
         Self {
             level,
             session_mode,
+            provider_warning: None,
         }
-    }
-
-    /// The level.
-    pub fn level(&self) -> PermissionLevel {
-        self.level
-    }
-
-    /// The mode: Plan where the provider itself would start planning, else Build.
-    pub fn session_mode(&self) -> SessionMode {
-        self.session_mode
     }
 }
 

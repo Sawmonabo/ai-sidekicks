@@ -332,8 +332,9 @@ pub trait ProviderDriver: Send + Sync {
     ) -> BoxFuture<'_, Result<FasterModelRetryOutcome, DriverError>>;
 
     /// The level and mode a new session starts at, as its provider's own settings for the folder
-    /// set them, moved to the nearest more careful level it runs; fails when a settings file that
-    /// may set them cannot be read.
+    /// set them, moved to the nearest more careful level it runs. Where the provider itself refuses
+    /// those settings, the most careful level with the provider's words, where it gave any, as the
+    /// answer's warning; fails when a settings file that may set them cannot be read.
     fn read_starting_level(
         &self,
         params: StartingLevelParams,

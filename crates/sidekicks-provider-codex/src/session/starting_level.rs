@@ -5,13 +5,15 @@
 //! profiles, the level is that of the built-in profile `default_permissions` resolves to through
 //! each `extends`; otherwise it is `sandbox_mode`'s. With none of `sandbox_mode`,
 //! `default_permissions`, `approval_policy` and `approvals_reviewer` set by a layer the session
-//! starts at YOLO.
+//! starts at YOLO. Where Codex refuses the read, the session starts Read-only, the most careful
+//! level, with Codex's words as its warning.
 
 use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::Value;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
+use sidekicks_provider::driver::contract::error::read_provider_words;
 use sidekicks_provider::driver::session_control::StartingLevel;
 
 use crate::config_read::permission_profiles::{
@@ -39,16 +41,31 @@ struct ConfigValues {
 
 /// The level and mode a new session in `working_folder` starts at, as Codex's own settings for
 /// the folder set them on the started service `connection` reaches, one on the person's own Codex
-/// folder; always in Build, since no setting starts Codex planning. Fails as the read fails, and
-/// with `CodexError::Transport` for a reply it cannot read.
+/// folder; always in Build, since no setting starts Codex planning. Where Codex refuses the read,
+/// Read-only with Codex's words as the warning, and with no warning where its refusal holds no
+/// words. Fails as the read fails otherwise, an overloaded or draining service among them, and with
+/// `CodexError::Transport` for a reply it cannot read.
 pub(crate) async fn read_codex_starting_level(
     connection: &CodexAppServerConnection,
     working_folder: &Path,
 ) -> Result<StartingLevel, CodexError> {
-    let read = read_codex_config(connection, Some(working_folder), true).await?;
+    let read = match read_codex_config(connection, Some(working_folder), true).await {
+        Ok(read) => read,
+        Err(error) => {
+            let Some(words) = error.provider_refusal_words() else {
+                return Err(error);
+            };
+            return Ok(StartingLevel {
+                level: PermissionLevel::Readonly,
+                session_mode: SessionMode::Build,
+                provider_warning: read_provider_words(words),
+            });
+        }
+    };
     Ok(StartingLevel {
         level: compose_starting_level(&read)?,
         session_mode: SessionMode::Build,
+        provider_warning: None,
     })
 }
 
@@ -118,12 +135,64 @@ fn compose_workspace_level(values: &ConfigValues) -> PermissionLevel {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use rstest::rstest;
     use serde_json::{Value, json};
-    use sidekicks_contracts::session::controls::methods::PermissionLevel;
+    use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
+    use sidekicks_contracts::wire::text::FreeFormText;
 
-    use super::{ConfigValues, compose_starting_level};
+    use super::{ConfigValues, compose_starting_level, read_codex_starting_level};
     use crate::config_read::CodexConfigRead;
+    use crate::transport::connection::scripted_service::scripted_connection;
+
+    // The words Codex answers `config/read` with for a `config.toml` keeping the legacy `profile`
+    // key, a `-32603` answer.
+    const LEGACY_PROFILE_REFUSAL: &str = "failed to resolve feature override precedence: legacy \
+        `profile = \"work\"` config is no longer supported; use `--profile work` with \
+        `work.config.toml` instead";
+
+    // A settings file Codex refuses starts the session Read-only in Build with Codex's whole
+    // message as its warning, while an overloaded service still fails the read. Killed by the
+    // refusal raised as the failure it was, by Codex's words dropped or cut, and by the branch
+    // taking every error answer.
+    #[rstest]
+    #[case::codex_refuses_the_file(
+        json!({"code": -32603, "message": LEGACY_PROFILE_REFUSAL}),
+        true
+    )]
+    #[case::overloaded_service(
+        json!({"code": -32001, "message": "Server overloaded; retry later."}),
+        false
+    )]
+    #[tokio::test]
+    async fn a_settings_file_codex_refuses_starts_the_session_read_only_with_codexs_words(
+        #[case] answer: Value,
+        #[case] is_refusal: bool,
+    ) {
+        let (connection, mut service, _frames) = scripted_connection();
+
+        let reading = read_codex_starting_level(&connection, Path::new("/work/project"));
+        let answered = async {
+            let request = service.next_sent().await;
+            assert_eq!(request["method"], "config/read", "{request}");
+            service.send(&json!({"jsonrpc": "2.0", "id": request["id"], "error": answer}));
+        };
+        let (starting, ()) = tokio::join!(reading, answered);
+
+        if is_refusal {
+            let starting = starting.expect("Codex's refusal starts the session");
+            assert_eq!(starting.level, PermissionLevel::Readonly);
+            assert_eq!(starting.session_mode, SessionMode::Build);
+            assert_eq!(
+                starting.provider_warning.as_ref().map(FreeFormText::as_str),
+                Some(LEGACY_PROFILE_REFUSAL)
+            );
+        } else {
+            let error = starting.expect_err("an overloaded service fails the read");
+            assert!(error.is_service_overloaded(), "{error}");
+        }
+    }
 
     // A person's own setting sets the level, as Codex starts on it: the built-in `:read-only` alone
     // is Read-only, a profile of theirs over `:workspace` that never asks is Sandboxed, and a

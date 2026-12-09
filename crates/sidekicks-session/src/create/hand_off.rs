@@ -326,7 +326,7 @@ impl SessionCreation {
             .await
             .map_err(SessionCreateError::HandOffSeeding)
             .map_err(failed_at(PlanHandOffStep::SeedPlan))?;
-        self.activate(session, hand_off.permission_level, SessionMode::Build)
+        self.activate(session, hand_off.permission_level, SessionMode::Build, None)
             .await
             .map_err(failed_at(PlanHandOffStep::Activation))
     }

@@ -24,8 +24,12 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::plan::PlanHandOffStep;
 use sidekicks_contracts::project::{ProjectId, ProjectState};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, RepoMountState};
 use sidekicks_contracts::repo::workspace::WorkspaceBindRequest;
+use sidekicks_contracts::session::controls::events::{
+    ProviderWarningSource, SessionNotice, SessionNoticePostedPayload,
+};
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::events::SessionLifecycleChangePayload;
 use sidekicks_contracts::session::groups::SessionGroupId;
@@ -33,6 +37,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::driver::session_control::StartingLevelParams;
 use sidekicks_std::mutex_lock::lock;
@@ -202,7 +207,8 @@ impl SessionCreation {
     /// folder, refuses `repoMount.notFound` for a project with no attached folder,
     /// `agent.providerAxisInvalid` for a lead whose provider no driver answers now and
     /// `session.notFound` for a session purged meanwhile, and fails as the bind, the starting
-    /// level's read and the append fail.
+    /// level's read and the append fail; a provider's refusal of its own settings is no failure,
+    /// the session starting at the level the driver answers with the provider's words.
     pub(crate) async fn finish(
         &self,
         session: &SessionToFinish,
@@ -219,9 +225,10 @@ impl SessionCreation {
     }
 
     /// The bind and the activation at the level and mode the lead's driver starts the session at,
-    /// of a session no hand-off names or whose hand-off ended, answering as [`Self::finish`] does
-    /// once its state is read, each failure with the step it stopped at: the driver's lookup and
-    /// the bind at [`PlanHandOffStep::Bind`], the starting read and the append at
+    /// with the driver's provider warning posted once in the activation's write where it answers
+    /// one, of a session no hand-off names or whose hand-off ended, answering as [`Self::finish`]
+    /// does once its state is read, each failure with the step it stopped at: the driver's lookup
+    /// and the bind at [`PlanHandOffStep::Bind`], the starting read and the append at
     /// [`PlanHandOffStep::Activation`].
     pub(super) async fn finish_at_starting_level(
         &self,
@@ -246,9 +253,14 @@ impl SessionCreation {
             ))
             .await
             .map_err(failed_at(PlanHandOffStep::Activation))?;
-        self.activate(session, starting.level(), starting.session_mode())
-            .await
-            .map_err(failed_at(PlanHandOffStep::Activation))
+        self.activate(
+            session,
+            starting.level,
+            starting.session_mode,
+            starting.provider_warning,
+        )
+        .await
+        .map_err(failed_at(PlanHandOffStep::Activation))
     }
 
     /// Binds the session in the folder its create recorded, or at its mount's root when it
@@ -294,13 +306,16 @@ impl SessionCreation {
     }
 
     /// Sets the session active at `level` and `mode`, placed in the group it asked for, with
-    /// `session.activated`, answering `active`, or the state it reads when it left `provisioning`
-    /// meanwhile. Fails as the append fails, and refuses `session.notFound` for a session purged.
+    /// `session.activated`, and after it in the same write `provider_warning` as the session's
+    /// provider warning where there is one, answering `active`, or the state it reads when it left
+    /// `provisioning` meanwhile, with nothing written. Fails as the append fails, and refuses
+    /// `session.notFound` for a session purged.
     pub(super) async fn activate(
         &self,
         session: &SessionToFinish,
         level: PermissionLevel,
         mode: SessionMode,
+        provider_warning: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     ) -> Result<SessionState, SessionCreateError> {
         let session_id = session.session_id;
         let activated_at = WireInstant::now();
@@ -334,19 +349,36 @@ impl SessionCreation {
                 actor: None,
             }),
         )?;
-        #[cfg(test)]
-        self.activated_append_pause.pass().await;
-        let appended = self
-            .appender
-            .append(
-                draft,
+        // The activation and its prelude come first, so the guard keeps its index in the write.
+        let mut appends = vec![(
+            draft,
+            SessionEventLinkage {
+                occurred_at: Some(activated_at.clone()),
+                transactional_prelude,
+                ..SessionEventLinkage::default()
+            },
+        )];
+        if let Some(text) = provider_warning {
+            let notice = SessionNotice::ProviderWarning {
+                session_id,
+                source: ProviderWarningSource::Warning,
+                text,
+                details: None,
+            };
+            appends.push((
+                SessionEventDraft::of_session(
+                    session_id,
+                    &SessionEvent::SessionNoticePosted(SessionNoticePostedPayload::Notice(notice)),
+                )?,
                 SessionEventLinkage {
                     occurred_at: Some(activated_at),
-                    transactional_prelude,
                     ..SessionEventLinkage::default()
                 },
-            )
-            .await;
+            ));
+        }
+        #[cfg(test)]
+        self.activated_append_pause.pass().await;
+        let appended = self.appender.append_together(appends).await;
         match appended {
             Ok(_) => Ok(SessionState::Active),
             // The session already left provisioning, so there is nothing to activate.

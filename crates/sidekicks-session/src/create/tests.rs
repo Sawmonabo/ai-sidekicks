@@ -21,6 +21,7 @@ use sidekicks_contracts::session::groups::SessionGroupId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::real_path;
@@ -69,6 +70,9 @@ pub(super) const SECOND_ACCOUNT: &str = "account-b";
 // Long enough for a create that is not held by its key's lock to reach the append.
 const UNHELD_REACH_BOUND: Duration = Duration::from_millis(500);
 
+// The words the fixture's driver answers as the provider's refusal of its settings.
+const PROVIDER_WARNING: &str = "the provider refused its settings file";
+
 /// The machine's settings as a test sets them.
 struct StoredSettings(Mutex<MachineSettings>);
 
@@ -94,8 +98,8 @@ impl SessionListRefresh for UnreadList {
 
 /// The creation over a database whose events write the sessions' rows, holding the project
 /// `PROJECT_ID` attached at a repository, and the lead's provider with two accounts, the first
-/// current, its driver starting every session read-only in Plan and picking an advisor wherever
-/// the app set one of its rows.
+/// current, its driver starting every session read-only in Plan with a provider warning and picking
+/// an advisor wherever the app set one of its rows.
 pub(super) struct Fixture {
     pub(super) database: TestDatabase,
     /// Writes rows straight to the database, as a service outside the creation does.
@@ -193,10 +197,12 @@ impl Fixture {
             .returning(|app_values| (!app_values.as_map().is_empty()).then(|| Some(opus())));
         driver.expect_read_starting_level().returning(|_params| {
             async {
-                Ok(StartingLevel::new(
-                    PermissionLevel::Readonly,
-                    SessionMode::Plan,
-                ))
+                Ok(StartingLevel {
+                    provider_warning: Some(
+                        FreeFormText::new(PROVIDER_WARNING.to_owned()).expect("the words fit"),
+                    ),
+                    ..StartingLevel::new(PermissionLevel::Readonly, SessionMode::Plan)
+                })
             }
             .boxed()
         });
@@ -332,7 +338,9 @@ pub(super) fn chat_request(key: ClientUuid) -> SessionCreateRequest {
 }
 
 // Dies to the key lock removed: the second create, run while the first is held before its append,
-// mints a session of its own and the first's record of the key is refused.
+// mints a session of its own and the first's record of the key is refused. Dies too to the
+// driver's provider warning dropped, posted twice, or posted anywhere but right after
+// `session.activated`.
 #[tokio::test]
 async fn two_creates_with_one_key_make_one_session() {
     let fixture = Fixture::new().await;
@@ -369,6 +377,21 @@ async fn two_creates_with_one_key_make_one_session() {
     assert_eq!(second.session_id, first.session_id);
     assert_eq!(first.state, SessionState::Active);
     assert_eq!(fixture.count("SELECT count(*) FROM sessions"), 1);
+    assert_eq!(provider_warnings(&fixture), 1);
+    assert_eq!(
+        fixture.count(&format!(
+            "SELECT count(*) FROM session_events AS notice
+              WHERE notice.type = 'session.notice.posted'
+                AND json_extract(notice.payload, '$.kind') = 'providerWarning'
+                AND json_extract(notice.payload, '$.source') = 'warning'
+                AND json_extract(notice.payload, '$.text') = '{PROVIDER_WARNING}'
+                AND notice.sequence = (SELECT activated.sequence + 1
+                                         FROM session_events AS activated
+                                        WHERE activated.session_id = notice.session_id
+                                          AND activated.type = 'session.activated')"
+        )),
+        1
+    );
 }
 
 // Dies to the group guard dropped from `session.created`'s prelude: the session is then born and
@@ -505,7 +528,8 @@ async fn a_lead_binding_its_driver_refuses_is_refused_and_nothing_lands() {
 }
 
 // Dies to the provisioning guard dropped from `session.activated`'s prelude: the session archived
-// while its finish ran is then set active.
+// while its finish ran is then set active. Dies too to the driver's provider warning posted while
+// the guard refuses the activation.
 #[tokio::test]
 async fn a_session_archived_while_its_finish_runs_stays_archived() {
     let fixture = Fixture::new().await;
@@ -530,6 +554,7 @@ async fn a_session_archived_while_its_finish_runs_stays_archived() {
         fixture.count("SELECT count(*) FROM session_events WHERE type = 'session.activated'"),
         0
     );
+    assert_eq!(provider_warnings(&fixture), 0);
 }
 
 // Dies to the create run in its caller's future: the caller dropped mid-way then drops the create
@@ -564,6 +589,14 @@ fn refusal_of(error: SessionCreateError) -> DomainError {
             panic!("the create is refused, not failed: {other:?}")
         }
     }
+}
+
+// How many `session.notice.posted` of kind `providerWarning` the log holds.
+fn provider_warnings(fixture: &Fixture) -> i64 {
+    fixture.count(
+        "SELECT count(*) FROM session_events WHERE type = 'session.notice.posted' \
+         AND json_extract(payload, '$.kind') = 'providerWarning'",
+    )
 }
 
 fn refusal_code(error: SessionCreateError) -> RefusalCode {
