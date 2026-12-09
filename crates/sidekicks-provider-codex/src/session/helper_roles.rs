@@ -9,12 +9,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::{FreeFormText, is_ecmascript_whitespace};
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
 use sidekicks_std::file::atomic_write::write_file_atomically;
-
-use crate::session::errors::CodexError;
 
 /// A role file is readable and writable by the person alone.
 const ROLE_FILE_MODE: u32 = 0o600;
@@ -61,25 +59,21 @@ struct ComposedRoleFile {
 /// Writes one role file per definition into the session's folder under `roles_folder`, private to
 /// the person, and removes any file an earlier start left there; with no definitions the folder
 /// goes. Each file is replaced in one rename, so a helper starting meanwhile reads a whole file. A
-/// blank prompt or description fails as `CodexError::DriverConfig` before anything is written; a
+/// blank prompt or description is written as given, for Codex to drop with its own warning; a
 /// file-system failure fails as an internal driver error.
 pub(crate) async fn write_codex_helper_roles(
     roles_folder: &Path,
     session_id: SessionId,
     definitions: &[SubagentDefinition],
 ) -> Result<Vec<CodexHelperRole>, DriverError> {
-    let files = definitions
+    let files: Vec<ComposedRoleFile> = definitions
         .iter()
         .enumerate()
-        .map(
-            |(index, definition)| -> Result<ComposedRoleFile, CodexError> {
-                Ok(ComposedRoleFile {
-                    file_name: compose_role_file_name(index, &definition.name),
-                    text: compose_codex_role_file(definition)?,
-                })
-            },
-        )
-        .collect::<Result<Vec<_>, CodexError>>()?;
+        .map(|(index, definition)| ComposedRoleFile {
+            file_name: compose_role_file_name(index, &definition.name),
+            text: compose_codex_role_file(definition),
+        })
+        .collect();
     if files.is_empty() {
         remove_codex_helper_roles(roles_folder, session_id).await?;
         return Ok(Vec::new());
@@ -153,24 +147,8 @@ impl CodexRoleFileWithheldField {
     }
 }
 
-// The role file's TOML for one helper; a blank prompt or description, which Codex refuses, fails
-// naming the member.
-fn compose_codex_role_file(definition: &SubagentDefinition) -> Result<String, CodexError> {
-    for (member, text) in [
-        ("prompt", &definition.prompt),
-        ("description", &definition.description),
-    ] {
-        if text.chars().all(is_ecmascript_whitespace) {
-            return Err(CodexError::DriverConfig {
-                field: format!("subagentPolicy.definitions.{member}"),
-                detail: format!(
-                    "the helper \"{}\" cannot run on Codex: its {member} is blank",
-                    definition.name
-                ),
-                cause: None,
-            });
-        }
-    }
+// The role file's TOML for one helper.
+fn compose_codex_role_file(definition: &SubagentDefinition) -> String {
     let role_file = CodexRoleFile {
         name: &definition.name,
         description: &definition.description,
@@ -178,7 +156,7 @@ fn compose_codex_role_file(definition: &SubagentDefinition) -> Result<String, Co
         model: definition.model.as_ref().map(FreeFormText::as_str),
         model_reasoning_effort: definition.effort.as_ref().map(FreeFormText::as_str),
     };
-    Ok(toml::to_string(&role_file).expect("a role file's members are TOML strings"))
+    toml::to_string(&role_file).expect("a role file's members are TOML strings")
 }
 
 // The file's name: its place in the list keeps two names apart that differ only in characters a

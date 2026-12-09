@@ -11,7 +11,7 @@ use crate::app_server_protocol::{
 };
 use crate::session::errors::CodexError;
 use crate::tools::normalize_codex_mcp_server_status_list;
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
+use crate::transport::connection::{CodexAppServerConnection, read_codex_object, unreadable_reply};
 
 // The most pages one list reads, far above any server count a config holds, so a cursor that
 // never ends cannot keep the read going.
@@ -77,14 +77,8 @@ pub(crate) async fn list_codex_mcp_server_status_pages(
                 },
             )
             .await?;
-        let page = read_codex_object::<StatusListPage>(reply.get()).ok_or_else(|| {
-            CodexError::Transport {
-                detail: format!(
-                    "Codex's \"{MCP_SERVER_STATUS_LIST_METHOD}\" reply could not be read."
-                ),
-                cause: None,
-            }
-        })?;
+        let page = read_codex_object::<StatusListPage>(reply.get())
+            .ok_or_else(|| unreadable_reply(MCP_SERVER_STATUS_LIST_METHOD))?;
         read_rows(&page.data);
         match page.next_cursor {
             Some(next) => cursor = Some(next),

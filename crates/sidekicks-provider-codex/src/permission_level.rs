@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use sidekicks_contracts::provider::driver::capabilities::ProviderMode;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -16,8 +16,9 @@ use sidekicks_provider::command::channel::REQUESTS_FOLDER;
 use sidekicks_workspace::git::GIT_ENTRY_NAME;
 use strum::VariantArray;
 
-/// Codex's own full-access profile, which YOLO selects.
-const CODEX_FULL_ACCESS_PROFILE: &str = ":danger-full-access";
+use crate::config_read::permission_profiles::{
+    CODEX_FULL_ACCESS_PROFILE, CODEX_READ_ONLY_PROFILE, CODEX_WORKSPACE_PROFILE,
+};
 
 /// Hex digits of the repository root's SHA-256 a profile name keeps: enough that two repositories
 /// the person works in never share a name.
@@ -65,15 +66,22 @@ pub(crate) enum CodexFilesystemAccess {
     Deny,
 }
 
-/// The built-in profile a daemon profile extends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+/// The built-in profile a daemon profile extends, written as Codex's id for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CodexProfileBase {
     /// Reads anywhere, writes nowhere.
-    #[serde(rename = ":read-only")]
     ReadOnly,
     /// Writes inside the workspace.
-    #[serde(rename = ":workspace")]
     Workspace,
+}
+
+impl Serialize for CodexProfileBase {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::ReadOnly => CODEX_READ_ONLY_PROFILE,
+            Self::Workspace => CODEX_WORKSPACE_PROFILE,
+        })
+    }
 }
 
 /// One profile as a conversation's `config.permissions` defines it. Each path appears once, the

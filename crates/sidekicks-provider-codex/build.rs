@@ -28,7 +28,7 @@ const CODEX_PROTOCOL_BUNDLE_SHA3_256: &str =
 const CODEX_PROTOCOL_RELEASE: &str = "rust-v0.166.0";
 
 /// The protocol types this driver sends, generated with every type they reach.
-const CODEX_SENT_TYPES: [&str; 39] = [
+const CODEX_SENT_TYPES: [&str; 40] = [
     "ThreadStartParams",
     "ThreadResumeParams",
     "ThreadForkParams",
@@ -68,6 +68,7 @@ const CODEX_SENT_TYPES: [&str; 39] = [
     "McpServerOauthLoginParams",
     "ThreadListParams",
     "ThreadMemoryModeSetParams",
+    "ExperimentalFeatureListParams",
 ];
 
 /// The sent types generated code cannot carry, each written by hand where its path names: those

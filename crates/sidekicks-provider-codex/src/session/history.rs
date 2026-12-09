@@ -13,7 +13,7 @@ use crate::app_server_protocol::{
     TurnItemsView, USER_MESSAGE_ITEM_TYPE,
 };
 use crate::session::errors::CodexError;
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
+use crate::transport::connection::{CodexAppServerConnection, read_codex_object, read_next_cursor};
 
 /// The largest page `thread/turns/list` returns.
 const CODEX_TURNS_PAGE_LIMIT: u32 = 100;
@@ -505,26 +505,6 @@ async fn holds_message(
             return Ok(false);
         }
     }
-}
-
-// The cursor of the page after one `method` answered for the cursor `sent`: `None` where the page
-// names none, which ends the paging. Fails with `CodexError::Transport` where the page names `sent`
-// again, which would page forever.
-fn read_next_cursor(
-    method: &str,
-    sent: Option<&str>,
-    next: Option<String>,
-) -> Result<Option<String>, CodexError> {
-    let next = next.filter(|next| !next.is_empty());
-    if next.is_some() && next.as_deref() == sent {
-        return Err(CodexError::Transport {
-            detail: format!(
-                "The Codex app-server \"{method}\" reply named the cursor it was sent again."
-            ),
-            cause: None,
-        });
-    }
-    Ok(next)
 }
 
 // One page of `thread_id`'s turns, newest first, from `cursor`, each turn's items as `items_view`

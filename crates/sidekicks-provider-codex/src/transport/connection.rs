@@ -469,6 +469,35 @@ pub(crate) fn read_codex_object<Shape: DeserializeOwned>(json: &str) -> Option<S
     serde_json::from_str(&text).ok()
 }
 
+/// The failure of a `method` reply the driver cannot read or that holds what Codex never sends, a
+/// `CodexError::Transport`.
+pub(crate) fn unreadable_reply(method: &str) -> CodexError {
+    CodexError::Transport {
+        detail: format!("Codex's \"{method}\" reply could not be read."),
+        cause: None,
+    }
+}
+
+/// The cursor of the page after one `method` answered for the cursor `sent`: `None` where the page
+/// names none, which ends the paging. Fails with `CodexError::Transport` where the page names
+/// `sent` again, which would page forever.
+pub(crate) fn read_next_cursor(
+    method: &str,
+    sent: Option<&str>,
+    next: Option<String>,
+) -> Result<Option<String>, CodexError> {
+    let next = next.filter(|next| !next.is_empty());
+    if next.is_some() && next.as_deref() == sent {
+        return Err(CodexError::Transport {
+            detail: format!(
+                "The Codex app-server \"{method}\" reply named the cursor it was sent again."
+            ),
+            cause: None,
+        });
+    }
+    Ok(next)
+}
+
 /// Reads `member`, a raw member the service sent, as text: `None` where it is not a string or is
 /// blank.
 pub(crate) fn read_codex_given_text(member: &RawValue) -> Option<String> {

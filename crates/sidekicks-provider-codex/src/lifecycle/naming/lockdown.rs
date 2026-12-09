@@ -7,7 +7,7 @@
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::config_read::permission_profiles::DEFAULT_PERMISSIONS_KEY;
+use crate::config_read::permission_profiles::{CODEX_READ_ONLY_PROFILE, DEFAULT_PERMISSIONS_KEY};
 use crate::service::command_line::write_config_override;
 use crate::session::errors::CodexError;
 use crate::thread::settings::MCP_SERVERS_KEY;
@@ -47,7 +47,7 @@ const SWITCHES_OFF: [&str; 26] = [
 const WEB_SEARCH_OFF: (&str, &str) = ("web_search", "disabled");
 
 /// The default permission profile's key, and Codex's built-in read-only profile.
-const READ_ONLY_PERMISSIONS: (&str, &str) = (DEFAULT_PERMISSIONS_KEY, ":read-only");
+const READ_ONLY_PERMISSIONS: (&str, &str) = (DEFAULT_PERMISSIONS_KEY, CODEX_READ_ONLY_PROFILE);
 
 // One server of `codex mcp list --json`.
 #[derive(Deserialize)]

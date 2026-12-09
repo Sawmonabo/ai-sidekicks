@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde::de::IgnoredAny;
+use serde_json::Value;
 
 use crate::config_read::{CodexConfigLayer, unreadable_config_reply};
 use crate::session::errors::CodexError;
@@ -18,6 +19,13 @@ pub(crate) const DEFAULT_PERMISSIONS_KEY: &str = "default_permissions";
 /// The config key of the older sandbox mode, which Codex follows in place of the profiles where it
 /// decides.
 pub(crate) const SANDBOX_MODE_KEY: &str = "sandbox_mode";
+
+/// Codex's built-in read-only profile.
+pub(crate) const CODEX_READ_ONLY_PROFILE: &str = ":read-only";
+/// Codex's built-in profile that writes inside the workspace.
+pub(crate) const CODEX_WORKSPACE_PROFILE: &str = ":workspace";
+/// Codex's built-in full-access profile, which runs with no sandbox.
+pub(crate) const CODEX_FULL_ACCESS_PROFILE: &str = ":danger-full-access";
 
 // The segments of an effective filesystem entry's dotted key.
 const PERMISSIONS_KEY: &str = "permissions";
@@ -45,9 +53,10 @@ pub(crate) struct CodexPermissionProfile {
     /// The profile it is laid over.
     #[serde(default)]
     pub(crate) extends: Option<String>,
-    /// Its filesystem entries.
+    /// Its filesystem table as Codex serializes it, left raw until the entries in force are
+    /// resolved, so a read that needs only the chain never parses it.
     #[serde(default)]
-    pub(crate) filesystem: Option<CodexFilesystemPermissions>,
+    pub(crate) filesystem: Option<Value>,
 }
 
 /// A profile's filesystem table: one entry per path, beside the glob scan depth Codex keeps in the
@@ -108,6 +117,15 @@ impl CodexFilesystemEntry {
     }
 }
 
+/// The chain of profiles a selected profile `extends` through, as [`walk_profile_chain`] walks it.
+pub(crate) struct CodexProfileChain<'profiles> {
+    /// Each profile of the chain the config defines, with its name, the selected one first.
+    pub(crate) profiles: Vec<(&'profiles str, &'profiles CodexPermissionProfile)>,
+    /// The built-in profile the chain ends on; `None` where it ends on a profile with no
+    /// `extends`.
+    pub(crate) built_in_root: Option<&'profiles str>,
+}
+
 // A path's entry as the chain folds it, each word kept with the profile that supplied it.
 enum FoldedAccess {
     Access { word: String, profile: String },
@@ -129,16 +147,16 @@ pub(crate) fn selects_permission_profiles(layers: &[CodexConfigLayer]) -> bool {
         .is_some_and(|layer| layer.config.get(DEFAULT_PERMISSIONS_KEY).is_some())
 }
 
-/// The filesystem entries in force for the profile `selected`: the chain from it up through each
-/// profile it `extends`, ended at a name `profiles` does not define, folded from the root parent
-/// down, each child's entry replacing its parent's and two scoped entries merging sub-path by
-/// sub-path. No entry where `profiles` does not define `selected`. Fails with
+/// The chain from the profile `selected` up through each profile it `extends`, `selected` first,
+/// as `profiles` defines them, and the name it stops on: the first name `profiles` defines no
+/// profile for, one of Codex's built-in profiles (`selected` itself where `profiles` does not
+/// define it), or `None` where the chain ends on a profile with no `extends`. Fails with
 /// [`unreadable_config_reply`]'s failure where the chain meets a profile twice, which Codex never
 /// answers.
-pub(crate) fn resolve_filesystem_entries(
-    selected: &str,
-    profiles: Option<&BTreeMap<String, CodexPermissionProfile>>,
-) -> Result<Vec<CodexFilesystemEntry>, CodexError> {
+pub(crate) fn walk_profile_chain<'profiles>(
+    selected: &'profiles str,
+    profiles: Option<&'profiles BTreeMap<String, CodexPermissionProfile>>,
+) -> Result<CodexProfileChain<'profiles>, CodexError> {
     let mut chain: Vec<(&str, &CodexPermissionProfile)> = Vec::new();
     let mut next = Some(selected);
     while let Some((name, profile)) = next.and_then(|name| Some((name, profiles?.get(name)?))) {
@@ -148,11 +166,34 @@ pub(crate) fn resolve_filesystem_entries(
         chain.push((name, profile));
         next = profile.extends.as_deref();
     }
-    let mut folded: BTreeMap<&str, FoldedAccess> = BTreeMap::new();
+    Ok(CodexProfileChain {
+        profiles: chain,
+        built_in_root: next,
+    })
+}
+
+/// The filesystem entries in force for the profile `selected`: the chain [`walk_profile_chain`]
+/// walks, folded from the root parent down, each child's entry replacing its parent's and two
+/// scoped entries merging sub-path by sub-path. No entry where `profiles` does not define
+/// `selected`. Fails as [`walk_profile_chain`] fails, and with [`unreadable_config_reply`]'s
+/// failure where a filesystem table of the chain does not read as Codex serializes one.
+pub(crate) fn resolve_filesystem_entries(
+    selected: &str,
+    profiles: Option<&BTreeMap<String, CodexPermissionProfile>>,
+) -> Result<Vec<CodexFilesystemEntry>, CodexError> {
+    let chain = walk_profile_chain(selected, profiles)?.profiles;
+    // Each filesystem table of the chain, the root parent's first.
+    let mut tables = Vec::with_capacity(chain.len());
     for (name, profile) in chain.iter().rev() {
-        let Some(filesystem) = &profile.filesystem else {
-            continue;
-        };
+        if let Some(filesystem) = &profile.filesystem {
+            let table = CodexFilesystemPermissions::deserialize(filesystem)
+                .ok()
+                .ok_or_else(unreadable_config_reply)?;
+            tables.push((*name, table));
+        }
+    }
+    let mut folded: BTreeMap<&str, FoldedAccess> = BTreeMap::new();
+    for (name, filesystem) in &tables {
         for (path, access) in &filesystem.entries {
             let supplied = |word: &String| (word.clone(), (*name).to_owned());
             match (access, folded.get_mut(path.as_str())) {

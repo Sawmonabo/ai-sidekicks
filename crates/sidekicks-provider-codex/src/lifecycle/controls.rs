@@ -55,6 +55,7 @@ use crate::model_windows::join_codex_model_windows;
 use crate::pricing::CODEX_REVIEWER_MODELS;
 use crate::service::home::CodexServiceKind;
 use crate::service::registry::CodexHomeResolver;
+use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::session::lifecycle_call::{CodexLifecycleCall, call_codex_lifecycle};
@@ -371,17 +372,20 @@ impl CodexDriver {
         .await?)
     }
 
-    /// The level and mode a new session starts at, as the account's own Codex settings for the
-    /// folder set them. Fails as the account's home cannot be resolved and as the read fails.
+    /// The level and mode a new session starts at, as the person's own Codex settings for the
+    /// folder set them, read on the person's own Codex folder since no account's home carries their
+    /// config. Fails as `read_on_personal_folder` and the read fail.
     pub(crate) async fn read_starting_level(
         &self,
         params: StartingLevelParams,
     ) -> Result<StartingLevel, DriverError> {
-        let service = self
+        let working_folder = params.working_folder;
+        Ok(self
             .registry
-            .service_for(&params.provider_account_id)
-            .await?;
-        Ok(read_codex_starting_level(&service, &params.working_folder).await?)
+            .read_on_personal_folder(PersonalFolderRead::Config, |service| async move {
+                read_codex_starting_level(&*service.connection()?, &working_folder).await
+            })
+            .await?)
     }
 
     /// The session's command list, as one group carrying the params' run and binding: the live

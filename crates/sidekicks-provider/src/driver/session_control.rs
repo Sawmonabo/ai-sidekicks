@@ -377,7 +377,8 @@ pub struct StartingLevelParams {
     pub working_folder: PathBuf,
     /// The session's model.
     pub model: ProviderToken,
-    /// The account the session runs on, whose own settings the level is read from.
+    /// The account the session runs on, for a driver that reads the levels the account runs or
+    /// reads the level's settings through the account's own environment.
     pub provider_account_id: ProviderAccountId,
 }
 

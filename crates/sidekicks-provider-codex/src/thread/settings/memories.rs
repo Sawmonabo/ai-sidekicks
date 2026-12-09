@@ -6,9 +6,19 @@ use serde_json::{Map, Value};
 use super::compose_codex_bare_thread_resume_params;
 use crate::app_server_protocol::ThreadResumeParams;
 
+// Codex's name of its memories feature, the one literal both constants below are built from.
+macro_rules! codex_memories_feature {
+    () => {
+        "memories"
+    };
+}
+
+/// Codex's name of its memories feature, the row its feature list reports the feature under.
+pub(crate) const CODEX_MEMORIES_FEATURE: &str = codex_memories_feature!();
+
 /// Codex's config path of its memories feature, off by default, without which a conversation
 /// neither reads nor generates memories whatever its two memory keys say.
-pub(crate) const CODEX_MEMORIES_FEATURE_KEY: &str = "features.memories";
+pub(crate) const CODEX_MEMORIES_FEATURE_KEY: &str = concat!("features.", codex_memories_feature!());
 
 /// Codex's config path of whether a conversation is given the memories it holds.
 const CODEX_USE_MEMORIES_KEY: &str = "memories.use_memories";
