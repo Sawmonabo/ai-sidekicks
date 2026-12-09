@@ -7,9 +7,10 @@
 //! service, which takes a socket of its own beside it under a name no daemon start reuses, the
 //! terminal home's socket then pointed at it. The capability read and each MCP sign-in run one
 //! short-lived service of their own on a folder of the daemon's own, which the registry never
-//! holds, and a read no session names, on an account's home with no lasting service to run on or
-//! on the person's own folder with no fitting service there, runs a transient one on a socket of
-//! its own beside the home's, which the registry holds only until it has stopped.
+//! holds, and a read or an account act no session names, on an account's home with no lasting
+//! service to run on or on the person's own folder with no fitting service there, runs a transient
+//! one on a socket of its own beside the home's, which the registry holds only until it has
+//! stopped; on an account's home every holder of the same kind shares that one.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -36,6 +37,7 @@ use crate::service::home::{
 };
 use crate::service::record::{recorded_home_keys, service_record_folder};
 use crate::service::registry::personal_folder::stored_turns::StoredTurnWaits;
+use crate::service::registry::transient::SharedTransients;
 use crate::service::socket_link::{is_listening, point_socket_link_at_service};
 use crate::service::supervisor::own_record::mark_own_record_replaced;
 use crate::service::supervisor::start::kept_records::read_running_kept_services;
@@ -48,7 +50,7 @@ use crate::service::supervisor::{CodexService, CodexServiceDependencies, CodexSe
 use crate::service::telemetry_switches::compose_command_telemetry_switches;
 use crate::session::errors::CodexError;
 
-mod account_home_read;
+pub(crate) mod account_home_read;
 pub(crate) mod personal_folder;
 pub(crate) mod terminal_sessions;
 mod transient;
@@ -102,9 +104,11 @@ struct RegisteredServices {
     // Services that left their home and are ending, so a shutdown meanwhile stops them too: those a
     // planned restart took over from until they are retired, and the one the switch-off stops.
     replaced: Vec<Arc<CodexService>>,
-    // Services started for one read no session names, on an account's home or the person's own
-    // Codex folder, held until stopped so a shutdown meanwhile stops them too.
+    // Services held by the reads and account acts no session names, on an account's home or the
+    // person's own Codex folder, kept until stopped so a shutdown meanwhile stops them too.
     transient: Vec<Arc<CodexService>>,
+    // The transient service each account home's holders share while any of them holds it.
+    shared_transients: SharedTransients,
     // Whether the daemon's stop has begun, after which a retire leaves each service to it and no
     // transient service is made.
     is_shutting_down: bool,
@@ -352,8 +356,9 @@ impl CodexServiceRegistry {
 
     /// Takes the service on `provider_account_id`'s own home off it and stops it on the driver's
     /// tracked tasks, for an account that was removed, so nothing runs on its home afterward, with
-    /// every read's transient service there, whose read fails. Answers the stops' task; `None`
-    /// where no service of the driver is on that home.
+    /// every transient service a read or an account act holds there, which is no longer shared and
+    /// whose holders fail. Answers the stops' task; `None` where no service of the driver is on
+    /// that home.
     pub(crate) fn stop_account_service(
         &self,
         provider_account_id: &ProviderAccountId,
@@ -374,7 +379,7 @@ impl CodexServiceRegistry {
             })
             .map(|(codex_home, _)| codex_home.clone());
         let lasting = codex_home.and_then(|codex_home| self.leave_home(&codex_home));
-        let transients = self.account_transients(provider_account_id);
+        let transients = self.withdraw_account_transients(provider_account_id);
         if lasting.is_none() && transients.is_empty() {
             return None;
         }
@@ -456,12 +461,13 @@ impl CodexServiceRegistry {
         })
     }
 
-    /// Whether no service holds `codex_home`: none of the driver's is on it, a read's transient
-    /// one among them, no service a record of the home keeps still runs, a former daemon's second
-    /// service on a socket of its own among them, and nothing listens on the home's control
-    /// socket, a service of the person's own among them; a read or a connect that tells nothing
-    /// either way reads as held. The records are read as [`read_running_kept_services`] reads
-    /// them. Blocking: called on a blocking thread of the daemon's runtime.
+    /// Whether no service holds `codex_home`: none of the driver's is on it, a transient one a read
+    /// or an account act holds among them, no service a record of the home keeps still runs, a
+    /// former daemon's second service on a socket of its own among them, and nothing listens on the
+    /// home's control socket, a service of the person's own among them; a read or a connect that
+    /// tells nothing either way reads as held. The records are read as
+    /// [`read_running_kept_services`] reads them. Blocking: called on a blocking thread of the
+    /// daemon's runtime.
     pub(crate) fn is_home_quiet(&self, codex_home: &Path) -> bool {
         let runtime = Handle::current();
         self.service_on(codex_home).is_none()
@@ -753,9 +759,10 @@ async fn may_take_socket_link(
     })
 }
 
-// Forgets `service`, which left its home, among `services` and stops it; once the daemon's stop
-// has begun it is left to that stop, which under a restart keeps it running in its record. The
-// check and the forget share one hold, so a stop begun meanwhile never meets it twice.
+// Forgets `service`, which left its home, among `services`, stops it and tells its events it is
+// retired; once the daemon's stop has begun it is left to that stop, which under a restart keeps
+// it running in its record. The check and the forget share one hold, so a stop begun meanwhile
+// never meets it twice.
 async fn retire_service(services: &Mutex<RegisteredServices>, service: &Arc<CodexService>) {
     {
         let mut services = lock(services);
@@ -767,6 +774,7 @@ async fn retire_service(services: &Mutex<RegisteredServices>, service: &Arc<Code
             .retain(|replaced| !Arc::ptr_eq(replaced, service));
     }
     service.stop().await;
+    service.dependencies().events.retired(service);
 }
 
 // The kind of the daemon's own service on a home of `kind`: the terminal service on the person's
@@ -784,7 +792,7 @@ fn own_service_kind(kind: &CodexHomeKind) -> CodexServiceKind {
 }
 
 // Whether `home` is the person's own folder, the one terminal reach names: the folder's own
-// service runs there, and a read's transient one beside it.
+// service runs there, and a transient one beside it.
 fn is_terminal_reach_home(home: &CodexServiceHome) -> bool {
     home.kind == CodexHomeKind::PersonalFolder
 }

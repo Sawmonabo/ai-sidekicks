@@ -1,11 +1,14 @@
 //! Codex's own interactive `ChatGPT` sign-in on one account's home: `account/login/start` sent on a
-//! connection of its own to the service of that home on the arm the broker gives, `chatgpt` for the
+//! connection of its own to the service of that home, its lasting one or the transient one every
+//! act there shares, held from the start to the end, on the arm the broker gives, `chatgpt` for the
 //! browser arm and `chatgptDeviceCode` for the device-code arm, run to the completion Codex sends
-//! for this login; and the status read that names who signed in once it ended. The broker keeps one
-//! browser sign-in per machine, since Codex's callback listens on one port the machine shares.
+//! for this login; and the status read that names who signed in, taken on the same connection once
+//! it finished and kept for the broker's observe. The broker keeps one browser sign-in per machine,
+//! since Codex's callback listens on one port the machine shares.
 
+use std::collections::HashMap;
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::FutureExt as _;
@@ -27,11 +30,12 @@ use sidekicks_provider::driver::contract::account::{
     read_sign_in_address,
 };
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
+use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::account::login::CodexLoginAccountParams;
-use crate::account::{CodexAccountLegs, HomeService};
+use crate::account::{CodexAccountLegs, account_service_home};
 use crate::app_server_protocol::{
     ACCOUNT_LOGIN_CANCEL_METHOD, ACCOUNT_LOGIN_COMPLETED_METHOD, ACCOUNT_LOGIN_START_METHOD,
     CancelLoginAccountParams,
@@ -39,7 +43,8 @@ use crate::app_server_protocol::{
 use crate::auth_status::{
     CODEX_AUTH_PROBE_TIMEOUT, CodexAccountReading, read_codex_account, read_codex_auth_mode,
 };
-use crate::service::supervisor::CodexService;
+use crate::service::registry::CodexServiceRegistry;
+use crate::service::registry::account_home_read::HeldServiceOnHome;
 use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 use crate::transport::login_notices::{LoginNotice, LoginNotices};
@@ -87,7 +92,15 @@ enum CodexAccountSignInError {
     /// Codex's account read answered in a shape this build cannot read.
     #[error("Codex's account read answered in a shape that could not be read")]
     StatusUnreadable,
+    /// No sign-in of the account finished since its last status was observed.
+    #[error("no finished Codex sign-in of this account was read")]
+    NoFinishedSignIn,
 }
+
+/// The status read each account's last finished sign-in took on its own connection, kept until
+/// the broker observes it, a later finished sign-in's replacing it.
+pub(super) type FinishedSignInReads =
+    Mutex<HashMap<ProviderAccountId, Result<ProviderSignInObservation, DriverError>>>;
 
 // The members of the start's reply the sign-in reads, by its arm.
 #[derive(Deserialize)]
@@ -137,8 +150,17 @@ struct Login {
     notices: mpsc::Receiver<LoginNotice>,
     inputs: mpsc::Receiver<CancelInput>,
     end: oneshot::Sender<ProviderSignInEnd>,
-    home_service: HomeService,
+    held: HeldServiceOnHome,
     arm: ProviderSignInArm,
+    finish: LoginFinish,
+}
+
+// Where a login that finished keeps its status read, and the registry it asks the home's lasting
+// service of to restart.
+struct LoginFinish {
+    provider_account_id: ProviderAccountId,
+    registry: Arc<CodexServiceRegistry>,
+    finished_sign_ins: Arc<FinishedSignInReads>,
 }
 
 // What a started login shows the person: its address, its device code and its bound.
@@ -148,28 +170,30 @@ struct ShownLogin {
     expires_at: Option<WireInstant>,
 }
 
-/// Starts Codex's own sign-in for `provider_account_id`'s `home` on the service of that home,
-/// a short-lived one started there where none serves, held until the sign-in ends, on `arm`: the
-/// browser arm, which the broker keeps to one per machine, or the device-code arm. Fails with the
-/// driver's error where the service cannot start or Codex refuses the start or answers an address
-/// off its own sign-in host, the login then canceled.
+/// Starts Codex's own sign-in for `provider_account_id`'s `home` on a service held there until
+/// the sign-in ends: the home's lasting one while it serves, else the transient one every act on
+/// the home shares; on `arm`: the browser arm, which the broker keeps to one per machine, or the
+/// device-code arm. Fails with the driver's error where the service cannot start or Codex refuses
+/// the start or answers an address off its own sign-in host, the login then canceled.
 pub(super) async fn start_codex_sign_in(
     legs: &CodexAccountLegs,
     provider_account_id: ProviderAccountId,
     home: CredentialHome,
     arm: ProviderSignInArm,
 ) -> Result<ProviderSignInHandle, DriverError> {
-    let home_service = legs.take_home_service(provider_account_id, home.path().to_path_buf());
+    let held = legs
+        .registry
+        .hold_service_on_home(account_service_home(
+            provider_account_id.clone(),
+            home.path().to_path_buf(),
+        ))
+        .await?;
     // Codex sends a sign-in's end on every connection, this detached one among them.
     let (notices, received) = LoginNotices::open(ACCOUNT_LOGIN_COMPLETED_METHOD);
-    let connection = match home_service
-        .service()
-        .open_detached_connection(notices)
-        .await
-    {
+    let connection = match held.service().open_detached_connection(notices).await {
         Ok(connection) => Arc::new(connection),
         Err(error) => {
-            home_service.release().await;
+            held.release().await;
             return Err(error.into());
         }
     };
@@ -179,7 +203,7 @@ pub(super) async fn start_codex_sign_in(
         Ok(started) => started,
         Err(error) => {
             close(&connection).await;
-            home_service.release().await;
+            held.release().await;
             return Err(error);
         }
     };
@@ -192,8 +216,13 @@ pub(super) async fn start_codex_sign_in(
         notices: received,
         inputs: received_inputs,
         end,
-        home_service,
+        held,
         arm,
+        finish: LoginFinish {
+            provider_account_id,
+            registry: Arc::clone(&legs.registry),
+            finished_sign_ins: Arc::clone(&legs.finished_sign_ins),
+        },
     };
     tokio::spawn(login.run());
     Ok(ProviderSignInHandle {
@@ -212,22 +241,19 @@ pub(super) async fn start_codex_sign_in(
     })
 }
 
-/// Reads who signed in on `provider_account_id`'s `home` after a sign-in there, through
-/// `account/read` on the home's service: a `ChatGPT` sign-in is a subscription, named where Codex
-/// names its email or, with none, its plan, an API key is one, a Bedrock sign-in comes from
-/// elsewhere, and none is signed out. Fails as the service or the request does, and where the
-/// reply cannot be read.
-pub(super) async fn observe_codex_sign_in(
+/// Who signed in on `provider_account_id`'s home, as the sign-in that finished there last read it
+/// through `account/read` on its own connection before it let the home's service go: a `ChatGPT`
+/// sign-in is a subscription, named where Codex names its email or, with none, its plan, an API
+/// key is one, a Bedrock sign-in comes from elsewhere, and none is signed out. Taken, so a second
+/// observe reads none. Fails as that read failed, where its reply could not be read, and where no
+/// sign-in of the account finished since the last observe.
+pub(super) fn observe_codex_sign_in(
     legs: &CodexAccountLegs,
-    provider_account_id: ProviderAccountId,
-    home: CredentialHome,
+    provider_account_id: &ProviderAccountId,
 ) -> Result<ProviderSignInObservation, DriverError> {
-    legs.act_on_home_service(
-        provider_account_id,
-        home.path().to_path_buf(),
-        async |service| read_signed_in_account(service).await,
-    )
-    .await
+    lock(&legs.finished_sign_ins)
+        .remove(provider_account_id)
+        .unwrap_or_else(|| Err(CodexAccountSignInError::NoFinishedSignIn.into()))
 }
 
 /// How the service on `connection` signs in, through `account/read`: its mode, with whether Codex
@@ -247,10 +273,12 @@ pub(super) async fn read_signed_in_mode(
 }
 
 impl Login {
-    // Waits for Codex's completion of this login, a cancel, the bound or the handle's drop, then
-    // closes the connection and stops a short-lived service before answering the end, so the
-    // callback port of the one browser sign-in the broker keeps per machine is free once the
-    // broker hears it.
+    // Waits for Codex's completion of this login, a cancel, the bound or the handle's drop; a
+    // finished login reads who signed in on its connection and keeps it. Then closes the
+    // connection and lets the service go, a transient one stopped once no other act holds it,
+    // before answering the end, so the callback port of the one browser sign-in the broker keeps
+    // per machine is free once the broker hears it and a sign-out or removal that follows a
+    // failed one finds no process of it in the home.
     async fn run(mut self) {
         let ceiling = login_ceiling(self.arm);
         let bound = tokio::time::sleep(ceiling + BOUND_MARGIN);
@@ -321,11 +349,33 @@ impl Login {
         let Self {
             connection,
             end: end_sender,
-            home_service,
+            held,
+            finish,
             ..
         } = self;
+        if end == ProviderSignInEnd::Finished {
+            let observation = read_signed_in_account(&connection).await;
+            lock(&finish.finished_sign_ins).insert(finish.provider_account_id, observation);
+        }
         close(&connection).await;
-        home_service.release().await;
+        let is_transient = held.is_transient();
+        let codex_home = held.service().home().codex_home.clone();
+        held.release().await;
+        // The home's lasting service started beside the sign-in holds the sign-in it read at its
+        // start, and Codex adopts another process's `auth.json` only for the account it holds, so
+        // it restarts in place to read the new one.
+        if end == ProviderSignInEnd::Finished
+            && is_transient
+            && let Some(lasting) = finish
+                .registry
+                .home_service(&codex_home)
+                .filter(|lasting| lasting.is_serving())
+        {
+            lasting
+                .dependencies()
+                .events
+                .restart_in_place_requested(&lasting);
+        }
         if end_sender.send(end).is_err() {
             tracing::debug!("a Codex sign-in ended after its handle was dropped");
         }
@@ -371,15 +421,11 @@ impl From<CodexAccountSignInError> for DriverError {
     }
 }
 
-// Reads the account once `service` is up.
+// Reads the account signed in on `connection`.
 async fn read_signed_in_account(
-    service: &CodexService,
+    connection: &CodexAppServerConnection,
 ) -> Result<ProviderSignInObservation, DriverError> {
-    service
-        .ensure_started(service.dependencies().startup_timeout)
-        .await?;
-    let connection = service.connection()?;
-    let (mode, is_named) = match read_signed_in_mode(&connection).await? {
+    let (mode, is_named) = match read_signed_in_mode(connection).await? {
         Some((mode, is_named)) => (Some(mode), is_named),
         None => (None, false),
     };

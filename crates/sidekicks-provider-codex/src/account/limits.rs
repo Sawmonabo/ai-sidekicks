@@ -1,5 +1,5 @@
 //! Codex's limits read of one account's home: `account/rateLimits/read` on the home's own service,
-//! or on a short-lived one started there for it, never on a service of another home. The read
+//! or on the transient service on that home, never on a service of another home. The read
 //! answers its windows with the plan its reply named, the email and plan the home's account read
 //! names, and the sign-in's last renewal from the home's `auth.json`, and keeps its reset credits
 //! on the account's row. A read that answers no figures reads as a lost sign-in when the home's own
@@ -24,7 +24,7 @@ use sidekicks_provider::driver::session_control::auth_probe::DriverAuthProbeStat
 use sidekicks_std::mutex_lock::lock;
 
 use crate::account::auth_file::{CodexAuthFile, read_codex_auth_file};
-use crate::account::{CodexAccountLegs, switch};
+use crate::account::{CodexAccountLegs, account_service_home, switch};
 use crate::auth_status::{
     CODEX_AUTH_PROBE_TIMEOUT, CodexAccountReading, read_codex_account, read_codex_auth_status,
 };
@@ -75,10 +75,10 @@ pub(super) async fn observe_codex_limits(
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))?;
     let read = legs
-        .act_on_home_service(
-            provider_account_id.clone(),
-            codex_home.clone(),
-            async |service| read_limits(&legs.rate_limits, service).await,
+        .registry
+        .read_on_home(
+            account_service_home(provider_account_id.clone(), codex_home.clone()),
+            |service| async move { read_limits(&legs.rate_limits, &service).await },
         )
         .await?;
     let (observation, reset_credits, is_sign_in_refused) = match read {
@@ -205,17 +205,14 @@ async fn judge_renewal(
 // server carrying no status at all.
 const CODEX_SIGN_IN_REFUSED_STATUS: &str = "failed: 401 Unauthorized;";
 
-// Starts `service` where it is not up, reads its account's limits through `rate_limits` and the
-// account that answered them, which names it where that read succeeds, and, on Codex's refusal,
+// Reads the account's limits on `service`, started, through `rate_limits` and the account that
+// answered them, which names it where that read succeeds, and, on Codex's refusal,
 // reads the home's sign-in without a refresh: none signed in is a lost sign-in, one signed in a
 // refused or throttled read, and an unreadable answer neither.
 async fn read_limits(
     rate_limits: &CodexRateLimitFiling,
     service: &CodexService,
 ) -> Result<LimitsRead, DriverError> {
-    service
-        .ensure_started(service.dependencies().startup_timeout)
-        .await?;
     match rate_limits.read_whole(service).await {
         Ok(read) => Ok(LimitsRead::Read {
             read,

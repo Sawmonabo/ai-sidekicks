@@ -1,10 +1,10 @@
 //! The renewer the switching service's token refresh is answered through: Codex renews the refused
-//! sign-in in that account's own home, on the service serving there or a short-lived one on the
-//! `file` store, and the renewed tokens are read back from the home's `auth.json`, judged against
-//! the token Codex refused. One renewal per account at a time, under the home's hold, each asker
-//! meanwhile joining it, and none while a sign-in's flow runs in the home: a refresh then waits
-//! for the flow to end and judges the sign-in it left; and the refresh's answer, which carries
-//! the tokens.
+//! sign-in in that account's own home, on the service serving there or the transient one on the
+//! `file` store that every act there shares, and the renewed tokens are read back from the home's
+//! `auth.json`, judged against the token Codex refused. One renewal per account at a time, under
+//! the home's hold, each asker meanwhile joining it, and none while a sign-in's flow runs in the
+//! home: a refresh then waits for the flow to end and judges the sign-in it left; and the
+//! refresh's answer, which carries the tokens.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -18,10 +18,10 @@ use sidekicks_provider::account::home_lock::AccountHomeFlights;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 
-use crate::account::CodexAccountLegs;
 use crate::account::auth_file::{
     CodexAuthTokens, is_same_token, read_codex_auth_tokens, serialize_secret,
 };
+use crate::account::{CodexAccountLegs, account_service_home};
 use crate::auth_status::renew_codex_sign_in;
 use crate::session::errors::CodexError;
 
@@ -152,13 +152,14 @@ impl CodexAccountLegs {
         if !is_same_token(&before.access_token, &refused) {
             return Ok(CodexRenewal::Renewed(before));
         }
-        self.act_on_home_service(provider_account_id, codex_home.clone(), async |service| {
-            service
-                .ensure_started(service.dependencies().startup_timeout)
-                .await?;
-            renew_codex_sign_in(&*service.connection()?, CODEX_RENEWING_READ_TIMEOUT).await
-        })
-        .await?;
+        self.registry
+            .read_on_home(
+                account_service_home(provider_account_id, codex_home.clone()),
+                |service| async move {
+                    renew_codex_sign_in(&*service.connection()?, CODEX_RENEWING_READ_TIMEOUT).await
+                },
+            )
+            .await?;
         let after = read_home_sign_in(&codex_home).await?;
         Ok(if is_same_token(&after.access_token, &refused) {
             CodexRenewal::Dead

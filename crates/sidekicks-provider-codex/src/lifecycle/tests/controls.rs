@@ -294,11 +294,13 @@ impl CodexServiceEvents for DriverExecutorEnds {
 
     fn planned_restart_requested(&self, _service: &Arc<CodexService>) {}
 
-    fn executor_ended(&self, service: &Arc<CodexService>) {
+    fn restart_in_place_requested(&self, service: &Arc<CodexService>) {
         if let Some(events) = self.0.get() {
-            events.executor_ended(service);
+            events.restart_in_place_requested(service);
         }
     }
+
+    fn retired(&self, _service: &Arc<CodexService>) {}
 }
 
 // One `method` frame of the compaction turn's compaction item, as Codex sends it.

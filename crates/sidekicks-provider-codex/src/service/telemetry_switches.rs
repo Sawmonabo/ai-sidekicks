@@ -82,7 +82,7 @@ pub(crate) struct CodexLaunchTelemetry {
 /// The switches a launch of `service` carries for its kind of home: the daemon's export, under a
 /// tag the driver's export register takes the launch under and the launch's own token minted for
 /// it, where the daemon's sessions run and `target` is registered; every exporter off on a read
-/// service, a read's transient one on any home among them, and before `target` is registered;
+/// service, a transient one on any home among them, and before `target` is registered;
 /// and none on the person's own folder's terminal service. Fails when the token cannot be minted.
 pub(crate) fn compose_telemetry_switches(
     service: &Arc<CodexService>,

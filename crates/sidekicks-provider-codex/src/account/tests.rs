@@ -7,7 +7,7 @@ use sidekicks_provider::driver::test_registry::NothingServed;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use sidekicks_std::port_registration::PortRegistration;
 
-use super::{CODEX_FILE_CREDENTIAL_STORE, CodexAccountLegs};
+use super::{CODEX_FILE_CREDENTIAL_STORE, CodexAccountLegs, account_service_home};
 use crate::rate_limits::CodexRateLimitFiling;
 use crate::service::home::{CodexHomeKind, CodexServiceHome};
 use crate::service::registry::{CodexServiceRegistry, OneHome};
@@ -16,14 +16,15 @@ use crate::service::supervisor::test_service::{
     CODEX_HOME_NAME, CodexServiceScript, LAUNCH_ARGUMENTS_FILE, TestCodexProgram, UnheardEvents,
     serve_as_codex_service_stand_in, test_codex_service_dependencies, write_codex_service_script,
 };
+use crate::session::errors::CodexError;
 
-/// The stand-in Codex service: this test program, run by the script the short-lived service
-/// starts as Codex.
+/// The stand-in Codex service: this test program, run by the script the transient service starts
+/// as Codex.
 const APP_SERVER_STAND_IN: &str = "account::tests::an_app_server_stand_in";
 
 // Listens as Codex does, answering the daemon's start. Skips unless a test's script started it.
 #[tokio::test]
-#[ignore = "run only as a short-lived service's Codex"]
+#[ignore = "run only as a transient service's Codex"]
 async fn an_app_server_stand_in() {
     serve_as_codex_service_stand_in().await;
 }
@@ -74,11 +75,11 @@ pub(super) fn stand_in_legs(
     (legs, script)
 }
 
-// Fails when a short-lived service on an account home starts without the file store, where Codex
-// may save the sign-in it takes outside the home's `auth.json`, or names the store twice, once
-// from the services' shared switches and once from its home's.
+// Fails when the transient service an account's own act starts on its home starts without the
+// file store, where Codex may save the sign-in it takes outside the home's `auth.json`, or names
+// the store twice, once from the services' shared switches and once from its home's.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_short_lived_service_keeps_its_sign_in_in_the_home_s_file() {
+async fn an_account_act_s_transient_service_keeps_its_sign_in_in_the_home_s_file() {
     if !CAN_LINK_A_SOCKET || !CAN_BIND_A_SOCKET_LISTENER {
         return;
     }
@@ -87,15 +88,19 @@ async fn a_short_lived_service_keeps_its_sign_in_in_the_home_s_file() {
     std::fs::create_dir_all(&codex_home).expect("the home is made");
     let (legs, _script) =
         stand_in_legs(folder.path(), &codex_home, &[], |program| Arc::new(program));
-    let startup_timeout = legs.dependencies.startup_timeout;
 
     let started = legs
-        .act_on_home_service(test_provider_account_id(), codex_home, async |service| {
-            service.ensure_started(startup_timeout).await.is_ok()
-        })
+        .registry
+        .read_on_home(
+            account_service_home(test_provider_account_id(), codex_home),
+            |service| async move { Ok::<_, CodexError>(service.is_serving()) },
+        )
         .await;
 
-    assert!(started, "the short-lived service did not start");
+    assert!(
+        started.expect("the transient service starts"),
+        "the transient service did not start"
+    );
     let arguments = std::fs::read_to_string(folder.path().join(LAUNCH_ARGUMENTS_FILE))
         .expect("the launch's arguments were kept");
     let file_stores = arguments

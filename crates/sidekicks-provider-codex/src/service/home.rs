@@ -1,8 +1,8 @@
 //! The Codex home one service runs on, and the four kinds of service the daemon keeps there: its
 //! own on an account home, the switching home, the capability read's, an MCP sign-in's or a pasted
-//! key's status read's, one started for a read no session names, the lasting one on the person's
-//! own Codex folder that terminals join, and one already there that is not the daemon's, which it
-//! only joins; and how the driver resolves the home an account runs in.
+//! key's status read's, one held by the reads and account acts no session names, the lasting one on
+//! the person's own Codex folder that terminals join, and one already there that is not the
+//! daemon's, which it only joins; and how the driver resolves the home an account runs in.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -82,10 +82,10 @@ pub(crate) enum CodexServiceKind {
     /// joins, and on the capability read's home and an MCP sign-in's the daemon's own child, which
     /// the daemon's stop ends.
     Account,
-    /// A service started for one read no session names, on an account's home or the person's own
-    /// Codex folder: the daemon's own child on a socket of its own beside the home's, with no
-    /// record, relay or export, which no session runs on, nothing restarts and the read's end
-    /// stops.
+    /// A service held by the reads and account acts no session names, on an account's home or the
+    /// person's own Codex folder: the daemon's own child on a socket of its own beside the home's,
+    /// with no record, relay or export, which no session runs on, nothing restarts and its last
+    /// holder stops.
     Transient,
     /// The lasting service on the person's own Codex folder that terminals join: started by the
     /// daemon in a session of its own with the daemon's two hooks, kept in its record, outliving a
@@ -165,7 +165,7 @@ impl CodexConversationHome {
 
 impl CodexServiceKind {
     /// Whether the daemon started the process and so reads its end as its own: a crash it
-    /// restarts, or, for a read's transient service, a plain stop.
+    /// restarts, or, for a transient service, a plain stop.
     pub(crate) const fn is_daemons_own(self) -> bool {
         match self {
             Self::Account | Self::Transient | Self::Terminal => true,

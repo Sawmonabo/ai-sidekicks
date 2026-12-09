@@ -21,7 +21,6 @@ use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::child_records::DaemonChildRecords;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
-use sidekicks_provider::driver::ports::RequestHeldListener;
 use sidekicks_provider::port::raw_provider_messages::RawProviderMessages;
 use sidekicks_provider::pricing::receiver::TelemetryTarget;
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
@@ -156,9 +155,6 @@ pub(crate) struct CodexServiceDependencies {
     pub(crate) telemetry_target: Arc<PortRegistration<Arc<TelemetryTarget>>>,
     /// The register each launch takes its tag from, which the driver's export reader reads.
     pub(crate) exports: Arc<CodexExports>,
-    /// The repricing's intake, which takes a launch's exported response no session will ever own
-    /// as its account's spend; until it is registered such a response is refused.
-    pub(crate) request_held: Arc<PortRegistration<Arc<dyn RequestHeldListener>>>,
     /// Where every message a service sends on a connection is recorded word for word.
     pub(crate) raw_messages: Arc<PortRegistration<Arc<dyn RawProviderMessages>>>,
 }

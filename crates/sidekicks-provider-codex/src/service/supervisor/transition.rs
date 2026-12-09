@@ -159,9 +159,9 @@ impl Supervision {
     // The process ended on its own at `at`, or the daemon ended it for its silence: a restart after
     // the crash window's wait, or the crash loop that leaves it down, reported with `start_failure`
     // where the crash was a restart that failed; a silent end also counts toward the half hour's
-    // limit. A replaced service is never restarted and its record goes; a read's transient one
-    // stops. With no `at`, a lasting service a former daemon started whose end the daemon could not
-    // read starts again at once, uncounted, since a crash loop names its end.
+    // limit. A replaced service is never restarted and its record goes; a transient one stops.
+    // With no `at`, a lasting service a former daemon started whose end the daemon could not read
+    // starts again at once, uncounted, since a crash loop names its end.
     fn crash(
         &mut self,
         at: Option<SystemTime>,
@@ -658,7 +658,7 @@ impl Supervision {
                     LastingServiceEnd::Stop,
                     Vec::new(),
                 ),
-                // A read's transient service serves only its read: none follows it.
+                // A transient service serves only its holders: none follows it.
                 CodexServiceKind::Transient => (state, Vec::new()),
                 CodexServiceKind::Terminal => (state, vec![Action::BeginPlannedRestart]),
                 CodexServiceKind::Joined => self.redial(

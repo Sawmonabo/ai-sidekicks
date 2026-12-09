@@ -42,6 +42,9 @@ const UNLOAD_DELAY: Duration = Duration::from_millis(500);
 // The turn a test service starts at every `turn/start`.
 const STAND_IN_TURN_ID: &str = "stand-in-turn";
 
+// The login a test service starts at every device-code sign-in's start.
+const STAND_IN_LOGIN_ID: &str = "stand-in-login";
+
 /// The answers a test gives a stand-in service in place of its own, each `None` to keep its own.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StandInReplies {
@@ -70,7 +73,8 @@ pub(crate) struct StandInReplies {
 /// let a writer go, a conversation it writes is listed loaded, and an unsubscribe from it ends its
 /// writing a short delay later, its `thread/closed` sent then. Once the
 /// connection is handed an API key, its account read names an API-key sign-in; before, it answers
-/// nothing.
+/// nothing. A device-code sign-in's start answers its code on Codex's own host, and a cancel
+/// answers `canceled`, then sends the login's failed completion, as Codex does.
 pub(crate) async fn answer_as_codex_service(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     replies: StandInReplies,
@@ -165,6 +169,20 @@ pub(crate) async fn answer_as_codex_service(
                 json!({"id": id, "result": {"data": own_written(&replies)}})
             }
             Some("thread/loaded/list") => json!({"id": id, "result": {"data": []}}),
+            Some("account/login/start") if request["params"]["type"] == "chatgptDeviceCode" => {
+                json!({"id": id, "result": {"type": "chatgptDeviceCode",
+                    "loginId": STAND_IN_LOGIN_ID,
+                    "verificationUrl": "https://auth.openai.com/codex/device",
+                    "userCode": "ABCD-1234"}})
+            }
+            Some("account/login/cancel") => {
+                notices.push(
+                    json!({"jsonrpc": "2.0", "method": "account/login/completed",
+                    "params": {"loginId": request["params"]["loginId"], "success": false,
+                        "error": "Login was not completed"}}),
+                );
+                json!({"id": id, "result": {"status": "canceled"}})
+            }
             Some("account/read") if is_key_handed => {
                 json!({"id": id, "result": {"account": {"type": "apiKey"}}})
             }

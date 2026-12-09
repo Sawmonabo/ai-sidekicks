@@ -1,7 +1,7 @@
 //! The Codex driver's account legs: Codex's own acts on one account's home, each sent on the
-//! service that home's own Codex runs, or on a short-lived one started there for the act; the
-//! status read of a pasted API key, on a service of its own apart from every home; and where its
-//! memory import reads and lands.
+//! service that home's own Codex runs, or on the transient service on that home, which every act
+//! and read there shares while any holds it; the status read of a pasted API key, on a service of
+//! its own apart from every home; and where its memory import reads and lands.
 
 use std::collections::HashMap;
 use std::io;
@@ -31,12 +31,12 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::task::JoinHandle;
 
+use crate::account::sign_in::FinishedSignInReads;
 use crate::account::token_refresh::{CodexRenewalFlights, CodexTokenRenewer};
 use crate::rate_limits::CodexRateLimitFiling;
-use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
-use crate::service::registry::{CodexServiceRegistry, home_config_overrides, home_socket_path};
-use crate::service::supervisor::drain::LastingServiceDrains;
-use crate::service::supervisor::{CodexService, CodexServiceDependencies, CodexServiceSocket};
+use crate::service::home::{CodexHomeKind, CodexServiceHome};
+use crate::service::registry::CodexServiceRegistry;
+use crate::service::supervisor::CodexServiceDependencies;
 
 pub(crate) mod api_key;
 pub(crate) mod auth_file;
@@ -62,9 +62,9 @@ pub(crate) const CODEX_EPHEMERAL_CREDENTIAL_STORE: &str =
     "cli_auth_credentials_store=\"ephemeral\"";
 
 /// What Codex's account legs reach a home's Codex through: the driver's services, one per home,
-/// what a short-lived service started for one act runs on, the driver's filing of rate limits, the
-/// account registry, the binding store a switch moves bindings in, each account's dead renewals in
-/// a row, and the renewals the switching service's token refresh runs in account homes.
+/// the driver's filing of rate limits, the account registry, the binding store a switch moves
+/// bindings in, each account's last finished sign-in's status read, each account's dead renewals
+/// in a row, and the renewals the switching service's token refresh runs in account homes.
 pub(crate) struct CodexAccountLegs {
     registry: Arc<CodexServiceRegistry>,
     dependencies: Arc<CodexServiceDependencies>,
@@ -72,8 +72,9 @@ pub(crate) struct CodexAccountLegs {
     accounts: Arc<PortRegistration<Arc<ProviderAccountRegistry>>>,
     // The binding store, which a switch moves each session's binding in.
     bindings: Arc<dyn RuntimeBindingWriter>,
-    // What every short-lived service runs on, whatever its home.
-    short_lived_dependencies: Arc<CodexServiceDependencies>,
+    // The status read each account's last finished sign-in took on its own connection, until the
+    // broker observes it; shared with each running sign-in's task.
+    finished_sign_ins: Arc<FinishedSignInReads>,
     // Each account's limits reads in a row whose needed renewal left its `auth.json` unchanged,
     // kept in memory as the observer's own misses are.
     dead_renewals: Mutex<HashMap<ProviderAccountId, u8>>,
@@ -83,20 +84,12 @@ pub(crate) struct CodexAccountLegs {
     token_renewals: OnceLock<CodexRenewalFlights>,
 }
 
-/// The service an act on an account's home runs on: the one serving there, or a short-lived one
-/// started for the act, which its release ends.
-pub(super) struct HomeService {
-    service: Arc<CodexService>,
-    is_short_lived: bool,
-}
-
 impl CodexAccountLegs {
-    /// The legs over `registry`, whose short-lived services run on `dependencies`, the ones
-    /// `registry`'s own services share; limits read are filed through `rate_limits`, the driver's
-    /// own filing, each account's mode and reset credits read and kept in the registry `accounts`
-    /// registers, a switch's bindings moved in `bindings`, and each renewal held under the lock
-    /// `account_home_lock` registers. The switching service's token refresh is answered through
-    /// these legs, which hold no strong reference to it.
+    /// The legs over `registry`, whose services share `dependencies`; limits read are filed
+    /// through `rate_limits`, the driver's own filing, each account's mode and reset credits read
+    /// and kept in the registry `accounts` registers, a switch's bindings moved in `bindings`, and
+    /// each renewal held under the lock `account_home_lock` registers. The switching service's
+    /// token refresh is answered through these legs, which hold no strong reference to it.
     pub(crate) fn new(
         registry: Arc<CodexServiceRegistry>,
         dependencies: Arc<CodexServiceDependencies>,
@@ -111,11 +104,11 @@ impl CodexAccountLegs {
                 .attach_renewer(CodexTokenRenewer::new(legs.clone()));
             Self {
                 registry,
-                short_lived_dependencies: compose_short_lived_dependencies(&dependencies),
                 dependencies,
                 rate_limits,
                 accounts,
                 bindings,
+                finished_sign_ins: Arc::default(),
                 dead_renewals: Mutex::default(),
                 account_home_lock,
                 token_renewals: OnceLock::new(),
@@ -124,12 +117,14 @@ impl CodexAccountLegs {
     }
 
     /// Drops the dead renewals counted for `provider_account_id`'s account, which was removed,
-    /// and stops the service on its home, answering that stop's task where one ran there.
+    /// and its last finished sign-in's read, and stops the service on its home, answering that
+    /// stop's task where one ran there.
     pub(crate) fn forget_account(
         &self,
         provider_account_id: &ProviderAccountId,
     ) -> Option<JoinHandle<()>> {
         lock(&self.dead_renewals).remove(provider_account_id);
+        lock(&self.finished_sign_ins).remove(provider_account_id);
         self.registry.stop_account_service(provider_account_id)
     }
 
@@ -138,75 +133,6 @@ impl CodexAccountLegs {
         self.accounts
             .require_port()
             .map_err(|error| DriverError::Internal(Box::new(error)))
-    }
-
-    // Runs `act` on the service of `provider_account_id`'s home, `codex_home`, released after
-    // whatever `act` answered.
-    async fn act_on_home_service<Answer>(
-        &self,
-        provider_account_id: ProviderAccountId,
-        codex_home: PathBuf,
-        act: impl AsyncFnOnce(&CodexService) -> Answer,
-    ) -> Answer {
-        let home_service = self.take_home_service(provider_account_id, codex_home);
-        let answer = act(home_service.service().as_ref()).await;
-        home_service.release().await;
-        answer
-    }
-
-    // The service serving in `codex_home`, else a short-lived service on it as
-    // `provider_account_id`'s home, which its release stops.
-    fn take_home_service(
-        &self,
-        provider_account_id: ProviderAccountId,
-        codex_home: PathBuf,
-    ) -> HomeService {
-        let running = self
-            .registry
-            .service_on(&codex_home)
-            .filter(|service| service.is_serving());
-        if let Some(service) = running {
-            return HomeService {
-                service,
-                is_short_lived: false,
-            };
-        }
-        let home_socket = home_socket_path(&codex_home);
-        let kind = CodexHomeKind::Account(provider_account_id);
-        let config_overrides = home_config_overrides(&kind);
-        let service = CodexService::new(
-            CodexServiceHome { codex_home, kind },
-            CodexServiceSocket {
-                path: home_socket.clone(),
-                home_socket,
-            },
-            CodexServiceKind::Account,
-            Arc::clone(&self.short_lived_dependencies),
-            config_overrides,
-        );
-        HomeService {
-            service,
-            is_short_lived: true,
-        }
-    }
-}
-
-impl HomeService {
-    /// The service.
-    pub(super) fn service(&self) -> &Arc<CodexService> {
-        &self.service
-    }
-
-    /// Lets the service go: a short-lived one ends by Codex's own drain, which finishes what it
-    /// was writing and exits by itself, waited for within the grace a stop gives and killed after
-    /// it, so the act never holds the home for longer; a serving one runs on.
-    pub(super) async fn release(self) {
-        if self.is_short_lived {
-            // Taken off its home as a replaced service is, so its stop asks Codex to drain rather
-            // than signaling it to end at once.
-            self.service.mark_replaced();
-            self.service.stop().await;
-        }
     }
 }
 
@@ -319,12 +245,13 @@ impl ProviderSignInLegs for CodexAccountLegs {
         sign_in::start_codex_sign_in(self, provider_account_id, home, arm).boxed()
     }
 
+    // The status the account's sign-in that finished read in its home on its own connection.
     fn observe_sign_in(
         &self,
         provider_account_id: ProviderAccountId,
-        home: CredentialHome,
+        _home: CredentialHome,
     ) -> BoxFuture<'_, Result<ProviderSignInObservation, DriverError>> {
-        sign_in::observe_codex_sign_in(self, provider_account_id, home).boxed()
+        async move { sign_in::observe_codex_sign_in(self, &provider_account_id) }.boxed()
     }
 
     /// Yes for the browser arm: Codex's browser sign-in calls back on one fixed port the whole
@@ -353,38 +280,19 @@ impl ProviderMemoryImportLegs for CodexAccountLegs {
     }
 }
 
-// What every short-lived service runs on, composed once, since nothing in it names a home: the
-// driver's own services' dependencies, and drains of their own, shared by every short-lived
-// service, each killing its service once a stop's grace passes and called off with the driver's
-// own drains.
-fn compose_short_lived_dependencies(
-    shared: &CodexServiceDependencies,
-) -> Arc<CodexServiceDependencies> {
-    Arc::new(CodexServiceDependencies {
-        spawner: shared.spawner.clone(),
-        provider_services: Arc::clone(&shared.provider_services),
-        processes: Arc::clone(&shared.processes),
-        child_records: Arc::clone(&shared.child_records),
-        program: Arc::clone(&shared.program),
-        data_folder: shared.data_folder.clone(),
-        logs_folder: shared.logs_folder.clone(),
-        personal_home: shared.personal_home.clone(),
-        additional_config_overrides: shared.additional_config_overrides.clone(),
-        startup_timeout: shared.startup_timeout,
-        dispatches_hook_mode: shared.dispatches_hook_mode,
-        session_shell_kind: shared.session_shell_kind,
-        events: Arc::clone(&shared.events),
-        release: Arc::clone(&shared.release),
-        drains: LastingServiceDrains::short_lived_beside(&shared.drains),
-        tasks: shared.tasks.clone(),
-        exec_relay: Arc::clone(&shared.exec_relay),
-        switching: Arc::clone(&shared.switching),
-        provider_accounts: Arc::clone(&shared.provider_accounts),
-        telemetry_target: Arc::clone(&shared.telemetry_target),
-        exports: Arc::clone(&shared.exports),
-        request_held: Arc::clone(&shared.request_held),
-        raw_messages: Arc::clone(&shared.raw_messages),
-    })
+// The home a sign-in, sign-out, limits read or renewal on `provider_account_id`'s home,
+// `codex_home`, holds a service on: the account's plain kind, whose sign-in Codex keeps in the
+// home's own `auth.json`. None of them starts a process on an API-key account's home: the limits
+// read answers out of scope first, a sign-in there is refused, only a ChatGPT sign-in is renewed,
+// and a sign-out there runs on the home's lasting service.
+fn account_service_home(
+    provider_account_id: ProviderAccountId,
+    codex_home: PathBuf,
+) -> CodexServiceHome {
+    CodexServiceHome {
+        codex_home,
+        kind: CodexHomeKind::Account(provider_account_id),
+    }
 }
 
 #[cfg(test)]

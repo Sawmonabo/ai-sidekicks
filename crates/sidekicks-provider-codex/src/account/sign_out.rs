@@ -1,16 +1,19 @@
 //! Codex's sign-out of one account's home, so it removes that home's sign-in and no other. The
-//! running daemon's account legs send `account/logout` on the service running in that home, or on a
-//! short-lived one started there for it; a helper mode's, run with no daemon serving, runs
-//! `codex logout` in the home, which signs out through the same code in Codex.
+//! running daemon's account legs send `account/logout` on the service running in that home, or on
+//! the transient service on it that every act there shares, stopped before the sign-out answers;
+//! an API-key account's home, whose key only its lasting service holds, is signed out there alone.
+//! A helper mode's, run with no daemon serving, runs `codex logout` in the home, which signs out
+//! through the same code in Codex.
 
 use std::path::Path;
 
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_platforms::Spawner;
+use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::error::DriverError;
 
-use crate::account::CodexAccountLegs;
+use crate::account::{CodexAccountLegs, account_service_home};
 use crate::app_server_protocol::ACCOUNT_LOGOUT_METHOD;
 use crate::service::command::run_codex_command_to_exit;
 use crate::service::home::{CodexHomeKind, CodexServiceHome};
@@ -22,25 +25,43 @@ use crate::service::supervisor::{CodexProgramResolver, CodexService};
 /// The Codex subcommand that signs the home it runs in out.
 const CODEX_SIGN_OUT_SUBCOMMAND: &str = "logout";
 
-/// Sends `account/logout` on the service running in `folders`' Codex home, or, where none runs,
-/// on a short-lived service started there and stopped after. Fails as the start or the request
-/// does, Codex's refusal among them.
+/// Sends `account/logout` for `provider_account_id` in `folders`' Codex home. An API-key account
+/// sends it on the home's lasting service where that serves, and otherwise answers done with no
+/// process started, since only that service holds its key. Any other account, or a home no row
+/// names, sends it on the service serving in the home, else on the transient service there,
+/// which is stopped before this answers, so the home can be emptied once it has. A removed
+/// API-key account's row reads as none, so its erase starts a `file`-store transient service with
+/// nothing to sign out; and on a home where a sign-in holds that service, this answers only once
+/// the sign-in ends, which its callers never meet, the reset refused while a sign-in is in flight
+/// and the erase ending sign-ins first. Fails as the account's row cannot be read for any reason
+/// but its absence, as the start fails, and as the request does, Codex's refusal among them.
 pub(super) async fn sign_out_codex_home(
     legs: &CodexAccountLegs,
     provider_account_id: ProviderAccountId,
     folders: ProviderAccountFolders,
 ) -> Result<(), DriverError> {
-    legs.act_on_home_service(
-        provider_account_id,
-        folders.configuration_folder,
-        async |service| log_out(service).await,
-    )
-    .await
+    let codex_home = folders.configuration_folder;
+    if is_api_key_account(legs, &provider_account_id).await? {
+        let Some(service) = legs.registry.serving_service_on(&codex_home) else {
+            return Ok(());
+        };
+        service
+            .ensure_started(service.dependencies().startup_timeout)
+            .await?;
+        return log_out(&service).await;
+    }
+    let held = legs
+        .registry
+        .hold_service_on_home(account_service_home(provider_account_id, codex_home))
+        .await?;
+    let signed_out = log_out(held.service()).await;
+    held.release().await;
+    signed_out
 }
 
 /// Runs `codex logout` in `folders`' Codex home with the account home's own switches, its sign-in
 /// kept in the home's `auth.json` among them, the build `program` resolves for that home, started
-/// on `spawner` in the folder the short-lived services run in under `data_folder`; its output is
+/// on `spawner` in the daemon's empty working folder under `data_folder`; its output is
 /// never read. Fails with the resolve's error, as the launch cannot be composed, and with
 /// `DriverError::Internal` naming the exit code or signal when the command cannot start or ends
 /// in a failure.
@@ -66,11 +87,26 @@ pub(super) async fn run_codex_sign_out(
         .map_err(|error| DriverError::Internal(Box::new(error)))
 }
 
-// Sends the sign-out once `service` is up, waiting out a start or restart under way.
+// Whether the registry's row of `provider_account_id` names an API-key sign-in. A home with no
+// row, minted for a sign-in or of an account being removed, names none; so does every home before
+// the account registry is registered, when only the start's sweep of homes no row took signs out.
+// Fails as the row's read fails for any other reason.
+async fn is_api_key_account(
+    legs: &CodexAccountLegs,
+    provider_account_id: &ProviderAccountId,
+) -> Result<bool, DriverError> {
+    let Some(accounts) = legs.accounts.port() else {
+        return Ok(false);
+    };
+    match accounts.read(provider_account_id.clone()).await {
+        Ok(account) => Ok(account.observed_auth_mode == Some(ProviderAuthMode::ApiKey)),
+        Err(ProviderAccountRegistryError::NotFound) => Ok(false),
+        Err(error) => Err(DriverError::Internal(Box::new(error))),
+    }
+}
+
+// Sends the sign-out on `service`, which is up.
 async fn log_out(service: &CodexService) -> Result<(), DriverError> {
-    service
-        .ensure_started(service.dependencies().startup_timeout)
-        .await?;
     service
         .connection()?
         .request(ACCOUNT_LOGOUT_METHOD, &())
@@ -154,7 +190,7 @@ mod tests {
         let other_account = ProviderAccountId::new("account-2".to_owned()).expect("a valid id");
         legs.sign_out_home(other_account, other_folders)
             .await
-            .expect_err("a home with no Codex of its own starts its own, which the test cannot");
+            .expect_err("a home with no Codex of its own starts one, which the test's cannot");
         assert!(
             scripted
                 .script

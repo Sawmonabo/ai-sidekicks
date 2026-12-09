@@ -107,7 +107,8 @@ struct RecoveryState {
     restart_waits: HashMap<CodexServiceId, Vec<(SessionId, oneshot::Sender<DriverResumeResult>)>>,
     // The answers each person's restart carries to its session's held lead, until its resume.
     restart_continues: HashMap<SessionId, CodexHeldLeadContinue>,
-    // The services a build move left, waiting for their held conversations to be let go.
+    // The services a build move left, from the wait for their held conversations to be let go
+    // until they retired.
     retiring: HashSet<CodexServiceId>,
     // How many moves toward each service are under way, which keep it from retiring.
     moving_toward: HashMap<CodexServiceId, usize>,
@@ -151,6 +152,20 @@ impl CodexServiceRecovery {
     /// its own, answering it for the restart's record; called in the service's own event order.
     pub(crate) fn take_exit(&self, service: &CodexService) -> Option<ProcessExit> {
         self.lock().last_exit.remove(&service.id())
+    }
+
+    /// Drops what is kept for `service`, which was stopped for good and forgotten, so no session
+    /// is on it and nothing restarts it: its last exit, the sessions its crash loop held, the
+    /// person's restarts waiting on it, which then answer none, the build change it was started
+    /// for and its retiring mark, since a move begun later finds it off its home and goes on.
+    pub(crate) fn forget_retired(&self, service: &CodexService) {
+        let id = service.id();
+        let mut state = self.lock();
+        state.last_exit.remove(&id);
+        state.held_by_crash_loop.remove(&id);
+        state.restart_waits.remove(&id);
+        state.replacement_changes.remove(&id);
+        state.retiring.remove(&id);
     }
 
     /// Marks every session on a service that came back as owed its resume by a new recovery, in

@@ -311,7 +311,6 @@ pub(crate) fn test_codex_service_dependencies(
         tasks: TaskTracker::new(),
     });
     let provider_accounts = Arc::new(PortRegistration::new("provider accounts"));
-    let request_held = Arc::new(PortRegistration::new("request held"));
     Arc::new(CodexServiceDependencies {
         spawner,
         provider_services: Arc::new(ProviderServiceProcesses::default()),
@@ -339,11 +338,10 @@ pub(crate) fn test_codex_service_dependencies(
                 None,
                 watch::channel(0).1,
             )),
-            Arc::clone(&request_held),
+            Arc::new(PortRegistration::new("request held")),
             compose_codex_live_pricing(&DriverPorts::new()),
             TaskTracker::new(),
         )),
-        request_held,
         raw_messages: Arc::new(PortRegistration::new("raw provider messages")),
     })
 }
@@ -585,7 +583,9 @@ impl CodexServiceEvents for UnheardEvents {
 
     fn planned_restart_requested(&self, _service: &Arc<CodexService>) {}
 
-    fn executor_ended(&self, _service: &Arc<CodexService>) {}
+    fn restart_in_place_requested(&self, _service: &Arc<CodexService>) {}
+
+    fn retired(&self, _service: &Arc<CodexService>) {}
 }
 
 #[cfg(test)]
@@ -638,7 +638,9 @@ impl CodexServiceEvents for ExitsHeard {
 
     fn planned_restart_requested(&self, _service: &Arc<CodexService>) {}
 
-    fn executor_ended(&self, _service: &Arc<CodexService>) {}
+    fn restart_in_place_requested(&self, _service: &Arc<CodexService>) {}
+
+    fn retired(&self, _service: &Arc<CodexService>) {}
 }
 
 /// Writes in `folder` a Codex command that prints nothing and exits 1 at every call, which the

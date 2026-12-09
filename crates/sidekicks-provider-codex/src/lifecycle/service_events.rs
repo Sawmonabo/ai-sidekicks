@@ -1,10 +1,11 @@
 //! What each Codex service's events do through the session pieces: a process's end ends the turns
 //! of the sessions on it, a service back resumes their conversations, a crash loop tells them it
 //! stays down, a failed start tells the queue their processes are gone, a rate-limit push is filed
-//! and a terminal service's planned restart moves them, as an account service's restart after its
-//! executor ended resumes them. Each event runs off the service's runner, on the driver's tasks,
-//! but a planned restart and an executor's end, which the service's command relay reports: both
-//! hand their restart to the recovery, which runs it on those tasks.
+//! and a terminal service's planned restart moves them, as an account service's restart in place,
+//! after its executor ended or a sign-in beside it finished, resumes them, and a retired service's
+//! kept state is dropped. Each event runs off the service's runner, on the driver's tasks, but a
+//! planned restart and a restart in place, which the service's command relay or a sign-in
+//! reports: both hand their restart to the recovery, which runs it on those tasks.
 
 use std::sync::Arc;
 
@@ -111,14 +112,22 @@ impl CodexServiceEvents for CodexDriverServiceEvents {
             .request_restart(service, CodexServiceRestart::Beside(None));
     }
 
-    fn executor_ended(&self, service: &Arc<CodexService>) {
+    fn restart_in_place_requested(&self, service: &Arc<CodexService>) {
         match self.link.parts() {
             Some(parts) => parts
                 .recovery
                 .request_restart(service, CodexServiceRestart::InPlace),
             // Before any session composed the pieces no session is on the service, so its own
-            // planned restart, which resumes nothing, brings the new executor up.
+            // planned restart, which resumes nothing, brings the new process up.
             None => service.request_planned_restart(),
+        }
+    }
+
+    // Called on the retiring task itself, so the exit kept for a service no recovery reads again
+    // is dropped as the service goes.
+    fn retired(&self, service: &Arc<CodexService>) {
+        if let Some(parts) = self.link.parts() {
+            parts.recovery.forget_retired(service);
         }
     }
 }

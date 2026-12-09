@@ -1,28 +1,43 @@
-//! A read no session names on an account's own home, so that a read alone leaves no Codex process
-//! running: it runs on the account's lasting service while that serves, which it never stops, and
-//! otherwise on a read's transient service on the home.
+//! A read or account act no session names on an account's own home, so that it leaves no Codex
+//! process running: it runs on the account's lasting service while that serves, which it never
+//! stops, and otherwise on the transient service on the home, which every caller of the same home
+//! kind shares while any of them holds it.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_std::keyed_lock::{KeyHold, KeyWait};
+use tokio::sync::futures::Notified;
 
 use crate::service::home::CodexServiceHome;
 use crate::service::registry::CodexServiceRegistry;
-use crate::service::registry::transient::TRANSIENT_HOLDS;
+use crate::service::registry::transient::{HeldTransientService, TRANSIENT_HOLDS};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 
+/// A started service a caller holds on an account's home: the home's lasting service, which it
+/// leaves running, or the transient service there, which the last holder's release or drop stops.
+pub(crate) struct HeldServiceOnHome(HeldService);
+
+// Which service a caller holds.
+enum HeldService {
+    Lasting(Arc<CodexService>),
+    Transient(Arc<HeldTransientService>),
+}
+
 impl CodexServiceRegistry {
     /// Runs `read`, which no session names, on a started service on `provider_account_id`'s home:
-    /// the account's lasting service while it serves; else a read's transient service on the home,
-    /// started once the read holds the home and stopped once the read settled and the service is
-    /// free, so `read` sends nothing to the service once it has answered. The home is resolved
-    /// again once the read holds it, so a read never starts a service in a home the account has
-    /// left, and never stops the account's lasting service. Fails as the home's resolve fails, a
-    /// removed account's among them, as the service's start fails, once the daemon is shutting
-    /// down where it would take a transient service, and as `read` fails.
+    /// the account's lasting service while it serves; else the transient service on the home,
+    /// shared with every caller on it of the same home kind and stopped once its last holder
+    /// settled and the service is free, so `read` sends nothing to the service once it has
+    /// answered. The home is resolved again once the read holds it, so a read never starts a
+    /// service in a home the account has left, and never stops the account's lasting service.
+    /// Fails as the home's resolve fails, a removed account's among them, as the service's start
+    /// fails, once the daemon is shutting down where it would take a transient service, and as
+    /// `read` fails.
     pub(crate) async fn read_on_account_home<Answer, Failure, Reading>(
         &self,
         provider_account_id: &ProviderAccountId,
@@ -32,24 +47,88 @@ impl CodexServiceRegistry {
         Reading: Future<Output = Result<Answer, Failure>>,
         Failure: From<CodexError>,
     {
-        let mut codex_home = self.resolve_home(provider_account_id).await?.codex_home;
+        let home = self.resolve_home(provider_account_id).await?;
+        let held = self.hold_service(home, Some(provider_account_id)).await?;
+        read(Arc::clone(held.service())).await
+    }
+
+    /// Runs `read`, which no session names, on a started service held on `home`, as
+    /// [`Self::hold_service_on_home`] holds one, let go once `read` settled. Fails as the hold
+    /// fails and as `read` fails.
+    pub(crate) async fn read_on_home<Answer, Failure, Reading>(
+        &self,
+        home: CodexServiceHome,
+        read: impl FnOnce(Arc<CodexService>) -> Reading,
+    ) -> Result<Answer, Failure>
+    where
+        Reading: Future<Output = Result<Answer, Failure>>,
+        Failure: From<CodexError>,
+    {
+        let held = self.hold_service_on_home(home).await?;
+        read(Arc::clone(held.service())).await
+    }
+
+    /// A started service on `home`, an account's home its caller names, never resolved: the
+    /// home's lasting service while it serves; else the transient service on the home of `home`'s
+    /// kind, joined where one runs and otherwise made once the caller holds the home, which every
+    /// caller of that kind shares while any holds it. A caller of another kind waits for the home
+    /// until the transient there is retired. Fails as the service's start fails, and once the
+    /// daemon is shutting down where it would take a transient service.
+    pub(crate) async fn hold_service_on_home(
+        &self,
+        home: CodexServiceHome,
+    ) -> Result<HeldServiceOnHome, CodexError> {
+        self.hold_service(home, None).await
+    }
+
+    /// The service of the daemon's on `codex_home`, a replaced one still draining among them,
+    /// that serves; `None` where none does.
+    pub(crate) fn serving_service_on(&self, codex_home: &Path) -> Option<Arc<CodexService>> {
+        self.service_on(codex_home)
+            .filter(|service| service.is_serving())
+    }
+
+    // A started service on `home`, as `hold_service_on_home` holds one; given the account
+    // `provider_account_id` the home was resolved for, its home is resolved again once the caller
+    // holds it, and a home it moved to is followed. Fails as the resolve and the start fail.
+    async fn hold_service(
+        &self,
+        mut home: CodexServiceHome,
+        provider_account_id: Option<&ProviderAccountId>,
+    ) -> Result<HeldServiceOnHome, CodexError> {
+        // The caller's place in line for the home, kept while it waits on.
+        let mut waiting = None;
         loop {
-            if let Some(service) = self.serving_service_on(&codex_home) {
-                return self.read_on_lasting(service, read).await;
+            // Armed before the looks, so a transient shared after them still wakes the wait.
+            let shared = self.transient_shared();
+            let notified = shared.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(service) = self.serving_service_on(&home.codex_home) {
+                return self.hold_lasting(service).await;
             }
-            let hold = TRANSIENT_HOLDS.acquire(codex_home.clone()).await;
-            // The account may have been removed or signed in another way while the read waited.
-            let home = self.resolve_home(provider_account_id).await?;
-            if home.codex_home != codex_home {
-                codex_home = home.codex_home;
+            if let Some(transient) = self.join_shared_transient(&home.codex_home, &home.kind) {
+                return self.hold_transient(transient).await;
+            }
+            let Some(hold) = take_home(&home.codex_home, &mut waiting, notified).await else {
                 continue;
+            };
+            if let Some(provider_account_id) = provider_account_id {
+                // The account may have been removed or signed in another way while it waited.
+                let resolved = self.resolve_home(provider_account_id).await?;
+                let has_moved = resolved.codex_home != home.codex_home;
+                home = resolved;
+                if has_moved {
+                    continue;
+                }
             }
-            // A session may have started the lasting service while the read waited for the home.
-            if let Some(service) = self.serving_service_on(&codex_home) {
+            // A session may have started the lasting service while the caller waited.
+            if let Some(service) = self.serving_service_on(&home.codex_home) {
                 drop(hold);
-                return self.read_on_lasting(service, read).await;
+                return self.hold_lasting(service).await;
             }
-            return self.read_on_transient(hold, home.kind, read).await;
+            let transient = self.share_transient_service(hold, home.kind)?;
+            return self.hold_transient(transient).await;
         }
     }
 
@@ -64,28 +143,75 @@ impl CodexServiceRegistry {
             .map_err(CodexError::Driver)
     }
 
-    // The service of the daemon's on `codex_home`, a replaced one still draining among them, that
-    // serves.
-    fn serving_service_on(&self, codex_home: &Path) -> Option<Arc<CodexService>> {
-        self.service_on(codex_home)
-            .filter(|service| service.is_serving())
-    }
-
-    // Runs `read` on `service`, the account's lasting one, which the read leaves running. A service
-    // that serves may still be starting or coming back, which the start waits for. Fails as the
-    // start fails and as `read` fails.
-    async fn read_on_lasting<Answer, Failure, Reading>(
+    // Holds `service`, the account's lasting one, which the caller leaves running. A service that
+    // serves may still be starting or coming back, which the start waits for. Fails as the start
+    // fails.
+    async fn hold_lasting(
         &self,
         service: Arc<CodexService>,
-        read: impl FnOnce(Arc<CodexService>) -> Reading,
-    ) -> Result<Answer, Failure>
-    where
-        Reading: Future<Output = Result<Answer, Failure>>,
-        Failure: From<CodexError>,
-    {
+    ) -> Result<HeldServiceOnHome, CodexError> {
         service
             .ensure_started(self.dependencies.startup_timeout)
             .await?;
-        read(service).await
+        Ok(HeldServiceOnHome(HeldService::Lasting(service)))
+    }
+
+    // Holds `transient` once it is started, the start shared with every holder. Fails as the start
+    // fails, this hold then let go.
+    async fn hold_transient(
+        &self,
+        transient: Arc<HeldTransientService>,
+    ) -> Result<HeldServiceOnHome, CodexError> {
+        self.start_transient(transient.service()).await?;
+        Ok(HeldServiceOnHome(HeldService::Transient(transient)))
+    }
+}
+
+impl HeldServiceOnHome {
+    /// The service held.
+    pub(crate) fn service(&self) -> &Arc<CodexService> {
+        match &self.0 {
+            HeldService::Lasting(service) => service,
+            HeldService::Transient(transient) => transient.service(),
+        }
+    }
+
+    /// Whether the service held is the home's transient one rather than its lasting one.
+    pub(crate) fn is_transient(&self) -> bool {
+        matches!(self.0, HeldService::Transient(_))
+    }
+
+    /// Lets the service go and answers once a transient one has stopped and the registry forgot
+    /// it: at once where this was its last holder, else once every other holder let it go too; a
+    /// lasting one runs on. The daemon's stop, which stops a transient one itself, ends the wait.
+    pub(crate) async fn release(self) {
+        match self.0 {
+            HeldService::Lasting(_) => {}
+            HeldService::Transient(transient) => HeldTransientService::release(transient).await,
+        }
+    }
+}
+
+// The hold of `codex_home`, or `None` once a transient service is shared on any home, which the
+// caller looks at before it waits again; `waiting` keeps the caller's place in line between waits.
+async fn take_home(
+    codex_home: &Path,
+    waiting: &mut Option<(PathBuf, KeyWait<'static, PathBuf>)>,
+    shared: Pin<&mut Notified<'_>>,
+) -> Option<KeyHold<'static, PathBuf>> {
+    let mut wait = match waiting.take() {
+        Some((home, wait)) if home == codex_home => wait,
+        // A place kept on a home the account left is given up.
+        Some(_) | None => match TRANSIENT_HOLDS.try_acquire(codex_home.to_path_buf()) {
+            Ok(hold) => return Some(hold),
+            Err(wait) => wait,
+        },
+    };
+    tokio::select! {
+        hold = &mut wait => Some(hold),
+        () = shared => {
+            *waiting = Some((codex_home.to_path_buf(), wait));
+            None
+        }
     }
 }

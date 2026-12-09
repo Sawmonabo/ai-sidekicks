@@ -1,7 +1,8 @@
 //! An account's home and its lasting service: the home's kind as the account signs in, the store
 //! its sign-in is kept in, a restart that keeps the service, a restart in the middle of a build
 //! move that joins the second service, a record that does not read as one, an API-key account's
-//! key handed at each start, and a read no session names, which leaves no service running.
+//! key handed at each start, a read no session names, which leaves no service running, and a
+//! sign-in's own service, which no session's start joins.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -9,11 +10,16 @@ use std::sync::Arc;
 use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::json;
+use sidekicks_contracts::provider::account::sign_in::{
+    ProviderSignInArm, ProviderSignInCancelStatus,
+};
 use sidekicks_platforms::{CAN_BIND_A_SOCKET_LISTENER, short_socket_folder};
+use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::driver::ProviderAccountReader;
+use sidekicks_provider::driver::contract::account::{ProviderSignInEnd, ProviderSignInLegs};
 use sidekicks_provider::driver::daemon_stop::{DaemonStopIntent, daemon_stop_deadline};
 use sidekicks_provider::driver::session_control::DriverResumeResult;
-use sidekicks_provider::driver::test_registry::new_session_id;
+use sidekicks_provider::driver::test_registry::{NothingServed, new_session_id};
 use sidekicks_provider::runtime_binding::test_store::{
     binding_input, compose_test_resume_params, spawn_config_on, spawned_build,
     test_provider_account_id,
@@ -26,10 +32,13 @@ use super::stand_in::{
     wait_for_end_and_record_removal, wait_until_gone,
 };
 use crate::DESCRIPTOR;
+use crate::account::CodexAccountLegs;
+use crate::rate_limits::CodexRateLimitFiling;
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::registry::transient::TRANSIENT_HOLDS;
 use crate::service::supervisor::test_service::{
-    CONVERSATION_WRITERS_NAME, HANG_UP_GRACE_NAME, RESUMED_TURN_NAME, WRITER_LET_GO_NAME,
+    CONVERSATION_WRITERS_NAME, HANG_UP_GRACE_NAME, RESUMED_TURN_NAME, StandInLaunches,
+    WRITER_LET_GO_NAME,
 };
 use crate::service::switching::test_sign_in::AccountHomes;
 use crate::session::errors::CodexError;
@@ -285,7 +294,7 @@ async fn a_read_with_no_session_leaves_no_service_but_the_lasting_one_serving(
         })
         .await
         .expect("the read runs");
-    // The home's hold is let go only once the read's own service has stopped.
+    // The home's hold is let go only once the transient service the read held has stopped.
     let retired =
         tokio::time::timeout(CRASH_WAIT, TRANSIENT_HOLDS.acquire(codex_home.clone())).await;
     let process_id = process_id.expect("the read ran on a process");
@@ -322,7 +331,79 @@ async fn a_read_with_no_session_leaves_no_service_but_the_lasting_one_serving(
         assert!(!is_process_gone, "the lasting service's process ended");
     } else {
         assert_eq!(read_on.kind(), CodexServiceKind::Transient);
-        assert!(is_process_gone, "the read's own service runs on");
+        assert!(is_process_gone, "the transient service runs on");
         assert!(!is_home_held, "a service is still held on the home");
     }
+}
+
+// Fails when an account's own sign-in runs on a service a session's start can join: the lasting
+// service's start then joins the sign-in's process through its record, one launch serving both,
+// and the sign-in's cancel stops the process the session's lasting service runs on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_s_own_service_is_never_the_one_a_session_starts_on() {
+    if !CAN_BIND_A_SOCKET_LISTENER {
+        return;
+    }
+    let services = per_home_services(CodexHomeKind::Account(test_provider_account_id()));
+    let codex_home = services.home.codex_home.clone();
+    let daemon = Arc::new(this_daemon(&services));
+    let legs = CodexAccountLegs::new(
+        Arc::clone(&daemon),
+        Arc::clone(&services.dependencies),
+        CodexRateLimitFiling::new(Arc::new(PortRegistration::new("usage"))),
+        Arc::new(PortRegistration::new("provider account registry")),
+        Arc::new(NothingServed),
+        Arc::new(PortRegistration::new("account home lock")),
+    );
+
+    let sign_in = legs
+        .start_sign_in(
+            test_provider_account_id(),
+            CredentialHome::at(codex_home),
+            ProviderSignInArm::DeviceCode,
+        )
+        .await
+        .expect("the sign-in starts");
+    let lasting = daemon
+        .service_for(&test_provider_account_id())
+        .await
+        .expect("the home resolves");
+    let started = lasting
+        .ensure_started(services.dependencies.startup_timeout)
+        .await;
+    let canceled = sign_in.input.cancel().await;
+    // Answered only once the sign-in's own service has stopped.
+    let end = tokio::time::timeout(CRASH_WAIT, sign_in.completion).await;
+    let launches = StandInLaunches::in_folder(services.folder.path())
+        .read()
+        .expect("the launches read");
+    let sign_in_process = launches.first().map(|launch| launch.process.id());
+    let lasting_process = lasting.process_id();
+    let is_sign_in_gone = match sign_in_process {
+        Some(process_id) => wait_until_gone(process_id).await,
+        None => false,
+    };
+    let is_lasting_serving = lasting.is_serving();
+    let is_lasting_running = lasting_process.is_some_and(is_running);
+    daemon
+        .shutdown(DaemonStopIntent::Stop, daemon_stop_deadline())
+        .await;
+
+    assert!(started.is_ok(), "{started:?}");
+    assert!(
+        matches!(canceled, Ok(ProviderSignInCancelStatus::Canceled)),
+        "{canceled:?}"
+    );
+    assert_eq!(end.ok(), Some(ProviderSignInEnd::Canceled));
+    assert_eq!(
+        launches.len(),
+        2,
+        "the lasting service joined the sign-in's process"
+    );
+    assert_ne!(sign_in_process, lasting_process);
+    assert!(is_sign_in_gone, "the sign-in's own service runs on");
+    assert!(
+        is_lasting_serving && is_lasting_running,
+        "the sign-in's end stopped the lasting service"
+    );
 }

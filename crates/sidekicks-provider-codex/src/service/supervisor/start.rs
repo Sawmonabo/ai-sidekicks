@@ -1,12 +1,12 @@
-//! How each kind of Codex service starts, and what every start shares: the connect, the read of
-//! the loaded conversations and of the reported version, the launch on Codex's native program and
-//! the launch of a lasting service kept in its record. A service on an account home or the
-//! switching home is a lasting service started or joined as `account` says, with the daemon's
-//! relay to its executor added before it answers; the capability read's, and a read's transient
-//! one on an account's home or the person's own Codex folder, are the daemon's own children,
-//! dialed once they listen, with no record and no relay, an API-key account's transient one
-//! handed its key as the lasting one is; the terminal service on the person's own folder starts as
-//! `terminal` says.
+//! How each kind of Codex service starts, and what every start shares: the connect, the read of the
+//! loaded conversations and of the reported version, the launch on Codex's native program and the
+//! launch of a lasting service kept in its record. A service on an account home or the switching
+//! home is a lasting service started or joined as `account` says, with the daemon's relay to its
+//! executor added before it answers; the capability read's, and a transient one a read or an
+//! account act holds on an account's home or the person's own Codex folder, are the daemon's own
+//! children, dialed once they listen, with no record and no relay, an API-key account's transient
+//! one handed its key as the lasting one is; the terminal service on the person's own folder starts
+//! as `terminal` says.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -78,7 +78,7 @@ const LOADED_THREADS_PAGE_BOUND: usize = 20;
 
 /// A service process the daemon started or re-pinned.
 pub(crate) enum CodexServiceProcess {
-    /// The daemon's own child: the capability read's service, or a read's transient one.
+    /// The daemon's own child: the capability read's service, or a transient one.
     Managed(ManagedCodexService),
     /// A lasting service, on the person's own Codex folder or an account home, with the file its
     /// record is kept in.
@@ -190,8 +190,7 @@ pub(super) async fn start_codex_service(
             cause: Some(Box::new(error)),
         })?;
     service.set_native_command(None);
-    // A read's transient service is the daemon's own child on any home, as the capability read's
-    // is.
+    // A transient service is the daemon's own child on any home, as the capability read's is.
     let started = if service.kind() == CodexServiceKind::Transient {
         start_own_child_service(&service, launch, &cancel, &executable).await
     } else {
@@ -328,13 +327,16 @@ pub(crate) fn compose_exec_relay(service: &Arc<CodexService>) -> Arc<CodexExecRe
                 && service.is_serving()
                 && !service.is_coming_back()
             {
-                service.dependencies().events.executor_ended(&service);
+                service
+                    .dependencies()
+                    .events
+                    .restart_in_place_requested(&service);
             }
         }),
     )
 }
 
-// A service that is the daemon's own child, the capability read's or a read's transient one:
+// A service that is the daemon's own child, the capability read's or a transient one:
 // launched with the shared switches and the service's own, dialed once it listens, and on an
 // API-key account's home handed the account's key before it answers.
 async fn start_own_child_service(

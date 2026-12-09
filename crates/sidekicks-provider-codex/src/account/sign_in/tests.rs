@@ -3,6 +3,9 @@ use std::time::Duration;
 
 use rstest::rstest;
 use serde_json::{Value, json};
+use sidekicks_contracts::provider::account::record::{
+    ProviderAccountHealthState, ProviderAuthMode,
+};
 use sidekicks_contracts::provider::account::sign_in::{
     ProviderSignInArm, ProviderSignInCancelStatus,
 };
@@ -32,8 +35,9 @@ const DEVICE_LOGIN: &str = "login-device";
 const WAIT: Duration = Duration::from_secs(10);
 
 // Killed by the arm read from anything but the argument (Codex is sent `chatgpt`), by a completion
-// with no id or another id taken as this login's, and by a device code or bound dropped from the
-// handle.
+// with no id or another id taken as this login's, by a device code or bound dropped from the
+// handle, and by an observe that reads anything but the status the finished login read on its own
+// connection, or reads it twice.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_code_sign_in_runs_the_arm_it_is_given_and_ends_only_on_its_own_completion() {
     let scripted = start_scripted_codex_service();
@@ -49,6 +53,7 @@ async fn a_device_code_sign_in_runs_the_arm_it_is_given_and_ends_only_on_its_own
         send_on_socket(&mut socket, completed(Some("login-other"), true)).await;
         released.await.expect("the test releases the login");
         send_on_socket(&mut socket, completed(Some(DEVICE_LOGIN), true)).await;
+        answer_account_read(&mut socket).await;
         params
     });
 
@@ -91,6 +96,22 @@ async fn a_device_code_sign_in_runs_the_arm_it_is_given_and_ends_only_on_its_own
         .expect("the stand-in served the login")
         .expect("the stand-in ran");
     assert_eq!(params, json!({"type": "chatgptDeviceCode"}));
+    let observed = legs
+        .observe_sign_in(test_provider_account_id(), home(&scripted))
+        .await
+        .expect("the finished login's read is kept");
+    assert_eq!(
+        observed.health.state,
+        ProviderAccountHealthState::Authenticated
+    );
+    assert!(observed.is_account_named, "the plan names the account");
+    assert_eq!(
+        observed.observed_auth_mode,
+        Some(ProviderAuthMode::OauthSubscription)
+    );
+    legs.observe_sign_in(test_provider_account_id(), home(&scripted))
+        .await
+        .expect_err("the read is taken by the first observe");
 }
 
 // Killed by Codex declaring no machine slot, which lets two browser sign-ins collide on Codex's one
@@ -141,6 +162,7 @@ async fn a_cancel_sends_codex_s_own_cancel_for_this_login(
         .await;
         if status == "notFound" {
             send_on_socket(&mut socket, completed(Some(DEVICE_LOGIN), true)).await;
+            answer_account_read(&mut socket).await;
         }
         cancel
     });
@@ -204,6 +226,19 @@ async fn answer_start(socket: &mut CopySocket, reply: Value) -> Value {
     assert_eq!(start["method"], "account/login/start");
     send_on_socket(socket, json!({"id": start["id"], "result": reply})).await;
     start["params"].clone()
+}
+
+// Answers the finished login's account read on its own connection with a `ChatGPT` sign-in Codex
+// names by its plan.
+async fn answer_account_read(socket: &mut CopySocket) {
+    let read = next_socket_request(socket).await;
+    assert_eq!(read["method"], "account/read");
+    send_on_socket(
+        socket,
+        json!({"id": read["id"], "result": {"account": {"type": "chatgpt", "planType": "plus"},
+            "requiresOpenaiAuth": true}}),
+    )
+    .await;
 }
 
 fn device_reply() -> Value {

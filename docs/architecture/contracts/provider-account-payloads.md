@@ -577,7 +577,7 @@ type ProviderAccountUsageListResponse =
 // sign-in runs it. Naming none, a sign-in started at the machine runs the browser arm and one
 // started from another device runs device code, the arm that needs no callback; another device
 // naming `browser` is refused `provider.account.signInUnsupported`, because the browser arm calls
-// back to this machine (Codex's `localhost:1455`), which that device cannot reach. A client that
+// back to this machine (Codex's `127.0.0.1:1455`), which that device cannot reach. A client that
 // knows no browser reaches its person names `deviceCode`. A Codex sign-in runs
 // `account/login/start {type: "chatgpt"}` on the browser arm and `{type: "chatgptDeviceCode"}` on
 // device code. A Claude Code sign-in on device code opens no browser here and ends at its `Paste
@@ -595,7 +595,7 @@ type ProviderAccountUsageListResponse =
 // slot and SILENTLY DROPS the previous attempt, which would strand the person mid-flow on another
 // device with no signal that their code had stopped working. A browser sign-in at the machine
 // while another account's browser sign-in is open, on a provider whose browser arm holds one
-// callback port per machine (Codex's `localhost:1455`), is refused the same way. The refusal's
+// callback port per machine (Codex's `127.0.0.1:1455`), is refused the same way. The refusal's
 // details name the open attempt (`ProviderAccountSignInInFlightDetails`); a switch or a reset
 // holding the account names none.
 // `{accountId}` signs in an account already registered; `{provider}` adds one. The second arm mints

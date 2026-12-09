@@ -1,6 +1,6 @@
 //! What a Codex service tells the session's recovery about the conversations on it: its process
-//! ended, it is back and they need resuming, it stays down, or it asks for a planned restart; and
-//! what it tells the account's usage: its rate-limit readings changed.
+//! ended, it is back and they need resuming, it stays down, it asks for a planned restart, or it
+//! was retired for good; and what it tells the account's usage: its rate-limit readings changed.
 
 use std::sync::Arc;
 
@@ -45,8 +45,12 @@ pub(crate) trait CodexServiceEvents: Send + Sync {
     /// conversations moved and the first stopped once no terminal session is inside it.
     fn planned_restart_requested(&self, service: &Arc<CodexService>);
 
-    /// The executor that runs the up service's commands ended, so the service restarts on the
-    /// program as it is now, its next start bringing a new executor up and its conversations
-    /// resumed on the new process.
-    fn executor_ended(&self, service: &Arc<CodexService>);
+    /// The up service restarts in place on the program as it is now, its conversations resumed on
+    /// the new process: its command executor ended, so the next start brings a new one up, or a
+    /// sign-in on another process of its home finished, so the new process reads that sign-in.
+    fn restart_in_place_requested(&self, service: &Arc<CodexService>);
+
+    /// The service was stopped for good and the registry forgot it, so nothing kept for it is
+    /// needed again.
+    fn retired(&self, service: &Arc<CodexService>);
 }

@@ -298,8 +298,9 @@ impl LastingCodexService {
         request_codex_service_shutdown(connection, self.process.id()).await
     }
 
-    /// Kills the service at once, through its pin, as a stop does once its grace passes; answers
-    /// whether it still ran. Fails with the system's error.
+    /// Kills the service at once, through its pin, for a test that ends a kept service it started,
+    /// so none outlives it; answers whether it still ran. Fails with the system's error.
+    #[cfg(test)]
     pub(crate) fn kill(&self) -> io::Result<bool> {
         self.process.kill()
     }

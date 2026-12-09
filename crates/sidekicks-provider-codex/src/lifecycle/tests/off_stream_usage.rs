@@ -188,9 +188,15 @@ async fn let_go_ahead_of(
 impl ExportingSession {
     // Registers the session's usage record as its service's repricing intake.
     pub(super) fn register_repricing(&self) {
-        let dependencies = self.live.scripted.service.dependencies();
+        let spend = self
+            .live
+            .scripted
+            .service
+            .dependencies()
+            .exports
+            .sessionless_spend();
         let repricing = Arc::clone(&self.usage);
-        assert!(dependencies.request_held.register(repricing as _).is_ok());
+        assert!(spend.request_held().register(repricing as _).is_ok());
     }
 
     // Exports one response on `thread_id` observed at `observed_at_ms`, then answers the two

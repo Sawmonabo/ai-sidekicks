@@ -240,8 +240,8 @@ impl CodexServiceRecovery {
                 self.replace_terminal_service_once_free(service, change);
                 Ok(())
             }
-            // A terminal service down is left as it is; a read's transient service holds no
-            // conversation and ends with its read.
+            // A terminal service down is left as it is; a transient service holds no conversation
+            // and ends with its last holder.
             (CodexServiceKind::Terminal, CodexServiceRestart::Beside(_))
             | (CodexServiceKind::Transient, _) => Ok(()),
             (
@@ -382,7 +382,7 @@ impl CodexServiceRecovery {
             CodexServiceKind::Account | CodexServiceKind::Joined => {
                 service.restart_planned().await?;
             }
-            // A read's transient service is never restarted.
+            // A transient service is never restarted.
             CodexServiceKind::Transient => {}
         }
         self.dependencies.release.forget_service(service.id());
@@ -742,14 +742,21 @@ impl Drop for ReplacementMark {
 }
 
 impl<'recovery> MoveToward<'recovery> {
-    /// Marks a move toward `service` under way; `None` where it is retiring, under the same hold
-    /// its retire takes, so a move and a retire of one service never both go ahead.
+    /// Marks a move toward `service` under way; `None` where it is retiring or no longer its
+    /// home's service, both read under the same hold its retire takes, so a move and a retire of
+    /// one service never both go ahead, and one whose retiring mark was dropped once it retired is
+    /// still refused.
     pub(super) fn begin(
         recovery: &'recovery CodexServiceRecovery,
         service: &CodexService,
     ) -> Option<Self> {
         let mut state = recovery.lock();
-        if state.retiring.contains(&service.id()) {
+        let is_home_service = recovery
+            .dependencies
+            .services
+            .home_service(&service.home().codex_home)
+            .is_some_and(|home_service| home_service.id() == service.id());
+        if !is_home_service || state.retiring.contains(&service.id()) {
             return None;
         }
         *state.moving_toward.entry(service.id()).or_default() += 1;

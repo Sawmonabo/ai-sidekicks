@@ -173,6 +173,12 @@ impl CodexSessionlessSpend {
         &self.tasks
     }
 
+    /// The repricing's intake each write hands its requests to, which a test registers its own on.
+    #[cfg(test)]
+    pub(crate) fn request_held(&self) -> &PortRegistration<Arc<dyn RequestHeldListener>> {
+        &self.request_held
+    }
+
     /// Charges each of `sighted` to the account it ran on, processed in `processing_region`, with
     /// its sighting and its searches, in one write on a task of its own, so a caller that stops
     /// waiting leaves none unwritten. A response naming no account, or a count past the wire's
