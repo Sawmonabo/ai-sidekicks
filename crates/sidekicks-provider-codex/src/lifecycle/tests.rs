@@ -44,7 +44,7 @@ use crate::service::supervisor::test_service::{
     ScriptedCodexService, StandInReplies, answer_as_codex_service, start_scripted_codex_service,
     write_failing_codex,
 };
-use crate::session::context_reading::CodexFixedStart;
+use crate::session::context_reading::CodexContextStart;
 use crate::session::inbound::codex_session_inbound;
 use crate::session::state::{CodexTurnInput, CodexTurnMessage};
 use crate::session::test_fixture::one_folder::OneFolder;
@@ -248,7 +248,7 @@ impl LiveCodexSession {
             record,
             routing,
             Arc::clone(&parts),
-            CodexFixedStart::FirstRequest,
+            CodexContextStart::FirstRequest,
         );
         driver
             .tasks

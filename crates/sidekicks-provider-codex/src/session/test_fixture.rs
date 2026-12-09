@@ -87,7 +87,7 @@ use crate::service::supervisor::test_service::{
 use crate::session::calls::{
     CodexSessionCallDependencies, CodexSessionTask, run_codex_session_call,
 };
-use crate::session::context_reading::{CodexFixedStart, CodexSessionContextReadings};
+use crate::session::context_reading::{CodexContextStart, CodexSessionContextReadings};
 use crate::session::establishment::answer_steer::{
     CodexAnswerSteerDependencies, CodexAnswerSteers,
 };
@@ -296,7 +296,7 @@ impl TestCodexSession {
             tasks: TaskTracker::new(),
         }));
         let context_readings =
-            CodexSessionContextReadings::new(session_id, CodexFixedStart::FirstRequest);
+            CodexSessionContextReadings::new(session_id, CodexContextStart::FirstRequest);
         Self {
             scripted,
             task: TestCodexTask {

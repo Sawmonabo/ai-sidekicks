@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use serde_json::value::RawValue;
+use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
@@ -42,7 +43,7 @@ use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::service::trust::confirm_codex_daemon_hook_rows;
 use crate::session::calls::CodexSessionTask;
-use crate::session::context_reading::{CodexSessionContextReadings, compose_codex_recovery_data};
+use crate::session::context_reading::CodexSessionContextReadings;
 use crate::session::controls::update_codex_session_mode;
 use crate::session::conversation_release::CodexConversationRelease;
 use crate::session::errors::{CodexError, classify_rewind_fork_failure};
@@ -241,10 +242,10 @@ pub(crate) async fn move_codex_session_to_fork(
 }
 
 /// Points the binding of the session's first run at the conversation the session is on, keeping
-/// on it the session's fixed start and its conversation's home where either is there, which every
-/// later binding of the session carries on, and recording with it each conversation a fork left
-/// before the session had a binding, each row keeping the same data. Fails as a binding's write
-/// does, those conversations still owed to the next write.
+/// on it what is known of the session's context reading and its conversation's home where either
+/// is there, which every later binding of the session carries on, and recording with it each
+/// conversation a fork left before the session had a binding, each row keeping the same data.
+/// Fails as a binding's write does, those conversations still owed to the next write.
 pub(crate) async fn bind_codex_first_run(
     record: &mut CodexSessionRecord,
     context_readings: &CodexSessionContextReadings,
@@ -272,7 +273,7 @@ pub(crate) async fn bind_codex_first_run(
             resume_handle: record.thread_id.clone(),
             left_conversations: compose_left_conversations(
                 record,
-                context_readings.fixed_start_tokens(),
+                &context_readings.recovery_data(record),
                 &record.left_thread_ids_awaiting_binding,
             ),
         },
@@ -463,9 +464,10 @@ async fn move_record_to_fork(
     } else {
         None
     };
+    let runtime_metadata = task.context_readings.recovery_data(task.record);
     record_fork_in_binding(
         task.record,
-        task.context_readings.fixed_start_tokens(),
+        &runtime_metadata,
         dependencies,
         binding_id.as_ref(),
         &pre_fork_thread_id,
@@ -577,7 +579,7 @@ async fn open_fork_legs(
 // the first run's binding records it. A failed write lets the fork go.
 async fn record_fork_in_binding(
     record: &mut CodexSessionRecord,
-    fixed_start_tokens: Option<u64>,
+    runtime_metadata: &Map<String, Value>,
     dependencies: &CodexForkDependencies,
     binding_id: Option<&RuntimeBindingId>,
     pre_fork_thread_id: &str,
@@ -598,7 +600,7 @@ async fn record_fork_in_binding(
             resume_handle: forked_thread_id.to_owned(),
             left_conversations: compose_left_conversations(
                 record,
-                fixed_start_tokens,
+                runtime_metadata,
                 &left_thread_ids,
             ),
         },
@@ -625,17 +627,13 @@ async fn rebind(
         })
 }
 
-// The conversations a session left, on the account its record runs on, each keeping the fixed
-// start `fixed_start_tokens` and the record's home as its recovery data.
+// The conversations a session left, on the account its record runs on, each keeping
+// `runtime_metadata` as its recovery data.
 fn compose_left_conversations(
     record: &CodexSessionRecord,
-    fixed_start_tokens: Option<u64>,
+    runtime_metadata: &Map<String, Value>,
     thread_ids: &[String],
 ) -> Vec<LeftConversation> {
-    let runtime_metadata = compose_codex_recovery_data(
-        fixed_start_tokens,
-        CodexConversationHome::of_service(record.service.home()),
-    );
     thread_ids
         .iter()
         .map(|conversation_id| LeftConversation {

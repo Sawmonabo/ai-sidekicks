@@ -273,7 +273,11 @@ pub(crate) async fn test_purge(
             Arc::new(|_: &SessionId| None),
             Arc::new(|_: &ProviderId| None),
         )),
-        context_readings: Arc::new(ContextReadings::new(Arc::clone(&reads), &log.followers)),
+        context_readings: Arc::new(ContextReadings::new(
+            Arc::clone(&reads),
+            Arc::clone(&log.writer),
+            &log.followers,
+        )),
         tool_call_statuses: Arc::new(ToolCallStatuses::new(Arc::clone(&reads), &log.followers)),
         turn_readings: Arc::new(TurnReadings::new(reads, &log.followers)),
         execution_postures: Arc::new(ExecutionPostureService::new(

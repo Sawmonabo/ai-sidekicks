@@ -1,89 +1,277 @@
 //! The latest context reading of each session, as its driver publishes it, which feeds the ring
 //! and the inspector's `Context` section alike, stamped with whether a compaction of the session's
-//! conversation runs now. A session's reading and that state go once the session closes, and one
-//! published after that is dropped.
+//! conversation runs now. Each published reading that changes is also kept, one
+//! `session_context_readings` row per session replaced in publish order, and one published while
+//! the session's last write failed is written again, so a follow after a restart answers the
+//! session's latest reading at once, until its provider's process publishes again; whether a
+//! compaction runs is live only and never kept. A session's reading, held and kept, and that state
+//! go once the session closes or is purged, and one published after either is dropped.
 
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::error::Error;
+use std::sync::{Arc, LazyLock, Mutex};
 
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::inspector::SessionContextReading;
+use sidekicks_contracts::session::inspector::{
+    SessionCompactionBound, SessionContextReading, SessionContextUsage,
+};
+use sidekicks_contracts::session::methods::SessionState;
+use sidekicks_contracts::wire::number::Percent;
 use sidekicks_ipc::stream::latest_value::LatestValueOutlet;
 use sidekicks_provider::port::context_reading_publisher::ContextReadingPublisher;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::stored_column::{
+    StoredJsonFault, optional_real_column, optional_text_column, real_column, safe_int_column,
+};
+use sidekicks_store::database::writer::messages::WriteJob;
+use sidekicks_store::database::writer::{DatabaseWriter, PendingWrite, WriteError};
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
 
 use super::latest::LatestReadings;
-use super::{ClosedSessions, ReadingFollowError, follow_closed_sessions, refuse_unknown_session};
+use super::{
+    ClosedSessions, ReadingFollowError, detach_if_attached, follow_closed_sessions,
+    refuse_unknown_session,
+};
+
+const SELECT_KEPT_READING_SQL: &str = "SELECT window_tokens, bound_percent, top_stop_percent,
+    bottom_stop_percent, session_override, usage
+  FROM session_context_readings WHERE session_id = @sessionId";
+
+const DELETE_KEPT_READING_SQL: &str =
+    "DELETE FROM session_context_readings WHERE session_id = @sessionId";
+
+// Keeps the reading only while its session has a row and is not closed, so a publish that lands
+// after the session's close or purge leaves no row.
+static KEEP_READING_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO session_context_readings
+    (session_id, window_tokens, bound_percent, top_stop_percent, bottom_stop_percent,
+     session_override, usage)
+  SELECT @sessionId, @windowTokens, @boundPercent, @topStopPercent, @bottomStopPercent,
+    @sessionOverride, @usage
+  WHERE EXISTS (SELECT 1 FROM sessions WHERE id = @sessionId AND state <> '{closed}')
+  ON CONFLICT (session_id) DO UPDATE SET
+    window_tokens = excluded.window_tokens, bound_percent = excluded.bound_percent,
+    top_stop_percent = excluded.top_stop_percent,
+    bottom_stop_percent = excluded.bottom_stop_percent,
+    session_override = excluded.session_override, usage = excluded.usage",
+        closed = <&'static str>::from(SessionState::Closed),
+    )
+});
 
 /// Each session's latest context reading and its subscribers, with whether a compaction of the
 /// session's conversation runs now; the context readings' intake that the daemon registers for the
 /// drivers. The compacting state is live only and never written anywhere.
 pub struct ContextReadings {
     pool: Arc<DatabaseReadPool>,
+    writer: Arc<DatabaseWriter>,
     readings: Arc<LatestReadings<SessionId, SessionContextReading>>,
     // The sessions a compaction runs in now. Its lock is held across each stamp and the send that
     // carries it, so a usage reading and a compacting change from different tasks keep one order.
     compacting: Arc<Mutex<HashSet<SessionId>>>,
+    // The sessions whose newest write of their kept row is in flight or failed.
+    kept_writes: Arc<Mutex<KeptWrites>>,
     closed: Arc<ClosedSessions>,
     // Lets a session's reading go once it closes; dropped with the readings.
     _session_closes: FollowerAttachment,
 }
 
+/// The newest write of each session's kept row while it is in flight or failed, numbered so only
+/// the newest write's outcome counts.
+#[derive(Default)]
+struct KeptWrites {
+    /// The number the next write takes.
+    next_write: u64,
+    /// The newest write of each session that has one in flight or failed.
+    by_session: HashMap<SessionId, KeptWrite>,
+}
+
+/// A session's kept row that does not read back as its type, as a follow's read found it.
+struct DamagedKeptRow;
+
+/// A session's newest write of its kept row.
+struct KeptWrite {
+    /// Its number.
+    write: u64,
+    /// Whether it failed, so the next reading is written whether or not it changed.
+    has_failed: bool,
+}
+
 impl ContextReadings {
-    /// Readings that hold none until a driver publishes one, reading sessions on `pool`, and
-    /// letting a session's reading and compacting state go once `followers` hears the session
-    /// closed.
-    pub fn new(pool: Arc<DatabaseReadPool>, followers: &Arc<SessionEventFollowers>) -> Self {
+    /// Readings that hold none in memory until a driver publishes one or a follow loads the one
+    /// kept, reading sessions and kept readings on `pool`, keeping each changed reading through
+    /// `writer`, and letting what a session holds go once `followers` hears the session closed.
+    pub fn new(
+        pool: Arc<DatabaseReadPool>,
+        writer: Arc<DatabaseWriter>,
+        followers: &Arc<SessionEventFollowers>,
+    ) -> Self {
         let readings = Arc::new(LatestReadings::default());
         let compacting = Arc::new(Mutex::new(HashSet::new()));
-        let closed = Arc::new(ClosedSessions::default());
-        let released = Arc::clone(&readings);
-        let released_compacting = Arc::clone(&compacting);
-        let session_closes = follow_closed_sessions(followers, &closed, move |session_id| {
-            lock(&released_compacting).remove(&session_id);
-            released.release(&session_id);
-        });
+        let kept_writes = Arc::new(Mutex::new(KeptWrites::default()));
+        let closed = Arc::new(ClosedSessions::new({
+            let readings = Arc::clone(&readings);
+            let compacting = Arc::clone(&compacting);
+            let kept_writes = Arc::clone(&kept_writes);
+            move |session_id| release_session(&readings, &compacting, &kept_writes, session_id)
+        }));
+        let session_closes = follow_closed_sessions(followers, &closed);
         Self {
             pool,
+            writer,
             readings,
             compacting,
+            kept_writes,
             closed,
             _session_closes: session_closes,
         }
     }
 
-    /// Forgets `session_id`, which was purged, as closed.
+    /// Lets go what `session_id`, which was purged, held, as its close does, and drops any reading
+    /// published for it afterwards.
     pub fn forget_purged_session(&self, session_id: SessionId) {
-        self.closed.forget_purged(session_id);
+        // A session purged straight from archived never closed, so this is its only close: a
+        // reading a driver was still composing is dropped, and a follow already under way holds
+        // no kept reading and its stream ends.
+        self.closed.close(session_id);
     }
 
-    /// Sends `session_id`'s held reading through `outlet` at once, if there is one, then each
-    /// newer one, until the answered detach runs. Refused `session.notFound` for a session this
-    /// daemon holds no row for, following nothing; fails when the session cannot be read.
+    /// Sends `session_id`'s held reading through `outlet` at once, if there is one, then each newer
+    /// one, until the answered detach runs or the session closes or is purged, and ends at once for
+    /// a session whose close or purge was heard. A session with none held loads the kept one, held
+    /// only while no reading was published meanwhile; a kept row that does not read back as its
+    /// type is logged and deleted, unless a reading was published meanwhile, whose own write
+    /// replaces it, and the follow goes on with nothing held. Refused `session.notFound` for a
+    /// session this daemon holds no row for, following nothing; fails when SQLite refuses the read
+    /// of the session or of its kept reading.
     pub async fn follow(
         &self,
         session_id: SessionId,
         outlet: LatestValueOutlet<SessionContextReading>,
     ) -> Result<impl FnOnce() + Send + use<>, ReadingFollowError> {
-        self.pool
-            .read(ReadLength::Short, move |reader| {
-                refuse_unknown_session(reader, &session_id)
-            })
+        let is_held = self.readings.is_held(&session_id);
+        let kept = self
+            .pool
+            .read(
+                ReadLength::Short,
+                // `None` where there is nothing to load: no row, or a reading already held.
+                move |reader| -> Result<
+                    Option<Result<SessionContextReading, DamagedKeptRow>>,
+                    ReadingFollowError,
+                > {
+                    refuse_unknown_session(reader, &session_id)?;
+                    if is_held {
+                        return Ok(None);
+                    }
+                    match read_kept_reading(reader, session_id) {
+                        Ok(kept) => Ok(kept.map(Ok)),
+                        Err(fault) if is_stored_value_fault(&fault) => {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                error = &fault as &(dyn Error + 'static),
+                                "a session's kept context reading does not read as its type"
+                            );
+                            Ok(Some(Err(DamagedKeptRow)))
+                        }
+                        Err(refused) => Err(refused.into()),
+                    }
+                },
+            )
             .await?;
-        Ok(self.readings.follow(session_id, outlet))
+        if matches!(kept, Some(Err(DamagedKeptRow))) {
+            self.delete_damaged_row(session_id);
+        }
+        // The kept reading is held and the subscriber attached under one closed gate, so neither
+        // outlives a close or purge heard meanwhile.
+        let detach = self.closed.attach_unless_closed(session_id, || {
+            if let Some(Ok(mut kept)) = kept {
+                let compacting = lock(&self.compacting);
+                kept.is_compacting = compacting.contains(&session_id);
+                self.readings.publish_unless_held(session_id, kept);
+            }
+            self.readings.follow(session_id, outlet)
+        });
+        Ok(detach_if_attached(detach))
+    }
+
+    // Deletes `session_id`'s kept row, which does not read back as its type, unless the session
+    // holds a reading now, whose write replaces the row. Queued under the locks a publish takes, so
+    // a later publish's write lands after it.
+    fn delete_damaged_row(&self, session_id: SessionId) {
+        let mut queued = None;
+        self.closed.publish_unless_closed(session_id, || {
+            let _compacting = lock(&self.compacting);
+            if self.readings.is_held(&session_id) {
+                return;
+            }
+            let mut kept_writes = lock(&self.kept_writes);
+            let write = kept_writes.start(session_id);
+            let pending = self.writer.enqueue(
+                WriteJob {
+                    statements: vec![WriteStatement {
+                        sql: Cow::Borrowed(DELETE_KEPT_READING_SQL),
+                        bindings: StatementBindings::Named(vec![text_binding(
+                            "@sessionId",
+                            session_id.text().as_str(),
+                        )]),
+                        expected_row_count: None,
+                    }],
+                    events: Vec::new(),
+                },
+                None,
+            );
+            queued = Some((write, pending));
+        });
+        if let Some((write, pending)) = queued {
+            tokio::spawn(settle_kept_write(
+                Arc::clone(&self.kept_writes),
+                session_id,
+                write,
+                pending,
+            ));
+        }
     }
 }
 
 impl ContextReadingPublisher for ContextReadings {
+    // The write of a changed reading, or of any reading while the session's last write failed, is
+    // queued under the locks that order the publish, so the kept rows follow the publish order,
+    // and awaited on a task of its own.
     fn publish_context_reading(&self, mut reading: SessionContextReading) {
         let session_id = reading.session_id;
+        let mut queued = None;
         self.closed.publish_unless_closed(session_id, || {
             let compacting = lock(&self.compacting);
             reading.is_compacting = compacting.contains(&session_id);
-            self.readings.publish(session_id, reading);
+            let replaced = self.readings.publish(session_id, reading.clone());
+            let mut kept_writes = lock(&self.kept_writes);
+            if replaced.is_none_or(|held| !is_same_kept_reading(&held, &reading))
+                || kept_writes.has_failed(session_id)
+            {
+                let write = kept_writes.start(session_id);
+                let pending = self.writer.enqueue(
+                    WriteJob {
+                        statements: vec![keep_reading_statement(&reading)],
+                        events: Vec::new(),
+                    },
+                    None,
+                );
+                queued = Some((write, pending));
+            }
         });
+        if let Some((write, pending)) = queued {
+            tokio::spawn(settle_kept_write(
+                Arc::clone(&self.kept_writes),
+                session_id,
+                write,
+                pending,
+            ));
+        }
     }
 
     // A session with no held reading keeps the state for its first one.
@@ -101,5 +289,287 @@ impl ContextReadingPublisher for ContextReadings {
                 });
             }
         });
+    }
+}
+
+impl KeptWrites {
+    /// Whether `session_id`'s newest write failed.
+    fn has_failed(&self, session_id: SessionId) -> bool {
+        self.by_session
+            .get(&session_id)
+            .is_some_and(|newest| newest.has_failed)
+    }
+
+    /// Numbers a new write of `session_id`'s kept row, now its newest.
+    fn start(&mut self, session_id: SessionId) -> u64 {
+        let write = self.next_write;
+        self.next_write += 1;
+        self.by_session.insert(
+            session_id,
+            KeptWrite {
+                write,
+                has_failed: false,
+            },
+        );
+        write
+    }
+
+    /// Records how `session_id`'s write numbered `write` ended, where it is still the newest: a
+    /// failure is kept, a success lets the session go.
+    fn settle(&mut self, session_id: SessionId, write: u64, has_failed: bool) {
+        let Some(newest) = self.by_session.get_mut(&session_id) else {
+            return;
+        };
+        if newest.write != write {
+            return;
+        }
+        if has_failed {
+            newest.has_failed = true;
+        } else {
+            self.by_session.remove(&session_id);
+        }
+    }
+}
+
+// Lets go `session_id`'s held reading, its compacting state and its writes' outcome.
+fn release_session(
+    readings: &LatestReadings<SessionId, SessionContextReading>,
+    compacting: &Mutex<HashSet<SessionId>>,
+    kept_writes: &Mutex<KeptWrites>,
+    session_id: SessionId,
+) {
+    lock(compacting).remove(&session_id);
+    readings.release(&session_id);
+    lock(kept_writes).by_session.remove(&session_id);
+}
+
+// Whether `held` and `published` keep as the same row: the session is the row's key, and whether a
+// compaction runs is never kept.
+fn is_same_kept_reading(held: &SessionContextReading, published: &SessionContextReading) -> bool {
+    let SessionContextReading {
+        session_id: _,
+        window_tokens,
+        compaction,
+        usage,
+        is_compacting: _,
+    } = held;
+    *window_tokens == published.window_tokens
+        && *compaction == published.compaction
+        && *usage == published.usage
+}
+
+// The statement that keeps `reading` as its session's row, in place of the one kept; whether a
+// compaction runs is never kept.
+fn keep_reading_statement(reading: &SessionContextReading) -> WriteStatement {
+    let SessionContextReading {
+        session_id,
+        window_tokens,
+        compaction:
+            SessionCompactionBound {
+                bound_percent,
+                top_stop_percent,
+                bottom_stop_percent,
+                session_override,
+            },
+        usage,
+        is_compacting: _,
+    } = reading;
+    let usage = usage.as_ref().map_or(Value::Null, |usage| {
+        Value::Text(serde_json::to_string(usage).expect("a typed context usage writes as JSON"))
+    });
+    WriteStatement {
+        sql: Cow::Borrowed(KEEP_READING_SQL.as_str()),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", session_id.text().as_str()),
+            (
+                Cow::Borrowed("@windowTokens"),
+                Value::Integer(i64::from(*window_tokens)),
+            ),
+            (
+                Cow::Borrowed("@boundPercent"),
+                Value::Real(bound_percent.get()),
+            ),
+            (
+                Cow::Borrowed("@topStopPercent"),
+                Value::Real(top_stop_percent.get()),
+            ),
+            (
+                Cow::Borrowed("@bottomStopPercent"),
+                Value::from(bottom_stop_percent.map(Percent::get)),
+            ),
+            (
+                Cow::Borrowed("@sessionOverride"),
+                Value::Integer(i64::from(*session_override)),
+            ),
+            (Cow::Borrowed("@usage"), usage),
+        ]),
+        expected_row_count: None,
+    }
+}
+
+// Awaits the write `queued`, numbered `write`, keeping `session_id`'s reading, records how it
+// ended in `kept_writes`, and logs it where it was not kept.
+async fn settle_kept_write(
+    kept_writes: Arc<Mutex<KeptWrites>>,
+    session_id: SessionId,
+    write: u64,
+    queued: Result<PendingWrite, WriteError>,
+) {
+    let failure = match queued {
+        Ok(pending) => pending.await.err(),
+        Err(refused) => Some(refused),
+    };
+    lock(&kept_writes).settle(session_id, write, failure.is_some());
+    if let Some(error) = failure {
+        tracing::warn!(
+            session_id = %session_id,
+            error = &error as &(dyn Error + 'static),
+            "a session's context reading could not be kept"
+        );
+    }
+}
+
+// Whether `error` is a stored value that does not read back as its type, rather than SQLite
+// refusing the read.
+fn is_stored_value_fault(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..)
+    )
+}
+
+// `session_id`'s kept reading read on `reader`, not compacting, or `None` where none is kept.
+// Fails when SQLite refuses the read or a stored value does not read as its type.
+fn read_kept_reading(
+    reader: &Connection,
+    session_id: SessionId,
+) -> rusqlite::Result<Option<SessionContextReading>> {
+    reader
+        .prepare_cached(SELECT_KEPT_READING_SQL)?
+        .query_row(
+            named_params! { "@sessionId": session_id.text().as_str() },
+            |row| {
+                Ok(SessionContextReading {
+                    session_id,
+                    window_tokens: safe_int_column(row, 0)?,
+                    compaction: SessionCompactionBound {
+                        bound_percent: real_column(row, 1, "bound", Percent::new)?,
+                        top_stop_percent: real_column(row, 2, "top stop", Percent::new)?,
+                        bottom_stop_percent: optional_real_column(
+                            row,
+                            3,
+                            "bottom stop",
+                            Percent::new,
+                        )?,
+                        session_override: row.get(4)?,
+                    },
+                    usage: optional_text_column(row, 5, |text| {
+                        serde_json::from_str::<SessionContextUsage>(&text)
+                            .map_err(StoredJsonFault::from)
+                    })?,
+                    is_compacting: false,
+                })
+            },
+        )
+        .optional()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use sidekicks_contracts::session::inspector::{
+        SessionContextBreakdown, SessionContextCategory, SessionContextCategoryKind,
+        SessionContextPart,
+    };
+    use sidekicks_contracts::wire::integer::SafeInt;
+    use sidekicks_contracts::wire::text::ComposedText;
+    use sidekicks_ipc::stream::feed::{CreditGate, Feed as _};
+    use sidekicks_ipc::stream::latest_value::LatestValueFeed;
+    use sidekicks_store::database::schema::session_directory::insert_session_row;
+    use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
+    use sidekicks_store::events::log_service::test_fixture::open_log;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::questions::schema::schema_parts;
+    use crate::readings::READINGS_STATEMENT_CAPACITY;
+
+    // A reading whose usage names a bucket with a part, so its kept JSON is read back whole, and
+    // whose stops hold a fraction.
+    fn reading(session_id: SessionId) -> SessionContextReading {
+        let name = |text: &str| ComposedText::new(text.to_owned()).expect("a test name holds text");
+        let tokens = |count: u64| SafeInt::new(count).expect("a test count is a safe integer");
+        let percent = |share: f64| Percent::new(share).expect("a test share is a percent");
+        SessionContextReading {
+            session_id,
+            window_tokens: SafeInt::new(200_000).expect("a test window is a safe integer"),
+            compaction: SessionCompactionBound {
+                bound_percent: percent(80.0),
+                top_stop_percent: percent(92.5),
+                bottom_stop_percent: Some(percent(14.0)),
+                session_override: true,
+            },
+            usage: Some(SessionContextUsage {
+                used_tokens: tokens(120_000),
+                used_percent: percent(60.0),
+                breakdown: SessionContextBreakdown::Buckets {
+                    categories: vec![SessionContextCategory {
+                        name: name("MCP tools"),
+                        tokens: tokens(3_000),
+                        kind: SessionContextCategoryKind::Used,
+                        parts: Some(vec![SessionContextPart {
+                            name: name("search"),
+                            tokens: tokens(3_000),
+                        }]),
+                    }],
+                    cached_input_tokens: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    reasoning_tokens: None,
+                },
+            }),
+            is_compacting: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_follow_after_a_restart_answers_the_kept_reading_without_compacting() {
+        let database = TestDatabase::new(schema_parts());
+        let session_id = test_session_id();
+        let log = open_log(&database, None).await;
+        insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
+        let pool = Arc::new(DatabaseReadPool::new(
+            database.path(),
+            READINGS_STATEMENT_CAPACITY,
+        ));
+        let published = reading(session_id);
+
+        let readings =
+            ContextReadings::new(Arc::clone(&pool), Arc::clone(&log.writer), &log.followers);
+        readings.publish_compacting(session_id, true);
+        readings.publish_context_reading(published.clone());
+        log.writer.flush().await;
+        // As at a restart: nothing the first readings held in memory is left.
+        drop(readings);
+
+        let restarted = ContextReadings::new(pool, Arc::clone(&log.writer), &log.followers);
+        let following = &restarted;
+        let mut feed = LatestValueFeed::open(|outlet| async move {
+            Ok(following.follow(session_id, outlet).await?)
+        })
+        .await
+        .expect("the follow opens");
+        let answered = timeout(
+            Duration::from_secs(5),
+            feed.next(&CreditGate::with_credit(1)),
+        )
+        .await
+        .expect("the kept reading is answered at once")
+        .expect("the follow does not fail")
+        .expect("the follow goes on");
+        assert_eq!(answered, published);
     }
 }

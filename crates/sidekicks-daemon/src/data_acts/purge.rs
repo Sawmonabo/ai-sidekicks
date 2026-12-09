@@ -246,11 +246,14 @@ pub(crate) struct SessionPurgeDeps {
     pub(crate) recovery: Arc<RecoveryStatusTracker>,
     /// The session reads, which let go of the block cuts they kept for a purged session.
     pub(crate) sessions: Arc<SessionService>,
-    /// The latest context readings, which forget a purged session they kept as closed.
+    /// The latest context readings, which let go what a purged session held and drop anything
+    /// published for it afterwards.
     pub(crate) context_readings: Arc<ContextReadings>,
-    /// The latest turn readings, which forget a purged session they kept as closed.
+    /// The latest turn readings, which let go what a purged session held and drop anything
+    /// published for it afterwards.
     pub(crate) turn_readings: Arc<TurnReadings>,
-    /// The tool calls' status lines, which forget a purged session they kept as closed.
+    /// The tool calls' status lines, which let go what a purged session held and drop anything
+    /// published for it afterwards.
     pub(crate) tool_call_statuses: Arc<ToolCallStatuses>,
     /// The runs' postures, which forget the level moves they kept for a purged session.
     pub(crate) execution_postures: Arc<ExecutionPostureService>,

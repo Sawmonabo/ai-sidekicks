@@ -49,7 +49,7 @@ use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::service::threads::ThreadClaim;
 use crate::service::trust::confirm_codex_daemon_hook_rows;
-use crate::session::context_reading::CodexFixedStart;
+use crate::session::context_reading::CodexContextStart;
 use crate::session::errors::CodexError;
 use crate::session::establishment::adoption::CodexRestoredHelper;
 use crate::session::establishment::answer_steer::CodexAnswerSteer;
@@ -127,7 +127,7 @@ pub(crate) struct CodexEstablishedSession {
     receiver: CodexSessionInboundReceiver,
     claim: ThreadClaim,
     // Kept from the conversation's metadata exactly when it was resumed.
-    fixed_start: CodexFixedStart,
+    context_start: CodexContextStart,
     // Oldest first; none for a fresh conversation.
     listed_turns: Vec<CodexListedTurn>,
     helpers: Vec<CodexRestoredHelper>,
@@ -147,8 +147,8 @@ pub(crate) struct CodexOpenedSession {
     pub(crate) routing: CodexSessionRouting,
     /// The frames that waited for the conversation, delivered.
     pub(crate) routed: CodexRoutedFrames,
-    /// Where the conversation takes its fixed start from.
-    pub(crate) fixed_start: CodexFixedStart,
+    /// Where the conversation's context reading starts from.
+    pub(crate) context_start: CodexContextStart,
 }
 
 /// What a resume by a session's handle did: the result to answer, and the session to open once it
@@ -370,7 +370,7 @@ impl CodexSessionEstablishment {
                 record,
                 receiver,
                 claim,
-                fixed_start: CodexFixedStart::FirstRequest,
+                context_start: CodexContextStart::FirstRequest,
                 listed_turns: Vec::new(),
                 helpers: Vec::new(),
                 answer_steer: None,
@@ -414,12 +414,12 @@ impl CodexSessionEstablishment {
             mut record,
             receiver,
             claim,
-            fixed_start,
+            context_start,
             listed_turns,
             helpers,
             answer_steer: _,
         } = established;
-        let is_resumed = matches!(fixed_start, CodexFixedStart::Kept(_));
+        let is_resumed = matches!(context_start, CodexContextStart::Kept(_));
         let base = if is_resumed {
             // The list read before the resume is stale; a fresh read follows the next request.
             self.dependencies
@@ -473,7 +473,7 @@ impl CodexSessionEstablishment {
             receiver,
             routing,
             routed,
-            fixed_start,
+            context_start,
         }
     }
 

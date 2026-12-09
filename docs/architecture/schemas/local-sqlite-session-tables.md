@@ -1,6 +1,6 @@
 # Session Tables (Plan-001)
 
-The session tables of the daemon's one SQLite schema: the session directory, one row per session the daemon hosts with its groups, links, tags, related lists and the create and convert requests a retry resumes from, and each session's console state. The [Local SQLite Schema](local-sqlite-schema.md) holds its pragmas, its conventions and every other area.
+The session tables of the daemon's one SQLite schema: the session directory, one row per session the daemon hosts with its groups, links, tags, related lists and the create and convert requests a retry resumes from, each session's console state, and each session's latest context reading. The [Local SQLite Schema](local-sqlite-schema.md) holds its pragmas, its conventions and every other area.
 
 ## Session Directory (Plan-001)
 
@@ -255,3 +255,39 @@ CREATE TABLE session_review_notes (
 ```
 
 A note is held here until it is composed into the draft as a steer, posted with a review or discarded. Whether its line is still there (`stranded`) is read from git on each read and never stored: `quote` is taken from that side's file at the note's comparison, and the note reads stranded once that line is gone from the file or no longer says what `quote` holds. The session's purge deletes its notes in the same write as its other rows.
+
+---
+
+## Session Context Reading (Plan-010)
+
+The latest context reading of each session, which `session.context.subscribe` answers first ([Spec-011 §Context Window and Compaction](../../specs/011-transcript-and-reasoning.md#context-window-and-compaction)), kept so that after a restart the ring and the inspector's context section read the session's real figure and bound before its provider's process publishes again. It is the provider's latest reading as its driver published it, never merged with an older one and never rebuilt from the event log: `usage.contextWindow.updated` records the used and window tokens but neither stop.
+
+```sql
+-- Owner: Plan-010
+-- One row per session, replaced by each published reading that changes it and never a history.
+-- Whether a compaction runs (`isCompacting`) is live only and has no column: a kept reading is
+-- served with the session's live state. The row is written only while the session has a row and is
+-- not closed, so a reading published after the close or the purge leaves none.
+CREATE TABLE session_context_readings (
+  session_id           TEXT PRIMARY KEY,
+  window_tokens        INTEGER NOT NULL CHECK (window_tokens >= 1),
+  bound_percent        REAL NOT NULL CHECK (bound_percent BETWEEN 0 AND 100),
+  top_stop_percent     REAL NOT NULL CHECK (top_stop_percent BETWEEN 0 AND 100),
+  -- NULL until the provider reports what the session loads.
+  bottom_stop_percent  REAL
+                       CHECK (bottom_stop_percent IS NULL OR bottom_stop_percent BETWEEN 0 AND 100),
+  session_override     INTEGER NOT NULL CHECK (session_override IN (0, 1)),
+  usage                TEXT                       -- JSON of the usage: usedTokens, usedPercent and
+                                                  -- the breakdown, buckets with their parts or
+                                                  -- totals; NULL until the provider reports one
+) STRICT;
+
+-- A session's close deletes its kept reading in the close's own write.
+CREATE TRIGGER trg_session_context_reading_close AFTER UPDATE OF state ON sessions
+WHEN NEW.state = 'closed'
+BEGIN
+  DELETE FROM session_context_readings WHERE session_id = NEW.id;
+END;
+```
+
+A reading is written when its driver publishes one that differs from the one held, whether a compaction runs left out, or any reading while the session's last write failed, never on a timer; a follow of a session with none held reads the row once, and a row that does not read back as its type is logged, served as none and deleted. The session's purge deletes the row in the same write as its other rows.

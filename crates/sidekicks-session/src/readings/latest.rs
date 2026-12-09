@@ -1,4 +1,5 @@
-//! The keyed store both readings keep their latest reading and its subscribers in.
+//! The keyed store the readings keep their latest reading and its subscribers in, in memory: a
+//! reading loaded from where it was kept is held only while no published one is.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -45,12 +46,31 @@ impl<Key: Copy + Eq + Hash + Send + 'static, Reading: Clone + Send + 'static>
     LatestReadings<Key, Reading>
 {
     /// Holds `reading` as `key`'s latest, in place of the one held, and hands it to every
-    /// subscriber of `key`.
-    pub(crate) fn publish(&self, key: Key, reading: Reading) {
+    /// subscriber of `key`; answers the reading it replaced, if any.
+    pub(crate) fn publish(&self, key: Key, reading: Reading) -> Option<Reading> {
         let mut held = self.lock();
         let held_reading = held.held_reading(key);
         held_reading.readers.send(&reading);
-        held_reading.latest = Some(reading);
+        held_reading.latest.replace(reading)
+    }
+
+    /// Holds `reading` as `key`'s latest and hands it to every subscriber of `key`, unless `key`
+    /// already holds one, which stays.
+    pub(crate) fn publish_unless_held(&self, key: Key, reading: Reading) {
+        let mut held = self.lock();
+        let held_reading = held.held_reading(key);
+        if held_reading.latest.is_none() {
+            held_reading.readers.send(&reading);
+            held_reading.latest = Some(reading);
+        }
+    }
+
+    /// Whether `key` holds a reading now.
+    pub(crate) fn is_held(&self, key: &Key) -> bool {
+        self.lock()
+            .by_key
+            .get(key)
+            .is_some_and(|held_reading| held_reading.latest.is_some())
     }
 
     /// Changes `key`'s held reading in place with `change` and hands it to every subscriber of

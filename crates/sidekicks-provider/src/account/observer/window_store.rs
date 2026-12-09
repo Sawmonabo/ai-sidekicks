@@ -43,7 +43,9 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
-use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::database::stored_column::{
+    closed_word, optional_text_column, real_column, text_column,
+};
 use sidekicks_store::events::projection::{
     ProjectionContradiction, SessionProjection, SessionProjectionFold,
 };
@@ -271,7 +273,6 @@ fn limit_id(limit_id: Option<&BoundedText<1, EVENT_FIELD_MAX_LEN>>) -> &str {
 
 fn read_usage_window(row: &Row<'_>) -> rusqlite::Result<ProviderAccountUsageWindow> {
     let window_mins: Option<i64> = row.get(2)?;
-    let used_percent: f64 = row.get(4)?;
     Ok(ProviderAccountUsageWindow {
         account_id: text_column(row, 0, |text| {
             ProviderAccountId::new(text).ok_or(StoredValueRefused("account id"))
@@ -286,8 +287,7 @@ fn read_usage_window(row: &Row<'_>) -> rusqlite::Result<ProviderAccountUsageWind
             })
             .transpose()?,
         label: optional_text_column(row, 3, FreeFormText::new)?,
-        used_percent: NonNegativeNumber::new(used_percent)
-            .ok_or_else(|| stored_refusal(4, Type::Real, "share used"))?,
+        used_percent: real_column(row, 4, "share used", NonNegativeNumber::new)?,
         resets_at: optional_text_column(row, 5, WireInstant::try_from)?,
         observed_at: text_column(row, 6, WireInstant::try_from)?,
         observed_credential_generation: credential_generation(7, row.get(7)?)?,

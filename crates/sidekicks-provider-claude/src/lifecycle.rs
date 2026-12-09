@@ -447,6 +447,7 @@ impl ClaudeDriver {
             prompts: Arc::clone(&prompts),
             dialogs: Arc::clone(&dialogs),
             streams: Arc::clone(&streams),
+            context_readings: Arc::clone(&context_readings),
         });
         let routing = Arc::new(ClaudeFrameRouting::new(
             Arc::clone(&handshakes),

@@ -2,8 +2,10 @@
 //! event-derived columns are written in each event's own write and equal a rebuild from the log,
 //! while its group, working-folder move and permission level are written by their services and
 //! never rebuilt. The rest is row-canonical state no event history holds: the composer's draft and
-//! review notes, a project's groups, the links, tags and computed related lists, the create and
-//! convert requests a retry resumes from, and the console state the spawn path reads.
+//! review notes, each session's latest context reading, a project's groups, the links, tags and
+//! computed related lists, the create and convert requests a retry resumes from, and the console
+//! state the spawn path reads. A session's close deletes its kept context reading in the close's
+//! own write, by a trigger on its state.
 
 use rusqlite::{Connection, OptionalExtension};
 use sidekicks_contracts::repo::mount::ExecutionMode;
@@ -56,6 +58,7 @@ pub(super) fn session_directory_schema_sql() -> String {
     let session_modes = sql_list_of_every::<SessionMode>();
     let build = <&'static str>::from(SessionMode::Build);
     let link_kinds = sql_list_of_every::<SessionLinkKind>();
+    let closed = <&'static str>::from(SessionState::Closed);
     format!(
         "
 -- ---------------------------------------------------------------------------
@@ -97,6 +100,26 @@ CREATE TABLE session_review_notes (
   PRIMARY KEY (session_id, note_id),
   CHECK ((head_commit_id IS NULL) <> (working_tree_blob_id IS NULL))
 ) STRICT, WITHOUT ROWID;
+
+-- ---------------------------------------------------------------------------
+-- The latest context reading of each session.
+-- ---------------------------------------------------------------------------
+-- One row per session, replaced by each published reading that changes it and never a history,
+-- so after a restart the ring and the inspector read the session's last figures until its
+-- provider's process publishes again. Whether a compaction runs is live only and has no column.
+-- The row is written only while the session has a row and is not closed, and its close deletes it.
+CREATE TABLE session_context_readings (
+  session_id           TEXT PRIMARY KEY,
+  window_tokens        INTEGER NOT NULL CHECK (window_tokens >= 1),
+  bound_percent        REAL NOT NULL CHECK (bound_percent BETWEEN 0 AND 100),
+  top_stop_percent     REAL NOT NULL CHECK (top_stop_percent BETWEEN 0 AND 100),
+  -- NULL until the provider reports what the session loads.
+  bottom_stop_percent  REAL
+                       CHECK (bottom_stop_percent IS NULL OR bottom_stop_percent BETWEEN 0 AND 100),
+  session_override     INTEGER NOT NULL CHECK (session_override IN (0, 1)),
+  usage                TEXT                     -- JSON: used tokens, share, breakdown; NULL until
+                                                -- the provider reports one
+) STRICT;
 
 -- ---------------------------------------------------------------------------
 -- The session directory: one row per session this daemon hosts, its groups,
@@ -165,6 +188,13 @@ CREATE INDEX idx_sessions_shape_state ON sessions(shape, state);
 CREATE INDEX idx_sessions_parent ON sessions(parent_session_id) WHERE parent_session_id IS NOT NULL;
 -- A search by tag and words reads each tagged session's rowid and last activity from here alone.
 CREATE INDEX idx_sessions_activity ON sessions(id, last_activity_at);
+
+-- A session's close deletes its kept context reading in the close's own write.
+CREATE TRIGGER trg_session_context_reading_close AFTER UPDATE OF state ON sessions
+WHEN NEW.state = '{closed}'
+BEGIN
+  DELETE FROM session_context_readings WHERE session_id = NEW.id;
+END;
 
 -- Each session.create's idempotency key, the session it made and where that session works: its
 -- project (NULL for a chat), its execution mode, the group it asked for (NULL for none, and for

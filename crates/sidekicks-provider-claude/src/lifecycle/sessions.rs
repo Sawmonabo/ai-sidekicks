@@ -127,7 +127,8 @@ impl ClaudeDriver {
         parts.establishment.fork(params, predecessor).await
     }
 
-    /// Cuts the live conversation in place before the person's message.
+    /// Cuts the live conversation in place before the person's message, and reads the session's
+    /// context again once the cut landed.
     pub(crate) async fn rewind_conversation(
         &self,
         params: RewindConversationParams,
@@ -142,9 +143,15 @@ impl ClaudeDriver {
                 &self.sources.ports.reviewer_denials,
             )
             .await?;
-        // A landed cut lets the turn's hold go with no turn's settlement after it.
+        // A landed cut lets the turn's hold go with no turn's settlement after it, and leaves the
+        // conversation shorter, so its context is read again.
         if matches!(result, RewindConversationResult::Applied { .. }) {
             parts.restarts.start_moves_waiting_for_turn(&live);
+            parts
+                .establishment
+                .task_services
+                .context_readings
+                .request_read(&live, None);
         }
         Ok(result)
     }
@@ -160,7 +167,8 @@ impl ClaudeDriver {
         read_claude_rewind_target(&live, &params.target_message_id).await
     }
 
-    /// Brings the driver's own state to a cut Claude Code already made; see the cuts' adopt.
+    /// Brings the driver's own state to a cut Claude Code already made, as the cuts' adopt does,
+    /// and reads the session's context again.
     pub(crate) async fn adopt_conversation_rewind(
         &self,
         params: RewindConversationParams,
@@ -171,8 +179,14 @@ impl ClaudeDriver {
             .cuts
             .adopt(&live, &self.sources.ports.reviewer_denials)
             .await?;
-        // The adopted cut lets the turn's hold go with no turn's settlement after it.
+        // The adopted cut lets the turn's hold go with no turn's settlement after it, and leaves
+        // the conversation shorter, so its context is read again.
         parts.restarts.start_moves_waiting_for_turn(&live);
+        parts
+            .establishment
+            .task_services
+            .context_readings
+            .request_read(&live, None);
         Ok(())
     }
 

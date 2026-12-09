@@ -279,13 +279,14 @@ async fn an_undo_cut_settles_the_lead_runs_end_as_its_answer_says(#[case] settli
     assert_eq!(session.engine.moves_of_run(lead).len(), 1);
 }
 
-// The cuts over the scripted session's own routes, prompts, dialogs and streams.
+// The cuts over the scripted session's own routes, prompts, dialogs, streams and context reads.
 fn cuts_of(session: &ScriptedSession) -> Arc<ClaudeConversationCuts> {
     Arc::new(ClaudeConversationCuts {
         routes: Arc::clone(&session.start.routes),
         prompts: Arc::clone(&session.start.prompts),
         dialogs: Arc::clone(&session.parts.run_controls.dialogs),
         streams: Arc::clone(&session.start.streams),
+        context_readings: Arc::clone(&session.parts.establishment.task_services.context_readings),
     })
 }
 

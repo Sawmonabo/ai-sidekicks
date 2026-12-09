@@ -2,7 +2,7 @@
 //! turn has received and the agent's task list, a new turn's reading replacing the last turn's. A
 //! subscriber reads the held reading at once and then only the newest after each change, so a slow
 //! one never reads a queue of stale readings. A run's readings go once the run ends, and any left
-//! with its session once the session closes; one published after that is dropped.
+//! with its session once the session closes or is purged; one published after either is dropped.
 
 use std::sync::Arc;
 
@@ -21,7 +21,10 @@ use sidekicks_workspace::run_setup_gates::{
 };
 
 use super::latest::LatestReadings;
-use super::{ClosedSessions, ReadingFollowError, follow_closed_sessions, refuse_unknown_session};
+use super::{
+    ClosedSessions, ReadingFollowError, detach_if_attached, follow_closed_sessions,
+    refuse_unknown_session,
+};
 use crate::run::read::RunStateReader;
 use crate::run::refusals::RunRefusal;
 
@@ -49,12 +52,12 @@ impl TurnReadings {
         let tasks = Arc::new(LatestReadings::default());
         let released_usage = Arc::clone(&usage);
         let released_tasks = Arc::clone(&tasks);
-        let closed = Arc::new(ClosedSessions::default());
-        let session_closes = follow_closed_sessions(followers, &closed, move |session_id| {
+        let closed = Arc::new(ClosedSessions::new(move |session_id| {
             let is_session_run = |(run_session_id, _): &RunKey| *run_session_id == session_id;
             released_usage.release_where(is_session_run);
             released_tasks.release_where(is_session_run);
-        });
+        }));
+        let session_closes = follow_closed_sessions(followers, &closed);
         Self {
             pool,
             usage,
@@ -64,13 +67,15 @@ impl TurnReadings {
         }
     }
 
-    /// Forgets `session_id`, which was purged, as closed.
+    /// Lets go the readings of `session_id`, which was purged, as its close does, and drops any
+    /// published for it afterwards.
     pub fn forget_purged_session(&self, session_id: SessionId) {
-        self.closed.forget_purged(session_id);
+        self.closed.close(session_id);
     }
 
     /// Sends the tokens `run_id`'s current turn has received through `outlet` at once, if read,
-    /// then each newer figure, until the answered detach runs or the run ends. Refused as
+    /// then each newer figure, until the answered detach runs, the run ends or the session closes
+    /// or is purged, and ends at once for a session whose close or purge was heard. Refused as
     /// [`Self::follow_tasks`] is.
     pub async fn follow_usage(
         &self,
@@ -79,13 +84,17 @@ impl TurnReadings {
         outlet: LatestValueOutlet<TurnUsageUpdate>,
     ) -> Result<impl FnOnce() + Send + use<>, ReadingFollowError> {
         self.require_run(session_id, run_id).await?;
-        Ok(self.usage.follow((session_id, run_id), outlet))
+        let detach = self.closed.attach_unless_closed(session_id, || {
+            self.usage.follow((session_id, run_id), outlet)
+        });
+        Ok(detach_if_attached(detach))
     }
 
     /// Sends `run_id`'s current task list through `outlet` at once, if read, then each newer list,
-    /// until the answered detach runs or the run ends. Refused `session.notFound` for a session
-    /// this daemon holds no row for and `agent.run.notFound` for a run it holds none for in that
-    /// session, following nothing; fails when the run or session cannot be read.
+    /// until the answered detach runs, the run ends or the session closes or is purged, and ends
+    /// at once for a session whose close or purge was heard. Refused `session.notFound` for a
+    /// session this daemon holds no row for and `agent.run.notFound` for a run it holds none for in
+    /// that session, following nothing; fails when the run or session cannot be read.
     pub async fn follow_tasks(
         &self,
         session_id: SessionId,
@@ -93,7 +102,10 @@ impl TurnReadings {
         outlet: LatestValueOutlet<TurnTasksUpdate>,
     ) -> Result<impl FnOnce() + Send + use<>, ReadingFollowError> {
         self.require_run(session_id, run_id).await?;
-        Ok(self.tasks.follow((session_id, run_id), outlet))
+        let detach = self.closed.attach_unless_closed(session_id, || {
+            self.tasks.follow((session_id, run_id), outlet)
+        });
+        Ok(detach_if_attached(detach))
     }
 
     // Refuses a run this daemon holds no row for in `session_id`, naming the session when it holds

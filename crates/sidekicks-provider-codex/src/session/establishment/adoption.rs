@@ -47,7 +47,7 @@ use crate::service::home::CodexConversationHome;
 use crate::service::supervisor::start::read_codex_loaded_threads;
 use crate::service::supervisor::{CODEX_UNLOAD_TIMEOUT, CodexService};
 use crate::service::trust::confirm_codex_daemon_hook_rows;
-use crate::session::context_reading::{CodexFixedStart, read_codex_kept_fixed_start};
+use crate::session::context_reading::{CodexContextStart, read_codex_kept_context};
 use crate::session::errors::CodexError;
 use crate::session::establishment::kept_writers::{let_go_on_kept_services, still_written};
 use crate::session::establishment::settings::{
@@ -286,7 +286,7 @@ impl CodexSessionEstablishment {
             record,
             receiver,
             claim,
-            fixed_start: CodexFixedStart::Kept(read_codex_kept_fixed_start(
+            context_start: CodexContextStart::Kept(read_codex_kept_context(
                 &params.runtime_metadata,
             )),
             listed_turns: resumed.listed_turns,

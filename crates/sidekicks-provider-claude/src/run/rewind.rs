@@ -33,6 +33,7 @@ use crate::delivery::stream::{ClaudeSessionStream, ClaudeSessionStreams};
 use crate::run::controls::{ClaudeChoiceSettling, settle_claude_choice};
 use crate::run::prompts::ClaudeSentPrompts;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
+use crate::session::context_reading::ClaudeContextReadings;
 use crate::session::conversation_file::cut_rows::read_claude_cut_rows;
 use crate::session::conversation_file::{conversation_file_of, find_claude_command_holding};
 use crate::session::errors::ClaudeSessionError;
@@ -123,6 +124,8 @@ pub(crate) struct ClaudeConversationCuts {
     pub(crate) dialogs: Arc<ClaudeProviderDialogs<ClaudeStreamDialogPorts>>,
     /// Each live session's stream, whose queue a superseded run's end takes.
     pub(crate) streams: Arc<ClaudeSessionStreams>,
+    /// Each live session's context reads, read again once a turn too long to fit is cut out.
+    pub(crate) context_readings: Arc<ClaudeContextReadings>,
 }
 
 impl ClaudeConversationCuts {
@@ -318,7 +321,8 @@ impl ClaudeConversationCuts {
     }
 
     /// Cuts the newest message of a turn too long to fit back out of the conversation, off the
-    /// session's task; a failed cut is recorded, since no caller hears it.
+    /// session's task, and reads the session's context again once the cut landed; a failed cut is
+    /// recorded, since no caller hears it.
     pub(crate) fn cut_too_long_turn(self: &Arc<Self>, live: Arc<LiveClaudeSession>) {
         let Some(newest) = self
             .lock_prompts()
@@ -332,6 +336,7 @@ impl ClaudeConversationCuts {
             match cut_claude_conversation(&live, &newest, Some(newest.clone())).await {
                 Ok(ClaudeCutAnswer::Applied { .. }) => {
                     cuts.lock_prompts().forget_session(live.session_id);
+                    cuts.context_readings.request_read(&live, None);
                 }
                 Ok(ClaudeCutAnswer::Refused(refusal)) => {
                     tracing::warn!(

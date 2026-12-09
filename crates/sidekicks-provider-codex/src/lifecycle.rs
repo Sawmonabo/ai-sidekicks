@@ -643,10 +643,10 @@ impl CodexDriver {
             receiver,
             routing,
             routed,
-            fixed_start,
+            context_start,
         } = opened;
         let service = Arc::clone(&record.service);
-        let intake = CodexSessionIntake::new(record, routing, Arc::clone(parts), fixed_start);
+        let intake = CodexSessionIntake::new(record, routing, Arc::clone(parts), context_start);
         self.tasks.spawn(intake.run(receiver, routed));
         self.read_rate_limits_once(parts, service);
     }

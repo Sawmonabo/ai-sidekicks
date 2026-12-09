@@ -427,7 +427,11 @@ pub(crate) fn build_session_services(
     };
     let turn_readings = Arc::new(TurnReadings::new(Arc::clone(&reads), &followers));
     let tool_call_statuses = Arc::new(ToolCallStatuses::new(Arc::clone(&reads), &followers));
-    let context_readings = Arc::new(ContextReadings::new(Arc::clone(&reads), &followers));
+    let context_readings = Arc::new(ContextReadings::new(
+        Arc::clone(&reads),
+        Arc::clone(&writer),
+        &followers,
+    ));
     let drafts = Arc::new(SessionDraftStore::new(
         Arc::clone(&reads),
         Arc::clone(&writer),

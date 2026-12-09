@@ -1,12 +1,13 @@
 //! A Claude Code session's context reading: `get_context_usage` read after the process's
-//! `system/init`, after each turn's `result`, after each compaction, after a model switch and after
-//! a bound change, never on a timer. Each read is published for the ring and the `Context` section
-//! and, where it follows a run's turn, filed on that run as its context-window row; the read after
-//! `system/init` follows no run and is only published. Between reads, each lead assistant message's
-//! usage gives a mid-turn reading on the last read's window, which the next read replaces, and a
-//! turn too long for the window files a row marked exceeded with no counts. A helper gets no row.
-//! Whether the session compacts, which the stream reads off Claude Code's `status` frames, goes to
-//! the same intake.
+//! `system/init`, after each turn-ending `result`, after each `system/compact_boundary`, after each
+//! of Claude Code's model fallback frames and after each cut of the conversation that landed, never
+//! on a timer. Each read is published for the ring and the `Context` section and, where it follows
+//! a run's turn, filed on that run as its context-window row; a read after `system/init`, after a
+//! cut, or after a compaction no run holds follows no run and is only published. Between reads,
+//! each lead assistant message's usage gives a mid-turn reading on the last read's window, which
+//! the next read replaces, and a turn too long for the window files a row marked exceeded with no
+//! counts. A helper gets no row. Whether the session compacts, which the stream reads off Claude
+//! Code's `status` frames, goes to the same intake.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};

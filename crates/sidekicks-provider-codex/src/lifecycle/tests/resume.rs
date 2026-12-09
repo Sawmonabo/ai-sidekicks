@@ -1,15 +1,12 @@
-//! A session resumed through the driver: its conversation's fixed start carried from binding to
-//! binding, a loaded conversation joined as it runs, and a resume Codex refused while closing the
-//! conversation sent again.
+//! A session resumed through the driver: a resume Codex refused while it closed the loaded
+//! conversation, sent again with the session's settings once the close lands.
 
 use std::sync::Arc;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::schema::schema_parts;
-use sidekicks_provider::driver::session_control::{
-    DriverResumeResult, LiveRunResume, ResumeSessionParams,
-};
+use sidekicks_provider::driver::session_control::{DriverResumeResult, ResumeSessionParams};
 use sidekicks_provider::driver::test_registry::{new_agent_id, new_session_id};
 use sidekicks_provider::port::run_host::test_host::RecordingRunEngine;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
@@ -47,12 +44,12 @@ struct ResumeHarness {
 // conversation again with the session's settings. Killed by no retry: the refusal fails the resume.
 #[tokio::test]
 async fn a_resume_refused_while_closing_is_sent_again() {
-    let mut harness = ResumeHarness::start(Map::new()).await;
+    let mut harness = ResumeHarness::start().await;
     let mut resumes = Vec::new();
     let mut loaded_reads = 0;
 
     let resumed = harness
-        .resume(Vec::new(), |script, sent| match sent["method"].as_str() {
+        .resume(|script, sent| match sent["method"].as_str() {
             Some("thread/loaded/list") => {
                 loaded_reads += 1;
                 // Loaded at the resume's first read, closed by the read that confirms the close.
@@ -98,8 +95,8 @@ async fn a_resume_refused_while_closing_is_sent_again() {
 }
 
 impl ResumeHarness {
-    // A harness whose binding keeps `runtime_metadata`.
-    async fn start(runtime_metadata: Map<String, Value>) -> Self {
+    // A harness whose binding keeps no recovery data.
+    async fn start() -> Self {
         let folder = tempfile::tempdir().expect("a test folder");
         let scripted = start_scripted_codex_service();
         scripted.report_version("codex-cli 0.163.0");
@@ -137,7 +134,6 @@ impl ResumeHarness {
         );
         input.provider_name = DESCRIPTOR.provider_id();
         input.resume_handle = Some(TEST_THREAD.to_owned());
-        input.runtime_metadata = runtime_metadata;
         let binding = bindings
             .create(input)
             .await
@@ -152,14 +148,10 @@ impl ResumeHarness {
         }
     }
 
-    // Resumes the harness's binding naming `live_runs`, `answer` answering as the service each
+    // Resumes the harness's binding naming no live run, `answer` answering as the service each
     // request the resume sends.
-    async fn resume(
-        &mut self,
-        live_runs: Vec<LiveRunResume>,
-        answer: impl FnMut(&ScriptedService, &Value),
-    ) -> DriverResumeResult {
-        let params = compose_test_resume_params(self.session_id, &self.binding, live_runs);
+    async fn resume(&mut self, answer: impl FnMut(&ScriptedService, &Value)) -> DriverResumeResult {
+        let params = compose_test_resume_params(self.session_id, &self.binding, Vec::new());
         Box::pin(drive_resume(
             &self.driver,
             &mut self.scripted.script,

@@ -2,7 +2,7 @@
 //! words for the call's progress, live and keyed per call, never stored. A subscriber follows a
 //! whole session and reads each held line at once, then each call's newest after a change, at
 //! most one a second per call; a closed call's line is cleared with a `null`, and a session's
-//! lines go once the session closes, one published after that dropped.
+//! lines go once the session closes or is purged, one published after either dropped.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -85,11 +85,11 @@ impl ToolCallStatuses {
                 by_session: HashMap::new(),
             }),
         });
-        let closed = Arc::new(ClosedSessions::default());
         let released = Arc::clone(&held);
-        let session_closes = follow_closed_sessions(followers, &closed, move |session_id| {
+        let closed = Arc::new(ClosedSessions::new(move |session_id| {
             released.release(session_id);
-        });
+        }));
+        let session_closes = follow_closed_sessions(followers, &closed);
         Self {
             pool,
             held,
@@ -98,13 +98,15 @@ impl ToolCallStatuses {
         }
     }
 
-    /// Forgets `session_id`, which was purged, as closed.
+    /// Lets go the lines and subscribers of `session_id`, which was purged, as its close does, and
+    /// drops any line published for it afterwards.
     pub fn forget_purged_session(&self, session_id: SessionId) {
-        self.closed.forget_purged(session_id);
+        self.closed.close(session_id);
     }
 
     /// Sends each held line of `session_id`'s tool calls through `outlet` at once, then each call's
-    /// newer line and its clear, until the answered detach runs or the session closes. Refused
+    /// newer line and its clear, until the answered detach runs or the session closes or is
+    /// purged, and ends at once for a session whose close or purge was heard. Refused
     /// `session.notFound` for a session this daemon holds no row for, following nothing; fails
     /// when the session cannot be read.
     pub async fn follow(
@@ -117,11 +119,9 @@ impl ToolCallStatuses {
                 refuse_unknown_session(reader, &session_id)
             })
             .await?;
-        // A session whose close was heard drops the outlet, which ends the stream at once.
-        let mut attached = None;
-        self.closed.publish_unless_closed(session_id, || {
-            attached = Some(self.held.attach(session_id, outlet));
-        });
+        let attached = self
+            .closed
+            .attach_unless_closed(session_id, || self.held.attach(session_id, outlet));
         let held = Arc::downgrade(&self.held);
         Ok(move || {
             if let (Some((stamp, id)), Some(held)) = (attached, held.upgrade()) {

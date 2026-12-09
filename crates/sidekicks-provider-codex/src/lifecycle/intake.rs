@@ -55,7 +55,7 @@ use crate::run::turn_end_waiters::{CodexRecordExit, CodexTurnEndWaiters};
 use crate::server_requests::{CodexInboundServerRequest, CodexServerRequestDecision};
 use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::calls::{CodexSessionTask, run_codex_session_call};
-use crate::session::context_reading::{CodexFixedStart, CodexSessionContextReadings};
+use crate::session::context_reading::{CodexContextStart, CodexSessionContextReadings};
 use crate::session::controls::{
     move_codex_permission_level, observe_codex_reasoning_effort, update_codex_session_mode,
 };
@@ -150,14 +150,14 @@ impl CodexUnfiledPlace {
 }
 
 impl CodexSessionIntake {
-    /// The task of `record`'s session, routing through `routing`, its conversation taking its fixed
-    /// start as `fixed_start` says, with the record's view shown now, so the session reads live as
-    /// soon as its opening returns, before the task first runs.
+    /// The task of `record`'s session, routing through `routing`, its context reading starting as
+    /// `context_start` says, with the record's view shown now, so the session reads live as soon
+    /// as its opening returns, before the task first runs.
     pub(crate) fn new(
         record: CodexSessionRecord,
         routing: CodexSessionRouting,
         parts: Arc<CodexDriverParts>,
-        fixed_start: CodexFixedStart,
+        context_start: CodexContextStart,
     ) -> Self {
         parts.views.show(&record);
         let session_id = record.session_id;
@@ -169,7 +169,7 @@ impl CodexSessionIntake {
             routing,
             waiters: CodexTurnEndWaiters::default(),
             parts,
-            context_readings: CodexSessionContextReadings::new(session_id, fixed_start),
+            context_readings: CodexSessionContextReadings::new(session_id, context_start),
             thread_turns: CodexThreadTurns::default(),
             usage_recorder: None,
             sessionless,

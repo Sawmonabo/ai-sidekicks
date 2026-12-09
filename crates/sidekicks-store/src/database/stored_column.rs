@@ -1,7 +1,8 @@
 //! Reading a stored column, or a value of a row a write's `RETURNING` answered, into a typed value:
 //! TEXT through a parse or as a JSON object, a place as its stored JSON, a rowid as unsigned, an
-//! integer as a safe one, the failure kept as the read's cause, and a JSON one kept without the
-//! stored value; a value of a type its column never holds fails as a conversion.
+//! integer as a safe one, a REAL through its type's check, the failure kept as the read's cause,
+//! and a JSON one kept without the stored value; a value of a type its column never holds fails as
+//! a conversion.
 
 use std::error::Error;
 
@@ -32,6 +33,14 @@ pub struct StoredJsonFault {
 struct IntegerOutsideSafeRangeError {
     value: i64,
     min: u64,
+}
+
+/// A stored REAL its type refuses, such as a share past 100 per cent, with what it holds.
+#[derive(Debug, thiserror::Error)]
+#[error("the stored {what}, {value}, is outside its type")]
+struct RealOutsideItsTypeError {
+    what: &'static str,
+    value: f64,
 }
 
 /// The TEXT column at `index` read through `parse`; fails with
@@ -171,6 +180,31 @@ pub fn safe_int_column<const MIN: u64>(
         })
 }
 
+/// The REAL column at `index`, holding `what`, read through `check`, which answers `None` for a
+/// value its type refuses; fails the read with `rusqlite::Error::FromSqlConversionFailure`,
+/// naming `what` and the value.
+pub fn real_column<Checked>(
+    row: &Row<'_>,
+    index: usize,
+    what: &'static str,
+    check: impl FnOnce(f64) -> Option<Checked>,
+) -> rusqlite::Result<Checked> {
+    checked_real(index, what, row.get(index)?, check)
+}
+
+/// The nullable REAL column at `index`, holding `what`, read through `check`, `None` for `NULL`;
+/// fails as [`real_column`] does.
+pub fn optional_real_column<Checked>(
+    row: &Row<'_>,
+    index: usize,
+    what: &'static str,
+    check: impl FnOnce(f64) -> Option<Checked>,
+) -> rusqlite::Result<Option<Checked>> {
+    row.get::<_, Option<f64>>(index)?
+        .map(|value| checked_real(index, what, value, check))
+        .transpose()
+}
+
 /// The nullable INTEGER column at `index` as a safe integer from `MIN` up, `None` for `NULL`;
 /// fails as [`safe_int_column`] does.
 pub fn optional_safe_int_column<const MIN: u64>(
@@ -190,6 +224,22 @@ impl From<serde_json::Error> for StoredJsonFault {
             column: error.column(),
         }
     }
+}
+
+// `value`, read from the REAL column at `index` holding `what`, through `check`.
+fn checked_real<Checked>(
+    index: usize,
+    what: &'static str,
+    value: f64,
+    check: impl FnOnce(f64) -> Option<Checked>,
+) -> rusqlite::Result<Checked> {
+    check(value).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            Type::Real,
+            Box::new(RealOutsideItsTypeError { what, value }),
+        )
+    })
 }
 
 fn conversion_failure(
