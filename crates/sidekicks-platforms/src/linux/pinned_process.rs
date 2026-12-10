@@ -90,17 +90,6 @@ impl PinnedProcess {
         )
     }
 
-    /// Stops the process and the group it leads: `SIGTERM` to it and to its whole group, then as
-    /// [`Self::stop`] once `grace` passes. Blocking, so it runs in `spawn_blocking`; answers and
-    /// fails as [`Self::stop`] does.
-    pub fn stop_group(&self, grace: Duration) -> io::Result<ChildEnd> {
-        stop_pinned_process(
-            grace,
-            |signal| self.send_to_group(signal),
-            |bound| self.wait_for_exit(bound),
-        )
-    }
-
     /// Ends the daemon's process: `SIGTERM` through its descriptor, then once `grace` passes
     /// without its exit `SIGKILL` the same way, to the process alone; each child it started ends
     /// by its parent-death signal, which a lasting child does not arm, so every lasting session

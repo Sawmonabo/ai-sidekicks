@@ -102,12 +102,6 @@ impl PinnedProcess {
         ))
     }
 
-    /// Ends the process as [`Self::stop`] does: Windows has no group signal, so the caller asks it
-    /// to stop by the program's own means first, and its job's processes end with it.
-    pub fn stop_group(&self, grace: Duration) -> io::Result<ChildEnd> {
-        self.stop(grace)
-    }
-
     /// Ends the daemon's process as [`Self::stop`] does, the caller having asked it to stop by the
     /// program's own means first; a lasting child, which breaks away into a job of its own,
     /// outlives it.

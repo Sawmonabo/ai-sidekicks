@@ -171,27 +171,6 @@ impl PinnedProcess {
         )
     }
 
-    /// Stops the process and the group it leads: `SIGTERM` to it and to the rest of its group,
-    /// unless its id has passed to another process, then as [`Self::stop`] once `grace` passes.
-    /// Blocking, so it runs in `spawn_blocking`; answers and fails as [`Self::stop`] does.
-    pub fn stop_group(&self, grace: Duration) -> io::Result<ChildEnd> {
-        let exit_watch = ExitWatch::attach(self.id)?;
-        stop_pinned_process(
-            grace,
-            |signal| {
-                if signal == Signal::SIGKILL {
-                    return self.send_signal(signal);
-                }
-                let is_running = self.send_checked_signal(signal);
-                let group_end = self.signal_rest_of_own_group(signal);
-                let is_running = is_running?;
-                group_end?;
-                Ok(is_running)
-            },
-            |bound| exit_watch.wait(bound),
-        )
-    }
-
     /// Ends the daemon's process and what it started, sparing each lasting session: `SIGTERM` to
     /// the process alone, then once `grace` passes without its exit `SIGKILL` to it alone, and
     /// `SIGKILL` to every descendant listed before the first signal and again at the kill, except
