@@ -26,11 +26,14 @@ pub enum KeychainService {
     /// The key each provider process's secret for the daemon's tool servers is derived with,
     /// under one account.
     ToolServerKey,
+    /// The hosted sign-in's secrets: its proof key under `dpop-key`, its refresh token under
+    /// `refresh-token`, and each revoke still owed to the relay under `owed-revoke-<uuid>`.
+    HostedAccount,
 }
 
 impl KeychainService {
     /// Every service, in the order a move and an erase walk them.
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::WorkflowSecrets,
         Self::Probe,
         Self::MachineKeys,
@@ -39,6 +42,7 @@ impl KeychainService {
         Self::DeliverySecrets,
         Self::McpReceiptKey,
         Self::ToolServerKey,
+        Self::HostedAccount,
     ];
 
     /// The service's plain name: the key in the items file, and the word the operating system's
@@ -53,6 +57,7 @@ impl KeychainService {
             Self::DeliverySecrets => "ai-sidekicks-delivery-secrets",
             Self::McpReceiptKey => "ai-sidekicks-mcp-receipt-key",
             Self::ToolServerKey => "ai-sidekicks-tool-server-key",
+            Self::HostedAccount => "ai-sidekicks-hosted-account",
         }
     }
 
@@ -66,7 +71,8 @@ impl KeychainService {
             | Self::McpSignIns
             | Self::DeliverySecrets
             | Self::McpReceiptKey
-            | Self::ToolServerKey => true,
+            | Self::ToolServerKey
+            | Self::HostedAccount => true,
             Self::Probe => false,
         }
     }

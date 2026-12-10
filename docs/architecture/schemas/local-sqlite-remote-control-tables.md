@@ -20,6 +20,21 @@ CREATE TABLE local_machine (
 ) STRICT;
 
 -- Owner: Plan-025
+-- This machine's hosted sign-in, beside the secrets the credential store keeps under the
+-- `ai-sidekicks-hosted-account` service (`dpop-key`, `refresh-token`, each `owed-revoke-<uuid>`).
+-- The relay's origin is the one address `account.signIn` sends and the passkey check's relying
+-- party: its host is the `rpId` and the origin the one origin, so it is set once when the machine
+-- first has a relay and never changed. One row.
+CREATE TABLE hosted_account (
+  singleton         INTEGER PRIMARY KEY CHECK (singleton = 1),
+  relay_origin      TEXT NOT NULL,  -- the relay's web origin; set once, never changed
+  user_id           TEXT,           -- the account signed in as; NULL while signed out
+  signed_out_cause  TEXT CHECK (    -- why the relay signed it out; cleared at the next sign-in
+    signed_out_cause IN ('reusedSignIn', 'machineRemoved', 'unusedSignIn')
+  )
+) STRICT;
+
+-- Owner: Plan-025
 CREATE TABLE machine_trust_state (
   machine_id        TEXT NOT NULL,
   owner_user_id     TEXT NOT NULL,

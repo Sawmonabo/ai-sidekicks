@@ -1,6 +1,6 @@
 //! This machine's part of the daemon's schema: its own record, minted at the daemon's first start,
 //! with the public halves of its two keys, set at their first mint and replaced at a relink, and
-//! its registration.
+//! its registration, and its hosted sign-in.
 
 /// This machine's tables.
 pub(crate) const MACHINE_SCHEMA_SQL: &str = "
@@ -22,6 +22,19 @@ CREATE TABLE local_machine (
   -- refused; only a relink, or a sign-in while unregistered, mints again.
   identity_public_key  BLOB,
   channel_public_key   BLOB
+) STRICT;
+
+-- This machine's hosted sign-in, beside the secrets the credential store
+-- keeps: the relay's origin, which is also the passkey check's relying party,
+-- the account it is signed in as (NULL while signed out), and why the relay
+-- signed it out, cleared at the next sign-in. One row.
+CREATE TABLE hosted_account (
+  singleton         INTEGER PRIMARY KEY CHECK (singleton = 1),
+  relay_origin      TEXT NOT NULL,              -- set once at the first relay; never changed
+  user_id           TEXT,
+  signed_out_cause  TEXT CHECK (
+    signed_out_cause IN ('reusedSignIn', 'machineRemoved', 'unusedSignIn')
+  )
 ) STRICT;
 
 -- This machine's registration: one row per machine and owning user.
