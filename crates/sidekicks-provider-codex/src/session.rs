@@ -26,6 +26,7 @@ pub(super) mod owed_turn_ends;
 pub(super) mod peer_delivery;
 pub(super) mod purge;
 pub(super) mod recovery;
+pub(super) mod resumed_delivery_hold;
 pub(super) mod rewind;
 pub(super) mod side_questions;
 pub(super) mod slots;

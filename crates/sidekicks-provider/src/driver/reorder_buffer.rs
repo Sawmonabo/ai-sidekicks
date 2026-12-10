@@ -153,6 +153,12 @@ impl<Event> NormalizedEventReorderBuffer<Event> {
         self.seen_initiation_tool_call_ids.pop(tool_call_id);
     }
 
+    /// Records that the call `tool_call_id`'s initiation was seen without one passing through, so
+    /// its completion goes out at once; for a start already written another way.
+    pub fn mark_initiation_seen(&mut self, tool_call_id: &str) {
+        self.admit_seen_initiation(tool_call_id);
+    }
+
     fn admit_seen_initiation(&mut self, tool_call_id: &str) {
         // Pushed only when absent, so a repeat keeps its place in the eviction order.
         if self.seen_initiation_tool_call_ids.contains(tool_call_id) {

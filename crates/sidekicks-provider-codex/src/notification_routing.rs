@@ -44,6 +44,7 @@ use crate::run::stopped_helpers::CodexStoppedHelpers;
 use crate::service::supervisor::routing::{
     CodexFrameThreads, CodexSpawnedHelper, read_codex_frame_threads,
 };
+use crate::session::resumed_delivery_hold::CodexResumedDeliveryHold;
 use crate::session::state::{CODEX_THREAD_FRAME_ROUTER_CONFIG, CodexSessionRecord};
 use crate::telemetry::sighting::compose_codex_sighting;
 use crate::thread::view::CodexThreadReading;
@@ -120,6 +121,8 @@ pub(crate) struct CodexSessionRouting {
     // Each spawned or restored helper's model by its conversation, which its usage readings name,
     // kept past each of its runs for the next.
     helper_models: HashMap<String, String>,
+    /// The hold on a resumed conversation's live notifications until the restart compare writes.
+    pub(crate) resumed_delivery_hold: CodexResumedDeliveryHold,
 }
 
 impl CodexSessionRouting {
@@ -133,6 +136,7 @@ impl CodexSessionRouting {
             accountant: UsageDeltaAccountant::new(DESCRIPTOR.provider_id()),
             gate: TerminalEmissionGate::new(),
             helper_models: HashMap::new(),
+            resumed_delivery_hold: CodexResumedDeliveryHold::new(),
         }
     }
 
@@ -322,6 +326,11 @@ impl CodexSessionRouting {
         params: Box<RawValue>,
     ) -> CodexRoutedFrames {
         let mut routed = CodexRoutedFrames::default();
+        let now = Instant::now();
+        let Some((method, params)) = self.resumed_delivery_hold.hold_or_pass(method, params, now)
+        else {
+            return routed;
+        };
         let (frame, spawned_helpers) = CodexRoutableFrame::read(method, params);
         // A spawn item rides its parent's turn, so the frame's own conversation is the parent.
         // `item/started` registers nothing: the router holds the helper's frames until the item
