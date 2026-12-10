@@ -4,8 +4,12 @@
 //! own `mcp_toggle`, the project's for every later session: sent to the live process at once,
 //! then written to the person's own config, which every session's start mirrors into its account
 //! home; a write that does not land puts the live process back. A switch for a project from
-//! outside a session is the same config write alone.
+//! outside a session is the same config write alone. In a chat, a session in no project, the
+//! switch is the chat's own: `mcp_toggle` to its live process alone, nothing written to the
+//! person's config, answered once the process's report showing it is kept, which each later start
+//! of the chat mirrors into its account home.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -19,8 +23,9 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::{DriverError, read_provider_words};
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::mcp_server::project_servers::{
-    ProjectMcpServers, ProjectToolServer, ReportedToolServer,
+    ProjectMcpServers, ProjectToolServer, ReportedToolServer, SessionToolServerFolder,
 };
+use sidekicks_provider::driver::mcp_server::resources::not_a_session_server;
 use sidekicks_std::keyed_lock::KeyedLock;
 
 use self::config_switch::{ClaudeConfigSwitch, write_claude_config_switch};
@@ -65,11 +70,11 @@ impl ClaudeProjectServers {
 
     // The servers the live process last reported, each on unless Claude Code reported it
     // switched off; else `kept`, each switched as the person's config switches it for the project
-    // of `working_folder`.
+    // of `folder`, or in a chat as `kept` reports it.
     async fn read_servers(
         &self,
         session_id: SessionId,
-        working_folder: Option<PathBuf>,
+        folder: Option<SessionToolServerFolder>,
         kept: Option<Vec<ReportedToolServer>>,
     ) -> Result<Option<Vec<ProjectToolServer>>, DriverError> {
         let reported = self
@@ -86,8 +91,21 @@ impl ClaudeProjectServers {
                     .collect(),
             ));
         }
-        let (Some(kept), Some(working_folder)) = (kept, working_folder) else {
+        let (Some(kept), Some(folder)) = (kept, folder) else {
             return Ok(None);
+        };
+        let working_folder = match folder {
+            SessionToolServerFolder::Project(working_folder) => working_folder,
+            SessionToolServerFolder::Chat => {
+                return Ok(Some(
+                    kept.into_iter()
+                        .map(|server| {
+                            let enabled = server.status.is_some();
+                            list_server(server, enabled)
+                        })
+                        .collect(),
+                ));
+            }
         };
         let (person_config, project_key) = self.project_config(&working_folder).await?;
         let switched_off = read_claude_project_switch_offs(&person_config, &project_key)
@@ -148,6 +166,27 @@ impl ClaudeProjectServers {
         written
     }
 
+    // Switches the server in the chat's live process, read back from its report, and answers once
+    // that report is kept, which the chat's later starts take; refused `mcp.server.notRunning`
+    // with no process, since nothing else holds the chat's switch.
+    async fn switch_chat_server(
+        &self,
+        session_id: SessionId,
+        server_name: McpServerName,
+        enabled: bool,
+    ) -> Result<(), DriverError> {
+        let live = self
+            .live_session(session_id)
+            .ok_or_else(|| not_a_session_server(&server_name))?;
+        switch_live_process(&live, &server_name, enabled).await?;
+        if live.wait_for_kept_servers().await {
+            return Ok(());
+        }
+        Err(DriverError::Internal(Box::new(io::Error::other(
+            "the chat's switch of its tool server was not kept",
+        ))))
+    }
+
     // Switches `binding`'s server in the person's config alone, read back from the file.
     async fn switch_config_server(
         &self,
@@ -197,21 +236,27 @@ impl ProjectMcpServers for ClaudeProjectServers {
     fn read(
         &self,
         session_id: SessionId,
-        working_folder: Option<PathBuf>,
+        folder: Option<SessionToolServerFolder>,
         kept: Option<Vec<ReportedToolServer>>,
     ) -> BoxFuture<'_, Result<Option<Vec<ProjectToolServer>>, DriverError>> {
-        self.read_servers(session_id, working_folder, kept).boxed()
+        self.read_servers(session_id, folder, kept).boxed()
     }
 
     fn switch(
         &self,
         session_id: SessionId,
-        working_folder: PathBuf,
+        folder: SessionToolServerFolder,
         server_name: McpServerName,
         enabled: bool,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.switch_server(session_id, working_folder, server_name, enabled)
-            .boxed()
+        match folder {
+            SessionToolServerFolder::Project(working_folder) => self
+                .switch_server(session_id, working_folder, server_name, enabled)
+                .boxed(),
+            SessionToolServerFolder::Chat => self
+                .switch_chat_server(session_id, server_name, enabled)
+                .boxed(),
+        }
     }
 
     fn switch_in_config(

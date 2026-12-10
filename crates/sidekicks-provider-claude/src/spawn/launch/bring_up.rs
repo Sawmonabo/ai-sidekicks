@@ -146,10 +146,10 @@ pub(crate) struct ClaudeBroughtUp {
 }
 
 /// Brings one session process up on `executable`, the build resolved at this spawn, so a relaunch
-/// runs whatever the command names now, in the request's mode where given and else its level's
-/// own. A process given config sources has the person's own tool servers, as Claude Code loads
-/// them in its folder, the servers the person switched off for the project mirrored into its
-/// account home and the `.mcp.json` names kept out, read fresh at each start; under an
+/// runs whatever the command names now, in the request's mode where given and else its level's own.
+/// A process given config sources has the person's own tool servers, as Claude Code loads them in
+/// its folder, the servers the person switched off for the project, or a chat's own, mirrored into
+/// its account home and the `.mcp.json` names kept out, read fresh at each start; under an
 /// administrator's MCP file it loads only what that file and the daemon give. Fails with the
 /// settings' composition error, the start's error, or a request's failure or refusal, the process
 /// then terminated; a config file that cannot be read fails nothing.
@@ -177,9 +177,8 @@ pub(crate) async fn bring_up_claude_process(
             let homes = list_claude_session_config_homes(sources, &legs.spawn_environment).await;
             let read = persons_servers
                 .insert(read_claude_session_tool_servers(&homes, &legs.working_directory).await);
-            if let Some(switch_offs) = &read.switch_offs {
-                mirror_claude_switch_offs(&homes, switch_offs, request.account.read()).await;
-            }
+            let status_sink = legs.on_mcp_server_status.as_ref();
+            mirror_claude_switch_offs(&homes, read, status_sink, request.account.read()).await;
             settings.keep_out_mcpjson_servers(&read.disabled_mcpjson_server_names);
             ClaudeToolServerSources::Persons {
                 person_config: read.person_config.as_deref(),

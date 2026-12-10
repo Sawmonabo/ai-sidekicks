@@ -4,6 +4,8 @@
 
 use std::sync::Arc;
 
+use futures::FutureExt as _;
+use futures::future::{BoxFuture, ready};
 use serde_json::Value;
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::mcp::server::{
@@ -79,8 +81,21 @@ pub struct McpServerStatusUpdate {
     pub tools: Option<Vec<McpListedTool>>,
 }
 
-/// The status sink the daemon hands a driver, bound to the leg at spawn. Neither method returns
-/// anything or is awaited, so a slow reader cannot hold back the provider's status stream.
+/// Which of the person's own servers a session's process starts switched off, for a provider whose
+/// switch of a tool server is the project's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionSwitchOffs {
+    /// The provider's own list for the session's project.
+    Project,
+    /// A chat's own, the servers its kept report shows switched off.
+    Chat(Vec<McpServerName>),
+    /// A chat's own, whose kept report could not be read: the process starts with the list its
+    /// home already holds.
+    Unread,
+}
+
+/// The status sink the daemon hands a driver, bound to the leg at spawn. Neither reporting method
+/// returns anything or is awaited, so a slow reader cannot hold back the provider's status stream.
 pub trait McpServerStatusSink: Send + Sync {
     /// Reports what the provider said about one server on the sink's leg.
     fn report_status(&self, emission: McpServerStatusEmission);
@@ -93,6 +108,18 @@ pub trait McpServerStatusSink: Send + Sync {
     /// while no process runs; a driver whose switch of a tool server is the project's calls it as
     /// the list changes. A sink that keeps nothing drops it.
     fn keep_reported_servers(&self, _servers: Vec<ReportedToolServer>) {}
+
+    /// Waits until each list handed to `keep_reported_servers` so far is kept, or a newer one is;
+    /// `false` where the newest write failed. A sink that keeps nothing answers `true` at once.
+    fn wait_for_kept_servers(&self) -> BoxFuture<'static, bool> {
+        ready(true).boxed()
+    }
+
+    /// Which servers the leg's process starts switched off; a sink that keeps nothing answers the
+    /// provider's own list for the project.
+    fn read_switch_offs(&self) -> BoxFuture<'static, SessionSwitchOffs> {
+        ready(SessionSwitchOffs::Project).boxed()
+    }
 }
 
 /// The status sink a driver's carriers hold, shared between the readers of one leg.

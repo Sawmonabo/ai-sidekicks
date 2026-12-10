@@ -2,11 +2,12 @@
 //! process on an account home never reads itself: the person's config file whole where it holds an
 //! `mcpServers` object, the working folder's own servers from it as written, and the project
 //! `.mcp.json` names it keeps out at start; and the servers the person switched off for the
-//! project, which the start mirrors into the account home the process runs on, so Claude Code
-//! starts none of them and a switch on in the session works in place. Claude Code honors the lists
-//! of the home the process runs on, whose settings are the copy of the person's own, and of the
-//! project's own settings itself. A file that cannot be read or written, or is not JSON, changes
-//! nothing and is recorded as a driver diagnostic; nothing here fails the start.
+//! project, or in a chat the chat's own switch-offs, which the start mirrors into the account home
+//! the process runs on, so Claude Code starts none of them and a switch on in the session works in
+//! place. Claude Code honors the lists of the home the process runs on, whose settings are the copy
+//! of the person's own, and of the project's own settings itself. A file that cannot be read or
+//! written, or is not JSON, changes nothing and is recorded as a driver diagnostic; nothing here
+//! fails the start.
 
 use std::error::Error;
 use std::io;
@@ -20,7 +21,9 @@ use sidekicks_ipc::redaction::sanitize_failure_chain;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS;
+use sidekicks_provider::driver::mcp_server::status::{
+    FAILURE_TEXT_MAX_CODE_POINTS, McpServerStatusProducer, SessionSwitchOffs,
+};
 use sidekicks_provider::driver::mcp_server::write::McpServerWriteOutcome;
 
 use super::edit::edit_claude_project_switch_offs;
@@ -182,24 +185,41 @@ pub(crate) async fn read_claude_project_switch_offs(
 }
 
 /// Makes the list of servers switched off for the project in the config of the account home the
-/// process runs on, `homes`' own, equal to the person's own list `switch_offs`, writing only that
-/// list, so Claude Code starts none of them and its own switch on in the session works in place.
-/// Nothing is written where the process runs on the person's own config; a write that does not
-/// land is recorded under `provider_account_id`, the account the process runs on, and the process
-/// starts with the home's own list.
+/// process runs on, `homes`' own, equal to the person's own list in `read`, or in a chat to the
+/// chat's own switch-offs, which `status_sink`, the process's leg, answers; writing only that
+/// list, so Claude Code starts none of them and its own switch in the session works in place.
+/// Nothing is written where the process runs on the person's own config, where the project's key
+/// or the person's config could not be read, or where a chat's own could not; a write that does
+/// not land is recorded under `provider_account_id`, the account the process runs on, and the
+/// process starts with the home's own list.
 pub(crate) async fn mirror_claude_switch_offs(
     homes: &ClaudeSessionConfigHomes,
-    switch_offs: &ClaudeProjectSwitchOffs,
+    read: &ClaudeSessionToolServers,
+    status_sink: Option<&McpServerStatusProducer>,
     provider_account_id: Option<ProviderAccountId>,
 ) {
     let own_config = &homes.own.person_config;
+    let Some(switch_offs) = &read.switch_offs else {
+        return;
+    };
     if *own_config == homes.person.person_config {
         return;
     }
+    let session_switch_offs = match status_sink {
+        Some(sink) => sink.read_switch_offs().await,
+        None => SessionSwitchOffs::Project,
+    };
+    let server_names = match session_switch_offs {
+        SessionSwitchOffs::Project => switch_offs.server_names.clone(),
+        SessionSwitchOffs::Chat(names) => {
+            names.iter().map(|name| name.as_str().to_owned()).collect()
+        }
+        SessionSwitchOffs::Unread => return,
+    };
     let outcome = edit_claude_project_switch_offs(
         own_config,
         &switch_offs.project_key,
-        &switch_offs.server_names,
+        &server_names,
         tokio::time::Instant::now() + SWITCH_OFF_MIRROR_WAIT,
     )
     .await;

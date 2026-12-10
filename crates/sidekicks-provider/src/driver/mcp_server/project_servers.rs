@@ -1,6 +1,7 @@
 //! The tool servers of a provider whose sessions load the person's own servers themselves and
 //! switch one for the whole project: the list a session shows, from the provider's own report,
-//! and the switch a click moves, which the provider keeps for the project, not the session.
+//! and the switch a click moves, which the provider keeps for the project, not the session; in a
+//! session in no project, a chat, the switch is the session's own.
 
 use std::path::PathBuf;
 
@@ -39,30 +40,43 @@ pub struct ProjectToolServer {
     pub enabled: bool,
 }
 
+/// Where a session's switch of a tool server is kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionToolServerFolder {
+    /// The project's, in the provider's own config for the project of the working folder.
+    Project(PathBuf),
+    /// The session's own, in a session in no project: its live process's, which the session's
+    /// kept report carries to each later start.
+    Chat,
+}
+
 /// The list and switch of a provider whose switch of a tool server is the project's.
 #[cfg_attr(any(test, feature = "test-support"), mockall::automock)]
 pub trait ProjectMcpServers: Send + Sync {
     /// The servers `session_id` shows: its live process's last report, each on unless the
     /// provider reported it switched off; else `kept`, the servers its binding kept from its last
     /// report, each on unless the provider's own config switches it off for the project of
-    /// `working_folder`; `None` where neither is, or where only `kept` is and no folder is in
-    /// place. Fails as the provider's config cannot be read.
+    /// `folder`, or in a chat unless `kept` reports it switched off; `None` where neither is, or
+    /// where only `kept` is and no folder is in place. Fails as the provider's config cannot be
+    /// read.
     fn read(
         &self,
         session_id: SessionId,
-        working_folder: Option<PathBuf>,
+        folder: Option<SessionToolServerFolder>,
         kept: Option<Vec<ReportedToolServer>>,
     ) -> BoxFuture<'_, Result<Option<Vec<ProjectToolServer>>, DriverError>>;
 
-    /// Switches `server_name` on or off for the project of `working_folder`, which every later
-    /// session of the project starts with: in `session_id`'s live process at once, then in the
-    /// provider's own config, read back; with no process, in the config alone. A config write that
-    /// does not land puts the live process back and fails with the provider's own words where it
-    /// gave any; fails too as the live process refuses the switch.
+    /// Switches `server_name` on or off. For the project of a [`SessionToolServerFolder::Project`]
+    /// folder, which every later session of the project starts with: in `session_id`'s live
+    /// process at once, then in the provider's own config, read back; with no process, in the
+    /// config alone. A config write that does not land puts the live process back and fails with
+    /// the provider's own words where it gave any. In a chat, in its live process alone, answered
+    /// once the process's report showing the switch is kept; refused `mcp.server.notRunning` with
+    /// no process. Fails too as the live process refuses the switch, and as the report is not kept.
     fn switch(
         &self,
         session_id: SessionId,
-        working_folder: PathBuf,
+        folder: SessionToolServerFolder,
         server_name: McpServerName,
         enabled: bool,
     ) -> BoxFuture<'_, Result<(), DriverError>>;

@@ -1,12 +1,12 @@
-// The composer's tool-servers chip: `MCP N` for the session's servers switched on, `MCP` with
-// none, opening the list above it: the working servers by name, a faint rule, then the dimmed ones
+// The composer's tool-servers chip: `MCP N` for the session's servers switched on, `MCP` with none,
+// opening the list above it: the working servers by name, a faint rule, then the dimmed ones
 // needing a sign-in or failed with that word and its reason in the word's hover title, each row
 // with its switch, and `Manage in Settings` last. Where the switch is the project's, an off row
-// reads `Off in <project>` and a switch that fails reads `Couldn't switch off` or `Couldn't switch
-// on` on its row, with ` · <cause>` where the provider gave its own words, until the list closes
-// or shows the row switched; where it is the session's own, a refusal shows under the list. A list
-// that could not be read says so in the quiet look while the app reads it again by itself, and
-// `Try again` joins it once those retries are spent.
+// reads `Off in <project>`, in a chat `Off in this chat`, and a switch that fails reads `Couldn't
+// switch off` or `Couldn't switch on` on its row, with ` · <cause>` where the provider gave its own
+// words, until the list closes or shows the row switched; where it is the session's own, a refusal
+// shows under the list. A list that could not be read says so in the quiet look while the app
+// reads it again by itself, and `Try again` joins it once those retries are spent.
 
 import { Popover } from "@base-ui/react/popover";
 import { useState } from "react";
@@ -47,13 +47,15 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
   const [isOpen, setIsOpen] = useState(false);
   const [refusal, setRefusal] = useState<ExtendedRefusal | undefined>(undefined);
   const [failedSwitch, setFailedSwitch] = useState<FailedSwitch | undefined>(undefined);
-  const { project } = useSessionProject(
+  const { session, project } = useSessionProject(
     sessionDirectoryFeedFor(props.bridge),
     projectListFeedFor(props.bridge),
     props.sessionId,
   );
   const chip = readToolServersChip(frame?.kind === "listed" ? frame.servers : []);
   const isProjectSwitch = frame?.kind === "listed" && frame.switchScope === "project";
+  // A chat keeps its own switch; a project session's is the project's.
+  const offPlace = session?.shape === "chat" ? "this chat" : project?.name;
   // A failure stays until a newer list shows its row switched the way it was pressed.
   const shownFailure =
     failedSwitch !== undefined &&
@@ -104,8 +106,8 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
       {server.pendingUntilNextTurn ? (
         <span className="meridian-composer-tool-server__pending">Applies at the next turn</span>
       ) : null}
-      {isProjectSwitch && !server.enabled && project !== undefined ? (
-        <span className="meridian-composer-tool-server__scope">Off in {project.name}</span>
+      {isProjectSwitch && !server.enabled && offPlace !== undefined ? (
+        <span className="meridian-composer-tool-server__scope">Off in {offPlace}</span>
       ) : null}
       {shownFailure?.serverName === server.serverName ? (
         <span className="meridian-composer-tool-server__failure">

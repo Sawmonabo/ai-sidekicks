@@ -6,13 +6,13 @@
 //! program server or the server at its address. A server the session does not read as working is
 //! refused before the provider is asked anything. Where the session's driver lists and switches the
 //! person's own servers for the project, the list is the driver's, from the provider's own report,
-//! and a switch is the driver's, which the provider applies at once; where the driver starts each
-//! session with a set of its own, the list is that stored set, and a switch is kept with the
-//! session's stored leg and carried to its live conversation by the driver. A driver that does
-//! neither lists its stored set and switches none of it.
+//! and a switch is the driver's, which the provider applies at once, for the project or, in a
+//! chat, for the chat alone; where the driver starts each session with a set of its own, the list
+//! is that stored set, and a switch is kept with the session's stored leg and carried to its live
+//! conversation by the driver. A driver that does neither lists its stored set and switches none
+//! of it.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
 use futures::FutureExt as _;
@@ -31,6 +31,7 @@ use sidekicks_contracts::session::controls::methods::{
     SessionMcpServerList, SessionMcpServerSubscribe,
 };
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
@@ -42,7 +43,9 @@ use sidekicks_mcp::client::resources::McpServerResources;
 use sidekicks_mcp::status::notices::McpNoticeFeed;
 use sidekicks_mcp::status::{McpServerStatusTracker, McpSessionServerReading};
 use sidekicks_platforms::Spawner;
-use sidekicks_provider::driver::mcp_server::project_servers::ProjectMcpServers;
+use sidekicks_provider::driver::mcp_server::project_servers::{
+    ProjectMcpServers, SessionToolServerFolder,
+};
 use sidekicks_provider::driver::mcp_server::resources::{McpResourceSource, not_a_session_server};
 use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
 use sidekicks_provider::driver::mcp_server::status::McpServerReading;
@@ -181,11 +184,11 @@ async fn follow_session_servers(
 
 // Switches `server_name` on or off: refused `session.notFound` for a session the daemon does not
 // hold. Where the driver switches the person's own servers for the project, the switch goes to it
-// with the session's folder, refused `mcp.server.notRunning` for a session with no folder in
-// place, and the session's feeds send again. Otherwise it is the session's alone: refused
-// `mcp.server.notRunning` for a server its stored set does not hold, or where the driver switches
-// no session's own set; the state the row shows changes nothing; another goes to the driver with
-// the whole set and the stored leg's run, and the session's feeds send again.
+// with the session's folder, a project's or a chat's, refused `mcp.server.notRunning` for a session
+// with no folder in place, and the session's feeds send again. Otherwise it is the session's alone:
+// refused `mcp.server.notRunning` for a server its stored set does not hold, or where the driver
+// switches no session's own set; the state the row shows changes nothing; another goes to the
+// driver with the whole set and the stored leg's run, and the session's feeds send again.
 async fn switch_session_server(
     methods: &McpServerMethods,
     switches: &SessionMcpSwitches,
@@ -199,11 +202,11 @@ async fn switch_session_server(
     let (_, driver) = methods.sources.resolve_driver(session_id).await?;
     let _turn = switches.turns.acquire(session_id).await;
     if let Some(project_servers) = driver.project_mcp_servers() {
-        let working_folder = read_project_folder(methods, session_id)
+        let folder = read_tool_server_folder(methods, session_id)
             .await?
             .ok_or_else(|| not_a_session_server(&server_name))?;
         let answer = project_servers
-            .switch(session_id, working_folder, server_name.clone(), enabled)
+            .switch(session_id, folder, server_name.clone(), enabled)
             .await;
         // A switch the live process took and the config write then put back reads again either way.
         switches.note_project_switched(session_id);
@@ -550,13 +553,13 @@ async fn compose_project_servers(
     project_servers: &dyn ProjectMcpServers,
     session_id: SessionId,
 ) -> Result<SessionMcpServerList, HandlerError> {
-    let working_folder = read_project_folder(methods, session_id).await?;
+    let folder = read_tool_server_folder(methods, session_id).await?;
     let kept = read_session_reported_tool_servers(&methods.sources.pool, session_id)
         .await
         .map_err(|error| HandlerError::Internal(Box::new(error)))?;
     // No report yet reads as none; the list moves once the process reports.
     let servers: Vec<SessionMcpServer> = project_servers
-        .read(session_id, working_folder, kept)
+        .read(session_id, folder, kept)
         .await?
         .unwrap_or_default()
         .into_iter()
@@ -575,11 +578,12 @@ async fn compose_project_servers(
     })
 }
 
-// The folder `session_id` works in, `None` while none is in place. Fails as the read fails.
-async fn read_project_folder(
+// Where `session_id`'s switch of a tool server is kept: the project's of the folder it works in,
+// or its own in a chat; `None` while no folder is in place. Fails as the read fails.
+async fn read_tool_server_folder(
     methods: &McpServerMethods,
     session_id: SessionId,
-) -> Result<Option<PathBuf>, HandlerError> {
+) -> Result<Option<SessionToolServerFolder>, HandlerError> {
     let folder = methods
         .sources
         .pool
@@ -589,7 +593,12 @@ async fn read_project_folder(
         .await
         .map_err(|error| HandlerError::Internal(Box::new(error)))?
         .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-    Ok(folder.working_folder)
+    Ok(folder
+        .working_folder
+        .map(|working_folder| match folder.shape {
+            SessionShape::Project => SessionToolServerFolder::Project(working_folder),
+            SessionShape::Chat => SessionToolServerFolder::Chat,
+        }))
 }
 
 /// The tool servers `session_id`'s stored leg holds, each with its switch, with the leg's run;
