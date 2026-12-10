@@ -12,14 +12,14 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::error::{
-    DriverError, bound_failure_detail, session_turn_in_flight_refusal,
+    DriverError, read_provider_words, session_turn_in_flight_refusal,
 };
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
 use sidekicks_provider::driver::error_causes::{
     ProviderAxis, ProviderAxisInvalid, ProviderFailureWords, RequestUnanswered,
-    UNSPECIFIED_PROVIDER_FAILURE_DETAIL, provider_failure_refusal,
+    provider_failure_refusal,
 };
 use sidekicks_provider::driver::registry::provider_capability_refused;
 use sidekicks_std::error_description::describe_error;
@@ -276,10 +276,9 @@ impl From<ClaudeSessionError> for DriverError {
             } => {
                 let words = provider_error.clone();
                 if let Some(flag) = missing_capability(*subtype) {
-                    let detail =
-                        bound_failure_detail(&words, UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone());
+                    let detail = read_provider_words(&words);
                     Self::from(
-                        provider_capability_refused(&provider, flag, &detail)
+                        provider_capability_refused(&provider, flag, detail.as_ref())
                             .with_source(ProviderFailureWords::over(&words, error)),
                     )
                 } else {

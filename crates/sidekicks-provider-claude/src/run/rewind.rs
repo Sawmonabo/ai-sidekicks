@@ -16,7 +16,6 @@ use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::failure_cause::{TooLongTurnCutFailure, TooLongTurnCutFailureCause};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::rewind::{RewindConversationResult, RewindTargetPresence};
 use sidekicks_provider::lenient_json::{LenientList, read_lenient};
@@ -43,11 +42,6 @@ use crate::session::errors::ClaudeSessionError;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::control::ClaudeControlRequest;
-
-// Why a run whose turn a cut took before Claude Code settled it ended failed.
-const CLAUDE_SUPERSEDED_RUN_DETAIL: &str = "The turn carrying this run's words was cut from the \
-    conversation before the provider settled it, so whether those words reached the model was \
-    never established.";
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -472,6 +466,12 @@ impl ClaudeConversationCuts {
         let Some(stream) = self.streams.get(live.session_id) else {
             return;
         };
+        tracing::info!(
+            session_id = %live.session_id,
+            %run_id,
+            "the run's turn was cut before Claude Code settled it, so whether its words reached \
+             the model is unknown; the run ends failed"
+        );
         let change = RunStateReport {
             failure_category: Some(RunFailureCategory::ProviderFailure),
             ..RunStateReport::new(
@@ -479,10 +479,7 @@ impl ClaudeConversationCuts {
                 RunStateEntry::Failed {
                     intended_close: None,
                     failure_cause: None,
-                    provider_failure_detail: Some(
-                        FreeFormText::new(CLAUDE_SUPERSEDED_RUN_DETAIL.to_owned())
-                            .expect("the superseded run's words fit a failure's detail"),
-                    ),
+                    provider_failure_detail: None,
                     process_exit: None,
                 },
             )

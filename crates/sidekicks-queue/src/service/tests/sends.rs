@@ -8,7 +8,8 @@
 //! hand-off; and a compaction, which holds the lead's starts while it compacts at rest, and asked
 //! behind a running turn waits on the lead's queue and runs at the run's end ahead of the next
 //! run's start, the message behind it handed for after its command's turn where the provider
-//! keeps one out of a turn, the run then never started.
+//! keeps one out of a turn, the run then never started, and opening the session again where its
+//! process went unheard.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -40,7 +41,7 @@ use tokio::time::{sleep, timeout};
 
 use super::{
     DriverCalls, Fixture, HELD_WATCH, WAIT, client_key, fixture, queue_over, recording_driver,
-    start_failed,
+    resumed_with_runs_waiting, start_failed,
 };
 use crate::error::QueueError;
 use crate::provider_session::test_opening::record_first_provider_capabilities;
@@ -485,6 +486,61 @@ async fn a_compaction_held_during_a_turn_runs_at_its_end_ahead_of_the_next_start
         fixture.stored_state(queue_item_id),
         RecordedQueueItemState::Admitted
     );
+}
+
+// A held compaction the driver refuses because the session's process went, while the queue still
+// counts that process open, has the queue forget it and open the session again, which resumes its
+// conversation, and is compacted then, instead of waiting on a change the gone process already
+// raised. Killed by the forget dropped, where the compaction waits on a process that stays down
+// and is never asked again.
+#[tokio::test]
+async fn a_held_compaction_whose_process_went_opens_it_again_and_runs() {
+    let calls = Arc::new(DriverCalls::default());
+    let mut driver = recording_driver(&calls);
+    let reviving = Arc::clone(&calls);
+    driver.expect_resume_session().returning(move |params| {
+        reviving.is_process_down.store(false, Ordering::SeqCst);
+        resumed_with_runs_waiting(params)
+    });
+    let fixture = fixture(driver).await;
+    fixture.offer_compaction();
+    let run_id = fixture.insert_run("running").await;
+    calls.is_turn_in_flight.store(true, Ordering::SeqCst);
+    let held = timeout(
+        WAIT,
+        fixture
+            .queue
+            .compact_context(compaction_request(fixture.session_id)),
+    )
+    .await
+    .expect("the compaction answers")
+    .expect("the compaction is held");
+    let SessionContextCompactResponse::Held { queue_item_id } = held else {
+        panic!("a compaction behind a running turn is held, not {held:?}");
+    };
+
+    // The turn ends and the process goes with it, before the queue hears it gone.
+    calls.is_turn_in_flight.store(false, Ordering::SeqCst);
+    calls.is_process_down.store(true, Ordering::SeqCst);
+    fixture.set_run_state(run_id, "completed");
+    fixture
+        .queue
+        .lifecycle
+        .settle_ended_run(fixture.session_id, run_id);
+    timeout(WAIT, async {
+        while fixture.stored_state(queue_item_id) != RecordedQueueItemState::Admitted {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the held compaction runs once its session is opened again");
+    timeout(WAIT, fixture.queue.stop())
+        .await
+        .expect("the queue's work settles");
+
+    assert!(!calls.is_process_down.load(Ordering::SeqCst));
+    // Asked behind the turn, refused for the gone process, then compacted on the one reopened.
+    assert_eq!(calls.compactions.load(Ordering::SeqCst), 3);
 }
 
 // A held compaction whose command holds the session's turn hands the message waiting behind it

@@ -25,7 +25,7 @@ use sidekicks_contracts::repo::mount::WorkspaceState;
 use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::TextError;
+use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_mcp::binding::resolver::McpAttributionTable;
 use sidekicks_mcp::binding::session_tool_servers::{
     McpSessionToolServers, McpSessionToolServersError,
@@ -559,12 +559,14 @@ impl SessionDirectoryProviderPort {
         let (binding_id, resume_handle, spawned_version) = match result {
             DriverResumeResult::Failed {
                 recovery_condition,
+                failure,
                 provider_failure_detail,
             } => {
                 tracing::warn!(
                     session_id = %session_id,
                     recovery_condition = ?recovery_condition,
-                    detail = provider_failure_detail.as_str(),
+                    failure,
+                    provider_words = provider_failure_detail.as_ref().map(FreeFormText::as_str),
                     "the provider could not resume the session on its own"
                 );
                 if let Some((opened_id, _)) = opened {

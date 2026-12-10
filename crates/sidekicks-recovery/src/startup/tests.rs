@@ -24,7 +24,6 @@ use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
 use tokio_util::sync::CancellationToken;
 
 use crate::projection_rebuild::mark_stale_statement;
-use crate::restart_settle::RESTART_FAILURE_DETAIL;
 use crate::session_write_refusal::{refuse_call_naming_session, refuse_session_event};
 use crate::status::RecoveryStatusTracker;
 use crate::test_pass::{PassFixture, insert_runs};
@@ -147,9 +146,10 @@ async fn a_pass_settles_what_a_restart_left_in_a_session_in_order() {
     let failed = fixture.payloads(&session_id, SessionEventType::AgentRunFailed);
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0]["runId"], json!(running_run));
-    assert_eq!(
-        failed[0]["providerFailureDetail"],
-        json!(RESTART_FAILURE_DETAIL)
+    // The provider said nothing, so the failure carries none of the daemon's words as its own.
+    assert!(
+        failed[0].get("providerFailureDetail").is_none(),
+        "{failed:?}"
     );
     assert_eq!(failed[0]["recoveryCondition"], json!("recoveryNeeded"));
     for ask in [&running_ask, &ended_ask] {

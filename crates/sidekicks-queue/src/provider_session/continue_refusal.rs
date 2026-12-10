@@ -35,7 +35,10 @@ impl ProviderSessions {
         session_id: SessionId,
         failed: ProviderSessionError,
     ) -> ProviderSessionError {
-        let text = match (failed.provider_refusal(), failed.provider_failure()) {
+        let failure = failed
+            .resume_refusal()
+            .or_else(|| failed.provider_failure());
+        let text = match (failed.provider_refusal(), failure) {
             (Some(refusal), _) => refusal.clone(),
             (None, Some(failure)) if !is_provider_missing(failure) => bound_failure_detail(
                 &describe_error(failure),
@@ -64,18 +67,15 @@ impl ProviderSessions {
 }
 
 impl ProviderSessionError {
-    /// The provider's own words where this is its refusal of a resume, its answers given back or
-    /// not; `None` for any other failure.
+    /// The provider's own words where this is its refusal of a resume that it gave words for, its
+    /// answers given back or not; `None` for any other failure.
     pub fn provider_refusal(&self) -> Option<&FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> {
-        if let Self::ResumeRefused {
+        if let Some(Self::ResumeRefused {
             provider_failure_detail,
             ..
-        } = self
+        }) = self.resume_refusal()
         {
-            return Some(provider_failure_detail);
-        }
-        if let Self::ContinueNotReleased { failed, .. } = self {
-            return failed.provider_refusal();
+            return provider_failure_detail.as_ref();
         }
         None
     }
@@ -91,13 +91,22 @@ impl ProviderSessionError {
     /// provider failed to continue it, and `localPersistenceFailure` where a write of the daemon's
     /// own failed.
     pub fn continue_halt_category(&self) -> Option<RunFailureCategory> {
-        if self.provider_refusal().is_some() {
+        if self.resume_refusal().is_some() {
             None
         } else if self.provider_failure().is_some() {
             Some(RunFailureCategory::ProviderFailure)
         } else {
             Some(RunFailureCategory::LocalPersistenceFailure)
         }
+    }
+
+    // The provider's refusal of a resume within this error, its answers given back or not, with
+    // its words or without.
+    fn resume_refusal(&self) -> Option<&Self> {
+        if let Self::ContinueNotReleased { failed, .. } = self {
+            return failed.resume_refusal();
+        }
+        matches!(self, Self::ResumeRefused { .. }).then_some(self)
     }
 
     // The provider's failure to continue within this error, its answers given back or not: no

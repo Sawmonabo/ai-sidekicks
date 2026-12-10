@@ -51,9 +51,7 @@ use crate::projection_rebuild::{
     ProjectionRebuildError, ProjectionRebuildRequest, ProjectionRebuildService, REBUILD_PAGE_SIZE,
     mark_stale_statement,
 };
-use crate::restart_settle::{
-    LiveRunsEnd, RESTART_FAILURE_DETAIL, RestartSettle, RestartSettleError,
-};
+use crate::restart_settle::{LiveRunsEnd, RestartSettle, RestartSettleError};
 use crate::status::{LastGoodPoint, RecoveryStatusTracker};
 use crate::stop_intent::{StopIntentError, StopIntentFile};
 
@@ -378,7 +376,7 @@ impl DamagedHistory {
         let end = if is_named {
             LiveRunsEnd::AtStop
         } else {
-            LiveRunsEnd::AfterRestart(RESTART_FAILURE_DETAIL)
+            LiveRunsEnd::AfterRestart(None)
         };
         self.deps
             .restart_settle

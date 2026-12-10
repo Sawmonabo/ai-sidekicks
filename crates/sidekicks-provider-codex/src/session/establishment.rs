@@ -14,10 +14,8 @@ use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::driver::SessionSpawnContextResolver;
-use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
-use sidekicks_provider::driver::error_causes::{
-    ProviderAxisInvalid, UNSPECIFIED_PROVIDER_FAILURE_DETAIL,
-};
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
 use sidekicks_provider::driver::session_control::{
     CreateSessionParams, DriverResumeResult, ProviderSessionHandle, ResumeSessionParams,
     SessionAccountPin,
@@ -30,6 +28,7 @@ use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
 use sidekicks_provider::spawned_version::to_binding_version_carriers;
 use sidekicks_provider::usage_delta_accountant::{ThreadBaseEstablishment, UsageAxisCounts};
+use sidekicks_std::error_description::describe_error;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::app_server_protocol::THREAD_START_METHOD;
@@ -51,7 +50,7 @@ use crate::service::supervisor::CodexService;
 use crate::service::threads::ThreadClaim;
 use crate::service::trust::confirm_codex_daemon_hook_rows;
 use crate::session::context_reading::CodexContextStart;
-use crate::session::errors::CodexError;
+use crate::session::errors::{CodexError, read_codex_failure_words};
 use crate::session::establishment::adoption::CodexRestoredHelper;
 use crate::session::establishment::answer_steer::CodexAnswerSteer;
 use crate::session::establishment::mcp_read::{
@@ -645,10 +644,8 @@ pub(crate) async fn compose_failed_resume(
     };
     DriverResumeResult::Failed {
         recovery_condition,
-        provider_failure_detail: bound_failure_detail(
-            &error.to_string(),
-            UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
-        ),
+        failure: describe_error(error),
+        provider_failure_detail: read_codex_failure_words(error),
     }
 }
 

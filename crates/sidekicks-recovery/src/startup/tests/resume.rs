@@ -457,8 +457,8 @@ async fn a_pass_ends_each_stopping_run_by_its_stop_and_hands_the_persons_interru
 async fn a_refused_resume_fails_its_run_and_lists_it_until_the_sessions_next_run() {
     let mut refusing = resuming_driver(1, |_params| DriverResumeResult::Failed {
         recovery_condition: RecoveryCondition::RecoveryNeeded,
-        provider_failure_detail: FreeFormText::new(REFUSED_DETAIL.to_owned())
-            .expect("the refusal's words"),
+        failure: "the provider refused the resume".to_owned(),
+        provider_failure_detail: FreeFormText::new(REFUSED_DETAIL.to_owned()).ok(),
     });
     let kept_ends = expect_kept_turns_ended(&mut refusing, KeptTurnsEnding::ended_now());
     let fixture =

@@ -107,7 +107,7 @@ async fn a_restart_ends_each_turn_of_a_log_with_the_cause_the_live_path_writes(
         .settle_run_after_restart(
             &running_at(session_id, run_id, run_version),
             is_run_stopping(&restart_database, &run_id),
-            "not resumed",
+            None,
             None,
         )
         .await

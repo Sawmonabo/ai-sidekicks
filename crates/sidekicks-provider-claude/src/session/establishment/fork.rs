@@ -10,12 +10,12 @@ use std::sync::Arc;
 
 use jiff::Timestamp;
 use serde_json::Map;
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
-use sidekicks_provider::driver::error_causes::UNSPECIFIED_PROVIDER_FAILURE_DETAIL;
+use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::driver::session_control::{
     MoveSessionToForkParams, MoveSessionToForkResult,
 };
@@ -319,10 +319,14 @@ impl ClaudeSessionEstablishment {
     }
 }
 
-// A fork answered by its fallback, `kind` leading Claude Code's or the daemon's words.
+// A fork answered by its fallback, `kind` leading Claude Code's or the daemon's words where any
+// are left once bounded.
 fn degraded(kind: &str, reason: &str) -> MoveSessionToForkResult {
-    let detail = bound_failure_detail(reason, UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone());
+    let fallback_action = match bound_provider_words::<PROVIDER_FAILURE_DETAIL_MAX_LEN>(reason) {
+        Some(detail) => format!("{kind}: {}", detail.as_str()),
+        None => kind.to_owned(),
+    };
     MoveSessionToForkResult::Degraded {
-        fallback_action: FreeFormText::new(format!("{kind}: {}", detail.as_str())).ok(),
+        fallback_action: FreeFormText::new(fallback_action).ok(),
     }
 }

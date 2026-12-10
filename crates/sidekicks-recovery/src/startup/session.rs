@@ -4,7 +4,6 @@
 
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::sync::LazyLock;
 
 use sidekicks_contracts::daemon::recovery::DaemonRecoveryHaltedRun;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
@@ -13,24 +12,16 @@ use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::contract::error::bound_failure_detail;
+use sidekicks_provider::driver::error_causes::read_provider_failure_words;
 use sidekicks_provider::driver::session_control::{KeptRunTurns, KeptTurnsEnding};
 use sidekicks_queue::provider_session::errors::ProviderSessionError;
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_session::run::restart::read_has_own_stop;
-use sidekicks_std::error_description::describe_error;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use tokio_util::sync::CancellationToken;
 
-use crate::restart_settle::{LiveRunsEnd, RESTART_FAILURE_DETAIL};
+use crate::restart_settle::LiveRunsEnd;
 use crate::startup::{PassFailure, PassTally, StartupRecovery};
-
-// What a run records when its provider refused the resume without a message.
-static UNDESCRIBED_RESUME_FAILURE: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> =
-    LazyLock::new(|| {
-        FreeFormText::new("The provider could not resume the conversation".to_owned())
-            .expect("the words are free-form text")
-    });
 
 // How a session's resume ended for the runs it did not leave live: the runs it took, the
 // provider's refusal the others end with, where it refused, and the turns the restart kept of the
@@ -42,10 +33,11 @@ struct SessionResume {
     kept_turns: Vec<KeptRunTurns>,
 }
 
-// A resume the provider refused: what the runs' recovery needs and the provider's own words.
+// A resume the provider refused: what the runs' recovery needs and the provider's own words,
+// where it gave any.
 struct ResumeRefusal {
     recovery_condition: RecoveryCondition,
-    detail: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+    provider_words: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
 }
 
 impl StartupRecovery {
@@ -77,7 +69,7 @@ impl StartupRecovery {
                 resume
                     .refusal
                     .as_ref()
-                    .map_or(RESTART_FAILURE_DETAIL, |refusal| refusal.detail.as_str()),
+                    .and_then(|refusal| refusal.provider_words.as_ref()),
             )
         };
         let settled = self
@@ -206,19 +198,31 @@ impl StartupRecovery {
             }
             Err(ProviderSessionError::ResumeRefused {
                 recovery_condition,
+                failure,
                 provider_failure_detail,
                 ..
-            }) => ResumeRefusal {
-                recovery_condition,
-                detail: provider_failure_detail,
-            },
-            Err(ProviderSessionError::Driver(refused)) => ResumeRefusal {
-                recovery_condition: RecoveryCondition::RecoveryNeeded,
-                detail: bound_failure_detail(
-                    &describe_error(&refused),
-                    UNDESCRIBED_RESUME_FAILURE.clone(),
-                ),
-            },
+            }) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    failure,
+                    "the provider refused to resume a session's conversation after the restart"
+                );
+                ResumeRefusal {
+                    recovery_condition,
+                    provider_words: provider_failure_detail,
+                }
+            }
+            Err(ProviderSessionError::Driver(refused)) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = &refused as &(dyn Error + 'static),
+                    "the driver failed to resume a session's conversation after the restart"
+                );
+                ResumeRefusal {
+                    recovery_condition: RecoveryCondition::RecoveryNeeded,
+                    provider_words: read_provider_failure_words(&refused).cloned(),
+                }
+            }
             Err(ProviderSessionError::NoConversation { .. }) => {
                 return Ok(SessionResume::default());
             }

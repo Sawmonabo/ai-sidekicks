@@ -40,10 +40,6 @@ use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::hooks::peer_send::ClaudeTurnSenders;
 use crate::run::routes::{ClaudeBoundRun, ClaudeTurnOpener};
 
-/// Why a run ended failed when the run engine could not take the end Claude Code reported.
-const CLAUDE_UNRECORDED_TURN_END_DETAIL: &str =
-    "Claude Code ended this run's turn, but the end it reported could not be recorded.";
-
 impl ClaudeDeliveryStream {
     // The first frame of a run's turn opens it: an interrupt still held answered as taken, the
     // continued run's report, the boundary, then the turn numbered under the uuid of the user
@@ -628,6 +624,12 @@ impl ClaudeDeliveryStream {
         run_id: RunId,
         binding_id: RuntimeBindingId,
     ) {
+        tracing::warn!(
+            session_id = %session.session_id,
+            %run_id,
+            "Claude Code ended the run's turn, but the end it reported could not be recorded; the \
+             run ends failed"
+        );
         let failed = RunStateReport {
             failure_category: Some(RunFailureCategory::ProviderFailure),
             ..RunStateReport::new(
@@ -635,10 +637,7 @@ impl ClaudeDeliveryStream {
                 RunStateEntry::Failed {
                     intended_close: None,
                     failure_cause: None,
-                    provider_failure_detail: Some(
-                        FreeFormText::new(CLAUDE_UNRECORDED_TURN_END_DETAIL.to_owned())
-                            .expect("the unrecorded end's words fit a failure's detail"),
-                    ),
+                    provider_failure_detail: None,
                     process_exit: None,
                 },
             )

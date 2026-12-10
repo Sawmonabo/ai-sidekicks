@@ -20,8 +20,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::wire::{BoolLiteral, True};
-use sidekicks_provider::driver::contract::error::{bound_failure_detail, read_provider_words};
-use sidekicks_provider::driver::error_causes::UNSPECIFIED_PROVIDER_FAILURE_DETAIL;
+use sidekicks_provider::driver::contract::error::{bound_provider_words, read_provider_words};
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::record_readers::read_non_empty_string;
@@ -254,20 +253,17 @@ pub(crate) fn compose_claude_turn_end(
             let words = describe_turn_failure(members);
             let named = unlisted_subtype
                 .map(|subtype| subtype.unwrap_or(CLAUDE_RESULT_WITHOUT_SUBTYPE).to_owned());
-            let detail = bound_failure_detail(
-                &match named {
-                    Some(named) if !words.is_empty() && words != named => {
-                        format!("{named}: {words}")
-                    }
-                    Some(named) => named,
-                    None => words,
-                },
-                UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
-            );
+            let detail = bound_provider_words(&match named {
+                Some(named) if !words.is_empty() && words != named => {
+                    format!("{named}: {words}")
+                }
+                Some(named) => named,
+                None => words,
+            });
             (
                 RunStateReport {
                     failure_category: Some(RunFailureCategory::ProviderFailure),
-                    ..RunStateReport::new(run_id, failed_entry(cause, Some(detail)))
+                    ..RunStateReport::new(run_id, failed_entry(cause, detail))
                 },
                 TurnOutcome::Failed(None),
                 true,

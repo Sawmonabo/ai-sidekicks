@@ -17,12 +17,11 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::error::{
-    DriverError, PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE, bound_failure_detail,
+    DriverError, PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE, read_provider_words,
     session_turn_in_flight_refusal,
 };
 use sidekicks_provider::driver::error_causes::{
-    ProviderFailureWords, RequestUnanswered, UNSPECIFIED_PROVIDER_FAILURE_DETAIL,
-    provider_failure_refusal,
+    ProviderFailureWords, RequestUnanswered, provider_failure_refusal, read_provider_failure_words,
 };
 use sidekicks_provider::driver::registry::provider_capability_refused;
 use sidekicks_provider::driver::run_control::DaemonTurnBindingError;
@@ -141,8 +140,8 @@ pub(crate) enum CodexError {
     /// flag cannot see, since a build the driver admits may predate it.
     #[error("{}", PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE)]
     RewindBoundaryUnsupported {
-        /// The service's refusal, bounded as a failure detail.
-        provider_failure_detail: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+        /// The service's refusal in its own words, where it gave any.
+        provider_failure_detail: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     },
     /// A wait on a session's turns that the session's close ended: none of its turns will end
     /// now.
@@ -237,9 +236,19 @@ pub(crate) enum CodexUnansweredCause {
     },
 }
 
+/// Codex's own words for `error`: its answer's message where Codex answered the request with an
+/// error, else the words its chain carries; `None` where Codex said nothing.
+pub(crate) fn read_codex_failure_words(
+    error: &CodexError,
+) -> Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> {
+    if let CodexError::ProviderRequest { message, .. } = error {
+        return read_provider_words(message);
+    }
+    read_provider_failure_words(error).cloned()
+}
+
 /// Turns a refused `thread/fork` that names the rewind boundary member into
-/// `RewindBoundaryUnsupported`, the service's words bounded as a failure detail; any other error
-/// is returned unchanged.
+/// `RewindBoundaryUnsupported`, with the service's words; any other error is returned unchanged.
 pub(crate) fn classify_rewind_fork_failure(error: CodexError) -> CodexError {
     if let CodexError::ProviderRequest {
         method, message, ..
@@ -248,10 +257,7 @@ pub(crate) fn classify_rewind_fork_failure(error: CodexError) -> CodexError {
         && refusal_names_rewind_boundary_field(message)
     {
         return CodexError::RewindBoundaryUnsupported {
-            provider_failure_detail: bound_failure_detail(
-                message,
-                UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
-            ),
+            provider_failure_detail: read_provider_words(message),
         };
     }
     error
@@ -469,8 +475,8 @@ impl From<CodexError> for DriverError {
     /// connection closed; only the overloaded and draining answers carry Codex's own words as
     /// `providerFailureDetail`; a failure already in the driver's shape is passed on as it is; a
     /// refused fork boundary answers `provider.capability.unsupported` on the rollback flag with
-    /// Codex's refusal bounded as `providerFailureDetail`, and a session closed under a wait
-    /// `session.alreadyClosed`; the rest are internal failures, any other answer of Codex's
+    /// Codex's refusal as `providerFailureDetail` where it gave words, and a session closed under
+    /// a wait `session.alreadyClosed`; the rest are internal failures, any other answer of Codex's
     /// carrying its words as [`ProviderFailureWords`].
     fn from(error: CodexError) -> Self {
         if let CodexError::Driver(error) = error {
@@ -556,7 +562,7 @@ impl From<CodexError> for DriverError {
                 let refusal = provider_capability_refused(
                     &DESCRIPTOR.provider_id(),
                     DriverCapabilityFlag::Rollback,
-                    provider_failure_detail,
+                    provider_failure_detail.as_ref(),
                 );
                 Self::from(refusal.with_source(error))
             }

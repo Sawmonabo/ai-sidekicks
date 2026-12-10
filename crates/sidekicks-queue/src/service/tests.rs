@@ -30,7 +30,7 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
@@ -39,14 +39,19 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     RunOpeningItem, SessionProcessState,
 };
-use sidekicks_provider::driver::error_causes::provider_failure_refusal;
+use sidekicks_provider::driver::error_causes::{
+    provider_failure_refusal, session_process_unavailable,
+};
 use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
 use sidekicks_provider::driver::registry::test_provider;
 use sidekicks_provider::driver::run_control::{
     ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus, ResumeRunOutcome,
     SteerRank, SteerTurnEndedError, WithdrawQueuedMessageResult,
 };
-use sidekicks_provider::driver::session_control::ProviderSessionHandle;
+use sidekicks_provider::driver::session_control::{
+    DriverResumeResult, ProviderSessionHandle, ProviderTurnAnswer, ResumeSessionParams,
+    ResumedRunAnswer,
+};
 use sidekicks_provider::driver::test_registry::registered_test_accounts;
 use sidekicks_provider::driver::test_registry::{
     NothingServed, first_provider, new_run_id, registry_of_first_provider,
@@ -155,6 +160,8 @@ struct DriverCalls {
     is_turn_in_flight: AtomicBool,
     /// Signals the session's turn changed, which the driver's turn-change wait answers on.
     turn_changes: Notify,
+    /// Whether the session's process is gone: it reads down and a compaction is refused for it.
+    is_process_down: AtomicBool,
 }
 
 impl DriverCalls {
@@ -326,6 +333,11 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
         let calls = Arc::clone(&compacting);
         async move {
             calls.compactions.fetch_add(1, Ordering::SeqCst);
+            if calls.is_process_down.load(Ordering::SeqCst) {
+                return Err(DriverError::from(session_process_unavailable(
+                    params.session_id,
+                )));
+            }
             if calls.is_turn_in_flight.load(Ordering::SeqCst) {
                 return Err(DriverError::SessionTurnInFlight {
                     session_id: params.session_id,
@@ -336,15 +348,44 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
         }
         .boxed()
     });
-    driver
-        .expect_session_process_state()
-        .return_const(SessionProcessState::Live);
+    let process = Arc::clone(calls);
+    driver.expect_session_process_state().returning(move |_| {
+        if process.is_process_down.load(Ordering::SeqCst) {
+            SessionProcessState::Down
+        } else {
+            SessionProcessState::Live
+        }
+    });
     let turn_watch = Arc::clone(calls);
     driver.expect_when_turn_changes().returning(move |_| {
         let calls = Arc::clone(&turn_watch);
         async move { calls.turn_changes.notified().await }.boxed()
     });
     driver
+}
+
+/// A resume that brings the session's process back on its conversation, each of its runs waiting.
+fn resumed_with_runs_waiting(
+    params: ResumeSessionParams,
+) -> BoxFuture<'static, Result<DriverResumeResult, DriverError>> {
+    let runs = params
+        .live_runs
+        .iter()
+        .map(|run| ResumedRunAnswer {
+            run_id: run.run_id,
+            turn: ProviderTurnAnswer::Waiting,
+        })
+        .collect();
+    async move {
+        Ok(DriverResumeResult::Resumed {
+            binding_id: params.binding_id,
+            session_position: SafeInt::new(1).expect("a position"),
+            resume_handle: NonEmptyText::new("conversation-1".to_owned()).expect("a resume handle"),
+            spawned_version: spawned_build("1.0.0", "/opt/provider/bin"),
+            runs,
+        })
+    }
+    .boxed()
 }
 
 /// The steer's answer that delivered the message into its own target.

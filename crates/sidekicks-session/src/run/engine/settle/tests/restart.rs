@@ -106,7 +106,7 @@ async fn a_restart_stops_a_run_at_the_token_limit_its_log_still_owes() {
         .settle_run_after_restart(
             &running_at(session_id, run_id, 1),
             is_run_stopping(&database, &run_id),
-            "not resumed",
+            None,
             None,
         )
         .await
@@ -208,7 +208,7 @@ async fn a_message_queued_while_a_restart_settles_a_queued_run_leaves_it_queued(
             &facts,
             decide_restart_settlement(&run, &facts),
             &SettleCaller::Restart {
-                failure_detail: "the run could not be resumed",
+                provider_words: None,
             },
             SettleAttemptRead::default(),
             None,
@@ -276,7 +276,7 @@ async fn a_restart_settle_is_refused_by_an_interrupt_asked_for_after_its_read() 
             &facts,
             decide_restart_settlement(&run, &facts),
             &SettleCaller::Restart {
-                failure_detail: "not resumed",
+                provider_words: None,
             },
             SettleAttemptRead::default(),
             None,

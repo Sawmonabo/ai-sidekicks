@@ -4,19 +4,17 @@
 
 use std::collections::HashSet;
 use std::future::Future;
-use std::sync::LazyLock;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::capabilities::{ProviderModel, find_provider_model_row};
-use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::capability::probe::{CapabilityProbeExchange, read_provider_capabilities};
 use sidekicks_provider::driver::capabilities::{DriverCapabilityFlag, DriverCapabilityFlags};
-use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::GetCapabilitiesResult;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics,
@@ -42,13 +40,6 @@ const CODEX_MODEL_CATALOG_MAX_PAGES: usize = 20;
 
 /// The most rows, hidden ones included, a catalog read keeps across its pages.
 const CODEX_MODEL_CATALOG_MAX_ROWS: usize = 1000;
-
-/// Stands in for a catalog fault whose words are blank, which none is.
-static CATALOG_FAULT_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> =
-    LazyLock::new(|| {
-        FreeFormText::new("The model catalog could not be read.".to_owned())
-            .expect("the fallback is non-blank and within the cap")
-    });
 
 /// The name the catalog gives the tier that speeds output up; the tier's id is free-form.
 const CODEX_FAST_TIER_NAME: &str = "Fast";
@@ -383,7 +374,7 @@ impl CodexModelCatalogReader {
         DriverError::from(ModelCatalogUnreadable {
             provider: self.provider.clone(),
             reply_name: MODEL_LIST_METHOD,
-            detail: bound_failure_detail(detail, CATALOG_FAULT_FALLBACK.clone()),
+            detail: detail.to_owned(),
         })
     }
 }

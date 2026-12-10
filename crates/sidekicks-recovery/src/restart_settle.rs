@@ -20,10 +20,12 @@ use rusqlite::Connection;
 use sidekicks_approval::service::{ApprovalService, ApprovalServiceError};
 use sidekicks_approval::store::ApprovalRequestReader;
 use sidekicks_artifact::plans::service::{PlanError, PlansService};
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMessages};
 use sidekicks_provider::run::state_entry::RunStateEntry;
@@ -52,10 +54,6 @@ use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::resumed_runs::waiting_message_ids;
-
-/// The provider failure detail a run the restart left live ends `failed` with.
-pub(crate) const RESTART_FAILURE_DETAIL: &str =
-    "The service restarted and no provider session was restored";
 
 /// The statements the settle's own reads run: the one-session listings of its live runs, its
 /// pending retries, and its ended runs with an open turn, with a pending ask and with an open
@@ -121,8 +119,8 @@ pub(crate) struct RearmedRuns {
 /// How a settle ends the live runs no resume took.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum LiveRunsEnd<'detail> {
-    /// After a restart, a `failed` end carrying these words.
-    AfterRestart(&'detail str),
+    /// After a restart, a `failed` end carrying the provider's own words where it gave any.
+    AfterRestart(Option<&'detail FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>),
     /// At the person's stop of the service: no run fails with words, and the messages waiting for
     /// each run end in its write, one its provider took admitted into it and a lead message
     /// put back into the draft whole.
@@ -443,9 +441,9 @@ impl RestartSettle {
     ) -> Result<RunRead, RunEngineError> {
         let engine = &self.deps.run_engine;
         match end {
-            LiveRunsEnd::AfterRestart(failure_detail) => {
+            LiveRunsEnd::AfterRestart(provider_words) => {
                 engine
-                    .settle_run_after_restart(live_run, is_stopping, failure_detail, hold)
+                    .settle_run_after_restart(live_run, is_stopping, provider_words, hold)
                     .await
             }
             LiveRunsEnd::AtStop => {

@@ -188,8 +188,8 @@ impl DriverError {
             Self::SessionTurnInFlight { session_id } => Self::SessionTurnInFlight {
                 session_id: *session_id,
             },
-            Self::CapabilityProbe(probe) => {
-                Self::from(capability_probe_refusal(probe).with_source(underneath()))
+            Self::CapabilityProbe(_) => {
+                Self::from(capability_probe_refusal().with_source(underneath()))
             }
             Self::ModelCatalogUnreadable(unreadable) => {
                 Self::from(model_catalog_refusal(unreadable).with_source(underneath()))
@@ -227,26 +227,23 @@ impl DriverError {
     }
 }
 
-// The refusal a failed capability probe answers, with no failure underneath.
-fn capability_probe_refusal(probe: &CapabilityProbeError) -> DomainError {
+// The refusal a failed capability probe answers; the caller puts the probe's failure, the daemon's
+// own words, underneath.
+fn capability_probe_refusal() -> DomainError {
     DomainError::new(
         "The provider's capabilities could not be read",
         RefusalCode::ProviderUnavailable,
     )
-    .with_detail(json!({ "providerFailureDetail": probe.to_string() }))
 }
 
-// The refusal an unreadable model catalog answers, its bounded fault as the provider failure's
-// detail, with no failure underneath.
+// The refusal an unreadable model catalog answers, naming the provider; the caller puts the
+// catalog's fault, the daemon's own words, underneath.
 fn model_catalog_refusal(unreadable: &ModelCatalogUnreadable) -> DomainError {
     DomainError::new(
         "The provider's model catalog could not be read",
         RefusalCode::ProviderUnavailable,
     )
-    .with_detail(json!({
-        "providerId": unreadable.provider.as_str(),
-        "providerFailureDetail": unreadable.detail.as_str(),
-    }))
+    .with_detail(json!({ "providerId": unreadable.provider.as_str() }))
 }
 
 // The refusal of a provider axis the provider does not offer, naming the agent, the axis and the
@@ -315,7 +312,7 @@ impl From<RuntimeBindingStoreError> for DriverError {
 impl From<DriverError> for HandlerError {
     /// A driver's refusal, and a request that got no answer, answer the call by the refusal's
     /// code; a failed capability probe and an unreadable model catalog answer
-    /// `provider.unavailable`, the catalog's bounded fault as the provider failure's detail; a
+    /// `provider.unavailable`, the probe's or the catalog's fault underneath as its cause; a
     /// running turn of the session answers `provider.unavailable` with the session and the reason
     /// `sessionTurnInFlight`; a command that names no runnable build answers as
     /// `ExecutableUnresolvable::into_refusal` says; a provider axis the provider does not offer
@@ -329,7 +326,7 @@ impl From<DriverError> for HandlerError {
             DriverError::Refused(refusal) => Self::Refused(*refusal),
             DriverError::Unanswered(unanswered) => Self::Refused(unanswered.refusal),
             DriverError::CapabilityProbe(probe) => {
-                Self::Refused(capability_probe_refusal(&probe).with_source(probe))
+                Self::Refused(capability_probe_refusal().with_source(probe))
             }
             DriverError::ExecutableUnresolvable(unresolvable) => {
                 Self::Refused((*unresolvable).into_refusal())

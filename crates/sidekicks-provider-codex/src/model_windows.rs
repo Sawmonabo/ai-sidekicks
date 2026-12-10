@@ -12,13 +12,10 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_provider::driver::contract::error::bound_failure_detail;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use sidekicks_provider::driver::error_causes::{
-    ModelCatalogUnreadable, UNSPECIFIED_PROVIDER_FAILURE_DETAIL,
-};
+use sidekicks_provider::driver::error_causes::ModelCatalogUnreadable;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 
@@ -384,7 +381,7 @@ fn catalog_unreadable(detail: &str) -> ModelCatalogUnreadable {
     ModelCatalogUnreadable {
         provider: DESCRIPTOR.provider_id(),
         reply_name: CODEX_CATALOG_DUMP_NAME,
-        detail: bound_failure_detail(detail, UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone()),
+        detail: detail.to_owned(),
     }
 }
 

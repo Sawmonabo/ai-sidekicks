@@ -6,6 +6,7 @@
 //! turn at the next step's end, its run paused once that turn ended; a continue steers into a
 //! turn still running, waits for a pause on its way, or starts the paused run's next turn.
 
+use std::error::Error;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -17,9 +18,8 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
-use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::delivery_dispatch::{DeliveryOrigin, dispatch_delivery};
 use sidekicks_provider::driver::run_control::{
     InterruptRunRequest, PauseRunParams, ResumeRunOutcome, ResumeRunParams, SteerTurnEndedError,
@@ -48,7 +48,7 @@ use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::run::turn_interrupt::interrupt_codex_turn;
 use crate::session::background_terminals::end_codex_running_commands;
 use crate::session::calls::{call_codex_session, wait_for_codex_turns};
-use crate::session::errors::CodexError;
+use crate::session::errors::{CodexError, read_codex_failure_words};
 use crate::session::establishment::continuation::CODEX_CONTINUATION_TEXT;
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender};
@@ -530,8 +530,9 @@ pub(crate) async fn interrupt_codex_run(
     Ok(dropped.unwrap_or_default())
 }
 
-/// Ends `run_id` failed on `binding_id` with `failure` and the error that caused it, as a provider
-/// failure, for a run no turn of Codex's will end.
+/// Ends `run_id` failed on `binding_id` as a provider failure, for a run no turn of Codex's will
+/// end: Codex's own words for `error` as its detail where it gave any, and `failure`, the daemon's
+/// words, with the error in the service log.
 pub(crate) async fn fail_codex_run(
     dispatch: &dyn InboundDispatch,
     run_id: RunId,
@@ -539,9 +540,11 @@ pub(crate) async fn fail_codex_run(
     failure: &str,
     error: &CodexError,
 ) {
-    let detail = format!("{failure}: {error}");
-    let fallback =
-        FreeFormText::new(format!("{failure}.")).expect("a run failure's words are within the cap");
+    tracing::warn!(
+        %run_id,
+        error = error as &(dyn Error + 'static),
+        "{failure}"
+    );
     let change = RunStateReport {
         failure_category: Some(RunFailureCategory::ProviderFailure),
         ..RunStateReport::new(
@@ -549,7 +552,7 @@ pub(crate) async fn fail_codex_run(
             RunStateEntry::Failed {
                 intended_close: None,
                 failure_cause: None,
-                provider_failure_detail: Some(bound_failure_detail(&detail, fallback)),
+                provider_failure_detail: read_codex_failure_words(error),
                 process_exit: None,
             },
         )

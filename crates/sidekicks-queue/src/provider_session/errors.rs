@@ -64,7 +64,9 @@ pub enum ProviderSessionError {
     #[error(transparent)]
     Driver(#[from] DriverError),
     /// The provider refused to resume the session's conversation.
-    #[error("the provider could not resume session {session_id} ({recovery_condition:?})")]
+    #[error(
+        "the provider could not resume session {session_id} ({recovery_condition:?}): {failure}"
+    )]
     ResumeRefused {
         /// The session.
         session_id: SessionId,
@@ -72,8 +74,10 @@ pub enum ProviderSessionError {
         provider: ProviderId,
         /// Why the resume needs recovery.
         recovery_condition: RecoveryCondition,
-        /// The provider's own words.
-        provider_failure_detail: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+        /// Why the resume failed, in the daemon's words.
+        failure: String,
+        /// The provider's own words, where it gave any.
+        provider_failure_detail: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     },
     /// The session's newest binding holds no conversation to resume.
     #[error(transparent)]

@@ -19,7 +19,6 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -31,11 +30,9 @@ use sidekicks_contracts::session::controls::methods::{
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::scrub_credentials;
-use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
+use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::driver::delivery_dispatch::{DeliveryOrigin, dispatch_delivery};
-use sidekicks_provider::driver::error_causes::{
-    UNSPECIFIED_PROVIDER_FAILURE_DETAIL, provider_failure_refusal, side_question_refusal,
-};
+use sidekicks_provider::driver::error_causes::{provider_failure_refusal, side_question_refusal};
 use sidekicks_provider::driver::session_control::{AskSideQuestionParams, SideQuestionPurpose};
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::usage_sink::{MeteredUsage, MeteredUsageOwner};
@@ -725,8 +722,10 @@ fn unanswered(
                 wire_handle(DESCRIPTOR.provider_id().as_str())
                     .expect("a provider's id is a wire handle")
             }),
-            sentence: words("message").as_deref().map(failure_detail),
-            explanation: words("additionalDetails").as_deref().map(failure_detail),
+            sentence: words("message").as_deref().and_then(bound_provider_words),
+            explanation: words("additionalDetails")
+                .as_deref()
+                .and_then(bound_provider_words),
             safety_category: wire_handle(&kind),
         });
     if let Some(cause) = refusal {
@@ -744,10 +743,6 @@ fn unanswered(
         failure.provider_words().as_deref(),
         failure,
     )))
-}
-
-fn failure_detail(words: &str) -> FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN> {
-    bound_failure_detail(words, UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone())
 }
 
 // `text` cut to a wire handle's cap; `None` where it is blank.

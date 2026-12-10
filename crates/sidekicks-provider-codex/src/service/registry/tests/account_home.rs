@@ -166,21 +166,15 @@ async fn a_restart_during_a_build_move_joins_the_second_account_service_and_drai
             "the second did not resume the conversation, the retry not waiting for the unload"
         );
     } else {
-        let DriverResumeResult::Failed {
-            provider_failure_detail,
-            ..
-        } = &resumed.result
-        else {
+        let DriverResumeResult::Failed { failure, .. } = &resumed.result else {
             panic!(
                 "the resume went through while the first wrote: {:?}",
                 resumed.result
             );
         };
         assert!(
-            provider_failure_detail
-                .as_str()
-                .contains(&first_process.to_string()),
-            "the failure does not name the first: {provider_failure_detail:?}"
+            failure.contains(&first_process.to_string()),
+            "the failure does not name the first: {failure:?}"
         );
         assert_eq!(writer.ok(), Some(first_process.to_string()));
     }

@@ -56,34 +56,34 @@ fn restart_failure(error: ProviderSessionError, session_id: SessionId) -> Handle
     match error {
         ProviderSessionError::NoConversation { .. } => session_not_found(&session_id).into(),
         ProviderSessionError::ResumeRefused {
-            provider,
-            recovery_condition: RecoveryCondition::ReauthRequired,
-            provider_failure_detail,
+            ref provider,
+            recovery_condition,
+            ref provider_failure_detail,
             ..
-        } => DomainError::new(
-            "The provider refused the account's sign-in",
-            RefusalCode::ProviderAccountNotAuthenticated,
-        )
-        .with_detail(json!({
-            "providerId": provider,
-            "providerFailureDetail": provider_failure_detail,
-        }))
-        .into(),
-        ProviderSessionError::ResumeRefused {
-            provider,
-            recovery_condition: recovery_condition @ RecoveryCondition::RecoveryNeeded,
-            provider_failure_detail,
-            ..
-        } => DomainError::new(
-            "The provider could not restart the session",
-            RefusalCode::ProviderUnavailable,
-        )
-        .with_detail(json!({
-            "providerId": provider,
-            "recoveryCondition": recovery_condition,
-            "providerFailureDetail": provider_failure_detail,
-        }))
-        .into(),
+        } => {
+            let mut detail = json!({ "providerId": provider });
+            let (message, code) = match recovery_condition {
+                RecoveryCondition::ReauthRequired => (
+                    "The provider refused the account's sign-in",
+                    RefusalCode::ProviderAccountNotAuthenticated,
+                ),
+                RecoveryCondition::RecoveryNeeded => {
+                    detail["recoveryCondition"] = json!(recovery_condition);
+                    (
+                        "The provider could not restart the session",
+                        RefusalCode::ProviderUnavailable,
+                    )
+                }
+            };
+            // Only the provider's own words; the daemon's reason stays the refusal's source.
+            if let Some(words) = provider_failure_detail {
+                detail["providerFailureDetail"] = json!(words);
+            }
+            DomainError::new(message, code)
+                .with_detail(detail)
+                .with_source(error)
+                .into()
+        }
         other @ (ProviderSessionError::Compose { .. }
         | ProviderSessionError::AdmittedAccount(_)
         | ProviderSessionError::NoPosture { .. }
@@ -180,8 +180,8 @@ mod tests {
                 session_id,
                 provider: first_provider(),
                 recovery_condition,
-                provider_failure_detail: FreeFormText::new("the process exited".to_owned())
-                    .expect("the detail is valid text"),
+                failure: "the daemon's reason the resume failed".to_owned(),
+                provider_failure_detail: FreeFormText::new("the process exited".to_owned()).ok(),
             },
         };
 

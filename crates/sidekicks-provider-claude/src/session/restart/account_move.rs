@@ -13,7 +13,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::AccountFoldersError;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::error_causes::session_process_unavailable;
+use sidekicks_provider::driver::error_causes::{failed_resume_error, session_process_unavailable};
 use sidekicks_provider::driver::session_control::DriverResumeResult;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::mutex_lock::lock;
@@ -254,10 +254,12 @@ impl ClaudeSessionRestarts {
                 is_replaced: false,
             }),
             DriverResumeResult::Failed {
+                failure,
                 provider_failure_detail,
                 ..
-            } => Err(DriverError::Internal(
-                provider_failure_detail.as_str().into(),
+            } => Err(failed_resume_error(
+                failure,
+                provider_failure_detail.as_ref(),
             )),
             // The move's relaunch names no live run, so it never defers.
             DriverResumeResult::Deferred { .. } => {

@@ -619,9 +619,10 @@ pub enum DriverResumeResult {
     Failed {
         /// What recovery the run needs.
         recovery_condition: RecoveryCondition,
-        /// The provider's failure, fitted by
-        /// [`bound_failure_detail`](super::contract::error::bound_failure_detail).
-        provider_failure_detail: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+        /// Why the resume failed, in the daemon's words.
+        failure: String,
+        /// The provider's own words for the failure, where it gave any.
+        provider_failure_detail: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     },
     /// No process was started, since every run in progress waits on the person, is pausing, or
     /// stops: what the provider answered for each run, with no binding, position or build.

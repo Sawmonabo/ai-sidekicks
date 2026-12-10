@@ -19,14 +19,12 @@ use sidekicks_contracts::session::controls::events::SessionNotice;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
-use sidekicks_provider::driver::contract::error::bound_failure_detail;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
-use sidekicks_provider::driver::error_causes::UNSPECIFIED_PROVIDER_FAILURE_DETAIL;
+use sidekicks_provider::driver::error_causes::read_provider_failure_words;
 use sidekicks_provider::port::usage_sink::MeteredUsageOwner;
 use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, LateAppendableRow};
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_std::cleanup_failures::CleanupFailures;
-use sidekicks_std::error_description::describe_error;
 use sidekicks_workspace::git::worktree::staged_changes::{
     StagedChangesError, StagedChangesWorktree,
 };
@@ -180,10 +178,7 @@ impl ClaudeSessionControls {
                         RunStateEntry::Failed {
                             intended_close: None,
                             failure_cause: None,
-                            provider_failure_detail: Some(bound_failure_detail(
-                                &describe_error(&error),
-                                UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
-                            )),
+                            provider_failure_detail: read_provider_failure_words(&error).cloned(),
                             process_exit: None,
                         },
                     )

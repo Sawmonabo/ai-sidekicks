@@ -388,6 +388,7 @@ impl ProviderSessions {
             } => (binding_id, resume_handle, spawned_version, runs),
             DriverResumeResult::Failed {
                 recovery_condition,
+                failure,
                 provider_failure_detail,
             } => {
                 self.deps.binding_cursors.forget_binding(&minted_id);
@@ -395,6 +396,7 @@ impl ProviderSessions {
                     session_id,
                     provider: leg.provider_name,
                     recovery_condition,
+                    failure,
                     provider_failure_detail,
                 };
                 let claims = self.take_handed_continue(session_id);

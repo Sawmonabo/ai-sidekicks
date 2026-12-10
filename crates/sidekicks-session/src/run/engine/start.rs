@@ -28,6 +28,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::{
     bound_failure_detail, is_session_turn_in_flight,
 };
+use sidekicks_provider::driver::error_causes::read_provider_failure_words;
 use sidekicks_provider::driver::run_control::DriverRunRefusal;
 use sidekicks_provider::run::start_request::DaemonTurnStartRequest;
 use sidekicks_provider::run::state_entry::RunStateEntry;
@@ -675,7 +676,7 @@ impl RunEngine {
     }
 
     // Ends a run whose start failed `failed`: refused as the daemon's own refusal where its driver
-    // refused the start, else a provider failure carrying the failure's words.
+    // refused the start, else a provider failure carrying the provider's own words, if any.
     async fn end_failed_start(
         &self,
         run_id: RunId,
@@ -697,13 +698,11 @@ impl RunEngine {
                     }),
                     None,
                 ),
+                // Only the provider's own words; the daemon's stay in the start's failure.
                 None => (
                     RunFailureCategory::ProviderFailure,
                     None,
-                    Some(bound_failure_detail(
-                        &failure_words(start_error),
-                        DRIVER_START_FAILURE_FALLBACK.clone(),
-                    )),
+                    read_provider_failure_words(start_error).cloned(),
                 ),
             };
         let failed = RunStateChange {

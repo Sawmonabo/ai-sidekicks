@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::session::controls::events::SessionNotice;
@@ -16,7 +16,6 @@ use sidekicks_contracts::session::goal::{
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::read_provider_words;
-use sidekicks_provider::driver::error_causes::UNSPECIFIED_PROVIDER_FAILURE_DETAIL;
 use sidekicks_std::mutex_lock::lock;
 
 use super::file::{ClaudeProcessGoal, read_new_records};
@@ -42,6 +41,13 @@ pub(crate) const GOAL_STATUS_RECORD_KIND: &str = "attachment/goal_status";
 
 // The user frame Claude Code makes up for an unmet check, `Stop hook feedback: [<c>]: <reason>`.
 const STOP_HOOK_FEEDBACK_PREFIX: &str = "Stop hook feedback:";
+
+// The reason an impossible goal carries where Claude Code's judge gave none, since the status
+// always carries one.
+static UNSTATED_GOAL_REASON: LazyLock<ClaudeProviderWords> = LazyLock::new(|| {
+    FreeFormText::new("The goal was judged impossible.".to_owned())
+        .expect("the reason is non-blank and within the cap")
+});
 
 /// What one frame, record or turn end draws for the session's goal.
 #[derive(Debug, PartialEq, Eq)]
@@ -170,7 +176,7 @@ impl ClaudeSessionGoal {
         let reason = (status == SessionGoalStatus::Impossible).then(|| {
             reason
                 .and_then(read_provider_words)
-                .unwrap_or_else(|| UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone())
+                .unwrap_or_else(|| UNSTATED_GOAL_REASON.clone())
         });
         self.updated(text, status, reason)
     }

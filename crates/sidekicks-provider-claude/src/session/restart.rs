@@ -23,7 +23,7 @@ use sidekicks_provider::driver::delivery_dispatch::dispatch_delivery;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use sidekicks_provider::driver::error_causes::session_process_unavailable;
+use sidekicks_provider::driver::error_causes::{failed_resume_error, session_process_unavailable};
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::driver::session_control::{
     DriverResumeResult, ProviderBuildChange, ResumeSessionParams,
@@ -322,6 +322,7 @@ impl ClaudeSessionRestarts {
             return Ok(());
         };
         let DriverResumeResult::Failed {
+            failure,
             provider_failure_detail,
             ..
         } = &result
@@ -329,7 +330,7 @@ impl ClaudeSessionRestarts {
             return Ok(());
         };
         self.report_gone(session_id);
-        let failure = DriverError::Internal(provider_failure_detail.as_str().into());
+        let failure = failed_resume_error(failure, provider_failure_detail.as_ref());
         if let Err(error) = self.report_relaunch(session_id, result).await {
             record_unheard_claude_failure(
                 DriverDiagnosticKind::ProcessReportFailed,

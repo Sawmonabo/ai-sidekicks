@@ -266,10 +266,11 @@ impl Opening {
                     return async {
                         Ok(DriverResumeResult::Failed {
                             recovery_condition: RecoveryCondition::RecoveryNeeded,
+                            failure: "the provider refused the resume".to_owned(),
                             provider_failure_detail: FreeFormText::new(
                                 "the conversation could not be read".to_owned(),
                             )
-                            .expect("a failure detail"),
+                            .ok(),
                         })
                     }
                     .boxed();

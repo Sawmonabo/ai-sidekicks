@@ -6,7 +6,6 @@
 
 use std::error::Error;
 use std::io;
-use std::sync::LazyLock;
 
 use serde_json::{Value, json};
 use sidekicks_contracts::agent::definition::AgentId;
@@ -21,17 +20,13 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 
-#[cfg(any(test, feature = "test-support"))]
-use crate::driver::contract::error::DriverError;
-use crate::driver::contract::error::{SESSION_PROCESS_UNAVAILABLE_REASON, read_provider_words};
+use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
+use sidekicks_std::error_description::describe_error;
 
-/// Stands in for a provider failure whose words are blank once bounded.
-pub static UNSPECIFIED_PROVIDER_FAILURE_DETAIL: LazyLock<
-    FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
-> = LazyLock::new(|| {
-    FreeFormText::new("The provider reported a failure with no diagnostic message.".to_owned())
-        .expect("the fallback is non-blank and within the cap")
-});
+use crate::driver::contract::error::{
+    DriverError, SESSION_PROCESS_UNAVAILABLE_REASON, read_provider_words,
+};
+use crate::driver::session_control::DriverResumeResult;
 
 /// The configured provider command names no runnable build, or one whose real path cannot be
 /// read. It carries the command as the person configured it, never a path they did not type.
@@ -57,15 +52,15 @@ pub struct ExecutableUnresolvable {
 /// an id listed twice, a page cursor repeated, or more pages or rows than a catalog holds. The
 /// catalog is refused, never kept short.
 #[derive(Debug, thiserror::Error)]
-#[error("the provider's {reply_name} reply could not be read: {}", .detail.as_str())]
+#[error("the provider's {reply_name} reply could not be read: {detail}")]
 pub struct ModelCatalogUnreadable {
     /// The provider.
     pub provider: ProviderId,
     /// The provider's name for the reply, as its wire spells it.
     pub reply_name: &'static str,
-    /// What in the reply could not be read, naming the row, the cursor or the counts, bounded as
-    /// a provider failure's detail.
-    pub detail: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+    /// What in the reply could not be read, naming the row, the cursor or the counts, in the
+    /// daemon's own words.
+    pub detail: String,
 }
 
 /// A provider axis an agent's request set to a value the provider does not offer now, naming the
@@ -145,6 +140,32 @@ pub fn read_provider_failure_words<'error>(
     std::iter::successors(Some(error), |&current| current.source())
         .find_map(|current| current.downcast_ref::<ProviderFailureWords>())
         .map(|carried| &carried.words)
+}
+
+/// A resume that failed with `error` and needs `recovery_condition`: the error in the daemon's
+/// words, and the provider's own where its chain carries them.
+pub fn failed_resume(
+    recovery_condition: RecoveryCondition,
+    error: &(dyn Error + 'static),
+) -> DriverResumeResult {
+    DriverResumeResult::Failed {
+        recovery_condition,
+        failure: describe_error(error),
+        provider_failure_detail: read_provider_failure_words(error).cloned(),
+    }
+}
+
+/// The driver failure a caller of a failed resume answers with: the resume's `failure`, under the
+/// provider's own words where it gave any.
+pub fn failed_resume_error(
+    failure: &str,
+    provider_failure_detail: Option<&FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+) -> DriverError {
+    let failure = failure.to_owned();
+    DriverError::Internal(match provider_failure_detail {
+        Some(words) => ProviderFailureWords::over(words.as_str(), failure),
+        None => failure.into(),
+    })
 }
 
 /// A provider failure's refusal with `code` and `message`: the provider as its field and, where

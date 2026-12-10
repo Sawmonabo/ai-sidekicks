@@ -19,12 +19,12 @@ use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::contract::error::bound_failure_detail;
+use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::contract::error::bound_provider_words;
 use sidekicks_provider::driver::delivery_dispatch::{DeliveryOrigin, dispatch_delivery};
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use sidekicks_provider::driver::error_causes::UNSPECIFIED_PROVIDER_FAILURE_DETAIL;
 use sidekicks_provider::driver::ports::{ProcessGoneListener, SessionRelaunchListener};
 use sidekicks_provider::driver::session_control::{DriverResumeResult, ProviderBuildChange};
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
@@ -308,15 +308,7 @@ impl CodexServiceRecovery {
             (Some(ProcessExit::Code(ended)), _) => (Some(ended.exit_code), None, None, None),
             (Some(ProcessExit::Signal(ended)), _) => (None, Some(ended.signal), None, None),
             (Some(ProcessExit::Silent(ended)), _) => (None, None, Some(ended.silent_seconds), None),
-            (None, Some(failure)) => (
-                None,
-                None,
-                None,
-                Some(bound_failure_detail(
-                    &failure.to_string(),
-                    UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
-                )),
-            ),
+            (None, Some(failure)) => (None, None, None, bound_provider_words(&failure.to_string())),
             (None, None) => (None, None, None, None),
         };
         for session_id in sessions {
@@ -616,10 +608,9 @@ impl CodexServiceRecovery {
         if resumed.is_none() {
             let gone = DriverResumeResult::Failed {
                 recovery_condition: RecoveryCondition::RecoveryNeeded,
-                provider_failure_detail: bound_failure_detail(
-                    "The session closed or opened anew while its conversation resumed.",
-                    UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
-                ),
+                failure: "The session closed or opened anew while its conversation resumed."
+                    .to_owned(),
+                provider_failure_detail: None,
             };
             self.record_relaunch(service, session_id, gone).await;
         }
@@ -640,13 +631,15 @@ impl CodexServiceRecovery {
     ) {
         let is_resumed = matches!(result, DriverResumeResult::Resumed { .. });
         if let DriverResumeResult::Failed {
+            failure,
             provider_failure_detail,
             ..
         } = &result
         {
             tracing::warn!(
                 %session_id,
-                detail = provider_failure_detail.as_str(),
+                failure,
+                provider_words = provider_failure_detail.as_ref().map(FreeFormText::as_str),
                 "a codex conversation could not be resumed after its service came back"
             );
         }
