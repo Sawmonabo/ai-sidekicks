@@ -2,6 +2,11 @@
 //! context compaction, and the command list and the agents the session offers, a live session's as
 //! its process declared them and a resting one's read afresh.
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBinding, ProviderCommandBindingGroup,
 };
@@ -18,6 +23,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
 use sidekicks_provider::driver::contract::plan_verdict::{
     AnswerPlanParams, PlanVerdictAnswer, answer_plan_holding_no_request,
 };
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::{DriverGoalResult, SubagentDefinition};
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_std::mutex_lock::lock;
@@ -105,15 +111,19 @@ impl ClaudeDriver {
     }
 
     /// Compacts the live session's conversation with Claude Code's own `/compact`. Fails, nothing
-    /// sent, `NoLiveSession` while the session has no live process or no stream of it, and
-    /// `DriverError::SessionTurnInFlight` while a turn of the session is held or its last
-    /// `/compact` is still outstanding.
+    /// sent, with the provider-neutral process-unavailable refusal while the session has no live
+    /// process or no stream of it, and `DriverError::SessionTurnInFlight` while a turn of the
+    /// session is held or its last `/compact` is still outstanding.
     pub(crate) async fn compact_context(
         &self,
         params: CompactContextParams,
     ) -> Result<CompactionAnswer, DriverError> {
         let parts = self.parts()?;
-        let live = parts.run_start.live_session(params.session_id)?;
+        let session_id = params.session_id;
+        let live = parts
+            .run_start
+            .live_session(session_id)
+            .map_err(|error| session_process_unavailable(session_id).with_source(error))?;
         compact_claude_context(
             &live,
             &parts.run_start,
@@ -121,6 +131,26 @@ impl ClaudeDriver {
             &self.pending_compactions,
         )
         .await
+    }
+
+    /// Answers once the session's turn changes after this call, as the routes count it: a hold let
+    /// go, a run's end written, or the session's own `/compact` settled. A driver not running, or
+    /// a session whose turn no hold has kept, holds no turn to change, so it never answers.
+    pub(crate) fn when_turn_changes(&self, session_id: SessionId) -> BoxFuture<'static, ()> {
+        let Ok(parts) = self.parts() else {
+            return futures::future::pending().boxed();
+        };
+        let routes = Arc::clone(&parts.run_start.routes);
+        let Some(mark) = routes.kept_turn_mark(session_id) else {
+            return futures::future::pending().boxed();
+        };
+        async move {
+            // No deadline: the change itself is the only wake.
+            routes
+                .when_turn_changed_after(session_id, mark, Duration::MAX)
+                .await;
+        }
+        .boxed()
     }
 
     /// The session's commands, as one group carrying the params' run and binding: a live session's

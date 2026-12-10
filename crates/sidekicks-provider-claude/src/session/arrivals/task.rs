@@ -719,6 +719,10 @@ impl ClaudeSessionArrivalHandler for ClaudeSessionTask {
                     self.stream.forget_lead_helper_calls();
                     // Taken at every turn's end, so no turn's reading reaches a later compaction.
                     let compaction_end = self.stream.take_compaction_turn_end();
+                    if compaction_end.is_some() {
+                        let routes = &self.services.self_started.start.routes;
+                        routes.note_turn_freed(self.live.session_id);
+                    }
                     let settlement = &self.services.settlement;
                     settlement.settle_turn(&self.live, compaction_end).await;
                     self.services

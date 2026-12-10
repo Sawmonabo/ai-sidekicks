@@ -13,7 +13,9 @@ use sidekicks_contracts::run::queue::hand_back::{
     AgentQueueItemHandedBackPayload, AgentQueueItemHandedBackState, QueueItemHandBackReason,
 };
 use sidekicks_contracts::run::queue::refusals::SessionMessageTooLargeDetails;
-use sidekicks_contracts::run::queue::{QueueItemId, QueueItemNotDeliveredReason};
+use sidekicks_contracts::run::queue::{
+    QueueItemDeliveryFailureCause, QueueItemId, QueueItemNotDeliveredReason,
+};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -27,35 +29,37 @@ use crate::delivery::is_lead_message;
 use crate::error::QueueError;
 use crate::recorder::outcome_draft_of;
 
-/// The reason a waiting message whose delivery failed reads not delivered.
-pub(crate) const FAILED_DELIVERY_REASON: QueueItemNotDeliveredReason =
-    QueueItemNotDeliveredReason::Failed {};
+/// The outcome of a waiting item whose delivery failed for `cause`.
+pub(crate) fn failed_delivery(cause: QueueItemDeliveryFailureCause) -> QueueItemOutcome {
+    QueueItemOutcome::NotDelivered {
+        reason: failed_delivery_reason(cause),
+    }
+}
 
-/// The outcome of a waiting message whose delivery failed: the one way a waiting message fails.
-pub(crate) const FAILED_DELIVERY: QueueItemOutcome = QueueItemOutcome::NotDelivered {
-    reason: FAILED_DELIVERY_REASON,
-};
+/// The reason a waiting item whose delivery failed for `cause` reads not delivered.
+pub(crate) fn failed_delivery_reason(
+    cause: QueueItemDeliveryFailureCause,
+) -> QueueItemNotDeliveredReason {
+    QueueItemNotDeliveredReason::Failed { cause }
+}
 
-/// How `item`, waiting, ends once its turn's start or its steer failed with `error`: a person's
+/// How `item`, waiting, ends once its delivery failed for `cause` with `error`: a person's
 /// message the provider refused as longer than it takes in one message (`session.message.tooLarge`)
 /// is handed back with the provider's own limit and its length; anything else is not delivered.
 pub(crate) fn failed_delivery_outcome(
     item: &QueueItemRecord,
     error: &(dyn Error + 'static),
+    cause: QueueItemDeliveryFailureCause,
 ) -> QueueItemOutcome {
-    if item.body.as_message().is_none() {
-        return FAILED_DELIVERY;
+    if item.body.as_message().is_some()
+        && let Some(length) = std::iter::successors(Some(error), |&current| current.source())
+            .find_map(too_large_length)
+    {
+        return QueueItemOutcome::HandedBack {
+            reason: QueueItemHandBackReason::MessageTooLarge { length },
+        };
     }
-    let mut cause = Some(error);
-    while let Some(current) = cause {
-        if let Some(length) = too_large_length(current) {
-            return QueueItemOutcome::HandedBack {
-                reason: QueueItemHandBackReason::MessageTooLarge { length },
-            };
-        }
-        cause = current.source();
-    }
-    FAILED_DELIVERY
+    failed_delivery(cause)
 }
 
 /// The moves of `items`, messages their run took that the provider refused, to handed back for
@@ -134,7 +138,7 @@ pub(crate) fn not_delivered_ends(
     items: &[QueueItemRecord],
     now: &WireInstant,
 ) -> Result<RunWriteCompanions, SessionEventDraftError> {
-    let failed = FAILED_DELIVERY;
+    let failed = failed_delivery(QueueItemDeliveryFailureCause::ProviderRecordUnreadable);
     outcome_companions(items.iter().map(|item| (item, &failed)), now)
 }
 
@@ -190,25 +194,32 @@ fn returned_message_outcome(item: &QueueItemRecord) -> QueueItemOutcome {
         QueueItemBody::Message(_)
         | QueueItemBody::Review { .. }
         | QueueItemBody::Compaction {}
-        | QueueItemBody::PlanMessage { .. } => FAILED_DELIVERY,
+        | QueueItemBody::PlanMessage { .. } => {
+            failed_delivery(QueueItemDeliveryFailureCause::RunStopped)
+        }
+    }
+}
+
+// The refusal `cause` is: as a driver raised it, as the queue carries a driver's failure, or on
+// its own; `None` for any other. Each wrapper passes its source on past the refusal, so it is read
+// here.
+fn refusal_of<'cause>(cause: &'cause (dyn Error + 'static)) -> Option<&'cause DomainError> {
+    match cause.downcast_ref::<QueueError>() {
+        Some(QueueError::Driver(DriverError::Refused(refusal))) => Some(&**refusal),
+        Some(QueueError::Refused(refusal)) => Some(refusal),
+        Some(_) => None,
+        None => match cause.downcast_ref::<DriverError>() {
+            Some(DriverError::Refused(refusal)) => Some(&**refusal),
+            Some(_) => None,
+            None => cause.downcast_ref::<DomainError>(),
+        },
     }
 }
 
 // The provider's limit and the message's length a `session.message.tooLarge` refusal carries,
-// where `cause` is that refusal: as a driver raised it, as the queue carries a driver's failure, or
-// on its own; `None` for any other. Each wrapper passes its source on past the refusal, so it is
-// read here.
+// where `cause` is that refusal; `None` for any other.
 fn too_large_length(cause: &(dyn Error + 'static)) -> Option<SessionMessageTooLargeDetails> {
-    let refusal = match cause.downcast_ref::<QueueError>() {
-        Some(QueueError::Driver(DriverError::Refused(refusal))) => &**refusal,
-        Some(QueueError::Refused(refusal)) => refusal,
-        Some(_) => return None,
-        None => match cause.downcast_ref::<DriverError>() {
-            Some(DriverError::Refused(refusal)) => &**refusal,
-            Some(_) => return None,
-            None => cause.downcast_ref::<DomainError>()?,
-        },
-    };
+    let refusal = refusal_of(cause)?;
     if refusal.code != RefusalCode::SessionMessageTooLarge {
         return None;
     }

@@ -31,7 +31,9 @@ use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
+use sidekicks_provider::driver::contract::params_and_results::{
+    RunOpeningItem, SessionProcessState,
+};
 use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding};
 use sidekicks_provider::driver::run_control::{
     ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus, ResumeRunOutcome,
@@ -72,6 +74,7 @@ use sidekicks_workspace::lost_folder::LostFolderCheck;
 use sidekicks_workspace::repo::mount::health::RepoMountHealthReprobe;
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
 use tempfile::TempDir;
+use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -138,6 +141,8 @@ struct DriverCalls {
     compaction_pause: PausePoint,
     /// Whether a start or a compaction is refused, sending nothing, for a turn in flight.
     is_turn_in_flight: AtomicBool,
+    /// Signals the session's turn changed, which the driver's turn-change wait answers on.
+    turn_changes: Notify,
 }
 
 impl DriverCalls {
@@ -278,6 +283,14 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
             Ok(CompactionAnswer::Applied {})
         }
         .boxed()
+    });
+    driver
+        .expect_session_process_state()
+        .return_const(SessionProcessState::Live);
+    let turn_watch = Arc::clone(calls);
+    driver.expect_when_turn_changes().returning(move |_| {
+        let calls = Arc::clone(&turn_watch);
+        async move { calls.turn_changes.notified().await }.boxed()
     });
     driver
 }

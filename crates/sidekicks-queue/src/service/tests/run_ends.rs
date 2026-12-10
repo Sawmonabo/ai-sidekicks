@@ -17,7 +17,7 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemNotDeliveredReason;
+use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::test_registry::bind_run_to_first_provider;
 use sidekicks_provider::run::state_entry::RunStateEntry;
@@ -133,7 +133,9 @@ async fn a_failed_start_leaves_its_opening_not_delivered_and_the_rest_to_a_next_
     assert_eq!(
         fixture.stored_state(opening),
         RecordedQueueItemState::NotDelivered {
-            reason: QueueItemNotDeliveredReason::Failed {}
+            reason: QueueItemNotDeliveredReason::Failed {
+                cause: QueueItemDeliveryFailureCause::StartFailed,
+            }
         }
     );
     let rest_item = fixture.stored_item(rest);

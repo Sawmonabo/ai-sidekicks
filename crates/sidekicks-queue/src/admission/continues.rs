@@ -8,18 +8,21 @@
 //! the cut of an earlier turn too long for the context window rolled back whole does not go on:
 //! what is left waiting for it opens a next run of its own.
 
+use std::borrow::Borrow;
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{QueueItemNotDeliveredReason, read_message_words};
+use sidekicks_contracts::run::queue::{
+    QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason, read_message_words,
+};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
+use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord, QueueMessageBody};
 use sidekicks_session::run::agent::read_lead_agent_through;
 use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
 use sidekicks_session::run::refusals::RunRefusal;
@@ -27,11 +30,12 @@ use sidekicks_session::run::start_request::RunContinueRequest;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
+use super::compactions::CompactionsRun;
 use super::opening::DriverOpening;
 use super::{
     Placed, QueueAdmission, is_invalid_transition, is_turn_taken_refusal, is_waiting, log_failure,
 };
-use crate::delivery::run_end::FAILED_DELIVERY_REASON;
+use crate::delivery::run_end::failed_delivery_reason;
 use crate::error::QueueError;
 use crate::recorder::{RetargetRun, lead_run_queued};
 
@@ -76,9 +80,12 @@ impl QueueAdmission {
             .read_execution_posture(session_id, provider_account_id.clone())
             .await?;
         // A compaction first among the waiting items, `Send now`'s among them, runs before the
-        // continue; one still refused at the timeout ends timed out, and the messages behind it
-        // continue the run. One refused while a newer lead run holds the turn goes to that run.
-        self.run_first_compactions(session_id, run_id).await?;
+        // continue; one refused for now waits, first, until what it waits on changes, and one
+        // refused while a newer lead run holds the turn goes to that run.
+        if let CompactionsRun::Stopped = self.run_first_compactions(session_id, run_id).await? {
+            // The run rests as it was for the daemon's next start.
+            return Ok(());
+        }
         if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
             return Err(RunRefusal::TurnTaken { session_id, run_id }.into());
         }
@@ -97,9 +104,14 @@ impl QueueAdmission {
             } else {
                 Vec::new()
             };
-            let (messages, own_run_items): (Vec<_>, Vec<_>) = lead_waiting
-                .into_iter()
-                .partition(|item| item.body.as_message().is_some());
+            let mut messages = Vec::new();
+            let mut own_run_items = Vec::new();
+            for item in lead_waiting {
+                match item.body.as_message().cloned() {
+                    Some(message) => messages.push(LeadMessage { item, message }),
+                    None => own_run_items.push(item),
+                }
+            }
             let head = self.take_opening(pending, &messages);
             let own_run_id = if head.is_none() && !own_run_items.is_empty() {
                 self.queue_own_run_items(&hold, &own_run_items, provider_account_id)
@@ -109,7 +121,11 @@ impl QueueAdmission {
             };
             (head, own_run_id)
         };
-        let Some(opening) = opening else {
+        let Some(LeadMessage {
+            item: opening,
+            message,
+        }) = opening
+        else {
             // Nothing is left to continue the run with, so it rests holding no place.
             self.release(run_id);
             if let Some(own_run_id) = own_run_id {
@@ -117,10 +133,6 @@ impl QueueAdmission {
             }
             return Ok(());
         };
-        let message = opening
-            .body
-            .as_message()
-            .expect("a continue opens only on a message");
         let continued = self
             .deps
             .engine
@@ -129,7 +141,7 @@ impl QueueAdmission {
                     session_id,
                     run_id,
                     &driver,
-                    DriverOpening::of_message(opening.id, message),
+                    DriverOpening::of_message(opening.id, &message),
                     execution_posture,
                     true,
                 ),
@@ -158,7 +170,12 @@ impl QueueAdmission {
                 return Err(RunRefusal::TurnTaken { session_id, run_id }.into());
             }
             if current.as_ref().is_some_and(is_waiting) {
-                self.record_failed_opening(&opening, &error).await?;
+                self.record_failed_opening(
+                    &opening,
+                    &error,
+                    QueueItemDeliveryFailureCause::ContinueFailed,
+                )
+                .await?;
             }
             return Err(error);
         }
@@ -215,7 +232,11 @@ impl QueueAdmission {
         self.release(run_id);
         let hold = self.deps.session_lock.hold_session(session_id).await;
         let marked = self
-            .mark_waiting_undelivered(&hold, run_id, FAILED_DELIVERY_REASON)
+            .mark_waiting_undelivered(
+                &hold,
+                run_id,
+                failed_delivery_reason(QueueItemDeliveryFailureCause::ContinueFailed),
+            )
             .await;
         if let Err(mark) = marked {
             log_failure(
@@ -264,7 +285,7 @@ impl QueueAdmission {
     // start; a lead run opened since the interrupted run was read, such as a turn its provider
     // started, takes them instead as a live run, and nothing is answered. Called under `hold`;
     // fails as a read or a write fails.
-    async fn queue_own_run_items(
+    pub(super) async fn queue_own_run_items(
         &self,
         hold: &KeyHold<'_, SessionId>,
         own_run_items: &[QueueItemRecord],
@@ -345,10 +366,10 @@ impl QueueAdmission {
 
     // Takes the continued run's place at the gate: its parked place again, the run going on while
     // it waits, or a new place it waits for as a start does. Answers `false` when that wait
-    // outlived the delivery timeout, its messages then not delivered, or the place was released
-    // meanwhile.
+    // outlived the delivery timeout, its messages then not delivered and its held compactions
+    // moved to a run of their own, or the place was released meanwhile.
     async fn admit_continue(
-        &self,
+        self: &Arc<Self>,
         provider: &ProviderId,
         provider_account_id: ProviderAccountId,
         driver: &dyn ProviderDriver,
@@ -360,21 +381,47 @@ impl QueueAdmission {
             return Ok(true);
         }
         match self
-            .take_place(provider, provider_account_id, driver, session_id, run_id)
+            .take_place(
+                provider,
+                provider_account_id.clone(),
+                driver,
+                session_id,
+                run_id,
+            )
             .await?
         {
             Placed::Admitted => Ok(true),
             Placed::Released => Ok(false),
             Placed::TimedOut => {
                 let hold = self.deps.session_lock.hold_session(session_id).await;
-                self.mark_waiting_undelivered(
-                    &hold,
-                    run_id,
-                    QueueItemNotDeliveredReason::TimedOut {},
-                )
-                .await?;
+                let (compactions, rest) = self.partition_held_compactions(run_id).await?;
+                for item in rest.iter().filter(|item| item.child_handle.is_none()) {
+                    self.record_not_delivered(item, QueueItemNotDeliveredReason::TimedOut {})
+                        .await?;
+                }
+                // The run rests; its held compactions go to a run of their own.
+                if !compactions.is_empty()
+                    && let Some(own_run_id) = self
+                        .queue_own_run_items(&hold, &compactions, provider_account_id)
+                        .await?
+                {
+                    self.start(session_id, own_run_id);
+                }
                 Ok(false)
             }
         }
+    }
+}
+
+// A message of the lead's waiting for the continued run, its body read once as a message.
+#[derive(Clone)]
+struct LeadMessage {
+    item: QueueItemRecord,
+    message: QueueMessageBody,
+}
+
+impl Borrow<QueueItemRecord> for LeadMessage {
+    fn borrow(&self) -> &QueueItemRecord {
+        &self.item
     }
 }

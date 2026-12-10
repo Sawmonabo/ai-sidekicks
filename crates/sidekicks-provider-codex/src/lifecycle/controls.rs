@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::Arc;
 
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::{ProviderRowValue, ProviderRowValues};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -30,6 +32,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
     ApplyRowValueParams, CompactContextParams, GetCapabilitiesResult, ListModelsParams,
     ListProviderCommandsParams,
 };
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::mcp_server::read::{
     McpServersReadRequest, ProviderMcpServersReading,
 };
@@ -49,10 +52,12 @@ use crate::mcp::read_codex_mcp_servers;
 use crate::mcp::requirements::CodexRequirementsSources;
 use crate::model_windows::join_codex_model_windows;
 use crate::pricing::CODEX_REVIEWER_MODELS;
+use crate::run::turn_end_waiters::CodexTurnWait;
 use crate::service::home::CodexServiceKind;
 use crate::service::registry::CodexHomeResolver;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
+use crate::session::calls::wait_for_codex_turns;
 use crate::session::errors::CodexError;
 use crate::session::lifecycle_call::{CodexLifecycleCall, call_codex_lifecycle};
 use crate::session::recovery::build_move::CodexServiceRestart;
@@ -199,7 +204,10 @@ impl CodexDriver {
         params: CompactContextParams,
     ) -> Result<CompactionAnswer, DriverError> {
         let session_id = params.session_id;
-        let inbound = self.slots.require_live(session_id)?;
+        let inbound = self
+            .slots
+            .require_live(session_id)
+            .map_err(|not_live| session_process_unavailable(session_id).with_source(not_live))?;
         let Some((mark, reading)) = CodexCompactionMark::begin(&inbound).await? else {
             return Err(DriverError::SessionTurnInFlight { session_id });
         };
@@ -216,6 +224,28 @@ impl CodexDriver {
             },
         )
         .await)
+    }
+
+    /// Answers once what refused the session's compaction for a turn changed: no goal's run claims
+    /// its next turn, and then its record holds no turn in flight, or the record left. A session
+    /// with no live record holds no turn to change, so it never answers.
+    pub(crate) fn when_turn_changes(&self, session_id: SessionId) -> BoxFuture<'static, ()> {
+        let Ok(inbound) = self.slots.require_live(session_id) else {
+            return futures::future::pending().boxed();
+        };
+        let run_routes = Arc::clone(&self.run_routes);
+        async move {
+            run_routes.when_goal_turn_unclaimed(session_id).await;
+            // A record that left or closed is a change too: the next ask reads what stands.
+            if let Err(closed) = wait_for_codex_turns(&inbound, CodexTurnWait::Idle, None).await {
+                tracing::debug!(
+                    session_id = %session_id,
+                    error = &closed as &(dyn Error + 'static),
+                    "a held compaction's turn wait ended with its session"
+                );
+            }
+        }
+        .boxed()
     }
 
     /// Takes a revoked project rule out of the project's own rule file, read beside the rules of

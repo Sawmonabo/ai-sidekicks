@@ -132,10 +132,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_write_refused_for_a_held_turn_tries_once_more_after_the_run_end_is_noted() {
         let (session, writing, message_uuid) = write_while_held(1).await;
-        session
-            .start
-            .routes
-            .note_run_end_written(session.session_id);
+        session.start.routes.note_turn_freed(session.session_id);
         writing
             .await
             .expect("the write's task ends")
@@ -146,10 +143,7 @@ mod tests {
         assert_eq!(frames[0]["uuid"], message_uuid.as_str());
 
         let (session, writing, _) = write_while_held(2).await;
-        session
-            .start
-            .routes
-            .note_run_end_written(session.session_id);
+        session.start.routes.note_turn_freed(session.session_id);
         let refused = writing
             .await
             .expect("the write's task ends")

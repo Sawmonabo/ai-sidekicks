@@ -472,9 +472,7 @@ impl ClaudeDeliveryStream {
                 } else if settlement == ClaudeDaemonEndSettlement::Confirmed {
                     // The daemon's own end is written, and a turn end held for it is dropped
                     // undelivered, so the end is noted here.
-                    self.dependencies
-                        .routes
-                        .note_run_end_written(session.session_id);
+                    self.dependencies.routes.note_turn_freed(session.session_id);
                 }
                 // A caller that stopped waiting needs no answer.
                 settled.send(()).unwrap_or(());

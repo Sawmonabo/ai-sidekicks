@@ -48,6 +48,7 @@ use self::not_delivered::{read_reason, reason_bindings, unpaired_reason};
 
 pub mod hand_back;
 mod not_delivered;
+pub mod order;
 pub mod plan_message;
 pub mod send_now;
 pub mod summary;
@@ -57,10 +58,11 @@ pub mod test_items;
 /// The columns every read of an item selects, in the order `record_of` reads them.
 pub const COLUMNS: &str = "id, session_id, state, not_delivered_reason, payload, \
     target_run_id, child_handle, position, client_idempotency_key, created_at, updated_at, \
-    send_now_id, not_delivered_words, not_compacted, handed_back_reason, handed_back_length";
+    send_now_id, not_delivered_words, not_compacted, handed_back_reason, handed_back_length, \
+    not_delivered_cause";
 
 /// The columns `COLUMNS` names; a read's own column follows them.
-pub const COLUMN_COUNT: usize = 16;
+pub const COLUMN_COUNT: usize = 17;
 
 /// An item's order within its queue: by place, and an edit's superseded item after its
 /// replacement.
@@ -91,7 +93,7 @@ static LEAVE_QUEUED_SQL: LazyLock<String> = LazyLock::new(|| {
         "UPDATE queue_items
     SET state = @to, not_delivered_reason = @reason, not_delivered_words = @words,
       not_compacted = @not_compacted, handed_back_reason = @handed_back_reason,
-      handed_back_length = @handed_back_length, updated_at = @now
+      handed_back_length = @handed_back_length, not_delivered_cause = @cause, updated_at = @now
   WHERE id = @id AND state = '{}'",
         <&'static str>::from(QueueItemState::Queued)
     )
@@ -593,11 +595,9 @@ pub fn retarget_statement(id: &QueueItemId, run_id: &RunId, now: &WireInstant) -
 /// The statements that give the waiting items `ordered` the places they hold between them, in that
 /// order; each is refused once its item has left the queue.
 pub fn placement_statements(ordered: &[QueueItemRecord], now: &WireInstant) -> Vec<WriteStatement> {
-    let mut positions: Vec<SafeInt<0>> = ordered.iter().map(|item| item.position).collect();
-    positions.sort_unstable();
     ordered
         .iter()
-        .zip(positions)
+        .zip(order::places_in_order(ordered))
         .map(|(item, position)| WriteStatement {
             sql: Cow::Borrowed(PLACE_SQL.as_str()),
             bindings: StatementBindings::Named(vec![
@@ -885,7 +885,7 @@ fn leave_not_delivered_sql(to: QueueItemState) -> String {
     format!(
         "UPDATE queue_items
     SET state = '{}', not_delivered_reason = NULL, not_delivered_words = NULL,
-      not_compacted = NULL, updated_at = @now
+      not_compacted = NULL, not_delivered_cause = NULL, updated_at = @now
   WHERE id = @id AND state = '{}'",
         <&'static str>::from(to),
         <&'static str>::from(QueueItemState::NotDelivered)

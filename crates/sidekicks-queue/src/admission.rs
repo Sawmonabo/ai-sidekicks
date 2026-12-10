@@ -38,13 +38,12 @@ use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAI
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{
-    MessageContent, QueueItemNotDeliveredReason, read_message_words,
+    MessageContent, QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason, read_message_words,
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
@@ -73,15 +72,16 @@ use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument as _;
 
-use self::compactions::QueuedCompactions;
+use self::compactions::{CompactionsRun, QueuedCompactions};
+use self::gate::{Placed, provider_work};
 use self::opening::DriverOpening;
 use self::refused_turn_cut::RefusedTurnCuts;
+use self::run_changes::SessionRunChanges;
+use crate::changes::QueueChangeSignals;
 use crate::delivery::QueueDelivery;
-use crate::delivery::run_end::FAILED_DELIVERY_REASON;
+use crate::delivery::run_end::failed_delivery_reason;
 use crate::error::QueueError;
-use crate::memory_gate::{
-    AdmissionWork, MemoryAdmission, MemoryAdmissionState, MemoryGate, ProviderStartEstimate,
-};
+use crate::memory_gate::{MemoryAdmission, MemoryAdmissionState, MemoryGate};
 use crate::provider_session::ProviderSessions;
 use crate::recorder::QueueRecorder;
 use crate::run_token_limit::RunTokenLimitReader;
@@ -89,9 +89,11 @@ use crate::session_lock::QueueSessionLock;
 
 pub(crate) mod compactions;
 mod continues;
+mod gate;
 mod opening;
 mod queued_run_end;
 pub(crate) mod refused_turn_cut;
+mod run_changes;
 mod skill_picks;
 
 pub(crate) use self::opening::RunOpenings;
@@ -149,7 +151,10 @@ pub(crate) struct QueueAdmissionDeps {
     pub(crate) compactions: Arc<dyn QueuedCompactions>,
     /// Cuts a turn too long for the context window the provider still holds before a lead turn.
     pub(crate) refused_turn_cuts: Arc<dyn RefusedTurnCuts>,
-    /// How long a run waits at the gate, and then for its session's process to settle.
+    /// The queues' change signals, which a run whose held compaction waits follows.
+    pub(crate) signals: Arc<QueueChangeSignals>,
+    /// How long a run waits at the gate, unless a held compaction is first among its lead items,
+    /// and then for its session's process to settle.
     pub(crate) delivery_timeout: Duration,
 }
 
@@ -167,19 +172,16 @@ struct AdmissionState {
     process_starting: HashSet<RunId>,
 }
 
-// How a wait at the gate ended.
-enum Placed {
-    Admitted,
-    Released,
-    TimedOut,
-}
-
 /// Starts the runs sends queue and holds each one's place at the memory gate until it ends. A
 /// start's failure is written to the run and its messages, and to the service log.
 pub struct QueueAdmission {
     deps: QueueAdmissionDeps,
     state: Mutex<AdmissionState>,
     tasks: TaskTracker,
+    // Each session's run and process changes, which a held compaction refused for now waits on.
+    run_changes: SessionRunChanges,
+    // Reads `true` once the daemon stops, which ends every wait with no limit of its own.
+    stopping: watch::Sender<bool>,
     /// Holds a start or continue before it takes the session's lock to read its opening.
     #[cfg(test)]
     pub(crate) head_read_pause: sidekicks_std::pause_point::PausePoint,
@@ -192,6 +194,8 @@ impl QueueAdmission {
             deps,
             state: Mutex::new(AdmissionState::default()),
             tasks: TaskTracker::new(),
+            run_changes: SessionRunChanges::default(),
+            stopping: watch::Sender::new(false),
             #[cfg(test)]
             head_read_pause: sidekicks_std::pause_point::PausePoint::default(),
         }
@@ -375,9 +379,21 @@ impl QueueAdmission {
     }
 
     /// Marks the admission stopping, so [`QueueAdmission::wait`] answers once no start or
-    /// continue runs; one started after still counts.
+    /// continue runs; one started after still counts. A start or continue waiting with no limit,
+    /// for a held compaction, gives up its wait and leaves its run as it was.
     pub(crate) fn close(&self) {
+        self.stopping.send_replace(true);
         self.tasks.close();
+    }
+
+    /// Tells what waits on `session_id`'s runs that one of them, or its provider process, changed.
+    pub(crate) fn note_run_change(&self, session_id: SessionId) {
+        self.run_changes.raise(session_id);
+    }
+
+    /// Tells what waits on `session_id`'s runs that the session closed.
+    pub(crate) fn note_session_closed(&self, session_id: SessionId) {
+        self.run_changes.close(session_id);
     }
 
     /// Waits, once closed, for every start and continue under way.
@@ -441,8 +457,16 @@ impl QueueAdmission {
                 if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
                     return self.yield_queued_run(&hold, run_id).await;
                 }
+                // Its held compactions wait on, moved at the run's end as its leftovers.
+                let (_compactions, messages) = self.partition_held_compactions(run_id).await?;
                 return self
-                    .end_undelivered(&hold, run_id, QueueItemNotDeliveredReason::TimedOut {})
+                    .end_waiting_undelivered(
+                        &hold,
+                        run_id,
+                        messages,
+                        QueueItemNotDeliveredReason::TimedOut {},
+                        TIMED_OUT_DETAIL.clone(),
+                    )
                     .await;
             }
         }
@@ -457,7 +481,11 @@ impl QueueAdmission {
             .await?;
         let mut has_ended_compaction = false;
         let (opening, driver_opening) = loop {
-            has_ended_compaction |= self.run_first_compactions(session_id, run_id).await?;
+            match self.run_first_compactions(session_id, run_id).await? {
+                CompactionsRun::Ran { has_ended } => has_ended_compaction |= has_ended,
+                // The run stays queued for the daemon's next start.
+                CompactionsRun::Stopped => return Ok(()),
+            }
             // Taken under the lock, so a removal either lands first or finds the opening taken.
             let hold = self.hold_session_for_opening(session_id).await;
             if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
@@ -478,8 +506,7 @@ impl QueueAdmission {
                     self.deps.openings.remove(run_id);
                     pending = self.pending_reservation(run_id);
                 }
-                // A run whose compactions, run or timed out, took every item ends as one the
-                // person emptied.
+                // A run whose compactions, run, took every item ends as one the person emptied.
                 None if has_ended_compaction && is_placed => {
                     return self
                         .stop_emptied_run(&hold, run_id, Vec::new(), Vec::new())
@@ -531,7 +558,12 @@ impl QueueAdmission {
                     .as_ref()
                     .is_some_and(is_waiting)
             {
-                self.record_failed_opening(&opening, &start_error).await?;
+                self.record_failed_opening(
+                    &opening,
+                    &start_error,
+                    QueueItemDeliveryFailureCause::StartFailed,
+                )
+                .await?;
             }
             return Err(start_error.into());
         }
@@ -570,9 +602,14 @@ impl QueueAdmission {
         self.release(run_id);
         let detail = bound_failure_detail(&describe_error(&error), START_FAILED_FALLBACK.clone());
         let hold = self.deps.session_lock.hold_session(session_id).await;
-        let ended = self
-            .end_waiting_undelivered(&hold, run_id, FAILED_DELIVERY_REASON, detail)
-            .await;
+        let ended = match self.read_waiting(run_id).await {
+            Ok(waiting) => {
+                let reason = failed_delivery_reason(QueueItemDeliveryFailureCause::StartFailed);
+                self.end_waiting_undelivered(&hold, run_id, waiting, reason, detail)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         if let Err(end_error) = ended {
             log_failure(
                 session_id,
@@ -600,53 +637,6 @@ impl QueueAdmission {
         Ok(())
     }
 
-    // Puts `run_id` in the gate's line and waits for its turn within the delivery timeout. The
-    // gate weighs a process start on `provider_account_id`, the account the run is admitted
-    // against.
-    async fn take_place(
-        &self,
-        provider: &ProviderId,
-        provider_account_id: ProviderAccountId,
-        driver: &dyn ProviderDriver,
-        session_id: SessionId,
-        run_id: RunId,
-    ) -> Result<Placed, QueueError> {
-        let starts_process = driver.starts_process(session_id, provider_account_id).await;
-        let work = provider_work(&self.deps.providers, provider, !starts_process)?;
-        let mut admitted = {
-            let mut state = self.lock();
-            if state.released_before_enqueue.contains(&run_id) {
-                return Ok(Placed::Released);
-            }
-            let place = Arc::new(self.deps.memory_gate.enqueue(work));
-            let admitted = place.admitted();
-            state.places.insert(run_id, place);
-            admitted
-        };
-        // A wait past the timeout reads the place as still waiting below.
-        drop(
-            tokio::time::timeout(
-                self.deps.delivery_timeout,
-                admitted.wait_for(Option::is_some),
-            )
-            .await,
-        );
-        let place_state = self.lock().places.get(&run_id).map(|place| place.state());
-        Ok(match place_state {
-            Some(MemoryAdmissionState::Admitted) => {
-                if starts_process {
-                    self.lock().process_starting.insert(run_id);
-                }
-                Placed::Admitted
-            }
-            Some(MemoryAdmissionState::Waiting) => {
-                self.release(run_id);
-                Placed::TimedOut
-            }
-            Some(MemoryAdmissionState::Parked) | None => Placed::Released,
-        })
-    }
-
     // Every lead message waiting for the run reads not delivered, for `reason`. Called under
     // `_hold`.
     async fn mark_waiting_undelivered(
@@ -661,18 +651,6 @@ impl QueueAdmission {
             }
         }
         Ok(())
-    }
-
-    // Ends the queued run with every message waiting for it not delivered, for a wait past the
-    // timeout. Called under `hold`.
-    async fn end_undelivered(
-        &self,
-        hold: &KeyHold<'_, SessionId>,
-        run_id: RunId,
-        reason: QueueItemNotDeliveredReason,
-    ) -> Result<(), QueueError> {
-        self.end_waiting_undelivered(hold, run_id, reason, TIMED_OUT_DETAIL.clone())
-            .await
     }
 
     async fn record_admitted(
@@ -800,19 +778,6 @@ impl QueueAdmission {
     fn lock(&self) -> MutexGuard<'_, AdmissionState> {
         lock(&self.state)
     }
-}
-
-// The gate's work of one start of `provider`: a conversation joining its running process where
-// `joins_running_process`, else a new process.
-fn provider_work(
-    providers: &ProviderRegistry,
-    provider: &ProviderId,
-    joins_running_process: bool,
-) -> Result<AdmissionWork, DomainError> {
-    Ok(AdmissionWork::Provider {
-        start: ProviderStartEstimate::new(providers.descriptor(provider)?, joins_running_process),
-        workflow_node_key: None,
-    })
 }
 
 // The words an opening carries, which stand in for a first message the session has not recorded:

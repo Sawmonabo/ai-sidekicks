@@ -259,10 +259,13 @@ impl ClaudeRunRoutes {
     /// How many times the session's turn has changed hands or seen a run's end written, the mark
     /// [`Self::when_turn_changed_after`] waits past; 0 for a session whose turn is not kept.
     pub(crate) fn turn_mark(&self, session_id: SessionId) -> u64 {
-        self.lock()
-            .turns
-            .get(&session_id)
-            .map_or(0, |turn| turn.borrow().changes)
+        self.kept_turn_mark(session_id).unwrap_or(0)
+    }
+
+    /// The session's turn mark while its turn is kept, which only a change of it starts.
+    pub(crate) fn kept_turn_mark(&self, session_id: SessionId) -> Option<u64> {
+        let turns = &self.lock().turns;
+        turns.get(&session_id).map(|turn| turn.borrow().changes)
     }
 
     /// Answers `true` once the session's turn has changed hands or seen a run's end written since
@@ -299,9 +302,9 @@ impl ClaudeRunRoutes {
         }
     }
 
-    /// Counts a run's end written on the session, which frees its turn for the run engine though
-    /// the routes' holder does not change; a session whose turn is not kept has no waiter to wake.
-    pub(crate) fn note_run_end_written(&self, session_id: SessionId) {
+    /// Counts a turn freed though its holder does not change: a run's end written, or the end of the
+    /// session's own `/compact` at its turn's settlement. An unkept turn has no waiter to wake.
+    pub(crate) fn note_turn_freed(&self, session_id: SessionId) {
         if let Some(turn) = self.lock().turns.get(&session_id) {
             turn.send_modify(|state| state.changes += 1);
         }

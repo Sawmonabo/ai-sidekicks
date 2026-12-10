@@ -16,6 +16,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
@@ -43,9 +44,10 @@ pub(crate) fn names_compaction_command(named: &str, command_uuid: Uuid) -> bool 
 
 /// Sends `/compact` on a live session whose handshake lists it and answers `applied` only on the
 /// typed compaction frame of the command's own turn, recording every other end as a diagnostic.
-/// Fails, nothing sent, `NoLiveSession` while the session has no stream of its process (that
-/// process starting or ending), and `DriverError::SessionTurnInFlight` while a turn of the session
-/// is held or the session's own last `/compact` is still outstanding. A write that never left
+/// Fails, nothing sent, with the provider-neutral process-unavailable refusal while the session has
+/// no stream of its process (that process starting or ending), and
+/// `DriverError::SessionTurnInFlight` while a turn of the session is held or the session's own last
+/// `/compact` is still outstanding. A write that never left
 /// answers `failed` at once and lets the command's hold go, `restarts` starting a move parked for
 /// the turn as a settled turn does; a write that may have left waits for Claude Code's own end of
 /// the command, as a sent one does.
@@ -65,12 +67,14 @@ pub(crate) async fn compact_claude_context(
     // Only the stream reads the command's turn and its boundary, so a session without one is
     // refused.
     let Some(stream) = start.streams.get(session_id) else {
-        return Err(claude_session_unavailable(
+        let unavailable = claude_session_unavailable(
             ClaudeSessionUnavailableReason::NoLiveSession,
             session_id,
             None,
-        )
-        .into());
+        );
+        return Err(session_process_unavailable(session_id)
+            .with_source(unavailable)
+            .into());
     };
     // Claude Code names the command's turn by the uuid it was written under, so the hold and the
     // stream know it before Claude Code can start that turn.

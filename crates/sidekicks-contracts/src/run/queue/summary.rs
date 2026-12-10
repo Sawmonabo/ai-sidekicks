@@ -112,9 +112,13 @@ queue_item_summary_by_state! {
 
 queue_item_summary_by_state! {
     /// The person's compaction waiting on the lead's queue for the turn before it to end, as a
-    /// pending row draws it: its place in the queue's order and, once it was refused or failed,
-    /// the daemon's reason.
-    QueueCompactionSummary {}
+    /// pending row draws it: its place in the queue's order, whether the daemon is asking the
+    /// provider for it now, and, once it was refused or failed, the daemon's reason.
+    QueueCompactionSummary {
+        /// Whether the daemon is asking the provider for it now, which no removal, reorder or edit
+        /// takes; `false` on every state but `queued`.
+        is_compacting: bool,
+    }
 }
 
 queue_item_summary_by_state! {

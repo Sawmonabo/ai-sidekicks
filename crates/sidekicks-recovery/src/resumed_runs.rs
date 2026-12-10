@@ -301,7 +301,9 @@ mod tests {
     use sidekicks_contracts::approval::ApprovalRequestId;
     use sidekicks_contracts::event::session::SessionEvent;
     use sidekicks_contracts::run::id::RunId;
-    use sidekicks_contracts::run::queue::{QueueItemId, QueueItemNotDeliveredReason};
+    use sidekicks_contracts::run::queue::{
+        QueueItemDeliveryFailureCause, QueueItemId, QueueItemNotDeliveredReason,
+    };
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_provider::driver::contract::MockProviderDriver;
     use sidekicks_provider::driver::contract::error::DriverError;
@@ -555,7 +557,9 @@ mod tests {
         ProviderTurnAnswer::StillRunning,
         Record::Unreadable,
         RecordedQueueItemState::NotDelivered {
-            reason: QueueItemNotDeliveredReason::Failed {},
+            reason: QueueItemNotDeliveredReason::Failed {
+                cause: QueueItemDeliveryFailureCause::ProviderRecordUnreadable,
+            },
         },
         "interrupted",
         false
@@ -701,7 +705,9 @@ mod tests {
         assert_eq!(
             fixture.item_state(item_id),
             RecordedQueueItemState::NotDelivered {
-                reason: QueueItemNotDeliveredReason::Failed {},
+                reason: QueueItemNotDeliveredReason::Failed {
+                    cause: QueueItemDeliveryFailureCause::ProviderRecordUnreadable,
+                },
             }
         );
         let not_delivered_ends: i64 = fixture

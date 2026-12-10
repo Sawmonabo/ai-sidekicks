@@ -75,8 +75,8 @@ export function blockedByHookLine(hookWords: string): string {
 /**
  * The reason line under a waiting row whose delivery failed, the same for every kind of item: the
  * hook's own words for one the person's prompt hook blocked, the cause for a compaction that did
- * not compact where one is known, `Timed out` past the delivery timeout, and no line for an
- * outright failure, whose wire carries no cause.
+ * not compact where one is known, `Timed out` for a message past the delivery timeout, and no line
+ * for a failed delivery.
  */
 export function notDeliveredReasonLine(reason: QueueItemNotDeliveredReason): string | undefined {
   switch (reason.kind) {

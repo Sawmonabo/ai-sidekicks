@@ -33,6 +33,10 @@ pub const PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE: &str =
 // call from being sent.
 const SESSION_TURN_IN_FLIGHT_REASON: &str = "sessionTurnInFlight";
 
+/// The `reason` a `provider.unavailable` refusal names when the session's provider process is
+/// down, starting or ending.
+pub(crate) const SESSION_PROCESS_UNAVAILABLE_REASON: &str = "sessionProcessUnavailable";
+
 /// The `provider.unavailable` refusal of a call a running turn of `session_id` kept from being
 /// sent, in `message`'s words, naming the session and the reason `sessionTurnInFlight`.
 pub fn session_turn_in_flight_refusal(
@@ -64,15 +68,36 @@ pub fn is_session_turn_in_flight(error: &(dyn Error + 'static)) -> bool {
     })
 }
 
+/// Whether `error`, or a failure underneath it, is the refusal
+/// [`crate::driver::error_causes::session_process_unavailable`] makes, bare or as
+/// [`DriverError::Refused`]: the session's provider process down, starting or ending.
+pub fn is_session_process_unavailable(error: &(dyn Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |&cause| cause.source()).any(|cause| {
+        let refusal = match cause.downcast_ref::<DriverError>() {
+            Some(DriverError::Refused(refusal)) => Some(&**refusal),
+            Some(_) => None,
+            None => cause.downcast_ref::<DomainError>(),
+        };
+        refusal.is_some_and(|refusal| {
+            names_unavailable_reason(refusal, SESSION_PROCESS_UNAVAILABLE_REASON)
+        })
+    })
+}
+
 // Whether `refusal` is the one `session_turn_in_flight_refusal` makes.
 fn is_turn_in_flight_refusal(refusal: &DomainError) -> bool {
+    names_unavailable_reason(refusal, SESSION_TURN_IN_FLIGHT_REASON)
+}
+
+// Whether `refusal` is `provider.unavailable` naming `reason`.
+fn names_unavailable_reason(refusal: &DomainError, reason: &str) -> bool {
     refusal.code == RefusalCode::ProviderUnavailable
         && refusal
             .detail
             .as_ref()
             .and_then(|detail| detail.get("reason"))
             .and_then(Value::as_str)
-            == Some(SESSION_TURN_IN_FLIGHT_REASON)
+            == Some(reason)
 }
 
 /// Why a driver operation did not answer: a refusal a client reads by its code, a request the

@@ -62,6 +62,17 @@ export type QueueItemState =
   | "notDelivered"
   | "handedBack";
 /**
+ * Why a waiting item's delivery failed, as a closed cause its row words for itself.
+ */
+export type QueueItemDeliveryFailureCause =
+  | "startFailed"
+  | "continueFailed"
+  | "handFailed"
+  | "notReturned"
+  | "runStopped"
+  | "compactionCallFailed"
+  | "providerRecordUnreadable";
+/**
  * Why a taken message was never delivered, tagged on `kind`: it waited past the daemon's own
  * delivery timeout, its delivery failed outright, the person's own `UserPromptSubmit` hook
  * refused it after the provider was handed it, with the hook's words, or a held compaction was
@@ -73,6 +84,10 @@ export type QueueItemNotDeliveredReason =
     }
   | {
       kind: "failed";
+      /**
+       * Why it failed.
+       */
+      cause: QueueItemDeliveryFailureCause;
     }
   | {
       kind: "refusedByHook";
@@ -733,6 +748,11 @@ export type QueueItemSummary =
            */
           position: number;
           /**
+           * Whether the daemon is asking the provider for it now, which no removal, reorder or edit
+           * takes; `false` on every state but `queued`.
+           */
+          isCompacting: boolean;
+          /**
            * Whether `Send now` marked it and no later order moved it off first place.
            */
           isSentNow: boolean;
@@ -763,6 +783,11 @@ export type QueueItemSummary =
            * Its place in its queue's order, lowest first.
            */
           position: number;
+          /**
+           * Whether the daemon is asking the provider for it now, which no removal, reorder or edit
+           * takes; `false` on every state but `queued`.
+           */
+          isCompacting: boolean;
           /**
            * Whether `Send now` marked it and no later order moved it off first place.
            */
@@ -795,6 +820,11 @@ export type QueueItemSummary =
            */
           position: number;
           /**
+           * Whether the daemon is asking the provider for it now, which no removal, reorder or edit
+           * takes; `false` on every state but `queued`.
+           */
+          isCompacting: boolean;
+          /**
            * Whether `Send now` marked it and no later order moved it off first place.
            */
           isSentNow: boolean;
@@ -825,6 +855,11 @@ export type QueueItemSummary =
            * Its place in its queue's order, lowest first.
            */
           position: number;
+          /**
+           * Whether the daemon is asking the provider for it now, which no removal, reorder or edit
+           * takes; `false` on every state but `queued`.
+           */
+          isCompacting: boolean;
           /**
            * Whether `Send now` marked it and no later order moved it off first place.
            */
@@ -857,6 +892,11 @@ export type QueueItemSummary =
            */
           position: number;
           /**
+           * Whether the daemon is asking the provider for it now, which no removal, reorder or edit
+           * takes; `false` on every state but `queued`.
+           */
+          isCompacting: boolean;
+          /**
            * Whether `Send now` marked it and no later order moved it off first place.
            */
           isSentNow: boolean;
@@ -887,6 +927,11 @@ export type QueueItemSummary =
            * Its place in its queue's order, lowest first.
            */
           position: number;
+          /**
+           * Whether the daemon is asking the provider for it now, which no removal, reorder or edit
+           * takes; `false` on every state but `queued`.
+           */
+          isCompacting: boolean;
           /**
            * Whether `Send now` marked it and no later order moved it off first place.
            */
@@ -1576,6 +1621,7 @@ export {
   validateAgentQueueItemSupersededPayload,
   validatePlanMessage,
   validatePlanMessageKind,
+  validateQueueItemDeliveryFailureCause,
   validateQueueItemHandBackReason,
   validateQueueItemId,
   validateQueueItemNotDeliveredReason,

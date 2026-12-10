@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -18,7 +19,8 @@ use sidekicks_contracts::plan::PlanId;
 use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
 use sidekicks_contracts::run::queue::{
     AgentQueueItemCancelRequest, AgentQueueItemCreateRequest, AgentQueueItemCreateResponse,
-    MessageText, PlanMessage, PlanMessageKind, QueueItemId, QueueItemNotDeliveredReason,
+    MessageText, PlanMessage, PlanMessageKind, QueueItemDeliveryFailureCause, QueueItemId,
+    QueueItemNotDeliveredReason,
 };
 use sidekicks_contracts::session::controls::methods::{
     SessionCodeReviewStartRequest, SessionContextCompactRequest, SessionReviewTarget,
@@ -145,7 +147,9 @@ async fn a_review_not_delivered_is_sent_again_as_the_same_review() {
     assert_eq!(
         fixture.stored_state(failed_id),
         RecordedQueueItemState::NotDelivered {
-            reason: QueueItemNotDeliveredReason::Failed {}
+            reason: QueueItemNotDeliveredReason::Failed {
+                cause: QueueItemDeliveryFailureCause::StartFailed,
+            }
         }
     );
 
@@ -358,8 +362,10 @@ async fn a_person_removes_a_build_message_but_never_a_hand_off_s_seed() {
 // starts its run only once the compaction answers. A compaction the driver refuses while the
 // lead's turn runs is answered held on the lead's queue, waiting for that run, and at the run's
 // end it is compacted through the driver ahead of the next run's opening, with no run started for
-// it. Killed by a compaction at rest that holds no lead, whose message's run starts while it
-// compacts, and by a start that does not run the compaction first, which never reaches the driver.
+// it; the run's end asks it once while the turn still runs, and it is asked again only once the
+// driver's turn changes. Killed by a compaction at rest that holds no lead, whose message's run
+// starts while it compacts, by a start that does not run the compaction first, which never reaches
+// the driver, and by a held compaction asked again with no change, on a timer or by its own ask.
 #[tokio::test]
 async fn a_compaction_held_during_a_turn_runs_at_its_end_ahead_of_the_next_start() {
     let rest_calls = Arc::new(DriverCalls::default());
@@ -423,19 +429,31 @@ async fn a_compaction_held_during_a_turn_runs_at_its_end_ahead_of_the_next_start
     .await
     .expect("the compaction answers")
     .expect("the compaction is held");
-    calls.is_turn_in_flight.store(false, Ordering::SeqCst);
     let SessionContextCompactResponse::Held { queue_item_id } = held else {
         panic!("a compaction behind a running turn is held, not {held:?}");
     };
     let held_item = fixture.stored_item(queue_item_id);
 
-    let compaction = calls.compaction_pause.arm();
-    let start = calls.start_pause.arm();
     fixture.set_run_state(run_id, "completed");
     fixture
         .queue
         .lifecycle
         .settle_ended_run(fixture.session_id, run_id);
+    timeout(WAIT, async {
+        while calls.compactions.load(Ordering::SeqCst) < 2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the run's end asks the held compaction");
+    sleep(HELD_WATCH).await;
+    let settled_asks = calls.compactions.load(Ordering::SeqCst);
+    sleep(HELD_WATCH).await;
+    let asks_while_the_turn_runs = calls.compactions.load(Ordering::SeqCst);
+    let compaction = calls.compaction_pause.arm();
+    let start = calls.start_pause.arm();
+    calls.is_turn_in_flight.store(false, Ordering::SeqCst);
+    calls.turn_changes.notify_one();
     timeout(WAIT, compaction.reached)
         .await
         .expect("the run's end compacts")
@@ -463,7 +481,11 @@ async fn a_compaction_held_during_a_turn_runs_at_its_end_ahead_of_the_next_start
         .expect("the message waits for a run");
     assert_ne!(next_run_id, run_id);
     assert_eq!(calls.starts(), [(next_run_id, message_id)]);
-    assert_eq!(calls.compactions.load(Ordering::SeqCst), 2);
+    assert_eq!(asks_while_the_turn_runs, settled_asks);
+    assert_eq!(
+        calls.compactions.load(Ordering::SeqCst),
+        asks_while_the_turn_runs + 1
+    );
     assert_eq!(
         fixture.stored_state(queue_item_id),
         RecordedQueueItemState::Admitted

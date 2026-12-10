@@ -10,7 +10,7 @@ use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAI
 use sidekicks_contracts::run::control::{RunFailureCategory, StopTrigger};
 use sidekicks_contracts::run::failure_cause::{DaemonFailureOrigin, RunFailureCause};
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemNotDeliveredReason;
+use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -72,19 +72,18 @@ impl QueueAdmission {
         ended
     }
 
-    /// Ends the queued run `run_id` failed in setup, `detail` saying why, with every message
-    /// waiting for it not delivered for `reason` in the same write. Called under `hold`; fails as
-    /// the read or the write fails.
+    /// Ends the queued run `run_id` failed in setup, `detail` saying why, with each of `waiting`,
+    /// items waiting for it, not delivered for `reason` in the same write. Called under `hold`;
+    /// fails as the write fails.
     pub(super) async fn end_waiting_undelivered(
         &self,
         hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
+        waiting: Vec<QueueItemRecord>,
         reason: QueueItemNotDeliveredReason,
         detail: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
     ) -> Result<(), QueueError> {
-        let outcomes = self
-            .read_waiting(run_id)
-            .await?
+        let outcomes = waiting
             .into_iter()
             .map(|item| {
                 let outcome = QueueItemOutcome::NotDelivered {
@@ -130,17 +129,18 @@ impl QueueAdmission {
 
     /// Moves `opening`, whose turn's start or continue failed with `error`, out of the queue in a
     /// write of its own: a person's message the provider refused as longer than it takes in one
-    /// message is handed back, anything else not delivered. Fails as the write fails.
+    /// message is handed back, anything else not delivered for `cause`. Fails as the write fails.
     pub(super) async fn record_failed_opening(
         &self,
         opening: &QueueItemRecord,
         error: &(dyn Error + Send + Sync + 'static),
+        cause: QueueItemDeliveryFailureCause,
     ) -> Result<(), QueueError> {
         self.deps
             .recorder
             .record_outcome(
                 opening,
-                failed_delivery_outcome(opening, error),
+                failed_delivery_outcome(opening, error, cause),
                 &WireInstant::now(),
             )
             .await?;

@@ -24,7 +24,7 @@ use sidekicks_std::error_description::describe_error;
 
 #[cfg(any(test, feature = "test-support"))]
 use crate::driver::contract::error::DriverError;
-use crate::driver::contract::error::bound_failure_detail;
+use crate::driver::contract::error::{SESSION_PROCESS_UNAVAILABLE_REASON, bound_failure_detail};
 
 /// Stands in for a provider failure whose words are blank once bounded.
 pub static UNSPECIFIED_PROVIDER_FAILURE_DETAIL: LazyLock<
@@ -132,14 +132,18 @@ pub fn provider_failure_refusal(
         .with_source(error)
 }
 
-/// The refusal of a run on a session whose provider process is down, or did not come back within
-/// the bound its caller set: `provider.unavailable`, which a later send may clear.
+/// The refusal of a call on a session whose provider process is down, starting or ending, or did
+/// not come back within the bound its caller set: `provider.unavailable` with the reason
+/// `sessionProcessUnavailable`, which a later send may clear.
 pub fn session_process_unavailable(session_id: SessionId) -> DomainError {
     DomainError::new(
         "The session's provider process is not running",
         RefusalCode::ProviderUnavailable,
     )
-    .with_detail(json!({ "sessionId": session_id }))
+    .with_detail(json!({
+        "sessionId": session_id,
+        "reason": SESSION_PROCESS_UNAVAILABLE_REASON,
+    }))
 }
 
 /// The refusal of a side question the model refused: `session.sideQuestion.refused`, naming the

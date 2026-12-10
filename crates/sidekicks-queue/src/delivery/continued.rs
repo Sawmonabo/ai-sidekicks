@@ -19,7 +19,7 @@ use std::error::Error;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::attachments::{compose_message_text, resolve_message_attachments};
@@ -32,7 +32,7 @@ use sidekicks_session::queue_store::{QueueItemRecord, RecordedQueueItemState};
 use sidekicks_session::run::state_change::RunWriteCompanions;
 use sidekicks_std::keyed_lock::KeyHold;
 
-use crate::delivery::run_end::{FAILED_DELIVERY, not_delivered_ends};
+use crate::delivery::run_end::{failed_delivery, not_delivered_ends};
 use crate::delivery::state::{HandRoute, HandedMessage, is_kept_by_process};
 use crate::delivery::{DeliveryError, QueueDelivery, reordered_of};
 use crate::provider_session::held_run_continue::{KeptMessages, KeptWords};
@@ -79,17 +79,14 @@ impl QueueDelivery {
         Ok(ContinuedRead::Messages(
             items
                 .iter()
-                .map(|item| {
-                    let message = item
-                        .body
-                        .as_message()
-                        .expect("a continue gathers only messages, never another kind of item");
-                    WaitingMessage {
+                .filter_map(|item| {
+                    let message = item.body.as_message()?;
+                    Some(WaitingMessage {
                         id: item.id,
                         attachments: message.attachment_ids(),
                         skills: message.skills.clone().unwrap_or_default(),
                         content: message.content.clone(),
-                    }
+                    })
                 })
                 .collect(),
         ))
@@ -296,7 +293,9 @@ impl QueueDelivery {
     async fn fail_waiting(&self, item_id: QueueItemId) -> Result<(), DeliveryError> {
         match self.read_item(item_id).await? {
             Some(item) if item.state == RecordedQueueItemState::Queued => {
-                let failed = self.record_failed(&item, FAILED_DELIVERY).await;
+                let unread =
+                    failed_delivery(QueueItemDeliveryFailureCause::ProviderRecordUnreadable);
+                let failed = self.record_failed(&item, unread).await;
                 self.forget_hand(item_id);
                 failed
             }

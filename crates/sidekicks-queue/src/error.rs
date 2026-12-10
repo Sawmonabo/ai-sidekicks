@@ -16,6 +16,7 @@ use sidekicks_session::queue_store::summary::QueueItemSummaryReadError;
 use sidekicks_session::run::agent::RunAgentReadError;
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::refusals::RunRefusal;
+use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::port_registration::PortRegistrationError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::database::writer::WriteError;
@@ -92,6 +93,9 @@ pub enum QueueError {
     /// The person's messages of a turn too long for the context window could not be read.
     #[error("the messages of a turn too long for the context window could not be read")]
     RefusedTurn(#[source] Box<ConversationCutError>),
+    /// A change failed, and putting back what it had taken failed too; each failure is kept.
+    #[error(transparent)]
+    Unsettled(Box<CleanupFailures<QueueError>>),
 }
 
 impl From<RunRefusal> for QueueError {
@@ -112,6 +116,16 @@ impl From<QueueError> for HandlerError {
             QueueError::ProviderSession(provider_session) => provider_session.into(),
             QueueError::NotAwake(failure) => not_awake_answer(&failure),
             QueueError::LostFolder(lost_folder) => lost_folder.into(),
+            QueueError::Unsettled(failures) => {
+                let (failure, put_backs, operation) = failures.into_parts();
+                for put_back in &put_backs {
+                    tracing::error!(
+                        error = put_back as &(dyn Error + 'static),
+                        "putting back what {operation} had taken failed"
+                    );
+                }
+                failure.into()
+            }
             fault @ (QueueError::Read(_)
             | QueueError::Pool(_)
             | QueueError::EventRead(_)

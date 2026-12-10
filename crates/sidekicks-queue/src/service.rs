@@ -14,15 +14,15 @@
 use std::sync::{Arc, Weak};
 
 use sidekicks_contracts::agent::tree::ChildHandle;
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::control::AgentRunResumeRequest;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::refusals::AgentQueueItemChangeRefusedReason;
 use sidekicks_contracts::run::queue::summary::{
     AgentQueueItemListRequest, AgentQueueItemListResponse,
 };
 use sidekicks_contracts::run::queue::{
-    AgentQueueItemCreateRequest, AgentQueueItemCreateResponse, AgentQueueItemReorderRequest,
-    MessageContent, PlanMessage, QueueItemId, QueueItemState,
+    AgentQueueItemCreateRequest, AgentQueueItemCreateResponse, MessageContent, PlanMessage,
+    QueueItemId, QueueItemState,
 };
 use sidekicks_contracts::session::controls::methods::SessionCodeReviewStartRequest;
 use sidekicks_contracts::session::id::SessionId;
@@ -48,7 +48,6 @@ use sidekicks_session::queue_store::{
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::pause::RunPauseControl;
 use sidekicks_session::run::read::safe_run_version;
-use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
@@ -67,14 +66,13 @@ use crate::admission::{QUEUE_DELIVERY_TIMEOUT, QueueAdmission, QueueAdmissionDep
 use crate::changes::QueueChangeSignals;
 use crate::delivery::{
     HeldLeadContinuation, InterruptedRunContinuation, OpeningMessages, QueueDelivery,
-    QueueDeliveryDeps, QueueWithdrawal,
+    QueueDeliveryDeps,
 };
 use crate::error::QueueError;
 use crate::memory_gate::MemoryGate;
 use crate::provider_session::ProviderSessions;
 use crate::provider_session::held_run_continue::ContinueGivenBack;
 use crate::recorder::{QueueRecorder, QueueRecorderDeps};
-use crate::refusals::change_refused;
 use crate::run_lifecycle::hand_back::refused_runs::{read_refused_runs, read_refused_session_ids};
 use crate::run_lifecycle::{QueueRunLifecycle, QueueRunLifecycleDeps, RunLifecycleListener};
 use crate::run_token_limit::RunTokenLimitReader;
@@ -86,6 +84,7 @@ mod cancel;
 pub mod compaction;
 mod interrupt;
 mod lead_hold;
+mod reorder;
 pub mod undo;
 pub mod withdrawal;
 
@@ -219,7 +218,7 @@ impl RunQueue {
                 event_log,
                 writer: Arc::clone(&writer),
                 pool: Arc::clone(&pool),
-                signals,
+                signals: Arc::clone(&signals),
             }));
             let session_lock = Arc::new(QueueSessionLock::new());
             let openings = Arc::new(RunOpenings::default());
@@ -261,6 +260,7 @@ impl RunQueue {
                     delivery: delivery.clone(),
                     compactions: Arc::new(this.clone()) as Arc<dyn QueuedCompactions>,
                     refused_turn_cuts: Arc::new(this.clone()) as Arc<dyn RefusedTurnCuts>,
+                    signals,
                     delivery_timeout: QUEUE_DELIVERY_TIMEOUT,
                 }));
                 parts = Some((delivery.clone(), Arc::clone(&admission)));
@@ -289,7 +289,16 @@ impl RunQueue {
             });
             let following = {
                 let lifecycle = Arc::clone(&lifecycle);
-                followers.follow_all(move |event| lifecycle.observe(event))
+                let queue = this.clone();
+                followers.follow_all(move |event| {
+                    let envelope = &event.envelope;
+                    if envelope.event_type() == SessionEventType::SessionClosed
+                        && let Some(queue) = queue.upgrade()
+                    {
+                        queue.compactions_at_rest.forget(envelope.session_id());
+                    }
+                    lifecycle.observe(event)
+                })
             };
             let (providers, provider_sessions, read_damaged_from_sequence) = undo_reads;
             let unreleased: Weak<dyn UnreleasedInterrupts> = this.clone();
@@ -545,69 +554,13 @@ impl RunQueue {
         }
         let items = self.read_queue(session_id, child_handle, state).await?;
         Ok(AgentQueueItemListResponse {
-            items: read_queue_item_summaries(self.attachments.as_ref(), &session_id, items).await?,
-        })
-    }
-
-    /// Puts a queue's waiting messages in the order `queue_item_ids` names and answers them in it;
-    /// a message a `Send now` marked that the order puts after another loses the mark and goes in
-    /// its place. Refuses a list that is not exactly the waiting items; a message the agent takes
-    /// meanwhile keeps its place.
-    pub async fn reorder(
-        &self,
-        request: AgentQueueItemReorderRequest,
-    ) -> Result<AgentQueueItemListResponse, QueueError> {
-        let AgentQueueItemReorderRequest {
-            session_id,
-            child_handle,
-            queue_item_ids,
-        } = request;
-        let hold = self.session_lock.hold_session(session_id).await;
-        let waiting = self
-            .read_queue(
-                session_id,
-                child_handle.clone(),
-                Some(QueueItemState::Queued),
+            items: read_queue_item_summaries(
+                self.attachments.as_ref(),
+                &session_id,
+                items,
+                &self.admission.compacting_items(),
             )
-            .await?;
-        let requested = queue_item_ids.as_slice();
-        let is_waiting_set = requested.len() == waiting.len()
-            && requested
-                .iter()
-                .all(|id| waiting.iter().any(|item| item.id == *id));
-        if !is_waiting_set {
-            return Err(change_refused(
-                AgentQueueItemChangeRefusedReason::OrderMismatch,
-                "The new order does not name exactly the waiting messages",
-            )
-            .into());
-        }
-        let withdrawals = self.delivery.take_back(&hold, &waiting).await?;
-        let movable: Vec<QueueItemRecord> = waiting
-            .into_iter()
-            .filter(|item| withdrawals.get(&item.id) == Some(&QueueWithdrawal::Returned))
-            .collect();
-        let ordered: Vec<QueueItemRecord> = requested
-            .iter()
-            .filter_map(|id| movable.iter().find(|item| item.id == *id).cloned())
-            .collect();
-        let recorded = if ordered.is_empty() {
-            Ok(())
-        } else {
-            self.recorder
-                .record_order(&ordered, &WireInstant::now())
-                .await
-        };
-        // What was taken back goes again, in the new order or the old.
-        self.hand_lead_runs(&hold, &movable).await?;
-        recorded?;
-        let items = self
-            .read_queue(session_id, child_handle, Some(QueueItemState::Queued))
-            .await?;
-        // The new order is read; its files need no hold on the session.
-        drop(hold);
-        Ok(AgentQueueItemListResponse {
-            items: read_queue_item_summaries(self.attachments.as_ref(), &session_id, items).await?,
+            .await?,
         })
     }
 
@@ -733,28 +686,6 @@ impl RunQueue {
                 false
             }
         }
-    }
-
-    // Hands each lead run among `items` what waits for it, after a change took messages back.
-    async fn hand_lead_runs(
-        &self,
-        hold: &KeyHold<'_, SessionId>,
-        items: &[QueueItemRecord],
-    ) -> Result<(), QueueError> {
-        let mut run_ids: Vec<RunId> = Vec::new();
-        for run_id in items
-            .iter()
-            .filter(|item| item.child_handle.is_none())
-            .filter_map(|item| item.target_run_id)
-        {
-            if !run_ids.contains(&run_id) {
-                run_ids.push(run_id);
-            }
-        }
-        for run_id in run_ids {
-            self.lifecycle.hand_or_continue(hold, run_id).await?;
-        }
-        Ok(())
     }
 
     async fn read_saved(

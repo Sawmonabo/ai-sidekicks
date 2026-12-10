@@ -548,6 +548,10 @@ impl ProviderDriver for CodexDriver {
         self.compact_context(params).boxed()
     }
 
+    fn when_turn_changes(&self, session_id: SessionId) -> BoxFuture<'static, ()> {
+        self.when_turn_changes(session_id)
+    }
+
     fn list_provider_commands(
         &self,
         params: ListProviderCommandsParams,

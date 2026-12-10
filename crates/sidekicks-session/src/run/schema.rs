@@ -5,7 +5,9 @@
 
 use sidekicks_contracts::run::intervention::{InterventionState, InterventionType};
 use sidekicks_contracts::run::queue::hand_back::QueueItemHandBackKind;
-use sidekicks_contracts::run::queue::{QueueItemNotDeliveredKind, QueueItemState};
+use sidekicks_contracts::run::queue::{
+    QueueItemDeliveryFailureCause, QueueItemNotDeliveredKind, QueueItemState,
+};
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_provider::driver::run_control::InterruptPendingChoice;
@@ -28,6 +30,8 @@ fn runs_schema_sql() -> String {
     let not_delivered_reasons = sql_list_of_every::<QueueItemNotDeliveredKind>();
     let refused_by_hook = <&'static str>::from(QueueItemNotDeliveredKind::RefusedByHook);
     let not_compacted = <&'static str>::from(QueueItemNotDeliveredKind::NotCompacted);
+    let failed = <&'static str>::from(QueueItemNotDeliveredKind::Failed);
+    let failure_causes = sql_list_of_every::<QueueItemDeliveryFailureCause>();
     let handed_back = <&'static str>::from(QueueItemState::HandedBack);
     let hand_back_reasons = sql_list_of_every::<QueueItemHandBackKind>();
     let message_too_large = <&'static str>::from(QueueItemHandBackKind::MessageTooLarge);
@@ -52,10 +56,12 @@ CREATE TABLE queue_items (
   id                     TEXT PRIMARY KEY,
   session_id             TEXT NOT NULL,
   state                  TEXT NOT NULL DEFAULT '{queued}' CHECK(state IN ({queue_states})),
-  -- Why a not-delivered item was not delivered: it waited past the daemon's delivery timeout, its
-  -- delivery failed outright, the person's own prompt hook refused it once handed, or a held
-  -- compaction was refused or failed.
+  -- Why a not-delivered item was not delivered: a message waited past the daemon's delivery
+  -- timeout, its delivery failed outright, the person's own prompt hook refused it once handed, or
+  -- a held compaction was refused or failed.
   not_delivered_reason   TEXT CHECK(not_delivered_reason IN ({not_delivered_reasons})),
+  -- Why its delivery failed, present exactly on an item whose delivery failed.
+  not_delivered_cause    TEXT CHECK(not_delivered_cause IN ({failure_causes})),
   -- The hook's own words, present exactly on an item the person's prompt hook refused.
   not_delivered_words    TEXT,
   -- The held compaction's own refusal or failure, as JSON, present exactly on a compaction that
@@ -87,6 +93,7 @@ CREATE TABLE queue_items (
   created_at             TEXT NOT NULL,
   updated_at             TEXT NOT NULL,
   CHECK((state = '{not_delivered}') = (not_delivered_reason IS NOT NULL)),
+  CHECK((not_delivered_reason IS '{failed}') = (not_delivered_cause IS NOT NULL)),
   CHECK((not_delivered_reason IS '{refused_by_hook}') = (not_delivered_words IS NOT NULL)),
   CHECK((not_delivered_reason IS '{not_compacted}') = (not_compacted IS NOT NULL)),
   CHECK((state = '{handed_back}') = (handed_back_reason IS NOT NULL)),

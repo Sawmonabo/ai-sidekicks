@@ -12,6 +12,9 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::artifacts::attachment_reference::{
+    UnresolvedAttachmentCause, UnresolvedAttachmentMarker,
+};
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -23,7 +26,9 @@ use sidekicks_contracts::wire::record::Record;
 use sidekicks_provider::background_work::BackgroundWorkForms;
 use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
 use sidekicks_provider::driver::DriverServices;
-use sidekicks_provider::driver::attachments::{AttachmentResolver, ProviderAttachment};
+use sidekicks_provider::driver::attachments::{
+    AttachmentReadError, AttachmentResolver, ProviderAttachment,
+};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::{
     DriverPorts, ProcessGoneListener, SessionRelaunchListener,
@@ -178,7 +183,7 @@ pub(crate) struct TestCodexTask {
 /// A disposal the tests read none of.
 struct NoDisposal;
 
-/// Binds no file: the tests' messages carry none.
+/// Holds no stored copy, so each file a message names reads deleted, one marker per id in order.
 struct NoAttachments;
 
 /// Hands each item of the session's queue to the test.
@@ -780,10 +785,21 @@ impl AttachmentResolver for NoAttachments {
     fn resolve_attachments(
         &self,
         _session_id: SessionId,
-        _artifact_ids: Vec<ArtifactId>,
-    ) -> BoxFuture<'_, Result<Vec<ProviderAttachment>, Box<dyn std::error::Error + Send + Sync>>>
-    {
-        async { Ok(Vec::new()) }.boxed()
+        artifact_ids: Vec<ArtifactId>,
+    ) -> BoxFuture<'_, Result<Vec<ProviderAttachment>, AttachmentReadError>> {
+        let deleted = artifact_ids
+            .into_iter()
+            .map(|artifact_id| {
+                ProviderAttachment::Unresolved(UnresolvedAttachmentMarker {
+                    artifact_id,
+                    cause: UnresolvedAttachmentCause::Deleted,
+                    file_name: None,
+                    mime_type: None,
+                    size_bytes: None,
+                })
+            })
+            .collect();
+        async move { Ok(deleted) }.boxed()
     }
 }
 

@@ -5,14 +5,16 @@
 use rstest::rstest;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::run::queue::{AgentQueueItemCancelRequest, QueueItemId};
+use sidekicks_contracts::run::queue::{
+    AgentQueueItemCancelRequest, QueueItemDeliveryFailureCause, QueueItemId,
+};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_session::queue_store::RecordedQueueItemState;
 
 use super::{Fixture, fixture};
-use crate::delivery::run_end::{FAILED_DELIVERY, FAILED_DELIVERY_REASON};
+use crate::delivery::run_end::{failed_delivery, failed_delivery_reason};
 use crate::error::QueueError;
 use crate::service::withdrawal::CancelOutcome;
 use crate::test_items::Form;
@@ -128,7 +130,7 @@ async fn a_removal_answers_by_what_the_item_reads(
             assert_eq!(
                 fixture.stored_state(item_id),
                 RecordedQueueItemState::NotDelivered {
-                    reason: FAILED_DELIVERY_REASON,
+                    reason: failed_delivery_reason(QueueItemDeliveryFailureCause::HandFailed),
                 }
             );
             assert_eq!(canceled_events, 0);
@@ -160,7 +162,7 @@ impl Fixture {
             .recorder
             .record_outcome(
                 &self.stored_item(item_id),
-                FAILED_DELIVERY,
+                failed_delivery(QueueItemDeliveryFailureCause::HandFailed),
                 &WireInstant::now(),
             )
             .await

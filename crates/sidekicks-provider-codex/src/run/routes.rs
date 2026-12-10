@@ -7,6 +7,7 @@
 //! update of the goal a replace's set or put-back answered arrives, or the put-back fails.
 
 use std::collections::HashMap;
+use std::pin::pin;
 use std::sync::{Mutex, MutexGuard};
 
 use serde_json::Value;
@@ -16,6 +17,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_std::mutex_lock::lock;
+use tokio::sync::Notify;
 
 use crate::session::state::CodexSessionRecord;
 
@@ -76,6 +78,8 @@ pub(crate) enum CodexGoalReplaceEnd {
 #[derive(Default)]
 pub(crate) struct CodexRunRoutes {
     routes: Mutex<Routes>,
+    /// Told each time a goal's claim on a session's next turn is let go.
+    goal_turn_claims_taken: Notify,
 }
 
 // Each by run.
@@ -203,7 +207,22 @@ impl CodexRunRoutes {
     /// Removes and answers the run `session_id`'s next turn Codex starts by itself is claimed
     /// for: the turn's start takes it, and the goal's run takes it back once no turn came.
     pub(crate) fn take_goal_turn_claim(&self, session_id: SessionId) -> Option<RunId> {
-        self.lock().goal_turn_claims.remove(&session_id)
+        let taken = self.lock().goal_turn_claims.remove(&session_id);
+        self.goal_turn_claims_taken.notify_waiters();
+        taken
+    }
+
+    /// Answers once `session_id`'s next turn holds no goal's claim.
+    pub(crate) async fn when_goal_turn_unclaimed(&self, session_id: SessionId) {
+        loop {
+            let mut taken = pin!(self.goal_turn_claims_taken.notified());
+            // Armed before the read, so a claim let go between the two is never missed.
+            taken.as_mut().enable();
+            if !self.has_goal_turn_claim(session_id) {
+                return;
+            }
+            taken.await;
+        }
     }
 
     /// Whether a goal's run of `session_id` holds its claim on the next turn Codex starts by
@@ -287,6 +306,7 @@ impl CodexRunRoutes {
             goal_replaces,
         } = &mut *routes;
         goal_turn_claims.remove(&session_id);
+        self.goal_turn_claims_taken.notify_waiters();
         goal_replaces.remove(&session_id);
         sessions.retain(|_, bound_session_id| *bound_session_id != session_id);
         helpers.retain(|_, helper| helper.session_id != session_id);

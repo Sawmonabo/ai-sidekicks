@@ -529,6 +529,11 @@ pub trait ProviderDriver: Send + Sync {
         params: CompactContextParams,
     ) -> BoxFuture<'_, Result<CompactionAnswer, DriverError>>;
 
+    /// Answers once `session_id`'s turn, as the driver keeps it, changes after this call: a hold
+    /// let go, a run's end, or the end of a command of the driver's own that held it. Taken before
+    /// a call the driver may refuse for a turn in flight, it wakes for a change during that call.
+    fn when_turn_changes(&self, session_id: SessionId) -> BoxFuture<'static, ()>;
+
     /// The provider's own commands and skills for the bound session (gated on `providerCommands`):
     /// one group carrying the params' run and binding, every entry stamped with that binding. A
     /// live session's list is held with it; a driver that can read the list with no live process

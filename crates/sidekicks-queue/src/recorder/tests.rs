@@ -3,6 +3,7 @@
 //! on the session raises nothing. A read behind the order mark pages through more waiting items
 //! than one frame holds, and a read over a damaged log reads only the rows the log can read.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use rstest::rstest;
@@ -306,7 +307,7 @@ async fn read_changes_after(
         max,
     )
     .expect("the test reads the queue's changes");
-    compose_queue_changes(&NothingServed, &fixture.session_id, rows)
+    compose_queue_changes(&NothingServed, &fixture.session_id, rows, &HashSet::new())
         .await
         .expect("the page asks for no file")
 }

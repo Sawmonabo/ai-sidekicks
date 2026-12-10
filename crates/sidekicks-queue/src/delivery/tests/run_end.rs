@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rstest::rstest;
 use rusqlite::{OptionalExtension as _, params};
 use serde_json::{Value, json};
-use sidekicks_contracts::run::queue::QueueItemNotDeliveredReason;
+use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_session::draft_store::test_follow::TestDraftFollow;
 use sidekicks_session::draft_store::{SESSION_DRAFT_STORE_STATEMENT_CAPACITY, SessionDraftStore};
@@ -248,7 +248,9 @@ impl Ended {
         match self {
             Self::Canceled => RecordedQueueItemState::Canceled,
             Self::Failed => RecordedQueueItemState::NotDelivered {
-                reason: QueueItemNotDeliveredReason::Failed {},
+                reason: QueueItemNotDeliveredReason::Failed {
+                    cause: QueueItemDeliveryFailureCause::RunStopped,
+                },
             },
         }
     }

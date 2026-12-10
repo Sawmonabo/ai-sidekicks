@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use futures::future::join_all;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::run_control::{
     WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use crate::delivery::chain::ChainJob;
-use crate::delivery::run_end::FAILED_DELIVERY;
+use crate::delivery::run_end::failed_delivery;
 use crate::delivery::state::HandRoute;
 use crate::delivery::{DeliveryError, QueueDelivery, QueueWithdrawal, WITHDRAW_DEADLINE};
 use crate::refusals::UnreturnedReason;
@@ -363,7 +363,8 @@ impl QueueDelivery {
             .await?
             .is_some_and(|current| current.state == RecordedQueueItemState::Queued);
         if is_waiting {
-            self.record_failed(item, FAILED_DELIVERY).await?;
+            let failed = failed_delivery(QueueItemDeliveryFailureCause::NotReturned);
+            self.record_failed(item, failed).await?;
         }
         Ok(())
     }

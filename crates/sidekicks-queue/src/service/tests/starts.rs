@@ -17,7 +17,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemNotDeliveredReason;
+use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason};
 use sidekicks_contracts::session::controls::events::SessionNotice;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::run_control::DaemonTurnBindingResolver as _;
@@ -65,7 +65,9 @@ async fn a_process_that_never_settles_fails_the_start_after_the_delivery_timeout
     assert_eq!(
         item.state,
         RecordedQueueItemState::NotDelivered {
-            reason: QueueItemNotDeliveredReason::Failed {}
+            reason: QueueItemNotDeliveredReason::Failed {
+                cause: QueueItemDeliveryFailureCause::StartFailed,
+            }
         }
     );
     let run_id = item.target_run_id.expect("the message names its run");

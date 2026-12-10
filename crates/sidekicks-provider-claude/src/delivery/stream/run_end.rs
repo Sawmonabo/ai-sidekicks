@@ -618,9 +618,7 @@ impl ClaudeDeliveryStream {
             self.deliver_unrecorded_turn_end(session, run_id, binding_id)
                 .await;
         }
-        self.dependencies
-            .routes
-            .note_run_end_written(session.session_id);
+        self.dependencies.routes.note_turn_freed(session.session_id);
     }
 
     // Ends the run failed where the run engine did not take its turn's end, naming why.

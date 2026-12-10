@@ -14,7 +14,7 @@ export type AttachmentReferenceList = ArtifactId[];
 /**
  * Why an attachment could not be bound to its stored copy.
  */
-export type UnresolvedAttachmentCause = "deleted";
+export type UnresolvedAttachmentCause = "deleted" | "unreadable";
 /**
  * One of a message's files as a reader draws it: the staged file's summary, or the marker in its
  * place where its stored copy no longer reads.

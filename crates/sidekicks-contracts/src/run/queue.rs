@@ -112,10 +112,13 @@ pub enum QueueItemState {
     strum(serialize_all = "camelCase")
 )]
 pub enum QueueItemNotDeliveredReason {
-    /// It waited past the delivery timeout.
+    /// A message that waited past the delivery timeout; a held compaction has no time limit.
     TimedOut {},
     /// Its delivery failed.
-    Failed {},
+    Failed {
+        /// Why it failed.
+        cause: QueueItemDeliveryFailureCause,
+    },
     /// The person's own `UserPromptSubmit` hook refused it.
     RefusedByHook {
         /// The hook's own words.
@@ -126,6 +129,39 @@ pub enum QueueItemNotDeliveredReason {
         /// Its refusal or failure, with the provider's words where it gave any.
         compaction: CompactionNotApplied,
     },
+}
+
+/// Why a waiting item's delivery failed, as a closed cause its row words for itself.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    IntoStaticStr,
+    VariantArray,
+)]
+#[serde(rename_all = "camelCase")]
+#[strum(serialize_all = "camelCase")]
+pub enum QueueItemDeliveryFailureCause {
+    /// Its run's start failed before the provider took it.
+    StartFailed,
+    /// Its interrupted run's continue failed before the provider took it.
+    ContinueFailed,
+    /// Its hand to the running turn failed before the provider took it.
+    HandFailed,
+    /// Its take-back from the provider failed, so the provider may still hold it.
+    NotReturned,
+    /// The run it waited for was stopped, and nothing holds it to send again.
+    RunStopped,
+    /// The held compaction's call failed before the provider answered it.
+    CompactionCallFailed,
+    /// After a restart, the provider's record of its run could not be read.
+    ProviderRecordUnreadable,
 }
 
 /// Words: text that is never blank, such as a helper's ask or a plan message's opening.
@@ -651,6 +687,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<QueueItemId>(),
         Definition::read::<QueueItemState>(),
+        Definition::read::<QueueItemDeliveryFailureCause>(),
         Definition::read::<QueueItemNotDeliveredReason>(),
         Definition::read::<QueueItemHandBackReason>(),
         Definition::read::<QueuedSkillPick>(),

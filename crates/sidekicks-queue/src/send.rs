@@ -587,7 +587,7 @@ impl QueueSends {
             &message.body.attachment_ids(),
         )
         .await
-        .map_err(QueueRecordError::Attachments)?;
+        .map_err(|error| QueueRecordError::Attachments(Box::new(error)))?;
         Ok(files
             .iter()
             .map(|file| match file {

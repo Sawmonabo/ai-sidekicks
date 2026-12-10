@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use sidekicks_contracts::plan::PlanId;
-use sidekicks_contracts::run::queue::{MessageText, PlanMessageKind, QueueItemNotDeliveredReason};
+use sidekicks_contracts::run::queue::{
+    MessageText, PlanMessageKind, QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason,
+};
 use sidekicks_provider::driver::ports::MessageTakenListener as _;
 use sidekicks_session::queue_store::RecordedQueueItemState;
 use tokio::time::timeout;
@@ -18,7 +20,9 @@ use crate::service::withdrawal::CancelOutcome;
 
 /// The reason a seed whose run failed to start reads not delivered.
 const START_FAILED: RecordedQueueItemState = RecordedQueueItemState::NotDelivered {
-    reason: QueueItemNotDeliveredReason::Failed {},
+    reason: QueueItemNotDeliveredReason::Failed {
+        cause: QueueItemDeliveryFailureCause::StartFailed,
+    },
 };
 
 // A seed waiting behind a running turn is taken back and reads canceled, its cancel recorded,

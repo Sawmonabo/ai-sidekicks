@@ -51,7 +51,7 @@ use crate::background_work::BackgroundWorkForms;
 use crate::command::waiting_checks::SystemInputWaitReader;
 use crate::command_search::ProviderCommandSearch;
 use crate::compaction_wait::PendingCompactionRegistry;
-use crate::driver::attachments::{AttachmentResolver, ProviderAttachment};
+use crate::driver::attachments::{AttachmentReadError, AttachmentResolver, ProviderAttachment};
 use crate::driver::child_records::UnrecordedChildren;
 use crate::driver::contract::{MockProviderDriver, ProviderDriver};
 use crate::driver::ports::DriverPorts;
@@ -153,8 +153,13 @@ impl AttachmentResolver for NothingServed {
         &self,
         _session_id: SessionId,
         _artifact_ids: Vec<ArtifactId>,
-    ) -> BoxFuture<'_, Result<Vec<ProviderAttachment>, Box<dyn Error + Send + Sync>>> {
-        async { Err(NotServedInTest("attachment").into()) }.boxed()
+    ) -> BoxFuture<'_, Result<Vec<ProviderAttachment>, AttachmentReadError>> {
+        async {
+            Err(AttachmentReadError::Failed(
+                NotServedInTest("attachment").into(),
+            ))
+        }
+        .boxed()
     }
 }
 

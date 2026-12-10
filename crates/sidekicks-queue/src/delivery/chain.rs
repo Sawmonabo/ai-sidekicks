@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use futures::future::join_all;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{QueueItemId, QueueItemNotDeliveredReason};
+use sidekicks_contracts::run::queue::{
+    QueueItemDeliveryFailureCause, QueueItemId, QueueItemNotDeliveredReason,
+};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -322,7 +324,8 @@ impl QueueDelivery {
             error = &error as &(dyn Error + 'static),
             "a queued message could not be handed to its run"
         );
-        let outcome = failed_delivery_outcome(item, &error);
+        let outcome =
+            failed_delivery_outcome(item, &error, QueueItemDeliveryFailureCause::HandFailed);
         let recorded = self.record_failed_while_live(item, run_id, outcome).await;
         self.forget_hand(item.id);
         recorded
