@@ -15,7 +15,6 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::ready;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -41,7 +40,7 @@ use self::sent_entry::{SentEntry, compose_sent_entry, compose_tool_server_entry}
 use self::variables::expand_entry_variables;
 use crate::mcp::config::{
     ClaudeMcpRootConfig, ClaudePersonConfigFiles, ClaudePluginRoot, ClaudeServerEntryReader,
-    is_kept_out_server,
+    is_kept_out_server, is_refused,
 };
 use crate::mcp::organization::read_managed_entry;
 use crate::mcp::precedence::claude_reported_server_name;
@@ -272,7 +271,7 @@ pub(crate) async fn probe_claude_mcp_servers(
                         Ok(Some(declared)) => declared,
                         Ok(None) => continue,
                         // A file the system refused is that server's failure, not the probe's.
-                        Err(error) if error.failure.kind() == io::ErrorKind::PermissionDenied => {
+                        Err(error) if is_refused(&error) => {
                             readings.push(McpProbeReading {
                                 binding: target.binding.clone(),
                                 reading: McpServerReading::Observed(McpServerStatus::Unknown),
@@ -520,9 +519,10 @@ fn target_root(binding: &McpServerBindingRef) -> Option<PlacedPath> {
 // Reads what becomes of each of `names` on `probe`. Where it probes plugins' servers it first asks
 // `reload_plugins`, since a process sent no message writes no `system/init` frame: a server whose
 // plugin the answer lists as loaded joins `servers`, and the rest read `failed` with the plain
-// line, or `unknown` where the answer cannot be read. Then `servers` are sent: one the set's reply names in its errors reads `failed` with that
-// text, and the rest are asked `mcp_status` until each is past `pending` or `ceiling` passes from
-// the send. A sent server no answer names by then reads `failed`. Fails as a request does.
+// line, or `unknown` where the answer cannot be read. Then `servers` are sent: one the set's reply
+// names in its errors reads `failed` with that text, and the rest are asked `mcp_status` until each
+// is past `pending` or `ceiling` passes from the send. A sent server no answer names by then reads
+// `failed`. Fails as a request does.
 async fn read_probe_statuses(
     probe: &dyn ClaudeProcessChannel,
     mut servers: BTreeMap<String, ClaudeToolServerEntry>,

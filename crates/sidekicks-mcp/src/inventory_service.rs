@@ -15,7 +15,8 @@ use sidekicks_contracts::mcp::server::inventory::{
     McpToolSetting,
 };
 use sidekicks_contracts::mcp::server::requests::{
-    McpProviderReadFailure, McpRootReadFailure, McpServerListRequest, McpServerListResponse,
+    McpAccountReadFailure, McpConfigFileReadFailure, McpProviderReadFailure, McpRootReadFailure,
+    McpServerListRequest, McpServerListResponse,
 };
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerStatus, McpToolName};
 use sidekicks_contracts::place::PlacedPath;
@@ -148,10 +149,10 @@ impl McpInventoryService {
 
     /// Every binding each provider declares, in the providers' order, each provider read on its
     /// own: a provider whose driver's read fails, or one of whose stored accounts has an id that is
-    /// not one, is named with its cause beside the others' rows, and each root part of whose config
-    /// a driver could not read is named beside its provider's rows.
-    /// A refresh has each driver read again what it keeps between reads and probe every binding
-    /// it can, one probe per provider at a time: a refresh that finds its provider's probe running
+    /// not one, is named with its cause beside the others' rows, and each root, account or
+    /// provider-wide config file a driver could not read whole is named beside its provider's rows.
+    /// A refresh has each driver read again what it keeps between reads and probe every binding it
+    /// can, one probe per provider at a time: a refresh that finds its provider's probe running
     /// waits for it and reads what it recorded. Fails as a source every provider shares cannot be
     /// read.
     pub async fn list(
@@ -172,6 +173,8 @@ impl McpInventoryService {
         let mut servers = Vec::new();
         let mut failed_providers = Vec::new();
         let mut failed_roots = Vec::new();
+        let mut failed_accounts = Vec::new();
+        let mut failed_config_files = Vec::new();
         for (listed_provider, rows) in providers {
             match rows {
                 Ok((rows, unread)) => {
@@ -181,6 +184,19 @@ impl McpInventoryService {
                             provider: listed_provider.clone(),
                             root: failed.root,
                             cause: failed.cause,
+                        }
+                    }));
+                    failed_accounts.extend(unread.accounts.into_iter().map(|failed| {
+                        McpAccountReadFailure {
+                            provider: listed_provider.clone(),
+                            provider_account_id: failed.provider_account_id,
+                            cause: failed.cause,
+                        }
+                    }));
+                    failed_config_files.extend(unread.config_files.into_iter().map(|file| {
+                        McpConfigFileReadFailure {
+                            provider: listed_provider.clone(),
+                            file,
                         }
                     }));
                 }
@@ -202,11 +218,15 @@ impl McpInventoryService {
             servers,
             failed_providers,
             failed_roots,
+            failed_accounts,
+            failed_config_files,
         })
     }
 
     /// The binding `binding` names. Refuses with [`McpRefusal::ServerNotFound`] where its
-    /// provider is not registered or does not declare it, and fails as a source cannot be read.
+    /// provider is not registered or does not declare it, unless the part of the provider's config
+    /// the read could not take may declare it, which answers
+    /// [`McpRefusal::ServerConfigUnreadable`]; fails as a source cannot be read.
     pub async fn read(
         &self,
         binding: &McpServerBindingRef,
@@ -244,14 +264,14 @@ impl McpInventoryService {
             .find(|(provider, _driver)| **provider == key.provider)
             .ok_or_else(not_found)?;
         let context = self.read_context().await?;
-        let (entries, _unread) = self
+        let (entries, unread) = self
             .read_provider_rows(provider, driver.as_ref(), &context, ask)
             .await?;
         entries
             .into_iter()
             .find(|(entry_key, _entry)| *entry_key == key)
             .map(|(_key, entry)| entry)
-            .ok_or_else(|| not_found().into())
+            .ok_or_else(|| unread.refuse_unlisted(binding).into())
     }
 
     /// Every declaration `provider` holds across the attached roots and its accounts, read as a
@@ -583,7 +603,7 @@ impl McpInventoryService {
             McpUnreadConfig {
                 roots: reading.failed_roots,
                 accounts: reading.failed_accounts,
-                is_person_config_refused: reading.is_person_config_refused,
+                config_files: reading.refused_config_files,
             },
         ))
     }

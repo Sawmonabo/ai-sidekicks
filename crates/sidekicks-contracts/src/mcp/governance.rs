@@ -161,10 +161,6 @@ pub enum McpServerConfigWriteConflictReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum McpServerSignInUnsupportedReason {
-    /// No provider lists the binding, and the provider's config that would declare it could not
-    /// be read: at the binding's root, in the person's own config file, or from the account it
-    /// names or, for an organization's server, from any of the provider's accounts.
-    ConfigUnreadable,
     /// The binding is a program the provider starts or a provider account's connector.
     NotReachedAtAddress,
     /// The address the binding's sign-in settings name for its authorization server's metadata
@@ -285,7 +281,12 @@ methods! {
             mutating: false,
             params: McpServerBindingRef,
             result: McpServerReadResponse,
-            refusals: [McpServerNotFound, ProviderUnavailable, ProviderTimeout],
+            refusals: [
+                McpServerNotFound,
+                McpServerConfigUnreadable,
+                ProviderUnavailable,
+                ProviderTimeout,
+            ],
         },
         /// Searches the public MCP Registry.
         McpRegistrySearch = query "mcp.registry.search" {
@@ -302,6 +303,7 @@ methods! {
             refusals: [
                 McpBindingStoreUnavailable,
                 McpServerConfigInvalid,
+                McpServerConfigUnreadable,
                 McpServerConfigWriteConflict,
                 McpServerIdempotencyConflict,
                 McpServerConfigFileInvalid,
@@ -316,6 +318,7 @@ methods! {
             refusals: [
                 McpBindingStoreUnavailable,
                 McpServerNotFound,
+                McpServerConfigUnreadable,
                 McpServerConfigWriteConflict,
                 ApprovalRuleNotKept,
                 McpServerIdempotencyConflict,
@@ -332,6 +335,7 @@ methods! {
             refusals: [
                 McpBindingStoreUnavailable,
                 McpServerNotFound,
+                McpServerConfigUnreadable,
                 McpServerConfigWriteConflict,
                 McpServerIdempotencyConflict,
                 McpServerConfigFileInvalid,
@@ -344,14 +348,24 @@ methods! {
             mutating: true,
             params: McpToolOverrideUpdateRequest,
             result: McpToolOverrideMutationResponse,
-            refusals: [McpBindingStoreUnavailable, McpServerNotFound, McpServerConfigWriteConflict],
+            refusals: [
+                McpBindingStoreUnavailable,
+                McpServerNotFound,
+                McpServerConfigUnreadable,
+                McpServerConfigWriteConflict,
+            ],
         },
         /// Clears one facet of one tool's override.
         McpToolOverrideClear = mutation "mcp.toolOverride.clear" {
             mutating: true,
             params: McpToolOverrideClearRequest,
             result: McpToolOverrideMutationResponse,
-            refusals: [McpBindingStoreUnavailable, McpServerNotFound, McpServerConfigWriteConflict],
+            refusals: [
+                McpBindingStoreUnavailable,
+                McpServerNotFound,
+                McpServerConfigUnreadable,
+                McpServerConfigWriteConflict,
+            ],
         },
         /// Starts the daemon's sign-in to a server.
         McpServerSignIn = mutation "mcp.server.signIn" {
@@ -361,6 +375,7 @@ methods! {
             refusals: [
                 McpBindingStoreUnavailable,
                 McpServerNotFound,
+                McpServerConfigUnreadable,
                 McpServerIdempotencyConflict,
                 McpServerSignInFailed,
                 McpServerSignInUnsupported,
@@ -378,6 +393,7 @@ methods! {
             refusals: [
                 McpBindingStoreUnavailable,
                 McpServerNotFound,
+                McpServerConfigUnreadable,
                 McpServerIdempotencyConflict,
                 McpServerSignOutFailed,
                 McpServerSignInUnsupported,
@@ -392,7 +408,12 @@ methods! {
             mutating: true,
             params: McpServerReconnectRequest,
             result: McpServerReconnectResponse,
-            refusals: [SessionNotFound, McpBindingStoreUnavailable, McpServerNotFound],
+            refusals: [
+                SessionNotFound,
+                McpBindingStoreUnavailable,
+                McpServerNotFound,
+                McpServerConfigUnreadable,
+            ],
         },
     ];
 }

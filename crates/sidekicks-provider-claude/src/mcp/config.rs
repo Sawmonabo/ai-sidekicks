@@ -219,10 +219,10 @@ pub(crate) enum ClaudeRootRead {
     /// All of it.
     Whole,
     /// Part of it: the root's key in `.claude.json` could not be worked out, or the system refused
-    /// access to `.claude.json` or to the root's `.mcp.json`, which reads as holding no servers.
+    /// access to its `.mcp.json`, which reads as holding no servers.
     Partial {
-        /// `NoAccess` where the system refused access to the key's folder, to `.claude.json` or to
-        /// the `.mcp.json`; `None` where the key failed for another reason.
+        /// `NoAccess` where the system refused access to the key's folder or to the `.mcp.json`;
+        /// `None` where the key failed for another reason.
         cause: Option<McpRootReadFailureCause>,
     },
 }
@@ -240,8 +240,8 @@ pub(crate) struct ClaudeMcpConfigReading {
     pub(crate) roots: Vec<ClaudeMcpRootConfig>,
     /// The allow and deny lists of the user and managed settings.
     pub(crate) server_policy: McpServerPolicy,
-    /// Whether the system refused access to the person's `.claude.json`, so no `user` server is
-    /// read and each root is read in part.
+    /// Whether the system refused access to the person's `.claude.json`, so no `user` or `local`
+    /// server is read.
     pub(crate) is_person_config_refused: bool,
 }
 
@@ -400,35 +400,27 @@ impl ClaudePersonConfigFiles {
 
 /// Reads the person's Claude Code MCP config from `sources`. A file that is absent, not the
 /// daemon's to read or not JSON of the expected shape declares nothing; a `.claude.json` the
-/// system refused access to is marked refused and every root read in part, since its `user` and
-/// `local` servers are unread; a root whose key in `.claude.json` cannot be worked out, or whose
+/// system refused access to declares nothing and is marked refused, since its `user` and `local`
+/// servers are unread; a root whose key in `.claude.json` cannot be worked out, or whose
 /// `.mcp.json` the system refused access to, is read as [`read_claude_mcp_root`] reads it and
 /// marked read in part. Fails with the path and the system's error on any other read failure.
 pub(crate) async fn read_claude_mcp_config(
     sources: &ClaudeMcpConfigSources<'_>,
 ) -> Result<ClaudeMcpConfigReading, ClaudeSettingsReadError> {
     let provider = DESCRIPTOR.provider_id();
-    let person_config_path = &sources.person.person_config;
-    let (person_config, is_person_config_refused) = match read_json_file_reporting_refusal::<
-        ClaudePersonConfigFile,
-    >(person_config_path)
-    .await
-    {
+    let read_person_config =
+        read_json_file_naming_failure::<ClaudePersonConfigFile>(&sources.person.person_config);
+    let (person_config, is_person_config_refused) = match read_person_config.await {
         Ok(file) => (file.unwrap_or_default(), false),
-        // Logged at `debug`: the list names every root, and the file is read on each read.
-        Err(failure) if failure.kind() == io::ErrorKind::PermissionDenied => {
+        // Logged at `debug`: the list names the refused file, and it is read on each read.
+        Err(error) if is_refused(&error) => {
             tracing::debug!(
-                error = &failure as &(dyn Error + 'static),
+                error = &error as &(dyn Error + 'static),
                 "the person's Claude Code config was refused access, so it declares no server"
             );
             (ClaudePersonConfigFile::default(), true)
         }
-        Err(failure) => {
-            return Err(ClaudeSettingsReadError {
-                path: person_config_path.clone(),
-                failure,
-            });
-        }
+        Err(error) => return Err(error),
     };
     let user_settings = read_settings(&sources.person.user_settings).await?;
     let managed_settings = match sources.managed_settings_folder {
@@ -450,14 +442,7 @@ pub(crate) async fn read_claude_mcp_config(
     let projects = person_config.projects.read();
     let mut roots = Vec::with_capacity(sources.roots.len());
     for root in sources.roots {
-        let mut root_config =
-            read_claude_mcp_root(root, &provider, projects, &person_wide_kept_out).await?;
-        if is_person_config_refused {
-            root_config.read = ClaudeRootRead::Partial {
-                cause: Some(McpRootReadFailureCause::NoAccess),
-            };
-        }
-        roots.push(root_config);
+        roots.push(read_claude_mcp_root(root, &provider, projects, &person_wide_kept_out).await?);
     }
 
     let (plugin_servers, plugin_roots) = read_plugin_servers(sources.installed_plugins).await;
@@ -566,6 +551,24 @@ pub(super) async fn read_json_file_reporting_refusal<File: DeserializeOwned>(
         Err(failure) => return Err(failure),
     };
     Ok(serde_json::from_str(&decode_inbound_json(&bytes)).ok())
+}
+
+/// A JSON file read into `File` as [`read_json_file_reporting_refusal`] reads it, any read
+/// failure, a refused access among them, failing with the file's path.
+pub(super) async fn read_json_file_naming_failure<File: DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<File>, ClaudeSettingsReadError> {
+    read_json_file_reporting_refusal(path)
+        .await
+        .map_err(|failure| ClaudeSettingsReadError {
+            path: path.to_path_buf(),
+            failure,
+        })
+}
+
+/// Whether `error` is the system's refusal of access to its file.
+pub(super) fn is_refused(error: &ClaudeSettingsReadError) -> bool {
+    error.failure.kind() == io::ErrorKind::PermissionDenied
 }
 
 // One of a plugin's own JSON files read into `File`, as [`read_json_file`] reads one, except that
@@ -790,12 +793,13 @@ async fn read_plugin_servers(
 /// `@team/db.tools@npm` is the scoped package name. Only a plugin no wire row can name, its id's
 /// name part refused too, is left out. A manifest that cannot be read or is not a JSON object
 /// declares no inline server, and the plugin stays; whether Claude Code loads the plugin is its own
-/// list's verdict. Fails as `installed_plugins.json` cannot be read.
+/// list's verdict. Fails as `installed_plugins.json` cannot be read, a refused access among the
+/// failures.
 pub(crate) async fn read_installed_plugin_roots(
     plugin_home: &Path,
 ) -> Result<Vec<InstalledPluginRoot>, ClaudeSettingsReadError> {
     let installed: ClaudeInstalledPluginsFile =
-        read_json_file(&plugin_home.join("plugins").join("installed_plugins.json"))
+        read_json_file_naming_failure(&plugin_home.join("plugins").join("installed_plugins.json"))
             .await?
             .unwrap_or_default();
     let mut plugins = Vec::new();

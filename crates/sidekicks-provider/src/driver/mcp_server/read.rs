@@ -7,7 +7,9 @@ use std::fmt;
 
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::mcp::server::inventory::McpOverrideOrigin;
-use sidekicks_contracts::mcp::server::requests::McpRootReadFailureCause;
+use sidekicks_contracts::mcp::server::requests::{
+    McpAccountReadFailureCause, McpConfigFile, McpRootReadFailureCause,
+};
 use sidekicks_contracts::mcp::server::{
     McpApprovalMode, McpServerBindingRef, McpServerName, McpToolName,
 };
@@ -94,13 +96,21 @@ pub struct ProviderMcpServersReading {
     /// driver could not place it or the system refused access to it: each root's servers the rest
     /// of its config declares are still in `declarations`.
     pub failed_roots: Vec<McpFailedRoot>,
-    /// The requested accounts whose servers could not be read, each once: their connectors and
-    /// organization servers are missing from `account_servers`.
-    pub failed_accounts: Vec<ProviderAccountId>,
-    /// Whether the system refused access to the person's own provider config file, so the `user`
-    /// servers it declares are missing from `declarations`; each root it also declares servers
-    /// for is in `failed_roots`.
-    pub is_person_config_refused: bool,
+    /// The requested accounts part of whose config could not be read, each once per cause: an
+    /// account whose servers did not read is missing from `account_servers`.
+    pub failed_accounts: Vec<McpFailedAccount>,
+    /// The provider-wide config files the system refused access to, each once: the servers each
+    /// declares are missing from `declarations`.
+    pub refused_config_files: Vec<McpConfigFile>,
+}
+
+/// A provider account part of whose config the driver could not read, with which part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpFailedAccount {
+    /// The account.
+    pub provider_account_id: ProviderAccountId,
+    /// Which part: its servers, or its own config file.
+    pub cause: McpAccountReadFailureCause,
 }
 
 /// An attached root part of whose config the provider could not read, with why where the driver

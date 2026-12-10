@@ -290,6 +290,11 @@ refusal_codes! {
     /// The submitted server configuration failed validation, or the provider refused the entry
     /// when the write reached it.
     McpServerConfigInvalid = "mcp.server.configInvalid" (InvalidArgument, 400);
+    /// The binding's config could not be read, so nothing was read, changed or signed: no provider
+    /// lists it and the part of its provider's config that may declare it could not be read, or
+    /// the system refused access to the file that holds its entry (`data.fields`: `provider`,
+    /// `scope` and `serverName`).
+    McpServerConfigUnreadable = "mcp.server.configUnreadable" (FailedPrecondition, 409);
     /// A write to a provider's own configuration lost to a concurrent edit: a `user`-scope write's
     /// expected version was refused as stale, returned at once with no retry and carrying both
     /// version tokens so the caller can re-inspect; the provider's config file no longer holds
@@ -311,10 +316,10 @@ refusal_codes! {
     /// flow failed to start for a passing cause; retry under a new key.
     McpServerSignInFailed = "mcp.server.signInFailed" (Unavailable, 503);
     /// The daemon cannot sign in to the server, or sign out of it (`data.fields`: `provider`,
-    /// `scope`, `serverName` and `reason`, an `McpServerSignInUnsupportedReason`): the config that
-    /// would declare it could not be read, it is not reached at an address, its sign-in settings
-    /// name a metadata address that does not parse or is not `https:`, its address does not read,
-    /// or it publishes no sign-in route or none the daemon can use.
+    /// `scope`, `serverName` and `reason`, an `McpServerSignInUnsupportedReason`): it is not
+    /// reached at an address, its sign-in settings name a metadata address that does not parse or
+    /// is not `https:`, its address does not read, or it publishes no sign-in route or none the
+    /// daemon can use.
     McpServerSignInUnsupported = "mcp.server.signInUnsupported" (Unimplemented, 422);
     /// The keychain refused to delete the server's sign-in, so it stays held and in use
     /// (`data.fields`: `provider`, `scope`, `serverName`, and the keychain's `cause`).

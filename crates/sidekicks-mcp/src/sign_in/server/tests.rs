@@ -148,7 +148,7 @@ pub(crate) fn driver_declaring(declarations: Vec<McpServerDeclaration>) -> MockP
             probe_readings: Vec::new(),
             failed_roots: Vec::new(),
             failed_accounts: Vec::new(),
-            is_person_config_refused: false,
+            refused_config_files: Vec::new(),
         })))
     });
     driver

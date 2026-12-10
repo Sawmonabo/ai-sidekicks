@@ -103,6 +103,6 @@ pub(crate) async fn read_codex_mcp_servers(
         probe_readings,
         failed_roots: Vec::new(),
         failed_accounts: Vec::new(),
-        is_person_config_refused: false,
+        refused_config_files: Vec::new(),
     })
 }

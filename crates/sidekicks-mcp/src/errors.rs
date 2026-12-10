@@ -126,6 +126,13 @@ pub enum McpRefusal {
         /// The binding the switch was for.
         binding: Box<McpServerBindingRef>,
     },
+    /// The binding's config could not be read: no provider lists it and the part of its
+    /// provider's config that may declare it was not read, or its entry's file was refused.
+    #[error("the config of {} could not be read", binding_words(.binding))]
+    ServerConfigUnreadable {
+        /// The binding asked for.
+        binding: Box<McpServerBindingRef>,
+    },
     /// No server with the binding's provider, scope, reference and name is in the inventory.
     #[error("{} was not found", binding_words(.binding))]
     ServerNotFound {
@@ -234,6 +241,11 @@ impl From<McpRefusal> for DomainError {
                 Some(binding_fields(&binding)),
                 None,
             ),
+            McpRefusal::ServerConfigUnreadable { binding } => (
+                RefusalCode::McpServerConfigUnreadable,
+                Some(binding_fields(&binding)),
+                None,
+            ),
             McpRefusal::ServerNotFound { binding } => (
                 RefusalCode::McpServerNotFound,
                 Some(binding_fields(&binding)),
@@ -338,9 +350,6 @@ fn sign_in_unsupported_fields(
 // Why no sign-in reaches a server, as the refusal's message names it for the service log.
 fn sign_in_unsupported_words(reason: McpServerSignInUnsupportedReason) -> &'static str {
     match reason {
-        McpServerSignInUnsupportedReason::ConfigUnreadable => {
-            "no provider lists it, and the config that may declare it could not be read"
-        }
         McpServerSignInUnsupportedReason::NotReachedAtAddress => "it is not reached at an address",
         McpServerSignInUnsupportedReason::MetadataAddressUnreadable => {
             "the address its sign-in settings name for its authorization server's metadata does \

@@ -96,6 +96,7 @@ export const REFUSAL_CODE_CATEGORIES = {
   "mcp.registry.noNetwork": "unavailable",
   "mcp.server.configFileInvalid": "failedPrecondition",
   "mcp.server.configInvalid": "invalidArgument",
+  "mcp.server.configUnreadable": "failedPrecondition",
   "mcp.server.configWriteConflict": "aborted",
   "mcp.server.idempotencyConflict": "invalidArgument",
   "mcp.server.notFound": "notFound",
@@ -373,6 +374,7 @@ export type RefusalCode =
   | "mcp.registry.noNetwork"
   | "mcp.server.configFileInvalid"
   | "mcp.server.configInvalid"
+  | "mcp.server.configUnreadable"
   | "mcp.server.configWriteConflict"
   | "mcp.server.idempotencyConflict"
   | "mcp.server.notFound"

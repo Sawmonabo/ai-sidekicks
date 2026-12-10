@@ -110,14 +110,14 @@ impl SignInTargetReads {
     /// client sends and the secret of a client its owner issued read through the provider's driver
     /// in one read of the server's entry, made only once the metadata address passes. Refuses, in
     /// this order: for a binding no provider lists, a connector included,
-    /// `mcp.server.signInUnsupported` where the config that may declare it could not be read
-    /// (`configUnreadable`) and `mcp.server.notFound` otherwise; `mcp.server.signInUnsupported`
-    /// for a metadata address its sign-in settings name that does not parse
-    /// (`metadataAddressUnreadable`) or is no `https:` address (`metadataAddressNotHttps`), before
-    /// every other check, any secret read or helper run; then `mcp.server.signInUnsupported` for a
-    /// connector, whose sign-in is its account's own (`notReachedAtAddress`), for a WebSocket
-    /// server and a server whose declared address does not read (`addressUnreadable`) and for an
-    /// owner's callback that is no address (`ownerCallbackUnserved`). Answers an inventory or driver failure, a secret or a callback
+    /// `mcp.server.configUnreadable` where the config that may declare it could not be read and
+    /// `mcp.server.notFound` otherwise; `mcp.server.signInUnsupported` for a metadata address its
+    /// sign-in settings name that does not parse (`metadataAddressUnreadable`) or is no `https:`
+    /// address (`metadataAddressNotHttps`), before every other check, any secret read or helper
+    /// run; then `mcp.server.signInUnsupported` for a connector, whose sign-in is its account's own
+    /// (`notReachedAtAddress`), for a WebSocket server and a server whose declared address does not
+    /// read (`addressUnreadable`) and for an owner's callback that is no address
+    /// (`ownerCallbackUnserved`). Answers an inventory or driver failure, a secret or a callback
     /// that does not read among them, as each answers a call, and an accounts, settings or project
     /// read that fails, or a stored project root that is no path, as a fault.
     pub(crate) async fn read(
@@ -273,11 +273,10 @@ impl SignInTargetReads {
     /// The whole address a sign-out of `binding` reaches, as its driver reads it: `None` where it
     /// no longer reads, as one whose variable lost its value. No metadata address or owner's client
     /// is read, so a held sign-in is always removable. Refuses `mcp.server.signInUnsupported` for
-    /// a connector before any lookup, for a binding no provider lists where the config that may
-    /// declare it could not be read (`configUnreadable`) and for a program (`notReachedAtAddress`)
-    /// and a WebSocket server (`addressUnreadable`), and `mcp.server.notFound` for any other
-    /// binding no provider lists; fails as the inventory, the accounts, the rows or the driver
-    /// fail.
+    /// a connector before any lookup, for a program (`notReachedAtAddress`) and for a WebSocket
+    /// server (`addressUnreadable`); a binding no provider lists `mcp.server.configUnreadable`
+    /// where the config that may declare it could not be read and `mcp.server.notFound`
+    /// otherwise; fails as the inventory, the accounts, the rows or the driver fail.
     pub(crate) async fn read_sign_out_address(
         &self,
         binding: &McpServerBindingRef,
@@ -324,9 +323,8 @@ impl SignInTargetReads {
     }
 
     // `binding`'s declaration as the inventory reads its provider's. Refuses one no provider
-    // lists `mcp.server.signInUnsupported` (`configUnreadable`) where the part of the config the
-    // read could not take may declare it, and `mcp.server.notFound` otherwise; fails as the
-    // inventory fails.
+    // lists `mcp.server.configUnreadable` where the part of the config the read could not take
+    // may declare it, and `mcp.server.notFound` otherwise; fails as the inventory fails.
     async fn find_declaration(
         &self,
         binding: &McpServerBindingRef,
@@ -339,17 +337,9 @@ impl SignInTargetReads {
         {
             return Ok(declaration);
         }
-        let refusal = if read.unread.may_declare(binding) {
-            McpRefusal::ServerSignInUnsupported {
-                binding: Box::new(binding.clone()),
-                reason: McpServerSignInUnsupportedReason::ConfigUnreadable,
-            }
-        } else {
-            McpRefusal::ServerNotFound {
-                binding: Box::new(binding.clone()),
-            }
-        };
-        Err(HandlerError::Refused(refusal.into()))
+        Err(HandlerError::Refused(
+            read.unread.refuse_unlisted(binding).into(),
+        ))
     }
 
     /// The whole address `binding`'s entry declares, read before a removal of it: `None` where

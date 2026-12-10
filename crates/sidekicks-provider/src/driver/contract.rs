@@ -465,7 +465,8 @@ pub trait ProviderDriver: Send + Sync {
 
     /// What the provider's own config holds for `binding`, with the version and files a write
     /// after it is checked against; a provider whose config keeps no switch never answers one.
-    /// Fails as the provider's config cannot be read.
+    /// Refuses `mcp.server.configUnreadable` where the system refused access to the file that
+    /// holds the binding's entry, and fails as the provider's config cannot otherwise be read.
     fn observe_mcp_server(
         &self,
         binding: McpServerBindingRef,
