@@ -1,6 +1,7 @@
 //! The control requests a Claude Code process has not answered yet, keyed by the id each is written
-//! under. Ids count up per process, so an answer for an id already retired is told apart from one
-//! the process never got. A request waits at most its deadline, then is withdrawn; every one fails
+//! under. Ids count up per process, written in decimal, so an answer for an id already retired is
+//! told apart from one the process never got, and both from Claude Code's echo of an answer the
+//! daemon wrote, which carries Claude Code's own id. A request waits at most its deadline, then is withdrawn; every one fails
 //! at once when the process exits, and a later one is refused before it is written, so nothing
 //! waits on a process that will never answer. The table's lock is never held across a wait.
 
@@ -29,7 +30,11 @@ pub(crate) enum ClaudeControlSettlement {
     /// Its id was issued and is no longer pending: the request was withdrawn or its process's
     /// table closed before the answer came. Logged, never a fault.
     Late,
-    /// Its id was never issued by this process, or is no id at all: the process is broken.
+    /// Its id is not in the decimal form the daemon writes: under `--replay-user-messages` Claude
+    /// Code echoes each answer the daemon wrote to one of its own requests, under its own id.
+    /// Dropped, never a fault.
+    Echoed,
+    /// Its id is in the daemon's form but was never issued by this process: the process is broken.
     NeverIssued,
 }
 
@@ -103,7 +108,7 @@ impl ClaudeControlRequests {
             .ok()
             .filter(|id| id.to_string() == request_id)
         else {
-            return ClaudeControlSettlement::NeverIssued;
+            return ClaudeControlSettlement::Echoed;
         };
         let mut table = lock(&self.table);
         match table.pending.remove(&id) {

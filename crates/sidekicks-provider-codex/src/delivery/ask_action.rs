@@ -120,8 +120,10 @@ fn read_command_ask(
         .and_then(|network| read_non_empty_string(network, "host"));
     let (action, command_refusal) = if let Some(host) = host {
         (
+            // Codex's network approval names a host and no address.
             ProviderAskAction::Network {
                 host: host.to_owned(),
+                url: None,
             },
             None,
         )

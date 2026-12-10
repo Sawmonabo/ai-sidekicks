@@ -3,10 +3,11 @@
 //! server's form, the plan a plan turn proposes as it asks to leave plan mode, the reviewer's
 //! blocks, the choices, a tool server's messages and the withdrawals. Each ask, question, form and
 //! plan is recorded pending, attributed to its run's execution on the session's task and handed to
-//! its service on a task of its own once admitted; with no service registered an ask stays pending
-//! at Claude Code, while a question or a plan is refused and a form declined. The pending requests
-//! are the session's open asks, which a `Send now` row waits out. The list of the session's jobs a
-//! turn's end reports goes to the idle sleep, answered at once with no decision.
+//! its service on a task of its own once admitted, and one its run does not admit is refused, a
+//! form declined; with no service registered an ask stays pending at Claude Code, while a question
+//! or a plan is refused and a form declined. The pending requests are the session's open asks,
+//! which a `Send now` row waits out. The list of the session's jobs a turn's end reports goes to
+//! the idle sleep, answered at once with no decision.
 
 use std::error::Error;
 use std::io;
@@ -26,7 +27,7 @@ use sidekicks_provider::mcp::elicitation_form::compose_elicitation_result;
 use sidekicks_provider::port::in_process_tool_servers::SpawnInProcessToolServers;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::permission_ask::{
-    PermissionAskPort, ProviderAnswerRule, ProviderPermissionAnswer, ProviderPermissionAsk,
+    PermissionAskPort, ProviderAnswerRule, ProviderPermissionAnswer,
     ProviderPermissionAskWithdrawal, ProviderRuleNotKeptError,
 };
 use sidekicks_provider::port::plan::PlanPort;
@@ -53,13 +54,12 @@ use self::pending::{HeldRequest, PendingRequest, RequestTables};
 use self::plan_hold::withdrawn_hold_end;
 use self::question_prompts::read_question_prompts;
 use crate::DESCRIPTOR;
-use crate::delivery::ask_action::read_claude_ask_action;
 use crate::delivery::claude_delivery_origin;
 use crate::delivery::dialogs::{ClaudeDialogSession, ClaudeProviderDialogs};
 use crate::delivery::reviewer::{ClaudeReviewerCapture, read_claude_hook_denial};
 use crate::delivery::stream::ClaudeSessionStream;
 use crate::delivery::stream::daemon_ends::ClaudeStreamDialogPorts;
-use crate::event_normalizer::{CLAUDE_PLAN_EXIT_TOOL_NAME, CLAUDE_QUESTION_TOOL_NAME};
+use crate::event_normalizer::CLAUDE_QUESTION_TOOL_NAME;
 use crate::hooks::callbacks::answer_claude_request;
 use crate::hooks::command_capture::ClaudeCommandWindows;
 use crate::hooks::registration::ClaudeHookCallback as RegisteredHook;
@@ -71,7 +71,6 @@ use crate::session::tool_server_calls::{ClaudeToolServerCallContext, ClaudeToolS
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::inbound::{
     ClaudeHookCallback, ClaudeInboundRequest, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
-    ClaudeToolUseAsk,
 };
 use crate::session::transport::user_message::{ClaudeWriteAttempt, ClaudeWriteDelivery};
 
@@ -79,6 +78,7 @@ pub(crate) mod answers;
 mod pending;
 mod plan_hold;
 mod question_prompts;
+mod tool_ask;
 mod tool_server_form;
 
 // Why a request was not handed on to its service.
@@ -423,85 +423,6 @@ impl ClaudeInboundRequests {
                 }
             });
         }
-    }
-
-    async fn take_tool_ask(
-        &self,
-        session: &ClaudeRequestSession<'_>,
-        request_id: String,
-        ask: ClaudeToolUseAsk,
-    ) {
-        let session_id = session.stream.session_id();
-        let run = attribute_claude_request(
-            &self.dependencies.routes,
-            session_id,
-            ask.agent_id.as_deref(),
-        );
-        let (Some(tool_name), Some(run)) = (ask.tool_name.filter(|name| !name.is_empty()), run)
-        else {
-            record_unattributed(session, "can_use_tool", &request_id);
-            return;
-        };
-        let input = read_input(ask.input.as_deref());
-        let tool_call_id = ask.tool_use_id.filter(|id| !id.is_empty());
-        if tool_name == CLAUDE_QUESTION_TOOL_NAME {
-            self.ask_question(session, request_id, &run, ClaudeQuestionRoute::Ask, input)
-                .await;
-            return;
-        }
-        // A plan is held for its verdict, never put to the approval pipeline.
-        if tool_name == CLAUDE_PLAN_EXIT_TOOL_NAME {
-            self.hold_plan(session, request_id, &run, tool_call_id.as_deref(), input)
-                .await;
-            return;
-        }
-        let flags = Map::from_iter([(
-            "suppress_always_allow_rule".to_owned(),
-            Value::Bool(ask.suppress_always_allow_rule == Some(true)),
-        )]);
-        let reading = read_claude_ask_action(&tool_name, &input, &flags);
-        let prompt = ask.title.filter(|title| !title.is_empty()).or(ask
-            .description
-            .filter(|description| !description.is_empty()));
-        let held = HeldRequest::Ask(ClaudeHeldAsk {
-            input: input.clone(),
-            action: reading.action.clone(),
-            tool_use_id: tool_call_id.clone(),
-        });
-        let Ok((admitted, _admission, _let_go)) = self
-            .admit(
-                session,
-                &request_id,
-                &run,
-                tool_call_id.as_deref(),
-                held,
-                "control_request/can_use_tool",
-            )
-            .await
-        else {
-            return;
-        };
-        let Some(port) = self.dependencies.permission_asks.port().cloned() else {
-            return;
-        };
-        let permission_ask = ProviderPermissionAsk {
-            session_id,
-            run_id: run.run_id,
-            request_id,
-            tool_name,
-            input: Value::Object(input),
-            action: reading.action,
-            rule_scopes: reading.rule_scopes,
-            is_provider_flagged: reading.is_provider_flagged,
-            tool_call_id,
-            prompt,
-            correction_of: None,
-        };
-        tokio::spawn(async move {
-            if let Err(error) = port.take_ask(permission_ask).await {
-                record_hand_off_failure(session_id, admitted, error.as_ref());
-            }
-        });
     }
 
     async fn take_hook_callback(

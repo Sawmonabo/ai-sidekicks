@@ -33,6 +33,7 @@ use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::context_reading_publisher::ContextReadingPublisher;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
+use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, LateAppendableRow};
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use sidekicks_std::mutex_lock::lock;
@@ -143,11 +144,12 @@ pub(crate) struct ClaudeContextRead {
     pub(crate) memory_files: Vec<FilesystemPath>,
 }
 
-// What one session's reads hold: the last read; the read task under way, by its number, with
-// whether another read was asked behind it, the runs those asks follow and the openings waiting
-// for it; and the last lead message whose usage gave a mid-turn reading, with its counts.
-#[derive(Default)]
+// What one session's reads hold, all of one process's: the process; the last read; the read task
+// under way, by its number, with whether another read was asked behind it, the runs those asks
+// follow and the openings waiting for it; and the last lead message whose usage gave a mid-turn
+// reading, with its counts.
 struct ClaudeSessionReads {
+    process: ProviderProcessIdentity,
     last: Option<ClaudeContextRead>,
     reading_task: Option<u64>,
     is_asked_again: bool,
@@ -197,7 +199,7 @@ impl ClaudeContextReadings {
     ) {
         let task = {
             let mut sessions = lock(&self.sessions);
-            let reads = sessions.entry(live.session_id).or_default();
+            let reads = ClaudeSessionReads::of_process(&mut sessions, live);
             if reads.reading_task.is_some() {
                 reads.is_asked_again = true;
                 reads.wait_for_read(run);
@@ -218,7 +220,7 @@ impl ClaudeContextReadings {
         let (opening, read) = oneshot::channel();
         let task = {
             let mut sessions = lock(&self.sessions);
-            let reads = sessions.entry(live.session_id).or_default();
+            let reads = ClaudeSessionReads::of_process(&mut sessions, live);
             reads.opening_waits.push(opening);
             if reads.reading_task.is_some() {
                 None
@@ -333,9 +335,16 @@ impl ClaudeContextReadings {
         }
     }
 
-    /// Forgets a session whose process is gone.
-    pub(crate) fn forget_session(&self, session_id: SessionId) {
-        lock(&self.sessions).remove(&session_id);
+    /// Forgets the reads of `session_id`'s process `process`, which is gone; a later process's
+    /// reads of the session are kept.
+    pub(crate) fn forget_process(&self, session_id: SessionId, process: ProviderProcessIdentity) {
+        let mut sessions = lock(&self.sessions);
+        if sessions
+            .get(&session_id)
+            .is_some_and(|reads| reads.process == process)
+        {
+            sessions.remove(&session_id);
+        }
     }
 
     // Publishes `read`, made by the read task numbered `task`, and keeps it as the session's
@@ -399,6 +408,34 @@ impl ClaudeContextReadings {
 }
 
 impl ClaudeSessionReads {
+    // The reads of `live`'s session, begun afresh where they were another process's: a read
+    // under way on an earlier process would read a process that is gone, and its openings, their
+    // senders dropped, stop waiting.
+    fn of_process<'sessions>(
+        sessions: &'sessions mut HashMap<SessionId, Self>,
+        live: &LiveClaudeSession,
+    ) -> &'sessions mut Self {
+        let reads = sessions
+            .entry(live.session_id)
+            .or_insert_with(|| Self::new(live.process_identity));
+        if reads.process != live.process_identity {
+            *reads = Self::new(live.process_identity);
+        }
+        reads
+    }
+
+    fn new(process: ProviderProcessIdentity) -> Self {
+        Self {
+            process,
+            last: None,
+            reading_task: None,
+            is_asked_again: false,
+            waiting_runs: Vec::new(),
+            opening_waits: Vec::new(),
+            mid_turn_message: None,
+        }
+    }
+
     // Keeps `run` for the next read, once.
     fn wait_for_read(&mut self, run: Option<ClaudeBoundRun>) {
         if let Some(run) = run

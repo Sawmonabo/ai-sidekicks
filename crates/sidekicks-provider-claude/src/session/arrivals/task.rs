@@ -623,7 +623,10 @@ impl ClaudeSessionTask {
         let slots = &services.self_started.start.slots;
         // Every process end ends its leg, a superseded one's included.
         self.live.end_mcp_server_leg();
-        let held = services.delivery.end_session(&self.stream).await;
+        let held = services
+            .delivery
+            .end_session(&self.stream, self.live.process_identity)
+            .await;
         services.streams.remove(&self.stream);
         services
             .processes

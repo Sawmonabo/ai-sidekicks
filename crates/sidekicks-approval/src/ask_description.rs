@@ -141,7 +141,7 @@ pub(crate) fn derive_rule_subject(
             [] | [_, _, ..] => None,
         },
         ProviderAskAction::FileRead { path } => Some(path.clone()),
-        ProviderAskAction::Network { host } => Some(host.clone()),
+        ProviderAskAction::Network { host, .. } => Some(host.clone()),
         ProviderAskAction::Tool { tool_name } => Some(tool_name.clone()),
         ProviderAskAction::CommandInput { .. } => None,
     }
@@ -386,7 +386,7 @@ fn is_package_name_word(word: impl WordText) -> bool {
 }
 
 // The target the card names in a line: the command or input whole, the files one per line, the
-// host or the tool.
+// address reached or the tool.
 fn target_text_of(action: &ProviderAskAction) -> Cow<'_, str> {
     match action.targets() {
         [only] => Cow::Borrowed(only),

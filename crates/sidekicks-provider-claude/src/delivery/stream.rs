@@ -26,6 +26,7 @@ use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics,
 };
 use sidekicks_provider::port::running_command_publisher::RunningCommandPublisher as _;
+use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::run::delivery::{
     DeliveryBinding, InboundDelivery, LateAppendableRow, RunMarker,
@@ -603,12 +604,16 @@ impl ClaudeDeliveryStream {
         }
     }
 
-    /// Releases what the session streamed and buffered, as its process is gone, and forgets its
-    /// readings; the exit path ends the run its turn was on, but for a run whose turn did not fit
+    /// Releases what the session streamed and buffered, as its process `process` is gone, and
+    /// forgets that process's readings; the exit path ends the run its turn was on, but for a run whose turn did not fit
     /// the window, which ends here with its kept failure, saying the conversation still holds the
     /// turn. Answers the tool-server calls the lead and its helpers still hold, an undo's stop
     /// under way among them, each by its task, which the caller settles.
-    pub(crate) async fn end_session(&self, session: &ClaudeSessionStream) -> ClaudeExitHolds {
+    pub(crate) async fn end_session(
+        &self,
+        session: &ClaudeSessionStream,
+        process: ProviderProcessIdentity,
+    ) -> ClaudeExitHolds {
         // Why the conversation still holds a turn too long for the window whose cut Claude Code
         // never answered, its process having ended first.
         const CLAUDE_EXIT_BEFORE_CUT: &str = "Claude Code ended before it answered the cut";
@@ -662,7 +667,9 @@ impl ClaudeDeliveryStream {
         if let Some(sets) = self.dependencies.command_output.port() {
             sets.provider_exited(session.session_id);
         }
-        self.dependencies.context.forget_session(session.session_id);
+        self.dependencies
+            .context
+            .forget_process(session.session_id, process);
         held
     }
 

@@ -17,7 +17,7 @@ use sidekicks_provider::port::repository_reader::RepositoryReading;
 use sidekicks_provider::process_registry::ProviderProcessRegistry;
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
-use sidekicks_provider::spawn_environment::{ReservedEnvironmentNames, SessionEnvironment};
+use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
 use crate::DESCRIPTOR;
@@ -27,8 +27,7 @@ use crate::session::permission_level::ClaudeCommandSandboxCheck;
 use crate::session::rules::CLAUDE_USER_SETTINGS_FILE;
 use crate::session::settings_file::ClaudeSettingsSources;
 use crate::spawn::environment::{
-    ClaudeAccountFolders, ClaudeProcessEnvironmentRequest, ClaudeProcessHome, claude_config_folder,
-    compose_claude_environment_without_home, compose_claude_process_environment,
+    ClaudeAccountFolders, ClaudeEnvironmentSources, ClaudeProcessHome, claude_config_folder,
 };
 
 /// The daemon's services a spawn reads where it builds its legs and context.
@@ -83,17 +82,8 @@ impl ClaudeSpawnSources {
         every_project_rows: &[EnvironmentRow],
         project_rows: &[EnvironmentRow],
     ) -> Result<Vec<(String, String)>, DriverError> {
-        let data_folder = self.data_folder.to_string_lossy();
-        compose_claude_process_environment(
-            ClaudeProcessEnvironmentRequest {
-                session: self.session_environment(every_project_rows, project_rows),
-                deny_env_vars: &[],
-                home,
-                data_folder: &data_folder,
-            },
-            &[],
-        )
-        .map_err(|error| DriverError::Internal(Box::new(error)))
+        self.environment_sources()
+            .compose_on(home, every_project_rows, project_rows, &[])
     }
 
     /// The environment a Claude Code process would start with on no home of the daemon's, with
@@ -104,24 +94,16 @@ impl ClaudeSpawnSources {
         every_project_rows: &[EnvironmentRow],
         project_rows: &[EnvironmentRow],
     ) -> Result<Vec<(String, String)>, DriverError> {
-        compose_claude_environment_without_home(
-            self.session_environment(every_project_rows, project_rows),
-        )
-        .map_err(|error| DriverError::Internal(Box::new(error)))
+        self.environment_sources()
+            .compose_without_home(every_project_rows, project_rows)
     }
 
-    // The base environment with the rows given, under the native path rules.
-    fn session_environment<'rows>(
-        &'rows self,
-        every_project_rows: &'rows [EnvironmentRow],
-        project_rows: &'rows [EnvironmentRow],
-    ) -> SessionEnvironment<'rows> {
-        SessionEnvironment {
-            base: &self.base_environment,
-            every_project_rows,
-            project_rows,
+    // What every process's environment is composed over.
+    fn environment_sources(&self) -> ClaudeEnvironmentSources<'_> {
+        ClaudeEnvironmentSources {
+            base_environment: &self.base_environment,
             reserved_names: &self.reserved_names,
-            rules: PathRules::NATIVE,
+            data_folder: &self.data_folder,
         }
     }
 

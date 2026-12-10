@@ -78,7 +78,11 @@ pub(super) fn read_action(tool_name: &str, input: &Map<String, Value>) -> Provid
     if tool_name == "WebFetch"
         && let Some(host) = read_url_host(input.get("url"))
     {
-        return ProviderAskAction::Network { host };
+        // Claude Code's own prompt shows the URL whole, so the card does too.
+        return ProviderAskAction::Network {
+            host,
+            url: read_non_empty_string(input, "url").map(str::to_owned),
+        };
     }
     ProviderAskAction::Tool {
         tool_name: tool_name.to_owned(),

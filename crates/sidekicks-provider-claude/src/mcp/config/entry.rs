@@ -10,7 +10,8 @@ use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use super::project_key::resolve_claude_config_project_key;
 use super::{
     ClaudePersonConfigFiles, InstalledPluginRoot, MCP_SERVERS_MEMBER, PROJECTS_MEMBER,
-    SERVERS_FILE, read_installed_plugin_roots, read_json_file, read_plugin_file, value_at,
+    SERVERS_FILE, read_installed_plugin_roots, read_json_file, read_json_file_reporting_refusal,
+    read_plugin_file, value_at,
 };
 use crate::session::settings_file::ClaudeSettingsReadError;
 
@@ -61,7 +62,9 @@ impl<'sources> ClaudeServerEntryReader<'sources> {
     /// `binding`'s entry: a `user` or `local` entry in `.claude.json`, a `project` entry in the
     /// root's `.mcp.json`, or a plugin's entry with its folders. `None` where the file or the
     /// entry is gone, and for a binding no config file declares; a plugin's `.mcp.json` that
-    /// cannot be read declares nothing, as in the config read. Fails as the config read does.
+    /// cannot be read declares nothing, as in the config read. Fails as the config read does, and
+    /// with the system's `PermissionDenied` for a root's `.mcp.json` it refused access to, which
+    /// the config read marks its root read in part for, so that server never reads as gone.
     pub(crate) async fn read(
         &mut self,
         binding: &McpServerBindingRef,
@@ -106,9 +109,16 @@ impl<'sources> ClaudeServerEntryReader<'sources> {
                 ..
             } => {
                 let servers_file = Path::new(scope_ref.as_str()).join(SERVERS_FILE);
+                let read_servers_file = async {
+                    read_json_file_reporting_refusal::<Value>(&servers_file)
+                        .await
+                        .map_err(|failure| ClaudeSettingsReadError {
+                            path: servers_file.clone(),
+                            failure,
+                        })
+                };
                 Ok(declared(entry_at(
-                    self.read_file(&servers_file, read_json_file::<Value>(&servers_file))
-                        .await?,
+                    self.read_file(&servers_file, read_servers_file).await?,
                     &[MCP_SERVERS_MEMBER, server_name.as_str()],
                 )))
             }

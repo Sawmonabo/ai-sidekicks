@@ -54,8 +54,11 @@ pub enum ProviderAskAction {
     },
     /// Reach a host.
     Network {
-        /// The host.
+        /// The host, which a standing rule names.
         host: String,
+        /// The whole address the call reaches, where the provider sends one, which the card shows
+        /// so a person never approves a path or query the host alone hides.
+        url: Option<String>,
     },
     /// Call a tool none of the others covers.
     Tool {
@@ -192,14 +195,15 @@ impl ProviderAskAction {
     }
 
     /// What the action acts on, each text whole as the driver read it: the one command line,
-    /// input, path read, host or tool name, or each path a file change touches.
+    /// input, path read, address reached (its host where no address was sent) or tool name, or
+    /// each path a file change touches.
     pub fn targets(&self) -> &[String] {
         match self {
             Self::Command { command } => slice::from_ref(command),
             Self::CommandInput { input } => slice::from_ref(input),
             Self::FileChange { paths } => paths,
             Self::FileRead { path } => slice::from_ref(path),
-            Self::Network { host } => slice::from_ref(host),
+            Self::Network { host, url } => slice::from_ref(url.as_ref().unwrap_or(host)),
             Self::Tool { tool_name } => slice::from_ref(tool_name),
         }
     }

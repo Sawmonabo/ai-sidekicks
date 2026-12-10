@@ -26,6 +26,12 @@ use sidekicks_std::port_registration::PortRegistration;
 
 use crate::DESCRIPTOR;
 
+// How the `reason` of a `PermissionDenied` hook's input starts where the classifier gave no
+// verdict, which Claude Code's hooks reference documents; it ignores a hook's `retry` then, and
+// the input carries no other member that says so.
+const CLAUDE_NO_VERDICT_REASON_START: &str =
+    "Auto mode could not evaluate this action and is blocking it for safety";
+
 /// The action as Claude Code's `PermissionDenied` hook received it, kept with the block so an
 /// `Allow once` still names it after a restart.
 #[derive(Serialize)]
@@ -59,14 +65,17 @@ pub(crate) struct ClaudeReviewerCapture {
 }
 
 /// The block a `PermissionDenied` hook callback's `input` reports: the classifier's own, with the
-/// call's exact input and reason; `None` for a callback that names no call.
+/// call's exact input and reason, overridable unless its reason says the classifier gave no
+/// verdict; `None` for a callback that names no call.
 pub(crate) fn read_claude_hook_denial(input: &Map<String, Value>) -> Option<ClaudeBlockReport> {
     let tool_name = read_non_empty_string(input, "tool_name")?;
     let tool_call_id = read_non_empty_string(input, "tool_use_id")?;
+    let reason = read_non_empty_string(input, "reason");
     Some(ClaudeBlockReport {
         tool_call_id: tool_call_id.to_owned(),
-        reason: read_reason(read_non_empty_string(input, "reason")),
-        is_overridable: true,
+        reason: read_reason(reason),
+        is_overridable: !reason
+            .is_some_and(|reason| reason.starts_with(CLAUDE_NO_VERDICT_REASON_START)),
         provider_denial: compose_provider_denial(
             tool_name,
             input.get("tool_input").unwrap_or(&Value::Null),

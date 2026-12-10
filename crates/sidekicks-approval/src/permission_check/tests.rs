@@ -340,6 +340,7 @@ async fn a_provider_ask_is_answered_by_the_first_step_that_settles_it(
         AskCase::BlockedHost => {
             let host = ProviderAskAction::Network {
                 host: "example.com".to_owned(),
+                url: None,
             };
             fixture
                 .remember(

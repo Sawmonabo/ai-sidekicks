@@ -543,6 +543,7 @@ pub(super) async fn read_json_file_reporting_refusal<File: DeserializeOwned>(
 pub(super) async fn read_plugin_file<File: DeserializeOwned>(path: &Path) -> Option<File> {
     read_json_file(path).await.unwrap_or_else(|error| {
         tracing::warn!(
+            path = %path.display(),
             error = &error as &(dyn Error + 'static),
             "a plugin's file could not be read, so it reads as absent"
         );
