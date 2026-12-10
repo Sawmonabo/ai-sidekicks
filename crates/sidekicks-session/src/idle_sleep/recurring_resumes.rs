@@ -149,7 +149,7 @@ impl SessionStartTurn for QueuedResumeTurn<'_> {
             StartTurnTake::Taken
         } else {
             drop(free);
-            self.idle_sleep.resume_slot_freed.notify_one();
+            self.pass_on();
             StartTurnTake::NotDue
         }
     }
@@ -176,12 +176,11 @@ impl SessionStartTurn for QueuedResumeTurn<'_> {
 }
 
 impl Drop for QueuedResumeTurn<'_> {
-    // Gives the slot back, then wakes the resume that has waited longest for one.
+    // Gives any slot back, then hands a free one on, so a resume woken for a slot that ended
+    // without taking it, failed or cut short, leaves no waiter asleep beside a free slot.
     fn drop(&mut self) {
-        if let Some(slot) = get_mut(&mut self.slot).take() {
-            drop(slot);
-            self.idle_sleep.resume_slot_freed.notify_one();
-        }
+        drop(get_mut(&mut self.slot).take());
+        self.pass_on();
     }
 }
 
