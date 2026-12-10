@@ -25,7 +25,7 @@ use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use tokio::sync::{oneshot, watch};
 
-use super::openings::{SessionProcessFollower as _, SessionProcessWaker};
+use super::openings::{SessionProcessFollower as _, SessionProcessWaker, SessionStartTurn};
 use super::{SessionIdleSleep, SessionIdleSleepDeps};
 const READ_STATEMENT_CAPACITY: usize = 16;
 
@@ -184,11 +184,22 @@ struct DriverWake {
 }
 
 impl SessionProcessWaker for DriverWake {
-    fn wake_process(
-        &self,
+    fn wake_process<'a>(
+        &'a self,
         session_id: SessionId,
-    ) -> BoxFuture<'_, Result<SessionSleepState, Box<dyn Error + Send + Sync>>> {
-        async move { Ok(self.driver.wake_session(session_id).await?) }.boxed()
+        start_turn: Option<&'a dyn SessionStartTurn>,
+    ) -> BoxFuture<'a, Result<SessionSleepState, Box<dyn Error + Send + Sync>>> {
+        async move {
+            let _turn = match start_turn {
+                Some(turn) => match turn.take().await {
+                    Some(permit) => Some(permit),
+                    None => return Ok(SessionSleepState::Asleep),
+                },
+                None => None,
+            };
+            Ok(self.driver.wake_session(session_id).await?)
+        }
+        .boxed()
     }
 }
 

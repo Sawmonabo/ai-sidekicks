@@ -215,10 +215,13 @@ async fn a_wake_resumes_a_sleeping_session_once_with_its_kept_schedules() {
         .sessions
         .register_runs_being_opened(Arc::new(OpeningOf(opening.run_id)));
 
-    let woken = timeout(WAIT, opening.sessions.wake_process(opening.session_id))
-        .await
-        .expect("the wake takes its own lock once")
-        .expect("the conversation resumes");
+    let woken = timeout(
+        WAIT,
+        opening.sessions.wake_process(opening.session_id, None),
+    )
+    .await
+    .expect("the wake takes its own lock once")
+    .expect("the conversation resumes");
     assert_eq!(woken, SessionSleepState::Awake);
     assert_eq!(
         opening.resumed_runs.taken(),
@@ -301,10 +304,13 @@ async fn only_a_relaunch_opens_status_legs_and_a_composed_resume_opens_none() {
     assert!(stored.params.on_mcp_server_status.is_none());
     assert!(side_question.resume.on_mcp_server_status.is_none());
     assert_eq!(lock(&opening.handed_ids).len(), 0, "a compose opened legs");
-    timeout(WAIT, opening.sessions.wake_process(opening.session_id))
-        .await
-        .expect("the wake takes its own lock once")
-        .expect("the conversation resumes");
+    timeout(
+        WAIT,
+        opening.sessions.wake_process(opening.session_id, None),
+    )
+    .await
+    .expect("the wake takes its own lock once")
+    .expect("the conversation resumes");
     assert_eq!(
         lock(&opening.handed_ids).len(),
         1,

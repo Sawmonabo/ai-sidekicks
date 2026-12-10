@@ -62,8 +62,8 @@ use crate::idle_sleep::kept_schedules::{
     FIRE_MARGIN, delete_schedules_statement, drop_expired_jobs, holds_recurring_job, next_wake_at,
     read_stored_schedules,
 };
-use crate::idle_sleep::openings::{SessionProcessFollower, SessionProcessWaker};
-use crate::idle_sleep::recurring_resumes::{RESUME_SLOTS, ResumeRetry};
+use crate::idle_sleep::openings::{SessionProcessFollower, SessionProcessWaker, SessionStartTurn};
+use crate::idle_sleep::recurring_resumes::{QueuedResumeTurn, RESUME_SLOTS, ResumeRetry};
 
 mod check;
 mod holds;
@@ -436,12 +436,29 @@ impl SessionIdleSleep {
     // failure no trigger waits on is logged, once per run of failures where a later check tries
     // again; a resume the driver deferred twice is neither logged nor tried again by the check.
     async fn resume(&self, session_id: SessionId) {
-        let mut outcome = self.wake_process(session_id).await;
+        self.resume_in_turn(session_id, None).await;
+    }
+
+    // Resumes `session_id` as `resume` does, each try waiting for `queued_turn` where given; a
+    // queued resume whose turn found it no longer due changes nothing.
+    async fn resume_in_turn(
+        &self,
+        session_id: SessionId,
+        queued_turn: Option<&QueuedResumeTurn<'_>>,
+    ) {
+        let start_turn = queued_turn.map(|turn| turn as &dyn SessionStartTurn);
+        let mut outcome = self.wake_process(session_id, start_turn).await;
+        if let Some(turn) = queued_turn
+            && !turn.is_taken()
+        {
+            turn.drop_unbegun();
+            return;
+        }
         if matches!(outcome, Err(IdleSleepError::NotWoken { .. })) {
             // The deferral settled each pausing or stopping run its answer named gone before it
             // answered, so a second deferral leaves only runs held on the person, whose answer
             // wakes the session; a third try would find the same.
-            outcome = self.wake_process(session_id).await;
+            outcome = self.wake_process(session_id, start_turn).await;
         }
         let outcome = outcome.map_err(Arc::new);
         let is_deferred = matches!(
@@ -522,14 +539,18 @@ impl SessionIdleSleep {
 
     // Brings the session's process up through the place a process opens, never straight through
     // its driver, so a conversation is resumed once.
-    async fn wake_process(&self, session_id: SessionId) -> Result<(), IdleSleepError> {
+    async fn wake_process(
+        &self,
+        session_id: SessionId,
+        start_turn: Option<&dyn SessionStartTurn>,
+    ) -> Result<(), IdleSleepError> {
         let waker = self
             .process_waker
             .get()
             .and_then(Weak::upgrade)
             .ok_or(IdleSleepError::WakeAbandoned { session_id })?;
         let state = waker
-            .wake_process(session_id)
+            .wake_process(session_id, start_turn)
             .await
             .map_err(|cause| IdleSleepError::ProcessNotWoken { session_id, cause })?;
         match state {

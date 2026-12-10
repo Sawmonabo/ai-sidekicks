@@ -1,14 +1,21 @@
 //! The resumes the idle sleep begins on its own for a sleeping session's recurring job, at the
-//! daemon's start and at each check: they wait in one queue for a few slots, so a start that finds
-//! many such sessions brings their processes up a few at a time, never all together. A resume a
+//! daemon's start and at each check: they wait in one queue for a few slots, each taken once the
+//! session's account is free of a sign-in, so a start that finds many such sessions brings their
+//! processes up a few at a time, never all together, and a sign-in holds no slot. A resume a
 //! person's message or a held session asks for takes no slot and never waits behind them. A resume
 //! for a recurring job that fails is tried again at a later check, each wait twice the one before
 //! up to an hour.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::mutex_lock::lock;
+use tokio::sync::SemaphorePermit;
 
 use crate::idle_sleep::kept_schedules::holds_recurring_job;
+use crate::idle_sleep::openings::SessionStartTurn;
 use crate::idle_sleep::{SessionIdleSleep, SessionSleep, SleepPhase};
 
 /// How many queued resumes bring their processes up at once. Each slot is one provider process's
@@ -28,6 +35,14 @@ pub(super) struct ResumeRetry {
     checks_to_skip: u32,
 }
 
+/// The slot a queued resume of one session waits for inside its wake, once the session's account
+/// is free: the first take checks the resume is still due and moves the session to waking.
+pub(super) struct QueuedResumeTurn<'a> {
+    idle_sleep: &'a SessionIdleSleep,
+    session_id: SessionId,
+    is_taken: AtomicBool,
+}
+
 impl SessionIdleSleep {
     /// Queues the resume of sleeping `session_id` for its recurring job, unless one is queued
     /// already or the wait after its last failed resume still runs, which this check counts down.
@@ -41,34 +56,67 @@ impl SessionIdleSleep {
             .spawn(async move { idle_sleep.run_queued_resume(session_id).await });
     }
 
-    // Waits for a resume slot, then resumes `session_id` while it still sleeps with a live
-    // recurring job, no deferral and no wait after a failed resume, holding the slot until its
-    // process is up or failed. A session woken, forgotten or deferred meanwhile, or whose resume
-    // failed meanwhile, is left as it is, for a later check.
+    // Resumes `session_id` with a slot taken inside its wake once its account is free, while it
+    // still sleeps with a live recurring job, no deferral and no wait after a failed resume,
+    // holding the slot until its process is up or failed. A session woken, forgotten or deferred
+    // meanwhile, or whose resume failed meanwhile, is left as it is, for a later check.
     async fn run_queued_resume(&self, session_id: SessionId) {
-        // The slots close at the daemon's stop, which drops every resume still queued.
-        let Ok(_slot) = self.resume_slots.acquire().await else {
-            return;
+        let turn = QueuedResumeTurn {
+            idle_sleep: self,
+            session_id,
+            is_taken: AtomicBool::new(false),
         };
-        let is_due = {
-            let mut sessions = lock(&self.sessions);
-            let Some(entry) = sessions.get_mut(&session_id) else {
-                return;
-            };
-            let was_queued = std::mem::take(&mut entry.is_resume_queued);
-            let is_due = was_queued
-                && matches!(entry.phase, SleepPhase::Asleep)
-                && entry.deferred_runs.is_none()
-                && !entry.resume_retry.is_waiting()
-                && holds_recurring_job(&entry.kept_schedules);
-            if is_due {
-                entry.enter_waking(Vec::new());
-            }
-            is_due
-        };
-        if is_due {
-            self.resume(session_id).await;
+        self.resume_in_turn(session_id, Some(&turn)).await;
+    }
+}
+
+impl QueuedResumeTurn<'_> {
+    /// Whether a take found the resume due, so the session moved to waking.
+    pub(super) fn is_taken(&self) -> bool {
+        self.is_taken.load(Ordering::Acquire)
+    }
+
+    /// Lets the check queue the session's resume again, where its wake ended before any take
+    /// found it due.
+    pub(super) fn drop_unbegun(&self) {
+        if let Some(entry) = lock(&self.idle_sleep.sessions).get_mut(&self.session_id) {
+            entry.is_resume_queued = false;
         }
+    }
+
+    // Moves the session to waking where its queued resume is still due, answering whether it was.
+    fn begin_if_due(&self) -> bool {
+        let mut sessions = lock(&self.idle_sleep.sessions);
+        let Some(entry) = sessions.get_mut(&self.session_id) else {
+            return false;
+        };
+        let was_queued = std::mem::take(&mut entry.is_resume_queued);
+        let is_due = was_queued
+            && matches!(entry.phase, SleepPhase::Asleep)
+            && entry.deferred_runs.is_none()
+            && !entry.resume_retry.is_waiting()
+            && holds_recurring_job(&entry.kept_schedules);
+        if is_due {
+            entry.enter_waking(Vec::new());
+        }
+        is_due
+    }
+}
+
+impl SessionStartTurn for QueuedResumeTurn<'_> {
+    fn take(&self) -> BoxFuture<'_, Option<SemaphorePermit<'_>>> {
+        async move {
+            // The slots close at the daemon's stop, which drops every resume still queued.
+            let slot = self.idle_sleep.resume_slots.acquire().await.ok()?;
+            // A second take, the try after a deferral, finds the session waking already.
+            if self.is_taken() || self.begin_if_due() {
+                self.is_taken.store(true, Ordering::Release);
+                Some(slot)
+            } else {
+                None
+            }
+        }
+        .boxed()
     }
 }
 

@@ -38,7 +38,7 @@ use sidekicks_session::agent_tree::reattach::read_helpers_to_reattach;
 use sidekicks_session::console_state::read_session_mode;
 use sidekicks_session::directory::provider_port::OpeningToolServers;
 use sidekicks_session::idle_sleep::kept_schedules::read_session_schedules;
-use sidekicks_session::idle_sleep::openings::SessionProcessWaker;
+use sidekicks_session::idle_sleep::openings::{SessionProcessWaker, SessionStartTurn};
 use sidekicks_session::run::read::{RunStateReader, read_run_provider};
 use sidekicks_session::run::stored_leg::read_session_leg;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -667,9 +667,23 @@ impl ProviderSessions {
     }
 
     // Brings `session_id`'s process up for the idle sleep under the session's transition lock, once
-    // no sign-in or reset holds the account it starts on, since a driver's wake may start one too.
-    async fn wake(&self, session_id: SessionId) -> Result<SessionSleepState, ProviderSessionError> {
+    // no sign-in or reset holds the account it starts on, since a driver's wake may start one too,
+    // and then once `start_turn`, where given, is taken; a turn the start is no longer due for
+    // answers `Asleep` with nothing done.
+    async fn wake(
+        &self,
+        session_id: SessionId,
+        start_turn: Option<&dyn SessionStartTurn>,
+    ) -> Result<SessionSleepState, ProviderSessionError> {
         let _account_free = self.hold_start_account_free(session_id, None).await?;
+        // Taken once the account is free, so a sign-in's wait holds no turn.
+        let _turn = match start_turn {
+            Some(turn) => match turn.take().await {
+                Some(permit) => Some(permit),
+                None => return Ok(SessionSleepState::Asleep),
+            },
+            None => None,
+        };
         let _hold = self.deps.transition_lock.acquire(session_id).await;
         // Read under the lock, so a close that took it first refuses the wake.
         self.refuse_ended(session_id).await?;
@@ -694,11 +708,12 @@ impl ProviderSessions {
 }
 
 impl SessionProcessWaker for ProviderSessions {
-    fn wake_process(
-        &self,
+    fn wake_process<'a>(
+        &'a self,
         session_id: SessionId,
-    ) -> BoxFuture<'_, Result<SessionSleepState, Box<dyn Error + Send + Sync>>> {
-        async move { self.wake(session_id).await.map_err(Into::into) }.boxed()
+        start_turn: Option<&'a dyn SessionStartTurn>,
+    ) -> BoxFuture<'a, Result<SessionSleepState, Box<dyn Error + Send + Sync>>> {
+        async move { self.wake(session_id, start_turn).await.map_err(Into::into) }.boxed()
     }
 }
 
