@@ -662,6 +662,7 @@ pub(crate) fn test_thread_settings() -> CodexThreadSettings {
             working_directory: PathBuf::from("/work/repository"),
             git_common_folder: None,
             deny_paths: Vec::new(),
+            personal_denies: Vec::new(),
             command_channel_folder: PathBuf::from("/data/command-channels/session"),
         },
         command_environment: Vec::new(),
@@ -715,10 +716,22 @@ pub(crate) fn create_session_params(session_id: SessionId) -> CreateSessionParam
 /// Answers, as the service, the two `config/read`s a start, resume or fork sends first, of its
 /// folder and of no folder, each with an empty config.
 pub(crate) async fn answer_loaded_servers_reads(script: &mut ScriptedService) {
-    for _ in 0..2 {
+    answer_config_reads(script, 2).await;
+}
+
+/// Answers, as the service, the two `config/read`s of the person's Codex settings a start or
+/// resume sends before its servers' reads, on the account's home and on the person's own folder,
+/// each with an empty config.
+pub(crate) async fn answer_personal_denies_reads(script: &mut ScriptedService) {
+    answer_config_reads(script, 2).await;
+}
+
+// Answers the next `count` sent messages, each a `config/read`, with an empty config and layers.
+async fn answer_config_reads(script: &mut ScriptedService, count: usize) {
+    for _ in 0..count {
         let read = script.next_sent().await;
         assert_eq!(read["method"], "config/read");
-        script.answer(&read, &json!({"config": {}, "origins": {}}));
+        script.answer(&read, &json!({"config": {}, "origins": {}, "layers": []}));
     }
 }
 

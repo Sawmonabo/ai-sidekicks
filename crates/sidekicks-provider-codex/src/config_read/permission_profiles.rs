@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
 
-use crate::config_read::{CodexConfigLayer, unreadable_config_reply};
+use crate::config_read::{CodexConfigLayer, CodexConfigRead, unreadable_config_reply};
 use crate::session::errors::CodexError;
 
 /// The config key that selects a permission profile.
@@ -31,8 +31,11 @@ pub(crate) const CODEX_FULL_ACCESS_PROFILE: &str = ":danger-full-access";
 const PERMISSIONS_KEY: &str = "permissions";
 const FILESYSTEM_KEY: &str = "filesystem";
 
-// The sub-path of a scoped filesystem entry that names its path itself.
-const SCOPED_ROOT_SUBPATH: &str = ".";
+/// The sub-path of a scoped filesystem entry that names its path itself.
+pub(crate) const SCOPED_ROOT_SUBPATH: &str = ".";
+
+// The access word a filesystem entry denies with.
+const DENY_ACCESS: &str = "deny";
 
 /// The permission members of Codex's effective config, read raw from its extra members: the
 /// selected profile's name and every profile, `extends` unresolved; either absent or `null` where
@@ -245,5 +248,29 @@ pub(crate) fn resolve_filesystem_entries(
             }
         }
     }
+    Ok(entries)
+}
+
+/// The filesystem entries that deny in the profile `reply`'s enabled layers select, as
+/// [`resolve_filesystem_entries`] resolves them; none where those layers leave the profiles
+/// unselected. Fails with [`unreadable_config_reply`]'s failure where the reply lists no layers,
+/// and as [`resolve_filesystem_entries`] fails.
+pub(crate) fn resolve_selected_denies(
+    reply: &CodexConfigRead<CodexPermissionConfig>,
+) -> Result<Vec<CodexFilesystemEntry>, CodexError> {
+    let layers = reply
+        .layers
+        .as_deref()
+        .ok_or_else(unreadable_config_reply)?;
+    let Some(selected) = reply
+        .config
+        .default_permissions
+        .as_deref()
+        .filter(|_| selects_permission_profiles(layers))
+    else {
+        return Ok(Vec::new());
+    };
+    let mut entries = resolve_filesystem_entries(selected, reply.config.permissions.as_ref())?;
+    entries.retain(|entry| entry.access == DENY_ACCESS);
     Ok(entries)
 }

@@ -304,7 +304,7 @@ async fn serve_resumes(
     loop {
         let sent = script.next_sent().await;
         let answer = match sent["method"].as_str() {
-            Some("config/read") => json!({"config": {}, "origins": {}}),
+            Some("config/read") => json!({"config": {}, "origins": {}, "layers": []}),
             Some("thread/resume") => {
                 steps.push("resume".to_owned());
                 fork_reply(TEST_THREAD, &settings)

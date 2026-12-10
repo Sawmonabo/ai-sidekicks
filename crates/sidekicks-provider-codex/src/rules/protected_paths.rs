@@ -21,15 +21,10 @@ use super::listing::{
     CodexRuleListingSources, CodexRuleProject, HomeReplies, listable_path, listable_text, read_home,
 };
 use super::{CodexRulesError, ListingSource};
-use crate::config_read::permission_profiles::{
-    CodexPermissionConfig, resolve_filesystem_entries, selects_permission_profiles,
-};
+use crate::config_read::permission_profiles::{CodexPermissionConfig, resolve_selected_denies};
 use crate::config_read::{CodexConfigLayerSource, CodexConfigRead, unreadable_config_reply};
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
-
-// The access word a filesystem entry denies with.
-const DENY_ACCESS: &str = "deny";
 
 // Where one deny is set: a layer's file, or an administrator's settings of `kind` in no file.
 #[derive(PartialEq, Eq)]
@@ -104,23 +99,8 @@ fn read_denies(
     reply: &CodexConfigRead<CodexPermissionConfig>,
     path_rules: PathRules,
 ) -> Result<Vec<DenyEntry>, CodexRulesError> {
-    let layers = reply
-        .layers
-        .as_deref()
-        .ok_or_else(unreadable_config_reply)?;
-    let Some(selected) = reply
-        .config
-        .default_permissions
-        .as_deref()
-        .filter(|_| selects_permission_profiles(layers))
-    else {
-        return Ok(Vec::new());
-    };
     let mut denies = Vec::new();
-    for entry in resolve_filesystem_entries(selected, reply.config.permissions.as_ref())? {
-        if entry.access != DENY_ACCESS {
-            continue;
-        }
+    for entry in resolve_selected_denies(reply)? {
         let origin = reply
             .origins
             .get(&entry.origin_key())

@@ -226,6 +226,7 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
             working_directory: work.clone(),
             git_common_folder: None,
             deny_paths: Vec::new(),
+            personal_denies: Vec::new(),
             command_channel_folder: command_channel,
         },
         command_environment: environment,

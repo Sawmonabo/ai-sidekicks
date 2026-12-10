@@ -334,6 +334,7 @@ mod tests {
             working_directory: PathBuf::from("/work/app-feature"),
             git_common_folder: Some(Path::new(REPOSITORY).join(".git")),
             deny_paths: Vec::new(),
+            personal_denies: Vec::new(),
             command_channel_folder: PathBuf::from("/work/channel"),
         };
         let settings = CodexThreadSettings {
@@ -480,6 +481,7 @@ mod tests {
             working_directory: PathBuf::from("/work/app-feature"),
             git_common_folder: Some(Path::new(REPOSITORY).join(".git")),
             deny_paths: Vec::new(),
+            personal_denies: Vec::new(),
             command_channel_folder: PathBuf::from("/work/channel"),
         };
         let repository_root = codex_repository_root(&folders);

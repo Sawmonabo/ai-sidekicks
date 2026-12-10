@@ -141,7 +141,9 @@ pub(crate) async fn answer_as_codex_service(
             Some("config/read") if replies.config_read.is_some() => {
                 json!({"id": id, "result": replies.config_read})
             }
-            Some("config/read") => json!({"id": id, "result": {"config": {}, "origins": {}}}),
+            Some("config/read") => {
+                json!({"id": id, "result": {"config": {}, "origins": {}, "layers": []}})
+            }
             Some("thread/resume") if replies.resumed_turn.is_some() => {
                 match refuse_while_written(&request["params"], &replies) {
                     Some(refusal) => json!({"id": id, "error": refusal}),

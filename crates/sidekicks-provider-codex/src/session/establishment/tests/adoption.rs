@@ -365,7 +365,7 @@ pub(super) async fn adopt_continuing(
                     script.answer(&sent, &json!({"data": [{"hooks": hooks}]}));
                 }
                 (Some("config/read"), _) => {
-                    script.answer(&sent, &json!({"config": {}, "origins": {}}));
+                    script.answer(&sent, &json!({"config": {}, "origins": {}, "layers": []}));
                 }
                 (Some("thread/resume"), Some(helper)) => {
                     resumes.push(sent.clone());

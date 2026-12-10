@@ -185,7 +185,7 @@ async fn drive_resume(
 fn answer_resume_request(script: &ScriptedService, sent: &Value) {
     let answer = match sent["method"].as_str() {
         Some("thread/loaded/list") => json!({"data": [], "nextCursor": null}),
-        Some("config/read") => json!({"config": {}, "origins": {}}),
+        Some("config/read") => json!({"config": {}, "origins": {}, "layers": []}),
         Some("thread/resume") => resumed_thread(sent, &json!({"type": "idle"})),
         Some("thread/turns/list") => no_turns(),
         Some("thread/backgroundTerminals/list") => json!({"data": []}),

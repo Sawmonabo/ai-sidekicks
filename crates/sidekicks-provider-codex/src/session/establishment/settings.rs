@@ -1,7 +1,10 @@
 //! The settings a Codex session's conversation is started and resumed with: its folder, level,
-//! profile folders, the commands' environment, its helpers' role files, its tool servers and its
-//! memory switch, resolved afresh at every start and resume, with the session's step bound read
-//! beside them.
+//! profile folders with the person's own Codex denies, the commands' environment, its helpers'
+//! role files, its tool servers and its memory switch, resolved afresh at every start and resume,
+//! with the session's step bound read beside them.
+
+use std::path::Path;
+use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
@@ -18,8 +21,13 @@ use sidekicks_provider::spawn_environment::{
 };
 
 use crate::DESCRIPTOR;
+use crate::config_read::permission_profiles::{CodexPermissionConfig, resolve_selected_denies};
+use crate::config_read::read_codex_config;
 use crate::exec_relay::compose_codex_command_channel_folder;
-use crate::permission_level::CodexProfileFolders;
+use crate::permission_level::{CodexPersonalDeny, CodexProfileFolders};
+use crate::service::registry::CodexServiceRegistry;
+use crate::service::registry::personal_folder::read::PersonalFolderRead;
+use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::session::establishment::CodexSessionEstablishment;
 use crate::session::helper_roles::{
@@ -85,6 +93,12 @@ impl CodexSessionEstablishment {
             .resolve_credential_policy(posture.credential_policy_ref().as_str())
             .await
             .map_err(|error| config_error("credentialPolicy", "the credential list", error))?;
+        let personal_denies = read_codex_personal_denies(
+            &dependencies.services,
+            request.provider_account_id,
+            &context.working_directory,
+        )
+        .await?;
         // The account's own Codex home is the commands' too.
         let codex_home = context
             .account_folders
@@ -139,6 +153,7 @@ impl CodexSessionEstablishment {
                     .into_iter()
                     .map(|denied| denied.path)
                     .collect(),
+                personal_denies,
                 command_channel_folder: compose_codex_command_channel_folder(
                     &dependencies.command_channel_root,
                     request.session_id,
@@ -157,6 +172,52 @@ impl CodexSessionEstablishment {
             step_bound: context.step_bound,
         })
     }
+}
+
+// The denies of the profile the person's Codex settings select for `working_directory`, on the
+// account's own home and then on the person's own Codex folder, as the protected-path list reads
+// them, each once, read through `config/read` at each start: Codex merges the layers, and the
+// selected profile's `extends` chain is folded here. Fails as either read fails, Codex's own
+// refusal of the profiles among them.
+async fn read_codex_personal_denies(
+    services: &CodexServiceRegistry,
+    provider_account_id: &ProviderAccountId,
+    working_directory: &Path,
+) -> Result<Vec<CodexPersonalDeny>, CodexError> {
+    let mut denies = services
+        .read_on_account_home(provider_account_id, |service| {
+            read_selected_denies_on(service, working_directory)
+        })
+        .await?;
+    let personal_folder_denies = services
+        .read_on_personal_folder(PersonalFolderRead::Config, |service| {
+            read_selected_denies_on(service, working_directory)
+        })
+        .await?;
+    for deny in personal_folder_denies {
+        if !denies.contains(&deny) {
+            denies.push(deny);
+        }
+    }
+    Ok(denies)
+}
+
+// The denies the settings of `service`'s home select for `working_directory`.
+async fn read_selected_denies_on(
+    service: Arc<CodexService>,
+    working_directory: &Path,
+) -> Result<Vec<CodexPersonalDeny>, CodexError> {
+    let connection = service.connection()?;
+    let reply =
+        read_codex_config::<CodexPermissionConfig>(&connection, Some(working_directory), true)
+            .await?;
+    Ok(resolve_selected_denies(&reply)?
+        .into_iter()
+        .map(|entry| CodexPersonalDeny {
+            path: entry.path,
+            subpath: entry.subpath,
+        })
+        .collect())
 }
 
 /// What a resume composes its conversation's settings from.
