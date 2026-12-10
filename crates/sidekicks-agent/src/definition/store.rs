@@ -1,7 +1,7 @@
-//! The store over `agent_definitions`: create, update, delete and list, each write one write. The
-//! store mints every definition's id and writes the name's full-Unicode fold beside it; its read
-//! of the name's holder only names a conflict ahead of the write, and the unique index over the
-//! fold decides it.
+//! The store over `agent_definitions`: create, update, delete, orphan, reattach and list, each
+//! write one write. The store mints every definition's id and writes the name's full-Unicode fold
+//! beside it; its read of the name's holder only names a conflict ahead of the write, and the
+//! unique index over the fold decides it.
 
 use std::borrow::Cow;
 use std::io;
@@ -11,6 +11,7 @@ use std::sync::Arc;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use sidekicks_contracts::agent::definition::binding::AgentListedBindings;
+use sidekicks_contracts::agent::definition::refusal::AgentDefinitionUpdateRefusedReason;
 use sidekicks_contracts::agent::definition::{
     AgentAccentHue, AgentDefinitionId, AgentHooks, AgentMemoryScope, ToolName,
 };
@@ -32,6 +33,7 @@ use sidekicks_store::database::stored_column::{
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
+use crate::definition::record::RecordTable;
 use crate::errors::AgentDefinitionRefusal;
 
 /// The statements the store's reads prepare on a read connection: one definition, every
@@ -44,6 +46,11 @@ use crate::errors::AgentDefinitionRefusal;
     )
 )]
 pub(in crate::definition) const AGENT_DEFINITION_STORE_STATEMENT_CAPACITY: usize = 3;
+
+// The saved agents' rows are the records attached to a provider's agent file.
+const AGENT_DEFINITION_RECORDS: RecordTable = RecordTable {
+    table: "agent_definitions",
+};
 
 const ORIGIN_OURS: &str = "ours";
 const ORIGIN_PLUGIN: &str = "plugin";
@@ -354,6 +361,51 @@ impl AgentDefinitionStore {
             Err(error) if error.refused_statement_index().is_some() => {
                 Err(AgentDefinitionRefusal::NotFound { definition_id }.into())
             }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Leaves `definition_id` orphaned at `last_path`, the path its provider file was last known
+    /// at, keeping every field the record holds; a record moved or orphaned since is left as it is.
+    #[expect(dead_code, reason = "the agent file watch")]
+    pub(in crate::definition) async fn orphan(
+        &self,
+        definition_id: AgentDefinitionId,
+        last_path: &Path,
+    ) -> Result<(), AgentDefinitionStoreError> {
+        let orphan = AGENT_DEFINITION_RECORDS.orphan(definition_id.text().as_str(), last_path);
+        self.writer.write(vec![orphan]).await?;
+        Ok(())
+    }
+
+    /// Reattaches orphaned `definition_id` to the picked file at `path`, keeping its fields; the
+    /// file's own fields come in at the watch's next read of it. Fails with
+    /// [`AgentDefinitionRefusal::NotFound`] for a definition not on this machine and with
+    /// [`AgentDefinitionRefusal::UpdateRefused`] (`notOrphaned`) for one that is not orphaned,
+    /// writing nothing.
+    #[expect(dead_code, reason = "the agent definition handlers")]
+    pub(in crate::definition) async fn reattach(
+        &self,
+        definition_id: AgentDefinitionId,
+        path: &Path,
+    ) -> Result<StoredDefinition, AgentDefinitionStoreError> {
+        let stored = self.read_existing(definition_id).await?;
+        let not_orphaned = AgentDefinitionRefusal::UpdateRefused {
+            definition_id,
+            reason: AgentDefinitionUpdateRefusedReason::NotOrphaned,
+        };
+        if !stored.is_orphaned {
+            return Err(not_orphaned.into());
+        }
+        let reattach = AGENT_DEFINITION_RECORDS.reattach(definition_id.text().as_str(), path);
+        match self.writer.write(vec![reattach]).await {
+            Ok(_) => Ok(StoredDefinition {
+                source_path: path.to_path_buf(),
+                is_orphaned: false,
+                ..stored
+            }),
+            // Reattached, discarded or deleted since the read: no longer an orphaned record.
+            Err(error) if error.refused_statement_index().is_some() => Err(not_orphaned.into()),
             Err(error) => Err(error.into()),
         }
     }

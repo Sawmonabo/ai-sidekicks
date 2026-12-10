@@ -1,6 +1,8 @@
 //! The saved agents' refusals: a definition this machine does not hold, a name another definition
-//! in the same origin and scope holds, and a registry that could not be read.
+//! in the same origin and scope holds, an update the definition cannot take, and a registry that
+//! could not be read.
 
+use sidekicks_contracts::agent::definition::refusal::AgentDefinitionUpdateRefusedReason;
 use sidekicks_contracts::agent::definition::{AgentDefinitionId, ToolName};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 
@@ -23,6 +25,15 @@ pub enum AgentDefinitionRefusal {
         /// the read that names it.
         existing_definition_id: Option<AgentDefinitionId>,
     },
+    /// The update was refused: the definition is a plugin's agent, or a reattach named a record
+    /// that is not orphaned (`agent.definition.updateRefused`).
+    #[error("The saved agent {definition_id} cannot take that update.")]
+    UpdateRefused {
+        /// The definition.
+        definition_id: AgentDefinitionId,
+        /// Why.
+        reason: AgentDefinitionUpdateRefusedReason,
+    },
     /// The registry could not be read (`agent.definition.unreadable`).
     #[error("The saved agents could not be read.")]
     Unreadable,
@@ -34,6 +45,7 @@ impl AgentDefinitionRefusal {
         match self {
             Self::NotFound { .. } => RefusalCode::AgentDefinitionNotFound,
             Self::NameConflict { .. } => RefusalCode::AgentDefinitionNameConflict,
+            Self::UpdateRefused { .. } => RefusalCode::AgentDefinitionUpdateRefused,
             Self::Unreadable => RefusalCode::AgentDefinitionUnreadable,
         }
     }
