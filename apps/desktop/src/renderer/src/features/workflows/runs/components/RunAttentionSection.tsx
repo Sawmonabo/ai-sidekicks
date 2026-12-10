@@ -15,16 +15,16 @@ import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButt
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
 import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
-import { runCountWords, spentAccountWords } from "../../words.js";
+import { WAITING_ON_YOU_WORDS, runCountWords, spentAccountWords } from "../../words.js";
 import { partOfDayAt } from "../part-of-day.js";
 
 /**
- * The runs waiting on a person, in their own section above the runs table, exactly as the daemon
- * grouped them: the entries for a spent account first, each one line with how many runs it holds,
- * then one line per run, oldest first, naming the step that waits. The filters never narrow it.
- * With nothing waiting it reads `Nothing waiting`, and says how many runs this sitting answered
- * where there were any; while the read is in flight or has failed it says that instead, never
- * `Nothing waiting`.
+ * The runs waiting on a person, in their own section under the filters and above the runs table,
+ * exactly as the daemon grouped them: the entries for a spent account first, each one line with
+ * how many runs it holds, then one line per run, oldest first, naming the step that waits. The
+ * filters never narrow it. With nothing waiting it reads `Nothing waiting`, and says how many runs
+ * this sitting answered where there were any; while its read is asked again alone, or has failed,
+ * it says that instead, never `Nothing waiting`.
  */
 export function RunAttentionSection(props: {
   readonly state: PushDrivenReadState<WorkflowRunAttentionListResponse>;
@@ -44,7 +44,7 @@ export function RunAttentionSection(props: {
   return (
     <section className="meridian-workflows-attention" aria-labelledby={headingId}>
       <h2 id={headingId} className="meridian-visually-hidden">
-        Waiting on you
+        {WAITING_ON_YOU_WORDS}
       </h2>
       {state.kind === "not-loaded" ? (
         <LoadingNotice clock={props.clock} placement="block" title="Loading pending runs…" />

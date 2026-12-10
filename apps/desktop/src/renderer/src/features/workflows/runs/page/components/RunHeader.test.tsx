@@ -1,14 +1,8 @@
-// A run's header over contract-shaped runs from the fixture daemon: a waiting run says what it
-// waits on and when it resumes from its own step, or that no instant is armed, naming a spent
-// account by its label and its window's reset only where one is armed; a stopped step is
-// named by its node's kind; a going run reads its time so far, moving each second, and a finished
-// one how long it took; a run that joined a chain keeps who started it beside the link to the
-// chain's first run; a control the run's state does not allow stands refused with its reason and
-// never reaches the daemon, a failed run parked on its step offers Resume and Cancel and one that
-// ended refuses both; Re-run asks the daemon to re-run that very run and opens the run it
-// starts; only a finished run opens Review, on its own start and end snapshots,
-// `Open in Review` staying in place saying why when the end snapshot could not be taken; and a
-// link into a session the background service deleted stays on the page and says so on itself.
+// A run's header over contract-shaped runs from the fixture daemon: a control the run's state does
+// not allow stands refused with its reason and never reaches the daemon, a failed run parked on its
+// step offers Resume and Cancel and one that ended refuses both; Re-run asks the daemon to re-run
+// that very run and opens the run it starts; and a link into a session the background service
+// deleted stays on the page and says so on itself.
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
@@ -34,7 +28,7 @@ import { RunHeader } from "./RunHeader.js";
 
 const NODE_KINDS: Readonly<Record<string, string>> = {
   review: "agent.run",
-  summary: "developer.run-tests",
+  summary: "developer.runTests",
   approve: "human.approval",
 };
 

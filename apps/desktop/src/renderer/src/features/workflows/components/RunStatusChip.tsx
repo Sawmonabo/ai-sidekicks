@@ -5,18 +5,23 @@ import type {
 
 import { Chip, type ChipTone } from "#renderer/components/Chip/Chip.js";
 import { isPersonWaitCause } from "../runs/steps.js";
-import { RUN_STATUS_WORDS } from "../words.js";
+import { RUN_STATUS_WORDS, WAITING_ON_YOU_WORDS } from "../words.js";
 
 /**
- * A run's status as one chip. Amber only for a run waiting on a person, red for a run that
- * failed or crashed, the accent for one running; a run held on a spent account is not amber.
+ * A run's status as one chip. A run waiting on a person reads `Waiting on you` in amber, red marks
+ * a run that failed or crashed and the accent one running; a run held on a spent account reads
+ * `Waiting` and is not amber.
  */
 export function RunStatusChip(props: {
   readonly status: WorkflowRunStatus;
   readonly waitCause?: WorkflowWaitCause | undefined;
 }): React.JSX.Element {
+  const isWaitingOnPerson = props.status === "waiting" && isPersonWaitCause(props.waitCause);
   return (
-    <Chip tone={toneOf(props.status, props.waitCause)} label={RUN_STATUS_WORDS[props.status]} />
+    <Chip
+      tone={toneOf(props.status, props.waitCause)}
+      label={isWaitingOnPerson ? WAITING_ON_YOU_WORDS : RUN_STATUS_WORDS[props.status]}
+    />
   );
 }
 

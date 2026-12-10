@@ -1,14 +1,15 @@
 // `Retry from this step` acts only on the latest execution of a node whose step failed, on a run
 // no longer going: a run still going, a step that did not fail and an earlier pass a later one
 // superseded each refuse in their own words, so the panel never offers a retry that cannot act.
-// `Resume` acts on a waiting run only where a wait the person's answer does not lift holds it.
+// A run whose waits all need the person's answer waits on you, so its header draws `Cancel`
+// alone; a spent account's wait is what a Resume lifts.
 
 import { describe, expect, it } from "vitest";
 
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
 import { WORKFLOW_RUN_IDS, WORKFLOW_RUN_RECORDS } from "#fixtures/data/workflow/run/records.js";
-import { retryAvailability, runHeaderControlAvailability } from "./controls.js";
+import { retryAvailability, runHeaderControlAvailability, runHeaderControls } from "./controls.js";
 
 function fixtureRun(workflowRunId: string): WorkflowRunReadResponse {
   const record = WORKFLOW_RUN_RECORDS.find((run) => run.read.workflowRunId === workflowRunId);
@@ -59,8 +60,8 @@ describe("Retry from this step", () => {
   });
 });
 
-describe("Resume", () => {
-  it("refuses a run whose waiting steps all wait on the person, and acts on a spent account", () => {
+describe("a waiting run's header controls", () => {
+  it("are `Cancel` alone where every waiting step waits on the person; a spent account's take Resume", () => {
     for (const workflowRunId of [
       WORKFLOW_RUN_IDS.waitingApproval,
       WORKFLOW_RUN_IDS.waitingForm,
@@ -69,13 +70,12 @@ describe("Resume", () => {
     ]) {
       const run = fixtureRun(workflowRunId);
       expect(run.status).toBe("waiting");
-      expect(runHeaderControlAvailability("resume", run)).toStrictEqual({
-        kind: "refused",
-        reason: "Resume · this run is waiting on you",
-      });
+      expect(runHeaderControls(run)).toStrictEqual(["cancel"]);
     }
-    expect(
-      runHeaderControlAvailability("resume", fixtureRun(WORKFLOW_RUN_IDS.waitingAccount)),
-    ).toStrictEqual({ kind: "allowed" });
+    const heldOnAccount = fixtureRun(WORKFLOW_RUN_IDS.waitingAccount);
+    expect(runHeaderControls(heldOnAccount)).toStrictEqual(["rerun", "cancel", "resume"]);
+    expect(runHeaderControlAvailability("resume", heldOnAccount)).toStrictEqual({
+      kind: "allowed",
+    });
   });
 });

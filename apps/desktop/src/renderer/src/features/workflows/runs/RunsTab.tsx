@@ -1,11 +1,12 @@
-// The Runs tab's list: the attention section, the four filters, the note that the list is live
-// while the workflow stream is open, `Delete runs older than…` and the runs table. A filter set
-// matching nothing is not an empty list: the table gives way to a note in the filters' own words,
-// with `Clear filters` where the filters differ from the ones the tab opens on, and `No runs yet`
-// stands only when there is no run at all. The table reads a page at a time, `Load older runs` at
-// its foot reading the next, and a change of filters keeps the rows drawn until the new answer
-// replaces them. A page `Load older runs` could not read keeps the rows above it, with its error
-// and `Try again` below them.
+// The Runs tab's list: the four filters, the note that the list is live while the workflow stream
+// is open and `Delete runs older than…`, then under them the attention section and the runs table,
+// which appear together once both have been read, one `Loading…` standing for both until then.
+// A filter set matching nothing is not an empty list: the table gives way to a note in the
+// filters' own words, with `Clear filters` where the filters differ from the ones the tab opens
+// on, and `No runs yet` stands only when there is no run at all. The table reads a page at a time,
+// `Load older runs` at its foot reading the next, and a change of filters keeps the rows drawn
+// until the new answer replaces them. A page `Load older runs` could not read keeps the rows above
+// it, with its error and `Try again` below them.
 
 import type { WorkflowRunSummary } from "@ai-sidekicks/contracts/workflow/run/list";
 import type {
@@ -30,6 +31,7 @@ import { DeleteOlderRuns } from "./components/DeleteOlderRuns.js";
 import { RunAttentionSection } from "./components/RunAttentionSection.js";
 import { RunFilterBar } from "./components/RunFilterBar.js";
 import { RunsTable } from "./components/RunsTable.js";
+import { useHaveBothSettled } from "./hooks/useHaveBothSettled.js";
 import type { RunFiltersHold } from "./hooks/useRunFilters.js";
 import { useRunTimesNow } from "../hooks/useRunTimesNow.js";
 import { isGoing } from "./controls.js";
@@ -73,6 +75,7 @@ export function RunsTab(props: RunsTabProps): React.JSX.Element {
   const { filters, listState, attentionState } = props;
   const clock = useClock();
   const clockLocale = useClockLocale();
+  const haveBothSettled = useHaveBothSettled(listState, attentionState);
   // The first read's count stands; a later answer that changes it is said.
   useAnnounceWhenChanged(runsSettlementSentence(listState, props.runCountState), "polite", {
     isReadSettlement: true,
@@ -93,15 +96,6 @@ export function RunsTab(props: RunsTabProps): React.JSX.Element {
       {props.isRunMissing ? (
         <p className="meridian-workflows-runs__missing">That run is not here</p>
       ) : null}
-      <RunAttentionSection
-        state={attentionState}
-        readAgain={props.readAttentionAgain}
-        onOpenRun={props.onOpenRun}
-        nowMs={nowMs}
-        clockLocale={clockLocale}
-        clock={clock}
-        answeredCount={props.answeredCount}
-      />
       <div className="meridian-workflows-runs__toolbar">
         <RunFilterBar
           filters={filters.filters}
@@ -129,7 +123,25 @@ export function RunsTab(props: RunsTabProps): React.JSX.Element {
           attempt={filters.lastRefusal}
         />
       )}
-      <RunsList {...props} nowMs={nowMs} clock={clock} />
+      {/* Until both have settled, one line stands for the waiting section and the table. */}
+      {haveBothSettled ? (
+        <>
+          <RunAttentionSection
+            state={attentionState}
+            readAgain={props.readAttentionAgain}
+            onOpenRun={props.onOpenRun}
+            nowMs={nowMs}
+            clockLocale={clockLocale}
+            clock={clock}
+            answeredCount={props.answeredCount}
+          />
+          <RunsList {...props} nowMs={nowMs} clock={clock} />
+        </>
+      ) : (
+        <div className="meridian-workflows-runs__loading">
+          <LoadingNotice clock={clock} placement="block" title="Loading…" />
+        </div>
+      )}
     </div>
   );
 }

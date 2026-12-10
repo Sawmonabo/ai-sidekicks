@@ -39,6 +39,12 @@ export const RUN_STATUS_WORDS: Readonly<Record<WorkflowRunStatus, string>> = {
   crashed: "Crashed",
 };
 
+/**
+ * A run or step waiting on a person, as its chip, its step's eyebrow, the chain's question and the
+ * runs tab's waiting section read it.
+ */
+export const WAITING_ON_YOU_WORDS = "Waiting on you";
+
 /** A step's state as its node's ring and the step panel read it. */
 export const STEP_STATUS_WORDS: Readonly<Record<WorkflowStepStatus, string>> = {
   pending: "Idle",

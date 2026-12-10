@@ -17,6 +17,7 @@ import { ActionButton } from "#renderer/features/workflows/components/ActionButt
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { useWorkflowCommandTargets } from "#renderer/features/workflows/hooks/useWorkflowCommandTargets.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
+import { WAITING_ON_YOU_WORDS } from "#renderer/features/workflows/words.js";
 import { joinFigureSentence, type FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import { chainReceipt } from "../step/receipts.js";
 
@@ -118,7 +119,7 @@ function OpenChainQuestion(props: {
   return (
     <div className="meridian-workflow-run__chain-question" role="group" aria-label={sentence}>
       <span className="meridian-workflow-run__eyebrow meridian-workflow-run__eyebrow--attention">
-        Waiting on you
+        {WAITING_ON_YOU_WORDS}
       </span>
       <p className="meridian-workflow-run__chain-sentence">
         <FigureSentence parts={opening} />

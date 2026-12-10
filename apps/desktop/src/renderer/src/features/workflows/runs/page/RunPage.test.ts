@@ -118,7 +118,9 @@ describe("a run's page", () => {
     // A run held behind another run's chain question is answered there, not here.
     await navigate(mounted, workflowRunsRoute(WORKFLOW_RUN_IDS.chainHeld));
     await advanceScenarioUntil(mounted.engine, () => {
-      expect(screen.getByText(/holding its next run behind the chain's question/u)).toBeDefined();
+      expect(
+        document.querySelector(".meridian-workflow-run__controls .meridian-chip")?.textContent,
+      ).toBe("Waiting on you");
     });
     expect(mounted.commandTargets.answerThisRun.unavailable(document)).toBe(
       "This run is not waiting on you.",
