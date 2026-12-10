@@ -23,6 +23,7 @@ use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, S
 use sidekicks_contracts::mcp::event::McpSubscribeEmission;
 use sidekicks_contracts::mcp::governance::McpServerStatusChangedNotice;
 use sidekicks_contracts::mcp::server::McpServerStatus;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::{
     McpResourceList, McpResourceListRequest, McpResourceListResponse, McpServerSwitchScope,
@@ -38,6 +39,7 @@ use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
+use sidekicks_mcp::binding::session_tool_servers::McpSessionToolServers;
 use sidekicks_mcp::client::McpClient;
 use sidekicks_mcp::client::resources::McpServerResources;
 use sidekicks_mcp::status::notices::McpNoticeFeed;
@@ -72,6 +74,9 @@ pub(crate) struct McpServerMethods {
     pub(crate) spawner: Spawner,
     /// The event log's followers, on which a session's close drops its switch state.
     pub(crate) followers: Arc<SessionEventFollowers>,
+    /// The sets of tool servers sessions open with, which name the servers off for the app's
+    /// runs.
+    pub(crate) tool_servers: Arc<McpSessionToolServers>,
 }
 
 /// What the session's switches answered and who follows them, by session: one switch at a time
@@ -495,9 +500,9 @@ async fn compose_session_servers(
     switches: &SessionMcpSwitches,
     session_id: SessionId,
 ) -> Result<SessionMcpServerList, HandlerError> {
-    let (_, driver) = methods.sources.resolve_driver(session_id).await?;
+    let (provider, driver) = methods.sources.resolve_driver(session_id).await?;
     if let Some(project_servers) = driver.project_mcp_servers() {
-        return compose_project_servers(methods, &*project_servers, session_id).await;
+        return compose_project_servers(methods, &*project_servers, &provider, session_id).await;
     }
     let tool_servers = read_session_tool_servers(methods, session_id)
         .await?
@@ -547,22 +552,38 @@ async fn compose_session_servers(
 }
 
 // The rows `project_servers` lists for `session_id` from its live process or the report its
-// binding kept, none with no folder in place; a provider's switch applies at once, so none waits.
+// binding kept, none with no folder in place and none for a server of `provider` off for the app's
+// runs, which `Manage in Settings` turns back on; a provider's switch applies at once, so none
+// waits. Fails as the reads fail.
 async fn compose_project_servers(
     methods: &McpServerMethods,
     project_servers: &dyn ProjectMcpServers,
+    provider: &ProviderId,
     session_id: SessionId,
 ) -> Result<SessionMcpServerList, HandlerError> {
     let folder = read_tool_server_folder(methods, session_id).await?;
     let kept = read_session_reported_tool_servers(&methods.sources.pool, session_id)
         .await
         .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+    let off_for_runs: Vec<String> = methods
+        .tool_servers
+        .read_off_for_runs(provider)
+        .await
+        .map_err(|error| HandlerError::Internal(Box::new(error)))?
+        .iter()
+        .map(|binding| project_servers.reported_server_name(binding))
+        .collect();
     // No report yet reads as none; the list moves once the process reports.
     let servers: Vec<SessionMcpServer> = project_servers
         .read(session_id, folder, kept)
         .await?
         .unwrap_or_default()
         .into_iter()
+        .filter(|server| {
+            !off_for_runs
+                .iter()
+                .any(|name| name == server.server_name.as_str())
+        })
         .map(|server| SessionMcpServer {
             server_name: server.server_name,
             status: server.status,

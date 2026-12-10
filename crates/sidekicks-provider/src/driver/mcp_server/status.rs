@@ -9,7 +9,7 @@ use futures::future::{BoxFuture, ready};
 use serde_json::Value;
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::mcp::server::{
-    McpServerName, McpServerStatus, McpToolDescription, McpToolName,
+    McpServerBindingRef, McpServerName, McpServerStatus, McpToolDescription, McpToolName,
 };
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_DESCRIPTION_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -119,6 +119,12 @@ pub trait McpServerStatusSink: Send + Sync {
     /// provider's own list for the project.
     fn read_switch_offs(&self) -> BoxFuture<'static, SessionSwitchOffs> {
         ready(SessionSwitchOffs::Project).boxed()
+    }
+
+    /// The person's servers whose `On for runs` is off, which no session of the app starts, by
+    /// binding; a sink that keeps nothing answers none.
+    fn read_servers_off_for_runs(&self) -> BoxFuture<'static, Vec<McpServerBindingRef>> {
+        ready(Vec::new()).boxed()
     }
 }
 

@@ -2,12 +2,12 @@
 //! process on an account home never reads itself: the person's config file whole where it holds an
 //! `mcpServers` object, the working folder's own servers from it as written, and the project
 //! `.mcp.json` names it keeps out at start; and the servers the person switched off for the
-//! project, or in a chat the chat's own switch-offs, which the start mirrors into the account home
-//! the process runs on, so Claude Code starts none of them and a switch on in the session works in
-//! place. Claude Code honors the lists of the home the process runs on, whose settings are the copy
-//! of the person's own, and of the project's own settings itself. A file that cannot be read or
-//! written, or is not JSON, changes nothing and is recorded as a driver diagnostic; nothing here
-//! fails the start.
+//! project, or in a chat the chat's own switch-offs, and every server off for the app's runs, which
+//! the start mirrors into the account home the process runs on, so Claude Code starts none of them
+//! and a switch on in the session works in place. Claude Code honors the lists of the home the
+//! process runs on, whose settings are the copy of the person's own, and of the project's own
+//! settings itself. A file that cannot be read or written, or is not JSON, changes nothing and is
+//! recorded as a driver diagnostic; nothing here fails the start.
 
 use std::error::Error;
 use std::io;
@@ -33,6 +33,7 @@ use super::{
     read_json_value, read_raw_names,
 };
 use crate::DESCRIPTOR;
+use crate::mcp::precedence::claude_reported_server_name;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 
 /// The longest the mirror of the person's switch-offs waits for Claude Code's lock on the account
@@ -186,12 +187,13 @@ pub(crate) async fn read_claude_project_switch_offs(
 
 /// Makes the list of servers switched off for the project in the config of the account home the
 /// process runs on, `homes`' own, equal to the person's own list in `read`, or in a chat to the
-/// chat's own switch-offs, which `status_sink`, the process's leg, answers; writing only that
-/// list, so Claude Code starts none of them and its own switch in the session works in place.
-/// Nothing is written where the process runs on the person's own config, where the project's key
-/// or the person's config could not be read, or where a chat's own could not; a write that does
-/// not land is recorded under `provider_account_id`, the account the process runs on, and the
-/// process starts with the home's own list.
+/// chat's own switch-offs, which `status_sink`, the process's leg, answers, with every server off
+/// for the app's runs that the leg answers too; writing only that list, so Claude Code starts none
+/// of them and its own switch in the session works in place. Nothing is written where the process
+/// runs on the person's own config, where the project's key or the person's config could not be
+/// read, or where a chat's own could not; a write that does not land is recorded under
+/// `provider_account_id`, the account the process runs on, and the process starts with the home's
+/// own list.
 pub(crate) async fn mirror_claude_switch_offs(
     homes: &ClaudeSessionConfigHomes,
     read: &ClaudeSessionToolServers,
@@ -209,13 +211,21 @@ pub(crate) async fn mirror_claude_switch_offs(
         Some(sink) => sink.read_switch_offs().await,
         None => SessionSwitchOffs::Project,
     };
-    let server_names = match session_switch_offs {
+    let mut server_names = match session_switch_offs {
         SessionSwitchOffs::Project => switch_offs.server_names.clone(),
         SessionSwitchOffs::Chat(names) => {
             names.iter().map(|name| name.as_str().to_owned()).collect()
         }
         SessionSwitchOffs::Unread => return,
     };
+    if let Some(sink) = status_sink {
+        for binding in sink.read_servers_off_for_runs().await {
+            let server_name = claude_reported_server_name(&binding);
+            if !server_names.contains(&server_name) {
+                server_names.push(server_name);
+            }
+        }
+    }
     let outcome = edit_claude_project_switch_offs(
         own_config,
         &switch_offs.project_key,

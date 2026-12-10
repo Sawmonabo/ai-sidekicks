@@ -5,7 +5,8 @@
 //! with, and each relaunch a driver starts on its own or that keeps its binding, with the set the
 //! session's leg stored. The producer also keeps each whole list a process reports, where its
 //! driver hands one, on the process's binding, and answers a chat's process which servers it
-//! starts switched off: those the chat's newest kept list shows switched off.
+//! starts switched off: those the chat's newest kept list shows switched off; and every process
+//! which of the provider's servers are off for the app's runs.
 
 use std::error::Error;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,9 +15,11 @@ use std::sync::{Arc, OnceLock};
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, ready};
 
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_mcp::binding::session_tool_servers::McpSessionToolServers;
 use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_mcp::status::normalizer::{McpSessionAttribution, open_mcp_leg_status_producer};
 use sidekicks_provider::driver::mcp_server::project_servers::ReportedToolServer;
@@ -49,6 +52,8 @@ struct ReportedToolServerKeeper {
     session_id: SessionId,
     store: Arc<RuntimeBindingStore>,
     pool: Arc<DatabaseReadPool>,
+    tool_servers: Arc<McpSessionToolServers>,
+    provider: ProviderId,
     binding_id: RuntimeBindingId,
     // Whether the session is in a project, whose provider keeps its switch-offs itself.
     is_in_project: bool,
@@ -75,7 +80,7 @@ impl SessionDirectoryProviderPort {
     ) -> Result<SessionFunctionLegsFor, SessionDirectoryProviderPortError> {
         let attribution = McpSessionAttribution::new(
             Arc::clone(&self.deps.mcp_attribution),
-            provider,
+            provider.clone(),
             root,
             tool_servers,
         )
@@ -83,6 +88,7 @@ impl SessionDirectoryProviderPort {
         let tracker = Arc::clone(&self.deps.mcp_status);
         let store = Arc::clone(self.deps.binding_cursors.binding_store());
         let pool = Arc::clone(&self.deps.pool);
+        let composer = Arc::clone(&self.deps.mcp_tool_servers);
         let is_in_project = root.is_some();
         Ok(Arc::new(move |binding_id| ResumeFunctionLegs {
             on_mcp_server_status: Some(Arc::new(ReportedToolServerKeeper {
@@ -96,6 +102,8 @@ impl SessionDirectoryProviderPort {
                 session_id,
                 store: Arc::clone(&store),
                 pool: Arc::clone(&pool),
+                tool_servers: Arc::clone(&composer),
+                provider: provider.clone(),
                 binding_id: binding_id.clone(),
                 is_in_project,
                 kept: OnceLock::new(),
@@ -239,6 +247,25 @@ impl McpServerStatusSink for ReportedToolServerKeeper {
                     SessionSwitchOffs::Unread
                 }
             }
+        }
+        .boxed()
+    }
+
+    // A read that fails is logged, and the process starts with the provider's own lists alone.
+    fn read_servers_off_for_runs(&self) -> BoxFuture<'static, Vec<McpServerBindingRef>> {
+        let (tool_servers, provider) = (Arc::clone(&self.tool_servers), self.provider.clone());
+        async move {
+            tool_servers
+                .read_off_for_runs(&provider)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        provider = provider.as_str(),
+                        "the servers off for the app's runs could not be read for a process's start"
+                    );
+                    Vec::new()
+                })
         }
         .boxed()
     }

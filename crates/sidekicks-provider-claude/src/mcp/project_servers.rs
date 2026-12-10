@@ -7,14 +7,15 @@
 //! outside a session is the same config write alone. In a chat, a session in no project, the
 //! switch is the chat's own: `mcp_toggle` to its live process alone, nothing written to the
 //! person's config, answered once the process's report showing it is kept, which each later start
-//! of the chat mirrors into its account home.
+//! of the chat mirrors into its account home. A server's `On for runs`, the daemon's own switch,
+//! reaches each live session as the same `mcp_toggle`.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use futures::FutureExt as _;
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, join_all};
 use serde_json::{Map, Value};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
@@ -26,6 +27,7 @@ use sidekicks_provider::driver::mcp_server::project_servers::{
     ProjectMcpServers, ProjectToolServer, ReportedToolServer, SessionToolServerFolder,
 };
 use sidekicks_provider::driver::mcp_server::resources::not_a_session_server;
+use sidekicks_provider::driver::mcp_server::status::SessionSwitchOffs;
 use sidekicks_std::keyed_lock::KeyedLock;
 
 use self::config_switch::{ClaudeConfigSwitch, write_claude_config_switch};
@@ -187,6 +189,71 @@ impl ClaudeProjectServers {
         ))))
     }
 
+    // Carries `binding`'s run switch to each live session: off in each that runs it, on in each
+    // whose own list, the project's in the person's config or a chat's, does not hold it off.
+    async fn switch_live_sessions_for_runs(&self, binding: McpServerBindingRef, enabled: bool) {
+        // A name past the bound of every reported name runs in no session.
+        let Ok(server_name) = McpServerName::new(claude_reported_server_name(&binding)) else {
+            return;
+        };
+        let live_sessions = self
+            .parts
+            .get()
+            .map_or_default(|parts| parts.slots().live_sessions());
+        join_all(live_sessions.iter().map(|live| async {
+            let is_switched_other_way = live.reported_tool_servers().is_some_and(|servers| {
+                servers.iter().any(|server| {
+                    server.server_name == server_name && server.status.is_some() != enabled
+                })
+            });
+            if !is_switched_other_way
+                || (enabled && self.is_held_off_by_session(live, &server_name).await)
+            {
+                return;
+            }
+            if let Err(error) = switch_live_process(live, &server_name, enabled).await {
+                record_unheard_claude_failure(
+                    DriverDiagnosticKind::ProcessReportFailed,
+                    live.session_id,
+                    "the tool server's switch for runs",
+                    &error,
+                );
+            }
+        }))
+        .await;
+    }
+
+    // Whether `live`'s own list holds `server_name` off: its project's in the person's config, a
+    // chat's in its kept report. A list that cannot be read holds it off, so nothing comes back
+    // on by itself.
+    async fn is_held_off_by_session(
+        &self,
+        live: &LiveClaudeSession,
+        server_name: &McpServerName,
+    ) -> bool {
+        let Some(sink) = &live.spawn_bound_legs.on_mcp_server_status else {
+            return false;
+        };
+        match sink.read_switch_offs().await {
+            // A chat's kept report shows a server off for runs as off too, so a chat takes it back.
+            SessionSwitchOffs::Chat(_) => false,
+            SessionSwitchOffs::Unread => true,
+            SessionSwitchOffs::Project => {
+                let working_folder = &live.spawn_bound_legs.working_directory;
+                match self.project_config(working_folder).await {
+                    Ok((person_config, project_key)) => {
+                        read_claude_project_switch_offs(&person_config, &project_key)
+                            .await
+                            .map_or(true, |names| {
+                                names.iter().any(|name| name == server_name.as_str())
+                            })
+                    }
+                    Err(_unread) => true,
+                }
+            }
+        }
+    }
+
     // Switches `binding`'s server in the person's config alone, read back from the file.
     async fn switch_config_server(
         &self,
@@ -267,6 +334,14 @@ impl ProjectMcpServers for ClaudeProjectServers {
     ) -> BoxFuture<'_, Result<(), DriverError>> {
         self.switch_config_server(binding, working_folder, enabled)
             .boxed()
+    }
+
+    fn reported_server_name(&self, binding: &McpServerBindingRef) -> String {
+        claude_reported_server_name(binding)
+    }
+
+    fn switch_for_runs(&self, binding: McpServerBindingRef, enabled: bool) -> BoxFuture<'_, ()> {
+        self.switch_live_sessions_for_runs(binding, enabled).boxed()
     }
 }
 

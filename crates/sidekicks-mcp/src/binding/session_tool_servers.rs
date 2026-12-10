@@ -110,6 +110,34 @@ impl McpSessionToolServers {
         )
     }
 
+    /// The bindings of `provider` whose switch the daemon keeps and whose `On for runs` is off,
+    /// which no session of the app starts, read once the table's first fill of the provider ended
+    /// as [`Self::compose`] reads it. Fails as `compose` fails.
+    pub async fn read_off_for_runs(
+        &self,
+        provider: &ProviderId,
+    ) -> Result<Vec<McpServerBindingRef>, McpSessionToolServersError> {
+        match self.table.wait_for_first_fill(provider).await {
+            McpFirstFill::Filled => {}
+            McpFirstFill::Failed => self.refill(provider).await?,
+        }
+        let declarations = self.table.config_declarations(provider);
+        let stored = self.store.read_provider_bindings(provider).await?;
+        Ok(
+            resolve_declared_rows(declarations.iter().collect(), Some(&stored))
+                .into_iter()
+                .filter(|row| {
+                    row.declaration.is_switch_kept_by_daemon
+                        && row
+                            .stored
+                            .as_ref()
+                            .is_some_and(|stored| stored.enabled_override == Some(false))
+                })
+                .map(|row| row.declaration.binding)
+                .collect(),
+        )
+    }
+
     // Reads `provider` through the inventory under its hold, unless an opening that held it first
     // already refilled the table, so the openings that meet one failed fill share one read.
     async fn refill(&self, provider: &ProviderId) -> Result<(), McpSessionToolServersError> {

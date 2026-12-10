@@ -17,6 +17,8 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_ipc::stream::feed::{CreditGate, Feed};
 use sidekicks_mcp::binding::resolver::McpAttributionTable;
+use sidekicks_mcp::binding::session_tool_servers::McpSessionToolServers;
+use sidekicks_mcp::binding::store::McpBindingStore;
 use sidekicks_mcp::client::McpClient;
 use sidekicks_mcp::status::normalizer::{McpSessionAttribution, open_mcp_leg_status_producer};
 use sidekicks_mcp::status::open_test_tracker;
@@ -40,6 +42,7 @@ use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::{
     TestDatabase, insert_lead, test_run_id, test_session_id,
 };
+use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 use sidekicks_store::events::session::followers::SessionEventFollowers;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 
@@ -337,6 +340,20 @@ async fn session_reading(
         ),
         spawner: Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts"),
         followers: Arc::new(SessionEventFollowers::default()),
+        tool_servers: Arc::new(McpSessionToolServers::new(
+            Arc::new(McpAttributionTable::default()),
+            McpBindingStore::new(
+                Arc::new(
+                    DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
+                        .await
+                        .expect("the writer opens its database"),
+                ),
+                Arc::new(DatabaseReadPool::new(
+                    database.path(),
+                    DRIVER_METHODS_STATEMENT_CAPACITY,
+                )),
+            ),
+        )),
     });
     Fixture {
         _database: database,

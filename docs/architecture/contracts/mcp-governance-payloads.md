@@ -533,8 +533,12 @@ interface McpLiveApplicationResult {
 // `plugin`, `connector` or `managed` binding is a schema-level rejection; setEnabled takes any
 // McpServerBindingRef, and on a `plugin` binding it is the daemon's own switch and on a `connector`
 // or `managed` one the daemon's own switch for its projectRoot, neither writing provider
-// configuration. On the three writable scopes, upsertServer, removeServer and setEnabled write the
-// provider's own configuration, each provider through its own mechanism:
+// configuration. A Claude Code `user` or `plugin` binding's switch with no projectRoot is the
+// daemon's own too, `On for runs`: off keeps the server out of every Claude Code session the app
+// starts, mirrored into each process's account home at its start and sent to each live session
+// as its `mcp_toggle`, with no row in a session's list. On the three writable scopes,
+// upsertServer, removeServer and setEnabled write the provider's own configuration, each provider
+// through its own mechanism:
 // Claude Code adds and updates by a guarded edit of the entry (`mcpServers` in `~/.claude.json`
 // under Claude Code's own lock, the project's entry there for `local`, `<project>/.mcp.json` for
 // `project`), read back with `claude mcp get`, and removes through `claude mcp remove --scope

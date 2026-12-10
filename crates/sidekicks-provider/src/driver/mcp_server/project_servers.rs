@@ -91,4 +91,13 @@ pub trait ProjectMcpServers: Send + Sync {
         working_folder: PathBuf,
         enabled: bool,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
+
+    /// The name the provider reports `binding`'s server under in a session's list.
+    fn reported_server_name(&self, binding: &McpServerBindingRef) -> String;
+
+    /// Carries `binding`'s `On for runs` switch, already kept by the daemon, to every live session
+    /// of the provider, each at its next turn: off in each, on only in each whose own list does
+    /// not hold the server off. A session the switch does not reach is recorded and keeps what it
+    /// had until its next start, which takes the switch.
+    fn switch_for_runs(&self, binding: McpServerBindingRef, enabled: bool) -> BoxFuture<'_, ()>;
 }

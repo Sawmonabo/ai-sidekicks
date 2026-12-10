@@ -808,6 +808,7 @@ pub(crate) async fn register_method_inputs(
                 client: Arc::clone(&mcp_client),
                 spawner: resource_copy_spawner,
                 followers: Arc::clone(&database.followers),
+                tool_servers: Arc::clone(&mcp.session_tool_servers),
             },
             session_goals: Arc::new(SessionGoals {
                 pool: Arc::clone(&reads),

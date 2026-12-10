@@ -58,7 +58,8 @@ impl McpMutationService {
     /// Switches `request`'s binding on or off: in the provider's config where it keeps the switch;
     /// for a project, the root the request names or the one the binding is declared at, through
     /// the provider's own switch where it keeps a project's switch of the person's servers; else
-    /// in the daemon's own store with no provider call. Refuses as [`Self::delete`] does, with the
+    /// in the daemon's own store with no provider call, where such a provider's switch for runs
+    /// also reaches its live sessions. Refuses as [`Self::delete`] does, with the
     /// provider's refusal where its project switch did not land, and with
     /// [`McpRefusal::ProjectNotFound`] where a per-project switch names a root no attached project
     /// is at.
@@ -127,10 +128,16 @@ impl McpMutationService {
                 .then_some(McpDaemonSwitch::Binding),
         };
         if let Some(daemon_switch) = daemon_switch {
+            let is_for_runs = matches!(daemon_switch, McpDaemonSwitch::Binding);
             let answer = self
                 .parts
                 .commit_daemon_switch(&intent, &binding, wanted, daemon_switch)
                 .await?;
+            // Where the provider's sessions load the person's servers themselves, the switch for
+            // runs also reaches each of its live sessions.
+            if is_for_runs && let Some(project_servers) = driver.project_mcp_servers() {
+                project_servers.switch_for_runs(binding, wanted).await;
+            }
             return response_of(answer);
         }
         let before = observe_before(driver, &binding).await?;
