@@ -139,6 +139,8 @@ impl CodexConversationRewind {
             }),
             Some(CodexCut::AlreadyMade) => Ok(RewindConversationResult::TargetNotHeld {
                 fallback_action: Some(REWIND_TARGET_UNKNOWN.to_owned()),
+                // The undo adopts the cut Codex already made, so nothing restarts.
+                can_restart_at_message: false,
             }),
             Some(CodexCut::NoTurn) => Ok(degraded(REWIND_TARGET_UNKNOWN)),
         }

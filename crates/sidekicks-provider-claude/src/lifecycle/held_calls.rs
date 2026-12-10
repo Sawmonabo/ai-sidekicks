@@ -415,7 +415,10 @@ impl ClaudeDriver {
                 },
                 provider_session_id: resume_handle.clone(),
                 account: ClaudeProcessAccount::new(Some(account.clone())),
-                conversation: ClaudeConversationStart::Resume { resume_handle },
+                conversation: ClaudeConversationStart::Resume {
+                    resume_handle,
+                    is_copy: false,
+                },
                 listener,
                 turn_holds: None,
                 messaging_socket: None,

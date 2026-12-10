@@ -34,6 +34,7 @@ pub(crate) mod forks;
 pub(crate) mod lines;
 pub(crate) mod peer_replies;
 pub(crate) mod plans;
+pub(crate) mod title;
 
 /// The turns of one conversation, as the Agent SDK reads its messages.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -109,6 +110,8 @@ struct ConversationEntry {
     attachment: Option<ConversationAttachment>,
     #[serde(rename = "mergedSendUuids", default, deserialize_with = "read_lenient")]
     merged_send_uuids: Option<LenientList<String>>,
+    #[serde(rename = "customTitle", default, deserialize_with = "read_lenient")]
+    custom_title: Option<String>,
 }
 
 // The row a fork copied an entry from, in the conversation it forked.

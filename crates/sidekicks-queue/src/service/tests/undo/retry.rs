@@ -112,6 +112,7 @@ async fn a_retried_undo_ends_applied(#[case] first_attempt: FirstAttempt) {
         if is_refused {
             Ok(RewindConversationResult::TargetNotHeld {
                 fallback_action: Some(NOT_HELD.to_owned()),
+                can_restart_at_message: false,
             })
         } else if is_forked_first && counted.fetch_add(1, Ordering::SeqCst) == 0 {
             fork_answer()

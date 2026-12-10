@@ -191,6 +191,18 @@ impl ClaudeSentPrompts {
             .map(|(uuid, _prompt)| uuid.as_str())
     }
 
+    /// The uuids of the messages written to the session's process that Claude Code has not yet
+    /// reported taken, oldest first.
+    pub(crate) fn untaken_for_session(&self, session_id: SessionId) -> Vec<String> {
+        self.written_by_session
+            .get(&session_id)
+            .into_iter()
+            .flatten()
+            .filter(|uuid| self.unreported.contains_key(uuid.as_str()))
+            .cloned()
+            .collect()
+    }
+
     /// The message that opens the session's turn starting now, its user message's uuid: the
     /// oldest message sent to its process since its last turn opened that is no steer; `None` for
     /// a turn Claude Code started itself. The rest are forgotten here: those Claude Code took into

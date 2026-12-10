@@ -66,7 +66,7 @@ async fn stop_task_a_in_the_resumed_process(
 ) {
     assert!(matches!(
         &start.conversation,
-        ClaudeConversationStart::Resume { resume_handle }
+        ClaudeConversationStart::Resume { resume_handle, .. }
             if resume_handle == STORED_CONVERSATION
     ));
     let text = helper_started("task-A", "mcp_task", "call-A").to_string();

@@ -72,6 +72,9 @@ pub struct UndoHold {
     hold_id: LeadHoldId,
     // The queue the drop lets the hold go through; empty once a release took the hold.
     queue: Weak<RunQueue>,
+    // Whether the person agreed to restart the provider at the message, for a cut it cannot make
+    // in place.
+    is_restart_agreed: bool,
 }
 
 /// What a conversation cut did.
@@ -207,6 +210,7 @@ impl RunQueue {
             undo_key,
             hold_id,
             queue: self.this.clone(),
+            is_restart_agreed: false,
         };
         let compactions = self.delivery.hold_lead(&hold, hold_id).await;
         // The lead hold keeps every send and start back, so the queue lock is let go before the
@@ -265,6 +269,8 @@ impl RunQueue {
                 target_message_id: message_id.to_string(),
                 target_turn_opener_id: opener_id.map(|opener_id| opener_id.to_string()),
                 target_turn_id: turn_id,
+                // A read cuts nothing, so it restarts nothing.
+                is_restart_agreed: false,
             })
         };
         let presence = read(
@@ -329,6 +335,7 @@ impl RunQueue {
         self.cut_and_record(
             hold.session_id,
             Some(&hold.undo_key),
+            hold.is_restart_agreed,
             reach,
             companions,
             provider_cut,
@@ -338,11 +345,13 @@ impl RunQueue {
     }
 
     // The cut `cut_conversation` makes of `session_id`'s conversation, recorded under `undo_key`
-    // with `edited`'s resend where an undo makes it, and with neither for a cut no undo asked.
+    // with `edited`'s resend where an undo makes it, and with neither for a cut no undo asked; the
+    // provider restarts at the message only where `is_restart_agreed`.
     async fn cut_and_record(
         &self,
         session_id: SessionId,
         undo_key: Option<&ClientUuid>,
+        is_restart_agreed: bool,
         reach: &ReachRead,
         companions: RollbackCompanions,
         mut provider_cut: ProviderCut,
@@ -365,6 +374,7 @@ impl RunQueue {
                 .message_turn_opener_id
                 .map(|opener_id| opener_id.to_string()),
             target_turn_id: reach.message_turn_id.clone(),
+            is_restart_agreed,
         };
         let mut fork = None;
         if provider_cut == ProviderCut::ToMake {
@@ -380,7 +390,9 @@ impl RunQueue {
                 }
                 // The provider changed nothing: its record tells a cut it already made from a
                 // message it holds where its cut does not find it.
-                RewindConversationResult::TargetNotHeld { fallback_action } => {
+                RewindConversationResult::TargetNotHeld {
+                    fallback_action, ..
+                } => {
                     provider_cut = self
                         .ask_provider_cut(session_id, rewind.binding_id.clone(), reach)
                         .await?;
@@ -658,6 +670,13 @@ pub(crate) fn cut_before(checkpoint: &Checkpoint) -> RunCut {
 }
 
 impl UndoHold {
+    /// Records the person's agreement to restart the provider at the message, given once the
+    /// undo's stops cover every command and agent the session runs, or nothing runs: the cut then
+    /// restarts the provider where it cannot cut in place.
+    pub fn agree_to_restart(&mut self) {
+        self.is_restart_agreed = true;
+    }
+
     // Takes the hold for a release, so its drop lets nothing go.
     fn take(mut self) -> (SessionId, ClientUuid, LeadHoldId) {
         self.queue = Weak::new();

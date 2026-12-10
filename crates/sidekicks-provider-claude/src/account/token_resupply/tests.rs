@@ -57,7 +57,7 @@ async fn a_resupplied_token_relaunches_each_live_session_on_the_account() {
 
     assert!(matches!(
         &relaunched.conversation,
-        ClaudeConversationStart::Resume { resume_handle } if *resume_handle == conversation
+        ClaudeConversationStart::Resume { resume_handle, .. } if *resume_handle == conversation
     ));
     assert_eq!(relaunched.account.read(), Some(account.clone()));
     assert_eq!(

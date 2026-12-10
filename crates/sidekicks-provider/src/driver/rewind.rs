@@ -27,6 +27,10 @@ pub struct RewindConversationParams {
     /// The provider's id of the turn that message opened or steered, as the daemon's log recorded
     /// its start, so a driver whose own record lost the message finds its turn by id.
     pub target_turn_id: Option<ProviderTurnId>,
+    /// Whether the person agreed to restart the provider at the message, which ends every command
+    /// and agent the session runs: the cut in place is always sent first, and only a refusal the
+    /// driver can answer by restarting on a copy of the conversation goes on to that restart.
+    pub is_restart_agreed: bool,
 }
 
 /// What a rewind did: a cut landed in place or on a fork the session restarts on, a fallback the
@@ -52,6 +56,9 @@ pub enum RewindConversationResult {
     TargetNotHeld {
         /// The refusal, as the fallback a `Degraded` names.
         fallback_action: Option<String>,
+        /// Whether the driver can restart the provider at the message instead, once the person
+        /// agrees to what the restart stops.
+        can_restart_at_message: bool,
     },
 }
 

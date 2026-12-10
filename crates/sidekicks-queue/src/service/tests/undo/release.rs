@@ -19,13 +19,15 @@ use sidekicks_contracts::session::restore::SessionRestoreResend;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::ports::MessageGivenBackListener;
 use sidekicks_provider::driver::test_registry::bind_run_to_first_provider;
+use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::engine::undo::RollbackCompanions;
 use tokio::time::{sleep, timeout};
 
 use super::super::{DriverCalls, HELD_WATCH, WAIT, client_key, fixture, recording_driver};
-use super::{Fixture, applied_in_place, device, scene};
+use super::{Fixture, applied_in_place, applied_on_fork, device, scene};
 use crate::error::QueueError;
 use crate::service::undo::ProviderCut;
 
@@ -184,6 +186,66 @@ async fn a_send_during_an_undo_waits_and_follows_the_edit(#[case] route: HeldRou
             Some(&(held_run_id, resent.id))
         );
     }
+}
+
+// Two messages the provider was handed and gave back unsent when the undo restarted it on a fork
+// wait under the undo's hold and reach the restarted process once each, in send order, only at the
+// hold's release. Killed by a give-back that hands them again before the release, and by a second
+// hand of either.
+#[tokio::test]
+async fn the_untaken_prompts_are_handed_to_the_fork_once_at_the_holds_release() {
+    let fork_binding_id = mint_runtime_binding_id();
+    let scene = scene(applied_on_fork(&fork_binding_id, "fork-conversation")).await;
+    let fixture = &scene.fixture;
+    let first = fixture.send().await.expect("the first message is taken");
+    let second = fixture.send().await.expect("the second message is taken");
+    fixture.queue.delivery.settle(fixture.session_id).await;
+    let handed_before = scene.calls.steers();
+    let hold = fixture
+        .queue
+        .hold_for_undo(fixture.session_id, client_key())
+        .await;
+    let reach = scene.reach().await;
+    fixture
+        .queue
+        .cut_conversation(
+            &hold,
+            &reach,
+            RollbackCompanions::default(),
+            ProviderCut::ToMake,
+            None,
+        )
+        .await
+        .expect("the cut applies on the fork");
+    // As the driver gives them back once the old process is stopped.
+    for message_id in [first, second] {
+        fixture
+            .queue
+            .delivery
+            .message_given_back(fixture.session_id, &message_id.to_string());
+    }
+    sleep(HELD_WATCH).await;
+    fixture.queue.delivery.settle(fixture.session_id).await;
+    let handed_while_held = scene.calls.steers();
+
+    fixture
+        .queue
+        .release_undo_hold(hold, None, device())
+        .await
+        .expect("the release lets the session go");
+    fixture.queue.delivery.settle(fixture.session_id).await;
+
+    assert_eq!(handed_before, [(first, false), (second, false)]);
+    assert_eq!(handed_while_held, handed_before);
+    assert_eq!(
+        scene.calls.steers(),
+        [
+            (first, false),
+            (second, false),
+            (first, false),
+            (second, false)
+        ]
+    );
 }
 
 // A paused run stopped after the release reserved its edit, before its resume read it, never

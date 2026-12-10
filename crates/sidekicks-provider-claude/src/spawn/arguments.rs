@@ -44,6 +44,10 @@ pub(crate) enum ClaudeConversationStart {
     Resume {
         /// The conversation resumed.
         resume_handle: String,
+        /// Whether the conversation is a copy just made of another, so Claude Code neither
+        /// continues the last turn of the one it was copied from nor runs a tool call a hook
+        /// deferred in it.
+        is_copy: bool,
     },
     /// A fork of a conversation at one message, the successor of a rewind, which discards the turn
     /// of one prompt.
@@ -183,14 +187,25 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
     arguments
 }
 
-fn conversation_arguments(conversation: &ClaudeConversationStart) -> Vec<&str> {
+/// The arguments that open `conversation` on a process's command line.
+pub(crate) fn conversation_arguments(conversation: &ClaudeConversationStart) -> Vec<&str> {
     match conversation {
         ClaudeConversationStart::New {
             provider_session_id,
         } => vec!["--session-id", provider_session_id.as_str()],
-        ClaudeConversationStart::Resume { resume_handle } => {
-            vec!["--resume", resume_handle.as_str()]
-        }
+        ClaudeConversationStart::Resume {
+            resume_handle,
+            is_copy: false,
+        } => vec!["--resume", resume_handle.as_str()],
+        ClaudeConversationStart::Resume {
+            resume_handle,
+            is_copy: true,
+        } => vec![
+            "--resume",
+            resume_handle.as_str(),
+            "--session-began-as-copy",
+            "1",
+        ],
         ClaudeConversationStart::Unkept {
             resume_handle: None,
         } => vec!["--no-session-persistence"],

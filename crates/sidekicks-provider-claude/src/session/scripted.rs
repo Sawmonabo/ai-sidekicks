@@ -26,6 +26,7 @@ use sidekicks_provider::driver::session_control::CreateSessionParams;
 use sidekicks_provider::driver::test_registry::{
     new_agent_id, new_run_id, new_session_id, test_driver_services,
 };
+use sidekicks_provider::port::bun_program::BunProgram;
 use sidekicks_provider::port::run_host::test_host::RecordingRunEngine;
 use sidekicks_provider::pricing::store::HeldPriceList;
 use sidekicks_provider::pricing::test_fixture::{ListServer, started_list};
@@ -47,8 +48,8 @@ use self::channel::ScriptedChannel;
 use self::daemon_services::{
     RecordingPorts, RecordingUsage, ScriptedAttachments, test_callback_tool_binding,
 };
-use self::driver::{ScriptedDriver, create_params};
-use self::starts::SCRIPTED_BUILD_VERSION;
+use self::driver::{RecordedRelaunches, ScriptedDriver, create_params};
+use self::starts::{SCRIPTED_BUILD_VERSION, ScriptedStarts};
 use crate::DESCRIPTOR;
 use crate::delivery::requests::ClaudeInboundRequests;
 use crate::delivery::stream::ClaudeSessionStream;
@@ -121,6 +122,12 @@ pub(crate) struct ScriptedSession {
     pub(crate) price_list: Arc<PortRegistration<Arc<HeldPriceList>>>,
     /// The daemon's data folder the driver runs over.
     pub(crate) data_folder: PathBuf,
+    /// Every process start the driver makes after the session's own.
+    pub(crate) starts: Arc<ScriptedStarts>,
+    /// The relaunches the driver reported to the session directory.
+    pub(crate) relaunches: Arc<RecordedRelaunches>,
+    /// Where a test registers the daemon's bun.
+    pub(crate) bun_program: Arc<PortRegistration<Arc<dyn BunProgram>>>,
     listener: Arc<dyn ClaudeProcessListener>,
     control_frames: Mutex<ClaudeControlFrameReader>,
     // How many control requests the session's start wrote.
@@ -262,6 +269,7 @@ impl ScriptedSession {
             usage,
             attachments,
             wall_clock,
+            relaunches,
             home,
             folder,
             database,
@@ -327,7 +335,10 @@ impl ScriptedSession {
             interventions: Arc::clone(&parts.interventions),
             wall_clock,
             price_list: Arc::clone(&driver_ports.price_list),
+            bun_program: Arc::clone(&driver_ports.bun_program),
             data_folder,
+            starts,
+            relaunches,
             parts,
             listener: started.listener,
             control_frames: Mutex::new(control_frames),

@@ -145,7 +145,15 @@ impl RunQueue {
         };
         let provider_cut = self.read_provider_cut(session_id, &reach).await?;
         match self
-            .cut_and_record(session_id, None, &reach, companions, provider_cut, None)
+            .cut_and_record(
+                session_id,
+                None,
+                false,
+                &reach,
+                companions,
+                provider_cut,
+                None,
+            )
             .await?
         {
             ConversationCut::Applied { .. } => self.recorder.raise_committed(&owed.taken, false),

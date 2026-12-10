@@ -28,11 +28,13 @@ use tokio::time::{Instant, timeout_at};
 use super::held_calls::{HELD_TASK_STOP_BOUND, stop_held_tasks};
 use super::{ClaudeDriver, ClaudeSessionParts, internal};
 use crate::delivery::mcp_tasks::restore::ClaudeHeldCallSettle;
+use crate::run::rewind::fork::ClaudeForkRestart;
 use crate::run::rewind::read_claude_rewind_target;
 use crate::session::conversation_file::{conversation_file_of, find_claude_taken_messages};
 use crate::session::conversation_home::read_claude_conversation_home;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::establishment::ClaudeResumeAnswer;
+use crate::session::establishment::resume::ClaudeResumedConversation;
 use crate::session::naming::{
     name_claude_session, stored_claude_conversation, tell_live_claude_session_name,
 };
@@ -63,7 +65,10 @@ impl ClaudeDriver {
     ) -> Result<DriverResumeResult, DriverError> {
         let parts = self.parts()?;
         let session_id = params.session_id;
-        let answer = parts.establishment.resume(params).await?;
+        let answer = parts
+            .establishment
+            .resume(params, ClaudeResumedConversation::Kept)
+            .await?;
         if answer.has_started_process {
             parts.restarts.forget_crash_marks(session_id);
         }
@@ -83,7 +88,11 @@ impl ClaudeDriver {
         let session_id = params.session_id;
         parts.restarts.clear_crash_window(session_id);
         // A resume the daemon could not yet take leaves no crash loop behind either.
-        let answer = match parts.establishment.resume(params).await {
+        let answer = match parts
+            .establishment
+            .resume(params, ClaudeResumedConversation::Kept)
+            .await
+        {
             Ok(answer) => answer,
             Err(error) => {
                 parts.restarts.forget_crash_marks(session_id);
@@ -147,18 +156,25 @@ impl ClaudeDriver {
         parts.establishment.fork(params, predecessor).await
     }
 
-    /// Cuts the live conversation in place before the person's message, and reads the session's
-    /// context again once the cut landed.
+    /// Cuts the live conversation before the person's message, in place, or on a fork Claude Code
+    /// restarts on where the person agreed, and reads the session's context again once a cut in
+    /// place landed.
     pub(crate) async fn rewind_conversation(
         &self,
         params: RewindConversationParams,
     ) -> Result<RewindConversationResult, DriverError> {
         let parts = self.parts()?;
         let live = parts.run_start.live_session(params.session_id)?;
-        let result = parts.cuts.rewind(&live, &params.target_message_id).await?;
+        let restart = ClaudeForkRestart {
+            restarts: &parts.restarts,
+            agent_sdk: &self.agent_sdk,
+            spawner: &self.sources.spawner,
+        };
+        let result = parts.cuts.rewind(&live, &params, restart).await?;
         // A landed cut lets the turn's hold go with no turn's settlement after it, and leaves the
-        // conversation shorter, so its context is read again.
-        if matches!(result, RewindConversationResult::Applied { .. }) {
+        // conversation shorter, so its context is read again; a fork's process is a new one,
+        // which reads its own.
+        if matches!(result, RewindConversationResult::Applied { fork: None, .. }) {
             parts.restarts.start_moves_waiting_for_turn(&live);
             parts
                 .establishment

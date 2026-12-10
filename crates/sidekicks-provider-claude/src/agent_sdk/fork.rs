@@ -99,13 +99,6 @@ struct WorkFolderRemoval {
 /// its own waits for both. That folder is removed once the fork's processes have ended, whatever
 /// the fork answered and also when the caller drops the fork's future, so a fork that fails leaves
 /// no file, and no file of the project folder is touched but the new one.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the undo's fork before Claude Code's last compaction runs it"
-    )
-)]
 pub(crate) async fn fork_claude_conversation(
     spawner: &Spawner,
     bun: &Path,

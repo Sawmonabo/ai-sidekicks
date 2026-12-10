@@ -62,6 +62,44 @@ pub(crate) struct ClaudeContinuedTurn {
     pub(crate) prompt: Option<String>,
 }
 
+/// How a resume's fresh process starts the conversation the resume names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeResumedConversation {
+    /// The conversation as kept.
+    Kept,
+    /// A copy just made of another conversation, which Claude Code is told is one, so it neither
+    /// continues the last turn of the one it was copied from nor runs a tool call a hook deferred
+    /// in it.
+    Copy,
+    /// A new conversation under the id the resume names, which no file holds yet.
+    New,
+}
+
+impl ClaudeResumedConversation {
+    // The spawn's start of the conversation `resume_handle`.
+    fn start(self, resume_handle: &str) -> ClaudeConversationStart {
+        match self {
+            Self::Kept | Self::Copy => ClaudeConversationStart::Resume {
+                resume_handle: resume_handle.to_owned(),
+                is_copy: self == Self::Copy,
+            },
+            Self::New => ClaudeConversationStart::New {
+                provider_session_id: resume_handle.to_owned(),
+            },
+        }
+    }
+
+    // How the usage of the conversation `resume_handle` is counted from: fresh for a new one.
+    fn usage_establishment(self, resume_handle: &str) -> ClaudeUsageEstablishment {
+        match self {
+            Self::Kept | Self::Copy => ClaudeUsageEstablishment::Resume {
+                prior_emitted_thread_id: resume_handle.to_owned(),
+            },
+            Self::New => ClaudeUsageEstablishment::Fresh,
+        }
+    }
+}
+
 impl ClaudeSessionEstablishment {
     /// Resumes the conversation `params` names in a fresh process under the binding the caller
     /// minted into it, or answers the session's live process when it runs that conversation at the
@@ -69,17 +107,19 @@ impl ClaudeSessionEstablishment {
     /// the minted one. A fresh process continuing the lead `params`' held continue names carries
     /// the person's answers as the words it continues with. Every failure answers the `Failed`
     /// arm, nothing left running, but a service the daemon has not registered yet, which refuses
-    /// `provider.unavailable` with its words and leaves the session needing no recovery.
+    /// `provider.unavailable` with its words and leaves the session needing no recovery. A fresh
+    /// process starts the conversation as `conversation` says.
     pub(crate) async fn resume(
         &self,
         mut params: ResumeSessionParams,
+        conversation: ClaudeResumedConversation,
     ) -> Result<ClaudeResumeAnswer, DriverError> {
         let session_id = params.session_id;
         let schedules = std::mem::take(&mut params.kept_schedules);
         // One instant for the process's start and the schedules, read before the resume, so a job
         // expiring during it is kept rather than dropped where Claude Code restored it.
         let began_at = Timestamp::now();
-        let answer = match self.try_resume(params, began_at).await {
+        let answer = match self.try_resume(params, began_at, conversation).await {
             Ok(answer) => answer,
             Err(
                 error @ ClaudeEstablishmentError::Port(PortRegistrationError::NotRegistered(_)),
@@ -103,12 +143,13 @@ impl ClaudeSessionEstablishment {
         Ok(answer)
     }
 
-    // A resume's bring-up, begun at `began_at`; its failures are the caller's to answer through
-    // the `Failed` arm.
+    // A resume's bring-up, begun at `began_at`, starting the conversation as `conversation` says;
+    // its failures are the caller's to answer through the `Failed` arm.
     async fn try_resume(
         &self,
         params: ResumeSessionParams,
         began_at: Timestamp,
+        conversation: ClaudeResumedConversation,
     ) -> Result<ClaudeResumeAnswer, ClaudeEstablishmentError> {
         let session_id = params.session_id;
         let binding_id = params.binding_id.clone();
@@ -214,13 +255,9 @@ impl ClaudeSessionEstablishment {
                             request,
                             command_channel,
                             resume_handle.clone(),
-                            ClaudeConversationStart::Resume {
-                                resume_handle: resume_handle.clone(),
-                            },
+                            conversation.start(&resume_handle),
                             (params.mode, output_speed),
-                            ClaudeUsageEstablishment::Resume {
-                                prior_emitted_thread_id: resume_handle.clone(),
-                            },
+                            conversation.usage_establishment(&resume_handle),
                         )
                         .await?
                 };

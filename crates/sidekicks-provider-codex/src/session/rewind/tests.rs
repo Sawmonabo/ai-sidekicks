@@ -157,6 +157,7 @@ async fn a_cut_codex_made_before_a_restart_reads_cut_away_and_is_adopted() {
         target_turn_opener_id: None,
         target_turn_id: turn_id
             .map(|turn_id| ProviderTurnId::new(turn_id.to_owned()).expect("a turn id")),
+        is_restart_agreed: false,
     };
     let task = &mut session.task;
     let take_asked = || std::mem::take(&mut *lock(&asked));
@@ -264,6 +265,7 @@ async fn a_cut_codex_made_before_a_restart_reads_cut_away_and_is_adopted() {
         refused.expect("the cut is answered"),
         RewindConversationResult::TargetNotHeld {
             fallback_action: Some(REWIND_TARGET_UNKNOWN.to_owned()),
+            can_restart_at_message: false,
         }
     );
     // The refusal's adoption reads the whole listing once, and nothing reads it again.
@@ -350,6 +352,7 @@ async fn a_cut_codex_made_before_a_restart_reads_cut_away_and_is_adopted() {
             refused.expect("the cut is answered"),
             RewindConversationResult::TargetNotHeld {
                 fallback_action: Some(REWIND_TARGET_UNKNOWN.to_owned()),
+                can_restart_at_message: false,
             }
         );
         let reverted = json!(["revert", logged_turn.or(kept_turn)]);
@@ -416,6 +419,7 @@ async fn a_cut_codex_made_before_a_restart_reads_cut_away_and_is_adopted() {
         refused.expect("the cut is answered"),
         RewindConversationResult::TargetNotHeld {
             fallback_action: Some(REWIND_TARGET_UNKNOWN.to_owned()),
+            can_restart_at_message: false,
         }
     );
     let after_refusal = task.drive(rewind.read_target(&params(REACH, None))).await;
@@ -468,6 +472,7 @@ async fn a_turn_start_racing_a_rewind_waits_until_the_revert_is_done() {
         target_message_id: "message-0".to_owned(),
         target_turn_opener_id: None,
         target_turn_id: None,
+        is_restart_agreed: false,
     };
     // The service answers the revert and the turn's start, and keeps the order it was asked.
     let asked = Arc::new(Mutex::new(Vec::new()));

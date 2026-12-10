@@ -49,6 +49,7 @@ use crate::DESCRIPTOR;
 use crate::delivery::claude_delivery_origin;
 use crate::run::routes::ClaudeRunRoutes;
 use crate::session::errors::record_unheard_claude_failure;
+use crate::session::establishment::resume::ClaudeResumedConversation;
 use crate::session::establishment::{ClaudeResumeAnswer, ClaudeSessionEstablishment};
 use crate::session::slots::{
     ClaudeCloseStart, ClaudeSessionSlots, ClaudeSlotClose, ClaudeSlotReading,
@@ -59,7 +60,7 @@ use crate::session::waiting_changes::ClaudeWaitingChanges;
 pub(crate) mod account_move;
 pub(crate) mod ended_process;
 
-mod relaunch;
+pub(crate) mod relaunch;
 
 // Every session's crash window and the sessions the driver brings back itself.
 #[derive(Default)]
@@ -128,14 +129,15 @@ pub(crate) struct ClaudeSessionRestarts {
     engine: Arc<dyn RunHost>,
     dispatch: Arc<dyn InboundDispatch>,
     establishment: Weak<ClaudeSessionEstablishment>,
-    ports: Arc<DriverPorts>,
+    /// The daemon's ports, the queue's listeners among them.
+    pub(crate) ports: Arc<DriverPorts>,
     waiting_changes: Arc<ClaudeWaitingChanges>,
     table: Mutex<ClaudeRestartTable>,
 }
 
-// A relaunch marked as its session's stage; dropping it takes the mark out and settles whoever
-// waits for the relaunch.
-struct ClaudeRelaunchMark<'restarts> {
+/// A relaunch marked as its session's stage; dropping it takes the mark out and settles whoever
+/// waits for the relaunch.
+pub(crate) struct ClaudeRelaunchMark<'restarts> {
     restarts: &'restarts ClaudeSessionRestarts,
     session_id: SessionId,
     settled: ClaudeSlotSettled,
@@ -669,7 +671,10 @@ impl ClaudeSessionRestarts {
         let _relaunching = self.mark_relaunching(live.session_id);
         let relaunch = compose_claude_relaunch(live);
         self.retire_keeping_conversation(close, live).await;
-        Some(self.resume(relaunch, is_recorded).await)
+        Some(
+            self.resume(relaunch, is_recorded, ClaudeResumedConversation::Kept)
+                .await,
+        )
     }
 
     /// Stops `live`'s process, whose resume ran another conversation, while it is still the
@@ -681,18 +686,16 @@ impl ClaudeSessionRestarts {
             return;
         };
         let restarts = Arc::clone(self);
-        let live = Arc::clone(live);
         tokio::spawn(async move {
-            live.channel.terminate().await;
             close
-                .retire_for_bring_up(&restarts.routes, &restarts.ports)
+                .retire_terminated_for_bring_up(&restarts.routes, &restarts.ports)
                 .await;
         });
     }
 
-    // Takes `live`'s slot for a close that keeps its conversation; `None` once the process is no
-    // longer the session's or the daemon stops.
-    fn begin_own_close(&self, live: &Arc<LiveClaudeSession>) -> Option<ClaudeSlotClose> {
+    /// Takes `live`'s slot for a close that keeps its conversation; `None` once the process is no
+    /// longer the session's or the daemon stops.
+    pub(crate) fn begin_own_close(&self, live: &Arc<LiveClaudeSession>) -> Option<ClaudeSlotClose> {
         let is_own = self
             .slots
             .live_session(live.session_id)
@@ -711,10 +714,16 @@ impl ClaudeSessionRestarts {
 
     // Ends the process `close` holds, its conversation kept where a later read finds its file.
     async fn retire_keeping_conversation(&self, close: ClaudeSlotClose, live: &LiveClaudeSession) {
+        self.keep_ended_conversation(live);
+        close.retire_for_bring_up(&self.routes, &self.ports).await;
+    }
+
+    /// Keeps the conversation `live`'s process wrote, which it is about to stop, where a later read
+    /// finds its file.
+    pub(crate) fn keep_ended_conversation(&self, live: &LiveClaudeSession) {
         lock(&self.table)
             .ended_conversations
             .insert(live.session_id, ended_conversation_of(live));
-        close.retire_for_bring_up(&self.routes, &self.ports).await;
     }
 
     // The wait passed: the session resumes from the settings held for it unless a create, resume
@@ -764,7 +773,13 @@ impl ClaudeSessionRestarts {
             };
             resting.wait().await;
         };
-        let answer = self.resume(compose_claude_relaunch(&live), true).await;
+        let answer = self
+            .resume(
+                compose_claude_relaunch(&live),
+                true,
+                ClaudeResumedConversation::Kept,
+            )
+            .await;
         let is_resumed = matches!(answer.result, DriverResumeResult::Resumed { .. });
         if !is_resumed {
             // Let go first, so the session reads down once the relaunch failed.
@@ -785,9 +800,9 @@ impl ClaudeSessionRestarts {
         }
     }
 
-    // Tells the queue the session's process is gone: at an exit, and once a relaunch failed, after
-    // which the session stands down and its next run opens it again.
-    fn report_gone(&self, session_id: SessionId) {
+    /// Tells the queue the session's process is gone: at an exit, and once a relaunch failed, after
+    /// which the session stands down and its next run opens it again.
+    pub(crate) fn report_gone(&self, session_id: SessionId) {
         if let Some(process_gone) = self.ports.process_gone.port() {
             process_gone.process_gone(session_id);
         }
@@ -884,8 +899,8 @@ impl ClaudeSessionRestarts {
         )
     }
 
-    // Marks the session relaunching until the mark drops.
-    fn mark_relaunching(&self, session_id: SessionId) -> ClaudeRelaunchMark<'_> {
+    /// Marks the session relaunching until the mark drops.
+    pub(crate) fn mark_relaunching(&self, session_id: SessionId) -> ClaudeRelaunchMark<'_> {
         self.mark_relaunching_in(&mut lock(&self.table), session_id)
     }
 

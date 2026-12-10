@@ -21,7 +21,9 @@ use sidekicks_contracts::session::restore::SessionRestoreFailure;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::rewind::{RewindConversationResult, RewindTargetPresence};
+use sidekicks_provider::driver::rewind::{
+    RewindConversationParams, RewindConversationResult, RewindTargetPresence,
+};
 use sidekicks_provider::lenient_json::{LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
@@ -49,6 +51,10 @@ use crate::session::state::LiveClaudeSession;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::spawn::environment::claude_config_folder;
+
+use self::fork::ClaudeForkRestart;
+
+pub(crate) mod fork;
 
 // Why a run whose turn a cut took before Claude Code settled it ended failed.
 const CLAUDE_SUPERSEDED_RUN_DETAIL: &str = "The turn carrying this run's words was cut from the \
@@ -164,27 +170,40 @@ impl ClaudeConversationCuts {
     /// dropped once the cut lands and delivered as sent when it does not. A refusal Claude Code
     /// marks sendable is sent once more, and a target merged into a command is cut before that
     /// command. A target missing from a conversation forked after it is sent once more under the
-    /// fork's own copy of it. A final refusal is `Degraded` with Claude Code's reason, or
-    /// `TargetNotHeld` for a missing target, Claude Code having changed nothing. Fails as the
-    /// settle, a request or the conversation files' read fails. An applied cut lets go the held
-    /// `Allow once` presses of every binding the process served, once the approvals are registered.
+    /// fork's own copy of it. A target Claude Code still finds missing, its code `target_not_found`
+    /// on a send that was no resend, is cut by a fork Claude Code restarts on where the person
+    /// agreed to the restart, and answers `TargetNotHeld` offering that restart where they did not.
+    /// Any other final refusal is `Degraded` with Claude Code's reason, or `TargetNotHeld` for a
+    /// missing target, Claude Code having changed nothing. Fails as the settle, a request or the
+    /// conversation files' read fails. An applied cut lets go the held `Allow once` presses of
+    /// every binding the process served, once the approvals are registered.
     pub(crate) async fn rewind(
         &self,
-        live: &LiveClaudeSession,
-        target_message_id: &str,
+        live: &Arc<LiveClaudeSession>,
+        params: &RewindConversationParams,
+        restart: ClaudeForkRestart<'_>,
     ) -> Result<RewindConversationResult, DriverError> {
+        let target_message_id = params.target_message_id.as_str();
         let settled_run = self.settle_lead_choice(live).await?;
         let stream = self.streams.get(live.session_id);
         let stream = stream.as_deref();
         let hold = ClaudeCutHold::Lead { settled_run };
-        let (answer, held_lead) = self
+        let (answer, held_lead, was_sent_again) = self
             .cut_in_place(live, target_message_id, stream, hold)
             .await?;
         let cut_message_text = match answer {
             ClaudeCutAnswer::Applied {
                 cut_message_text, ..
             } => cut_message_text,
-            ClaudeCutAnswer::Refused(refusal) => return Ok(refusal.into_result()),
+            ClaudeCutAnswer::Refused(refusal) => {
+                let can_restart = refusal.can_restart_at_message(was_sent_again);
+                if can_restart && params.is_restart_agreed {
+                    return Ok(self
+                        .cut_by_fork(live, target_message_id, stream, settled_run, restart)
+                        .await);
+                }
+                return Ok(refusal.into_result(was_sent_again));
+            }
         };
         self.settle_landed_cut(live, stream, held_lead).await;
         Ok(RewindConversationResult::Applied {
@@ -243,8 +262,9 @@ impl ClaudeConversationCuts {
                         ..
                     },
                     _,
+                    _,
                 )) => (None, removed_message_ids),
-                Ok((ClaudeCutAnswer::Refused(refusal), _)) => {
+                Ok((ClaudeCutAnswer::Refused(refusal), _, _)) => {
                     (read_refused_cut(&live, &target, refusal).await, Vec::new())
                 }
                 Err(error) => (
@@ -353,21 +373,23 @@ impl ClaudeConversationCuts {
     // turn still held at the request deadline is final. A target Claude Code finds missing is cut
     // once more before the live conversation's own copy of it, where the conversation was forked
     // after it, else before the command Claude Code merged it into with other messages; that
-    // answer is final. Answers the last answer with the lead whose turn end it holds; fails as a
-    // request or the conversation files' read fails.
+    // answer is final. Answers the last answer with the lead whose turn end it holds and whether
+    // a sendable refusal was sent once more; fails as a request or the conversation files' read
+    // fails.
     async fn cut_in_place(
         &self,
         live: &LiveClaudeSession,
         target_message_id: &str,
         stream: Option<&ClaudeSessionStream>,
         hold: ClaudeCutHold,
-    ) -> Result<(ClaudeCutAnswer, Option<ClaudeBoundRun>), DriverError> {
+    ) -> Result<(ClaudeCutAnswer, Option<ClaudeBoundRun>, bool), DriverError> {
         let session_id = live.session_id;
         // Taken before the first send, so a turn released while it goes still wakes the wait.
         let mark = self.routes.turn_mark(session_id);
         let (mut answer, mut held_lead) = self
             .cut_holding_lead(live, target_message_id, stream, hold)
             .await?;
+        let mut was_sent_again = false;
         // One whose turn is still held at the deadline is final, and so is one while a command
         // holds or waits for the turn, before the wait or as the turn passes to it. The undo's
         // refusal released the held turn end first, so the turn the wait watches can change. A
@@ -391,6 +413,7 @@ impl ClaudeConversationCuts {
             (answer, held_lead) = self
                 .cut_holding_lead(live, target_message_id, stream, hold)
                 .await?;
+            was_sent_again = true;
         }
         if let ClaudeCutAnswer::Refused(refusal) = &answer
             && refusal.is_target_missing()
@@ -400,7 +423,7 @@ impl ClaudeConversationCuts {
                 .cut_holding_lead(live, &entry_uuid, stream, hold)
                 .await?;
         }
-        Ok((answer, held_lead))
+        Ok((answer, held_lead, was_sent_again))
     }
 
     // Whether the run whose turn too long for the window `hold` names still holds the session's
@@ -528,16 +551,30 @@ impl ClaudeCutRefusal {
                 .is_some_and(ClaudeRewindRefusal::may_be_sent_again)
     }
 
-    // A missing target is `TargetNotHeld`, which the daemon reads the cut's own rows for; any
-    // other refusal is `Degraded`. Each names Claude Code's reason.
-    fn into_result(self) -> RewindConversationResult {
-        let is_target_missing = self.is_target_missing();
+    // Whether a restart at the message can make the cut: only for Claude Code's own
+    // `target_not_found` on a send that was no resend of a sendable refusal, never for a usage
+    // limit that also flags the target missing.
+    fn can_restart_at_message(&self, was_sent_again: bool) -> bool {
+        !was_sent_again && self.refusal == Some(ClaudeRewindRefusal::TargetNotFound)
+    }
+
+    // A missing target is `TargetNotHeld`, which the daemon reads the cut's own rows for, offering
+    // the restart where one can make the cut; a usage limit, a missing target after a resend of a
+    // sendable refusal and any other refusal are `Degraded`. Each names Claude Code's reason.
+    fn into_result(self, was_sent_again: bool) -> RewindConversationResult {
+        let can_restart_at_message = self.can_restart_at_message(was_sent_again);
+        let is_target_not_held = self.is_target_missing()
+            && !was_sent_again
+            && self.refusal != Some(ClaudeRewindRefusal::UsageLimited);
         let fallback_action = self
             .reason
             .filter(|reason| !reason.is_empty())
             .map(|reason| format!("rewind-refused: {reason}"));
-        if is_target_missing {
-            RewindConversationResult::TargetNotHeld { fallback_action }
+        if is_target_not_held {
+            RewindConversationResult::TargetNotHeld {
+                fallback_action,
+                can_restart_at_message,
+            }
         } else {
             RewindConversationResult::Degraded { fallback_action }
         }

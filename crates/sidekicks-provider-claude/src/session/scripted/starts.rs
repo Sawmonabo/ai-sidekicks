@@ -85,7 +85,7 @@ impl ScriptedStartRecord {
     /// one a resume brought it up on, else the scripted session.
     pub(crate) fn frame_session_id(&self) -> &str {
         match &self.conversation {
-            ClaudeConversationStart::Resume { resume_handle } => resume_handle,
+            ClaudeConversationStart::Resume { resume_handle, .. } => resume_handle,
             ClaudeConversationStart::New { .. }
             | ClaudeConversationStart::Unkept { .. }
             | ClaudeConversationStart::Fork { .. } => SCRIPTED_PROVIDER_SESSION_ID,

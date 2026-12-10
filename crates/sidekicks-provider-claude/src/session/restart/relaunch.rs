@@ -21,6 +21,7 @@ use sidekicks_std::mutex_lock::lock;
 use super::ClaudeSessionRestarts;
 use crate::session::conversation_home::claude_conversation_home_metadata;
 use crate::session::establishment::ClaudeResumeAnswer;
+use crate::session::establishment::resume::ClaudeResumedConversation;
 use crate::session::slots::ClaudeCloseStart;
 use crate::session::state::LiveClaudeSession;
 use crate::session::ultracode::relaunch_claude_options;
@@ -32,11 +33,12 @@ impl ClaudeSessionRestarts {
     /// at once is taken; the process reports its MCP servers on the status sink the directory
     /// answered for that binding, or, where the session keeps its binding, answered with no cursor
     /// opened. A binding that cannot be opened, or legs that cannot be answered, fail the relaunch
-    /// with no resume.
-    pub(super) async fn resume(
+    /// with no resume. The fresh process starts the conversation as `conversation` says.
+    pub(crate) async fn resume(
         &self,
         params: Option<ResumeSessionParams>,
         is_recorded: bool,
+        conversation: ClaudeResumedConversation,
     ) -> ClaudeResumeAnswer {
         let Some(mut params) = params else {
             return relaunch_failure(
@@ -55,9 +57,12 @@ impl ClaudeSessionRestarts {
                 return relaunch_failure(&describe_error(&error as &(dyn Error + 'static)));
             }
         }
-        establishment.resume(params).await.unwrap_or_else(|error| {
-            relaunch_failure(&describe_error(&error as &(dyn Error + 'static)))
-        })
+        establishment
+            .resume(params, conversation)
+            .await
+            .unwrap_or_else(|error| {
+                relaunch_failure(&describe_error(&error as &(dyn Error + 'static)))
+            })
     }
 
     // Has the session directory answer the function legs of `binding_id`, the relaunch's binding,
@@ -91,7 +96,9 @@ impl ClaudeSessionRestarts {
         resume: ResumeSessionParams,
     ) -> Result<SessionSleepState, DriverError> {
         let session_id = resume.session_id;
-        let answer = self.resume(Some(resume), true).await;
+        let answer = self
+            .resume(Some(resume), true, ClaudeResumedConversation::Kept)
+            .await;
         let woken = match &answer.result {
             DriverResumeResult::Resumed { .. } => Ok(SessionSleepState::Awake),
             DriverResumeResult::Deferred { .. } => Ok(SessionSleepState::Asleep),
@@ -109,7 +116,7 @@ impl ClaudeSessionRestarts {
     /// Hands the session directory a relaunch's answer, so it records the binding or the failure; a
     /// process the relaunch started whose binding was not recorded is ended, so none runs under a
     /// binding with no row.
-    pub(super) async fn record_relaunch(
+    pub(crate) async fn record_relaunch(
         &self,
         session_id: SessionId,
         answer: ClaudeResumeAnswer,
@@ -164,7 +171,7 @@ fn relaunch_failure(detail: &str) -> ClaudeResumeAnswer {
 /// and style still override, under a binding minted for it. It carries no status sink: the ended
 /// process's leg ends with it, and the relaunch hands in the one the session directory answers
 /// for the new binding. `None` when the model it moved to has no name a resume carries.
-pub(super) fn compose_claude_relaunch(live: &LiveClaudeSession) -> Option<ResumeSessionParams> {
+pub(crate) fn compose_claude_relaunch(live: &LiveClaudeSession) -> Option<ResumeSessionParams> {
     let settings = lock(&live.settings).clone();
     let legs = &live.spawn_bound_legs;
     Some(ResumeSessionParams {

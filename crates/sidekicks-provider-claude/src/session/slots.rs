@@ -555,6 +555,12 @@ impl ClaudeSlotClose {
     /// frame read before the process exited reaches the session, whole, and none after.
     pub(crate) async fn close_channel(&self) {
         self.session.channel.close().await;
+        self.wait_for_task_end().await;
+    }
+
+    // Waits for the session's task to end once its process is stopped, and lets the slot's reading
+    // go.
+    async fn wait_for_task_end(&self) {
         self.session.task_ended.wait().await;
         if let Some(ClaudeSessionSlot::Closing { settled, reading }) =
             lock(&self.table).by_session.get_mut(&self.session_id)
@@ -574,9 +580,27 @@ impl ClaudeSlotClose {
     /// empties the slot, releases the reviewer presses it served and tells the queue the process
     /// is gone.
     pub(crate) async fn retire_for_bring_up(self, routes: &ClaudeRunRoutes, ports: &DriverPorts) {
-        let live = Arc::clone(&self.session);
         self.close_channel().await;
-        // Once the channel is closed, so a frame read before it still reaches its run.
+        self.retire_stopped(routes, ports);
+    }
+
+    /// Retires the process as [`Self::retire_for_bring_up`] does, but stopped as the system stops
+    /// a child, its input never closed, so it takes no waiting message into a turn first.
+    pub(crate) async fn retire_terminated_for_bring_up(
+        self,
+        routes: &ClaudeRunRoutes,
+        ports: &DriverPorts,
+    ) {
+        self.session.channel.terminate().await;
+        self.wait_for_task_end().await;
+        self.retire_stopped(routes, ports);
+    }
+
+    // What a retire leaves once the process is stopped: its run routes retired, the slot empty,
+    // its served presses released and the queue told the process is gone.
+    fn retire_stopped(self, routes: &ClaudeRunRoutes, ports: &DriverPorts) {
+        let live = Arc::clone(&self.session);
+        // Once the process is stopped, so a frame read before it still reaches its run.
         routes.retire_run_routes(live.session_id);
         self.finish();
         live.release_served_presses(&ports.reviewer_denials);

@@ -7,20 +7,21 @@ use sidekicks_contracts::run::failure_cause::{ProviderFailureOrigin, RunFailureC
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::PathRules;
-use sidekicks_provider::driver::rewind::RewindConversationResult;
+use sidekicks_provider::driver::rewind::{RewindConversationParams, RewindConversationResult};
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_provider::run::turn_end::TurnOutcome;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 
 use super::ClaudeConversationCuts;
+use super::fork::ClaudeForkRestart;
 use crate::session::scripted::channel::ScriptedAnswer;
 use crate::session::scripted::held_calls::init;
-use crate::session::scripted::{SCRIPTED_PROVIDER_SESSION_ID, ScriptedSession, settle};
+use crate::session::scripted::{SCRIPTED_PROVIDER_SESSION_ID, ScriptedSession, binding_id, settle};
 use crate::spawn::environment::claude_config_folder;
 
 // The person's message every test cuts back to.
-const TARGET_MESSAGE_ID: &str = "target-message";
+pub(super) const TARGET_MESSAGE_ID: &str = "target-message";
 
 // Which of a merged command's three members the undo goes back to.
 #[derive(Clone, Copy, Debug)]
@@ -311,6 +312,7 @@ async fn a_missing_target_is_sent_once_more_under_the_forks_own_id(
             },
             Some(reason) => RewindConversationResult::TargetNotHeld {
                 fallback_action: Some(format!("rewind-refused: {reason}")),
+                can_restart_at_message: true,
             },
         }
     );
@@ -500,7 +502,7 @@ fn command_lifecycle(command_uuid: &str, state: &str) -> Value {
 // The project folder the scripted session's conversation files are written in, made. Asserts
 // first that the session's config folder lies in the fixture's own folder, so no read reaches
 // the person's own `~/.claude`.
-fn project_folder_of(session: &ScriptedSession) -> PathBuf {
+pub(super) fn project_folder_of(session: &ScriptedSession) -> PathBuf {
     let config_folder = claude_config_folder(
         &session.live.spawn_bound_legs.spawn_environment,
         PathRules::NATIVE,
@@ -518,7 +520,7 @@ fn project_folder_of(session: &ScriptedSession) -> PathBuf {
 
 // Writes conversation `conversation_id`'s file into `project_folder`, one entry a line, each line
 // ended, as Claude Code writes them.
-fn write_conversation(project_folder: &Path, conversation_id: &str, entries: &[Value]) {
+pub(super) fn write_conversation(project_folder: &Path, conversation_id: &str, entries: &[Value]) {
     let mut lines = String::new();
     for entry in entries {
         lines.push_str(&entry.to_string());
@@ -544,7 +546,7 @@ fn cuts_of(session: &ScriptedSession) -> Arc<ClaudeConversationCuts> {
 }
 
 // Scripts the answers of the session's next cuts, in order.
-fn script_cut_answers(session: &ScriptedSession, answers: &[Value]) {
+pub(super) fn script_cut_answers(session: &ScriptedSession, answers: &[Value]) {
     for answer in answers {
         session
             .channel
@@ -553,7 +555,7 @@ fn script_cut_answers(session: &ScriptedSession, answers: &[Value]) {
 }
 
 // The cuts written so far, in order.
-fn cut_requests(session: &ScriptedSession) -> Vec<Value> {
+pub(super) fn cut_requests(session: &ScriptedSession) -> Vec<Value> {
     session
         .channel
         .control_requests()
@@ -562,12 +564,37 @@ fn cut_requests(session: &ScriptedSession) -> Vec<Value> {
         .collect()
 }
 
-// Runs the person's undo back to the target off the test's task, with no approvals registered.
+// Runs the person's undo back to the target off the test's task, with no approvals registered
+// and no agreement to restart.
 fn spawn_rewind(session: &ScriptedSession) -> tokio::task::JoinHandle<RewindConversationResult> {
+    spawn_agreed_rewind(session, false)
+}
+
+// Runs the person's undo back to the target off the test's task, with no approvals registered,
+// the person's agreement to restart Claude Code at the message as `is_restart_agreed` says.
+pub(super) fn spawn_agreed_rewind(
+    session: &ScriptedSession,
+    is_restart_agreed: bool,
+) -> tokio::task::JoinHandle<RewindConversationResult> {
     let cuts = cuts_of(session);
     let live = Arc::clone(&session.live);
+    let (driver, parts) = (Arc::clone(&session.driver), Arc::clone(&session.parts));
+    let params = RewindConversationParams {
+        session_id: session.session_id,
+        // The driver reads the session's live process, never this id.
+        binding_id: binding_id("lead"),
+        target_message_id: TARGET_MESSAGE_ID.to_owned(),
+        target_turn_opener_id: None,
+        target_turn_id: None,
+        is_restart_agreed,
+    };
     tokio::spawn(async move {
-        cuts.rewind(&live, TARGET_MESSAGE_ID)
+        let restart = ClaudeForkRestart {
+            restarts: &parts.restarts,
+            agent_sdk: &driver.agent_sdk,
+            spawner: &driver.sources.spawner,
+        };
+        cuts.rewind(&live, &params, restart)
             .await
             .expect("the cut is answered")
     })

@@ -37,7 +37,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 pub(crate) mod call;
 pub(crate) mod delete;
-mod fork;
+pub(crate) mod fork;
 pub(crate) mod session_messages;
 
 // The registry's full record of the SDK's releases, the one form that names each release's
