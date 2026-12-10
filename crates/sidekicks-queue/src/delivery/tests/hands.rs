@@ -372,13 +372,14 @@ async fn a_message_settled_after_the_hands_read_is_not_handed_again() {
 
 // A message sent while the run waits on the person goes as its next turn: on a provider that
 // takes such a message during the turn it is handed at once, marked for after the turn, the
-// messages queued ahead of it with it, and one behind a compaction waits, since the compaction
-// runs first; the provider's process keeps it past the run's end, so that end queues no run for
-// it, and the turn the provider starts with it takes it. On a provider that takes it only at the
-// turn's end it waits. Killed by holding it on the first provider, where a job that came due would
-// take the next turn, by handing it into the running turn, by handing a message ahead of the
-// compaction it waits behind, by letting it go at the run's end, or by refusing it to the run of
-// the provider's own turn.
+// messages queued ahead of it and a review of the working tree behind it with it, in the queue's
+// order, and one behind a compaction waits, since the compaction runs first; the provider's
+// process keeps it past the run's end, so that end queues no run for it, and the turn the provider
+// starts with it takes it. On a provider that takes it only at the turn's end it waits. Killed by
+// holding it on the first provider, where a job that came due would take the next turn, by handing
+// it or the review into the running turn, by handing a message ahead of the compaction it waits
+// behind, by letting it go at the run's end, or by refusing it to the run of the provider's own
+// turn.
 #[rstest]
 #[case::during_the_turn(NextTurnHandMoment::DuringTurn)]
 #[case::at_the_turns_end(NextTurnHandMoment::AtTurnEnd)]
@@ -397,6 +398,7 @@ async fn a_message_sent_while_the_run_waits_on_the_person_goes_as_its_next_turn(
     set_run_state(&fixture, RunState::WaitingForInput);
     let earlier = insert_item(&fixture).await;
     let sent = insert_item(&fixture).await;
+    let review = insert_body(&fixture, review_of(SessionReviewTarget::WorkingTree)).await;
     let writer = &fixture.log.writer;
     let (session_id, run_id) = (fixture.session_id, fixture.run_id);
     test_items::insert_item(writer, session_id, run_id, QueueItemBody::Compaction {}).await;
@@ -421,6 +423,7 @@ async fn a_message_sent_while_the_run_waits_on_the_person_goes_as_its_next_turn(
         NextTurnHandMoment::DuringTurn => vec![
             (earlier.id, SteerRank::AfterTurn),
             (sent.id, SteerRank::AfterTurn),
+            (review, SteerRank::AfterTurn),
         ],
         NextTurnHandMoment::AtTurnEnd => Vec::new(),
     };
@@ -552,16 +555,14 @@ pub(super) fn driver_holding_first_steer(
 
 // A review of the working tree or the branch goes behind the running turn, for after it, on a
 // provider that keeps an item out of the turn for after it, in the queue's order: after the
-// messages handed into the turn, or with those for its next turn, and never past a review of the
-// staged set, which opens a run of its own. Killed by handing a review into the turn, to a provider
-// that keeps nothing for after the turn, or past an item still waiting ahead of it.
+// messages handed into the turn, and never past a review of the staged set, which opens a run of
+// its own. Killed by handing a review into the turn, to a provider that keeps nothing for after
+// the turn, or past an item still waiting ahead of it.
 #[rstest]
-#[case::running_keeps_for_after_turn(RunState::Running, NextTurnHandMoment::DuringTurn)]
-#[case::waiting_on_the_person(RunState::WaitingForInput, NextTurnHandMoment::DuringTurn)]
-#[case::running_keeps_nothing(RunState::Running, NextTurnHandMoment::AtTurnEnd)]
+#[case::keeps_for_after_turn(NextTurnHandMoment::DuringTurn)]
+#[case::keeps_nothing(NextTurnHandMoment::AtTurnEnd)]
 #[tokio::test]
 async fn a_review_goes_behind_the_running_turn_in_the_queues_order(
-    #[case] state: RunState,
     #[case] hands_next_turn_at: NextTurnHandMoment,
 ) {
     let mut driver = driver_handing(MessageHanding {
@@ -571,7 +572,6 @@ async fn a_review_goes_behind_the_running_turn_in_the_queues_order(
     });
     let steers = record_steers(&mut driver);
     let fixture = fixture(driver).await;
-    set_run_state(&fixture, state);
     let message = insert_item(&fixture).await;
     let review = insert_body(&fixture, review_of(SessionReviewTarget::WorkingTree)).await;
     insert_body(&fixture, review_of(SessionReviewTarget::Staged)).await;
@@ -580,16 +580,12 @@ async fn a_review_goes_behind_the_running_turn_in_the_queues_order(
     hand(&fixture).await;
     settle(&fixture).await;
 
-    let expected = match (state, hands_next_turn_at) {
-        (RunState::Running, NextTurnHandMoment::DuringTurn) => vec![
+    let expected = match hands_next_turn_at {
+        NextTurnHandMoment::DuringTurn => vec![
             (message.id, SteerRank::NextStep),
             (review, SteerRank::AfterTurn),
         ],
-        (_, NextTurnHandMoment::DuringTurn) => vec![
-            (message.id, SteerRank::AfterTurn),
-            (review, SteerRank::AfterTurn),
-        ],
-        (_, NextTurnHandMoment::AtTurnEnd) => vec![(message.id, SteerRank::NextStep)],
+        NextTurnHandMoment::AtTurnEnd => vec![(message.id, SteerRank::NextStep)],
     };
     assert_eq!(steers_of(&steers), expected);
 }
