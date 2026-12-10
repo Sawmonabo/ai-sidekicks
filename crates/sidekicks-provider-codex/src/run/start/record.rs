@@ -40,7 +40,8 @@ use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::slots::closing_session_refusal;
 use crate::session::state::{CodexSessionRecord, CodexTurnInput, CodexTurnMessage};
 use crate::thread::settings::{
-    CodexTurnStartParams, compose_codex_collaboration_mode, compose_codex_relay_environments,
+    CodexTurnStartParams, choose_codex_mode_effort, compose_codex_collaboration_mode,
+    compose_codex_relay_environments,
 };
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic};
@@ -335,7 +336,10 @@ pub(crate) async fn compose_run_turn(
         collaboration_mode: Some(compose_codex_collaboration_mode(
             record.session_mode,
             model.clone(),
-            record.reasoning_effort.as_deref(),
+            choose_codex_mode_effort(
+                record.thread_settings.effort.as_ref(),
+                record.reasoning_effort.as_deref(),
+            ),
         )),
         model: turn.model,
         client_user_message_id: turn.client_message_ids.first().cloned(),

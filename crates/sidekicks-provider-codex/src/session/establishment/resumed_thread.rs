@@ -16,6 +16,7 @@ use crate::session::controls::update_codex_session_mode;
 use crate::session::errors::CodexError;
 use crate::session::history::{CodexListedTurn, read_codex_resumed_newest_turn, read_codex_turns};
 use crate::session::state::CodexSessionRecord;
+use crate::thread::settings::choose_codex_mode_effort;
 use crate::thread::view::{
     CodexThreadPaths, CodexThreadStatus, read_thread, read_thread_paths,
     read_thread_reasoning_effort,
@@ -93,9 +94,10 @@ pub(super) async fn read_resumed_thread(
 }
 
 /// The steps of an adoption that can fail, run before the record changes: the binding's version
-/// read, and the session's mode sent on `service`'s connection with the resumed effort. Answers
-/// the result under `binding_id`, with `runs`, what Codex holds of each run's turns. Fails with
-/// `CodexError::Transport` when the service reported no version, and as the mode's update fails.
+/// read, and the session's mode sent on `service`'s connection at the effort the session asked
+/// for, or the resumed one where it asked for none. Answers the result under `binding_id`, with
+/// `runs`, what Codex holds of each run's turns. Fails with `CodexError::Transport` when the
+/// service reported no version, and as the mode's update fails.
 pub(super) async fn prepare_adoption(
     record: &CodexSessionRecord,
     service: &CodexService,
@@ -116,7 +118,10 @@ pub(super) async fn prepare_adoption(
         &record.thread_id,
         record.session_mode,
         &record.thread_settings.model,
-        resumed.reasoning_effort.as_deref(),
+        choose_codex_mode_effort(
+            record.thread_settings.effort.as_ref(),
+            resumed.reasoning_effort.as_deref(),
+        ),
     )
     .await?;
     Ok(DriverResumeResult::Resumed {

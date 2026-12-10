@@ -72,6 +72,7 @@ use crate::session::thread_turns::{CodexSettledTurn, CodexThreadTurns, TurnFrame
 use crate::telemetry::exported_response::CodexExportedResponse;
 use crate::telemetry::sessionless_spend::{CodexSessionlessSpend, CodexSightedResponse};
 use crate::thread::permission_profiles;
+use crate::thread::settings::choose_codex_mode_effort;
 use crate::transport::connection::{CodexForgottenRequest, read_codex_object};
 use crate::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic};
 
@@ -531,7 +532,10 @@ impl CodexSessionIntake {
                             &record.thread_id,
                             mode,
                             &record.thread_settings.model,
-                            record.reasoning_effort.as_deref(),
+                            choose_codex_mode_effort(
+                                record.thread_settings.effort.as_ref(),
+                                record.reasoning_effort.as_deref(),
+                            ),
                         )
                         .await
                         .map_err(|error| {

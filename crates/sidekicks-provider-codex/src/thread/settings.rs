@@ -51,8 +51,9 @@ pub(crate) struct CodexThreadSettings {
     /// The larger window the session chose for its model, in tokens, sent as
     /// `model_context_window`; `None` runs the model's default window and sends none.
     pub(crate) model_context_window: Option<u64>,
-    /// The effort the model reasons at. A level is sent as `model_reasoning_effort`, since a
-    /// request naming the model restores no saved effort; the model's default and `None` send none.
+    /// The effort the model reasons at, which every collaboration mode carries. A level is sent as
+    /// `model_reasoning_effort`, since a request naming the model restores no saved effort; the
+    /// model's default and `None` send none.
     pub(crate) effort: Option<RequestedEffort>,
     /// The session's permission level.
     pub(crate) level: PermissionLevel,
@@ -323,7 +324,7 @@ pub(crate) fn compose_codex_level_config(
 
 /// Codex's collaboration mode for Build or Plan on `model` at `reasoning_effort`, with the mode's
 /// built-in instructions. It takes precedence over a request's own model and effort, so both are
-/// carried; an effort Codex reported that this build's schema does not list is left out.
+/// carried; an empty effort is left out.
 pub(crate) fn compose_codex_collaboration_mode(
     mode: SessionMode,
     model: String,
@@ -339,6 +340,19 @@ pub(crate) fn compose_codex_collaboration_mode(
             model,
             reasoning_effort: reasoning_effort.and_then(|effort| effort.parse().ok()),
         },
+    }
+}
+
+/// The effort a collaboration mode carries: the level the session asked for, none for the model's
+/// default, and the level Codex `reported` only where the session asked for none.
+pub(crate) fn choose_codex_mode_effort<'effort>(
+    asked: Option<&'effort RequestedEffort>,
+    reported: Option<&'effort str>,
+) -> Option<&'effort str> {
+    match asked {
+        Some(RequestedEffort::Level(level)) => Some(level.as_str()),
+        Some(RequestedEffort::ModelDefault) => None,
+        None => reported,
     }
 }
 
@@ -492,12 +506,14 @@ fn into_object(members: &impl Serialize) -> Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use serde_json::{Map, Value};
+    use serde_json::{Map, Value, json};
     use sidekicks_contracts::agent::definition::binding::ProviderToken;
+    use sidekicks_contracts::session::controls::methods::SessionMode;
     use sidekicks_provider::driver::session_control::RequestedEffort;
 
     use super::{
-        CodexThreadSettings, compose_codex_thread_fork_params, compose_codex_thread_resume_params,
+        CodexThreadSettings, choose_codex_mode_effort, compose_codex_collaboration_mode,
+        compose_codex_thread_fork_params, compose_codex_thread_resume_params,
         compose_codex_thread_start_params,
     };
     use crate::exec_relay::CODEX_RELAY_ENVIRONMENT_ID;
@@ -514,11 +530,7 @@ mod tests {
         #[case] sent: Option<&str>,
     ) {
         let settings = CodexThreadSettings {
-            effort: stored.map(|word| {
-                RequestedEffort::from_token(
-                    ProviderToken::new(word.to_owned()).expect("the word is a token"),
-                )
-            }),
+            effort: stored.map(read_stored_effort),
             ..test_thread_settings()
         };
         let thread_id = "thread".to_owned();
@@ -537,5 +549,35 @@ mod tests {
                 sent
             );
         }
+    }
+
+    // Killed by the reported level sent for the model's default or for a level the session asked
+    // for, and by a session that asked for none not sending the reported one.
+    #[rstest]
+    #[case::a_level_over_the_reported_one(Some("high"), Some("low"), json!("high"))]
+    #[case::the_models_default_over_the_reported_one(Some("auto"), Some("high"), Value::Null)]
+    #[case::the_reported_level_where_none_was_asked(None, Some("high"), json!("high"))]
+    fn a_mode_carries_the_level_asked_over_the_one_reported(
+        #[case] asked: Option<&str>,
+        #[case] reported: Option<&str>,
+        #[case] sent: Value,
+    ) {
+        let asked = asked.map(read_stored_effort);
+
+        let mode = compose_codex_collaboration_mode(
+            SessionMode::Build,
+            "gpt-5".to_owned(),
+            choose_codex_mode_effort(asked.as_ref(), reported),
+        );
+
+        let wire = serde_json::to_value(&mode).expect("a mode serializes");
+        // Codex reads an absent effort as it reads `null`: the model's own default.
+        assert_eq!(wire["settings"]["reasoning_effort"], sent);
+    }
+
+    fn read_stored_effort(word: &str) -> RequestedEffort {
+        RequestedEffort::from_token(
+            ProviderToken::new(word.to_owned()).expect("the word is a token"),
+        )
     }
 }

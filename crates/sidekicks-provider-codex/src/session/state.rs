@@ -168,7 +168,8 @@ pub(crate) struct CodexSessionRecord {
     pub(crate) output_speed_request: Option<String>,
     /// The tier the conversation last declared; held for the binding's life, written nowhere.
     pub(crate) declared_output_speed: Option<ProviderOutputSpeedState>,
-    /// The reasoning effort Codex last reported; a mode move sends it back.
+    /// The reasoning effort Codex last reported; a mode sends it only where the session asked for
+    /// none.
     pub(crate) reasoning_effort: Option<String>,
     /// The instruction files and folder the conversation's latest start, resume or fork reply
     /// named; a bare resume keeps them.

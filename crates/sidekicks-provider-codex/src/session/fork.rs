@@ -57,7 +57,8 @@ use crate::thread::permission_profiles::CodexThreadPermissionProfiles;
 use crate::thread::settings::hook_rows::sends_codex_daemon_hook_rows;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use crate::thread::settings::{
-    CodexServiceTierChange, CodexThreadSettings, compose_codex_thread_fork_params,
+    CodexServiceTierChange, CodexThreadSettings, choose_codex_mode_effort,
+    compose_codex_thread_fork_params,
 };
 use crate::thread::view::{
     assert_codex_thread_profile, read_thread, read_thread_paths, read_thread_reasoning_effort,
@@ -370,7 +371,10 @@ pub(crate) async fn read_codex_fork_or_let_go(
             &forked.thread_id,
             session_mode,
             &settings.model,
-            read_thread_reasoning_effort(&forked.reply).as_deref(),
+            choose_codex_mode_effort(
+                settings.effort.as_ref(),
+                read_thread_reasoning_effort(&forked.reply).as_deref(),
+            ),
         )
         .await?;
         let turns = read_codex_turns(connection, &forked.thread_id).await?;
