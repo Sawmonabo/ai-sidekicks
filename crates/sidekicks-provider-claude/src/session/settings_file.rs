@@ -8,7 +8,7 @@
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstObject, CstRootNode};
@@ -405,15 +405,38 @@ pub(crate) async fn read_claude_setting<Setting>(
     Ok(None)
 }
 
+/// One settings file as its caller named it, with its edit lock held, which only
+/// [`hold_settings_file`] and [`ClaudeSettingsFileHolds::hold`] make; the lock passes when every
+/// hold on the file, the [`ClaudeSettingsFileHolds`] it came from included, drops.
+pub(crate) struct ClaudeSettingsFileHold {
+    file: PathBuf,
+    _hold: Arc<KeyHold<'static, PathBuf>>,
+}
+
 /// Waits for the edit lock on `file`, keyed by its real location so every spelling of the file
 /// takes one lock, and returns the hold the edit's read and write take. Fails with `Read` when the
 /// location cannot be resolved.
 pub(crate) async fn hold_settings_file(
     file: &Path,
-) -> Result<KeyHold<'static, PathBuf>, ClaudeSettingsFileError> {
-    Ok(SETTINGS_FILE_LOCK
-        .acquire(settings_lock_key(file).await?)
-        .await)
+) -> Result<ClaudeSettingsFileHold, ClaudeSettingsFileError> {
+    let key = settings_lock_key(file).await?;
+    Ok(ClaudeSettingsFileHold {
+        file: file.to_path_buf(),
+        _hold: Arc::new(SETTINGS_FILE_LOCK.acquire(key).await),
+    })
+}
+
+impl ClaudeSettingsFileHold {
+    /// The held settings file, as its caller named it.
+    pub(crate) fn file(&self) -> &Path {
+        &self.file
+    }
+}
+
+/// The edit locks on several settings files at once, which only [`hold_settings_files`] makes;
+/// each file's hold is handed out by [`ClaudeSettingsFileHolds::hold`].
+pub(crate) struct ClaudeSettingsFileHolds {
+    holds: RuleFileHolds,
 }
 
 /// Waits for the edit lock on each of `files`, every file in one order as [`hold_settings_file`]
@@ -421,12 +444,24 @@ pub(crate) async fn hold_settings_file(
 /// location cannot be resolved.
 pub(crate) async fn hold_settings_files(
     files: &[PathBuf],
-) -> Result<RuleFileHolds, ClaudeSettingsFileError> {
+) -> Result<ClaudeSettingsFileHolds, ClaudeSettingsFileError> {
     let mut keyed_files = Vec::with_capacity(files.len());
     for file in files {
         keyed_files.push((file.clone(), settings_lock_key(file).await?));
     }
-    Ok(RuleFileHolds::acquire(&SETTINGS_FILE_LOCK, keyed_files).await)
+    Ok(ClaudeSettingsFileHolds {
+        holds: RuleFileHolds::acquire(&SETTINGS_FILE_LOCK, keyed_files).await,
+    })
+}
+
+impl ClaudeSettingsFileHolds {
+    /// The hold on `file`, which must be one of the files held, named as the holds were taken.
+    pub(crate) fn hold(&self, file: &Path) -> ClaudeSettingsFileHold {
+        ClaudeSettingsFileHold {
+            file: file.to_path_buf(),
+            _hold: self.holds.hold(file),
+        }
+    }
 }
 
 // A settings file as its edit lock knows it, one key for every spelling of the file.
@@ -439,12 +474,12 @@ async fn settings_lock_key(file: &Path) -> Result<PathBuf, ClaudeSettingsFileErr
         })
 }
 
-/// The text of `file`, whose edit lock `_hold` holds, or `None` where there is no file. Fails with
+/// The text of the settings file `hold` holds, or `None` where there is no file. Fails with
 /// `Read`.
 pub(crate) async fn read_settings_file(
-    _hold: &KeyHold<'_, PathBuf>,
-    file: &Path,
+    hold: &ClaudeSettingsFileHold,
 ) -> Result<Option<String>, ClaudeSettingsFileError> {
+    let file = hold.file();
     tokio::fs::read_to_string(file)
         .await
         .none_if_missing()
@@ -454,15 +489,15 @@ pub(crate) async fn read_settings_file(
         })
 }
 
-/// Replaces `file`, whose edit lock `_hold` holds, with `text` crash-safely, through any link to it
-/// and keeping its mode; a new file is made with `mode` less the umask and its folder made where
+/// Replaces the settings file `hold` holds with `text` crash-safely, through any link to it and
+/// keeping its mode; a new file is made with `mode` less the umask and its folder made where
 /// missing. Fails with `CreateFolder` or `Write`.
 pub(crate) async fn write_settings_file(
-    _hold: &KeyHold<'_, PathBuf>,
-    file: &Path,
+    hold: &ClaudeSettingsFileHold,
     text: String,
     mode: u32,
 ) -> Result<(), ClaudeSettingsFileError> {
+    let file = hold.file();
     if let Some(folder) = file.parent() {
         tokio::fs::create_dir_all(folder).await.map_err(|failure| {
             ClaudeSettingsFileError::CreateFolder {
@@ -479,12 +514,11 @@ pub(crate) async fn write_settings_file(
         })
 }
 
-/// Deletes `file`, whose edit lock `_hold` holds; a file already gone needs nothing. Fails with
-/// `Delete`.
+/// Deletes the settings file `hold` holds; a file already gone needs nothing. Fails with `Delete`.
 pub(crate) async fn delete_settings_file(
-    _hold: &KeyHold<'_, PathBuf>,
-    file: &Path,
+    hold: &ClaudeSettingsFileHold,
 ) -> Result<(), ClaudeSettingsFileError> {
+    let file = hold.file();
     tokio::fs::remove_file(file)
         .await
         .none_if_missing()

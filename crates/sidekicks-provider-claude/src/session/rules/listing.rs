@@ -123,7 +123,7 @@ pub(crate) async fn revoke_claude_standing_rule(
     }
     let revoked = listed.rule.text.as_str();
     let hold = hold_settings_file(&listed.file).await?;
-    if remove_list_entries(&hold, &listed.file, listed.list, |entry| entry == revoked).await? {
+    if remove_list_entries(&hold, listed.list, |entry| entry == revoked).await? {
         Ok(ProviderStandingRuleRevokeOutcome::Revoked)
     } else {
         Ok(ProviderStandingRuleRevokeOutcome::AlreadyAbsent)

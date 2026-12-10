@@ -30,14 +30,13 @@ use sidekicks_policy::destructive_git::covers_destructive_git;
 use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use sidekicks_provider::project_rule_folders::write_into_project_folders;
 use sidekicks_std::cleanup_failures::CleanupFailures;
-use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_workspace::git::exclude::{ExcludeError, add_repository_exclude};
 
 use crate::session::settings_file::{
-    ClaudeSettingsFileError, delete_settings_file, edit_settings_object, hold_settings_file,
-    hold_settings_files, read_claude_managed_settings, read_settings_file, refuse_unread_settings,
-    write_settings_file,
+    ClaudeSettingsFileError, ClaudeSettingsFileHold, delete_settings_file, edit_settings_object,
+    hold_settings_file, hold_settings_files, read_claude_managed_settings, read_settings_file,
+    refuse_unread_settings, write_settings_file,
 };
 
 pub(crate) mod deny_list;
@@ -324,7 +323,6 @@ pub(crate) async fn write_claude_project_rule(
                 let (list, other_list) = sense_lists(rule.sense);
                 edit_local_settings(
                     &hold,
-                    file,
                     common_git_folder.as_deref(),
                     &excluded_repositories,
                     &[
@@ -346,10 +344,8 @@ pub(crate) async fn write_claude_project_rule(
         },
         |file: &Path, rule: &ProviderAskRule, change: &ClaudeProjectRuleWrite| {
             let hold = holds.hold(file);
-            async move {
-                take_back_claude_project_rule(&hold, file, rule, path_rules, change).await
-            }
-            .boxed()
+            async move { take_back_claude_project_rule(&hold, rule, path_rules, change).await }
+                .boxed()
         },
         written_already,
     )
@@ -402,7 +398,7 @@ pub(crate) async fn remove_claude_project_rule(
     let mut is_removed = false;
     for file in files {
         let hold = hold_settings_file(&file).await?;
-        is_removed |= remove_list_entries(&hold, &file, list, is_revoked).await?;
+        is_removed |= remove_list_entries(&hold, list, is_revoked).await?;
     }
     if is_removed {
         Ok(())
@@ -428,17 +424,17 @@ pub(crate) async fn remove_claude_tool_server_rules(
     let is_server_rule = |entry: &str| is_claude_tool_server_rule(entry, &server_name);
     for file in every_local_settings_file(folders, home_folder, path_rules) {
         let hold = hold_settings_file(&file).await?;
-        let Some(text) = read_settings_file(&hold, &file).await? else {
+        let Some(text) = read_settings_file(&hold).await? else {
             continue;
         };
-        if let Some(edited) = edit_permission_lists(&file, &text, |permissions, path| {
+        if let Some(edited) = edit_permission_lists(hold.file(), &text, |permissions, path| {
             let mut is_changed = false;
             for list in ["allow", "deny"] {
                 is_changed |= remove_entries(permissions, list, path, is_server_rule)?;
             }
             Ok(is_changed)
         })? {
-            write_settings_file(&hold, &file, edited, CLAUDE_LOCAL_SETTINGS_MODE).await?;
+            write_settings_file(&hold, edited, CLAUDE_LOCAL_SETTINGS_MODE).await?;
         }
     }
     Ok(())
@@ -621,51 +617,48 @@ pub(crate) fn compose_path_content(path: &str, path_rules: PathRules) -> String 
     content
 }
 
-// Whether the rule was in the file and went.
+// Whether the rule was in the file `hold` holds and went.
 async fn remove_rule_from_file(
-    hold: &KeyHold<'_, PathBuf>,
-    file: &Path,
+    hold: &ClaudeSettingsFileHold,
     rule: &ProviderAskRule,
     path_rules: PathRules,
 ) -> Result<bool, ClaudeRulesError> {
     let removed = rule_entries(rule, path_rules)?;
     let (list, _) = sense_lists(rule.sense);
-    remove_list_entries(hold, file, list, |entry| {
+    remove_list_entries(hold, list, |entry| {
         removed.iter().any(|revoked| revoked == entry)
     })
     .await
 }
 
 /// Takes every entry `is_revoked` picks out of the permission list `list` of the settings file
-/// `file`, whose edit lock `hold` holds, every other byte kept; the one edit every revoke makes.
-/// Answers whether any entry went, `false` for a file that is not there. Fails as the file cannot
-/// be read, is refused as not a strict JSON object with permission lists, or cannot be written.
+/// `hold` holds, every other byte kept; the one edit every revoke makes. Answers whether any entry
+/// went, `false` for a file that is not there, and fails as the file cannot be read, is refused as
+/// not a strict JSON object with permission lists, or cannot be written.
 pub(crate) async fn remove_list_entries(
-    hold: &KeyHold<'_, PathBuf>,
-    file: &Path,
+    hold: &ClaudeSettingsFileHold,
     list: &str,
     is_revoked: impl Fn(&str) -> bool,
 ) -> Result<bool, ClaudeRulesError> {
-    let Some(text) = read_settings_file(hold, file).await? else {
+    let Some(text) = read_settings_file(hold).await? else {
         return Ok(false);
     };
-    let Some(edited) = edit_permission_lists(file, &text, |permissions, path| {
+    let Some(edited) = edit_permission_lists(hold.file(), &text, |permissions, path| {
         remove_entries(permissions, list, path, &is_revoked)
     })?
     else {
         return Ok(false);
     };
-    write_settings_file(hold, file, edited, CLAUDE_LOCAL_SETTINGS_MODE).await?;
+    write_settings_file(hold, edited, CLAUDE_LOCAL_SETTINGS_MODE).await?;
     Ok(true)
 }
 
-// Puts `file`, whose edit lock `hold` holds since the write, back as it was before the write that
-// answered `change`: the text it held written back, or the file deleted where the write made it, so
-// an entry the write moved or found already there stands again; the file Claude Code wrote for the
+// Puts the file `hold` holds, held since the write, back as it was before the write that answered
+// `change`: the text it held written back, or the file deleted where the write made it, so an
+// entry the write moved or found already there stands again; the file Claude Code wrote for the
 // answer loses only the rule's entries.
 async fn take_back_claude_project_rule(
-    hold: &KeyHold<'_, PathBuf>,
-    file: &Path,
+    hold: &ClaudeSettingsFileHold,
     rule: &ProviderAskRule,
     path_rules: PathRules,
     change: &ClaudeProjectRuleWrite,
@@ -673,7 +666,7 @@ async fn take_back_claude_project_rule(
     let text_before = match change {
         ClaudeProjectRuleWrite::Unchanged => return Ok(()),
         ClaudeProjectRuleWrite::WrittenByAnswer => {
-            return remove_rule_from_file(hold, file, rule, path_rules)
+            return remove_rule_from_file(hold, rule, path_rules)
                 .await
                 .map(|_is_removed| ());
         }
@@ -681,27 +674,26 @@ async fn take_back_claude_project_rule(
     };
     match text_before {
         Some(text) => {
-            write_settings_file(hold, file, text.clone(), CLAUDE_LOCAL_SETTINGS_MODE).await?;
+            write_settings_file(hold, text.clone(), CLAUDE_LOCAL_SETTINGS_MODE).await?;
         }
-        None => delete_settings_file(hold, file).await?,
+        None => delete_settings_file(hold).await?,
     }
     Ok(())
 }
 
-// Applies `changes` to `file`, made where missing and an entry is added (first listed in the
-// exclude list of the repository `common_git_folder` names, unless `excluded_repositories` holds
-// it already), under `hold`, the file's edit lock, the exclude step included. Answers what it
+// Applies `changes` to the file `hold` holds, made where missing and an entry is added (first
+// listed in the exclude list of the repository `common_git_folder` names, unless
+// `excluded_repositories` holds it already), the exclude step under the hold too. Answers what it
 // changed, for a take-back.
 async fn edit_local_settings(
-    hold: &KeyHold<'_, PathBuf>,
-    file: &Path,
+    hold: &ClaudeSettingsFileHold,
     common_git_folder: Option<&Path>,
     excluded_repositories: &Mutex<HashSet<PathBuf>>,
     changes: &[ListChange<'_>],
 ) -> Result<ClaudeProjectRuleWrite, ClaudeRulesError> {
-    let text_before = read_settings_file(hold, file).await?;
+    let text_before = read_settings_file(hold).await?;
     let edited = if let Some(text) = &text_before {
-        edit_permission_lists(file, text, |permissions, path| {
+        edit_permission_lists(hold.file(), text, |permissions, path| {
             apply_list_changes(permissions, path, changes)
         })?
     } else {
@@ -731,7 +723,7 @@ async fn edit_local_settings(
     let Some(edited) = edited else {
         return Ok(ClaudeProjectRuleWrite::Unchanged);
     };
-    write_settings_file(hold, file, edited, CLAUDE_LOCAL_SETTINGS_MODE).await?;
+    write_settings_file(hold, edited, CLAUDE_LOCAL_SETTINGS_MODE).await?;
     Ok(ClaudeProjectRuleWrite::Written { text_before })
 }
 
