@@ -246,7 +246,8 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
     /// takes the tree a rebuild cut short after its checkout and puts back the work at every path
     /// the tree has not changed since; a tree standing there again is bound with nothing written
     /// into it. Either way git's id for the tree is then stamped on its row, marking the rebuild
-    /// finished. Fails as the rebuild, the id's read or its write fails.
+    /// finished. Fails as the rebuild, the put-back, the id's read or its write fails; a failed
+    /// put-back leaves the tree unstamped, so the next send finishes it again.
     pub(super) async fn materialize_rebuilt_tree(
         &self,
         workspace: &WorkspaceRow,
@@ -268,14 +269,10 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             RebuildStep::Finish { head } => Some(head.clone()),
             RebuildStep::Bind => None,
         };
-        if let Some(head) = head
-            && let Err(failure) = self.put_back_tree_work(workspace, &rebuilt, &head).await
-        {
-            tracing::warn!(
-                error = &*failure as &(dyn Error + 'static),
-                worktree_id = rebuilt.worktree_id.text().as_str(),
-                "a rebuilt worktree's uncommitted work was not put back; its committed work stands"
-            );
+        if let Some(head) = head {
+            self.put_back_tree_work(workspace, &rebuilt, &head)
+                .await
+                .map_err(ExecutionRootError::WorkPutBack)?;
         }
         self.stamp_tree_git_id(workspace, &rebuilt).await?;
         Ok(MaterializedRoot {

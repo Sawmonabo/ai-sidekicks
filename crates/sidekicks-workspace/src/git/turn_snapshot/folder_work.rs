@@ -1,6 +1,7 @@
 //! The file work in an owner's storage folder that outlives a caller cut short: a blocking file
 //! call runs to its end once begun, and a fold or a workflow run's pack runs off its caller's path.
-//! The stop ends those tasks and waits for both before the data folder may be deleted.
+//! The stop ends those tasks and waits for both before the data folder may be deleted, and waits
+//! past any bound for a call holding git's index lock in a person's repository.
 
 use sidekicks_std::scheduler::budget::run_blocking;
 use tokio::task::JoinError;
@@ -15,6 +16,8 @@ pub struct OwnerFolderWork {
     tracker: TaskTracker,
     /// Ends every task [`OwnerFolderWork::spawn`] started.
     cut: CancellationToken,
+    /// The blocking calls holding git's index lock in a person's repository, each one index copy.
+    index_lock_spans: TaskTracker,
 }
 
 impl OwnerFolderWork {
@@ -32,6 +35,30 @@ impl OwnerFolderWork {
             answer
         })
         .await
+    }
+
+    /// Runs `work`, which takes and removes git's index lock in a person's repository, as
+    /// [`OwnerFolderWork::run_blocking`] does, and as a span
+    /// [`OwnerFolderWork::wait_for_index_lock_spans`] waits for.
+    pub(crate) async fn run_under_index_lock<Answer: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Answer + Send + 'static,
+    ) -> Result<Answer, JoinError> {
+        let span = self.index_lock_spans.token();
+        self.run_blocking(move || {
+            let answer = work();
+            drop(span);
+            answer
+        })
+        .await
+    }
+
+    /// Waits with no bound for every call holding git's index lock to end, so no stop leaves the
+    /// lock in a person's repository, where nothing could tell it from git's own; called once
+    /// every caller is cut, so none begins after.
+    pub async fn wait_for_index_lock_spans(&self) {
+        self.index_lock_spans.close();
+        self.index_lock_spans.wait().await;
     }
 
     /// Spawns `task` off its caller's path on the current runtime, ended where it stands by

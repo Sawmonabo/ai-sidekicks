@@ -243,7 +243,7 @@ impl SnapshotCheckout<'_> {
             let copied = self
                 .capture_folder
                 .work()
-                .run_blocking(move || copy_under_index_lock(&lock, &live, &scratch))
+                .run_under_index_lock(move || copy_under_index_lock(&lock, &live, &scratch))
                 .await
                 .unwrap_or_else(|unfinished| {
                     Err(CaptureStepError::IndexLock(io::Error::other(unfinished)))

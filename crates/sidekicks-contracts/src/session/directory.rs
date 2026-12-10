@@ -506,13 +506,15 @@ pub struct SessionWorkingFolderUpdateResponse {
 
 /// The details of a `session.workingFolder.missing` refusal: the session, and on a send's refusal
 /// either the mount whose own folder cannot be reached, which `repoMount.move` takes, or, while
-/// that folder reads healthy, the folder itself as `session.workingFolder.update` takes it.
+/// that folder reads healthy, the folder itself as `session.workingFolder.update` takes it. A
+/// chat's own folder is named by neither, since both refuse it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionWorkingFolderMissingDetails {
     /// The session.
     pub session_id: SessionId,
-    /// The project's mount, present only on a send's refusal whose mount reads `unreachable`.
+    /// The project's mount, present only on a send's refusal whose mount reads `unreachable`, and
+    /// absent for a chat's own mount, which `repoMount.move` refuses.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -538,8 +540,15 @@ pub struct SessionWorkingFolderMissingDetails {
 pub struct SessionWorkingFolderIdentityMismatchDetails {
     /// The session.
     pub session_id: SessionId,
-    /// The project's mount.
-    pub repo_mount_id: RepoMountId,
+    /// The project's mount, absent for a chat's own mount, which `repoMount.reattach` and
+    /// `repoMount.move` refuse.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "RepoMountId")]
+    pub repo_mount_id: Option<RepoMountId>,
     /// Whether git still answers for the folder; a re-attach needs a repository there.
     pub is_repository: bool,
 }

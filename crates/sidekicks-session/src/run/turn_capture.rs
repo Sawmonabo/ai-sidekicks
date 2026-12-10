@@ -238,6 +238,17 @@ impl TurnCapturing {
         capture.snapshots.packing().folder_work().cut();
     }
 
+    /// Waits with no bound for every copy holding git's index lock in a person's repository to end,
+    /// for a stop whose bound [`TurnCapturing::finish`] spent; called once the captures are cut.
+    pub async fn wait_for_index_locks(&self) {
+        self.capture
+            .snapshots
+            .packing()
+            .folder_work()
+            .wait_for_index_lock_spans()
+            .await;
+    }
+
     /// Cuts as [`TurnCapturing::cut`] does and waits for every task it cut to end. Then queues
     /// the write of each run's mark, a turn end left unsettled staying past its run's mark, and
     /// waits out the file work the packing records, every capture's, pack's, fold's, sweep's,

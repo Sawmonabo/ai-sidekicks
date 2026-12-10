@@ -822,9 +822,9 @@ pub(crate) fn workspace_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceRow> {
     })
 }
 
-// A run-owned workspace's row write that failed, as the emit error a session's own transition fails
-// with, so a caller reads a refused row count alike either way.
-fn row_write_failure(error: WriteError) -> SessionEventEmitError {
+/// A workspace row write that failed, as the emit error a session's own transition fails with, so
+/// a caller reads a refused row count alike either way.
+pub(crate) fn row_write_failure(error: WriteError) -> SessionEventEmitError {
     SessionEventAppendError::from(EventAppendError::from(error)).into()
 }
 

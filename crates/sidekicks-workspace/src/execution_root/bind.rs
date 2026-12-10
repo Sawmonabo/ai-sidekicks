@@ -252,9 +252,17 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         } else {
             None
         };
+        // Named on the workspace before git makes it, so a preparation a stop cuts short adopts
+        // this tree at the next send rather than making another.
+        let worktree_id =
+            WorktreeId::try_from(mint_uuid_v7()).expect("a minted UUID is a worktree id");
+        self.workspaces
+            .record_preparing_tree(workspace.id, worktree_id)
+            .await?;
         let created = self
             .creator
             .create(CreateWorktreeInput {
+                worktree_id,
                 repo_mount_id: mount.id,
                 session_id: workspace.session_id,
                 run_id: new.run_id,
@@ -357,6 +365,7 @@ pub(crate) fn last_error_detail(failure: &ExecutionRootError) -> String {
         ExecutionRootError::Workspace(_)
         | ExecutionRootError::Creation(_)
         | ExecutionRootError::Rebuild(_)
+        | ExecutionRootError::WorkPutBack(_)
         | ExecutionRootError::Read(_)
         | ExecutionRootError::Row(_)
         | ExecutionRootError::Write(_)

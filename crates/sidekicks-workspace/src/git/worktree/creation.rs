@@ -27,7 +27,6 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::{LifecycleActor, RepoMountId};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_contracts::worktree::lifecycle::{
@@ -143,6 +142,9 @@ pub enum NameCollision {
 /// What [`WorktreeCreator::create`] makes.
 #[derive(Clone, Debug)]
 pub struct CreateWorktreeInput {
+    /// The tree's id, minted by the caller before git runs, so a workspace can name the tree it is
+    /// making before it exists.
+    pub worktree_id: WorktreeId,
     /// The mount to check out from; it must be attached.
     pub repo_mount_id: RepoMountId,
     /// The session making the tree, recorded on its row and in its folder's short id.
@@ -305,9 +307,8 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                 .await?;
         }
 
-        // Minted before git runs, so the card the tree's `worktree.created` names is already open.
-        let worktree_id =
-            WorktreeId::try_from(mint_uuid_v7()).expect("a minted UUID is a worktree id");
+        // Opened before git runs, so the card the tree's `worktree.created` names is already open.
+        let worktree_id = input.worktree_id;
         self.deps.setup.begin(worktree_id);
         // A tree no row records was never named to anyone, so its card goes.
         let tree = match self.make_tree(&input, &mount, &base_ref).await {

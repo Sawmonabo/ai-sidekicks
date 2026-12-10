@@ -9,7 +9,7 @@ use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-use sidekicks_contracts::worktree::lifecycle::RunningHolder;
+use sidekicks_contracts::worktree::lifecycle::{RunningHolder, WorktreeId};
 use sidekicks_std::file::atomic_write::write_file_atomically;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
@@ -155,6 +155,7 @@ impl CreationFixture {
 
     fn input(&self, name: &str, collision: NameCollision) -> CreateWorktreeInput {
         CreateWorktreeInput {
+            worktree_id: WorktreeId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
             repo_mount_id: self.mount.id,
             session_id: self.session_id,
             run_id: None,
