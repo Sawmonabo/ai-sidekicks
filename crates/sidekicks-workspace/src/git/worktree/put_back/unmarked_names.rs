@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 
 use sidekicks_std::keyed_lock::KeyHold;
 
-use crate::git::worktree::reads::{INITIALIZING_LOCK, RECORD_LOCK_FILE_NAME};
+use crate::git::worktree::reads::RECORD_LOCK_FILE_NAME;
 use crate::git::worktree::stale_record::{StaleRecordError, StaleRecordTools, at};
+use crate::git::worktree::tree_records::is_lone_initializing_lock;
 
 /// Removes the folder at `original_path` while it is empty, and every record in `records_folder`
 /// whose one entry is git's `initializing` lock, skipping each name a put-back under way holds or
@@ -49,7 +50,10 @@ pub(crate) async fn remove_unmarked_names(
         if tools.names_in_use.is_held(&record) || restoring.contains(&record) {
             continue;
         }
-        if is_lone_initializing_lock(&record).await? {
+        if is_lone_initializing_lock(&record)
+            .await
+            .map_err(at(&record))?
+        {
             let lock_path = record.join(RECORD_LOCK_FILE_NAME);
             tokio::fs::remove_file(&lock_path)
                 .await
@@ -58,23 +62,4 @@ pub(crate) async fn remove_unmarked_names(
         }
     }
     Ok(())
-}
-
-// Whether `record` is a folder whose one entry is a lock holding git's `initializing` line.
-async fn is_lone_initializing_lock(record: &Path) -> Result<bool, StaleRecordError> {
-    let mut entries = match tokio::fs::read_dir(record).await {
-        Ok(entries) => entries,
-        Err(failure) if failure.kind() == io::ErrorKind::NotADirectory => return Ok(false),
-        Err(failure) => return Err(at(record)(failure)),
-    };
-    let mut names = Vec::new();
-    while let Some(entry) = entries.next_entry().await.map_err(at(record))? {
-        names.push(entry.file_name());
-    }
-    if names != [RECORD_LOCK_FILE_NAME] {
-        return Ok(false);
-    }
-    let lock_path = record.join(RECORD_LOCK_FILE_NAME);
-    let lock = tokio::fs::read(&lock_path).await.map_err(at(&lock_path))?;
-    Ok(lock.trim_ascii() == INITIALIZING_LOCK.trim_ascii())
 }

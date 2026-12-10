@@ -189,9 +189,10 @@ pub(crate) async fn has_record_naming(
 
 /// The record a `worktree add` of `tree_folder` left in `common_git_folder` before it named the
 /// tree: named for the folder's last part, with git's counter after it where that name was taken,
-/// holding git's `initializing` lock and no `gitdir`. git makes the tree's folder after that lock
-/// and before the `gitdir`, so an add killed between leaves a folder no record names but this one.
-/// `None` where there is none. Fails with a listing's or a record's read.
+/// holding only git's `initializing` lock. git writes that lock, then makes the tree's folder, then
+/// the `gitdir`, so an add killed before the `gitdir` leaves this record and maybe the folder,
+/// which no other record names. `None` where there is none. Fails with a listing's or a record's
+/// read.
 pub(crate) async fn find_record_being_added(
     common_git_folder: &Path,
     tree_folder: &Path,
@@ -209,22 +210,31 @@ pub(crate) async fn find_record_being_added(
             continue;
         }
         let record_folder = records_folder.join(name);
-        match read_record_git_file(&record_folder).await {
-            Ok(None) => {}
-            Ok(Some(_)) => continue,
-            Err(source) if source.kind() == io::ErrorKind::InvalidData => continue,
-            Err(source) => return Err(source),
-        }
-        match tokio::fs::read(record_folder.join(RECORD_LOCK_FILE_NAME)).await {
-            Ok(lock) if lock.trim_ascii() == INITIALIZING_LOCK.trim_ascii() => {
-                return Ok(Some(record_folder));
-            }
-            Ok(_) => {}
-            Err(source) if is_missing_entry(&source) => {}
-            Err(source) => return Err(source),
+        if is_lone_initializing_lock(&record_folder).await? {
+            return Ok(Some(record_folder));
         }
     }
     Ok(None)
+}
+
+/// Whether `record` is a folder whose one entry is a lock holding git's `initializing` line, as a
+/// `worktree add` or a put-back leaves it before it names its tree. Fails with the folder's listing
+/// or the lock's read.
+pub(crate) async fn is_lone_initializing_lock(record: &Path) -> io::Result<bool> {
+    let mut entries = match tokio::fs::read_dir(record).await {
+        Ok(entries) => entries,
+        Err(failure) if failure.kind() == io::ErrorKind::NotADirectory => return Ok(false),
+        Err(failure) => return Err(failure),
+    };
+    let mut names = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        names.push(entry.file_name());
+    }
+    if names != [RECORD_LOCK_FILE_NAME] {
+        return Ok(false);
+    }
+    let lock = tokio::fs::read(record.join(RECORD_LOCK_FILE_NAME)).await?;
+    Ok(lock.trim_ascii() == INITIALIZING_LOCK.trim_ascii())
 }
 
 // A record whose `gitdir` cannot be resolved names no tree the daemon made, since the daemon's
