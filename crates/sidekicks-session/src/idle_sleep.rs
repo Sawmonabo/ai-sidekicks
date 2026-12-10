@@ -439,7 +439,8 @@ impl SessionIdleSleep {
     }
 
     // Resumes `session_id` as `resume` does, each try waiting for `queued_turn` where given; a
-    // queued resume whose turn found it no longer due changes nothing.
+    // queued resume whose turn found it no longer due changes nothing, and one whose wake failed
+    // before its turn waits as after a failed resume.
     async fn resume_in_turn(
         &self,
         session_id: SessionId,
@@ -450,7 +451,11 @@ impl SessionIdleSleep {
         if let Some(turn) = queued_turn
             && !turn.is_taken()
         {
-            turn.drop_unbegun();
+            // Its turn found it no longer due, or the wake failed before its turn.
+            turn.drop_unbegun(match outcome {
+                Ok(()) | Err(IdleSleepError::NotWoken { .. }) => None,
+                Err(failure) => Some(failure),
+            });
             return;
         }
         if matches!(outcome, Err(IdleSleepError::NotWoken { .. })) {

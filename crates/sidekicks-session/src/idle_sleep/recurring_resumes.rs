@@ -6,6 +6,7 @@
 //! for a recurring job that fails is tried again at a later check, each wait twice the one before
 //! up to an hour.
 
+use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::FutureExt as _;
@@ -16,7 +17,7 @@ use tokio::sync::SemaphorePermit;
 
 use crate::idle_sleep::kept_schedules::holds_recurring_job;
 use crate::idle_sleep::openings::SessionStartTurn;
-use crate::idle_sleep::{SessionIdleSleep, SessionSleep, SleepPhase};
+use crate::idle_sleep::{IdleSleepError, SessionIdleSleep, SessionSleep, SleepPhase};
 
 /// How many queued resumes bring their processes up at once. Each slot is one provider process's
 /// start, the costliest moment of its memory and processor, so two keep a start that finds many
@@ -77,10 +78,27 @@ impl QueuedResumeTurn<'_> {
     }
 
     /// Lets the check queue the session's resume again, where its wake ended before any take
-    /// found it due.
-    pub(super) fn drop_unbegun(&self) {
-        if let Some(entry) = lock(&self.idle_sleep.sessions).get_mut(&self.session_id) {
-            entry.is_resume_queued = false;
+    /// found it due. A wake that failed before its turn, its `failure`, counts as a failed resume:
+    /// the next waits as after one, and the first failure in a run of them is logged.
+    pub(super) fn drop_unbegun(&self, failure: Option<IdleSleepError>) {
+        let mut sessions = lock(&self.idle_sleep.sessions);
+        let Some(entry) = sessions.get_mut(&self.session_id) else {
+            return;
+        };
+        entry.is_resume_queued = false;
+        let Some(failure) = failure else {
+            return;
+        };
+        entry.resume_retry.note_failure();
+        let is_first_failure = entry.wake_failures.is_first_failure();
+        drop(sessions);
+        if is_first_failure {
+            tracing::warn!(
+                session_id = %self.session_id,
+                error = &failure as &(dyn Error + 'static),
+                "a sleeping session that keeps a recurring job was not resumed; it stays asleep \
+                 and a later check tries again, each wait twice the one before up to an hour"
+            );
         }
     }
 
