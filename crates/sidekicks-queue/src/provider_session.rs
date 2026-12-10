@@ -256,7 +256,8 @@ impl ProviderSessions {
     /// [`ProviderSessionError::ResumeRefused`] for a resume the provider refused, and as the
     /// composition, the driver or a binding's write fails, with no binding left for a create that
     /// failed. A start whose provider no driver answers, or is not installed where the session
-    /// runs, posts the session's `providerMissing` notice before it fails.
+    /// runs, posts the session's `providerMissing` notice before it fails, where the session takes
+    /// the notice.
     pub(crate) async fn open(
         &self,
         session_id: SessionId,

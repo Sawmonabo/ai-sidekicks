@@ -1,6 +1,5 @@
 //! A session that closed or is being deleted: an opening, a wake, a restart, a run binding or a
-//! level change is refused under its hold and no process comes up; a session deleted takes no
-//! `providerMissing` notice.
+//! level change is refused under its hold and no process comes up.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};

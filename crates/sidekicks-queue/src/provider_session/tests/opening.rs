@@ -1,21 +1,23 @@
 //! A session's provider session opened: a resume, a restart or a create records the binding
 //! its process runs under with its cursor open, a resume answered on the leg's own binding records
 //! nothing, a process whose binding's row fails is closed, and a create whose provider is missing
-//! posts the session's `providerMissing` notice.
+//! keeps its own failure when the session refuses its `providerMissing` notice.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use futures::FutureExt as _;
 use rstest::rstest;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::ProviderSessionHandle;
 use sidekicks_provider::driver::test_registry::new_run_id;
 use sidekicks_provider::runtime_binding::test_store::spawned_build;
 use sidekicks_std::mutex_lock::lock;
 use tokio::time::timeout;
 
-use super::{Opening, WAIT, take_row};
+use super::{Opening, WAIT, take_row, unresolvable_provider};
 use crate::provider_session::errors::ProviderSessionError;
+use crate::provider_session::test_opening::read_provider_missing_notices;
 // Opening a session whose conversation an earlier daemon left resumes it, and a restart of its
 // process brings it back the same way: each records the binding it minted on its predecessor's run,
 // the binding's cursor open while the driver runs (the fixture's driver checks), and an opening
@@ -127,4 +129,43 @@ async fn a_process_whose_binding_row_fails_is_closed(#[case] is_create: bool) {
         "{opened:?}"
     );
     assert_eq!(opening.closes.load(Ordering::SeqCst), 1);
+}
+
+// A create whose provider is not installed, on a session whose history refuses the
+// `providerMissing` notice `session.rebuilding`, still fails as its driver failed it and posts no
+// notice. Killed by letting through only a `session.notFound` refusal (the open then answers the
+// notice not posted).
+#[tokio::test]
+async fn a_refused_provider_missing_notice_keeps_the_starts_own_failure() {
+    let opening = Opening::new(Box::new(|_| {}), Box::new(|| {}), |driver, _| {
+        driver
+            .expect_create_session()
+            .returning(|_params| async { Err(unresolvable_provider()) }.boxed());
+    })
+    .await;
+    opening
+        .database
+        .reader()
+        .execute("DELETE FROM runtime_bindings", [])
+        .expect("the session is left with no conversation");
+    opening.is_notice_refused.store(true, Ordering::SeqCst);
+
+    let opened = opening
+        .sessions
+        .open(opening.session_id, opening.run_id)
+        .await;
+
+    assert!(
+        matches!(
+            &opened,
+            Err(ProviderSessionError::Driver(
+                DriverError::ExecutableUnresolvable(_)
+            ))
+        ),
+        "{opened:?}"
+    );
+    assert_eq!(
+        read_provider_missing_notices(&opening.database.reader()),
+        Vec::new()
+    );
 }

@@ -52,7 +52,7 @@ async fn a_relaunch_reattaches_only_a_live_helper_and_survives_a_failed_one(
             HelperRelaunch::DriverFails => {
                 reattach
                     .times(1)
-                    .returning(|_params| async { Err(unresolvable_provider(false)) }.boxed());
+                    .returning(|_params| async { Err(unresolvable_provider()) }.boxed());
             }
             HelperRelaunch::AlreadyUp | HelperRelaunch::NothingLive => {
                 reattach.never();

@@ -3,8 +3,8 @@
 //! `opening`, a closed or purging session's refusals in `ended_session`, a restart and a process
 //! gone in `restart`, an undo's settle of the cut turns' held calls in `cut_held_calls`, the
 //! controls that act on the process in `controls`, and a run bound after a resume and the idle
-//! sleep's wake in `resume`; a start whose provider is missing posts the session's
-//! `providerMissing` notice in `opening`, `resume` and `ended_session`.
+//! sleep's wake in `resume`; a start whose provider is missing keeps its own failure when the
+//! session refuses its `providerMissing` notice in `opening`.
 
 use std::io;
 use std::num::NonZeroUsize;
@@ -21,10 +21,10 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::recovery::SessionRebuildingDetails;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -34,8 +34,8 @@ use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::ExecutableUnresolvable;
 use sidekicks_provider::driver::session_control::{
-    DriverResumeResult, ProviderTurnAnswer, ResumeSessionParams, ResumedRunAnswer,
-    SessionToolServer, answer_every_run_gone,
+    DriverResumeResult, ProviderTurnAnswer, ResumeSessionParams, SessionToolServer,
+    answer_every_run_gone,
 };
 use sidekicks_provider::driver::test_registry::{
     first_provider, new_run_id, registry_of_first_provider,
@@ -106,14 +106,12 @@ type ClosedAppendHook = Box<dyn Fn() + Send + Sync>;
 // on `came_up_on` once a test sets it, checking that binding's cursor is open as it runs, and
 // closes at once, counting each close; each event changes the session's directory row, so a close
 // leaves the session reading closed. Once a test sets `is_row_taken`, a resume first records a row
-// under the binding it runs on, so the queue's own record of it fails; once it sets `is_deferred`,
-// a resume starts no process and answers every run waiting; once it sets `git_folder`, an opening
-// names that git folder, and once it sets `provider`, that provider; once it sets `is_refused`, a
-// resume fails; once it sets `is_provider_missing`, a resume or restart answers the provider not
-// installed. A resume carrying a continue answers its lead still running, but once a test sets
-// `is_continue_dropped`, gone. The session runs in `TEST_PLACE`. The resumed runs' stand-in records
-// each resume's runs, and whether the binding last handed out had a row as they reached it; the
-// orphaned answers' stand-ins owe what a test gives them.
+// under the binding it runs on, so the queue's own record of it fails; once it sets `git_folder`,
+// an opening names that git folder; once it sets `is_refused`, a resume fails. A resume carrying a
+// continue answers its lead still running. Once a test sets `is_notice_refused`, the session's
+// history refuses every session notice `session.rebuilding`. The session runs in `TEST_PLACE`. The
+// resumed runs' stand-in records each resume's runs, and whether the binding last handed out had a
+// row as they reached it; the orphaned answers' stand-ins owe what a test gives them.
 struct Opening {
     database: TestDatabase,
     session_id: SessionId,
@@ -125,6 +123,7 @@ struct Opening {
     came_up_on: Arc<Mutex<Option<RuntimeBindingId>>>,
     is_row_taken: Arc<AtomicBool>,
     is_refused: Arc<AtomicBool>,
+    is_notice_refused: Arc<AtomicBool>,
     git_folder: Arc<Mutex<Option<FilesystemPath>>>,
     closes: Arc<AtomicUsize>,
     sessions: Arc<ProviderSessions>,
@@ -180,6 +179,7 @@ impl Opening {
             database.path(),
             READ_STATEMENT_CAPACITY,
         ));
+        let is_notice_refused = Arc::new(AtomicBool::new(false));
         let event_log = Arc::new(EventLogService::new(EventLogServiceDependencies {
             writer: Arc::clone(&writer),
             pool: Arc::new(DatabaseReadPool::new(
@@ -190,14 +190,25 @@ impl Opening {
             projection_statements: Some(Box::new(|envelope: &UnsequencedEventEnvelope| {
                 Ok(directory_statements_for(&DirectoryEvent::from(envelope))?)
             })),
-            refuse_session_write: Some(Box::new(
-                move |_session_id: &SessionId, event_type: &str| {
+            refuse_session_write: Some(Box::new({
+                let is_notice_refused = Arc::clone(&is_notice_refused);
+                move |session_id: &SessionId, event_type: &str| {
                     if event_type == SessionEventType::SessionClosed.as_str() {
                         on_closed_append();
                     }
+                    if event_type == SessionEventType::SessionNoticePosted.as_str()
+                        && is_notice_refused.load(Ordering::SeqCst)
+                    {
+                        return Err(SessionAppendRefusal::Rebuilding {
+                            message: "the session is being rebuilt".to_owned(),
+                            details: SessionRebuildingDetails {
+                                session_id: *session_id,
+                            },
+                        });
+                    }
                     Ok::<(), SessionAppendRefusal>(())
-                },
-            )),
+                }
+            })),
             read_damaged_from_sequence: None,
         }));
         let epochs = Arc::new(Mutex::new(ExecutionEpochs::new(
@@ -231,35 +242,22 @@ impl Opening {
         let stored_sets = Arc::new(Mutex::new(Vec::new()));
         let came_up_on = Arc::new(Mutex::new(None::<RuntimeBindingId>));
         let is_row_taken = Arc::new(AtomicBool::new(false));
-        let is_deferred = Arc::new(AtomicBool::new(false));
         let is_refused = Arc::new(AtomicBool::new(false));
-        let is_continue_dropped = Arc::new(AtomicBool::new(false));
         let closes = Arc::new(AtomicUsize::new(0));
         let git_folder = Arc::new(Mutex::new(None));
-        let provider = Arc::new(Mutex::new(None));
-        let is_provider_missing = Arc::new(AtomicBool::new(false));
         let execution_postures = test_execution_postures();
         let on_resume: Arc<dyn Fn(&ResumeSessionParams) + Send + Sync> = Arc::from(on_resume);
         // The resume and the restart answer alike.
         let answer_relaunch = || {
             let (epochs, store) = (Arc::clone(&epochs), Arc::clone(&store));
             let (came_up_on, is_row_taken) = (Arc::clone(&came_up_on), Arc::clone(&is_row_taken));
-            let (on_resume, is_deferred, is_provider_missing) = (
-                Arc::clone(&on_resume),
-                Arc::clone(&is_deferred),
-                Arc::clone(&is_provider_missing),
-            );
-            let is_refused = Arc::clone(&is_refused);
-            let is_continue_dropped = Arc::clone(&is_continue_dropped);
+            let (on_resume, is_refused) = (Arc::clone(&on_resume), Arc::clone(&is_refused));
             move |params: ResumeSessionParams| {
                 assert_eq!(params.resume_handle, "conversation-1");
                 assert!(
                     lock(&epochs).binding(&params.binding_id).is_ok(),
                     "the resume's cursor is open before the process runs"
                 );
-                if is_provider_missing.load(Ordering::SeqCst) {
-                    return async { Err(unresolvable_provider(false)) }.boxed();
-                }
                 on_resume(&params);
                 if is_refused.load(Ordering::SeqCst) {
                     return async {
@@ -273,17 +271,6 @@ impl Opening {
                     }
                     .boxed();
                 }
-                if is_deferred.load(Ordering::SeqCst) {
-                    let runs = params
-                        .live_runs
-                        .iter()
-                        .map(|run| ResumedRunAnswer {
-                            run_id: run.run_id,
-                            turn: ProviderTurnAnswer::Waiting,
-                        })
-                        .collect();
-                    return async move { Ok(DriverResumeResult::Deferred { runs }) }.boxed();
-                }
                 let binding_id = lock(&came_up_on)
                     .clone()
                     .unwrap_or_else(|| params.binding_id.clone());
@@ -292,9 +279,7 @@ impl Opening {
                     .then(|| params.binding_id.clone());
                 let store = Arc::clone(&store);
                 let mut runs = answer_every_run_gone(&params.live_runs);
-                if let Some(held_run_continue) = &params.held_run_continue
-                    && !is_continue_dropped.load(Ordering::SeqCst)
-                {
+                if let Some(held_run_continue) = &params.held_run_continue {
                     for answer in &mut runs {
                         if answer.run_id == held_run_continue.lead_run_id {
                             answer.turn = ProviderTurnAnswer::StillRunning;
@@ -374,7 +359,7 @@ impl Opening {
             )),
             binding_cursors,
             providers,
-            compose_opening: recording_composer(&handed_ids, &stored_sets, &git_folder, &provider),
+            compose_opening: recording_composer(&handed_ids, &stored_sets, &git_folder),
             read_git_folder: recording_git_folder(&git_folder),
             transition_lock: Arc::clone(changes.transition_lock()),
             process_follower: Arc::clone(&following) as Arc<dyn SessionProcessFollower>,
@@ -397,6 +382,7 @@ impl Opening {
             came_up_on,
             is_row_taken,
             is_refused,
+            is_notice_refused,
             git_folder,
             closes,
             sessions,
@@ -418,17 +404,13 @@ impl Opening {
     }
 }
 
-// The failure a driver answers when the provider's command names no build: a bare name no search
-// found, the provider not installed, or a path the person typed that does not run.
-fn unresolvable_provider(is_typed_path: bool) -> DriverError {
+// The failure a driver answers when no search found the provider's bare command name: the provider
+// not installed.
+fn unresolvable_provider() -> DriverError {
     DriverError::from(ExecutableUnresolvable {
         provider: first_provider(),
-        requested_command: if is_typed_path {
-            "/opt/provider/missing".to_owned()
-        } else {
-            "missing".to_owned()
-        },
-        is_typed_path,
+        requested_command: "missing".to_owned(),
+        is_typed_path: false,
         is_build_found: false,
         cause: io::Error::from(io::ErrorKind::NotFound),
     })
@@ -462,30 +444,26 @@ fn queue_on_test_account(database: &TestDatabase, session_id: SessionId, run_id:
 }
 
 // The test composer's opening, its callbacks recording each binding they are bound to and each
-// composition's stored set, on `git_folder` and `provider` once each is set.
+// composition's stored set, on `git_folder` once it is set.
 fn recording_composer(
     handed_ids: &Arc<Mutex<Vec<RuntimeBindingId>>>,
     stored_sets: &Arc<Mutex<Vec<StoredSet>>>,
     git_folder: &Arc<Mutex<Option<FilesystemPath>>>,
-    provider: &Arc<Mutex<Option<ProviderId>>>,
 ) -> ProviderSessionOpeningComposer {
     let composer = test_opening_composer();
     let (handed_ids, git_folder) = (Arc::clone(handed_ids), Arc::clone(git_folder));
-    let (provider, stored_sets) = (Arc::clone(provider), Arc::clone(stored_sets));
+    let stored_sets = Arc::clone(stored_sets);
     Arc::new(move |session_id, provider_account_id, tool_servers| {
         let (composer, handed_ids) = (Arc::clone(&composer), Arc::clone(&handed_ids));
         lock(&stored_sets).push(match &tool_servers {
             OpeningToolServers::Stored(stored) => Some(stored.clone()),
             OpeningToolServers::Composed => None,
         });
-        let (git_folder, provider) = (lock(&git_folder).clone(), lock(&provider).clone());
+        let git_folder = lock(&git_folder).clone();
         async move {
             let mut opening = composer(session_id, provider_account_id, tool_servers).await?;
             if let Some(git_folder) = git_folder {
                 opening.git_folder = git_folder;
-            }
-            if let Some(provider) = provider {
-                opening.provider = provider;
             }
             opening.function_legs_for = Arc::new(move |binding_id| {
                 lock(&handed_ids).push(binding_id.clone());

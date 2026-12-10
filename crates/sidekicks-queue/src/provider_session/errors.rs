@@ -190,8 +190,8 @@ pub enum ProviderSessionError {
         #[source]
         closed: DriverError,
     },
-    /// A start failed because the session's provider is missing, and the notice that says so could
-    /// not be posted.
+    /// A start failed because the session's provider is missing, and the notice that says so was
+    /// not posted: reading where the session runs failed, or the notice's write did not run.
     #[error(
         "the start of session {session_id} failed ({start}), and its provider-missing notice was \
              not posted"

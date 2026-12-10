@@ -1,7 +1,7 @@
 //! The `providerMissing` notice a start, or a run's admission, posts on its session when no driver
 //! answers the session's provider, or the driver finds the provider not installed where the
 //! session runs: no process started, and every client reads why from the notice. The start's own
-//! failure stands.
+//! failure stands, also when the session's history refuses the notice for any reason.
 
 use std::error::Error;
 
@@ -20,8 +20,9 @@ use super::errors::ProviderSessionError;
 impl ProviderSessions {
     /// Answers `failed`, why a start of `session_id` on `provider` failed or an admission of its
     /// run was refused, once the session's `providerMissing` notice is posted where `failed` says
-    /// the provider is missing. Answers [`ProviderSessionError::ProviderMissingNotPosted`],
-    /// carrying `failed`, when the post fails.
+    /// the provider is missing. A session that refuses the notice, whatever the refusal, still
+    /// answers `failed`, with the refusal in the service log; any other failure of the post answers
+    /// [`ProviderSessionError::ProviderMissingNotPosted`], carrying `failed` and that failure.
     pub(crate) async fn answer_failed_start(
         &self,
         session_id: SessionId,
@@ -42,8 +43,9 @@ impl ProviderSessions {
     }
 
     // Posts the session's `providerMissing` notice, naming where it runs, in a write kept only
-    // while the session has a directory row; a session gone since the start takes none. Fails as
-    // the read of its place or the notice's write fails.
+    // while the session has a directory row. A session that refuses it (gone since the start, or
+    // its history rebuilt or damaged) takes none, and the refusal is logged at `warn`. Fails as
+    // the read of its place fails or the notice's write does not run.
     async fn post_provider_missing(
         &self,
         session_id: SessionId,
@@ -66,12 +68,18 @@ impl ProviderSessions {
             .await
         {
             Ok(()) => Ok(()),
-            Err(NoticeWriteError::Refused(refusal))
-                if refusal.code == RefusalCode::SessionNotFound =>
-            {
+            Err(NoticeWriteError::Refused(refusal)) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    provider = provider.as_str(),
+                    code = refusal.code.as_str(),
+                    error = &*refusal as &(dyn Error + 'static),
+                    "the session refused its provider-missing notice, so the start answers its own \
+                     failure with no notice posted"
+                );
                 Ok(())
             }
-            Err(failure) => Err(Box::new(failure)),
+            Err(failure @ NoticeWriteError::Emit(_)) => Err(Box::new(failure)),
         }
     }
 }
