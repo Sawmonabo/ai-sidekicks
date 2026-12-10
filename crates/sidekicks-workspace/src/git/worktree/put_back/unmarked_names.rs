@@ -52,7 +52,10 @@ pub(crate) async fn remove_unmarked_names(
         }
         if is_lone_initializing_lock(&record)
             .await
-            .map_err(at(&record))?
+            .map_err(|failure| StaleRecordError::File {
+                path: failure.path,
+                source: failure.source,
+            })?
         {
             let lock_path = record.join(RECORD_LOCK_FILE_NAME);
             tokio::fs::remove_file(&lock_path)

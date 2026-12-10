@@ -6,6 +6,7 @@
 //! none reads a record another is between writing. git's id for a tree is its record's name, read
 //! from inside the tree.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -187,53 +188,146 @@ pub(crate) async fn has_record_naming(
     Ok(false)
 }
 
+/// What a look for the record a `worktree add` of a folder left before it named its tree found.
+#[derive(Debug)]
+pub(crate) enum RecordBeingAdded {
+    /// No such record.
+    Absent,
+    /// The one record that can be the add's.
+    Found(PathBuf),
+    /// More than one record can be the add's, so none is known to be.
+    Several,
+}
+
 /// The record a `worktree add` of `tree_folder` left in `common_git_folder` before it named the
-/// tree: named for the folder's last part, with git's counter after it where that name was taken,
-/// holding only git's `initializing` lock. git writes that lock, then makes the tree's folder, then
-/// the `gitdir`, so an add killed before the `gitdir` leaves this record and maybe the folder,
-/// which no other record names. `None` where there is none. Fails with a listing's or a record's
-/// read.
+/// tree, holding only git's `initializing` lock: [`RecordBeingAdded::Several`] where more than one
+/// record can be it. git names it for the folder's last part as its `sanitize_refname_component`
+/// spells it, with a counter from 1 after it while the names before are taken, and writes that
+/// lock, then makes the tree's folder, then the `gitdir`, so an add killed before the `gitdir`
+/// leaves this record, and maybe the folder, which no other record names. Fails with a listing's
+/// or a record's read.
 pub(crate) async fn find_record_being_added(
     common_git_folder: &Path,
     tree_folder: &Path,
-) -> io::Result<Option<PathBuf>> {
+) -> Result<RecordBeingAdded, TreeRecordRemovalError> {
     let Some(folder_name) = tree_folder.file_name() else {
-        return Ok(None);
+        return Ok(RecordBeingAdded::Absent);
     };
+    let record_name = git_record_name(folder_name.as_encoded_bytes());
     let records_folder = common_git_folder.join(LINKED_RECORDS_FOLDER_NAME);
-    for name in read_folder_names(&records_folder).await? {
-        let is_named_for_folder = name
-            .as_encoded_bytes()
-            .strip_prefix(folder_name.as_encoded_bytes())
-            .is_some_and(|counter| counter.iter().all(u8::is_ascii_digit));
-        if !is_named_for_folder {
+    let names =
+        read_folder_names(&records_folder)
+            .await
+            .map_err(|source| TreeRecordRemovalError {
+                path: records_folder.clone(),
+                source,
+            })?;
+    // The counter git put after the record's name: 0 for the name alone.
+    let counter_of = |name: &[u8]| -> Option<u64> {
+        match name.strip_prefix(record_name.as_slice())? {
+            [] => Some(0),
+            [b'0', ..] => None,
+            digits if digits.iter().all(u8::is_ascii_digit) => {
+                std::str::from_utf8(digits).ok()?.parse().ok()
+            }
+            _ => None,
+        }
+    };
+    let taken: HashSet<u64> = names
+        .iter()
+        .filter_map(|name| counter_of(name.as_encoded_bytes()))
+        .collect();
+    let mut found = Vec::new();
+    for name in &names {
+        let Some(counter) = counter_of(name.as_encoded_bytes()) else {
+            continue;
+        };
+        // git tries `<name>`, then `<name>1`, `<name>2` and so on, so the record at a counter is
+        // the add's only while every name before it is taken.
+        if !(0..counter).all(|before| taken.contains(&before)) {
             continue;
         }
         let record_folder = records_folder.join(name);
         if is_lone_initializing_lock(&record_folder).await? {
-            return Ok(Some(record_folder));
+            found.push(record_folder);
         }
     }
-    Ok(None)
+    Ok(match <[PathBuf; 1]>::try_from(found) {
+        Ok([record_folder]) => RecordBeingAdded::Found(record_folder),
+        Err(found) if found.is_empty() => RecordBeingAdded::Absent,
+        Err(_) => RecordBeingAdded::Several,
+    })
+}
+
+// The suffix git strips from a record's name, as a ref's lock file carries it.
+const LOCK_SUFFIX: &[u8] = b".lock";
+
+// The name git gives the record of a tree whose folder's last part is `folder_name`, as its
+// `sanitize_refname_component` makes it: a control byte, space, `:`, `?`, `[`, `\\`, `^`, `~`, DEL
+// or `*` becomes `-`, as does the `{` of `@{` and a leading `.`; `..` becomes `.`; and every
+// trailing `.lock` goes.
+fn git_record_name(folder_name: &[u8]) -> Vec<u8> {
+    let mut record_name = Vec::with_capacity(folder_name.len());
+    let mut last = 0_u8;
+    for &byte in folder_name {
+        match byte {
+            b'.' if last == b'.' => {}
+            b'{' if last == b'@' => record_name.push(b'-'),
+            0x00..=0x20 | 0x7f | b':' | b'?' | b'[' | b'\\' | b'^' | b'~' | b'*' => {
+                record_name.push(b'-');
+            }
+            _ => record_name.push(byte),
+        }
+        last = byte;
+    }
+    if let Some(first) = record_name.first_mut()
+        && *first == b'.'
+    {
+        *first = b'-';
+    }
+    if folder_name.ends_with(LOCK_SUFFIX) {
+        while record_name.ends_with(LOCK_SUFFIX) {
+            record_name.truncate(record_name.len() - LOCK_SUFFIX.len());
+        }
+    }
+    record_name
 }
 
 /// Whether `record` is a folder whose one entry is a lock holding git's `initializing` line, as a
-/// `worktree add` or a put-back leaves it before it names its tree. Fails with the folder's listing
-/// or the lock's read.
-pub(crate) async fn is_lone_initializing_lock(record: &Path) -> io::Result<bool> {
+/// `worktree add` or a put-back leaves it before it names its tree. A record gone before it is
+/// read is none. Fails with the folder's listing or the lock's read, naming what failed.
+pub(crate) async fn is_lone_initializing_lock(
+    record: &Path,
+) -> Result<bool, TreeRecordRemovalError> {
+    let at = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| TreeRecordRemovalError { path, source }
+    };
     let mut entries = match tokio::fs::read_dir(record).await {
         Ok(entries) => entries,
-        Err(failure) if failure.kind() == io::ErrorKind::NotADirectory => return Ok(false),
-        Err(failure) => return Err(failure),
+        Err(failure)
+            if matches!(
+                failure.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(failure) => return Err(at(record)(failure)),
     };
     let mut names = Vec::new();
-    while let Some(entry) = entries.next_entry().await? {
+    while let Some(entry) = entries.next_entry().await.map_err(at(record))? {
         names.push(entry.file_name());
     }
     if names != [RECORD_LOCK_FILE_NAME] {
         return Ok(false);
     }
-    let lock = tokio::fs::read(record.join(RECORD_LOCK_FILE_NAME)).await?;
+    let lock_path = record.join(RECORD_LOCK_FILE_NAME);
+    let lock = match tokio::fs::read(&lock_path).await {
+        Ok(lock) => lock,
+        Err(failure) if is_missing_entry(&failure) => return Ok(false),
+        Err(failure) => return Err(at(lock_path.as_path())(failure)),
+    };
     Ok(lock.trim_ascii() == INITIALIZING_LOCK.trim_ascii())
 }
 
