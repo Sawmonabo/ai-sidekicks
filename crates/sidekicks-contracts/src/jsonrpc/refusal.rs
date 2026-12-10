@@ -330,12 +330,23 @@ refusal_codes! {
     PlanNotFound = "plan.notFound" (NotFound, 404);
     /// An address Preview will not open.
     PreviewAddressRefused = "preview.addressRefused" (InvalidArgument, 422);
+    /// `preview.page.open`, `.navigate` or `.activate`, or `browser.site.signIn`, needed the
+    /// headless browser and it cannot start here (`data.fields`: `BrowserChromiumCannotStart`).
+    PreviewBrowserCannotStart = "preview.browser.cannotStart" (FailedPrecondition, 409);
     /// A device's paste, select all or cut for a menu that is no longer the page's current one.
     PreviewEditRefused = "preview.editRefused" (Aborted, 409);
     /// A device's answer to a folder picker named a file's path that is empty, absolute, holds an
     /// empty, `.` or `..` segment, or is missing, or main's download report named a file by
     /// anything but an id main minted.
     PreviewFilePathRefused = "preview.filePathRefused" (InvalidArgument, 422);
+    /// `preview.mark.send` named a snapshot generation the daemon no longer holds for the page.
+    PreviewMarkSnapshotNotHeld = "preview.mark.snapshotNotHeld" (NotFound, 404);
+    /// A connection asked to be the page host, by `preview.page.stagingFolder.read` or its first
+    /// `preview.page.target.report`, while another connection holds the role.
+    PreviewPageHostAlreadyHeld = "preview.pageHost.alreadyHeld" (FailedPrecondition, 409);
+    /// A screencast call named a page that is neither a page of the named session nor, with no
+    /// session, the sign-in page.
+    PreviewPageNotFound = "preview.page.notFound" (NotFound, 404);
     /// A forward or a `preview.portTicket.issue` named a port that is not on the shared list.
     PreviewPortNotShared = "preview.port.notShared" (PermissionDenied, 403);
     /// `preview.portShare.add` named a port already on the shared list.

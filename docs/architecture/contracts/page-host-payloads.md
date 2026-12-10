@@ -11,16 +11,16 @@ The Preview pane and the machine-wide Browser page are served by two daemon JSON
 | Method | Procedure type | Request → Response | What it carries |
 | --- | --- | --- | --- |
 | `preview.page.subscribe` | `subscription` | `PreviewPageSubscribeRequest` → `PreviewPageListFrame` (stream) | The session's open pages in the session's order — address, title, favicon, load state, history depth, zoom, and whether the page is released — plus the active index; read by the renderer and by the main process, which keeps one page view per page in step with it |
-| `preview.page.open` | `mutation` | `PreviewPageOpenRequest` → `PreviewPageOpenResponse` | Opens a page from an address or from a discovered dev server; the main process also calls it with the address of a popup a page opens, so a popup becomes a page and never a window |
+| `preview.page.open` | `mutation` | `PreviewPageOpenRequest` → `PreviewPageOpenResponse` | Opens a page from an address or from a discovered dev server; the main process also calls it with the address of a popup a page opens, so a popup becomes a page and never a window. Where the page needs the headless browser and it cannot start, refused with `preview.browser.cannotStart`, whose details are the `BrowserChromiumCannotStart` reading |
 | `preview.page.close` | `mutation` | `PreviewPageRequest` → `PreviewPageCloseResponse` | Closes one page |
-| `preview.page.activate` | `mutation` | `PreviewPageRequest` → `PreviewPageActivateResponse` | Makes one page the open one |
+| `preview.page.activate` | `mutation` | `PreviewPageRequest` → `PreviewPageActivateResponse` | Makes one page the open one; refused with `preview.browser.cannotStart` as `preview.page.open` is |
 | `preview.page.reorder` | `mutation` | `PreviewPageReorderRequest` → `PreviewPageReorderResponse` | Moves one page to a new place in the strip; the order is the session's, so every device draws it the same |
-| `preview.page.navigate` | `mutation` | `PreviewPageNavigateRequest` → `PreviewPageNavigateResponse` | Navigates a page; back, forward and reload ride the same verb rather than three of their own |
+| `preview.page.navigate` | `mutation` | `PreviewPageNavigateRequest` → `PreviewPageNavigateResponse` | Navigates a page; back, forward and reload ride the same verb rather than three of their own; refused with `preview.browser.cannotStart` as `preview.page.open` is |
 | `preview.page.zoom.update` | `mutation` | `PreviewPageZoomUpdateRequest` → `PreviewPageZoomUpdateResponse` | Sets a page's zoom factor on the executing machine: main's `webContents.setZoomFactor` on the desktop host, and on the headless host one `Emulation.setDeviceMetricsOverride` of the service's own, the page's size divided by the factor and its device scale times it, sent again after any browser call that resizes the page and after a debugger client detaches |
 | `preview.devServer.subscribe` | `subscription` | `PreviewDevServerSubscribeRequest` → `PreviewDevServer[]` (stream) | The dev servers discovered for the session — each server whose process's working folder is inside the session's project folder, and any this session started through its process tree — with name, framework where known, port. Ticks only while a project session is live or a shared-ports reader follows a non-empty list |
-| `preview.mark.snapshot` | `mutation` | — | Takes the page snapshot a mark's element reference comes from, when the pane freezes the picture: one held snapshot per page, which the send names and which is dropped at send |
-| `preview.mark.send` | `mutation` | `PreviewMarkSendRequest` → `PreviewMarkSendResponse` | The frozen picture and its marks, staged as one attachment in the session's composer; it goes to the provider with the ordinary Send |
-| `preview.screencast.subscribe` | `subscription` | `PreviewScreencastSubscribeRequest` → `PreviewScreencastElement` (stream) | The page's live picture for another device: its frames; the page's right-click menu — its point, in frame pixels, the link under the press, whether it landed in a field that takes text, whether the page allows a cut and a copy there, and the selected text, none where it allows no copy, as in a password field, sent when the page leaves a device's menu uncanceled; a file chooser or a File System Access picker a device's press or key opened; a file the page saved for that device, a download its press or key started or a write finished through its picker's handle, as a `save` element followed by its `savePart` parts, one save at a time, a save held while the device had no stream sent whole once it opens Preview on the session again; and `saveCanceled` for a save the machine's low disk canceled. Another device only, live only while that device has the pane open |
+| `preview.mark.snapshot` | `mutation` | `PreviewPageRequest` → `PreviewMarkSnapshotResponse` | Takes the page snapshot a mark's element comes from, when the pane freezes the picture: one held snapshot per page, whose generation each mark of the send names and which is dropped at send |
+| `preview.mark.send` | `mutation` | `PreviewMarkSendRequest` → `PreviewMarkSendResponse` | The frozen picture and its marks, naming the snapshot they are resolved against, staged as one attachment in the session's composer; it goes to the provider with the ordinary Send. A snapshot the daemon no longer holds is refused with `preview.mark.snapshotNotHeld` |
+| `preview.screencast.subscribe` | `subscription` | `PreviewScreencastSubscribeRequest` → `PreviewScreencastElement` (stream) | The page's live picture for another device: its frames; the page's right-click menu — its point, in frame pixels, the link under the press, whether it landed in a field that takes text, whether the page allows a cut and a copy there, and the selected text, none where it allows no copy, as in a password field, sent when the page leaves a device's menu uncanceled; a file chooser or a File System Access picker a device's press or key opened; a file the page saved for that device, a download its press or key started or a write finished through its picker's handle, as a `save` element followed by its `savePart` parts, one save at a time, a save held while the device had no stream sent whole once it opens Preview on the session again; and `saveCanceled` for a save the machine's low disk canceled. Another device only, live only while that device has the pane open. With no `sessionId` it is the sign-in page's live picture, for a device with no desktop, addressed by the page alone, since that page belongs to no session; the five methods below take no `sessionId` for it either. A page that is neither the named session's nor, with no session, the sign-in page is refused with `preview.page.notFound` here and on those five |
 | `preview.screencast.acknowledge` | `mutation` | `PreviewScreencastAcknowledgeRequest` → `EmptyPayload` | Acknowledges one frame by its `ackToken`, which the service passes to `Page.screencastFrameAck` |
 | `preview.screencast.input.send` | `mutation` | `PreviewScreencastInputSendRequest` → `PreviewScreencastInputSendResponse` | One press, move, release, wheel, touch or key from the device, answered with the `messageId` the service gives it, which a menu, a file chooser or a download that input raised names |
 | `preview.screencast.edit` | `mutation` | `PreviewScreencastEditRequest` → `PreviewMenuEditResponse` | The device's menu's `Paste` with its text, `Select all`, or `Cut`'s removal, naming the menu's `messageId`; refused with `preview.editRefused`, changing nothing, where the page took other input after the menu opened |
@@ -30,27 +30,33 @@ The Preview pane and the machine-wide Browser page are served by two daemon JSON
 | `browser.siteData.forget` | `mutation` | `BrowserSiteRequest` → `BrowserSiteDataForgetResponse` | `Forget`: one site's full erase — cookies, storage, cache and service workers — across its registrable domain |
 | `browser.siteData.clear` | `mutation` | `EmptyPayload` → `BrowserSiteDataClearResponse` | Clears every site's saved data |
 | `browser.cookie.clear` | `mutation` | `BrowserSiteRequest` → `BrowserCookieClearResponse` | `Clear cookies`: one site's cookies across its registrable domain, parent-domain cookies included, and nothing else |
-| `browser.site.signIn` | `mutation` | `BrowserSiteRequest` → `BrowserSiteSignInResponse` | `Sign in`: opens the site in a browser page of its own that belongs to no session, over the machine's one site-data set, showing the address line and nothing else |
-| `browser.chromium.read` | `query` | `EmptyPayload` → `BrowserChromiumReadResponse` | Which browser the headless host uses — an installed Chrome or Edge, or Chrome for Testing's headless shell — with its version and when it was fetched |
-| `browser.chromium.fetch` | `mutation` | `EmptyPayload` → `BrowserChromiumFetchResponse` | `Fetch it again`: fetches Chrome for Testing's headless shell again; its progress is the fetch's own flow row |
+| `browser.site.signIn` | `mutation` | `BrowserSiteRequest` → `BrowserSiteSignInResponse` | `Sign in`: opens the site in a browser page of its own that belongs to no session, over the machine's one site-data set, showing the address line and nothing else: where a desktop is open, in a window of main's (`preview.signInPage.open`), and otherwise on the headless host, which a device watches through `preview.screencast.subscribe` with no `sessionId`. Refused with `preview.browser.cannotStart` where it needs the headless browser and that cannot start; a fetch it starts shows in `browser.chromium.read`'s `fetchingVersion` |
+| `preview.signInPage.close` | `mutation` | `PreviewSignInPageCloseRequest` → `PreviewPageCloseResponse` | Closes the sign-in page: called by a device, and by main when the sign-in window closes; the daemon ends that page's live picture, and the Browser page reads `browser.siteData.list` again. Closing a page that is already gone answers the same, as every close does |
+| `browser.chromium.read` | `query` | `EmptyPayload` → `BrowserChromiumReadResponse` | Which browser the headless host uses — an installed Chrome or Edge, or Chrome for Testing's headless shell — with its version and when it was fetched, why it cannot start here, where it cannot, and the version a fetch is fetching now, whoever started it, a sign-in included |
+| `browser.chromium.fetch` | `mutation` | `EmptyPayload` → `BrowserChromiumFetchResponse` | `Fetch it again`: fetches Chrome for Testing's headless shell again; its progress is the fetch's own flow row. The fetch a session's browser call starts on first need shows as that session's `session.notice.posted` of kind `chromiumFetching {sessionId, version}`, one flow row, before the call goes on |
 
-**The main process's page host.** The desktop's pages live in the main process, so the daemon also calls the main process, and the main process reports to the daemon, on the `preview` root. These calls ride the client helper's connection to the service, which the app labels with `ConnectionInitializeRequest.clientId` — a label, not authentication — and never the preload bridge or a port. A connection becomes the page host by its `preview.page.stagingFolder.read` or its first `preview.page.target.report`, and a second connection asking to be the page host while one holds the role is refused. Main's per-event reports (`preview.page.target.report`, `.debugger.report`, `.menu.report` and `.localInput.report`) take no call slot and are not marked mutating in the method registry, so a burst of them neither meets `connection.call.limitReached` nor records in-flight mutations; a browser reply past the 7 MiB message cap ([Spec-006 §Wire Format](../../specs/006-local-ipc-and-daemon-control.md#wire-format)) fails that one call, never the link.
+**The main process's page host.** The desktop's pages live in the main process, so the daemon also calls the main process, and the main process reports to the daemon, on the `preview` root. These calls ride the client helper's connection to the service, which the app labels with `ConnectionInitializeRequest.clientId` — a label, not authentication — and never the preload bridge or a port. A connection becomes the page host by its `preview.page.stagingFolder.read` or its first `preview.page.target.report`, and a second connection asking to be the page host while one holds the role is refused with `preview.pageHost.alreadyHeld`. Main's orderly quit calls `preview.page.siteData.carry` and waits on it, for a bounded time, before its connection closes; the daemon reads main's cookies and storage through the cookie calls and the storage script before it answers, so a login made on the desktop reaches the background browser, and a crash carries nothing. Main's per-event reports (`preview.page.target.report`, `.debugger.report`, `.menu.report`, `.localInput.report` and `.size.report`) take no call slot and are not marked mutating in the method registry, so a burst of them neither meets `connection.call.limitReached` nor records in-flight mutations; a browser reply past the 7 MiB message cap ([Spec-006 §Wire Format](../../specs/006-local-ipc-and-daemon-control.md#wire-format)) fails that one call, never the link.
 
 | Method | Direction | Procedure type | Request → Response | What it carries |
 | --- | --- | --- | --- | --- |
-| `preview.page.target.report` | main → daemon | `mutation` | `PreviewPageTargetReportRequest` → `PreviewReceivedResponse` | Each page view's debug target, so the relay joins exactly the Preview pages |
+| `preview.page.target.report` | main → daemon | `mutation` | `PreviewPageTargetReportRequest` → `PreviewReceivedResponse` | Each page view's debug target, the sign-in page's included, so the relay joins exactly the Preview pages; the first makes the connection the page host, refused with `preview.pageHost.alreadyHeld` while another holds the role |
 | `preview.page.debugger.send` | daemon → main | `mutation` | `PreviewPageDebuggerMessageRequest` → `PreviewReceivedResponse` | One debug-protocol command to a page, which main passes to that page view's in-process debugger |
 | `preview.page.debugger.report` | main → daemon | `mutation` | `PreviewPageDebuggerMessageRequest` → `PreviewReceivedResponse` | One debug-protocol reply or event from a page view; main carries no `Page.fileChooserOpened` where a press or key at the machine reached that page while the relayed command it followed awaited its reply, so that chooser reaches no one |
 | `preview.page.menu.report` | main → daemon | `mutation` | `PreviewPageMenuReportRequest` → `PreviewReceivedResponse` | The right-click menu a press main relayed raised, for which main pops no menu, and none where another press at that moment could have raised the same menu: the relayed message's id, the menu's point, its frame's address, the link under the press, whether the press landed in a field that takes text, whether the page allows a cut, a copy and select all there, and the selected text, left out where it allows no copy; the service hands it to the device whose press it was and drops it for an agent's |
-| `preview.page.stagingFolder.read` | main → daemon | `query` | `EmptyPayload` → `PreviewPageStagingFolderReadResponse` | The folder main writes a relayed download into, read once per connection |
+| `preview.page.stagingFolder.read` | main → daemon | `query` | `EmptyPayload` → `PreviewPageStagingFolderReadResponse` | The folder main writes a relayed download into, read once per connection; the read makes the connection the page host, refused with `preview.pageHost.alreadyHeld` while another holds the role |
 | `preview.page.localInput.report` | main → daemon | `mutation` | `PreviewPageLocalInputReportRequest` → `PreviewReceivedResponse` | A press or key at the machine reached the page, sent once after each relayed input to it, so the page's next download or picker call is the person's at the machine |
-| `preview.page.download.report` | main → daemon | `mutation` | `PreviewPageDownloadReportRequest` → `PreviewPageDownloadReportResponse` | A download a relayed input owns, which main's `will-download` handler wrote under an id it minted, reported in its end state, `completed`, `cancelled` or `interrupted`, with the last relayed input main carried to the page; the service sends a completed one to the device that owns it, or holds it, keeps a completed one an agent's or a workflow step's input owns, or none does, in the session's browser-output folder, and refuses and deletes one that did not complete |
+| `preview.page.size.report` | main → daemon | `mutation` | `PreviewPageSizeReportRequest` → `PreviewReceivedResponse` | Main started or stopped holding an agent's size for a page — `Fill pane`, the session's end — so the relay refuses the scroll and pinch gestures only while a size is held |
+| `preview.page.siteData.carry` | main → daemon | `mutation` | `EmptyPayload` → `PreviewPageSiteDataCarryResponse` | Main's orderly quit, which waits on the answer for a bounded time: the daemon reads main's cookies and storage before it answers, so the background browser takes over with the desktop's logins |
+| `preview.page.download.report` | main → daemon | `mutation` | `PreviewPageDownloadReportRequest` → `PreviewPageDownloadReportResponse` | A download a relayed input owns, which main's `will-download` handler wrote under an id it minted, reported in its end state, `completed`, `cancelled` or `interrupted`, or `lowDiskSpace` where main canceled it because it would leave under `PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES` (2 GiB) free on the staging folder's volume, which the service turns into the owning device's `saveCanceled`, with the last relayed input main carried to the page; the service sends a completed one to the device that owns it, or holds it, keeps a completed one an agent's or a workflow step's input owns, or none does, in the session's browser-output folder, and refuses and deletes one that did not complete |
 | `preview.save.read` | main → its own daemon | `query` | `PreviewSaveReadRequest` → `PreviewSaveReadResponse` | A desktop app reaching another machine: one part of a save its own service kept for it, which main writes to the path the system save dialog chose |
 | `preview.page.edit` | daemon → main | `mutation` | `PreviewPageEditRequest` → `PreviewMenuEditResponse` | A device's `Paste` with its text, `Select all`, or `Cut`'s removal from that menu, naming the menu by its message id, which main answers with `webContents.insertText(text)`, `selectAll()` or `delete()` in the frame holding focus while that menu is still the page's current one, and otherwise refuses with `preview.editRefused`, changing nothing; the service hands that refusal back to the device as `preview.screencast.edit`'s |
 | `preview.page.cookie.list` | daemon → main | `query` | `PreviewPageCookieListRequest` → `PreviewPageCookieListResponse` | The desktop host's cookies, each a `PreviewCookie`, when the headless host takes over |
 | `preview.page.cookie.update` | daemon → main | `mutation` | `PreviewPageCookieUpdateRequest` → `PreviewPageCookieUpdateResponse` | Cookies written into the desktop host when it takes over, `expires` mapped to Electron's `expirationDate` |
 | `preview.page.cookie.clear` | daemon → main | `mutation` | `PreviewPageCookieClearRequest` → `PreviewClearedResponse` | One site's cookies cleared across its registrable domain, answered with Electron's `ses.clearData` given `dataTypes: ['cookies']`, the one call that removes a parent-domain cookie |
 | `preview.page.siteData.clear` | daemon → main | `mutation` | `PreviewPageSiteDataClearRequest` → `PreviewClearedResponse` | One site's saved data or, with no origins, every site's, answered with `ses.clearData({origins, dataTypes})` for named sites and `ses.clearData()` for all |
+| `preview.signInPage.open` | daemon → main | `mutation` | `PreviewSignInPageOpenRequest` → `PreviewReceivedResponse` | `browser.site.signIn` on a machine whose desktop is open: main opens the site in a window of its own showing the address line and nothing else, under the page id the daemon minted, and reports its target as any page's |
+
+**The menu trigger set.** Which inputs raise a page's menu is declared once in the contracts, keyed by operating system (`PreviewMenuTriggerSet::of` in `crates/sidekicks-contracts/src/preview/page_host.rs`, generated as `PREVIEW_MENU_TRIGGER_SETS`), as Chromium reads them there: the right button at its press on macOS and Linux and at its release on Windows; a left press with Control on macOS only; the context-menu key alone at its press on macOS and Linux and at its release on Windows; and Shift+F10 at its press on Linux and Windows. Main marks each trigger it relays by that set, and the headless host numbers each trigger a device sends by it.
 
 The main process attaches Electron's in-process debugger to each Preview page view and to no other `webContents`. The relay joins those pages into one browser whose target list is exactly the Preview pages, the console's own windows absent; on a page's session it answers every `Target.*` command from its own target list, scoped to that session's own targets (the page, and the frames and workers attached under it) and never another session's, and refuses every `Browser.*` command, because a page's debugger reaches every target in the app. On the headless host the daemon does the same on its own CDP session. For `Clear cookies`: `Storage.getCookies`, then `Storage.setCookies` with `expires: 0` for each cookie whose domain falls in the row's registrable domain (`psl`). For `Forget`: that plus `Storage.clearDataForOrigin {origin, storageTypes: "all"}` for each origin the row lists. Moving site data between the two hosts happens only when one takes over from the other: cookies through the cookie calls, local storage and IndexedDB copied by script, and passkeys never crossing, which the pane says rather than silently dropping a login.
 
@@ -177,13 +183,15 @@ interface PreviewDevServer {
 
 // A mark drawn on the frozen picture. Three kinds: a numbered comment, a numbered box, and a pen
 // stroke, which is never numbered — which is why removing a comment renumbers the comments and
-// boxes and leaves strokes alone. Every mark carries the element reference and bounding box taken
-// from the page snapshot the pane asked for when it froze the picture (`preview.mark.snapshot`), so
-// a mark drawn on another device's live picture reaches the agent as the same attachment as one
-// drawn on the machine that runs the session. A box or a pin lands on the smallest snapshot element
-// whose box contains the whole rectangle, else on the element it overlaps most; an element under an
-// overlay is not told apart. A reference is valid ONLY for the snapshot generation that minted it,
-// which is why the generation rides with it and is never assumed to survive the next snapshot.
+// boxes and leaves strokes alone. A mark carries no element of its own: the send names the
+// generation of the page snapshot the pane asked for when it froze the picture
+// (`preview.mark.snapshot`), and the daemon, which holds that snapshot, finds each mark's element
+// reference and box in it at send, so a mark drawn on another device's live picture reaches the
+// agent as the same attachment as one drawn on the machine that runs the session. A comment lands
+// on the smallest snapshot box holding its point, a box on the smallest holding its whole
+// rectangle, else on the one it overlaps most; an element under an overlay is not told apart. A
+// reference is valid ONLY for the snapshot generation that minted it, which is why the send names
+// its generation, refused with `preview.mark.snapshotNotHeld` once the daemon no longer holds it.
 interface PreviewMark {
   kind: "comment" | "box" | "stroke";
   // Present on a comment and a box, absent on a stroke.
@@ -196,9 +204,9 @@ interface PreviewMark {
   points?: Array<{ x: number; y: number }>;
   // A stroke's color, taken from the hue slider when it was drawn; comments and boxes take the accent.
   color?: string;
-  // The element the mark landed on, resolved by the daemon from the snapshot rather than by mutating
-  // the page or asking it a second time. Absent where the mark hit no element.
-  elementRef?: string;
+}
+// The snapshot `preview.mark.snapshot` took and the daemon holds, one per page, until the send.
+interface PreviewMarkSnapshotResponse {
   snapshotGeneration: number;
 }
 // `Send marks` stages ONE attachment in the session's composer — the picture with the marks plus, per
@@ -214,6 +222,7 @@ interface PreviewMarkSendRequest {
   image: Uint8Array;
   address: string;
   width: number; // the page's width in CSS pixels when it was frozen
+  snapshotGeneration: number; // the snapshot `preview.mark.snapshot` took when the picture froze
   // The marks that exist NOW, not the set at the moment the send control was pressed, so an attachment
   // whose last mark was removed sends nothing and goes away instead.
   marks: PreviewMark[];
@@ -222,8 +231,15 @@ interface PreviewMarkSendResponse {
   staged: SessionAttachmentSummary; // the composer's attachment chip, `<N> marks on <path>`
 }
 
+// `sessionId` is absent for the sign-in page, which belongs to no session, so a device with no
+// desktop watches it by its page alone; the five screencast methods below take the same optional
+// `sessionId`, absent for that page.
 interface PreviewScreencastSubscribeRequest {
-  sessionId: SessionId;
+  sessionId?: SessionId;
+  pageId: string;
+}
+// The sign-in page to close, `browser.site.signIn`'s.
+interface PreviewSignInPageCloseRequest {
   pageId: string;
 }
 // Each frame carries what maps its pixels back to page coordinates, which is what lets a mark drawn on
@@ -314,7 +330,7 @@ type PreviewScreencastElement =
     };
 
 interface PreviewScreencastAcknowledgeRequest {
-  sessionId: SessionId;
+  sessionId?: SessionId;
   pageId: string;
   ackToken: string;
 }
@@ -346,7 +362,7 @@ type PreviewDeviceInput =
       modifiers: number;
     };
 interface PreviewScreencastInputSendRequest {
-  sessionId: SessionId;
+  sessionId?: SessionId;
   pageId: string;
   input: PreviewDeviceInput;
 }
@@ -357,7 +373,7 @@ interface PreviewScreencastInputSendResponse {
 // Refused with `preview.editRefused` where the page took other input after the menu opened; the
 // pane reads `The page changed before that could run.`
 interface PreviewScreencastEditRequest {
-  sessionId: SessionId;
+  sessionId?: SessionId;
   pageId: string;
   messageId: string; // the menu's
   edit: { kind: "paste"; text: string } | { kind: "selectAll" } | { kind: "cut" };
@@ -379,7 +395,7 @@ interface PreviewMenuEditResponse {
 // absolute, holds an empty, `.` or `..` segment, or is missing from a `selectFolder` answer is
 // refused with `preview.filePathRefused`, setting and dropping nothing.
 interface PreviewScreencastFileChooseRequest {
-  sessionId: SessionId;
+  sessionId?: SessionId;
   pageId: string;
   messageId: string; // the chooser's
   // Each from its artifact.ingest.complete; for `selectFolder` with the file's `/`-separated path
@@ -393,7 +409,7 @@ interface PreviewScreencastFileChooseResponse {
 
 // The device has written a save's last part where its host keeps it; the service then deletes its copy.
 interface PreviewScreencastSaveAcknowledgeRequest {
-  sessionId: SessionId;
+  sessionId?: SessionId;
   pageId: string;
   saveId: string;
 }
@@ -429,15 +445,30 @@ interface BrowserCookieClearResponse {
   origin: string;
   cleared: true;
 }
-// When the sign-in page closes, the Browser page reads `browser.siteData.list` again.
+// When the sign-in page closes (`preview.signInPage.close`, from a device or from main as its
+// window closes), the Browser page reads `browser.siteData.list` again.
 interface BrowserSiteSignInResponse {
-  origin: string;
+  pageId: string; // the sign-in page, which a device with no desktop subscribes to by itself
 }
+// Why the headless browser cannot start here. `installStep` is the command that fixes it, shown as
+// text and never run, since it needs an administrator: for missing libraries it installs them; for
+// AppArmor's restriction on unprivileged user namespaces it installs a profile allowing the
+// fetched shell's path. A service running as root with the sandbox on has no command.
+type BrowserChromiumCannotStart =
+  | { reason: "missingSystemLibraries"; installStep: string }
+  | { reason: "sandboxRefused"; installStep: string }
+  | { reason: "sandboxAsRoot" };
 interface BrowserChromiumReadResponse {
   source: "desktop" | "chrome" | "edge" | "chromeForTesting"; // `desktop`: the desktop app's own
   version: string;
-  fetchedAt?: string; // present for Chrome for Testing's headless shell
+  fetchedAt: string | null; // set exactly for Chrome for Testing's headless shell
+  cannotStart: BrowserChromiumCannotStart | null;
+  // The version a fetch is fetching now, whoever started it, `Fetch it again`, a session's first
+  // browser call or a sign-in; absent when no fetch runs. A sign-in's fetch shows here.
+  fetchingVersion?: string;
 }
+// `preview.browser.cannotStart`, refusing `preview.page.open`, `.navigate` or `.activate`, carries
+// the same reading as its `data.fields`.
 interface BrowserChromiumFetchResponse {
   started: true; // a fetch already running is joined, not repeated
 }
@@ -482,6 +513,28 @@ interface PreviewPageStagingFolderReadResponse {
 interface PreviewPageLocalInputReportRequest {
   pageId: string;
 }
+// Main started or stopped holding an agent's size for the page (`Fill pane`, the session's end).
+interface PreviewPageSizeReportRequest {
+  pageId: string;
+  isHeld: boolean;
+}
+// The reply of `preview.page.siteData.carry`: the daemon has read main's cookies and storage.
+interface PreviewPageSiteDataCarryResponse {
+  carried: true;
+}
+// The sign-in page `browser.site.signIn` opened, under the page id the daemon minted.
+interface PreviewSignInPageOpenRequest {
+  pageId: string;
+  origin: string; // the site's origin, `scheme://host[:port]`
+}
+// The inputs that raise a page's menu on one operating system; `PREVIEW_MENU_TRIGGER_SETS` holds
+// one per `darwin`, `linux` and `win32`.
+interface PreviewMenuTriggerSet {
+  rightButton: "press" | "release";
+  hasControlLeftPress: boolean;
+  contextMenuKey: "press" | "release"; // the key alone, at its down or its up
+  hasShiftF10Press: boolean;
+}
 // A download a relayed input owns, which main's `will-download` handler wrote to
 // `<staging folder>/<fileId>`, reported once the item is done in any state; the service resolves
 // `fileId` inside its folder itself and refuses one that is not an id main minted with
@@ -491,7 +544,9 @@ interface PreviewPageDownloadReportRequest {
   messageId: string; // the last relayed input main carried to the page, which owns the download
   fileId: string; // a random id main minted for this download
   fileName: string; // the item's own name, which Chromium has already cleaned
-  state: "completed" | "cancelled" | "interrupted"; // DownloadItem's `done` state
+  // DownloadItem's `done` state, or `lowDiskSpace` where main canceled the download because it
+  // would leave under `PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES` free on the staging folder's volume
+  state: "completed" | "cancelled" | "interrupted" | "lowDiskSpace";
 }
 // `accepted`: the service took the file, to send or to hold for the device whose press it was, which
 // says nothing yet about its delivery, or, where no person started it, to keep in the session's

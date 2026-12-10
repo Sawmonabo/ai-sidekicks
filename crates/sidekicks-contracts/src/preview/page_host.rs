@@ -1,143 +1,41 @@
 //! The Preview page host's link between the daemon and the desktop's main process, over the
 //! connection the app dials: main reports each page's debug target, relays its debugger traffic,
-//! its menus, the input at the machine and its downloads, and the daemon edits a page from a
-//! device's menu and reads, writes and clears the page host's cookies and site data. Two method
-//! tables follow, one per direction; main's never joins the daemon's own method map.
+//! the sizes it holds, its menus, the input at the machine and its downloads, and carries its site
+//! data at quit; the daemon edits a page from a device's menu, reads, writes and clears the page
+//! host's cookies and site data, and opens the sign-in page. Two method tables follow, one per
+//! direction; main's never joins the daemon's own method map.
 
 use std::fmt;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use strum::VariantArray;
 
+use crate::browser::SiteOrigin;
 use crate::free_form_string::FILE_PATH_MAX_LEN;
+use crate::jsonrpc::refusal::RefusalCode;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
+use crate::platform::Platform;
 use crate::preview::marks::PreviewPoint;
 use crate::preview::page::{PreviewAddress, PreviewPageId};
 use crate::preview::screencast::{PreviewInputMessageId, PreviewMenuEdit, PreviewMenuEditResponse};
 use crate::preview::staging::{
-    PREVIEW_STAGED_FILE_ID_MAX_LEN, PreviewDownloadState, PreviewDownloadVerdict,
-    PreviewPageDownloadReportRequest, PreviewPageDownloadReportResponse,
+    PREVIEW_STAGED_FILE_ID_MAX_LEN, PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES, PreviewDownloadState,
+    PreviewDownloadVerdict, PreviewPageDownloadReportRequest, PreviewPageDownloadReportResponse,
     PreviewPageStagingFolderReadResponse, PreviewSaveReadRequest, PreviewSaveReadResponse,
     PreviewStagedFileId,
 };
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::True;
-use crate::wire::integer::{SafeInt, SafeSignedInt};
+use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
 use crate::wire::number::Number;
-use crate::wire::record::JsonRecord;
 use crate::wire::text::{BoundedText, NonEmptyText, branded_text};
-
-branded_text! {
-    /// A debug-protocol session id: the child session a message rides on.
-    pub struct PreviewDebuggerSessionId(1..=usize::MAX);
-}
 
 branded_text! {
     /// A debug-protocol target id: the target behind one page's view.
     pub struct PreviewDebuggerTargetId(1..=usize::MAX);
-}
-
-/// A debug-protocol error.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PreviewDebuggerError {
-    /// The protocol's error code.
-    pub code: SafeSignedInt,
-    /// What went wrong.
-    pub message: String,
-}
-
-/// Declares one debug-protocol message arm: its own members, then the child session it rides on,
-/// absent for the page's own session.
-macro_rules! debugger_message_arm {
-    ($(#[doc = $doc:literal])+ pub struct $name:ident { $($members:tt)* }) => {
-        $(#[doc = $doc])+
-        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        #[schemars(inline)]
-        pub struct $name {
-            $($members)*
-            /// The child session it rides on; absent for the page's own session.
-            #[serde(
-                default,
-                skip_serializing_if = "Option::is_none",
-                deserialize_with = "crate::wire::present"
-            )]
-            #[schemars(with = "PreviewDebuggerSessionId")]
-            pub session_id: Option<PreviewDebuggerSessionId>,
-        }
-    };
-}
-
-debugger_message_arm! {
-    /// A command.
-    pub struct PreviewDebuggerCommand {
-        /// The command's id, which its reply repeats.
-        pub id: SafeSignedInt,
-        /// The protocol method.
-        pub method: NonEmptyText,
-        /// Its parameters.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "JsonRecord")]
-        pub params: Option<JsonRecord>,
-    }
-}
-
-debugger_message_arm! {
-    /// A command's result.
-    pub struct PreviewDebuggerResult {
-        /// The command's id.
-        pub id: SafeSignedInt,
-        /// The result.
-        pub result: JsonRecord,
-    }
-}
-
-debugger_message_arm! {
-    /// A command's error.
-    pub struct PreviewDebuggerFailure {
-        /// The command's id.
-        pub id: SafeSignedInt,
-        /// The error.
-        pub error: PreviewDebuggerError,
-    }
-}
-
-debugger_message_arm! {
-    /// An event.
-    pub struct PreviewDebuggerEvent {
-        /// The protocol method.
-        pub method: NonEmptyText,
-        /// Its parameters.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "JsonRecord")]
-        pub params: Option<JsonRecord>,
-    }
-}
-
-/// One debug-protocol message between the daemon's relay and a page's debugger in main: a command,
-/// its result or error, or an event.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum PreviewDebuggerMessage {
-    /// A command.
-    Command(PreviewDebuggerCommand),
-    /// A command's result.
-    Result(PreviewDebuggerResult),
-    /// A command's error.
-    Failure(PreviewDebuggerFailure),
-    /// An event.
-    Event(PreviewDebuggerEvent),
 }
 
 /// Main reports the debug target behind one page's view, once the view exists.
@@ -152,15 +50,106 @@ pub struct PreviewPageTargetReportRequest {
 }
 
 /// One debugger message for one page, in either direction: the daemon sends a command to main, and
-/// main returns the results and events to the daemon.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+/// main returns the results and events to the daemon. The message is the debug protocol's own JSON
+/// text, carried verbatim, so its keys keep their order and no member a page sends is refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PreviewPageDebuggerMessageRequest {
     /// The page.
     pub page_id: PreviewPageId,
-    /// The message.
-    pub message: PreviewDebuggerMessage,
+    /// The message's JSON text.
+    pub message: String,
+}
+
+/// Main reports whether it holds an agent's size for a page, sent when it starts or stops holding
+/// one (`Fill pane`, the session's end), so the relay refuses the scroll and pinch gestures only
+/// while a size is held.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewPageSizeReportRequest {
+    /// The page.
+    pub page_id: PreviewPageId,
+    /// Whether main holds a size for it.
+    pub is_held: bool,
+}
+
+/// Main's orderly quit carried its site data to the background browser: the daemon has read main's
+/// cookies and storage before answering, so a login made on the desktop survives its close.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewPageSiteDataCarryResponse {
+    /// Always `true`.
+    pub carried: True,
+}
+
+/// The daemon has main open the sign-in page, which belongs to no session, in a window of its own
+/// showing the address line and nothing else; main reports its target as any page's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewSignInPageOpenRequest {
+    /// The page the daemon minted for it.
+    pub page_id: PreviewPageId,
+    /// The site it opens on.
+    pub origin: SiteOrigin,
+}
+
+/// When a press, a release or a key raises a page's menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum PreviewMenuTriggerPhase {
+    /// At the button's press or the key's down.
+    Press,
+    /// At the button's release or the key's up.
+    Release,
+}
+
+/// The inputs that raise a page's menu on one operating system, as Chromium reads them there; main
+/// marks each one it relays and the headless host numbers each one a device sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviewMenuTriggerSet {
+    /// When the right button raises it.
+    pub right_button: PreviewMenuTriggerPhase,
+    /// Whether a left press with Control raises it.
+    pub has_control_left_press: bool,
+    /// When the context-menu key alone raises it.
+    pub context_menu_key: PreviewMenuTriggerPhase,
+    /// Whether Shift+F10 at its press raises it.
+    pub has_shift_f10_press: bool,
+}
+
+impl PreviewMenuTriggerSet {
+    /// The set on `platform`: the right button at its press on macOS and Linux and its release on
+    /// Windows, Control with the left press on macOS only, the context-menu key at its press on
+    /// macOS and Linux and its release on Windows, and Shift+F10 at its press on Linux and Windows.
+    pub const fn of(platform: Platform) -> Self {
+        match platform {
+            Platform::Darwin => Self {
+                right_button: PreviewMenuTriggerPhase::Press,
+                has_control_left_press: true,
+                context_menu_key: PreviewMenuTriggerPhase::Press,
+                has_shift_f10_press: false,
+            },
+            Platform::Linux => Self {
+                right_button: PreviewMenuTriggerPhase::Press,
+                has_control_left_press: false,
+                context_menu_key: PreviewMenuTriggerPhase::Press,
+                has_shift_f10_press: true,
+            },
+            Platform::Win32 => Self {
+                right_button: PreviewMenuTriggerPhase::Release,
+                has_control_left_press: false,
+                context_menu_key: PreviewMenuTriggerPhase::Release,
+                has_shift_f10_press: true,
+            },
+        }
+    }
 }
 
 /// The receiving end took the report or the message.
@@ -393,39 +382,61 @@ pub struct PreviewPageEditRequest {
 methods! {
     /// The `preview.*` link methods the daemon answers; main is their only caller.
     pub const PREVIEW_PAGE_LINK_METHOD_DESCRIPTORS = [
-        /// Main reports a page's debug target.
+        /// Main reports a page's debug target; its first report makes the connection the page
+        /// host.
         PreviewPageTargetReport = mutation "preview.page.target.report" {
-            mutating: true,
+            mutating: false,
+            takes_call_slot: false,
             params: PreviewPageTargetReportRequest,
             result: PreviewReceivedResponse,
-            refusals: [],
+            refusals: [PreviewPageHostAlreadyHeld],
         },
         /// Main returns a page's debugger results and events.
         PreviewPageDebuggerReport = mutation "preview.page.debugger.report" {
-            mutating: true,
+            mutating: false,
+            takes_call_slot: false,
             params: PreviewPageDebuggerMessageRequest,
             result: PreviewReceivedResponse,
             refusals: [],
         },
         /// Main reports the menu a relayed press raised.
         PreviewPageMenuReport = mutation "preview.page.menu.report" {
-            mutating: true,
+            mutating: false,
+            takes_call_slot: false,
             params: PreviewPageMenuReportRequest,
             result: PreviewReceivedResponse,
             refusals: [],
         },
-        /// Main reads the folder it writes a relayed download into, once per connection.
+        /// Main reads the folder it writes a relayed download into, once per connection; the read
+        /// makes the connection the page host.
         PreviewPageStagingFolderRead = query "preview.page.stagingFolder.read" {
             mutating: false,
             params: EmptyPayload,
             result: PreviewPageStagingFolderReadResponse,
-            refusals: [],
+            refusals: [PreviewPageHostAlreadyHeld],
         },
         /// Main reports that input at the machine reached a page.
         PreviewPageLocalInputReport = mutation "preview.page.localInput.report" {
-            mutating: true,
+            mutating: false,
+            takes_call_slot: false,
             params: PreviewPageLocalInputReportRequest,
             result: PreviewReceivedResponse,
+            refusals: [],
+        },
+        /// Main reports that it started or stopped holding an agent's size for a page.
+        PreviewPageSizeReport = mutation "preview.page.size.report" {
+            mutating: false,
+            takes_call_slot: false,
+            params: PreviewPageSizeReportRequest,
+            result: PreviewReceivedResponse,
+            refusals: [],
+        },
+        /// Main's orderly quit has the daemon read main's cookies and storage before main's
+        /// connection closes; main waits on the answer for a bounded time.
+        PreviewPageSiteDataCarry = mutation "preview.page.siteData.carry" {
+            mutating: true,
+            params: EmptyPayload,
+            result: PreviewPageSiteDataCarryResponse,
             refusals: [],
         },
         /// Main reports a relayed download in its end state.
@@ -492,28 +503,48 @@ methods! {
             result: PreviewClearedResponse,
             refusals: [],
         },
+        /// Opens the sign-in page in a window of main's.
+        PreviewSignInPageOpen = mutation "preview.signInPage.open" {
+            mutating: true,
+            params: PreviewSignInPageOpenRequest,
+            result: PreviewReceivedResponse,
+            refusals: [],
+        },
     ];
 }
 
 ts_constants! {
     /// The longest staged-file id main or the daemon mints.
     PREVIEW_STAGED_FILE_ID_MAX_LEN = PREVIEW_STAGED_FILE_ID_MAX_LEN;
+    /// The free space, in bytes, a download leaves on the staging folder's volume; main cancels
+    /// one that would leave less and reports it `lowDiskSpace`.
+    PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES = PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES;
+    /// The inputs that raise a page's menu, keyed by operating system.
+    PREVIEW_MENU_TRIGGER_SETS = Platform::VARIANTS
+        .iter()
+        .map(|platform| (*platform, PreviewMenuTriggerSet::of(*platform)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    /// A second connection asked to be the page host while another holds the role.
+    PREVIEW_PAGE_HOST_ALREADY_HELD_CODE = RefusalCode::PreviewPageHostAlreadyHeld;
 }
 
 /// The TypeScript module of the page host's link.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "preview/page-host",
     doc: "The Preview page host's link between the daemon and the desktop's main process: debug \
-          targets, debugger traffic, menus, input at the machine, downloads, staged files, menu \
-          acts, cookies and site data.",
+          targets, debugger traffic, held sizes, menus and what raises them, input at the \
+          machine, downloads, staged files, menu acts, cookies, site data and its carry at quit, \
+          and the sign-in page.",
     definitions: &[
-        Definition::read::<PreviewDebuggerSessionId>(),
         Definition::read::<PreviewDebuggerTargetId>(),
-        Definition::read::<PreviewDebuggerError>(),
-        Definition::read::<PreviewDebuggerMessage>(),
         Definition::read::<PreviewPageTargetReportRequest>(),
         Definition::read::<PreviewPageDebuggerMessageRequest>(),
         Definition::read::<PreviewReceivedResponse>(),
+        Definition::read::<PreviewPageSizeReportRequest>(),
+        Definition::read::<PreviewPageSiteDataCarryResponse>(),
+        Definition::read::<PreviewSignInPageOpenRequest>(),
+        Definition::read::<PreviewMenuTriggerPhase>(),
+        Definition::read::<PreviewMenuTriggerSet>(),
         Definition::read::<PreviewPageMenu>(),
         Definition::read::<PreviewPageMenuReportRequest>(),
         Definition::read::<PreviewPageStagingFolderReadResponse>(),

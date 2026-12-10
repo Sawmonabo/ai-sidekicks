@@ -12,6 +12,7 @@ use url::Url;
 
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
+use crate::preview::page::PreviewPageId;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::web_address::web_address_fault;
 use crate::wire::instant::WireInstant;
@@ -101,13 +102,16 @@ pub struct BrowserSiteRequest {
 }
 
 /// The site opened in a page of its own that belongs to no session, over the machine's site data,
-/// showing the address line and nothing else. What the site saves there is kept for every browser.
+/// showing the address line and nothing else: in a window of the desktop's own where a desktop is
+/// open, else on the headless host, where a device watches it through
+/// `preview.screencast.subscribe` with no session. `preview.signInPage.close` closes it. What the
+/// site saves there is kept for every browser.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct BrowserSiteSignInResponse {
-    /// Always true.
-    pub opened: True,
+    /// The sign-in page.
+    pub page_id: PreviewPageId,
 }
 
 /// The site's cookies are gone across its registrable domain, and nothing else: its storage, cache
@@ -159,24 +163,31 @@ literal! {
     pub enum BrowserFetchedChromiumSource = "chromeForTesting";
 }
 
-/// Why the daemon's headless Chromium cannot start on this machine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum BrowserChromiumCannotStartReason {
-    /// The system lacks libraries it needs.
-    MissingSystemLibraries,
-}
-
-/// The headless Chromium cannot start. `installStep` is the command that installs what it needs
-/// for the version the service carries, shown as text and never run, because it needs an
-/// administrator.
+/// Why the daemon's headless Chromium cannot start on this machine, tagged on `reason`. Where a
+/// command fixes it, `installStep` is that command, shown as text and never run, because it needs
+/// an administrator. It is `browser.chromium.read`'s reading and the details of
+/// `preview.browser.cannotStart`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct BrowserChromiumCannotStart {
-    /// Why.
-    pub reason: BrowserChromiumCannotStartReason,
-    /// The command that fixes it.
-    pub install_step: NonEmptyText,
+#[serde(
+    tag = "reason",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum BrowserChromiumCannotStart {
+    /// The system lacks libraries the browser the service carries needs.
+    MissingSystemLibraries {
+        /// The command that installs them.
+        install_step: NonEmptyText,
+    },
+    /// The system refuses the user namespace the browser's sandbox needs, as `AppArmor`'s
+    /// restriction on unprivileged user namespaces does.
+    SandboxRefused {
+        /// The command that installs a profile allowing it for the fetched browser's path.
+        install_step: NonEmptyText,
+    },
+    /// The service runs as root with the sandbox on, which Chromium refuses; no command fixes it.
+    SandboxAsRoot {},
 }
 
 /// Declares one form of the Chromium reading: its source and when it was fetched, then the members
@@ -196,6 +207,15 @@ macro_rules! chromium_reading {
             #[serde(deserialize_with = "nullable")]
             #[schemars(with = "NullableSchema<BrowserChromiumCannotStart>")]
             pub cannot_start: Option<BrowserChromiumCannotStart>,
+            /// The version a fetch is fetching now, whoever started it, a sign-in included;
+            /// absent when no fetch runs.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "NonEmptyText")]
+            pub fetching_version: Option<NonEmptyText>,
         }
     };
 }
@@ -223,8 +243,8 @@ chromium_reading! {
     }
 }
 
-/// The Chromium in use, its version, and when it was fetched; `fetchedAt` is set exactly when the
-/// source is the fetched one.
+/// The Chromium in use, its version, when it was fetched, and the version a running fetch is
+/// fetching; `fetchedAt` is set exactly when the source is the fetched one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(untagged)]
 pub enum BrowserChromiumReadResponse {
@@ -258,7 +278,7 @@ methods! {
             mutating: true,
             params: BrowserSiteRequest,
             result: BrowserSiteSignInResponse,
-            refusals: [],
+            refusals: [PreviewBrowserCannotStart],
         },
         /// Clears a site's cookies.
         BrowserCookieClear = mutation "browser.cookie.clear" {
@@ -312,7 +332,6 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<BrowserSiteDataForgetResponse>(),
         Definition::read::<BrowserSiteDataClearResponse>(),
         Definition::read::<BrowserInstalledChromiumSource>(),
-        Definition::read::<BrowserChromiumCannotStartReason>(),
         Definition::read::<BrowserChromiumCannotStart>(),
         Definition::read::<BrowserChromiumReadResponse>(),
         Definition::read::<BrowserChromiumFetchResponse>(),

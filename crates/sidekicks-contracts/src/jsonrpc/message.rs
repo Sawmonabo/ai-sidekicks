@@ -30,8 +30,9 @@ ts_constants! {
     pub const JSON_RPC_ID_MAX_BYTES: usize = 256;
     /// The most calls one connection holds in flight; a call past it is refused at once with
     /// `connection.call.limitReached`, and a client holds its calls past it, sending each as a
-    /// slot frees. A subscription cancel, a stop and a terminal write take no slot. It changes only
-    /// with a new dated protocol version, so a conforming client is never refused.
+    /// slot frees. A subscription cancel, a stop, a ping, a terminal write and main's per-event
+    /// Preview reports take no slot. It changes only with a new dated protocol version, so a
+    /// conforming client is never refused.
     pub const MAX_CALLS_IN_FLIGHT: usize = 100;
     /// The refusal a client reports when the daemon cannot be reached: nothing listens on its
     /// socket, no link stands, or the link to it dropped; `fields.reason` says which.

@@ -9,8 +9,8 @@ use crate::preview::dev_server::{
     PreviewDevServer, PreviewDevServerListFrame, PreviewDevServerSubscribeRequest,
 };
 use crate::preview::marks::{
-    PreviewElementRef, PreviewMark, PreviewMarkElement, PreviewMarkSendRequest,
-    PreviewMarkSendResponse, PreviewPoint, PreviewRect,
+    PreviewMark, PreviewMarkSendRequest, PreviewMarkSendResponse, PreviewMarkSnapshotResponse,
+    PreviewPoint, PreviewRect,
 };
 use crate::preview::page::{
     PreviewAddressRefusedDetails, PreviewAddressRefusedReason, PreviewFavicon,
@@ -19,7 +19,8 @@ use crate::preview::page::{
     PreviewPageNavigateResponse, PreviewPageOpenRequest, PreviewPageOpenResponse,
     PreviewPageReorderRequest, PreviewPageReorderResponse, PreviewPageRequest,
     PreviewPageSubscribeRequest, PreviewPageTarget, PreviewPageZoomUpdateRequest,
-    PreviewPageZoomUpdateResponse, PreviewUnparsedAddress, PreviewZoomFactor,
+    PreviewPageZoomUpdateResponse, PreviewSignInPageCloseRequest, PreviewUnparsedAddress,
+    PreviewZoomFactor,
 };
 use crate::preview::screencast::{
     PreviewChosenFile, PreviewDeviceInput, PreviewFileChooserMode, PreviewInputMessageId,
@@ -51,7 +52,7 @@ methods! {
             mutating: true,
             params: PreviewPageOpenRequest,
             result: PreviewPageOpenResponse,
-            refusals: [SessionNotFound, PreviewAddressRefused],
+            refusals: [SessionNotFound, PreviewAddressRefused, PreviewBrowserCannotStart],
         },
         /// Closes a page.
         PreviewPageClose = mutation "preview.page.close" {
@@ -65,7 +66,7 @@ methods! {
             mutating: true,
             params: PreviewPageRequest,
             result: PreviewPageActivateResponse,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, PreviewBrowserCannotStart],
         },
         /// Moves a page within its session's order.
         PreviewPageReorder = mutation "preview.page.reorder" {
@@ -79,7 +80,7 @@ methods! {
             mutating: true,
             params: PreviewPageNavigateRequest,
             result: PreviewPageNavigateResponse,
-            refusals: [SessionNotFound, PreviewAddressRefused],
+            refusals: [SessionNotFound, PreviewAddressRefused, PreviewBrowserCannotStart],
         },
         /// Sets a page's zoom.
         PreviewPageZoomUpdate = mutation "preview.page.zoom.update" {
@@ -96,55 +97,70 @@ methods! {
             emission: PreviewDevServerListFrame,
             refusals: [SessionNotFound],
         },
+        /// Takes the page snapshot the marks on a frozen picture are resolved against.
+        PreviewMarkSnapshot = mutation "preview.mark.snapshot" {
+            mutating: true,
+            params: PreviewPageRequest,
+            result: PreviewMarkSnapshotResponse,
+            refusals: [SessionNotFound],
+        },
         /// Sends the marks on a page to the session's provider.
         PreviewMarkSend = mutation "preview.mark.send" {
             mutating: true,
             params: PreviewMarkSendRequest,
             result: PreviewMarkSendResponse,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, PreviewMarkSnapshotNotHeld],
         },
-        /// Streams a page's live picture to another device.
+        /// Streams a page's live picture to another device; with no session, the sign-in page's.
         PreviewScreencastSubscribe = subscription "preview.screencast.subscribe" {
             mutating: false,
             params: PreviewScreencastSubscribeRequest,
             result: SubscribeAcknowledgmentResponse,
             emission: PreviewScreencastElement,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, PreviewPageNotFound],
         },
         /// Acknowledges one frame of the live picture.
         PreviewScreencastAcknowledge = mutation "preview.screencast.acknowledge" {
             mutating: true,
             params: PreviewScreencastAcknowledgeRequest,
             result: EmptyPayload,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, PreviewPageNotFound],
         },
         /// Sends one input from another device to a page.
         PreviewScreencastInputSend = mutation "preview.screencast.input.send" {
             mutating: true,
             params: PreviewScreencastInputSendRequest,
             result: PreviewScreencastInputSendResponse,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, PreviewPageNotFound],
         },
         /// Applies an act from the menu a device's input raised.
         PreviewScreencastEdit = mutation "preview.screencast.edit" {
             mutating: true,
             params: PreviewScreencastEditRequest,
             result: PreviewMenuEditResponse,
-            refusals: [SessionNotFound, PreviewEditRefused],
+            refusals: [SessionNotFound, PreviewPageNotFound, PreviewEditRefused],
         },
         /// Answers a file chooser or a picker a device's input opened.
         PreviewScreencastFileChoose = mutation "preview.screencast.file.choose" {
             mutating: true,
             params: PreviewScreencastFileChooseRequest,
             result: PreviewScreencastFileChooseResponse,
-            refusals: [SessionNotFound, PreviewFilePathRefused],
+            refusals: [SessionNotFound, PreviewPageNotFound, PreviewFilePathRefused],
         },
         /// Acknowledges a save the device has written or thrown away.
         PreviewScreencastSaveAcknowledge = mutation "preview.screencast.save.acknowledge" {
             mutating: true,
             params: PreviewScreencastSaveAcknowledgeRequest,
             result: EmptyPayload,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, PreviewPageNotFound],
+        },
+        /// Closes the sign-in page, from a device or from main when its window closes; the page's
+        /// live picture ends. Closing a page that is already gone answers the same.
+        PreviewSignInPageClose = mutation "preview.signInPage.close" {
+            mutating: true,
+            params: PreviewSignInPageCloseRequest,
+            result: PreviewPageCloseResponse,
+            refusals: [],
         },
     ];
 }
@@ -161,6 +177,8 @@ ts_constants! {
     PREVIEW_ADDRESS_REFUSED_CODE = RefusalCode::PreviewAddressRefused;
     /// Every reason an address is refused.
     PREVIEW_ADDRESS_REFUSED_REASONS = page::PREVIEW_ADDRESS_REFUSED_REASONS;
+    /// The headless browser a page needed cannot start here; the refusal's details say why.
+    PREVIEW_BROWSER_CANNOT_START_CODE = RefusalCode::PreviewBrowserCannotStart;
     /// The longest note a comment or a box carries.
     PREVIEW_MARK_NOTE_MAX_LEN = marks::PREVIEW_MARK_NOTE_MAX_LEN;
     /// The longest input message id the daemon mints.
@@ -212,12 +230,12 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<PreviewDevServerListFrame>(),
         Definition::read::<PreviewPoint>(),
         Definition::read::<PreviewRect>(),
-        Definition::read::<PreviewElementRef>(),
-        Definition::read::<PreviewMarkElement>(),
+        Definition::read::<PreviewMarkSnapshotResponse>(),
         Definition::read::<PreviewMark>(),
         Definition::read::<PreviewMarkSendRequest>(),
         Definition::read::<PreviewMarkSendResponse>(),
         Definition::read::<PreviewScreencastSubscribeRequest>(),
+        Definition::read::<PreviewSignInPageCloseRequest>(),
         Definition::read::<PreviewScreencastFrameMetadata>(),
         Definition::read::<PreviewScreencastAcknowledgmentToken>(),
         Definition::read::<PreviewInputMessageId>(),

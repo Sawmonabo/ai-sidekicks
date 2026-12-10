@@ -28,7 +28,7 @@ use crate::turn::ProviderTurnId;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
-use crate::wire::text::{ComposedText, FreeFormText};
+use crate::wire::text::{ComposedText, FreeFormText, NonEmptyText};
 use crate::wire::{Never, literal};
 
 /// The `session.sideQuestion.answered` payload: the person's question and the provider's answer,
@@ -466,6 +466,14 @@ pub enum SessionNotice {
         /// The branch the tree was rebuilt from.
         branch: GitRefName,
     },
+    /// A browser call of the session needed the headless browser and the service is fetching
+    /// Chrome for Testing's headless shell once before the call goes on; drawn as one flow row.
+    ChromiumFetching {
+        /// The session whose call needed the browser.
+        session_id: SessionId,
+        /// The version being fetched.
+        version: NonEmptyText,
+    },
 }
 
 impl SessionNotice {
@@ -513,7 +521,8 @@ impl SessionNotice {
             | Self::DistributionRemoved { .. }
             | Self::WslNotAnswering { .. }
             | Self::DistributionRestartFailed { .. }
-            | Self::WorktreeRebuilt { .. } => Ok(()),
+            | Self::WorktreeRebuilt { .. }
+            | Self::ChromiumFetching { .. } => Ok(()),
         }
     }
 }

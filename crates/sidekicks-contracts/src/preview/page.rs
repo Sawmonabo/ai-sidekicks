@@ -302,6 +302,15 @@ pub struct PreviewPageRequest {
     pub page_id: PreviewPageId,
 }
 
+/// Names the sign-in page `browser.site.signIn` opened, which belongs to no session, to close it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewSignInPageCloseRequest {
+    /// The sign-in page.
+    pub page_id: PreviewPageId,
+}
+
 /// A page closed. Closing a page that is already gone answers the same.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,

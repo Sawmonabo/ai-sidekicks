@@ -9,7 +9,18 @@ use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 
 /// An operating system a build runs on, in Node's spelling.
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, VariantArray,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    VariantArray,
 )]
 #[serde(rename_all = "lowercase")]
 #[schemars(rename = "SupportedPlatform")]

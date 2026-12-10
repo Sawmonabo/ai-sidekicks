@@ -19,6 +19,11 @@ pub const PREVIEW_FILE_PART_MAX_BYTES: usize = 256 * 1024;
 /// One part of a staged file: at most [`PREVIEW_FILE_PART_MAX_BYTES`].
 pub type PreviewFilePart = Bytes<0, PREVIEW_FILE_PART_MAX_BYTES>;
 
+/// The free space, in bytes, staging keeps on the staging folder's volume: a download or a write
+/// that would leave less is canceled, by main on the desktop host and by the daemon on the headless
+/// host, and the device whose save it was is told `saveCanceled`.
+pub const PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// The longest save id the daemon mints.
 pub const PREVIEW_SAVE_ID_MAX_LEN: usize = 256;
 
@@ -50,7 +55,8 @@ pub struct PreviewPageStagingFolderReadResponse {
     pub folder: FilesystemPath,
 }
 
-/// The state a relayed download ended in, as Electron's download item reports it when done.
+/// The state a relayed download ended in: Electron's download item's own when done, or the one main
+/// reports for a download it canceled at the free-space floor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum PreviewDownloadState {
@@ -61,6 +67,10 @@ pub enum PreviewDownloadState {
     Canceled,
     /// The download broke off.
     Interrupted,
+    /// Main canceled it because it would leave less than
+    /// [`PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES`] free; the daemon tells the device that owns it
+    /// `saveCanceled`.
+    LowDiskSpace,
 }
 
 /// A download a relayed input owns, which main wrote to `<staging folder>/<fileId>` and reports

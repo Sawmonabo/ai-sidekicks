@@ -19,13 +19,21 @@ use crate::wire::integer::{BoundedInt, SafeInt};
 use crate::wire::number::{NonNegativeNumber, Number, PositiveNumber};
 use crate::wire::text::{BoundedText, NonEmptyText, branded_text};
 
-/// The page whose live picture another device watches while it has the pane open.
+/// The page whose live picture another device watches while it has the pane open: a page of the
+/// named session, or, with no session, the sign-in page `browser.site.signIn` opened, which a
+/// device with no desktop watches by its page alone.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PreviewScreencastSubscribeRequest {
-    /// The session.
-    pub session_id: SessionId,
+    /// The session; absent for the sign-in page, which belongs to no session.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionId")]
+    pub session_id: Option<SessionId>,
     /// The page.
     pub page_id: PreviewPageId,
 }
@@ -213,8 +221,8 @@ preview_screencast_element! {
         /// A download on this page no person started, an agent's click or a workflow step; the
         /// pane reads `Downloads are off in Preview`.
         DownloadRefused {},
-        /// A save canceled because staging it would leave the staging folder's volume under 2 GiB
-        /// free; the pane reads that the machine is low on disk space.
+        /// A save canceled because staging it would leave the staging folder's volume under the
+        /// staging free-space floor; the pane reads that the machine is low on disk space.
         SaveCanceled {
             /// The file's name.
             file_name: PreviewFileName,
@@ -227,8 +235,14 @@ preview_screencast_element! {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PreviewScreencastAcknowledgeRequest {
-    /// The session.
-    pub session_id: SessionId,
+    /// The session; absent for the sign-in page, which belongs to no session.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionId")]
+    pub session_id: Option<SessionId>,
     /// The page.
     pub page_id: PreviewPageId,
     /// The frame's token.
@@ -375,8 +389,14 @@ pub enum PreviewDeviceInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PreviewScreencastInputSendRequest {
-    /// The session.
-    pub session_id: SessionId,
+    /// The session; absent for the sign-in page, which belongs to no session.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionId")]
+    pub session_id: Option<SessionId>,
     /// The page.
     pub page_id: PreviewPageId,
     /// The input.
@@ -419,8 +439,14 @@ pub enum PreviewMenuEdit {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PreviewScreencastEditRequest {
-    /// The session.
-    pub session_id: SessionId,
+    /// The session; absent for the sign-in page, which belongs to no session.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionId")]
+    pub session_id: Option<SessionId>,
     /// The page.
     pub page_id: PreviewPageId,
     /// The menu's input.
@@ -469,8 +495,14 @@ pub struct PreviewChosenFile {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PreviewScreencastFileChooseRequest {
-    /// The session.
-    pub session_id: SessionId,
+    /// The session; absent for the sign-in page, which belongs to no session.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionId")]
+    pub session_id: Option<SessionId>,
     /// The page.
     pub page_id: PreviewPageId,
     /// The chooser's input.
@@ -504,8 +536,14 @@ pub struct PreviewScreencastFileChooseResponse {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PreviewScreencastSaveAcknowledgeRequest {
-    /// The session.
-    pub session_id: SessionId,
+    /// The session; absent for the sign-in page, which belongs to no session.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionId")]
+    pub session_id: Option<SessionId>,
     /// The page.
     pub page_id: PreviewPageId,
     /// The save.

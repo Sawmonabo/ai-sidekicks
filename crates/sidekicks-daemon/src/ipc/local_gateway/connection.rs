@@ -3,8 +3,8 @@
 //! `protocolVersion`, a call slot, the subscription limit) before it dispatches it; the table of
 //! calls a `$/cancelRequest` can reach; and the close every path ends in. At most
 //! `SLOTLESS_REPLIES_MAX` replies to messages that took no slot wait unsent; past it the reader
-//! takes no message, though it reads every frame. A subscription cancel, a stop or a ping takes a
-//! running count, at most `MAX_CALLS_IN_FLIGHT`, and one that finds none waits, in arrival order,
+//! takes no message, though it reads every frame. A subscription cancel, a stop, a ping or one of
+//! main's per-event Preview reports takes a running count, at most `MAX_CALLS_IN_FLIGHT`, and one that finds none waits, in arrival order,
 //! while every other message is taken; a `terminal.write` is bounded instead by its handler's
 //! per-shell window, past which it answers `terminal.write.limitReached`.
 //! What a client can make a connection hold meanwhile is lane 0's window, the only lane the
