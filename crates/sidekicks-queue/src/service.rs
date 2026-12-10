@@ -73,8 +73,8 @@ use crate::delivery::{
 };
 use crate::error::QueueError;
 use crate::memory_gate::MemoryGate;
+use crate::provider_session::ProviderSessions;
 use crate::provider_session::held_run_continue::ContinueGivenBack;
-use crate::provider_session::{ProviderSessions, RunsBeingOpened};
 use crate::recorder::{QueueRecorder, QueueRecorderDeps};
 use crate::run_lifecycle::hand_back::refused_runs::{read_refused_runs, read_refused_session_ids};
 use crate::run_lifecycle::{QueueRunLifecycle, QueueRunLifecycleDeps, RunLifecycleListener};
@@ -225,8 +225,6 @@ impl RunQueue {
             }));
             let session_lock = Arc::new(QueueSessionLock::new());
             let openings = Arc::new(RunOpenings::default());
-            provider_sessions
-                .register_runs_being_opened(Arc::clone(&engine) as Arc<dyn RunsBeingOpened>);
             let send_attachments = Arc::clone(&attachments);
             let list_attachments = Arc::clone(&attachments);
             let undo_reads = (

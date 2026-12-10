@@ -8,9 +8,10 @@
 //! of their own where the finalize leaves the run as it is. Each named run still live is finalized
 //! from the state it was stored in before the restart, and one its provider runs on has each of its
 //! pending interrupts handed again, a person's or a limit's, so a stop asked before the restart
-//! still reaches its turn; a live run the answer leaves out is left to the restart settle. A run the
-//! resume's continue carries on from a wait whose asks are all answered is moved to running before
-//! its runs are taken.
+//! still reaches its turn; a live run the answer leaves out is left to the restart settle, and so
+//! is left one a start in this daemon is opening with no binding yet, whose own start follows. A run
+//! the resume's continue carries on from a wait whose asks are all answered is moved to running
+//! before its runs are taken.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -32,7 +33,7 @@ use sidekicks_session::interventions::service::InterventionService;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
-use sidekicks_session::run::read::RunStateReader;
+use sidekicks_session::run::read::{RunStateReader, read_run_provider};
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::restart::ResumedRunMove;
 use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions};
@@ -40,9 +41,9 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 
-/// The statements the finalize's own reads run: the one-session listing of its live runs and the
-/// session's waiting messages.
-pub const RESUMED_RUNS_STATEMENT_CAPACITY: usize = 2;
+/// The statements the finalize's own reads run: the one-session listing of its live runs, the
+/// binding of a run a start is opening, and the session's waiting messages.
+pub const RESUMED_RUNS_STATEMENT_CAPACITY: usize = 3;
 
 /// What the resumed runs' finalize reads, writes and calls through.
 pub struct ResumedRunsFinalizeDeps {
@@ -101,7 +102,9 @@ impl ResumedRunsFinalize {
     /// be read, the messages still waiting for it then ended not delivered in the finalize's write,
     /// or in one of their own where the finalize's write did not land, and one the finalize leaves
     /// running has its pending interrupts, a person's or a limit's, handed again on a task of their
-    /// own; a named run that has ended is skipped. Writes take the session's append hold
+    /// own; a named run that has ended is skipped, and so is one a start in this daemon is opening
+    /// with no binding yet, read after the runs' states, since the provider holds nothing of it and
+    /// its own start follows. Writes take the session's append hold
     /// themselves, since the caller holds only its transition lock. Fails at the first read, record
     /// or finalize that fails.
     pub async fn finalize(
@@ -119,10 +122,14 @@ impl ResumedRunsFinalize {
                 )
             })
             .await?;
+        let being_opened = self.read_unbound_runs_being_opened(&resumed).await?;
         for answer in resumed.runs {
             let Some(live_run) = live_runs.iter().find(|live| live.run_id == answer.run_id) else {
                 continue;
             };
+            if being_opened.contains(&answer.run_id) {
+                continue;
+            }
             // A run still queued never ran a conversation, so no message went into it.
             let (turn, unread) = if live_run.is_lead() && live_run.run.state != RunState::Queued {
                 self.settle_sent(driver, session_id, live_run.run_id, answer.turn)
@@ -154,6 +161,37 @@ impl ResumedRunsFinalize {
             }
         }
         Ok(())
+    }
+
+    // The runs `resumed` names that a start in this daemon is opening and that hold no binding yet.
+    // Read after the live runs' states: a start marks its run before it writes it `starting`, so a
+    // run read `starting` by a start of this daemon is marked by now. A run its start bound keeps
+    // its settle.
+    async fn read_unbound_runs_being_opened(
+        &self,
+        resumed: &ResumedRuns,
+    ) -> Result<Vec<RunId>, ResumedRunsFinalizeError> {
+        let being_opened: Vec<RunId> = resumed
+            .runs
+            .iter()
+            .map(|answer| answer.run_id)
+            .filter(|run_id| self.deps.run_engine.is_start_in_flight(*run_id))
+            .collect();
+        if being_opened.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.deps
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                let mut unbound = Vec::new();
+                for run_id in being_opened {
+                    if read_run_provider(reader, &run_id)?.is_none() {
+                        unbound.push(run_id);
+                    }
+                }
+                Ok::<_, ResumedRunsFinalizeError>(unbound)
+            })
+            .await
     }
 
     // Looks the session's waiting messages up by their ids in the record `driver` keeps of the

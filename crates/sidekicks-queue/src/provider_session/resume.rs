@@ -39,7 +39,7 @@ use sidekicks_session::console_state::read_session_mode;
 use sidekicks_session::directory::provider_port::OpeningToolServers;
 use sidekicks_session::idle_sleep::kept_schedules::read_session_schedules;
 use sidekicks_session::idle_sleep::openings::SessionProcessWaker;
-use sidekicks_session::run::read::{RunStateReader, read_run_provider};
+use sidekicks_session::run::read::RunStateReader;
 use sidekicks_session::run::stored_leg::read_session_leg;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
@@ -279,44 +279,6 @@ impl ProviderSessions {
         Ok(resumed)
     }
 
-    // Leaves out of `runs` each run a start in this daemon is opening with no binding yet, an
-    // admission's or a daemon turn's, whether that start's own open brought the session back or a
-    // wake's resume ran between its `starting` write and its open. The provider holds nothing of
-    // such a run, and its own start follows. A continued run is bound, so it keeps its settle.
-    // Fails as a binding's read does.
-    async fn leave_runs_being_opened(
-        &self,
-        runs: &mut Vec<ResumedRunAnswer>,
-    ) -> Result<(), ProviderSessionError> {
-        let being_opened: Vec<RunId> =
-            self.runs_being_opened
-                .get()
-                .map_or_else(Vec::new, |opening| {
-                    runs.iter()
-                        .map(|run| run.run_id)
-                        .filter(|run_id| opening.is_being_opened(*run_id))
-                        .collect()
-                });
-        let unbound: Vec<RunId> = if being_opened.is_empty() {
-            Vec::new()
-        } else {
-            self.deps
-                .pool
-                .read(ReadLength::Short, move |reader| {
-                    let mut unbound = Vec::new();
-                    for run_id in being_opened {
-                        if read_run_provider(reader, &run_id)?.is_none() {
-                            unbound.push(run_id);
-                        }
-                    }
-                    Ok::<_, ProviderSessionError>(unbound)
-                })
-                .await?
-        };
-        runs.retain(|run| !unbound.contains(&run.run_id));
-        Ok(())
-    }
-
     // Brings `leg`'s conversation back in a fresh process through `relaunch`, under a binding
     // minted here whose cursor carries on where the leg's stands, opened before the driver runs,
     // since the provider delivers under it at once, and recorded once the driver answers and the
@@ -421,7 +383,7 @@ impl ProviderSessions {
                 return Err(self.release_marks_after(session_id, claims, failed).await);
             }
         };
-        let (binding_id, resume_handle, spawned_version, mut runs) = match answer {
+        let (binding_id, resume_handle, spawned_version, runs) = match answer {
             DriverResumeResult::Resumed {
                 binding_id,
                 resume_handle,
@@ -450,9 +412,8 @@ impl ProviderSessions {
             // itself named queued or starting, so the provider starts a process for it. Were one to
             // meet it anyway, the admission's binding refuses the unopened session before any
             // write.
-            DriverResumeResult::Deferred { mut runs } => {
+            DriverResumeResult::Deferred { runs } => {
                 self.deps.binding_cursors.forget_binding(&minted_id);
-                self.leave_runs_being_opened(&mut runs).await?;
                 // The continue reached no process, so the next relaunch carries it.
                 self.release_marks(self.take_handed_continue(session_id))
                     .await
@@ -471,7 +432,6 @@ impl ProviderSessions {
                 ));
             }
         };
-        self.leave_runs_being_opened(&mut runs).await?;
         // A continue reached its lead only where the provider runs the lead's turn on; one it did
         // not take up is given back, so the next relaunch of that lead carries it. One it took up
         // stays handed, for the driver to give back should its turn not carry it after all.

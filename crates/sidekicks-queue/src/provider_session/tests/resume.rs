@@ -32,8 +32,6 @@ use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id
 use tokio::time::timeout;
 
 use super::{Opening, READ_STATEMENT_CAPACITY, WAIT};
-use crate::provider_session::RunsBeingOpened;
-use crate::provider_session::resumed_runs::ResumedRuns;
 
 mod answer;
 mod reattach;
@@ -41,23 +39,13 @@ mod reattach;
 /// The recurring job the wake's test stores for the session.
 const CRON: &str = "0 9 * * 1";
 
-/// A start in flight opening its one run, an admission's or a daemon turn's.
-struct OpeningOf(RunId);
-
-impl RunsBeingOpened for OpeningOf {
-    fn is_being_opened(&self, run_id: RunId) -> bool {
-        run_id == self.0
-    }
-}
-
 // The provider's answer for each run a resume named reaches the resumed runs' ingress before the
 // resumed binding is recorded, whether the driver answers on the binding the queue minted or a
 // process already up answers on its own; the run the admission opens the session for, its start in
-// flight, is named to the provider, so a process starts for it, but its answer is not settled,
-// since it ran no turn before the restart and its own start follows. Killed by the ingress called
-// after the binding's record (the minted binding has its row as the ingress reads), by the
-// already-up branch skipping the ingress (its runs never arrive), by the admitted run left out of
-// the resume, and by its answer settled (a send after a restart ends its own run as gone).
+// flight, is named to the provider, so a process starts for it, and the ingress leaves it to its
+// own start. Killed by the ingress called after the binding's record (the minted binding has its
+// row as the ingress reads), by the already-up branch skipping the ingress (its runs never arrive),
+// and by the admitted run left out of the resume.
 #[rstest]
 #[case::minted(false)]
 #[case::already_up(true)]
@@ -77,9 +65,6 @@ async fn a_resumes_runs_reach_the_ingress_before_its_binding_is_recorded(
         |_, _| {},
     )
     .await;
-    opening
-        .sessions
-        .register_runs_being_opened(Arc::new(OpeningOf(opening.run_id)));
     if is_already_up {
         *lock(&opening.came_up_on) = Some(opening.predecessor_id.clone());
     }
@@ -96,16 +81,15 @@ async fn a_resumes_runs_reach_the_ingress_before_its_binding_is_recorded(
         lock(&named).contains(&opening.run_id),
         "the admitted run is named to the provider"
     );
-    assert_eq!(
-        opening.resumed_runs.taken(),
-        [ResumedRuns {
-            session_id: opening.session_id,
-            runs: vec![ResumedRunAnswer {
-                run_id: opening.earlier_run_id,
-                turn: ProviderTurnAnswer::Gone,
-            }],
-        }],
-        "the ingress takes every run from before the resume, once, and not the admitted run"
+    let taken = opening.resumed_runs.taken();
+    assert_eq!(taken.len(), 1, "the ingress takes the resume's runs once");
+    assert_eq!(taken[0].session_id, opening.session_id);
+    assert!(
+        taken[0].runs.contains(&ResumedRunAnswer {
+            run_id: opening.earlier_run_id,
+            turn: ProviderTurnAnswer::Gone,
+        }),
+        "the ingress takes the run from before the resume"
     );
     assert_eq!(
         *lock(&opening.handed_rows_at_take),
@@ -181,8 +165,8 @@ async fn a_failed_binding_after_a_resume_leaves_one_process_for_the_next_message
 // resumes nothing. Killed by a resume composed without the stored fires, by the wake no longer
 // recording the opening (the open resumes a second time), and by an opening not telling the idle
 // sleep (the session is not followed awake). A run a start is opening with no binding yet, which
-// the wake's resume names as it ran between that start's `starting` write and its open, is left to
-// the start; killed by its answer settled (the started run ends as gone).
+// the wake's resume names as it ran between that start's `starting` write and its open, still
+// binds to the woken process; the ingress leaves it to that start.
 #[tokio::test]
 async fn a_wake_resumes_a_sleeping_session_once_with_its_kept_schedules() {
     let resumes = Arc::new(Mutex::new(Vec::new()));
@@ -211,25 +195,19 @@ async fn a_wake_resumes_a_sleeping_session_once_with_its_kept_schedules() {
             .expect("the test stores a kept schedule");
     }
 
-    opening
-        .sessions
-        .register_runs_being_opened(Arc::new(OpeningOf(opening.run_id)));
-
     let woken = timeout(WAIT, opening.sessions.wake_process(opening.session_id))
         .await
         .expect("the wake takes its own lock once")
         .expect("the conversation resumes");
     assert_eq!(woken, SessionSleepState::Awake);
-    assert_eq!(
-        opening.resumed_runs.taken(),
-        [ResumedRuns {
-            session_id: opening.session_id,
-            runs: vec![ResumedRunAnswer {
-                run_id: opening.earlier_run_id,
-                turn: ProviderTurnAnswer::Gone,
-            }],
-        }],
-        "the wake settles the run from before it, not the run being opened"
+    let taken = opening.resumed_runs.taken();
+    assert_eq!(taken.len(), 1, "the wake hands its runs over once");
+    assert!(
+        taken[0].runs.contains(&ResumedRunAnswer {
+            run_id: opening.earlier_run_id,
+            turn: ProviderTurnAnswer::Gone,
+        }),
+        "the wake hands over the run from before it"
     );
     timeout(
         WAIT,
