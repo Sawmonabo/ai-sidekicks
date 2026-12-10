@@ -1,8 +1,9 @@
 // The tab strip Preview's pages and the terminal's shells share, drawn once so both panes read as
 // one shape: one tab per item, its leading mark, its label and its `×`, the shown one marked
-// current, and whatever the pane puts at the strip's end. Not `role="tablist"`: neither pane draws
-// a `tabpanel` (Preview's page is a native view painted over the pane), so the strip is a list of
-// controls and the current one is `aria-current`.
+// current, and whatever the pane puts at the strip's end. A tab may carry a quiet dot before its
+// label, which is hidden from assistive technology and whose words end the tab's spoken name. Not
+// `role="tablist"`: neither pane draws a `tabpanel` (Preview's page is a native view painted over
+// the pane), so the strip is a list of controls and the current one is `aria-current`.
 //
 // A middle-click on a tab closes it exactly as its `×` does, and nothing says so. A tab drags to
 // reorder, and its menu, at a right-click, the menu key or Shift+F10, holds the pane's own rows
@@ -32,6 +33,11 @@ export interface StripTab<Key extends string> {
   readonly leading?: React.ReactNode;
   /** Whether what the tab holds has ended, which draws its words faint. */
   readonly isEnded?: boolean;
+  /**
+   * The words of a quiet mark drawn before the label, for something that happened in the tab while
+   * it was not shown; they end the tab's spoken name. `undefined` draws no mark.
+   */
+  readonly quietMarkWords?: string | undefined;
 }
 
 /** The tabs a strip draws, the shown one, and the acts its controls dispatch. */
@@ -169,7 +175,13 @@ export function TabStrip<Key extends string>(props: TabStripProps<Key>): React.J
                 }}
               >
                 {tab.leading}
+                {tab.quietMarkWords === undefined ? null : (
+                  <span className="meridian-tab__mark" aria-hidden="true" />
+                )}
                 <span className="meridian-tab__label">{tab.label}</span>
+                {tab.quietMarkWords === undefined ? null : (
+                  <span className="meridian-visually-hidden"> {tab.quietMarkWords}</span>
+                )}
               </button>
               <button
                 type="button"

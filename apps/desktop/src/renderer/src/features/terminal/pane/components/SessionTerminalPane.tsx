@@ -8,9 +8,11 @@
 // Until the list is read, and while the first shell is being opened for a session with none, the
 // pane reads `Loading…` under its header after the short delay, since no tab strip is drawn before
 // the list says which shells there are; once the last tab is closed it reads `No active terminal`
-// above the `+`, which takes the focus when this pane closed that tab.
+// above the `+`, which takes the focus when this pane closed that tab. A tab whose command finished
+// while it was not shown, the pane shut included, carries a quiet mark until it is shown; nothing
+// rings or is said.
 
-import { useMemo } from "react";
+import { useLayoutEffect, useMemo } from "react";
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { TerminalId, TerminalListEntry } from "@ai-sidekicks/contracts/terminal";
@@ -26,6 +28,7 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
 import { useMainProcessState } from "#renderer/store/window/hooks/useMainProcessState.js";
 import { type WindowStore } from "#renderer/store/window/store.js";
+import { finishedCommandMarksFor } from "../finished-command-marks.js";
 import { useProjectTreeLine } from "../hooks/useProjectTreeLine.js";
 import { useSessionShells } from "../hooks/useSessionShells.js";
 import { CloseShellQuestion } from "./CloseShellQuestion.js";
@@ -49,7 +52,25 @@ export function SessionTerminalPane(props: SessionTerminalPaneProps): React.JSX.
   const projectTreeLine = useProjectTreeLine(bridge, sessionId);
   const clock = useClock();
   const { terminals, activeTerminalId, shownTerminalIds, refusal, openShell, closeShells } = shells;
-  const tabs = useMemo(() => terminals?.map(stripTabOf) ?? [], [terminals]);
+  const finishedCommandMarks = useMemo(
+    () => finishedCommandMarksFor(bridge, sessionId),
+    [bridge, sessionId],
+  );
+  const markedTerminalIds = useMemo(
+    () => finishedCommandMarks.markedAmong(terminals ?? [], activeTerminalId),
+    [finishedCommandMarks, terminals, activeTerminalId],
+  );
+  // Once the strip is on screen, so a render thrown away takes in no tab as seen.
+  useLayoutEffect(() => {
+    if (terminals !== undefined) {
+      finishedCommandMarks.takeInDrawn(terminals, activeTerminalId);
+    }
+  }, [finishedCommandMarks, terminals, activeTerminalId]);
+  const tabs = useMemo(
+    () =>
+      terminals?.map((shell) => stripTabOf(shell, markedTerminalIds.has(shell.terminalId))) ?? [],
+    [terminals, markedTerminalIds],
+  );
   // In the order first shown, so a reordered strip moves no body.
   const keptShells = useMemo(
     () =>
@@ -131,9 +152,17 @@ export function SessionTerminalPane(props: SessionTerminalPaneProps): React.JSX.
   );
 }
 
+/** The words that end a marked tab's spoken name, for its dot. */
+const FINISHED_COMMAND_WORDS = "Command finished";
+
 // A shell that exited or never started keeps its tab, drawn ended, until its `×` clears it.
-function stripTabOf(shell: TerminalListEntry): StripTab<TerminalId> {
-  return { key: shell.terminalId, label: shell.title, isEnded: shell.status.state !== "running" };
+function stripTabOf(shell: TerminalListEntry, hasFinishedCommand: boolean): StripTab<TerminalId> {
+  return {
+    key: shell.terminalId,
+    label: shell.title,
+    isEnded: shell.status.state !== "running",
+    quietMarkWords: hasFinishedCommand ? FINISHED_COMMAND_WORDS : undefined,
+  };
 }
 
 // A tab's own rows: close it, the others, or those to its right. There is no close-everything row,

@@ -1,18 +1,23 @@
 // The terminal pane over a fake daemon wire: the shell list draws one tab per shell and a
 // middle-click closes one, a session read empty opens one shell and no more; a close of a shell
-// another device holds is asked first and forced on the answer, and a moved tab sends its order; an
-// exited shell reads its exit line and one that did not start reads its cause with `Try again`; the
-// holding pane tells the shell its grid's size; a paste goes into the shell's input as one paste;
-// on a re-opened output stream what the ended one handed back goes first, even when it comes
-// after the re-open, then the keys typed since the end, across a switch of tabs, which keeps the
-// shell's stream, and a pane closed meanwhile; and what an input hands back after its pane closed
-// first goes first on the next pane's input.
+// another device holds is asked first and forced on the answer, and a moved tab sends its order; a
+// command that ends on a tab not shown marks that tab until it is selected, and one that ends on
+// the shown tab marks nothing; an exited shell reads its exit line and one that did not start reads
+// its cause with `Try again`; the holding pane tells the shell its grid's size; a paste goes into
+// the shell's input as one paste; on a re-opened output stream what the ended one handed back goes
+// first, even when it comes after the re-open, then the keys typed since the end, across a switch
+// of tabs, which keeps the shell's stream, and a pane closed meanwhile; and what an input hands
+// back after its pane closed first goes first on the next pane's input.
 
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { SubscriptionId } from "@ai-sidekicks/contracts/jsonrpc/streaming";
-import type { TerminalId, TerminalListEntry } from "@ai-sidekicks/contracts/terminal";
+import type {
+  TerminalCommandEnd,
+  TerminalId,
+  TerminalListEntry,
+} from "@ai-sidekicks/contracts/terminal";
 import type { DeviceId } from "@ai-sidekicks/contracts/trust-statement";
 
 import { TERMINAL_LIST_STREAM, TERMINAL_OUTPUT_STREAM } from "#shared/daemon/streams.js";
@@ -38,6 +43,7 @@ const SECOND_SUBSCRIPTION_ID = "019b7b30-0280-79a4-8110-cca0117a0142" as Subscri
 const THIRD_SUBSCRIPTION_ID = "019b7b30-0280-79a4-8110-cca0117a0143" as SubscriptionId;
 const FOURTH_SUBSCRIPTION_ID = "019b7b30-0280-79a4-8110-cca0117a0144" as SubscriptionId;
 const TERMINAL_IDS = ["terminal-1", "terminal-2"] as const;
+const COMMAND_END: TerminalCommandEnd = { exitCode: 0, endedAt: "2026-12-10T21:30:00.000Z" };
 // What the client's queue had not sent when a stream ended: keys, then a paste's last part.
 const QUEUED_WRITES: readonly UnsentShellWrite[] = [
   { data: "ls" },
@@ -67,6 +73,39 @@ describe("closing and moving a shell's tab", () => {
       ]);
     });
     expect(screen.queryByText("Another device holds zsh terminal-2. Close it?")).toBeNull();
+  });
+});
+
+describe("the quiet mark of a finished command", () => {
+  it("marks a tab whose command ends while another tab is shown, until the tab is selected", () => {
+    const wire = new RecordedShellWire();
+    mountPane(wire);
+    listShells(wire, [shellEntry("terminal-1"), shellEntry("terminal-2")]);
+    listShells(wire, [
+      shellEntry("terminal-1"),
+      shellEntry("terminal-2", { lastCommandEnd: COMMAND_END }),
+    ]);
+    const markedTab = screen.getByRole("button", { name: "zsh terminal-2 Command finished" });
+
+    fireEvent.click(markedTab);
+    expect(screen.getByRole("button", { name: "zsh terminal-2" })).toBeDefined();
+    // Shown once, the same end marks the tab no more when another tab is shown again.
+    fireEvent.click(screen.getByRole("button", { name: "zsh terminal-1" }));
+    expect(screen.queryByRole("button", { name: /Command finished/ })).toBeNull();
+  });
+
+  it("marks nothing for a command that ends on the tab shown", () => {
+    const wire = new RecordedShellWire();
+    mountPane(wire);
+    listShells(wire, [shellEntry("terminal-1"), shellEntry("terminal-2")]);
+    listShells(wire, [
+      shellEntry("terminal-1", { lastCommandEnd: COMMAND_END }),
+      shellEntry("terminal-2"),
+    ]);
+    expect(screen.queryByRole("button", { name: /Command finished/ })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "zsh terminal-2" }));
+    expect(screen.queryByRole("button", { name: /Command finished/ })).toBeNull();
   });
 });
 

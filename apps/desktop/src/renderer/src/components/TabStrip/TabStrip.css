@@ -55,6 +55,16 @@
   color: var(--meridian-text-faint);
 }
 
+/* The quiet mark before a tab's words: something happened there while another tab was shown. In a
+   quiet ink rather than an attention hue, since nothing waits on the person. */
+.meridian-tab__mark {
+  flex: none;
+  inline-size: var(--meridian-space-1);
+  block-size: var(--meridian-space-1);
+  border-radius: 50%;
+  background: var(--meridian-text-muted);
+}
+
 .meridian-tab__label {
   overflow: hidden;
   text-overflow: ellipsis;
