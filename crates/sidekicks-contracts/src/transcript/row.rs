@@ -424,7 +424,8 @@ transcript_row_arm! {
     /// `position` is the originating run position, compared against a rollback's cutoff; `epoch`
     /// is separate because re-execution reuses ordinals. A payload's echoed run, epoch and
     /// position agree with the row's, but for the run a person's sent message was sent toward,
-    /// which a move while it waited leaves behind.
+    /// which a move while it waited leaves behind. A row cannot tell a moved message from one
+    /// that never moved, so no sent message's payload run is checked.
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     #[schemars(inline)]

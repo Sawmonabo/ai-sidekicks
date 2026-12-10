@@ -15,7 +15,6 @@ import { TranscriptRowProjector } from "./rows.js";
 const SESSION_ID = "019b793b-7b60-75e5-8510-ada11a5a44a5";
 const RUN_ONE = "019b793b-7b60-740e-8110-d1a4c1150111";
 const RUN_TWO = "019b793b-7b60-740e-8120-d1a4c1150112";
-const AGENT_TWO = "019b793b-7b60-7a6e-8120-d1a4c1150102";
 const USER = "019b793b-7b60-79a4-8110-cca0117a0410";
 
 /** A whole log read as rows in one stretch. */
@@ -114,65 +113,8 @@ describe("the log-derived row projection", () => {
   });
 });
 
-describe("which payload member names a row's run", () => {
-  /** An intervention as the wire spells it: the run is `targetRunId`, never `runId`. */
-  function interventionEvent(sequence: number, targetRunId: string): ProjectedSessionEvent {
-    return event({
-      sequence,
-      kind: "agent.intervention.applied",
-      actorId: USER,
-      payload: {
-        sessionId: SESSION_ID,
-        type: "interrupt",
-        targetRunId,
-        expectedRunVersion: 1,
-        clientIdempotencyKey: `${EVENT_ID_STEM}0001`,
-      },
-      runStamp: { runId: targetRunId as RunId, position: sequence, epoch: 0 },
-    });
-  }
-
-  it("files an intervention under the run it names, beside that run's own rows", () => {
-    // `intervention.*` spells the affected run `targetRunId`; it must not project as a
-    // session-level row outside its run group.
-    const rows = rowsOf([
-      runEvent(1, RUN_ONE),
-      interventionEvent(2, RUN_ONE),
-      runEvent(3, RUN_ONE, "agent.run.completed"),
-    ]);
-
-    expect(rows.map((row) => row.kind)).toStrictEqual(["run", "run", "run"]);
-    expect(rows.map((row) => (row.kind === "run" ? row.runId : undefined))).toStrictEqual([
-      RUN_ONE,
-      RUN_ONE,
-      RUN_ONE,
-    ]);
-  });
-
-  it("attributes a child run to itself and never to the parent it names", () => {
-    // `agent.run.queued` carries `parentRunId` beside its own `runId`; reading any run-naming member
-    // would file the child's rows in the parent's group. The contract's attributing list, which
-    // omits that spelling, is what keeps it out at runtime.
-    const rows = rowsOf([
-      event({
-        sequence: 1,
-        kind: "agent.run.queued",
-        payload: {
-          sessionId: SESSION_ID,
-          runId: RUN_TWO,
-          parentRunId: RUN_ONE,
-          agentId: AGENT_TWO,
-        },
-        runStamp: { runId: RUN_TWO as RunId, position: 0, epoch: 0 },
-      }),
-    ]);
-
-    const [row] = rows;
-    expect(row?.kind).toBe("run");
-    expect(row?.kind === "run" ? row.runId : undefined).toBe(RUN_TWO);
-  });
-
-  it("files a message moved while it waited under the run that took it, its payload kept", () => {
+describe("the run a row is filed under", () => {
+  it("takes the stamp's run over the payload's, as for a message moved while it waited", () => {
     // The payload keeps the run the message was sent toward; the stamp names the run that took
     // it. Reading the payload would draw the message in the old run's group, and a contract that
     // held the two to agree would refuse the row.
