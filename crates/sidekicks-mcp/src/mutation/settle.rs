@@ -533,6 +533,7 @@ pub(super) mod tests {
                 before_digest: None,
                 after_digest: None,
                 wanted_enabled: Some(true),
+                project_root: None,
             };
             self.receipts
                 .begin(&intent)

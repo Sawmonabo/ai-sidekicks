@@ -513,11 +513,14 @@ interface McpLiveApplicationResult {
 // emits a governance event:
 // `serverName` is the server's name in the session's own list, the name each provider starts the
 // session's servers by.
-//   session.mcpServer.subscribe   {sessionId} → {sessionId, servers, switchScope}: a live list of
-// the session's servers, each row the server's name, status with its reason, whether it is on,
-// and whether a session switch waits for the next turn — names and statuses only, never a config
-// value; switchScope `session` where the switch is the session's own (Codex), `project` where it
-// is the provider's per-project switch (Claude Code), whose rows are the provider's own report
+//   session.mcpServer.subscribe   {sessionId} → {sessionId, servers, switchScope,
+// hasProviderReported}: a live list of the session's servers, each row the server's name, status
+// with its reason, whether it is on, and whether a session switch waits for the next turn — names
+// and statuses only, never a config value; switchScope `session` where the switch is the
+// session's own (Codex), `project` where it is the provider's per-project switch (Claude Code),
+// whose rows are the provider's own report; hasProviderReported false while such a session has
+// neither a live report nor a kept one, so an empty list reads as not read yet, and true for a
+// session's own set, which is its answer
 //   session.mcpServer.enabled.update {sessionId, serverName, enabled} // off stops the session
 // offering that server's tools. `session`: narrows only, kept with the session, applied at the
 // next turn and sent again after each resume; a new session starts with every server on.

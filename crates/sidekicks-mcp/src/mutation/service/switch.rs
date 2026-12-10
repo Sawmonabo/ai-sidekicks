@@ -102,6 +102,7 @@ impl McpMutationService {
             before_digest: None,
             after_digest: None,
             wanted_enabled: Some(wanted),
+            project_root: None,
         };
         let driver = self.parts.driver(&binding)?;
         if let Some(project_servers) = driver.project_mcp_servers()
@@ -109,6 +110,7 @@ impl McpMutationService {
         {
             // Only an attached project's root is switched, as the daemon's own switch requires.
             self.parts.attached_project_at(&binding, &root).await?;
+            intent.project_root = Some(root.clone());
             let answer = self
                 .parts
                 .commit_provider_project_switch(&intent, &binding, wanted, &root, &*project_servers)

@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use sidekicks_contracts::canonical_json::{CanonicalizationRefusal, canonicalize_json};
 use sidekicks_contracts::mcp::governance::McpServerEnabledUpdate;
 use sidekicks_contracts::method::Method as _;
+use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_store::database::connection::read_pool::{
@@ -21,7 +22,9 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, WriteStatement, database_time_sql, text_binding,
 };
-use sidekicks_store::database::stored_column::{StoredJsonFault, closed_word, text_column};
+use sidekicks_store::database::stored_column::{
+    StoredJsonFault, closed_word, optional_text_column, text_column,
+};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
 use crate::binding::store::{McpBindingKey, read_key};
@@ -33,7 +36,7 @@ pub(crate) const MCP_MUTATION_RECEIPTS_STATEMENT_CAPACITY: usize = 2;
 // The columns `read_intent` reads, the binding's key first as `read_key` reads it.
 const INTENT_COLUMNS: &str = "scope, scope_ref, scope_place, server_name, provider, \
                               client_idempotency_key, operation, request_digest, before_digest, \
-                              after_digest, wanted_enabled";
+                              after_digest, wanted_enabled, project_root";
 
 static SAVED_CHECK_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -67,9 +70,10 @@ static BEGIN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO mcp_mutation_receipts (client_idempotency_key, operation, provider, scope,
     scope_ref, scope_place, server_name, request_digest, before_digest, after_digest,
-    wanted_enabled, status, created_at)
+    wanted_enabled, project_root, status, created_at)
   VALUES (@key, @operation, @provider, @scope, @scope_ref, @scope_place, @server_name,
-    @request_digest, @before_digest, @after_digest, @wanted_enabled, '{}', {DATABASE_NOW_SQL})",
+    @request_digest, @before_digest, @after_digest, @wanted_enabled, @project_root, '{}',
+    {DATABASE_NOW_SQL})",
         <&'static str>::from(McpMutationReceiptStatus::Pending)
     )
 });
@@ -129,6 +133,9 @@ pub(crate) struct McpIntentReceipt {
     /// A switch's wanted state, or the daemon's switch an upsert of an emulated `local` server
     /// sets; `None` for every other mutation.
     pub(crate) wanted_enabled: Option<bool>,
+    /// The project root a switch the provider takes for a project is for; `None` for every other
+    /// mutation.
+    pub(crate) project_root: Option<PlacedPath>,
 }
 
 /// What an idempotency key's receipt says about a request made under it.
@@ -265,7 +272,7 @@ impl McpMutationReceipts {
                 let Some(row) = rows.next()? else {
                     return Ok(McpSavedCheck::Fresh);
                 };
-                let status: McpMutationReceiptStatus = text_column(row, 11, |text| text.parse())?;
+                let status: McpMutationReceiptStatus = text_column(row, 12, |text| text.parse())?;
                 match status {
                     McpMutationReceiptStatus::Committed => {
                         let stored_digest: Option<[u8; 32]> = row.get(7)?;
@@ -275,7 +282,7 @@ impl McpMutationReceipts {
                         if !matches {
                             return Ok(McpSavedCheck::Conflict);
                         }
-                        let response = text_column(row, 12, |text| {
+                        let response = text_column(row, 13, |text| {
                             serde_json::from_str(&text).map_err(StoredJsonFault::from)
                         })?;
                         Ok(McpSavedCheck::Saved(response))
@@ -322,6 +329,17 @@ impl McpMutationReceipts {
                 (
                     Cow::Borrowed("@wanted_enabled"),
                     SqliteValue::from(intent.wanted_enabled),
+                ),
+                (
+                    Cow::Borrowed("@project_root"),
+                    intent
+                        .project_root
+                        .as_ref()
+                        .map_or(SqliteValue::Null, |root| {
+                            SqliteValue::Text(
+                                serde_json::to_string(root).expect("a placed path is JSON"),
+                            )
+                        }),
                 ),
             ]),
             expected_row_count: Some(1),
@@ -439,6 +457,9 @@ fn read_intent(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpIntentReceipt> {
         before_digest: digest(8)?,
         after_digest: digest(9)?,
         wanted_enabled: row.get(10)?,
+        project_root: optional_text_column(row, 11, |text| {
+            serde_json::from_str::<PlacedPath>(&text).map_err(StoredJsonFault::from)
+        })?,
     })
 }
 
@@ -505,6 +526,7 @@ pub(crate) mod tests {
             before_digest: Some(digest_of(2)),
             after_digest: Some(digest_of(3)),
             wanted_enabled: Some(false),
+            project_root: None,
         }
     }
 

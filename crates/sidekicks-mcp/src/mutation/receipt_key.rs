@@ -361,6 +361,7 @@ mod tests {
                     before_digest: Some(request_digest),
                     after_digest: Some(request_digest),
                     wanted_enabled: None,
+                    project_root: None,
                 })
                 .await
                 .expect("the intent begins");

@@ -234,6 +234,10 @@ pub struct SessionMcpServerList {
     pub servers: Vec<SessionMcpServer>,
     /// Whom a switch of one of them reaches.
     pub switch_scope: McpServerSwitchScope,
+    /// Whether the provider has reported the session's servers yet: `false` while a session whose
+    /// list is the provider's own report has neither a live report nor a kept one, so an empty
+    /// list means not yet read rather than none.
+    pub has_provider_reported: bool,
 }
 
 /// Turns one server on or off: for the session alone, or for its project where the list's

@@ -581,6 +581,8 @@ async fn compose_session_servers(
         session_id,
         servers,
         switch_scope: McpServerSwitchScope::Session,
+        // The stored set is the answer.
+        has_provider_reported: true,
     })
 }
 
@@ -599,10 +601,10 @@ async fn compose_project_servers(
         .await
         .map_err(|error| HandlerError::Internal(Box::new(error)))?;
     let off_for_runs = read_off_for_runs(methods, project_servers, provider).await;
-    // No report yet reads as none; the list moves once the process reports.
-    let servers: Vec<SessionMcpServer> = project_servers
-        .read(session_id, folder, kept)
-        .await?
+    let listed = project_servers.read(session_id, folder, kept).await?;
+    let has_provider_reported = listed.is_some();
+    // No report yet reads as none, and says so; the list moves once the process reports.
+    let servers: Vec<SessionMcpServer> = listed
         .unwrap_or_default()
         .into_iter()
         .filter(|server| {
@@ -622,6 +624,7 @@ async fn compose_project_servers(
         session_id,
         servers,
         switch_scope: McpServerSwitchScope::Project,
+        has_provider_reported,
     })
 }
 

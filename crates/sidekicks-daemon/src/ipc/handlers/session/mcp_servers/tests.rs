@@ -168,6 +168,7 @@ async fn a_switch_is_kept_with_the_session_and_sent_to_its_feed() {
             pending_until_next_turn,
         }],
         switch_scope: McpServerSwitchScope::Session,
+        has_provider_reported: true,
     };
     let first = feed.next(&gate).await.expect("the feed reads");
     assert_eq!(first, Some(row(true, false)));

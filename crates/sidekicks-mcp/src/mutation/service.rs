@@ -340,6 +340,7 @@ impl McpMutationService {
             request_digest,
             after_digest: Some(after_digest),
             wanted_enabled: emulated_local_switch(&binding, descriptor, config, &before),
+            project_root: None,
         };
         let write = McpServerWrite::Upsert {
             binding: writable,
@@ -412,6 +413,7 @@ impl McpMutationService {
             request_digest,
             after_digest: None,
             wanted_enabled: None,
+            project_root: None,
         };
         let write = McpServerWrite::Remove { binding: writable };
         let answer = self
@@ -612,7 +614,8 @@ impl McpMutationParts {
 
     // How `intent`, a `pending` receipt of `operation` whose idempotency key's lock the caller
     // holds, settles against what its provider's config holds; a switch the daemon keeps never
-    // reached the provider, so its receipt is unlanded.
+    // reached the provider, so its receipt is unlanded; a switch for a project root that its
+    // provider takes itself ran before its receipt began, so it landed, with the row as read now.
     async fn settlement(
         &self,
         operation: McpOperation,
@@ -621,6 +624,13 @@ impl McpMutationParts {
     ) -> McpIntentSettlement {
         match self.driver_of_intent(intent) {
             None => McpIntentSettlement::NoDriver,
+            Some(driver)
+                if operation == McpOperation::SetEnabled
+                    && intent.project_root.is_some()
+                    && driver.project_mcp_servers().is_some() =>
+            {
+                McpIntentSettlement::Landed
+            }
             Some(driver) if operation == McpOperation::SetEnabled => {
                 match self.is_switch_kept_by_daemon(intent).await {
                     Some(true) => McpIntentSettlement::Unlanded,
@@ -684,6 +694,17 @@ impl McpMutationParts {
         let reload_failure = reload_failure.and_then(|text| failure_reason_text(&text));
         let key = &intent.binding;
         let commit = match operation {
+            // A project switch the provider took commits as its live answer does: no row, the
+            // server as read now, applied at the next run.
+            McpOperation::SetEnabled if intent.project_root.is_some() => McpLandedCommit {
+                response: response_value(&McpServerMutationResponse {
+                    server: self.read_row(binding, None, ROW_UNREAD_WORDS).await?,
+                    applied: McpApplicationGrade::NextRun,
+                    live_results: None,
+                    reload_failure,
+                }),
+                rows: Vec::new(),
+            },
             McpOperation::Upsert | McpOperation::SetEnabled => {
                 // A switch the provider keeps leaves the daemon's as it stands.
                 let landing = McpBindingLanding {

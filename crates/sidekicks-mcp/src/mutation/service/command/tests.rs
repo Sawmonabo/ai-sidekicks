@@ -155,6 +155,7 @@ async fn begin_pending(fixture: &Fixture, key: &ClientUuid, request: &Value) {
         before_digest: None,
         after_digest: None,
         wanted_enabled: None,
+        project_root: None,
     };
     service
         .parts

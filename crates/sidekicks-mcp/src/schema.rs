@@ -206,6 +206,9 @@ CREATE TABLE mcp_mutation_receipts (
   after_digest            BLOB CHECK(after_digest IS NULL OR length(after_digest) = 32),
   -- A switch's wanted state; NULL for every other mutation.
   wanted_enabled          INTEGER CHECK(wanted_enabled IS NULL OR wanted_enabled IN (0, 1)),
+  -- JSON: the project root a switch the provider takes for a project is for, its path and place;
+  -- NULL for every other mutation.
+  project_root            TEXT,
   status                  TEXT NOT NULL CHECK(status IN ({receipt_statuses})),
   -- The response a retry with the same key gets back; NULL while pending. A sign-in's is saved
   -- without its sign-in address.
