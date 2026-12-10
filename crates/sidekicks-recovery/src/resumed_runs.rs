@@ -104,9 +104,8 @@ impl ResumedRunsFinalize {
     /// running has its pending interrupts, a person's or a limit's, handed again on a task of their
     /// own; a named run that has ended is skipped, and so is one a start in this daemon is opening
     /// with no binding yet, read after the runs' states, since the provider holds nothing of it and
-    /// its own start follows. Writes take the session's append hold
-    /// themselves, since the caller holds only its transition lock. Fails at the first read, record
-    /// or finalize that fails.
+    /// its own start follows. Writes take the session's append hold themselves, since the caller
+    /// holds only its transition lock. Fails at the first read, record or finalize that fails.
     pub async fn finalize(
         &self,
         driver: &dyn ProviderDriver,
