@@ -6,12 +6,15 @@ use std::sync::Arc;
 
 use sidekicks_contracts::event::usage::UsageContextWindowUpdatedPayload;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemNotDeliveredReason};
+use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::{ProviderTurnId, TurnUsageUpdate};
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReading;
@@ -20,7 +23,7 @@ use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, LateAp
 use sidekicks_provider::run::turn_end::ProviderTurnEnd;
 use sidekicks_provider::usage_delta_accountant::{MeteredUsageDelta, WindowTelemetry};
 
-use crate::app_server_protocol::THREAD_TOKEN_USAGE_UPDATED_METHOD;
+use crate::app_server_protocol::{HOOK_COMPLETED_METHOD, THREAD_TOKEN_USAGE_UPDATED_METHOD};
 use crate::delivery::frames::{CodexFrameDelivery, find_turn_run_id};
 use crate::notification_routing::{CodexContextWindowReading, CodexRoutedFrames};
 use crate::run::control::CodexRunControl;
@@ -56,13 +59,13 @@ pub(crate) struct CodexRoutedFramesIntake<'parts> {
 /// reading filed on its run and each metered delta attributed to its binding before any turn's end
 /// retires the route, each live turn's tokens received published, the queue told of each steer
 /// Codex echoed, which its frame already landed, each prompt's hook runs remembered, each turn's
-/// task list published, and for each ended turn its blocked steers refused and those a pause or a
-/// retry dropped given back, its end recorded where no run moved, its route retired, its pause or
-/// continue acted on and its owed fork let go. A message of the daemon's own, echoed as a steer or
-/// as its turn's opening, refused or given back, reads so on the session message readings and
-/// never reaches the queue. Answers the spend it metered, for the session's task to record, and
-/// each reading with no binding to file on, with its stream sighting, for the task to charge as
-/// its account's spend outside any session.
+/// task list published, and for each ended turn its blocked steers refused, those a pause or a
+/// retry dropped given back, its end recorded where no run moved, a notice posted for each helper
+/// move note its hook blocked, its route retired, its pause or continue acted on and its owed fork
+/// let go. A message of the daemon's own, echoed as a steer or as its turn's opening, refused or
+/// given back, reads so on the session message readings and never reaches the queue. Answers the
+/// spend it metered, for the session's task to record, and each reading with no binding to file on,
+/// with its stream sighting, for the task to charge as its account's spend outside any session.
 pub(crate) async fn apply_codex_routed_frames(
     intake: &CodexRoutedFramesIntake<'_>,
     record: &mut CodexSessionRecord,
@@ -154,6 +157,10 @@ pub(crate) async fn apply_codex_routed_frames(
             }
             if let Some(turn_end) = ended.turn_end {
                 record_turn_end(intake.engine.as_ref(), ended.run_id, turn_end).await;
+            }
+            // After the turn's end, whoever wrote it, so each notice always follows that end.
+            for words in steers.blocked_note_words {
+                post_blocked_note(intake, record, ended.run_id, words).await;
             }
             // By turn id, never run id, so a stale end cannot retire a newer turn.
             intake.run_routes.retire_turn_route(record, &ended.turn_id);
@@ -343,6 +350,28 @@ fn find_run_binding(
         .binding_for(run_id)
         .map(|binding| binding.binding_id)
         .or_else(|| record.binding_id.clone())
+}
+
+// Posts the stored notice that the person's own prompt hook blocked a helper move's note in a turn
+// of `run_id`, with the hook's `words` where it gave any; a refused notice is reported by the send.
+async fn post_blocked_note(
+    intake: &CodexRoutedFramesIntake<'_>,
+    record: &CodexSessionRecord,
+    run_id: RunId,
+    words: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+) {
+    let notice = InboundDelivery::SessionNotice {
+        session_id: record.session_id,
+        notice: SessionNoticePostedPayload::Notice(SessionNotice::HelperMoveNoteBlocked {
+            session_id: record.session_id,
+            run_id,
+            words,
+        }),
+    };
+    intake
+        .delivery
+        .send(record, notice, HOOK_COMPLETED_METHOD)
+        .await;
 }
 
 // Writes the end of a turn that moved no run; a failed write is logged, the turn already gone.

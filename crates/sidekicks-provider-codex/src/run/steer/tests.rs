@@ -13,8 +13,11 @@ use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
 // Paused time, so the first steer's request runs out its deadline at once. A steer whose answer
 // never came may have been taken and its prompt hook run, so it keeps its place, and the next
-// steer's refusal pairs with its own prompt. Killed by taking a steer back on every failure (the
-// second steer would pair with the first's prompt, which passed).
+// steer's refusal pairs with its own prompt. Two helper move notes the hook then blocks come back
+// with their hook's words, or none where it gave none, and never as a queue refusal. Killed by
+// taking a steer back on every failure (the second steer would pair with the first's prompt,
+// which passed), by a note's refusal dropped or listed as a message's, and by words of ours given
+// to a note whose hook gave none.
 #[tokio::test(start_paused = true)]
 async fn a_steer_whose_answer_never_came_keeps_its_place_among_the_turns_steers() {
     let mut session = TestCodexSession::start().await;
@@ -62,11 +65,34 @@ async fn a_steer_whose_answer_never_came_keeps_its_place_among_the_turns_steers(
             })
         })
         .await;
-    // The opening prompt and the unanswered steer pass the hook; the second steer is blocked.
+    for _note in 0..2 {
+        let note = steer_codex_run(
+            &inbound,
+            run_id,
+            None,
+            new_message_id(),
+            CodexSteerContent::HelperMoveNote,
+            async { Ok(Vec::new()) },
+        );
+        let (note, ()) = session
+            .task
+            .drive(async {
+                tokio::join!(note, async {
+                    let sent = script.next_sent().await;
+                    script.answer(&sent, &json!({"turnId": "turn-1"}));
+                })
+            })
+            .await;
+        assert!(note.is_ok(), "Codex took the note");
+    }
+    // The opening prompt and the unanswered steer pass the hook; the second steer and both notes
+    // are blocked, the last with no words.
     for (status, words) in [
         ("completed", ""),
         ("completed", ""),
         ("blocked", "keys stay home"),
+        ("blocked", "notes stay out"),
+        ("blocked", ""),
     ] {
         script.send(&prompt_hook_completed(status, words));
         session.task.handle_next().await;
@@ -85,6 +111,15 @@ async fn a_steer_whose_answer_never_came_keeps_its_place_among_the_turns_steers(
         .map(|(message_id, words)| (message_id, words.as_str().to_owned()))
         .collect();
     assert_eq!(refused, [(blocked, "keys stay home".to_owned())]);
+    let blocked_note_words: Vec<Option<String>> = steers
+        .blocked_note_words
+        .into_iter()
+        .map(|words| words.map(|words| words.as_str().to_owned()))
+        .collect();
+    assert_eq!(
+        blocked_note_words,
+        [Some("notes stay out".to_owned()), None]
+    );
 }
 
 // One run of the person's one `userPromptSubmit` hook handler on a prompt of `turn-1`, ending

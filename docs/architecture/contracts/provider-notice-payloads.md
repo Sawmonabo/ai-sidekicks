@@ -182,6 +182,18 @@ interface SessionNoticeFastOutputUnavailable {
   reason?: string; // the provider's own words, absent when it sent none
 }
 
+// session.notice.posted of kind `helperMoveNoteBlocked`: the person's own prompt hook blocked the
+// note the app steered into a waiting turn when the person moved its helpers to the background,
+// with the hook's own answer. One line at the end of the turn that took the note,
+// `Blocked by hook · <words>`, or `Blocked by hook` alone (Spec-011 §Required Behavior); the
+// provider keeps no record of the block itself.
+interface SessionNoticeHelperMoveNoteBlocked {
+  sessionId: SessionId;
+  kind: "helperMoveNoteBlocked";
+  runId: RunId; // the run whose waiting turn took the note
+  words?: string; // the hook's own answer as the provider reports it, absent when it gave none
+}
+
 // session.notice.posted of kind `worktreeRebuilt`: a run's setup rebuilt the session's own worktree
 // folder, deleted outside the app, from its branch at the same place before the run started
 // (Spec-008 §Fallback Behavior). One quiet row at the message that started the run,

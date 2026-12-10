@@ -284,6 +284,21 @@ export type SessionNoticePostedPayload =
           reason?: string;
         }
       | {
+          kind: "helperMoveNoteBlocked";
+          /**
+           * The session.
+           */
+          sessionId: SessionId;
+          /**
+           * The run whose waiting turn took the note.
+           */
+          runId: RunId;
+          /**
+           * The hook's own answer, as the provider reports it, where it gave one.
+           */
+          words?: string;
+        }
+      | {
           kind: "providerMissing";
           /**
            * The session.

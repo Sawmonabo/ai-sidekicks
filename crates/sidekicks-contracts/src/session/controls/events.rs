@@ -391,6 +391,23 @@ pub enum SessionNotice {
         #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
         reason: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     },
+    /// The person's own prompt hook blocked the note the app steered into the run's waiting turn
+    /// when the person moved its helpers to the background, with the hook's own answer; drawn as
+    /// one line at the end of the turn that took the note.
+    HelperMoveNoteBlocked {
+        /// The session.
+        session_id: SessionId,
+        /// The run whose waiting turn took the note.
+        run_id: RunId,
+        /// The hook's own answer, as the provider reports it, where it gave one.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
+        words: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+    },
     /// The session's provider is not installed where the session runs, so no provider process
     /// started; `place` names where, present on a Windows computer with a WSL 2 distribution.
     ProviderMissing {
@@ -488,6 +505,7 @@ impl SessionNotice {
             | Self::ProviderRestarted { .. }
             | Self::SettingsLoaded { .. }
             | Self::FastOutputUnavailable { .. }
+            | Self::HelperMoveNoteBlocked { .. }
             | Self::ProviderMissing { .. }
             | Self::DistributionRemoved { .. }
             | Self::WslNotAnswering { .. }

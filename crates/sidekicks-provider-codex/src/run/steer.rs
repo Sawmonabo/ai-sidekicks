@@ -8,7 +8,8 @@
 //! the turn under go back to the queue. The words a declined approval is followed by, and the note
 //! the app steers into a waiting turn when the person moves its helpers to the background, go the
 //! same way and keep their places among the turn's prompts, but are no messages: their echoes,
-//! refusals and drops reach no queue.
+//! refusals and drops reach no queue. A hook's refusal of the note is kept with the hook's own
+//! words, since nothing else records it.
 
 use std::sync::{Arc, LazyLock};
 
@@ -18,7 +19,7 @@ use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAI
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
+use sidekicks_provider::driver::contract::error::{DriverError, read_provider_words};
 use sidekicks_provider::driver::run_control::SteerTurnEndedError;
 use tokio::sync::oneshot;
 
@@ -64,11 +65,15 @@ pub(crate) struct CodexSteerSend {
 }
 
 /// What an ended turn's unechoed steers come to: those the person's own hook refused, each with its
-/// words, and those a pause or a retry stopped the turn under, which the queue gives back.
+/// words, the app's helper move notes it refused, each with its words where it gave any, and those
+/// a pause or a retry stopped the turn under, which the queue gives back.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct CodexEndedTurnSteers {
     /// The refused steers' messages and their hooks' words, in send order.
     pub(crate) refused: Vec<(QueueItemId, FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>)>,
+    /// The hooks' words for each refused helper move note, in send order; `None` where the hooks
+    /// gave none.
+    pub(crate) blocked_note_words: Vec<Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>>,
     /// The messages of the steers Codex dropped unsent, in send order.
     pub(crate) dropped: Vec<QueueItemId>,
 }
@@ -165,12 +170,13 @@ pub(crate) fn register_codex_steer_on_turn(
 
 /// Steers one message, or what else `content` names, into `run_id`'s live turn, off the session's
 /// task: registers it on the session's task before anything is written, waits for its `input`,
-/// writes it once the steer before it was answered, and takes it back when Codex surely did not take it: refused, or never
-/// sent; one whose answer never came keeps its place. `expected_turn_id`, where the caller pins
-/// one, is the turn the steer names. Answers the turn it targeted and the turn Codex acknowledged.
-/// Fails with `SteerTurnEnded` when the run has no live turn, an interrupt is stopping it, its
-/// session's task ended or Codex refused it for its turn, with `session.message.tooLarge` when its
-/// text passes Codex's input limit, and as `input` and the request fail.
+/// writes it once the steer before it was answered, and takes it back when Codex surely did not
+/// take it: refused, or never sent; one whose answer never came keeps its place.
+/// `expected_turn_id`, where the caller pins one, is the turn the steer names. Answers the turn it
+/// targeted and the turn Codex acknowledged. Fails with `SteerTurnEnded` when the run has no live
+/// turn, an interrupt is stopping it, its session's task ended or Codex refused it for its turn,
+/// with `session.message.tooLarge` when its text passes Codex's input limit, and as `input` and the
+/// request fail.
 pub(crate) async fn steer_codex_run(
     inbound: &CodexSessionInboundSender,
     run_id: RunId,
@@ -305,7 +311,8 @@ pub(crate) fn remember_codex_prompt_hook_run(
 /// the rest for the interrupt to take, and a turn that ended by itself lets them go. Codex runs
 /// the hook on the turn's opening prompt and then on each steer it took, in order, so the steer at
 /// place `p` is refused when the prompt after the opening's `p`th one was. A decline's words and
-/// the app's note hold their places but are answered in neither list.
+/// the app's note hold their places; a refused note is answered with its hooks' words alone, and a
+/// decline's words in no list.
 pub(crate) fn take_blocked_codex_steers(
     record: &mut CodexSessionRecord,
     turn_id: &str,
@@ -321,15 +328,20 @@ pub(crate) fn take_blocked_codex_steers(
         return CodexEndedTurnSteers::default();
     };
     let mut refused = Vec::new();
+    let mut blocked_note_words = Vec::new();
     unechoed.steers.retain(|steer| {
         let Some(Some(words)) = prompts.get(steer.place + 1) else {
             return true;
         };
-        if steer.content == CodexSteerContent::Message {
-            refused.push((
+        match steer.content {
+            CodexSteerContent::Message => refused.push((
                 steer.message_id,
-                bound_failure_detail(words, BLOCKED_STEER_FALLBACK.clone()),
-            ));
+                read_provider_words(words).unwrap_or_else(|| BLOCKED_STEER_FALLBACK.clone()),
+            )),
+            CodexSteerContent::HelperMoveNote => {
+                blocked_note_words.push(read_provider_words(words));
+            }
+            CodexSteerContent::DeclineFollowUp => {}
         }
         false
     });
@@ -337,6 +349,7 @@ pub(crate) fn take_blocked_codex_steers(
         CodexTurnEnding::Interrupted if !unechoed.steers.is_empty() => {
             return CodexEndedTurnSteers {
                 refused,
+                blocked_note_words,
                 dropped: Vec::new(),
             };
         }
@@ -344,7 +357,11 @@ pub(crate) fn take_blocked_codex_steers(
         CodexTurnEnding::Live | CodexTurnEnding::Interrupted => Vec::new(),
     };
     record.unechoed_steers_by_turn_id.remove(turn_id);
-    CodexEndedTurnSteers { refused, dropped }
+    CodexEndedTurnSteers {
+        refused,
+        blocked_note_words,
+        dropped,
+    }
 }
 
 // Writes a registered steer with `input` once the steer before it was answered.
