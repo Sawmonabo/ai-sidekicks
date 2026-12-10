@@ -14,7 +14,8 @@ use sidekicks_store::database::sql_list::sql_list_of_every;
 use crate::driver::capabilities::DriverCapabilityFlag;
 use crate::output_validation::{CLI_VERSION_SEMVER_MAX_LEN, RESUME_HANDLE_MAX_LEN};
 
-/// The worktrees' list, the provider drivers' own part and each provider's readings in each place.
+/// The worktrees' list, the provider drivers' own part, each provider's readings in each place and
+/// the git folders' start records.
 pub fn schema_parts() -> SchemaParts {
     sidekicks_workspace::git::worktree::schema::schema_parts()
         .with_part(SchemaPart::new(
@@ -22,6 +23,7 @@ pub fn schema_parts() -> SchemaParts {
             provider_drivers_schema_sql(),
         ))
         .with_part(crate::installation::schema_part())
+        .with_part(crate::git_folder::start_record::schema_part())
 }
 
 // The provider drivers' tables and indexes.

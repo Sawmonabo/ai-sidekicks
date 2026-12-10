@@ -702,7 +702,7 @@ pub(crate) async fn read_linked_tree_record(
 /// comparing it. `None` for a missing `.git`, a checkout's own `.git` folder, or a file that names
 /// none. Fails with the read's error, or on Windows with `InvalidData` for a record that is not
 /// UTF-8.
-pub(crate) async fn read_record_named_by(git_file: &Path) -> io::Result<Option<PathBuf>> {
+pub async fn read_record_named_by(git_file: &Path) -> io::Result<Option<PathBuf>> {
     // A folder is checked first, since reading one fails differently from system to system.
     let contents = match tokio::fs::metadata(git_file).await {
         Ok(metadata) if metadata.is_dir() => return Ok(None),

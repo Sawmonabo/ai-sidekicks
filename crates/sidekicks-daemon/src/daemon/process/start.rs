@@ -427,6 +427,9 @@ impl DaemonProcess {
         sweep_left_staged_worktrees(&providers).await;
         sweep_left_sign_in_folders(&providers).await;
         sweep_left_settings_files(&providers).await;
+        // The former run's children are ended by now and no session has started, so no command
+        // runs in a git folder a record is kept for.
+        providers.git_folder_sweep.sweep_unseen_ends().await;
         // A channel a previous run left served processes that ended with it; a new one takes new
         // keys, so a folder left behind is only logged.
         if let Err(error) = remove_channel_folders(&data_folder).await {

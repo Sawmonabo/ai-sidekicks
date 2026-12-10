@@ -255,8 +255,21 @@ CREATE TABLE run_execution_contexts (
 ) STRICT;
 
 CREATE INDEX idx_run_execution_contexts_workspace ON run_execution_contexts(workspace_id);
+
+-- The git folder start record (**Git folder start record** below), in the provider drivers' part.
+CREATE TABLE git_folder_start_records (
+  git_common_folder  TEXT NOT NULL,
+  path               TEXT NOT NULL,                  -- one leftover name, absolute
+  kind               TEXT CHECK(kind IS NULL OR kind IN ('file', 'folder', 'link', 'other')),
+  size               INTEGER CHECK(size IS NULL OR size >= 0),
+  identity           TEXT,                           -- the entry as `<volume>:<file>` text
+  CHECK((kind IS NULL) = (size IS NULL) AND (kind IS NULL) = (identity IS NULL)),
+  PRIMARY KEY (git_common_folder, path)
+) STRICT, WITHOUT ROWID;
 ```
 
 **Project record.** An attached repository is a project, and each project keeps a durable record beside its mount, the `projects` row: its display name, the folder slug fixed at attach, the setup steps its worktrees run after preparation, its own environment rows, its own branch-name pattern when one is set, its place on a Windows computer (Windows or a WSL 2 distribution, fixed at attach, with the folder's path in that place's form), whether it is archived, and a cloning mark (`state = 'cloning'`, with the address and the failure line) while `project.clone.start` fetches it. The repository's identity is its mount's anchor, `repo_mounts.metadata.commonDir`, and attach keeps one project record per repository, so attaching a folder that is already a project finds that project. A project's attached mount names it in `repo_mounts.project_id`, and a re-attach writes its new mount row under the same record. Renaming a project edits the display name alone. Deleting a project forgets the record and detaches its mount; its sessions and the folder on disk stay ([Spec-007 §Required Behavior](../../specs/007-repo-attachment-and-workspace-binding.md#required-behavior)). The removed-worktree records, the agent definitions and the workflow secrets key a project by this record's id.
 
 **Clone start key.** `project.clone.start` carries a `clientIdempotencyKey`, and its record is a `project_clone_requests` row, written in the same write as the project row the start inserts or retargets, or alone for a start answered with no project written: an address whose repository an attached project holds, or a rerun of a clone still running. Under the start's lock the key is looked up first: a key on record answers its `project_id` when the request's own fields (the address with its credentials taken out, `parentFolder`, `place` and `projectId`, as sent) equal the row's, and is refused `project.clone.idempotencyConflict` when any differs; a request refused before anything is written records nothing, so its resend is checked again. No credential is stored, so two requests that differ only in their credentials answer the first project, which clones the same repository. Forgetting the project deletes its key rows, after which a resend is a new start.
+
+**Git folder start record.** Before a session's provider process starts, the daemon records, for every name a provider's sandbox is known to leave in the repository's common git folder, in a linked worktree's own folder under it and in the session's working folder, whether anything was there and its kind, size and identity (`crates/sidekicks-provider/src/git_folder/start_record.rs`), then makes an empty `modules` folder where there is none; it records a folder once until its next sweep. A record's first write for a common folder wins, so a later session never records an earlier one's leftovers as the person's. Each provider process holds its folder from its start to its exit. When the last one holding the folder exits, and at the daemon's next start for a folder whose end it did not see, the sweep removes each recorded name that was absent at the start and still holds a leftover's form (an empty file no one may write, an empty folder, or a folder holding only the sandbox's own empty marker folder), and a top-level `commondir` that is not a folder and was absent at the start, whatever it holds, then deletes the record; a name with content is kept, a failed removal keeps the record for the next start, and a folder with no record has nothing removed and is logged.

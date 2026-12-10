@@ -2,7 +2,8 @@
 //! reports and requests to the run engine and the ports it reaches the daemon through, a run's
 //! execution posture, background work, the record of each provider's builds, what the daemon keeps
 //! per provider account, each provider's command in each place it runs, and the code every
-//! provider's driver shares (a bounded run of a helper program to its end among it). It sits over
+//! provider's driver shares (a bounded run of a helper program to its end among it, and the names
+//! of a repository's git folder each sandbox fences and the sweep of what it leaves). It sits over
 //! std, store, ipc, workspace and policy and is taken by each provider's own driver crate, by mcp,
 //! shell, session, approval, queue, artifact, recovery and the program, whose table of providers
 //! joins the drivers.
@@ -26,6 +27,7 @@ pub mod crash_window;
 pub mod declared_output_speed;
 pub mod driver;
 pub mod event_disposition;
+pub mod git_folder;
 pub mod hand_over;
 pub mod inbound_json;
 pub mod installation;

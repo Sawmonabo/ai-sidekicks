@@ -51,11 +51,12 @@ use sidekicks_provider::driver::{
     DriverServices, ProviderAccountReader, ProviderDescriptor, ProviderDescriptorLookup,
     ProviderRegistration, descriptor_in,
 };
+use sidekicks_provider::git_folder::sweep::GitFolderSweep;
 use sidekicks_provider::port::repository_reader::{RepositoryReader, RepositoryReading};
 use sidekicks_provider::port::server_prompts::ServerPromptPort;
 use sidekicks_provider::port::session_account_move::SessionAccountMoveRecorder;
 use sidekicks_provider::port::session_level_follower::SessionLevelFollower;
-use sidekicks_provider::process_registry::ProviderProcessRegistry;
+use sidekicks_provider::process_registry::{ProviderProcessListener, ProviderProcessRegistry};
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStore;
 use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
@@ -170,6 +171,9 @@ pub(crate) struct Providers {
     /// Which provider process runs each session, which every driver records at spawn and exit
     /// and the run queue reads.
     pub(crate) processes: Arc<ProviderProcessRegistry>,
+    /// The sweep of what sandboxed commands leave in each repository's git folder, which each
+    /// spawn's context records and each process `processes` records holds until it exits.
+    pub(crate) git_folder_sweep: Arc<GitFolderSweep>,
     /// The names every provider sets on its processes, which no environment row may set, for the
     /// terminals' shells too.
     pub(crate) reserved_names: Arc<ReservedEnvironmentNames>,
@@ -314,7 +318,12 @@ pub(crate) fn build_providers(
     let background_work = Arc::new(BackgroundWorkForms::of_providers(&descriptors));
     let find_descriptor: ProviderDescriptorLookup =
         Arc::new(move |provider_id: &str| descriptor_in(&descriptors, provider_id));
-    let processes = Arc::new(ProviderProcessRegistry::default());
+    let git_folder_sweep = Arc::new(GitFolderSweep::new(
+        Arc::clone(&start.reads),
+        Arc::clone(&start.writer),
+    ));
+    let listener: Arc<dyn ProviderProcessListener> = Arc::clone(&git_folder_sweep) as _;
+    let processes = Arc::new(ProviderProcessRegistry::with_listener(listener));
     let provider_services = Arc::new(ProviderServiceProcesses::default());
     let staged_changes = StagedChangesWorktrees::new(&start.worktrees_folder, start.git);
     let execution_postures = Arc::new(ExecutionPostureService::new(
@@ -387,6 +396,7 @@ pub(crate) fn build_providers(
         epochs,
         binding_cursors,
         processes,
+        git_folder_sweep,
         reserved_names,
         background_work,
         find_descriptor,

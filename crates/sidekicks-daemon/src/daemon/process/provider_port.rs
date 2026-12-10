@@ -5,15 +5,22 @@
 //! legs.
 
 use std::error::Error;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use sidekicks_agent::tools::group::{AgentTool, AgentToolGroup};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_mcp::binding::resolver::McpAttributionTable;
 use sidekicks_mcp::binding::session_tool_servers::McpSessionToolServers;
 use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_provider::driver::ports::{DriverPorts, SessionRelaunchListener};
-use sidekicks_provider::driver::{ProviderDescriptorLookup, SessionSpawnContextResolver};
+use sidekicks_provider::driver::{
+    ProviderDescriptorLookup, SessionSpawnContext, SessionSpawnContextResolver,
+};
+use sidekicks_provider::git_folder::sweep::GitFolderSweep;
 use sidekicks_queue::provider_session::{
     GitFolderReadError, ProviderSessionGitFolderReader, ProviderSessionOpening,
     ProviderSessionOpeningComposer,
@@ -61,6 +68,15 @@ pub(crate) struct ProviderPortStart<'start> {
     pub(crate) find_descriptor: ProviderDescriptorLookup,
     /// The mounts' health re-probe, which the project records read each project's folder from.
     pub(crate) folder_health: Arc<dyn ProjectFolderHealth>,
+    /// The sweep of the git folders, which each resolved spawn context records its session in.
+    pub(crate) git_folder_sweep: Arc<GitFolderSweep>,
+}
+
+// The session directory's spawn-context resolver, recording each session's git folder in the
+// sweep before its process starts.
+struct SweptSpawnContexts {
+    port: Arc<SessionDirectoryProviderPort>,
+    git_folder_sweep: Arc<GitFolderSweep>,
 }
 
 /// The session directory's answers to the providers, and the project records they read.
@@ -95,6 +111,7 @@ pub(crate) fn build_provider_port(
         mcp_tool_servers,
         find_descriptor,
         folder_health,
+        git_folder_sweep,
     } = start;
     let offered_session_tools = OfferedSessionTools::default();
     let project_records = Arc::new(ProjectRecords::new(
@@ -131,9 +148,10 @@ pub(crate) fn build_provider_port(
             },
         },
     ));
-    ports
-        .spawn_contexts
-        .register(Arc::clone(&port) as Arc<dyn SessionSpawnContextResolver>)?;
+    ports.spawn_contexts.register(Arc::new(SweptSpawnContexts {
+        port: Arc::clone(&port),
+        git_folder_sweep,
+    }) as Arc<dyn SessionSpawnContextResolver>)?;
     ports
         .session_relaunched
         .register(Arc::clone(&port) as Arc<dyn SessionRelaunchListener>)?;
@@ -143,6 +161,47 @@ pub(crate) fn build_provider_port(
         read_git_folder: read_git_folder(port),
         offered_session_tools,
     })
+}
+
+impl SessionSpawnContextResolver for SweptSpawnContexts {
+    /// The session directory's context, its session recorded in the sweep of its repository's git
+    /// folder first. A record that could not be taken is logged and the spawn goes on, since that
+    /// folder's sweep then removes nothing. Fails as the directory's resolve fails.
+    fn resolve_spawn_context(
+        &self,
+        session_id: SessionId,
+        provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn Error + Send + Sync>>> {
+        async move {
+            let context = self
+                .port
+                .resolve_spawn_context(session_id, provider_account_id)
+                .await?;
+            if let Some(git_common_folder) = &context.git_common_folder
+                && let Err(error) = self
+                    .git_folder_sweep
+                    .record_session_start(session_id, &context.working_directory, git_common_folder)
+                    .await
+            {
+                tracing::warn!(
+                    %session_id,
+                    error = &error as &(dyn Error + 'static),
+                    "a git folder's start record was not taken, so nothing a sandbox leaves in it \
+                     is removed"
+                );
+            }
+            Ok(context)
+        }
+        .boxed()
+    }
+
+    /// The session directory's run folder.
+    fn resolve_run_folder(
+        &self,
+        session_id: SessionId,
+    ) -> BoxFuture<'_, Result<PathBuf, Box<dyn Error + Send + Sync>>> {
+        self.port.resolve_run_folder(session_id)
+    }
 }
 
 // A session's opening as `port` composes it, each binding's function legs among it.

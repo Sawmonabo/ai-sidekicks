@@ -1,10 +1,11 @@
 //! The one runner for git: the absolute `git` found along the person's search path, argv only and
 //! no shell, the login shell's environment cleared of the variables that redirect which repository
-//! git reads, a bound on its output and on its time, and an end that reaches every process it
-//! started. A read runs no hook and no file-watch helper program; a write keeps the repository's
-//! hooks, except a write of the daemon's own refs, which runs none. A long call whose standard
-//! error its caller reads as it goes is started instead of run, and a listing whose whole may pass
-//! the output bound is read one entry at a time.
+//! git reads, a main checkout's own git folder named as its common folder for a call in it, so no
+//! planted `commondir` file redirects it, a bound on its output and on its time, and an end that
+//! reaches every process it started. A read runs no hook and no file-watch helper program; a write
+//! keeps the repository's hooks, except a write of the daemon's own refs, which runs none. A long
+//! call whose standard error its caller reads as it goes is started instead of run, and a listing
+//! whose whole may pass the output bound is read one entry at a time.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -26,7 +27,7 @@ use tokio_util::task::TaskTracker;
 
 #[cfg(any(test, feature = "test-support"))]
 use environment::find_git_executable;
-use environment::git_environment;
+use environment::{add_checkout_common_folder, git_environment};
 
 mod entries;
 pub mod environment;
@@ -476,16 +477,21 @@ impl GitRunner {
         self.executable.as_deref().ok_or(GitError::NotFound)
     }
 
-    // `call`'s whole argument list with its settings first, its environment and its input.
+    // `call`'s whole argument list with its settings first, its environment, with the common
+    // folder of a main checkout it runs in, and its input. Fails with `Start` where the checkout's
+    // git folder cannot be read.
     async fn prepare(&self, executable: &Path, call: GitCall) -> Result<PreparedCall, GitError> {
         let GitCall {
             hooks,
             file_watch,
             arguments,
-            environment,
+            mut environment,
             input,
             timeout: _,
         } = call;
+        add_checkout_common_folder(&arguments, &mut environment)
+            .await
+            .map_err(GitError::Start)?;
         let file_watch_setting = match file_watch {
             GitFileWatch::Off => Some(FILE_WATCH_OFF_SETTING),
             GitFileWatch::Repository => None,
@@ -516,10 +522,11 @@ impl GitRunner {
             folder,
             &["config", "--type=bool-or-str", "--get", "core.fsmonitor"],
         ));
-        let is_built_in_on = match self
-            .run_git(executable, PreparedCall::of(arguments), self.limits.timeout)
+        let mut read = PreparedCall::of(arguments);
+        add_checkout_common_folder(&read.arguments, &mut read.environment)
             .await
-        {
+            .map_err(GitError::Start)?;
+        let is_built_in_on = match self.run_git(executable, read, self.limits.timeout).await {
             Ok(output) => strip_line_end(output.stdout) == b"true",
             Err(GitError::Exited {
                 code: Some(CONFIG_UNSET_EXIT_CODE),
