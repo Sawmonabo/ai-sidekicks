@@ -374,16 +374,20 @@ impl ProviderSessions {
         params.held_run_continue = held_run_continue;
         // Status legs open only once the driver will run, so a continue that runs none opens none.
         params.on_mcp_server_status = function_legs_for(&minted_id).on_mcp_server_status;
-        if let Err(unopened) = self
+        // The hold of the minted binding, kept until its record lands or this relaunch ends.
+        let _unrecorded = match self
             .deps
             .binding_cursors
             .open_relaunch(session_id, &leg, minted_id.clone())
             .await
         {
-            return Err(self
-                .release_marks_after(session_id, claims, unopened.into())
-                .await);
-        }
+            Ok(unrecorded) => unrecorded,
+            Err(unopened) => {
+                return Err(self
+                    .release_marks_after(session_id, claims, unopened.into())
+                    .await);
+            }
+        };
         // Kept before the driver runs, so a give-back it sends before it answers finds them.
         self.hand_continue(session_id, continued_lead_id, claims);
         // The helpers live before the driver runs, read here because the settle of its answer may

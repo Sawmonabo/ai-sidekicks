@@ -569,7 +569,7 @@ impl SessionDirectoryProviderPort {
                     provider_words = provider_failure_detail.as_ref().map(FreeFormText::as_str),
                     "the provider could not resume the session on its own"
                 );
-                if let Some((opened_id, _)) = opened {
+                if let Some((opened_id, _, _)) = opened {
                     self.deps.binding_cursors.forget_binding(&opened_id);
                 }
                 return Ok(());
@@ -577,7 +577,7 @@ impl SessionDirectoryProviderPort {
             // No process was started, so the opened binding is never recorded; a deferral is no
             // failure, so nothing is logged.
             DriverResumeResult::Deferred { .. } => {
-                if let Some((opened_id, _)) = opened {
+                if let Some((opened_id, _, _)) = opened {
                     self.deps.binding_cursors.forget_binding(&opened_id);
                 }
                 return Ok(());
@@ -590,8 +590,10 @@ impl SessionDirectoryProviderPort {
             } => (binding_id, resume_handle, spawned_version),
         };
         // The leg the opening continued, read again only for a relaunch that opened nothing.
-        let (opened_id, predecessor) = match opened {
-            Some((opened_id, predecessor)) => (Some(opened_id), predecessor),
+        let (opened, predecessor) = match opened {
+            Some((opened_id, predecessor, unrecorded)) => {
+                (Some((opened_id, unrecorded)), predecessor)
+            }
             None => (
                 None,
                 read_session_leg(&self.deps.pool, session_id)
@@ -599,21 +601,25 @@ impl SessionDirectoryProviderPort {
                     .ok_or(SessionDirectoryProviderPortError::NoLeg { session_id })?,
             ),
         };
-        if opened_id.as_ref() != Some(&binding_id) {
-            // The binding the opening opened is never recorded.
-            if let Some(opened_id) = opened_id {
-                self.deps.binding_cursors.forget_binding(&opened_id);
+        // The hold of the binding recorded, kept until the record lands or this call ends.
+        let _unrecorded = match opened {
+            Some((opened_id, unrecorded)) if opened_id == binding_id => unrecorded,
+            opened => {
+                // The binding the opening opened is never recorded.
+                if let Some((opened_id, _)) = opened {
+                    self.deps.binding_cursors.forget_binding(&opened_id);
+                }
+                // A process already up on the leg's own binding, which another resume recorded,
+                // is answered with that binding: nothing new is opened or recorded.
+                if predecessor.id == binding_id {
+                    return Ok(());
+                }
+                self.deps
+                    .binding_cursors
+                    .open_relaunch(session_id, &predecessor, binding_id.clone())
+                    .await?
             }
-            // A process already up on the leg's own binding, which another resume recorded, is
-            // answered with that binding: nothing new is opened or recorded.
-            if predecessor.id == binding_id {
-                return Ok(());
-            }
-            self.deps
-                .binding_cursors
-                .open_relaunch(session_id, &predecessor, binding_id.clone())
-                .await?;
-        }
+        };
         // A provider that continued the conversation in a new one left the old one behind.
         let left_conversations =
             LeftConversation::of_relaunch(session_id, &predecessor, resume_handle.as_str())
