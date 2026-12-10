@@ -292,8 +292,9 @@ impl ClaudeDriver {
     // answers what Claude Code keeps once that process closed. It takes the process's bring-up,
     // then at most `HELD_TASK_STOP_BOUND` for the stops, then the close's own wait, up to the
     // request deadline, while the process's requests are still answered. Answers `kept` itself
-    // when no task survives, and, each logged, when the session has no stored leg, its legs cannot
-    // be composed, the process cannot start, or the new read fails.
+    // when no task survives, and, each logged, when the session's stored leg is missing or cannot
+    // be read, its legs cannot be composed, no callback-tool host is registered, its in-process
+    // servers cannot be opened, the process cannot start, or the new read fails.
     async fn stop_surviving_tasks_at_rest(
         &self,
         session_id: SessionId,
@@ -417,13 +418,15 @@ impl ClaudeDriver {
                 conversation: ClaudeConversationStart::Resume { resume_handle },
                 listener,
                 turn_holds: None,
-                // It runs no turn of its own and no one watches it, so a turn its tasks' notices
-                // start refuses whatever would ask, whatever the session's level.
-                permission_mode: Some(ClaudePermissionMode::DontAsk),
                 messaging_socket: None,
+                // No one watches it: none of the person's hooks run, and its model is offered no
+                // tool, so no call runs and no allow rule decides anything. Its stops are control
+                // requests.
+                permission_mode: Some(ClaudePermissionMode::DontAsk),
                 pre_approvals: ClaudePreApprovals::Kept,
-                // No one watches it, so none of the person's hooks run in it.
-                visibility: ClaudeRunVisibility::Hidden { offers_tools: true },
+                visibility: ClaudeRunVisibility::Hidden {
+                    offers_tools: false,
+                },
             })
             .await;
         let channel = match started {

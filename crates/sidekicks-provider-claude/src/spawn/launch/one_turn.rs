@@ -53,9 +53,8 @@ use crate::spawn::launch::control_only::{ClaudeShortProcessArrival, ForwardedArr
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 use crate::spawn::settings::ClaudePreApprovals;
 
-/// What a one-turn process answers a tool ask with: it has no one to ask.
-const CLAUDE_ONE_TURN_ASK_DENIAL: &str =
-    "This turn runs on its own copy of the conversation, with no one to approve a tool.";
+/// What a process no one watches answers a tool ask with: it has no one to ask.
+const CLAUDE_UNWATCHED_ASK_DENIAL: &str = "No one is here to approve a tool on this turn.";
 
 /// One unkept turn to run.
 pub(crate) struct ClaudeOneTurnRequest<'a> {
@@ -327,7 +326,7 @@ pub(crate) async fn answer_unwatched(
 pub(crate) fn compose_unwatched_answer(body: &ClaudeInboundRequestBody) -> Value {
     match body {
         ClaudeInboundRequestBody::CanUseTool(_) => {
-            json!({"behavior": "deny", "message": CLAUDE_ONE_TURN_ASK_DENIAL})
+            json!({"behavior": "deny", "message": CLAUDE_UNWATCHED_ASK_DENIAL})
         }
         ClaudeInboundRequestBody::Elicitation(_) => {
             compose_elicitation_result(&Value::Null, &QuestionReply::Close(QuestionClose::Declined))
