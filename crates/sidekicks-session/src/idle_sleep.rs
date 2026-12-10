@@ -447,7 +447,7 @@ impl SessionIdleSleep {
         let start_turn = queued_turn.map(|turn| turn as &dyn SessionStartTurn);
         let mut outcome = self.wake_process(session_id, start_turn).await;
         if let Some(turn) = queued_turn
-            && !turn.is_taken()
+            && !turn.is_begun()
         {
             let failure = match outcome {
                 Ok(()) | Err(IdleSleepError::NotWoken { .. }) => None,

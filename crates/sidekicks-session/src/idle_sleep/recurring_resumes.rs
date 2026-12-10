@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_std::mutex_lock::{get_mut, lock};
+use sidekicks_std::mutex_lock::lock;
 use tokio::sync::SemaphorePermit;
 
 use crate::idle_sleep::kept_schedules::holds_recurring_job;
@@ -41,14 +41,17 @@ pub(super) struct ResumeRetry {
 }
 
 /// The slot a queued resume of one session takes inside its wake while the session's account is
-/// free: the try that finds a slot checks the resume is still due and moves the session to
-/// waking, and the slot is kept until the resume ends, its try after a deferral included.
+/// free: the first try that finds a slot checks the resume is still due and moves the session to
+/// waking. The slot is kept until the resume ends, its try after a deferral included, unless a
+/// sign-in or reset holds the account meanwhile, which gives it back to be taken again.
 pub(super) struct QueuedResumeTurn<'a> {
     idle_sleep: &'a SessionIdleSleep,
     session_id: SessionId,
     slot: Mutex<Option<SemaphorePermit<'a>>>,
     // Whether a try read the session, which took its queued mark there.
     was_checked: AtomicBool,
+    // Whether a try found the resume due and moved the session to waking.
+    is_begun: AtomicBool,
 }
 
 impl SessionIdleSleep {
@@ -74,6 +77,7 @@ impl SessionIdleSleep {
             session_id,
             slot: Mutex::new(None),
             was_checked: AtomicBool::new(false),
+            is_begun: AtomicBool::new(false),
         };
         self.resume(session_id, Some(&turn)).await;
     }
@@ -81,8 +85,8 @@ impl SessionIdleSleep {
 
 impl QueuedResumeTurn<'_> {
     /// Whether a try found the resume due, so the session moved to waking.
-    pub(super) fn is_taken(&self) -> bool {
-        lock(&self.slot).is_some()
+    pub(super) fn is_begun(&self) -> bool {
+        self.is_begun.load(Ordering::Relaxed)
     }
 
     /// Settles a resume whose wake ended with no slot taken: one that ended before any try read
@@ -135,7 +139,7 @@ impl QueuedResumeTurn<'_> {
 impl SessionStartTurn for QueuedResumeTurn<'_> {
     fn try_take(&self) -> StartTurnTake {
         let mut slot = lock(&self.slot);
-        // The try after a deferral finds the slot its first try took.
+        // The try after a deferral finds the slot its first try took, unless it was given back.
         if slot.is_some() {
             return StartTurnTake::Taken;
         }
@@ -144,7 +148,8 @@ impl SessionStartTurn for QueuedResumeTurn<'_> {
             return StartTurnTake::Busy;
         };
         self.was_checked.store(true, Ordering::Relaxed);
-        if self.begin_if_due() {
+        if self.is_begun() || self.begin_if_due() {
+            self.is_begun.store(true, Ordering::Relaxed);
             *slot = Some(free);
             StartTurnTake::Taken
         } else {
@@ -169,6 +174,7 @@ impl SessionStartTurn for QueuedResumeTurn<'_> {
     }
 
     fn pass_on(&self) {
+        drop(lock(&self.slot).take());
         if self.idle_sleep.resume_slots.available_permits() > 0 {
             self.idle_sleep.resume_slot_freed.notify_one();
         }
@@ -176,10 +182,9 @@ impl SessionStartTurn for QueuedResumeTurn<'_> {
 }
 
 impl Drop for QueuedResumeTurn<'_> {
-    // Gives any slot back, then hands a free one on, so a woken resume that ended without taking
+    // Gives any slot back and hands a free one on, so a woken resume that ended without taking
     // its slot, not due, failed or cut short, leaves no waiter asleep beside a free slot.
     fn drop(&mut self) {
-        drop(get_mut(&mut self.slot).take());
         self.pass_on();
     }
 }

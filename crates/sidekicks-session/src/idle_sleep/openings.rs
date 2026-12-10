@@ -4,10 +4,18 @@
 //! is opened twice.
 
 use std::error::Error;
+use std::future::Future;
+use std::pin::pin;
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::idle_sleep::SessionSleepState;
+use tokio::time::timeout;
+
+/// How long a start waits for its account before it gives back its turn and hands a free one on,
+/// so a sign-in or reset on one account leaves no turn idle.
+const START_TURN_ACCOUNT_WAIT: Duration = Duration::from_secs(1);
 
 /// What the idle sleep hears from the place a session's process opens.
 pub trait SessionProcessFollower: Send + Sync {
@@ -42,14 +50,14 @@ pub trait SessionProcessWaker: Send + Sync {
 /// turn holds no account.
 pub trait SessionStartTurn: Send + Sync {
     /// Takes the turn where one is free now, kept until the idle sleep's resume ends, so a second
-    /// try of the same resume finds it taken.
+    /// try of the same resume finds it taken, unless [`Self::pass_on`] gave it back.
     fn try_take(&self) -> StartTurnTake;
 
     /// Waits until a turn may be free; `false` once none ever will be, at the daemon's stop.
     fn wait_until_free(&self) -> BoxFuture<'_, bool>;
 
-    /// Wakes the next start waiting for a turn where one is free, and does nothing where none is:
-    /// for a start that ends or waits on its account without taking the turn it was woken for.
+    /// Gives back a turn this start holds and wakes the next start waiting for one where one is
+    /// free: for a start that ends, or that waits on its account, without using its turn.
     fn pass_on(&self);
 }
 
@@ -61,4 +69,43 @@ pub enum StartTurnTake {
     Busy,
     /// The start is no longer due: the session woke, was forgotten or was deferred meanwhile.
     NotDue,
+}
+
+/// Takes `turn` only while the account hold `hold_account` answers is held, and answers that
+/// hold: an account still held elsewhere after a second gives the turn back and hands it on, and
+/// with no turn free the hold is let go while the start waits for one. Answers `None` where the
+/// start is no longer due; fails as `hold_account` fails, and with `stopped()` once the daemon's
+/// stop ends the wait for a turn.
+pub async fn take_start_turn<Held, Failure, Hold>(
+    turn: &dyn SessionStartTurn,
+    hold_account: impl Fn() -> Hold,
+    stopped: impl FnOnce() -> Failure,
+) -> Result<Option<Held>, Failure>
+where
+    Hold: Future<Output = Result<Held, Failure>>,
+{
+    loop {
+        let held = {
+            let mut hold = pin!(hold_account());
+            match timeout(START_TURN_ACCOUNT_WAIT, hold.as_mut()).await {
+                Ok(held) => held?,
+                // A sign-in or reset holds the account, so the turn goes on meanwhile.
+                Err(_waiting) => {
+                    turn.pass_on();
+                    hold.await?
+                }
+            }
+        };
+        match turn.try_take() {
+            StartTurnTake::Taken => return Ok(Some(held)),
+            StartTurnTake::NotDue => return Ok(None),
+            StartTurnTake::Busy => {
+                // Let go while it waits, so a sign-in never waits behind the turns.
+                drop(held);
+                if !turn.wait_until_free().await {
+                    return Err(stopped());
+                }
+            }
+        }
+    }
 }
