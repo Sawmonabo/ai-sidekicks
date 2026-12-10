@@ -1,6 +1,7 @@
 // The question card: the answers it hands its mount, a secret only ever as a secret, a number
-// question that refuses words that are not a number, drafts that never cross to another record,
-// and answers kept on screen when a delivery is refused.
+// question drawn as the number field by its kind alone, refusing what that field cannot read,
+// drafts that never cross to another record, and answers kept on screen when a delivery is
+// refused.
 
 import { fireEvent, render, within } from "@testing-library/react";
 import { useState } from "react";
@@ -52,8 +53,6 @@ const SLIDES_QUESTION: QuestionPrompt = {
   options: [],
   severalAnswers: false,
   secret: false,
-  minimum: 1,
-  maximum: 20,
   unit: "slides",
 };
 
@@ -108,6 +107,11 @@ function optionRow(container: HTMLElement, index: number, label: string): HTMLBu
   return within(questionSection(container, index)).getByRole("button", {
     name: new RegExp(`^${label}`),
   });
+}
+
+/** Makes `field` report text it cannot read as a number, as the platform's number field does. */
+function readsAsBadInput(field: HTMLInputElement, badInput: boolean): void {
+  Object.defineProperty(field, "validity", { configurable: true, value: { badInput } });
 }
 
 function pick(container: HTMLElement, index: number, label: string): void {
@@ -202,9 +206,9 @@ describe("a secret question", () => {
 });
 
 describe("a number question", () => {
-  // Mutation: sending typed text that is not a number hands the daemon words it takes as typed
-  // text, and the agent gets "about ten" for a count.
-  it("refuses words that are not a number in place and sends nothing", () => {
+  // Mutation: a number question with no bounds drawn as the typed field sends "about ten" for a
+  // count, which the daemon refuses only after the press.
+  it("draws the number field with no bounds, refuses what it cannot read and sends nothing", () => {
     const sent: QuestionAnswer[][] = [];
     const { container } = render(
       <QuestionCard
@@ -214,13 +218,22 @@ describe("a number question", () => {
         onAnswer={(answers) => sent.push(answers)}
       />,
     );
+    const field = within(container).getByRole<HTMLInputElement>("spinbutton", {
+      name: "How many slides?",
+    });
+    expect(container.querySelector(".meridian-input-ask__unit")?.textContent).toBe("slides");
+    expect(container.textContent).not.toContain("Something else…");
 
-    type(container, 0, "about ten");
+    fireEvent.input(field, { target: { value: "3" } });
+    // What the platform's number field reports for text it cannot read: no value, a bad input.
+    readsAsBadInput(field, true);
+    fireEvent.input(field, { target: { value: "" } });
     fireEvent.click(answerButton(container));
     expect(container.textContent).toContain("That is not a number");
     expect(sent).toStrictEqual([]);
 
-    type(container, 0, "12");
+    readsAsBadInput(field, false);
+    fireEvent.input(field, { target: { value: "12" } });
     fireEvent.click(answerButton(container));
     expect(container.textContent).not.toContain("That is not a number");
     expect(sent).toStrictEqual([[{ kind: "typed", text: "12" }]]);

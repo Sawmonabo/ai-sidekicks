@@ -2,9 +2,8 @@
 //
 // Answers are offered only once every question has one. A marked row and typed text exclude
 // each other; a secret is delivered but never stored by the daemon, so its value lives only in
-// this state and is never logged. A number question's typed text answers only when it reads as a
-// number: the daemon takes it as typed text, so the check is the field's own. Drafts clear only
-// when the daemon takes the answers.
+// this state and is never logged. A number question's or a yes or no question's answer is typed
+// text too, as its field writes it. Drafts clear only when the daemon takes the answers.
 
 import { useEffect, useState } from "react";
 
@@ -94,28 +93,20 @@ interface HeldDrafts {
   readonly drafts: readonly QuestionDraft[];
 }
 
-const EMPTY_DRAFT: QuestionDraft = Object.freeze({
+/** The draft of a question nothing has been given yet. */
+export const EMPTY_DRAFT: QuestionDraft = Object.freeze({
   pickedLabel: undefined,
   typedText: "",
   secretValue: "",
 });
 
-/** Whether a question asks for a number, a whole one included, as its answer kind says. */
-export function isNumberQuestion(prompt: QuestionPrompt): boolean {
-  return prompt.kind === "number" || prompt.kind === "integer";
-}
-
-/** Whether typed text is refused in place: a number question's words that are not a number. */
-export function isNotANumber(prompt: QuestionPrompt, typedText: string): boolean {
-  if (!isNumberQuestion(prompt)) {
-    return false;
-  }
-  const trimmed = typedText.trim();
-  return trimmed.length > 0 && !Number.isFinite(Number(trimmed));
-}
-
+// A number question starts from the number its form declared as its default.
 function emptyDrafts(questions: readonly QuestionPrompt[]): readonly QuestionDraft[] {
-  return questions.map(() => EMPTY_DRAFT);
+  return questions.map((prompt) =>
+    (prompt.kind === "number" || prompt.kind === "integer") && typeof prompt.default === "number"
+      ? { ...EMPTY_DRAFT, typedText: String(prompt.default) }
+      : EMPTY_DRAFT,
+  );
 }
 
 function emptyHeldDrafts(questionId: string, questions: readonly QuestionPrompt[]): HeldDrafts {
@@ -141,7 +132,7 @@ function answerOf(draft: QuestionDraft, prompt: QuestionPrompt): QuestionAnswer 
   if (draft.pickedLabel !== undefined) {
     return { kind: "picked", labels: [draft.pickedLabel] };
   }
-  if (draft.typedText.length > 0 && !isNotANumber(prompt, draft.typedText)) {
+  if (draft.typedText.length > 0) {
     return { kind: "typed", text: draft.typedText };
   }
   return undefined;

@@ -1,5 +1,5 @@
-/* The question card (`QuestionCard`). Its typed and secret fields wear the shared form parts
-   from `styles/form.css`. */
+/* The question card (`QuestionCard`). Its typed, number and secret fields wear the shared form
+   parts from `styles/form.css`. */
 
 .meridian-input-ask {
   display: flex;
@@ -96,7 +96,35 @@
   opacity: 0.5;
 }
 
-/* Typed text a number question refuses, under its field. */
+/*
+ * A number question's field: the box wears the form's input edge and holds the number with its
+ * unit inside, after it.
+ */
+.meridian-input-ask__number {
+  align-items: flex-start;
+}
+
+.meridian-input-ask__number-box {
+  display: flex;
+  align-items: baseline;
+  gap: var(--meridian-space-1);
+}
+
+.meridian-input-ask__number-input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+
+.meridian-input-ask__unit {
+  color: var(--meridian-text-muted);
+}
+
+/* Text the number field cannot read, refused under it. */
 .meridian-input-ask__issue {
   margin: 0;
   color: var(--meridian-text);
