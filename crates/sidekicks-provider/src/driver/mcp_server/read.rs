@@ -94,6 +94,13 @@ pub struct ProviderMcpServersReading {
     /// driver could not place it or the system refused access to it: each root's servers the rest
     /// of its config declares are still in `declarations`.
     pub failed_roots: Vec<McpFailedRoot>,
+    /// The requested accounts whose servers could not be read, each once: their connectors and
+    /// organization servers are missing from `account_servers`.
+    pub failed_accounts: Vec<ProviderAccountId>,
+    /// Whether the system refused access to the person's own provider config file, so the `user`
+    /// servers it declares are missing from `declarations`; each root it also declares servers
+    /// for is in `failed_roots`.
+    pub is_person_config_refused: bool,
 }
 
 /// An attached root part of whose config the provider could not read, with why where the driver

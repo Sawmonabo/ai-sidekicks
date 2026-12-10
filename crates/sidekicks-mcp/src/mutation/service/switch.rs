@@ -146,7 +146,7 @@ impl McpMutationParts {
             .read_declarations(&intent.binding.provider)
             .await
         {
-            Ok(declarations) => Some(declarations.iter().any(|declaration| {
+            Ok(read) => Some(read.declarations.iter().any(|declaration| {
                 declaration.is_switch_kept_by_daemon
                     && McpBindingKey::of(&declaration.binding) == intent.binding
             })),
@@ -392,6 +392,8 @@ mod tests {
                 account_servers: Vec::new(),
                 probe_readings: Vec::new(),
                 failed_roots: Vec::new(),
+                failed_accounts: Vec::new(),
+                is_person_config_refused: false,
             })))
         });
         let fixture = Fixture::new(vec![Arc::new(driver)], None).await;

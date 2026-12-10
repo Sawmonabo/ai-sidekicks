@@ -553,6 +553,7 @@ impl McpMutationParts {
                     words: DECLARATIONS_UNREAD_WORDS.to_owned(),
                 }
             })
+            .map(|read| read.declarations)
     }
 
     // `binding`'s inventory row as it now stands, or as `landing`'s row will leave it; refused as

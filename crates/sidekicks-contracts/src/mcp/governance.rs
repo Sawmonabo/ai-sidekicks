@@ -161,10 +161,17 @@ pub enum McpServerConfigWriteConflictReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum McpServerSignInUnsupportedReason {
+    /// No provider lists the binding, and the provider's config that would declare it could not
+    /// be read: at the binding's root, in the person's own config file, or from the account it
+    /// names or, for an organization's server, from any of the provider's accounts.
+    ConfigUnreadable,
     /// The binding is a program the provider starts or a provider account's connector.
     NotReachedAtAddress,
     /// The address the binding's sign-in settings name for its authorization server's metadata
-    /// is not an `https:` address, one that does not parse included.
+    /// does not parse as an address.
+    MetadataAddressUnreadable,
+    /// The address the binding's sign-in settings name for its authorization server's metadata
+    /// is not an `https:` address.
     MetadataAddressNotHttps,
     /// The address the binding's entry declares does not read as a web address once its
     /// variables are filled.

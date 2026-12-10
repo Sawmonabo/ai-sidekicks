@@ -338,7 +338,14 @@ fn sign_in_unsupported_fields(
 // Why no sign-in reaches a server, as the refusal's message names it for the service log.
 fn sign_in_unsupported_words(reason: McpServerSignInUnsupportedReason) -> &'static str {
     match reason {
+        McpServerSignInUnsupportedReason::ConfigUnreadable => {
+            "no provider lists it, and the config that may declare it could not be read"
+        }
         McpServerSignInUnsupportedReason::NotReachedAtAddress => "it is not reached at an address",
+        McpServerSignInUnsupportedReason::MetadataAddressUnreadable => {
+            "the address its sign-in settings name for its authorization server's metadata does \
+             not parse"
+        }
         McpServerSignInUnsupportedReason::MetadataAddressNotHttps => {
             "the address its sign-in settings name for its authorization server's metadata is not \
              an https address"

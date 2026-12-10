@@ -63,7 +63,8 @@ pub(crate) struct ClaudeMcpProcess {
 /// refresh also re-reading each account and answering what each account's process reported of its
 /// connectors as their probe readings, and the probe's readings of each declared binding the
 /// request's probe scope names, the managed settings read from `managed_settings_folder`. An
-/// account whose read failed brings no servers, its failure recorded where the read ran. A
+/// account whose read failed brings no servers, its failure recorded where the read ran, and is
+/// named among the reading's failed accounts. A
 /// connector is never probed, since its account's process already reports it, nor is an
 /// organization's server that process reports past `pending`, which reads as reported; any other
 /// organization server is probed under the first account that brings it, and every other binding
@@ -134,8 +135,9 @@ pub(crate) async fn read_claude_mcp_servers(
     let config_environments =
         add_account_switch_offs(driver, &mut reading, &request.config_file_account_ids).await?;
     let mut account_failure = None;
+    let mut failed_accounts: Vec<ProviderAccountId> = Vec::new();
     let mut accounts: Vec<ClaudeMcpAccountServers> = Vec::new();
-    for read in account_reads {
+    for (provider_account_id, read) in request.provider_account_ids.iter().zip(account_reads) {
         match read {
             Ok(servers) => {
                 let mut servers = ClaudeMcpAccountServers::clone(&servers);
@@ -152,6 +154,9 @@ pub(crate) async fn read_claude_mcp_servers(
                 account_failure.get_or_insert_with(|| {
                     sanitize_failure_chain(&*error, FAILURE_TEXT_MAX_CODE_POINTS)
                 });
+                if !failed_accounts.contains(provider_account_id) {
+                    failed_accounts.push(provider_account_id.clone());
+                }
             }
         }
     }
@@ -276,6 +281,8 @@ pub(crate) async fn read_claude_mcp_servers(
                 }),
             })
             .collect(),
+        failed_accounts,
+        is_person_config_refused: reading.is_person_config_refused,
     })
 }
 

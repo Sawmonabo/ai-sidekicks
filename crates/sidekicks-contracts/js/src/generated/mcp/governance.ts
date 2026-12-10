@@ -233,7 +233,9 @@ export type McpServerConfigWriteConflictReason =
  * `mcp.server.signInUnsupported` refusal's `data.fields.reason`.
  */
 export type McpServerSignInUnsupportedReason =
+  | "configUnreadable"
   | "notReachedAtAddress"
+  | "metadataAddressUnreadable"
   | "metadataAddressNotHttps"
   | "addressUnreadable"
   | "noSignInRoute"
