@@ -1,3 +1,6 @@
+# Wrapper scripts start Remote Control's tests in a sandbox of their own (the rules below).
+experimental = ["wrapper-scripts"]
+
 # A failed test is tried once more: a failure on both tries is FAIL and blocks a lane's landing; a pass
 # on the retry is FLAKY, recorded in the lane's file, and does not block (`flaky-result` stays "pass").
 # A test still running after two minutes is ended, so a hung one fails rather than holding the run.
@@ -17,6 +20,27 @@ test-group = "heavy"
 filter = "test(/(^|::)(measurements|live_provider|endurance)::/)"
 slow-timeout = "60s"
 
+# Remote Control's tests sit beside its code under a `remote` module, and these rules start each
+# one in a sandbox. Windows has none without administrator rights, so there they are left out of
+# the run; on a Windows computer they run inside WSL, as Linux. The rules sit on the default
+# profile, so every profile takes them.
+[[profile.default.overrides]]
+platform = "cfg(windows)"
+default-filter = "not test(/(^|::)remote::/)"
+
+# On Linux each one starts in a network namespace that holds only its own loopback; where the
+# namespace cannot be made the test fails.
+[[profile.default.scripts]]
+filter = "test(/(^|::)remote::/)"
+platform = 'cfg(target_os = "linux")'
+run-wrapper = "without-a-network"
+
+# On macOS each one starts in the system's own sandbox (its profile is below).
+[[profile.default.scripts]]
+filter = "test(/(^|::)remote::/)"
+platform = 'cfg(target_os = "macos")'
+run-wrapper = "on-the-machine-only"
+
 # A machine with cores to spare runs the heavy tests like any other test: this profile takes them out of
 # their group, so its runs start as many as the machine has threads.
 [[profile.uncapped.overrides]]
@@ -26,6 +50,29 @@ test-group = "@global"
 # Every failure is reported in one run.
 [profile.ci]
 fail-fast = false
+
+# Runs a test in a network namespace of its own. The script's path is read from the workspace root,
+# so it is found whatever folder the run starts in.
+[scripts.wrapper.without-a-network]
+command = { command-line = "tools/run-without-a-network.sh", relative-to = "workspace-root" }
+
+# Runs a test in macOS's own sandbox, which refuses outbound traffic to anything but loopback and
+# local sockets; binding, and inbound traffic to the machine's own addresses, stay allowed.
+[scripts.wrapper.on-the-machine-only]
+command = [
+  "/usr/bin/sandbox-exec",
+  "-p",
+  '''
+(version 1)
+(allow default)
+(deny network*)
+(allow network-bind (local ip "*:*"))
+(allow network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))
+(allow network* (local unix-socket))
+(allow network* (remote unix-socket))
+''',
+]
 
 # The heavy tests (a PTY, a daemon process, SQLite on disk) run at most two at a time, so one suite run
 # does not start one per CPU and starve the machine's writers; the `uncapped` profile lifts that.
