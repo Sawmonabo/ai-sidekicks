@@ -82,8 +82,9 @@ pub enum QueueItemState {
 
 /// Why a taken message was never delivered, tagged on `kind`: it waited past the daemon's own
 /// delivery timeout, its delivery failed outright, the person's own `UserPromptSubmit` hook
-/// refused it after the provider was handed it, with the hook's words, or a held compaction was
-/// refused or failed, as the compaction's own answer says it. Either way it can be sent again.
+/// refused it after the provider was handed it, with the hook's words where it gave any, or a held
+/// compaction was refused or failed, as the compaction's own answer says it. Either way it can be
+/// sent again.
 #[derive(
     Clone,
     Debug,
@@ -116,8 +117,14 @@ pub enum QueueItemNotDeliveredReason {
     Failed {},
     /// The person's own `UserPromptSubmit` hook refused it.
     RefusedByHook {
-        /// The hook's own words.
-        words: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+        /// The hook's own answer, absent where it gave none.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
+        words: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     },
     /// The held compaction did not compact.
     NotCompacted {

@@ -8,10 +8,10 @@
 //! the turn under go back to the queue. The words a declined approval is followed by, and the note
 //! the app steers into a waiting turn when the person moves its helpers to the background, go the
 //! same way and keep their places among the turn's prompts, but are no messages: their echoes,
-//! refusals and drops reach no queue. A hook's refusal of either is kept with the hook's own words,
-//! since nothing else records it.
+//! refusals and drops reach no queue. A hook's refusal of either is kept with the hook's own words
+//! where it gave any, since nothing else records it.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
@@ -42,13 +42,6 @@ const CODEX_STEER_TURN_GONE_MESSAGES: [&str; 4] = [
     "compact turn",
 ];
 
-/// What a refused steer reads when its hook gave no words of its own.
-static BLOCKED_STEER_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> =
-    LazyLock::new(|| {
-        FreeFormText::new("A prompt hook refused this message.".to_owned())
-            .expect("the fallback is non-blank and within the cap")
-    });
-
 /// One steer registered on its record and waiting to be written, off the session's task.
 pub(crate) struct CodexSteerSend {
     connection: Arc<CodexAppServerConnection>,
@@ -64,14 +57,18 @@ pub(crate) struct CodexSteerSend {
     answered: oneshot::Sender<()>,
 }
 
-/// What an ended turn's unechoed steers come to: those the person's own hook refused, each with its
-/// words, the steered words it refused that were no message (the app's helper move notes and a
-/// declined approval's words), each with its words where it gave any, and those a pause or a retry
-/// stopped the turn under, which the queue gives back.
+/// What an ended turn's unechoed steers come to: those the person's own hook refused and the
+/// steered words it refused that were no message (the app's helper move notes and a declined
+/// approval's words), each with its words where it gave any, and those a pause or a retry stopped
+/// the turn under, which the queue gives back.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct CodexEndedTurnSteers {
-    /// The refused steers' messages and their hooks' words, in send order.
-    pub(crate) refused: Vec<(QueueItemId, FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>)>,
+    /// The refused steers' messages and their hooks' words, in send order; `None` where the hooks
+    /// gave none.
+    pub(crate) refused: Vec<(
+        QueueItemId,
+        Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+    )>,
     /// The hooks' words for each refused helper move note or decline's words, in send order;
     /// `None` where the hooks gave none.
     pub(crate) blocked_steered_words: Vec<Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>>,
@@ -308,12 +305,12 @@ pub(crate) fn remember_codex_prompt_hook_run(
 
 /// Takes, on the session's task, the steers the turn `turn_id`, which ended `ending`, still holds
 /// unechoed: those the person's own `userPromptSubmit` hook kept out of it, each with its hook's
-/// words, and, when a pause or a retry stopped it, the rest as dropped. An interrupt's turn keeps
-/// the rest for the interrupt to take, and a turn that ended by itself lets them go. Codex runs
-/// the hook on the turn's opening prompt and then on each steer it took, in order, so the steer at
-/// place `p` is refused when the prompt after the opening's `p`th one was. A decline's words and
-/// the app's note hold their places, and either one refused is answered with its hooks' words
-/// alone.
+/// words where it gave any, and, when a pause or a retry stopped it, the rest as dropped. An
+/// interrupt's turn keeps the rest for the interrupt to take, and a turn that ended by itself lets
+/// them go. Codex runs the hook on the turn's opening prompt and then on each steer it took, in
+/// order, so the steer at place `p` is refused when the prompt after the opening's `p`th one was.
+/// A decline's words and the app's note hold their places, and either one refused is answered with
+/// its hooks' words alone.
 pub(crate) fn take_blocked_codex_steers(
     record: &mut CodexSessionRecord,
     turn_id: &str,
@@ -335,10 +332,9 @@ pub(crate) fn take_blocked_codex_steers(
             return true;
         };
         match steer.content {
-            CodexSteerContent::Message => refused.push((
-                steer.message_id,
-                read_provider_words(words).unwrap_or_else(|| BLOCKED_STEER_FALLBACK.clone()),
-            )),
+            CodexSteerContent::Message => {
+                refused.push((steer.message_id, read_provider_words(words)));
+            }
             CodexSteerContent::DeclineFollowUp | CodexSteerContent::HelperMoveNote => {
                 blocked_steered_words.push(read_provider_words(words));
             }

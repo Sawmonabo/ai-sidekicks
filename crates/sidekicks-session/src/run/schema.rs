@@ -56,7 +56,8 @@ CREATE TABLE queue_items (
   -- delivery failed outright, the person's own prompt hook refused it once handed, or a held
   -- compaction was refused or failed.
   not_delivered_reason   TEXT CHECK(not_delivered_reason IN ({not_delivered_reasons})),
-  -- The hook's own words, present exactly on an item the person's prompt hook refused.
+  -- The hook's own words, present only on an item the person's prompt hook refused, where it gave
+  -- any.
   not_delivered_words    TEXT,
   -- The held compaction's own refusal or failure, as JSON, present exactly on a compaction that
   -- did not compact.
@@ -87,7 +88,7 @@ CREATE TABLE queue_items (
   created_at             TEXT NOT NULL,
   updated_at             TEXT NOT NULL,
   CHECK((state = '{not_delivered}') = (not_delivered_reason IS NOT NULL)),
-  CHECK((not_delivered_reason IS '{refused_by_hook}') = (not_delivered_words IS NOT NULL)),
+  CHECK(not_delivered_words IS NULL OR not_delivered_reason IS '{refused_by_hook}'),
   CHECK((not_delivered_reason IS '{not_compacted}') = (not_compacted IS NOT NULL)),
   CHECK((state = '{handed_back}') = (handed_back_reason IS NOT NULL)),
   CHECK((handed_back_reason IS '{message_too_large}') = (handed_back_length IS NOT NULL)),

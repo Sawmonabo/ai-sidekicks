@@ -105,12 +105,12 @@ async fn a_steer_whose_answer_never_came_keeps_its_place_among_the_turns_steers(
         "no answer came for the first steer"
     );
     assert!(second.is_ok(), "Codex took the second steer");
-    let refused: Vec<(QueueItemId, String)> = steers
+    let refused: Vec<(QueueItemId, Option<String>)> = steers
         .refused
         .into_iter()
-        .map(|(message_id, words)| (message_id, words.as_str().to_owned()))
+        .map(|(message_id, words)| (message_id, words.map(|words| words.as_str().to_owned())))
         .collect();
-    assert_eq!(refused, [(blocked, "keys stay home".to_owned())]);
+    assert_eq!(refused, [(blocked, Some("keys stay home".to_owned()))]);
     let blocked_steered_words: Vec<Option<String>> = steers
         .blocked_steered_words
         .into_iter()

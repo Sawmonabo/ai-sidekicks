@@ -248,7 +248,7 @@ CREATE TABLE queue_items (
                   CHECK(state IN ('queued', 'admitted', 'superseded', 'canceled', 'notDelivered', 'handedBack')),
   not_delivered_reason TEXT                    -- why a notDelivered item was not delivered: it waited past the
                   CHECK(not_delivered_reason IN ('timedOut', 'failed', 'refusedByHook', 'notCompacted')),  -- daemon's own delivery timeout, its delivery failed outright, the person's prompt hook refused it once handed, or a held compaction was refused or failed
-  not_delivered_words TEXT,                   -- the hook's own words, present exactly on a refusedByHook item
+  not_delivered_words TEXT,                   -- the hook's own words, present only on a refusedByHook item, where it gave any
   not_compacted   TEXT,                       -- JSON: the held compaction's own refusal or failure, present
                                               -- exactly on a notCompacted item
   handed_back_reason TEXT CHECK(handed_back_reason IN ('contextWindowExceeded', 'messageTooLarge')),  -- why the provider refused a handedBack item: its turn passed the context window, or the message alone the provider's own limit
@@ -280,7 +280,7 @@ CREATE TABLE queue_items (
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL,
   CHECK((state = 'notDelivered') = (not_delivered_reason IS NOT NULL)),  -- a notDelivered item always says why
-  CHECK((not_delivered_reason IS 'refusedByHook') = (not_delivered_words IS NOT NULL)),  -- only a hook's refusal carries words
+  CHECK(not_delivered_words IS NULL OR not_delivered_reason IS 'refusedByHook'),  -- only a hook's refusal carries words, and one with no answer carries none
   CHECK((not_delivered_reason IS 'notCompacted') = (not_compacted IS NOT NULL)),  -- only a compaction's end carries its answer
   CHECK((state = 'handedBack') = (handed_back_reason IS NOT NULL)), CHECK((handed_back_reason IS 'messageTooLarge') = (handed_back_length IS NOT NULL)),  -- a handedBack item always says why; only a too-large one carries the length
   UNIQUE(session_id, client_idempotency_key)  -- SQLite treats each NULL as distinct, so only sends dedupe

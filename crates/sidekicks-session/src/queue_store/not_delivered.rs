@@ -1,7 +1,7 @@
 //! How a not-delivered item's reason is kept in its row: its kind in `not_delivered_reason`, a
-//! hook's words in `not_delivered_words`, and a held compaction's own refusal or failure in
-//! `not_compacted` as its JSON; and the read that pairs them back, refusing a row whose columns do
-//! not pair, as the table's checks refuse to write one.
+//! hook's words, where it gave any, in `not_delivered_words`, and a held compaction's own refusal
+//! or failure in `not_compacted` as its JSON; and the read that pairs them back, refusing a row
+//! whose columns do not pair, as the table's checks refuse to write one.
 
 use std::borrow::Cow;
 
@@ -27,7 +27,7 @@ pub(super) fn reason_bindings(
     let kind = reason.map(|reason| <&'static str>::from(QueueItemNotDeliveredKind::from(reason)));
     let (words, compaction) = match reason {
         Some(QueueItemNotDeliveredReason::RefusedByHook { words }) => {
-            (Some(words.as_str().to_owned()), None)
+            (words.as_ref().map(|words| words.as_str().to_owned()), None)
         }
         Some(QueueItemNotDeliveredReason::NotCompacted { compaction }) => (
             None,
@@ -62,7 +62,7 @@ pub(super) fn read_reason(row: &Row<'_>) -> rusqlite::Result<Option<QueueItemNot
         (Some(QueueItemNotDeliveredKind::Failed), None, None) => {
             Some(QueueItemNotDeliveredReason::Failed {})
         }
-        (Some(QueueItemNotDeliveredKind::RefusedByHook), Some(words), None) => {
+        (Some(QueueItemNotDeliveredKind::RefusedByHook), words, None) => {
             Some(QueueItemNotDeliveredReason::RefusedByHook { words })
         }
         (Some(QueueItemNotDeliveredKind::NotCompacted), None, Some(compaction)) => {

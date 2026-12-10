@@ -124,7 +124,7 @@ pub(crate) async fn apply_codex_routed_frames(
                         intake,
                         SessionMessageReading::Refused {
                             message_id: message_id.to_string(),
-                            reason: Some(words.into_string()),
+                            reason: words.map(FreeFormText::into_string),
                             drop_reason: None,
                         },
                     );

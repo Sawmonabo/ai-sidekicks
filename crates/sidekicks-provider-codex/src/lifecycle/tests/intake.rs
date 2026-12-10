@@ -72,9 +72,9 @@ async fn the_steers_a_prompt_hook_refused_are_refused_with_its_words_and_never_t
         [
             (
                 blocked.to_string(),
-                "no secrets in prompts\nkeys stay home".to_owned()
+                Some("no secrets in prompts\nkeys stay home".to_owned())
             ),
-            (stopped.to_string(), "stop here".to_owned()),
+            (stopped.to_string(), Some("stop here".to_owned())),
         ]
     );
     assert_eq!(*lock(&session.queue.taken), [echoed.to_string()]);
@@ -175,15 +175,18 @@ fn retry_params(session: &LiveCodexSession) -> FasterModelRetryParams {
     }
 }
 
-// Each message the queue was told a hook refused, with the hook's words.
-fn refused_words(session: &LiveCodexSession) -> Vec<(String, String)> {
+// Each message the queue was told a hook refused, with the hook's words where it gave any.
+fn refused_words(session: &LiveCodexSession) -> Vec<(String, Option<String>)> {
     lock(&session.queue.refused)
         .iter()
         .map(|(message_id, reason)| {
             let QueueItemNotDeliveredReason::RefusedByHook { words } = reason else {
                 panic!("each steer is refused by its hook");
             };
-            (message_id.clone(), words.as_str().to_owned())
+            (
+                message_id.clone(),
+                words.as_ref().map(|words| words.as_str().to_owned()),
+            )
         })
         .collect()
 }

@@ -106,15 +106,15 @@ interface AgentQueueItemListResponse {
 // Why a message the daemon accepted was never delivered, tagged on `kind`: the run it waited for
 // waited at the memory gate past the daemon's own delivery timeout to start, or a held compaction
 // was still refused with nothing sent at its own (`timedOut`, the compaction alone, what waits
-// behind it going on), its delivery failed outright
-// (`failed`), or, handed to the provider, the person's own `UserPromptSubmit` hook refused it
-// (`refusedByHook`, with the hook's own words, which the `Not delivered · Retry · Edit` row shows under it
-// under it), or a held compaction was refused or failed when it ran (`notCompacted`, with the
-// compaction's own answer). Either way it can be sent again.
+// behind it going on), its delivery failed outright (`failed`), or, handed to the provider, the
+// person's own `UserPromptSubmit` hook blocked it (`refusedByHook`, with the hook's own answer
+// where it gave one, which the row's line reads after `Blocked by hook`, the line stopping there
+// where the hook gave none), or a held compaction was refused or failed when it ran
+// (`notCompacted`, with the compaction's own answer). Either way it can be sent again.
 type QueueItemNotDeliveredReason =
   | { kind: "timedOut" }
   | { kind: "failed" }
-  | { kind: "refusedByHook"; words: string }
+  | { kind: "refusedByHook"; words?: string }
   | { kind: "notCompacted"; compaction: CompactionNotApplied };
 
 // Why the provider refused a person's message, which went back to them as a failed send, its
