@@ -20,14 +20,11 @@ use sidekicks_provider::driver::contract::account::{
     ObservedAccountIdentity, ProviderAccountFigures, ProviderObservation,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::session_control::auth_probe::DriverAuthProbeStatus;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::account::auth_file::{CodexAuthFile, read_codex_auth_file};
 use crate::account::{CodexAccountLegs, account_service_home, switch};
-use crate::auth_status::{
-    CODEX_AUTH_PROBE_TIMEOUT, CodexAccountReading, read_codex_account, read_codex_auth_status,
-};
+use crate::auth_status::{CODEX_AUTH_PROBE_TIMEOUT, CodexAccountReading, read_codex_account};
 use crate::rate_limits::{CodexRateLimitFiling, CodexRateLimitRead};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
@@ -219,14 +216,13 @@ async fn read_limits(
             account: read_naming_account(service).await,
         }),
         Err(CodexError::ProviderRequest { message, .. }) => {
-            let status = read_codex_auth_status(&*service.connection()?, CODEX_AUTH_PROBE_TIMEOUT)
-                .await?
-                .status;
+            let account =
+                read_codex_account(&*service.connection()?, CODEX_AUTH_PROBE_TIMEOUT).await?;
             Ok(LimitsRead::Refused {
-                observation: match status {
-                    DriverAuthProbeStatus::Unauthenticated => ProviderObservation::SignInGone,
-                    DriverAuthProbeStatus::Authenticated => ProviderObservation::RefusedInBand,
-                    DriverAuthProbeStatus::Indeterminate => ProviderObservation::Unanswered,
+                observation: match account {
+                    CodexAccountReading::SignedOut => ProviderObservation::SignInGone,
+                    CodexAccountReading::SignedIn { .. } => ProviderObservation::RefusedInBand,
+                    CodexAccountReading::Unreadable => ProviderObservation::Unanswered,
                 },
                 is_sign_in_refused: message.contains(CODEX_SIGN_IN_REFUSED_STATUS),
             })

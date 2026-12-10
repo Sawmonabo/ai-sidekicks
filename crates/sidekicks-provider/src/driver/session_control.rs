@@ -4,8 +4,7 @@
 //! new session starts at, the live permission-level and mode moves, a revoked rule's removal, the
 //! session's goal, the commands the daemon answers itself, the side question and the review, the
 //! hand-over brief's summary, the followed command list, the move onto a fork or a new provider
-//! build, and the purge of the provider's own copy of its conversations; the sign-in probe's answer
-//! is in [`auth_probe`].
+//! build, and the purge of the provider's own copy of its conversations.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -52,7 +51,6 @@ use crate::driver::idle_sleep::KeptSchedule;
 use crate::driver::mcp_server::status::McpServerStatusProducer;
 use crate::driver::session_control::held_run_continue::HeldRunContinue;
 
-pub mod auth_probe;
 mod held_calls;
 pub mod held_run_continue;
 mod subagent_policy;
