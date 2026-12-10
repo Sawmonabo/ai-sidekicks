@@ -14,10 +14,13 @@ use sidekicks_contracts::agent::provider_binding::{
 };
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::driver::contract::account::FirstRequestAfterMove;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::params_and_results::ListModesParams;
 use sidekicks_session::run::agent::SessionLead;
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventLinkage,
@@ -40,6 +43,66 @@ impl AccountSwitch {
         self.record_changed(&lead, &to, &actor).await;
         self.move_level_where_unavailable(&lead, &to).await;
         Arc::clone(self).watch_first_request(lead, to, actor, first_request)
+    }
+
+    // Moves a lead at `reviewed` to `ask` where its model lists no `reviewed` on `to`, then posts
+    // the notice naming the level it left.
+    async fn move_level_where_unavailable(&self, lead: &LandingLead, to: &ProviderAccountId) {
+        if lead.level != PermissionLevel::Reviewed {
+            return;
+        }
+        let session_id = lead.session_id;
+        let binding = &lead.lead.binding;
+        let Ok(driver) = self.deps.providers.lookup(&binding.provider_name) else {
+            return;
+        };
+        // No session is named, so the list is read on `to` rather than the process's own catalog.
+        let modes = match driver
+            .list_modes(ListModesParams {
+                session_id: None,
+                provider_account_id: Some(to.clone()),
+                model: Some(lead.lead.running_model.clone()),
+            })
+            .await
+        {
+            Ok(modes) => modes,
+            Err(error) => {
+                tracing::warn!(
+                    %session_id,
+                    error = &error as &(dyn Error + 'static),
+                    "the levels of a switched session's new account could not be read"
+                );
+                return;
+            }
+        };
+        let reviewed = <&'static str>::from(PermissionLevel::Reviewed);
+        if modes.iter().any(|mode| mode.id.as_str() == reviewed) {
+            return;
+        }
+        if let Err(error) = self
+            .deps
+            .level_moves
+            .change_level(session_id, PermissionLevel::Ask)
+            .await
+        {
+            tracing::warn!(
+                %session_id,
+                error = &*error as &(dyn Error + 'static),
+                "a switched session's level its new account cannot run was not moved"
+            );
+            return;
+        }
+        append_settlement(
+            &self.deps.appender,
+            session_id,
+            &SessionEvent::SessionNoticePosted(SessionNoticePostedPayload::Notice(
+                SessionNotice::LevelUnavailable {
+                    session_id,
+                    level: PermissionLevel::Reviewed,
+                },
+            )),
+        )
+        .await;
     }
 
     // Waits for a moved lead's first request on `to`: one the provider refused for the new

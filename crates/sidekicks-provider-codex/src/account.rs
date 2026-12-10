@@ -272,16 +272,6 @@ impl ProviderSwitchLegs for CodexAccountLegs {
     ) -> BoxFuture<'_, Vec<Result<SessionAccountMove, (SessionId, DriverError)>>> {
         switch::move_codex_sessions(self, to, sessions, actor, accepted).boxed()
     }
-
-    // Every conversation's binding names the Codex home that holds it from its start, so there is
-    // nothing to keep.
-    fn keep_conversation_homes(
-        &self,
-        _folders: ProviderAccountFolders,
-        _sessions: Vec<SessionToMove>,
-    ) -> BoxFuture<'_, Vec<(SessionId, DriverError)>> {
-        futures::future::ready(Vec::new()).boxed()
-    }
 }
 
 impl ProviderMemoryImportLegs for CodexAccountLegs {

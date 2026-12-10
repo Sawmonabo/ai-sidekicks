@@ -229,7 +229,7 @@ impl ClaudeSessionEstablishment {
             began_at: Timestamp::now(),
         };
         let output_speed = params.output_speed.map(FreeFormText::into_string);
-        let spawned_version = self
+        let (runtime_metadata, spawned_version) = self
             .spawn_on_command_channel(session_id, async |command_channel| {
                 let start = self
                     .compose_start(
@@ -244,7 +244,8 @@ impl ClaudeSessionEstablishment {
                         ClaudeUsageEstablishment::Fresh,
                     )
                     .await?;
-                self.bring_up(start).await
+                let home = start.legs.conversation_home_record();
+                Ok((home, self.bring_up(start).await?))
             })
             .await?;
         // Claude Code resumes by the conversation's id, so the handle is that id.
@@ -252,6 +253,7 @@ impl ClaudeSessionEstablishment {
             resume_handle: provider_session_id.clone(),
             provider_session_id,
             spawned_version,
+            runtime_metadata,
         })
     }
 

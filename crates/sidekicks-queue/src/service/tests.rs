@@ -11,7 +11,7 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::future::{self, BoxFuture};
 use rusqlite::params;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sidekicks_contracts::approval::ApprovalRequestId;
 use sidekicks_contracts::daemon::recovery::DaemonRecoveryHaltedRun;
 use sidekicks_contracts::event::registry::SessionEventType;
@@ -192,6 +192,7 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
                 provider_session_id: "provider-session".to_owned(),
                 resume_handle: "conversation-1".to_owned(),
                 spawned_version: spawned_build("1.0.0", "/opt/provider/bin"),
+                runtime_metadata: Map::new(),
             })
         }
         .boxed()

@@ -71,6 +71,7 @@ use crate::daemon::process::start::error::DaemonStartError;
 use crate::daemon::process::stop::{DaemonStopFailure, end_start_tasks};
 use crate::ipc::handlers::provider_account::ProviderAccountMethodSources;
 use crate::ipc::handlers::provider_account::notifications::ProviderAccountNotifications;
+use crate::orchestration::account_switch::follow::SwitchAccountStarts;
 use crate::orchestration::account_switch::move_record::SessionAccountMoveRecord;
 use crate::orchestration::account_switch::{AccountSwitch, AccountSwitchDeps};
 
@@ -291,11 +292,18 @@ pub(crate) async fn build_provider_account_plane(
         account_reader: Arc::clone(&reader),
         switch_legs,
         providers: Arc::clone(&providers),
-        level_moves: provider_sessions,
+        level_moves: Arc::clone(&provider_sessions) as _,
         appender,
         reads: Arc::clone(&reads),
         read_damaged_from_sequence,
     }));
+    // Each session's start waits on the switch's hold, and a failed resume asks its follow again.
+    provider_sessions
+        .register_account_starts(Arc::new(SwitchAccountStarts::new(
+            &account_switch,
+            machine_device_id.clone(),
+        )))
+        .expect("the provider sessions take their account switch here alone");
     let account_move_record = Arc::new(SessionAccountMoveRecord::new(
         &account_switch,
         machine_device_id.clone(),

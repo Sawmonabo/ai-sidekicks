@@ -58,15 +58,17 @@ use sidekicks_session::run::session_posture::SessionPostureSource;
 use sidekicks_session::run::stored_leg::read_session_leg;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::port_registration::PortRegistration;
+use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 
+use crate::provider_session::account_starts::SessionAccountStarts;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::held_run_continue::{HandedContinue, OrphanedAnswerSource};
 use crate::provider_session::resumed_runs::ResumedRunsIngress;
 
+pub mod account_starts;
 mod continue_refusal;
 pub mod controls;
 pub mod errors;
@@ -204,6 +206,8 @@ pub struct ProviderSessions {
     // The driver of each session's unrecorded fork whose close failed, which runs until a close
     // of it succeeds.
     unclosed_forks: Mutex<HashMap<SessionId, Arc<dyn ProviderDriver>>>,
+    // The account switch each start waits on and each resume failed on a removed account asks.
+    account_starts: PortRegistration<Arc<dyn SessionAccountStarts>>,
 }
 
 impl ProviderSessions {
@@ -214,7 +218,18 @@ impl ProviderSessions {
             opened: Mutex::new(HashMap::new()),
             handed_continues: Mutex::new(HashMap::new()),
             unclosed_forks: Mutex::new(HashMap::new()),
+            account_starts: PortRegistration::new("session account starts"),
         }
+    }
+
+    /// Registers the account switch every start waits on while a sign-in or a reset holds its
+    /// account, and that a resume failed on a removed account asks to follow its provider's
+    /// current account. Fails once one is registered.
+    pub fn register_account_starts(
+        &self,
+        starts: Arc<dyn SessionAccountStarts>,
+    ) -> Result<(), PortRegistrationError> {
+        self.account_starts.register(starts)
     }
 
     /// The epoch cursors of every session's bindings, which name the binding a session runs on now
@@ -250,7 +265,8 @@ impl ProviderSessions {
     /// Opens the session's provider session for `run_id`, its first admitted run, when this process
     /// has not opened it: resumed from the session's newest conversation where it has one, else
     /// created, with the binding `run_id` runs on, once an unrecorded fork of the session left
-    /// running is closed. Fails with [`ProviderSessionError::Closed`] or
+    /// running is closed, and once no sign-in or reset holds the account it starts on, as a
+    /// switch's move waits. Fails with [`ProviderSessionError::Closed`] or
     /// [`ProviderSessionError::BeingDeleted`] for a closed session, with nothing spawned, with
     /// [`ProviderSessionError::UnclosedFork`] while that fork's close fails, with
     /// [`ProviderSessionError::ResumeRefused`] for a resume the provider refused, and as the
@@ -262,6 +278,12 @@ impl ProviderSessions {
         session_id: SessionId,
         run_id: RunId,
     ) -> Result<(), ProviderSessionError> {
+        let _account_free = if self.is_opened(session_id) {
+            None
+        } else {
+            self.hold_start_account_free(session_id, Some(run_id))
+                .await?
+        };
         let hold = self.deps.transition_lock.acquire(session_id).await;
         // Read under the lock, so a close that ran first has written `session.closed`, and before
         // the opened entry, which that event's listener drops only later.
@@ -534,7 +556,7 @@ impl ProviderSessions {
                 spawned_version: handle.spawned_version,
                 resume_handle: Some(handle.resume_handle),
                 spawn_config,
-                runtime_metadata: Map::new(),
+                runtime_metadata: handle.runtime_metadata,
             })
             .await;
         if let Err(unrecorded) = recorded {

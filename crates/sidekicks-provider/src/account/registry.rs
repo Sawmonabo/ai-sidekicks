@@ -418,7 +418,7 @@ impl ProviderAccountRegistry {
         let data_folder = self.data_folder.clone();
         run_on_blocking_thread(move || clear_minted_mark(&data_folder, &minted.account_id))
             .await
-            .map_err(ProviderAccountRegistryError::CredentialHome)
+            .map_err(ProviderAccountRegistryError::from)
     }
 
     /// Every registered account, or `provider`'s alone, oldest first. Fails when the accounts

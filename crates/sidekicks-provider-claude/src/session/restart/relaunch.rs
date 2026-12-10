@@ -8,7 +8,6 @@ use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
 use sidekicks_provider::driver::error_causes::UNSPECIFIED_PROVIDER_FAILURE_DETAIL;
 use sidekicks_provider::driver::idle_sleep::SessionSleepState;
@@ -19,12 +18,10 @@ use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 
 use super::ClaudeSessionRestarts;
-use crate::session::conversation_home::claude_conversation_home_metadata;
 use crate::session::establishment::ClaudeResumeAnswer;
 use crate::session::slots::ClaudeCloseStart;
 use crate::session::state::LiveClaudeSession;
 use crate::session::ultracode::relaunch_claude_options;
-use crate::spawn::environment::claude_config_folder;
 
 impl ClaudeSessionRestarts {
     /// Resumes through the establishment, which is gone only once the driver is, under a binding
@@ -176,8 +173,7 @@ pub(super) fn compose_claude_relaunch(live: &LiveClaudeSession) -> Option<Resume
         // Claude Code's model id names its window, so the driver keeps no figure of its own.
         larger_window: None,
         // The home its process wrote the conversation into, whichever account it runs on now.
-        runtime_metadata: claude_config_folder(&legs.spawn_environment, PathRules::NATIVE)
-            .map_or_default(|home| claude_conversation_home_metadata(&home)),
+        runtime_metadata: legs.conversation_home_record(),
         mode: settings.session_mode,
         execution_posture: settings.execution_posture,
         output_speed: settings

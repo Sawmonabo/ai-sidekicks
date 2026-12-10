@@ -500,6 +500,7 @@ async fn remove_record_and_folder(
         sidekicks_platforms::remove_tree(&folder)
     })
     .await
+    .map_err(io::Error::from)
 }
 
 // The entries the tree's index in `record_folder` lists, for the pass's budget; an index that

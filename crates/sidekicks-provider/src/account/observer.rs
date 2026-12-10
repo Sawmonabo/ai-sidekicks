@@ -119,8 +119,8 @@ pub struct ProviderAccountObserverDeps {
     pub usage: Arc<dyn UsageSink>,
     /// Whether a turn is live on an account.
     pub live_turns: Arc<dyn AccountLiveTurns>,
-    /// The accounts with a sign-in, a switch onto them or a home's reset in flight, which no read
-    /// runs on.
+    /// The accounts with a sign-in, a switch onto them, a session's start on them or a home's reset
+    /// in flight, which no read runs on.
     pub accounts_in_flight: Arc<AccountsInFlight>,
     /// The lock every act in an account's home takes.
     pub home_lock: Arc<AccountHomeLock>,

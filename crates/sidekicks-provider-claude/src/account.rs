@@ -27,7 +27,6 @@ use sidekicks_provider::driver::{
 };
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
 use crate::rate_limit_windows::ClaudeUsageProbeModels;
 use crate::session::establishment::ClaudeSessionEstablishment;
@@ -59,14 +58,13 @@ struct ClaudeAccountProcessSources(HelperModeServices);
 /// process on an account's home starts from, and the driver's launcher, which every Claude Code
 /// process the driver keeps starts through; the driver's models each account's limits read
 /// names, which its sessions' events read their windows by; and what a switch moves: the
-/// driver's sessions, their bindings, the stored bindings it reads and the accounts they read.
+/// driver's sessions and their bindings, and the ports a resupplied token's relaunch reports to.
 pub(crate) struct ClaudeAccountLegs {
     sources: ClaudeAccountProcessSources,
     launcher: Arc<ClaudeProcessLauncher>,
     usage_probe_models: Arc<ClaudeUsageProbeModels>,
     sessions: OnceLock<Weak<ClaudeSessionEstablishment>>,
     bindings: Arc<dyn RuntimeBindingWriter>,
-    pool: Arc<DatabaseReadPool>,
     ports: Arc<DriverPorts>,
 }
 
@@ -85,7 +83,6 @@ impl ClaudeAccountLegs {
             usage_probe_models,
             sessions: OnceLock::new(),
             bindings: Arc::clone(&services.runtime_bindings),
-            pool: Arc::clone(&services.pool),
             ports: Arc::clone(&services.ports),
         }
     }
@@ -205,14 +202,6 @@ impl ProviderSwitchLegs for ClaudeAccountLegs {
         accepted: SwitchMovesAccepted,
     ) -> BoxFuture<'_, Vec<Result<SessionAccountMove, (SessionId, DriverError)>>> {
         switch::move_claude_sessions(self, from, to, sessions, accepted).boxed()
-    }
-
-    fn keep_conversation_homes(
-        &self,
-        folders: ProviderAccountFolders,
-        sessions: Vec<SessionToMove>,
-    ) -> BoxFuture<'_, Vec<(SessionId, DriverError)>> {
-        switch::keep_claude_conversation_homes(self, folders, sessions).boxed()
     }
 }
 

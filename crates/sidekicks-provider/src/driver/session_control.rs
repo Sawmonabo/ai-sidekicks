@@ -589,6 +589,9 @@ pub struct ProviderSessionHandle {
     /// The build the session's own process reported when the create started it, which the
     /// binding records.
     pub spawned_version: SpawnedVersionBindingCarriers,
+    /// The recovery data the new binding keeps from the conversation's start, which every later
+    /// binding of the conversation carries and a resume hands back.
+    pub runtime_metadata: Map<String, Value>,
 }
 
 /// What a resume did, built by the driver from provider output. A failed resume carries why and

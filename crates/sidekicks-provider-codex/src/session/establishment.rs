@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use serde_json::Map;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
@@ -365,6 +366,7 @@ impl CodexSessionEstablishment {
             provider_session_id: thread.session_id,
             resume_handle: thread.id,
             spawned_version: to_binding_version_carriers(&version),
+            runtime_metadata: Map::new(),
         };
         Ok((
             handle,

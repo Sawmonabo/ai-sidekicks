@@ -351,6 +351,13 @@ impl ProviderSessions {
             Relaunch::Resume | Relaunch::Continue => driver.resume_session(params).await,
             Relaunch::Restart => driver.restart_session(params).await,
         };
+        // A leg a failed follow left on a removed account has the follow asked again.
+        if !matches!(
+            answered,
+            Ok(DriverResumeResult::Resumed { .. } | DriverResumeResult::Deferred { .. })
+        ) {
+            self.follow_if_leg_account_gone(&leg);
+        }
         let answer = match answered {
             Ok(answer) => answer,
             Err(error) => {

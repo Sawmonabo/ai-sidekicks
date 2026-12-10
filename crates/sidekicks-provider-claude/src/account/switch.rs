@@ -11,30 +11,21 @@ use futures::future::join_all;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::PathRules;
-use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     FirstRequestAfterMove, SessionAccountMove, SessionToMove, SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
-use sidekicks_provider::runtime_binding::store::{RuntimeBindingStoreError, read_binding};
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
-use sidekicks_store::database::connection::read_pool::ReadLength;
 use tokio::sync::oneshot;
 
 use super::ClaudeAccountLegs;
 use crate::delivery::stream::ClaudeFirstRequest;
-use crate::session::conversation_home::{
-    ClaudeConversationHomeKeep, claude_conversation_home_metadata, read_claude_conversation_home,
-};
 use crate::session::establishment::ClaudeSessionEstablishment;
 use crate::session::restart::ClaudeSessionStanding;
 use crate::session::restart::account_move::{
     ClaudeAccountLanding, ClaudeAccountMoveAsker, ClaudeLegBinding,
 };
-use crate::session::state::LiveClaudeSession;
-use crate::spawn::environment::claude_config_folder;
 
 // A session's move once asked: landed already, or waiting in the restarts for its relaunch.
 enum ClaudeMoveAsked {
@@ -97,24 +88,6 @@ pub(super) async fn move_claude_sessions(
     .await
 }
 
-/// Records through `legs` the home on `folders`, of an account about to be removed, in the binding
-/// of each of `sessions` that names none yet, all at once, as
-/// [`sidekicks_provider::driver::contract::account::ProviderSwitchLegs::keep_conversation_homes`]
-/// says.
-pub(super) async fn keep_claude_conversation_homes(
-    legs: &ClaudeAccountLegs,
-    folders: ProviderAccountFolders,
-    sessions: Vec<SessionToMove>,
-) -> Vec<(SessionId, DriverError)> {
-    let kept = join_all(sessions.iter().map(|session| async {
-        keep_stored_home(legs, session, Some(&folders))
-            .await
-            .map_err(|error| (session.session_id, error))
-    }))
-    .await;
-    kept.into_iter().filter_map(Result::err).collect()
-}
-
 // Asks one session's move: a session with no live process moves at once, a live one's relaunch
 // is asked of the restarts.
 async fn ask_claude_move(
@@ -129,14 +102,12 @@ async fn ask_claude_move(
         .and_then(Weak::upgrade)
         .ok_or_else(|| DriverError::Internal("the Claude Code driver has stopped".into()))?;
     let restarts = &establishment.task_services.restarts;
-    let live = loop {
+    loop {
         match restarts.standing(session.session_id) {
-            ClaudeSessionStanding::Live(live) => break live,
+            ClaudeSessionStanding::Live(_) => break,
             // Its restart composes its start from the moved account, as does its next open. The
-            // binding names the home and moves first, so a failure leaves the restart on `from`
-            // with it.
+            // binding moves first, so a failure leaves the restart on `from` with it.
             ClaudeSessionStanding::Held { ended, .. } => {
-                keep_process_home(legs, &session, &ended).await?;
                 let is_moved = move_held_binding(&*legs.bindings, &session, &from, &to, || {
                     restarts.move_held_account(&ended, to.clone())
                 })
@@ -152,7 +123,6 @@ async fn ask_claude_move(
                 settled.wait().await;
             }
             ClaudeSessionStanding::Down => {
-                keep_stored_home(legs, &session, None).await?;
                 move_binding(&*legs.bindings, &session, &to).await?;
                 return Ok(ClaudeMoveAsked::Landed(SessionAccountMove::unobserved(
                     session.session_id,
@@ -160,8 +130,7 @@ async fn ask_claude_move(
                 )));
             }
         }
-    };
-    keep_process_home(legs, &session, &live).await?;
+    }
     // The lead's binding moves just before the new process starts, after every frame of the turn
     // the relaunch waited for, so each reading of that turn stays on the account it ran on.
     let leg = ClaudeLegBinding {
@@ -255,70 +224,6 @@ impl ClaudeHandBack {
             .await
             .map(drop)
     }
-}
-
-// Records in the lead's binding the home `process` wrote the session's conversation into, every
-// other member of its recovery data kept, before the binding moves off the account whose home it
-// may be, so every later resume finds it there. Fails as the binding cannot be read or written.
-async fn keep_process_home(
-    legs: &ClaudeAccountLegs,
-    session: &SessionToMove,
-    process: &LiveClaudeSession,
-) -> Result<(), DriverError> {
-    let home = claude_config_folder(
-        &process.spawn_bound_legs.spawn_environment,
-        PathRules::NATIVE,
-    )
-    .ok_or_else(|| DriverError::Internal("the session's process names no home".into()))?;
-    let keep = ClaudeConversationHomeKeep {
-        pool: Arc::clone(&legs.pool),
-        home,
-    };
-    keep.keep_in(&*legs.bindings, session.binding_id.clone())
-        .await
-        .map_err(DriverError::Internal)
-}
-
-// Records in the lead's stored binding the home of the account it names where its recovery data
-// names no home yet: the home its conversation was written into, on `folders` where given, as for
-// an account about to be removed, else resolved. Fails closed where the binding has no row or
-// that account's home is gone.
-async fn keep_stored_home(
-    legs: &ClaudeAccountLegs,
-    session: &SessionToMove,
-    folders: Option<&ProviderAccountFolders>,
-) -> Result<(), DriverError> {
-    let binding_id = session.binding_id.clone();
-    let binding = legs
-        .pool
-        .read(ReadLength::Short, move |reader| {
-            read_binding(reader, &binding_id).map_err(RuntimeBindingStoreError::from)
-        })
-        .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))?
-        .ok_or_else(|| DriverError::Internal("the session's lead binding has no row".into()))?;
-    if read_claude_conversation_home(&binding.runtime_metadata).is_some() {
-        return Ok(());
-    }
-    let folders = match folders {
-        Some(folders) => folders.clone(),
-        None => {
-            legs.ports
-                .provider_accounts
-                .require_port()
-                .map_err(|error| DriverError::Internal(Box::new(error)))?
-                .resolve_account_folders(binding.spawn_config.provider_account_id)
-                .await?
-        }
-    };
-    let mut runtime_metadata = binding.runtime_metadata;
-    runtime_metadata.extend(claude_conversation_home_metadata(
-        &folders.configuration_folder,
-    ));
-    legs.bindings
-        .keep_recovery_data(session.binding_id.clone(), runtime_metadata)
-        .await
-        .map_err(DriverError::Internal)
 }
 
 // The binding the session's lead runs on, moved onto `provider_account_id`'s account at once, for
