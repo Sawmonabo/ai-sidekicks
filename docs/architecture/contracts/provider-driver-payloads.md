@@ -825,7 +825,7 @@ type RecoveryCondition = "recoveryNeeded" | "reauthRequired";
 // known to be limited", never "known not to be limited". The signal is a wire shape, so its Rust
 // type lives in `crates/sidekicks-contracts` (`provider/driver/usage_limit.rs`, which Plan-003
 // T3.44 EXTEND creates; the generated TypeScript keeps
-// `packages/contracts/src/provider/driver/usage-limit.ts`), beside `RecoveryCondition`'s: it rides
+// `crates/sidekicks-contracts/js/src/generated/provider/driver/usage-limit.ts`), beside `RecoveryCondition`'s: it rides
 // `agent.run.failed`'s `failureCause` (Spec-005 §Run Lifecycle), where a reload redraws the limit
 // row from the stored record, and the workflow park reads the same shape. No member is
 // provider-verbatim — `cause` is a closed literal the driver selects and `resetsAt` a timestamp it

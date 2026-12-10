@@ -65,7 +65,7 @@ The field is carried across the [Plan-005](../../plans/005-local-ipc-and-daemon-
 ^[0-9]{4}-[0-9]{2}-[0-9]{2}$
 ```
 
-**Current value**: `"2026-05-01"` — the date string is the V1 protocol version. The supported set is one list, `SUPPORTED_PROTOCOL_VERSIONS` in `crates/sidekicks-contracts/src/jsonrpc/negotiation.rs`, written into the generated `packages/contracts/src/jsonrpc/negotiation.ts`: the daemon accepts exactly it and a client offers exactly it in `connection.initialize`. It is `["2026-05-01"]` for V1; a later revision advances the date and appends it, keeping the version before it, so an app and a service one release apart agree.
+**Current value**: `"2026-05-01"` — the date string is the V1 protocol version. The supported set is one list, `SUPPORTED_PROTOCOL_VERSIONS` in `crates/sidekicks-contracts/src/jsonrpc/negotiation.rs`, written into the generated `crates/sidekicks-contracts/js/src/generated/jsonrpc/negotiation.ts`: the daemon accepts exactly it and a client offers exactly it in `connection.initialize`. It is `["2026-05-01"]` for V1; a later revision advances the date and appends it, keeping the version before it, so an app and a service one release apart agree.
 
 **Ordering convention**: ISO 8601 date-strings are lexicographically equivalent to chronologically ordered. The protocol negotiation picks the greatest version by plain string order, with no separate semver parser. Floor / ceiling discrimination uses the same lex order against the daemon's supported set.
 

@@ -130,10 +130,10 @@ importers:
     dependencies:
       '@ai-sidekicks/client-sdk':
         specifier: workspace:*
-        version: link:../../packages/client-sdk
+        version: link:../../crates/sidekicks-client-addon/js
       '@ai-sidekicks/contracts':
         specifier: workspace:*
-        version: link:../../packages/contracts
+        version: link:../../crates/sidekicks-contracts/js
       commander:
         specifier: 15.0.0
         version: 15.0.0
@@ -152,7 +152,7 @@ importers:
     dependencies:
       '@ai-sidekicks/client-sdk':
         specifier: workspace:*
-        version: link:../../packages/client-sdk
+        version: link:../../crates/sidekicks-client-addon/js
       electron-updater:
         specifier: 6.8.10
         version: 6.8.10
@@ -162,13 +162,13 @@ importers:
     devDependencies:
       '@ai-sidekicks/compression':
         specifier: workspace:*
-        version: link:../../packages/compression
+        version: link:../../crates/sidekicks-compression/js
       '@ai-sidekicks/contracts':
         specifier: workspace:*
-        version: link:../../packages/contracts
+        version: link:../../crates/sidekicks-contracts/js
       '@ai-sidekicks/search-ranking':
         specifier: workspace:*
-        version: link:../../packages/search-ranking
+        version: link:../../crates/sidekicks-search/js
       '@base-ui/react':
         specifier: 1.8.0
         version: 1.8.0(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
@@ -365,6 +365,45 @@ importers:
         specifier: 5.0.15
         version: 5.0.15(@types/react@19.3.0)(react@19.3.0)(use-sync-external-store@1.7.0(react@19.3.0))
 
+  crates/sidekicks-client-addon/js:
+    devDependencies:
+      '@ai-sidekicks/contracts':
+        specifier: workspace:*
+        version: link:../../sidekicks-contracts/js
+      '@napi-rs/cli':
+        specifier: 3.10.12
+        version: 3.10.12(@emnapi/core@2.0.0-beta.3)(@emnapi/runtime@2.0.0-beta.3)(@types/node@26.6.3)(emnapi@1.11.3(node-addon-api@8.9.2))
+      vitest:
+        specifier: catalog:testing
+        version: 4.1.11(@types/node@26.6.3)(@vitest/browser-playwright@4.1.11)(@vitest/coverage-v8@4.1.11)(happy-dom@20.11.15)(vite@8.3.1(@types/node@26.6.3)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.105.1)(yaml@2.9.1))
+
+  crates/sidekicks-compression/js: {}
+
+  crates/sidekicks-contracts/js:
+    dependencies:
+      ajv:
+        specifier: 8.20.0
+        version: 8.20.0
+      unicode-case-folding:
+        specifier: 1.1.2
+        version: 1.1.2
+    devDependencies:
+      '@vitest/coverage-v8':
+        specifier: catalog:testing
+        version: 4.1.11(@vitest/browser@4.1.11)(vitest@4.1.11)
+      json-schema-to-typescript:
+        specifier: 16.0.0
+        version: 16.0.0
+      prettier:
+        specifier: ~3.8.5
+        version: 3.8.5
+      vitest:
+        specifier: catalog:testing
+        version: 4.1.11(@types/node@26.6.3)(@vitest/browser-playwright@4.1.11)(@vitest/coverage-v8@4.1.11)(happy-dom@20.11.15)(vite@8.3.1(@types/node@26.6.3)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.105.1)(yaml@2.9.1))
+      zod:
+        specifier: 'catalog:'
+        version: 4.6.5
+
   crates/sidekicks-daemon/js:
     dependencies:
       '@shikijs/langs':
@@ -390,50 +429,13 @@ importers:
         specifier: 1.32.22
         version: 1.32.22
 
-  packages/client-sdk:
-    devDependencies:
-      '@ai-sidekicks/contracts':
-        specifier: workspace:*
-        version: link:../contracts
-      '@napi-rs/cli':
-        specifier: 3.10.12
-        version: 3.10.12(@emnapi/core@2.0.0-beta.3)(@emnapi/runtime@2.0.0-beta.3)(@types/node@26.6.3)(emnapi@1.11.3(node-addon-api@8.9.2))
-      vitest:
-        specifier: catalog:testing
-        version: 4.1.11(@types/node@26.6.3)(@vitest/browser-playwright@4.1.11)(@vitest/coverage-v8@4.1.11)(happy-dom@20.11.15)(vite@8.3.1(@types/node@26.6.3)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.105.1)(yaml@2.9.1))
-
-  packages/compression: {}
-
-  packages/contracts:
-    dependencies:
-      ajv:
-        specifier: 8.20.0
-        version: 8.20.0
-      unicode-case-folding:
-        specifier: 1.1.2
-        version: 1.1.2
-    devDependencies:
-      '@vitest/coverage-v8':
-        specifier: catalog:testing
-        version: 4.1.11(@vitest/browser@4.1.11)(vitest@4.1.11)
-      json-schema-to-typescript:
-        specifier: 16.0.0
-        version: 16.0.0
-      prettier:
-        specifier: ~3.8.5
-        version: 3.8.5
-      vitest:
-        specifier: catalog:testing
-        version: 4.1.11(@types/node@26.6.3)(@vitest/browser-playwright@4.1.11)(@vitest/coverage-v8@4.1.11)(happy-dom@20.11.15)(vite@8.3.1(@types/node@26.6.3)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.105.1)(yaml@2.9.1))
-      zod:
-        specifier: 'catalog:'
-        version: 4.6.5
+  crates/sidekicks-search/js: {}
 
   packages/control-plane:
     dependencies:
       '@ai-sidekicks/contracts':
         specifier: workspace:*
-        version: link:../contracts
+        version: link:../../crates/sidekicks-contracts/js
       '@trpc/server':
         specifier: ^11.19.0
         version: 11.19.0(@typescript/typescript6@6.0.2)
@@ -507,13 +509,13 @@ importers:
     dependencies:
       '@ai-sidekicks/contracts':
         specifier: workspace:*
-        version: link:../contracts
+        version: link:../../crates/sidekicks-contracts/js
       '@ai-sidekicks/search-index':
         specifier: workspace:*
         version: link:../search-index
       '@ai-sidekicks/search-ranking':
         specifier: workspace:*
-        version: link:../search-ranking
+        version: link:../../crates/sidekicks-search/js
       '@anthropic-ai/sandbox-runtime':
         specifier: 0.0.78
         version: 0.0.78
@@ -683,8 +685,6 @@ importers:
       '@napi-rs/cli':
         specifier: 3.10.8
         version: 3.10.8(@emnapi/core@1.9.2)(@emnapi/runtime@1.9.2)(@types/node@26.6.3)(emnapi@1.11.3(node-addon-api@8.9.2))
-
-  packages/search-ranking: {}
 
 packages:
 

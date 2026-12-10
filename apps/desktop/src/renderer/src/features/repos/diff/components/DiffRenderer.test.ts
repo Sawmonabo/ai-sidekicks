@@ -76,7 +76,7 @@ describe("diff renderer — the view controls it is handed", () => {
       ...SMALL_DIFF,
       files: [
         {
-          path: "packages/contracts/src/budget.ts",
+          path: "crates/sidekicks-contracts/js/src/budget.ts",
           change: { kind: "modified" as const },
           hunks: [
             {

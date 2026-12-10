@@ -19,8 +19,8 @@
 // This config spreads the root `eslint.config.mjs` first, so it inherits the `@eslint/js` and
 // `typescript-eslint` baselines, the repo-wide `ignores`, the shared `languageOptions` and the enum
 // and `export *` bans (which every block below that sets `no-restricted-syntax` restates). It
-// inherits no `no-restricted-imports`: the root's blocks are path-scoped to `packages/`, so every
-// import restriction that applies here is declared below in full.
+// inherits no `no-restricted-imports`: the root's blocks are path-scoped to the crates' TypeScript
+// packages, so every import restriction that applies here is declared below in full.
 //
 // Flat-config resolution: for a file, ESLint applies the last config object whose `files` match,
 // and an object that supplies rule options replaces the earlier options wholesale, with no deep

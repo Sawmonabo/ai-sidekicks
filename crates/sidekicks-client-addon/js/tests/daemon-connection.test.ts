@@ -17,7 +17,7 @@ import { connect, type DaemonClient, type StreamEvent } from "../index.js";
 
 /** The workspace's development build of the daemon's program. */
 const DAEMON_PROGRAM = fileURLToPath(
-  new URL("../../../target/debug/sidekicks-daemon", import.meta.url),
+  new URL("../../../../target/debug/sidekicks-daemon", import.meta.url),
 );
 
 /** The longest the daemon may take to start, as the daemon's own tests allow it. */

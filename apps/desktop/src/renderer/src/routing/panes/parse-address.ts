@@ -100,7 +100,7 @@ export function parsePaneAddress(
  *
  * The id is held to the app's one identifier grammar, the same predicate the durable layout
  * snapshot is written through, so route resolution never admits an id the layout path refuses.
- * `packages/contracts` has no schema for it: `EntityRef.id` is kind-agnostic and wire-verbatim.
+ * `crates/sidekicks-contracts/js` has no schema for it: `EntityRef.id` is kind-agnostic and wire-verbatim.
  * A workflow run is Review's comparison and must carry both snapshot points; anything else a
  * candidate carries is dropped.
  */

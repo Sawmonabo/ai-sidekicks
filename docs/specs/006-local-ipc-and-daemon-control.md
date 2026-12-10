@@ -134,7 +134,7 @@ On a Mac, `sidekicks daemon install --while-signed-out` swaps the per-user login
 - Every request (except health checks) must include a `protocolVersion` field carrying an ISO 8601 date-string in `YYYY-MM-DD` form (per [API Payload Contracts](../architecture/contracts/api-payload-contracts.md)); the daemon checks it once per request, at its one admission site. A notification or response that carries `protocolVersion` is no message and is refused `-32600` with `id: null`.
 - A client notification other than `$/cancelRequest` is dropped, never answered (JSON-RPC 2.0 §4.1). A client response or error response is refused `-32600 Invalid Request`, under its id when that id is within the bound and `id: null` otherwise.
 - Serialization: JSON through serde, decoded and checked against the method table's serde types and garde checks before dispatch. A method's params are one JSON object whose members go by name; params by position (a JSON array, which JSON-RPC 2.0 also allows) are refused as `-32602` `request.paramsInvalid` before dispatch. Bulk bytes ride as attachments beside the JSON, never base64; there is no other binary serialization.
-- The client in `crates/sidekicks-client` wraps JSON-RPC in typed methods drawn from the contracts' method table, decoding each reply with serde and garde; the CLI links it, and the desktop loads it through its Node-API package, `packages/client-sdk`, in a helper process.
+- The client in `crates/sidekicks-client` wraps JSON-RPC in typed methods drawn from the contracts' method table, decoding each reply with serde and garde; the CLI links it, and the desktop loads it through its Node-API package, `crates/sidekicks-client-addon/js`, in a helper process.
 
 ## Default Behavior
 

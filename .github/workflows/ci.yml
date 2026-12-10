@@ -79,7 +79,6 @@ jobs:
             # on the next unrelated run.
             desktop:
               - 'apps/desktop/**'
-              - 'packages/**'
               - 'pnpm-lock.yaml'
               - 'turbo.json'
               # The root settings the desktop's build and tiers run under: the root manifest,
@@ -94,8 +93,9 @@ jobs:
               - '.nvmrc'
               - '.npmrc'
               - 'pnpm-workspace.yaml'
-              # The crates the desktop's build compiles: the compression module, the matcher and the
-              # workflow checks to WebAssembly, and the client's addon with the crates it links.
+              # The crates the desktop's build compiles, each with its TypeScript package in its
+              # `js/` folder: the compression module, the matcher and the workflow checks to
+              # WebAssembly, and the client's addon with the crates it links.
               - 'crates/sidekicks-compression/**'
               - 'crates/sidekicks-search/**'
               - 'crates/sidekicks-contracts/**'
@@ -115,7 +115,7 @@ jobs:
             # entries (the workflows, the lefthook config).
             structure:
               - 'apps/**'
-              - 'packages/**'
+              - 'crates/*/js/**'
               - 'tools/**'
               - 'knip.json'
               - '**/package.json'
@@ -334,19 +334,19 @@ jobs:
       #     packages with no CJS export, so node10 and node16-cjs are ignored (a CJS consumer must
       #     dynamic-import) while node16-from-ESM and bundler stay enforced.
       #
-      # Libraries are found from `packages/*/package.json`, so a new package needs no list edit;
-      # `apps/*` are applications and out of scope, and the packages the Rust port deletes are
-      # skipped.
+      # Libraries are found from `crates/*/js/package.json`, so a new package needs no list edit;
+      # `apps/*` are applications and out of scope, and the daemon's engines are bundled into the
+      # daemon, not a library.
       - name: Validate package public surface (publint + attw)
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           fail=0
           tmp=$(mktemp -d)
-          for pj in packages/*/package.json; do
+          for pj in crates/*/js/package.json; do
             dir=$(dirname "$pj")
-            pkg=$(basename "$dir")
+            pkg=$(basename "$(dirname "$dir")")
             case "$pkg" in
-              control-plane | crypto-paseto | runtime-daemon | search-index) continue ;;
+              sidekicks-daemon) continue ;;
             esac
             echo "::group::$pkg — publint --strict + attw (esm-only)"
             ( cd "$dir" && pnpm exec publint --strict ) || { echo "::error::publint failed for $pkg"; fail=1; }
@@ -753,7 +753,7 @@ jobs:
         with:
           name: coverage-reports
           path: |
-            packages/*/coverage/
+            crates/*/js/coverage/
             apps/*/coverage/
           # 90 days, not the 30-day default: a baseline sampling window can outlive 30 days, and 90
           # is the ceiling for a private repo's default plan.

@@ -61,7 +61,7 @@ function categoryOtherThan(ownCategory: EventCategory): EventCategory {
   return foreign;
 }
 
-/** One canonical envelope, spelled as `packages/contracts` declares it, with a case's overrides. */
+/** One canonical envelope, spelled as `crates/sidekicks-contracts/js` declares it, with a case's overrides. */
 function registeredEnvelope(
   overrides: Readonly<Record<string, unknown>> = {},
 ): Readonly<Record<string, unknown>> {

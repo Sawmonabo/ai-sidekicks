@@ -2,7 +2,7 @@
 
 Typed payload definitions for all named interfaces across all specs. Each contract specifies request shape, response shape, and error shapes in TypeScript notation, the form the generated TypeScript takes.
 
-**Usage:** Implementation agents translate these definitions into Rust types in `crates/sidekicks-contracts` when the shape crosses a boundary between independently built surfaces — the daemon, the desktop app, the CLI, the control plane, the relay, and the phone and web clients — or is a wire enum or schema; the TypeScript types and Ajv validators in `packages/contracts/src/` are generated from them and never edited. A shape this file marks daemon-internal or in-process lives in the daemon's crate that owns it under `crates/`, and one only the control plane uses lives in `crates/sidekicks-control-plane`; this file documents them beside the wire so a reader sees the whole seam. The organization by plan follows the build order recorded in [cross-plan-dependencies.md](../cross-plan-dependencies.md).
+**Usage:** Implementation agents translate these definitions into Rust types in `crates/sidekicks-contracts` when the shape crosses a boundary between independently built surfaces — the daemon, the desktop app, the CLI, the control plane, the relay, and the phone and web clients — or is a wire enum or schema; the TypeScript types and Ajv validators in `crates/sidekicks-contracts/js/src/` are generated from them and never edited. A shape this file marks daemon-internal or in-process lives in the daemon's crate that owns it under `crates/`, and one only the control plane uses lives in `crates/sidekicks-control-plane`; this file documents them beside the wire so a reader sees the whole seam. The organization by plan follows the build order recorded in [cross-plan-dependencies.md](../cross-plan-dependencies.md).
 
 **Schema reference:** Column types and constraints are in [Local SQLite Schema](../schemas/local-sqlite-schema.md) and [Hosted Account Schema](../schemas/hosted-account-schema.md).
 
@@ -69,9 +69,9 @@ Package-local typed surfaces are **canonical in code**, in the crate that owns t
 - `SecureDefaults` config and its `local_ipc_path()` — `crates/sidekicks-daemon/src/bootstrap.rs`
 - LSP-style streaming method-name taxonomy (`$/subscription/notify`, `$/subscription/end`, `$/subscription/cancel`) — `crates/sidekicks-contracts/src/jsonrpc/streaming.rs`
 - `SessionEvent`, an internally tagged enum — `crates/sidekicks-contracts/src/event/session.rs`
-- The daemon's method and event map — the `DaemonMethod` union, the method-to-params and method-to-result maps (`DaemonParams`, `DaemonResult`) and the `DaemonEvent` union with its event-to-payload map (`DaemonEventPayload`), generated from the method table into `packages/contracts/src/daemon/method-map.ts`. The preload bridge's `daemon.call` and `daemon.subscribe` are typed by it, and the renderer's daemon client takes its types from it rather than restating them.
+- The daemon's method and event map — the `DaemonMethod` union, the method-to-params and method-to-result maps (`DaemonParams`, `DaemonResult`) and the `DaemonEvent` union with its event-to-payload map (`DaemonEventPayload`), generated from the method table into `crates/sidekicks-contracts/js/src/daemon/method-map.ts`. The preload bridge's `daemon.call` and `daemon.subscribe` are typed by it, and the renderer's daemon client takes its types from it rather than restating them.
 
-This file does **NOT** maintain doc-side mirrors of those types. A consumer searching for the canonical runtime type reads the code path directly; this file's role for those surfaces is to cite the code location and explain cross-cutting consistency, not to redefine them. The Rust type in `crates/sidekicks-contracts` is the source of truth — its serde shape and its garde checks — and divergence between this file's prose and the Rust type is resolved in favor of the Rust type. The TypeScript types and Ajv validators under `packages/contracts` are generated from it and never edited.
+This file does **NOT** maintain doc-side mirrors of those types. A consumer searching for the canonical runtime type reads the code path directly; this file's role for those surfaces is to cite the code location and explain cross-cutting consistency, not to redefine them. The Rust type in `crates/sidekicks-contracts` is the source of truth — its serde shape and its garde checks — and divergence between this file's prose and the Rust type is resolved in favor of the Rust type. The TypeScript types and Ajv validators under `crates/sidekicks-contracts/js` are generated from it and never edited.
 
 Cross-cutting shapes (procedure-type tables, brand-type catalogs) are declared in this file, and every method name follows [Local IPC Payload Contracts §Wire-Name Grammar](./local-ipc-payloads.md#wire-name-grammar), the wire-name grammar, checked at build time; package-local interface shapes are not.
 
@@ -156,7 +156,7 @@ type ErrorNamespace =
 // Rate limiting response (Spec-019; canonical shape per Plan-018 I-018-4 — identical in
 // error-contracts.md §Rate Limiting and in the Rust type RateLimitResponse in
 // crates/sidekicks-contracts/src/rate_limiter.rs, generated into
-// packages/contracts/src/rate-limiter.ts)
+// crates/sidekicks-contracts/js/src/generated/rate-limiter.ts)
 interface RateLimitResponse {
   code: "relay.rateLimited";
   category: "resourceExhausted";
@@ -354,7 +354,7 @@ An index, not a second contract: each region of the session screen, what it need
 
 ## Operations Not Yet Built
 
-Every desktop ↔ backend operation below has its name, its owning spec and its owning plan, and none has a handler yet. A method's request and response schemas land in `packages/contracts` with the unit that builds it, and its row leaves this table when its handler ships. Where an area file already documents a method's payload, that section is the payload's home; this table is only the list of what is still to build. The members are the ones the design states; a method carried on the relay reaches the daemon the same way as one sent from the desktop app.
+Every desktop ↔ backend operation below has its name, its owning spec and its owning plan, and none has a handler yet. A method's request and response schemas land in `crates/sidekicks-contracts/js` with the unit that builds it, and its row leaves this table when its handler ships. Where an area file already documents a method's payload, that section is the payload's home; this table is only the list of what is still to build. The members are the ones the design states; a method carried on the relay reaches the daemon the same way as one sent from the desktop app.
 
 ### `account.*`
 

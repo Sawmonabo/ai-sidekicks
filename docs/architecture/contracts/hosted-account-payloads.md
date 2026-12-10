@@ -29,7 +29,7 @@ The hosted account's name read and update are exposed as `account.*` methods, be
 | `account.read` | `query` | `EmptyPayload` | `AccountReadResponse` |
 | `account.name.update` | `mutation` | `AccountNameUpdateRequest` | `AccountNameUpdateResponse` |
 
-`account.read` returns the account's id and display name and carries no device presence. Which devices are connected is a fact of the device cards on the Devices page in Settings, which read each device's connected state and last-seen time from the live `device.subscribe`, and each machine reports the devices connected to it through its own `presence.read {}` and `presence.subscribe {}`. `account.name.update` is the one mutation. Every method's daemon-side responder is authored (T4.4) per the D-015-3 no-method-without-responder rule. The Rust types live in `crates/sidekicks-contracts`, the generated TypeScript in `packages/contracts/`, per the api-payload-contracts.md §Source-of-Truth Policy.
+`account.read` returns the account's id and display name and carries no device presence. Which devices are connected is a fact of the device cards on the Devices page in Settings, which read each device's connected state and last-seen time from the live `device.subscribe`, and each machine reports the devices connected to it through its own `presence.read {}` and `presence.subscribe {}`. `account.name.update` is the one mutation. Every method's daemon-side responder is authored (T4.4) per the D-015-3 no-method-without-responder rule. The Rust types live in `crates/sidekicks-contracts`, the generated TypeScript in `crates/sidekicks-contracts/js/`, per the api-payload-contracts.md §Source-of-Truth Policy.
 
 ## WebAuthn Ceremony Procedure Registry
 

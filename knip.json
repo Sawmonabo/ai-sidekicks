@@ -228,11 +228,11 @@
       ]
     },
 
-    // The packages declare no source `entry`: knip reads each one's entries from its own manifest
-    // (`exports`, whose `@ai-sidekicks/source` condition points at `src/`), and its plugins add the
-    // rest: every package's `vitest.config.ts` test files. Each ignore below names a dependency
-    // knip cannot see being used, with the reason.
-    "packages/contracts": {
+    // The crates' TypeScript packages declare no source `entry`: knip reads each one's entries from
+    // its own manifest (`exports`, whose `@ai-sidekicks/source` condition points at `src/`), and its
+    // plugins add the rest: every package's `vitest.config.ts` test files. Each ignore below names
+    // a dependency knip cannot see being used, with the reason.
+    "crates/sidekicks-contracts/js": {
       // Every contracts module is a package entry (`exports` maps `./*` onto `src/generated/` and
       // each hand-written module's own key onto its file under `src/`), so without this an export
       // no other workspace imports would never be reported.
@@ -247,8 +247,8 @@
       // installer puts on the path at the release `Cargo.lock` names; no npm package ships it.
       "ignoreBinaries": ["wasm-bindgen"]
     },
-    "packages/search-ranking": {},
-    "packages/client-sdk": {
+    "crates/sidekicks-search/js": {},
+    "crates/sidekicks-client-addon/js": {
       // The package's loader is the file its addon build writes, not source: its fallbacks name
       // the per-platform packages napi-rs publishes for other projects, and this one publishes
       // none. The negation drops it from the entries `exports` adds.

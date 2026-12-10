@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Splits the packages' mutation testing into CI shards and merges the shards' results back into one
-// incremental file per package. StrykerJS has no sharding of its own (stryker-js#4806) and one
-// package's full run takes hours, so CI runs `stryker run --mutate <files>` per shard.
+// Splits the mutation testing of the crates' TypeScript packages into CI shards and merges the
+// shards' results back into one incremental file per package. StrykerJS has no sharding of its own
+// (stryker-js#4806) and one package's full run takes hours, so CI runs `stryker run --mutate
+// <files>` per shard.
 //
 //   plan  - prints the GitHub Actions matrix. A pull request's shards hold only the source files it
 //           changed (`BASE_SHA` set); otherwise every source file. Files are dealt heaviest first
@@ -11,15 +12,18 @@
 //   merge - folds each shard's results for the files it mutated over the package's saved ones, so
 //           the next run of any shard layout reuses every result.
 //
-// `MUTATION_SHARDS` is a JSON object of shard counts per package. A CLI `--mutate` replaces the
-// config's `mutate` list, so the plan applies that list's patterns and exclusions itself.
+// `MUTATION_SHARDS` is a JSON object of shard counts per crate, whose package is its `js/` folder. A
+// CLI `--mutate` replaces the config's `mutate` list, so the plan applies that list's patterns and
+// exclusions itself.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, matchesGlob } from "node:path";
 
-const incrementalPath = (packageName) =>
-  join("packages", packageName, ".stryker", "incremental.json");
+const packageDirectory = (crateName) => join("crates", crateName, "js");
+
+const incrementalPath = (crateName) =>
+  join(packageDirectory(crateName), ".stryker", "incremental.json");
 
 function readIncremental(path) {
   return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : null;
@@ -68,8 +72,8 @@ function readMutatePatterns() {
   };
 }
 
-function sourceFiles(packageName, baseSha, { included, excluded }) {
-  const directory = `packages/${packageName}/src`;
+function sourceFiles(crateName, baseSha, { included, excluded }) {
+  const directory = `crates/${crateName}/js/src`;
   const listing = baseSha
     ? execFileSync("git", [
         "diff",
@@ -83,7 +87,7 @@ function sourceFiles(packageName, baseSha, { included, excluded }) {
   return listing
     .toString()
     .split("\n")
-    .map((path) => path.slice(`packages/${packageName}/`.length))
+    .map((path) => path.slice(`crates/${crateName}/js/`.length))
     .filter(
       (path) =>
         included.some((pattern) => matchesGlob(path, pattern)) &&
@@ -93,27 +97,27 @@ function sourceFiles(packageName, baseSha, { included, excluded }) {
 
 function plan() {
   if (process.env.MUTATION_SHARDS === undefined) {
-    throw new Error("MUTATION_SHARDS is not set: give a JSON object of shard counts per package");
+    throw new Error("MUTATION_SHARDS is not set: give a JSON object of shard counts per crate");
   }
   const shardCounts = JSON.parse(process.env.MUTATION_SHARDS);
   const mutatePatterns = readMutatePatterns();
   const include = [];
-  for (const [packageName, count] of Object.entries(shardCounts)) {
-    const files = sourceFiles(packageName, process.env.BASE_SHA, mutatePatterns);
-    const cost = measuredCost(readIncremental(incrementalPath(packageName)));
-    const sourceLength = (file) => statSync(join("packages", packageName, file)).size;
+  for (const [crateName, count] of Object.entries(shardCounts)) {
+    const files = sourceFiles(crateName, process.env.BASE_SHA, mutatePatterns);
+    const cost = measuredCost(readIncremental(incrementalPath(crateName)));
+    const sourceLength = (file) => statSync(join(packageDirectory(crateName), file)).size;
     // Tests run per byte of the measured files prices a file with no saved result.
     let measuredTests = 0;
     let measuredBytes = 0;
     for (const [file, testsRun] of cost) {
-      if (!existsSync(join("packages", packageName, file))) continue;
+      if (!existsSync(join(packageDirectory(crateName), file))) continue;
       measuredTests += testsRun;
       measuredBytes += sourceLength(file);
     }
     const testsPerByte = measuredBytes > 0 ? measuredTests / measuredBytes : 1;
     const weigh = (file) => cost.get(file) ?? sourceLength(file) * testsPerByte;
     balance(files, count, weigh).forEach((shardFiles, shard) =>
-      include.push({ package: packageName, shard, mutate: shardFiles.join(",") }),
+      include.push({ crate: crateName, shard, mutate: shardFiles.join(",") }),
     );
   }
   process.stdout.write(`${JSON.stringify({ include })}\n`);
@@ -142,32 +146,32 @@ function mergeIncremental(saved, shardResults, fileExists) {
 }
 
 /**
- * Reads `<shard-results-directory>/<package>--<shard>/`, each holding the
+ * Reads `<shard-results-directory>/<crate>--<shard>/`, each holding the
  * shard's `incremental.json` and `mutated-files.txt` (its comma-separated
  * `--mutate` list).
  */
 function merge(shardDirectory) {
-  const byPackage = new Map();
+  const byCrate = new Map();
   for (const entry of readdirSync(shardDirectory)) {
-    const [packageName] = entry.split("--");
-    const results = byPackage.get(packageName) ?? [];
+    const [crateName] = entry.split("--");
+    const results = byCrate.get(crateName) ?? [];
     results.push({
       report: JSON.parse(readFileSync(join(shardDirectory, entry, "incremental.json"), "utf8")),
       mutatedFiles: readFileSync(join(shardDirectory, entry, "mutated-files.txt"), "utf8")
         .trim()
         .split(","),
     });
-    byPackage.set(packageName, results);
+    byCrate.set(crateName, results);
   }
-  for (const [packageName, results] of byPackage) {
-    const path = incrementalPath(packageName);
-    const fileExists = (file) => existsSync(join("packages", packageName, file));
+  for (const [crateName, results] of byCrate) {
+    const path = incrementalPath(crateName);
+    const fileExists = (file) => existsSync(join(packageDirectory(crateName), file));
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(
       path,
       JSON.stringify(mergeIncremental(readIncremental(path), results, fileExists)),
     );
-    process.stdout.write(`${packageName}: merged ${results.length} shard result(s)\n`);
+    process.stdout.write(`${crateName}: merged ${results.length} shard result(s)\n`);
   }
 }
 

@@ -11,7 +11,7 @@
 
 ## Context
 
-[Container Architecture §Implementation Topology](../architecture/container-architecture.md#implementation-topology) gives the workspace shape: the Rust crates under `crates/` (`sidekicks-daemon`, `sidekicks-cli`, `sidekicks-contracts`, `sidekicks-client`, `sidekicks-control-plane`, `sidekicks-search`, `sidekicks-terminal`, `sidekicks-compression` and `sidekicks-platforms`), and the TypeScript that stays, `apps/desktop/` and the `packages/` that are each the TypeScript face of a crate (`contracts`, `client-sdk`, `compression`, `search-ranking`). [Plan-001](../plans/001-session-core.md) is the first plan built on the toolchain and owns the one schema of each database, the daemon's and the control plane's, to which Plans 004, 015, 019 and 025 add their tables and columns.
+[Container Architecture §Implementation Topology](../architecture/container-architecture.md#implementation-topology) gives the workspace shape: the Rust crates under `crates/` (`sidekicks-daemon`, `sidekicks-cli`, `sidekicks-contracts`, `sidekicks-client`, `sidekicks-control-plane`, `sidekicks-search`, `sidekicks-terminal`, `sidekicks-compression` and `sidekicks-platforms`), and the TypeScript that stays, `apps/desktop/` and the packages that are each the TypeScript face of a crate, in that crate's `js/` folder (`contracts`, `client-sdk`, `compression`, `search-ranking`). [Plan-001](../plans/001-session-core.md) is the first plan built on the toolchain and owns the one schema of each database, the daemon's and the control plane's, to which Plans 004, 015, 019 and 025 add their tables and columns.
 
 Constraints from accepted ADRs:
 
@@ -344,4 +344,4 @@ Each of the following events triggers a re-evaluation of the named primitive:
 
 ### Related Architecture
 
-- [Container Architecture](../architecture/container-architecture.md) — the workspace topology (the `crates/`, `packages/` and `apps/` trees).
+- [Container Architecture](../architecture/container-architecture.md) — the workspace topology (the `crates/` and `apps/` trees).

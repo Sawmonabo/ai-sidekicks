@@ -87,7 +87,7 @@ Workspace topology is described in [Container Architecture](../architecture/cont
 - `package.json` — workspace root with `"private": true` and the `packageManager` pin per [ADR-021](../decisions/021-v1-toolchain-selection.md), and no `engines` install gate
 - `Cargo.toml` — the virtual workspace for `crates/` (`members = ["crates/*"]`, resolver 3) with the shared `[workspace.package]`, `[workspace.dependencies]` and `[workspace.lints]` tables, and `Cargo.lock`
 - `rust-toolchain.toml` — pins the Rust toolchain per [ADR-021](../decisions/021-v1-toolchain-selection.md)
-- `pnpm-workspace.yaml` — declares `packages/*`, `apps/*` and `crates/sidekicks-daemon/js`
+- `pnpm-workspace.yaml` — declares `packages/*`, `apps/*` and `crates/*/js`
 - `turbo.json` — `build`, `test`, `lint`, `typecheck`, and `dev` task pipelines at scaffold time; later tasks (`test:coverage`, for one) are added by the work that owns them
 - `tsconfig.base.json` — strict + `isolatedDeclarations: true` + ESM-only; per-package `tsconfig.json` extends base
 - `.npmrc` — `node-linker=isolated`
@@ -98,7 +98,7 @@ Workspace topology is described in [Container Architecture](../architecture/cont
 
 ### Per-Package Scaffolding
 
-Every `packages/*` and `apps/*` member receives a `package.json` (with `"type": "module"`, `engines.node` set to the packages' floor `>=24.21.0` per [ADR-021](../decisions/021-v1-toolchain-selection.md), and an `exports` map), a `tsconfig.json` extending base, and a `src/` directory. Every `crates/*` member receives a `Cargo.toml` taking its edition, versions and lints from the workspace tables and a `src/lib.rs`, a program a thin `src/main.rs` beside it.
+Every `crates/*/js` and `apps/*` member receives a `package.json` (with `"type": "module"`, `engines.node` set to the packages' floor `>=24.21.0` per [ADR-021](../decisions/021-v1-toolchain-selection.md), and an `exports` map), a `tsconfig.json` extending base, and a `src/` directory. Every `crates/*` member receives a `Cargo.toml` taking its edition, versions and lints from the workspace tables and a `src/lib.rs`, a program a thin `src/main.rs` beside it.
 
 The daemon and the command line are native Rust programs built with the toolchain `rust-toolchain.toml` pins. The memory gate that decides when a step starts reads `sidekicks-platforms`' available memory ([Spec-015 §Execution semantics](../specs/015-workflow-authoring-and-execution.md#execution-semantics)). The TypeScript packages share the one Node 24.21 floor, the Node Electron 44 bundles, and the desktop app runs the Node its Electron pin bundles.
 
@@ -134,7 +134,7 @@ Plan-001 creates the elements above in the one schema of their database. The pla
 
 - Contracts: See [API Payload Contracts](../architecture/contracts/api-payload-contracts.md) for typed schemas this plan consumes.
 
-1. Define session contracts and ids in `crates/sidekicks-contracts`, their TypeScript generated into `packages/contracts`.
+1. Define session contracts and ids in `crates/sidekicks-contracts`, their TypeScript generated into `crates/sidekicks-contracts/js`.
 2. Create the control plane's `users` anchor.
 3. Implement Local Runtime Daemon session event append and snapshot projection.
 4. Add `crates/sidekicks-client` methods for create, read, and subscribe.
@@ -198,7 +198,7 @@ Plan-001 implementation lands as a sequence of small PRs. Each PR exercises one 
 **Ship-gate:** [ADR-022](../decisions/022-v1-ci-cd-and-release-automation.md) — V1 CI/CD, Pre-Commit Hooks, and Release Automation. The CI workflow files, lefthook + commitlint pre-commit framework, Renovate dependency-update config, Gitleaks secret scanner, `CODEOWNERS`, and code-signing custody scaffolding authored by ADR-022 land in this PR.
 
 - Create root scaffolding (per § Repo Layout And Bootstrap above)
-- Create empty `crates/sidekicks-contracts/`, `crates/sidekicks-client/`, `crates/sidekicks-daemon/` and `crates/sidekicks-control-plane/` skeletons, each a `Cargo.toml` + `src/lib.rs` (no items), the daemon's program a thin `src/main.rs` beside it, and the `packages/contracts/` and `packages/client-sdk/` TypeScript faces with `package.json` + `tsconfig.json`. At Phase 1, `apps/desktop/` is scaffolded as a placeholder workspace package only (single `src/index.ts` with the forward-declaration comment "split into `apps/desktop/src/{main,preload,renderer}/` per the electron-vite zero-config convention"); the substrate split (`apps/desktop/src/{main,preload,renderer}/`) is owned by [Plan-020's partial](./020-desktop-app-and-renderer.md#partial-pr-sequence) and lands as a separate PR before Plan-001 Phase 5.
+- Create empty `crates/sidekicks-contracts/`, `crates/sidekicks-client/`, `crates/sidekicks-daemon/` and `crates/sidekicks-control-plane/` skeletons, each a `Cargo.toml` + `src/lib.rs` (no items), the daemon's program a thin `src/main.rs` beside it, and the `crates/sidekicks-contracts/js/` and `crates/sidekicks-client-addon/js/` TypeScript faces with `package.json` + `tsconfig.json`. At Phase 1, `apps/desktop/` is scaffolded as a placeholder workspace package only (single `src/index.ts` with the forward-declaration comment "split into `apps/desktop/src/{main,preload,renderer}/` per the electron-vite zero-config convention"); the substrate split (`apps/desktop/src/{main,preload,renderer}/`) is owned by [Plan-020's partial](./020-desktop-app-and-renderer.md#partial-pr-sequence) and lands as a separate PR before Plan-001 Phase 5.
 - Declare `rusqlite` at exactly `0.40.2` with its `bundled` feature ([Spec-013 §Driver Pin](../specs/013-persistence-and-recovery.md#driver-pin)) on `crates/sidekicks-daemon/` per [ADR-021](../decisions/021-v1-toolchain-selection.md). Even without use, this compiles the bundled SQLite for the daemon target at bootstrap time, surfacing native-build integration risk before behavior PRs land.
 - Wire engineering CI surface per [ADR-022](../decisions/022-v1-ci-cd-and-release-automation.md): `.github/workflows/ci.yml`, lefthook 2.1.16 + `lefthook.yml`, `lint-staged.config.mjs`, commitlint 21.2.3 config, Renovate config, Gitleaks workflow, `CODEOWNERS`; the release workflow is [Plan-020](./020-desktop-app-and-renderer.md) T-020r-6-4's. The literal-file content for `lefthook.yml`, `CODEOWNERS`, `renovate.json5`, `eslint.config.mjs`, `prettier.config.js`, `commitlint.config.mjs`, and the workflow files is the Phase 1 PR's authoring scope; [ADR-022 §Decision](../decisions/022-v1-ci-cd-and-release-automation.md#decision) pins versions and policy choices, the implementer of this Phase materializes the literal artifact contents.
 - Verify: `pnpm install`, `pnpm turbo build`, `pnpm turbo typecheck`, and `pnpm turbo lint` all green; CI runs green on this PR; pre-commit hooks active locally
@@ -208,7 +208,7 @@ Plan-001 implementation lands as a sequence of small PRs. Each PR exercises one 
 
 ##### T1.1 — Workspace root scaffolding
 
-**Files:** `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `package.json`, `pnpm-workspace.yaml`, `turbo.json`, `tsconfig.base.json`, `.npmrc`, `.nvmrc` **Reference:** [§Repo Layout And Bootstrap →§Root Scaffolding](#root-scaffolding); [ADR-021](../decisions/021-v1-toolchain-selection.md) **Acceptance:** `pnpm install` and `cargo build --workspace` succeed; the Cargo workspace takes `members = ["crates/*"]` with resolver 3; `pnpm-workspace.yaml` declares `packages/*`, `apps/*` and `crates/sidekicks-daemon/js`; `tsconfig.base.json` has `"strict": true` + `"isolatedDeclarations": true` + ESM-only; `.npmrc` has `node-linker=isolated`; `.nvmrc` pins Node 24.21; `rust-toolchain.toml` pins the toolchain ADR-021 names. **Spec coverage:** none (workspace-root bootstrap) **Verifies invariant:** none (workspace bootstrap)
+**Files:** `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `package.json`, `pnpm-workspace.yaml`, `turbo.json`, `tsconfig.base.json`, `.npmrc`, `.nvmrc` **Reference:** [§Repo Layout And Bootstrap →§Root Scaffolding](#root-scaffolding); [ADR-021](../decisions/021-v1-toolchain-selection.md) **Acceptance:** `pnpm install` and `cargo build --workspace` succeed; the Cargo workspace takes `members = ["crates/*"]` with resolver 3; `pnpm-workspace.yaml` declares `packages/*`, `apps/*` and `crates/*/js`; `tsconfig.base.json` has `"strict": true` + `"isolatedDeclarations": true` + ESM-only; `.npmrc` has `node-linker=isolated`; `.nvmrc` pins Node 24.21; `rust-toolchain.toml` pins the toolchain ADR-021 names. **Spec coverage:** none (workspace-root bootstrap) **Verifies invariant:** none (workspace bootstrap)
 
 ##### T1.2 — Per-package skeletons (`apps/desktop/` ships placeholder; Plan-020's partial delivery repositions)
 

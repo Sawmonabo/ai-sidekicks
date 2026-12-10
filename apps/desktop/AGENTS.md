@@ -31,7 +31,7 @@ The renderer root `src/renderer/src/` is never flattened into `src/renderer/`. I
 - **Main.** `src/main/` keeps `index.ts`, `menu.ts` and `fixture-launch.ts` at its root and groups the rest into `windows/` (the one window factory and main's registry of windows), `bridge/` (main's handler for each preload bridge method), `appearance/` (the kept appearance record, the platform scheme it drives and the console theme's terminal colors main reports to the background service), `operating-system/` (what main takes from the operating system it runs on: one interface, one module per system, picked once at start), `services/` and `probes/`; a further folder is made when its first file lands.
 - **Package files outside `src/`.** `build/` holds the build's own TypeScript and tests and the packaging inputs: electron-builder's after-pack hook `build/browser-snapshot.ts`, which gives the main process its own V8 snapshot; the macOS packaging script `build/package-mac.ts` and the entitlements `build/entitlements.plist`; the app icon `build/icon.icon`, an Icon Composer document (the neon robot with a voice-waveform mouth), and its glow layer's source `build/icon-glow.svg`. `resources/` holds the files main loads at run time: the About panel's app icon `resources/icon.png` on Windows and Linux, a 64-pixel export of `build/icon.icon`'s default appearance; the Dock icon of a development run on macOS, `resources/dock-icon.png`, the same appearance exported at 824 pixels and centered on a 1024-pixel canvas, the margin macOS keeps around an app icon; the macOS menu-bar icon's resting face `resources/menu-bar-idleTemplate.png` and `@2x`, one-color template images drawn from `resources/menu-bar-idle.svg`, which a packaged app carries beside its archive. The renderer's logo mark paints the icon's own line layer, `build/icon.icon/Assets/tubes.svg`, as a mask.
 - **Preload and shared.** `src/preload/index.ts` is the expose call alone; the exposed type is `PreloadApi` in `src/shared/`, so the preload has no `types.ts`. `src/shared/` holds desktop-only contracts as flat files; a subfolder is made when the second file of its kind lands, never ahead, and none is forbidden: the narrowest owner decides.
-- **Contracts live by boundary** (root rule 9 says what goes to `packages/contracts`). A front-end type lives in the renderer; a type one module uses stays beside it.
+- **Contracts live by boundary** (root rule 9 says what goes to `crates/sidekicks-contracts/js`). A front-end type lives in the renderer; a type one module uses stays beside it.
 
 ## Ownership
 
@@ -101,7 +101,7 @@ Held in review; a checker would get both wrong.
 
 ## File and folder names
 
-This section binds every file outside `crates/`, not only the desktop's; the next, Closed sets of values, binds every TypeScript file.
+This section binds every file outside `crates/` and in a crate's `js/` folder, not only the desktop's; the next, Closed sets of values, binds every TypeScript file.
 
 A name's case says what the file is responsible for; `.ts` or `.tsx` says only whether it contains JSX (ESLint refuses a `.tsx` with no JSX).
 
@@ -111,7 +111,7 @@ A name's case says what the file is responsible for; `.ts` or `.tsx` says only w
 - A hook is `useThing.ts` and holds no presentation JSX; that becomes a component when it has a real interface responsibility.
 - Every other module is kebab-case, `.tsx` only when it genuinely contains JSX. Every other folder is `kebab-case/`.
 - A test keeps its subject's stem and casing: `.test.tsx` only when the test contains JSX, otherwise `.test.ts`. No `.spec` file anywhere. Subject-specific test support sits beside the subject as `*.test-support.ts(x)`; broader helpers live in `tests/helpers/`, named for what they provide, without the suffix.
-- `__tests__/` is allowed only in the packages and the repository's tooling, and `__fixtures__/` only in the packages.
+- `__tests__/` is allowed only in the crates' TypeScript packages and the repository's tooling, and `__fixtures__/` only in those packages.
 - Tool- and framework-required names, generated files and established config file names keep their tool's spelling.
 - `index.ts` exists only for an intentional public API: named exports only, and never a barrel chain (an `index.ts` re-exporting another). No `export *` in any authored TypeScript file except `*.d.ts` (ESLint).
 - ESLint checks the case of every name (`eslint-plugin-check-file`). Whether a file is a component, whether a reusable or exported component has its own file, and what test support is named for, are checked by reading.

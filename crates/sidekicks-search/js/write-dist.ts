@@ -6,10 +6,10 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { writeWasmDist } from "../../tools/wasm-dist.ts";
+import { writeWasmDist } from "../../../tools/wasm-dist.ts";
 
 const PACKAGE_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
-const REPOSITORY_DIRECTORY = path.resolve(PACKAGE_DIRECTORY, "../..");
+const REPOSITORY_DIRECTORY = path.resolve(PACKAGE_DIRECTORY, "../../..");
 const STANDARD_INPUT = 0;
 
 writeWasmDist({

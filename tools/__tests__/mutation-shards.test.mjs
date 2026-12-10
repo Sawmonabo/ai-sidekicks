@@ -25,7 +25,7 @@ function mutant(testsCompleted) {
 
 function fixtureRepository() {
   const root = mkdtempSync(join(tmpdir(), "mutation-shards-"));
-  const source = join(root, "packages", "sample", "src");
+  const source = join(root, "crates", "sample", "js", "src");
   mkdirSync(join(source, "__tests__"), { recursive: true });
   // The heaviest file sorts last by name, so only a weight-first deal gives it a shard alone.
   for (const name of ["weighty.ts", "medium.ts", "light.ts", "unmeasured.ts"]) {
@@ -36,9 +36,9 @@ function fixtureRepository() {
   copyFileSync(STRYKER_CONFIG, join(root, "stryker.config.json"));
   mkdirSync(join(source, "session"));
   writeFileSync(join(source, "session", "daemon-schema.ts"), "export const schema = '';\n");
-  mkdirSync(join(root, "packages", "sample", ".stryker"));
+  mkdirSync(join(root, "crates", "sample", "js", ".stryker"));
   writeFileSync(
-    join(root, "packages", "sample", ".stryker", "incremental.json"),
+    join(root, "crates", "sample", "js", ".stryker", "incremental.json"),
     JSON.stringify({
       files: {
         "src/weighty.ts": { mutants: [mutant(2000)] },
@@ -53,7 +53,7 @@ function fixtureRepository() {
     }),
   );
   execFileSync("git", ["init", "--quiet"], { cwd: root });
-  execFileSync("git", ["add", "packages/sample/src"], { cwd: root });
+  execFileSync("git", ["add", "crates/sample/js/src"], { cwd: root });
   return root;
 }
 
@@ -115,7 +115,7 @@ test("a merge takes each shard's files, keeps what no shard re-ran, drops delete
     }
     execFileSync("node", [TOOL, "merge", join(root, "results")], { cwd: root });
     const merged = JSON.parse(
-      readFileSync(join(root, "packages", "sample", ".stryker", "incremental.json"), "utf8"),
+      readFileSync(join(root, "crates", "sample", "js", ".stryker", "incremental.json"), "utf8"),
     );
     assert.deepEqual(Object.keys(merged.files).sort(), [
       "src/light.ts",

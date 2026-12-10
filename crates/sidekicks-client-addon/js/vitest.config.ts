@@ -2,7 +2,7 @@
 // program.
 import { defineConfig } from "vitest/config";
 
-import { sharedTestTimeouts, WORKSPACE_SOURCE_CONDITIONS } from "../../vitest.shared.js";
+import { sharedTestTimeouts, WORKSPACE_SOURCE_CONDITIONS } from "../../../vitest.shared.js";
 
 export default defineConfig({
   test: {

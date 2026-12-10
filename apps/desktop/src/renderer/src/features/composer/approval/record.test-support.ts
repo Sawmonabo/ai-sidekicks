@@ -21,7 +21,7 @@ export function pendingRecord(
     requestedBy: "019b7a33-3300-7a6e-8110-d1a4c1150501",
     category: "fileWrite",
     scope: "session",
-    resourceDescriptor: { path: "packages/contracts/src/approval.ts" },
+    resourceDescriptor: { path: "crates/sidekicks-contracts/js/src/approval.ts" },
     subject: "approval.ts",
     standingAllowOffered: true,
     projectScopeOffered: true,

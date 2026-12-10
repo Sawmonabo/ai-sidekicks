@@ -6,7 +6,7 @@ import { NapiCli } from "@napi-rs/cli";
 
 const { task } = await new NapiCli().build({
   package: "sidekicks-client-addon",
-  manifestPath: "../../Cargo.toml",
+  manifestPath: "../../../Cargo.toml",
   outputDir: ".",
   platform: true,
   esm: true,

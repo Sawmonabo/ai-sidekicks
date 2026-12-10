@@ -10,27 +10,23 @@
 // Fails closed like `tools/run-node-tests.mjs`: a root that declares `test:coverage` but produced
 // no report is an error, not a missing table row.
 
-import { existsSync, readFileSync, readdirSync, appendFileSync } from "node:fs";
+import { existsSync, readFileSync, globSync, appendFileSync } from "node:fs";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, "..");
 
+/** The manifests of the workspace packages that can declare coverage: the apps and the crates'. */
+const WORKSPACE_MANIFESTS = ["apps/*/package.json", "crates/*/js/package.json"];
+
 /** Every workspace directory whose package.json declares a `test:coverage` script. */
 function discoverWorkspaceRoots() {
   const roots = [];
-  for (const workspaceDir of ["packages", "apps"]) {
-    const absolute = join(REPO_ROOT, workspaceDir);
-    if (!existsSync(absolute)) continue;
-    for (const entry of readdirSync(absolute, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const manifestPath = join(absolute, entry.name, "package.json");
-      if (!existsSync(manifestPath)) continue;
-      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-      if (manifest.scripts?.["test:coverage"]) {
-        roots.push(`${workspaceDir}/${entry.name}`);
-      }
+  for (const manifestPath of globSync(WORKSPACE_MANIFESTS, { cwd: REPO_ROOT })) {
+    const manifest = JSON.parse(readFileSync(join(REPO_ROOT, manifestPath), "utf8"));
+    if (manifest.scripts?.["test:coverage"]) {
+      roots.push(dirname(manifestPath));
     }
   }
   return roots.sort();

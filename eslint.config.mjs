@@ -96,7 +96,7 @@ const repositoryConfig = defineConfig(
       // would exempt future committed content.
       "**/.agents/tmp/**",
       // The contracts' TypeScript, which the contracts generator writes and no one edits.
-      "packages/contracts/src/generated/**",
+      "crates/sidekicks-contracts/js/src/generated/**",
       // The packages the Rust port deletes, unchecked until the change that deletes each one.
       "apps/cli/**",
       "packages/control-plane/**",
@@ -177,10 +177,10 @@ const repositoryConfig = defineConfig(
       ],
     },
   },
-  // The packages keep their tests in `__tests__/` and their test fixtures in `__fixtures__/`; the
-  // desktop places tests beside their source, so it gets neither.
+  // The crates' TypeScript packages keep their tests in `__tests__/` and their test fixtures in
+  // `__fixtures__/`; the desktop places tests beside their source, so it gets neither.
   {
-    files: ["packages/**"],
+    files: ["crates/*/js/**"],
     rules: {
       "check-file/folder-naming-convention": [
         "error",
@@ -317,8 +317,8 @@ const repositoryConfig = defineConfig(
   // block, not a global ignore.) Contracts is the bottom of the workspace graph, so it imports no
   // other workspace package; every other package imports it.
   {
-    files: ["packages/contracts/src/**/*.ts"],
-    ignores: ["packages/contracts/src/**/__tests__/**"],
+    files: ["crates/sidekicks-contracts/js/src/**/*.ts"],
+    ignores: ["crates/sidekicks-contracts/js/src/**/__tests__/**"],
     rules: {
       "no-restricted-imports": [
         "error",
@@ -353,7 +353,7 @@ const repositoryConfig = defineConfig(
   // `@ai-sidekicks/contracts` is the one workspace package they may import, never the daemon, the
   // control plane or an app.
   {
-    files: ["packages/client-sdk/**/*.ts"],
+    files: ["crates/sidekicks-client-addon/js/**/*.ts"],
     rules: {
       "no-restricted-imports": [
         "error",

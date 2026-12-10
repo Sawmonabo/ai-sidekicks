@@ -5,10 +5,7 @@ import { readFileSync } from "node:fs";
 
 import type { z } from "zod";
 
-const CASE_TABLE_FOLDER = new URL(
-  "../../../../crates/sidekicks-contracts/tests/fixtures/",
-  import.meta.url,
-);
+const CASE_TABLE_FOLDER = new URL("../../../tests/fixtures/", import.meta.url);
 
 /**
  * Reads the case table at `relativePath` under the Rust contracts' fixtures, parsed by `schema`;

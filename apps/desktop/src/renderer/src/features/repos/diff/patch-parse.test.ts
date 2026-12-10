@@ -95,7 +95,7 @@ describe("parseUnifiedPatch", () => {
 
   it("reads every file in a multi-file patch, under the path the patch names", () => {
     expect(parsePlainPatch(PLAIN_PATCH).files.map((file) => file.path)).toStrictEqual([
-      "packages/contracts/src/event/session-event.ts",
+      "crates/sidekicks-contracts/js/src/event/session-event.ts",
       "apps/desktop/src/main.ts",
     ]);
   });
@@ -151,8 +151,8 @@ describe("parseUnifiedPatch", () => {
  * after it off by one.
  */
 const BLANK_CONTEXT_PATCH = [
-  "--- packages/contracts/src/event/session-event.ts",
-  "+++ packages/contracts/src/event/session-event.ts",
+  "--- crates/sidekicks-contracts/js/src/event/session-event.ts",
+  "+++ crates/sidekicks-contracts/js/src/event/session-event.ts",
   "@@ -1,4 +1,4 @@",
   " alpha",
   "",
@@ -186,8 +186,8 @@ describe("parseUnifiedPatch — an empty context line is a line", () => {
     // off-by-one invisible on a blank.
     const lines = linesOfFirstHunk(
       [
-        "--- packages/contracts/src/event/session-event.ts",
-        "+++ packages/contracts/src/event/session-event.ts",
+        "--- crates/sidekicks-contracts/js/src/event/session-event.ts",
+        "+++ crates/sidekicks-contracts/js/src/event/session-event.ts",
         "@@ -1,2 +1,2 @@",
         " ",
         "-beta",
@@ -209,8 +209,8 @@ describe("parseUnifiedPatch — the header scan splits the way the parser splits
     // scanner that also split on `\r`, `\v`, `\f` or `\u0085` would find a header the parser
     // never saw and misalign every later hunk. The counts disagree and this parse refuses.
     const patch = [
-      "--- packages/contracts/src/event/session-event.ts",
-      "+++ packages/contracts/src/event/session-event.ts",
+      "--- crates/sidekicks-contracts/js/src/event/session-event.ts",
+      "+++ crates/sidekicks-contracts/js/src/event/session-event.ts",
       "@@ -1,2 +1,2 @@",
       " alpha",
       "-beta",
@@ -354,8 +354,8 @@ describe("parseUnifiedPatch — what happened to a file, where no daemon names i
 describe("parseUnifiedPatch — the marker that says a file has no final newline", () => {
   /** Removing the terminator: the two rows carry the SAME text, and only one ends. */
   const NEWLINE_REMOVED_PATCH = [
-    "--- packages/contracts/src/tail.ts",
-    "+++ packages/contracts/src/tail.ts",
+    "--- crates/sidekicks-contracts/js/src/tail.ts",
+    "+++ crates/sidekicks-contracts/js/src/tail.ts",
     "@@ -1,2 +1,2 @@",
     " const kept = true;",
     "-const tail = terminate(entries);",
@@ -366,8 +366,8 @@ describe("parseUnifiedPatch — the marker that says a file has no final newline
 
   /** Both sides already ended without one, and the change is inside the line. */
   const NEITHER_SIDE_TERMINATED_PATCH = [
-    "--- packages/contracts/src/tail.ts",
-    "+++ packages/contracts/src/tail.ts",
+    "--- crates/sidekicks-contracts/js/src/tail.ts",
+    "+++ crates/sidekicks-contracts/js/src/tail.ts",
     "@@ -1,2 +1,2 @@",
     " const kept = true;",
     "-const tail = terminate(previous);",

@@ -97,6 +97,6 @@ export const EXTENDED_HEADER_FIXTURE_FILES = {
  * `lastLine` is the text both the deleted and the inserted row carry.
  */
 export const TERMINAL_NEWLINE_FIXTURE_FILE = {
-  path: "packages/contracts/src/tail.ts",
+  path: "crates/sidekicks-contracts/js/src/tail.ts",
   lastLine: "export const tail = terminate(entries);",
 } as const;

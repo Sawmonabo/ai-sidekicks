@@ -3,7 +3,7 @@
   // Type-checks the build script, which Node runs as stripped TypeScript, and the tests against the
   // declarations the addon build writes. Nothing is emitted, and `composite: false` keeps it out of
   // the project-references graph.
-  "extends": "../../tsconfig.node.json",
+  "extends": "../../../tsconfig.node.json",
   "compilerOptions": {
     "noEmit": true,
     "composite": false,

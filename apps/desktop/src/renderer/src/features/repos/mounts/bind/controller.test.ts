@@ -39,7 +39,7 @@ describe("BindWorkspaceController", () => {
     controllers.push(controller);
 
     await controller.bind("provisionedWorktree", undefined);
-    await controller.bind("boundRoot", "packages/contracts");
+    await controller.bind("boundRoot", "crates/sidekicks-contracts/js");
 
     expect(requests).toStrictEqual([
       {
@@ -51,7 +51,7 @@ describe("BindWorkspaceController", () => {
         sessionId: "session-repos",
         repoMountId: "mount-sidekicks",
         executionMode: "boundRoot",
-        directory: "packages/contracts",
+        directory: "crates/sidekicks-contracts/js",
       },
     ]);
     const reading = controller.snapshot;

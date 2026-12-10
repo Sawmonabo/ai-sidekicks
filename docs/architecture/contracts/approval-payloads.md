@@ -7,7 +7,7 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 ```ts
 // Plan-009 shapes (D-009-1/D-009-3) — the Rust types live in
 // crates/sidekicks-contracts/src/approval.rs; the generated TypeScript keeps
-// packages/contracts/src/approval.ts. PermissionCheck, whose two shapes live in the daemon
+// crates/sidekicks-contracts/js/src/generated/approval.ts. PermissionCheck, whose two shapes live in the daemon
 // (`crates/sidekicks-policy/src/`, beside the permission check), is a daemon-internal API
 // (Spec-010: "inside the local daemon"); it has no JSON-RPC method string and no SDK surface in V1
 // (D-009-5; the in-process check is the composed enforcement gate per D-009-18 — evaluate, then on
@@ -560,4 +560,4 @@ Plan-009's approval surface is exposed as the `approval.*` methods below (D-009-
 
 `plan` is a registered namespace root of its own, and this is the only verb in it: the plan verdict is one call, and a plan record is READ from the session's artifact list rather than through a namespace of its own, so no `plan.list` or `plan.read` exists to register. It rides the **daemon JSON-RPC transport only**, for the reason its siblings do — the held provider request the verdict answers is held by this daemon and by nothing else, so a control-plane sibling would place the mutation on a party that cannot answer it. A verdict against a record that is no longer waiting applies nothing and reads back the record's state, as `question.resolve` does, because the first answer settles the plan everywhere and the record is the receipt.
 
-The Rust types live in `crates/sidekicks-contracts/src/approval.rs`; the generated TypeScript keeps `packages/contracts/src/approval.ts`, per the api-payload-contracts.md §Source-of-Truth Policy.
+The Rust types live in `crates/sidekicks-contracts/src/approval.rs`; the generated TypeScript keeps `crates/sidekicks-contracts/js/src/generated/approval.ts`, per the api-payload-contracts.md §Source-of-Truth Policy.

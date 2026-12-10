@@ -529,7 +529,7 @@ interface PreviewClearedResponse {
 }
 // `PreviewPageCookieList*` and `PreviewPageCookieUpdate*` carry the cookies as the contract's own
 // `PreviewCookie` (its Rust type in `crates/sidekicks-contracts/src/preview/page_host.rs`, generated
-// into `packages/contracts/src/preview/page-host.ts`): `name`, `value`, `domain`, `path`, `expires`
+// into `crates/sidekicks-contracts/js/src/generated/preview/page-host.ts`): `name`, `value`, `domain`, `path`, `expires`
 // (seconds, `-1` for a session cookie), `httpOnly`, `secure` and `sameSite` (`Strict`, `Lax` or
 // `None`), `expires` mapped to Electron's `expirationDate` on write.
 ```

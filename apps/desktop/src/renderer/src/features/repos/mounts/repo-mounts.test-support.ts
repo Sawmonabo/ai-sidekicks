@@ -117,7 +117,7 @@ export const SESSION_ID = "session-repos";
 const CANONICAL_ROOT = "/Users/dev/code/ai-sidekicks";
 
 /** The deeper path a user entered, which resolves to the canonical root. */
-const ENTERED_PATH = "/Users/dev/code/ai-sidekicks/packages/contracts";
+const ENTERED_PATH = "/Users/dev/code/ai-sidekicks/crates/sidekicks-contracts/js";
 
 /** One workspace row as the workspace list reads it, in the mode most cases want. */
 export function workspaceRow(overrides: WireOverrides<RepoWorkspaceRow> = {}): RepoWorkspaceRow {

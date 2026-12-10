@@ -13,8 +13,8 @@
     "tsBuildInfoFile": "./.tsbuildinfo"
   },
   "references": [
-    { "path": "../../packages/contracts" },
-    { "path": "../../packages/search-ranking" },
+    { "path": "../../crates/sidekicks-contracts/js" },
+    { "path": "../../crates/sidekicks-search/js" },
     { "path": "./src/renderer" }
   ],
   "include": ["src/**/*"],

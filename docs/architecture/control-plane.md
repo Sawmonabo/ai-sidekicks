@@ -36,8 +36,8 @@ The Control Plane exists so a user's devices can reach the machine a session run
 ## Implementation Home
 
 - Primary implementation root: `crates/sidekicks-control-plane/`
-- Shared contracts consumed here: `crates/sidekicks-contracts/` (its generated TypeScript in `packages/contracts/`)
-- Shared client-facing transport types consumed here: `crates/sidekicks-client/` (its addon crate `crates/sidekicks-client-addon/` and that addon's Node-API package `packages/client-sdk/`)
+- Shared contracts consumed here: `crates/sidekicks-contracts/` (its generated TypeScript in `crates/sidekicks-contracts/js/`)
+- Shared client-facing transport types consumed here: `crates/sidekicks-client/` (its addon crate `crates/sidekicks-client-addon/` and that addon's Node-API package `crates/sidekicks-client-addon/js/`)
 
 ## Data Flow
 

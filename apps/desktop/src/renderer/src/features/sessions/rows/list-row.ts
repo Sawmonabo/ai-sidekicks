@@ -12,7 +12,7 @@ import type { SessionShape, SessionState } from "@ai-sidekicks/contracts/session
 import { ageChangesAt } from "#renderer/lib/wire/figures.js";
 
 // The state of a session whose deletion has started. Typed against the wire union so a rename in
-// `packages/contracts` fails here.
+// `crates/sidekicks-contracts/js` fails here.
 const DELETING_SESSION_STATE: SessionState = "purgeRequested";
 
 /**

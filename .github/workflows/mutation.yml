@@ -1,6 +1,6 @@
-# Mutation testing over the packages, called by `ci.yml` as its `mutation` job wherever that
-# workflow's `slow-jobs` is set: informational, no score threshold, and outside `ci-gate`, so it
-# never holds a merge. StrykerJS has no sharding, so `tools/mutation-shards.mjs` splits each
+# Mutation testing over the crates' TypeScript packages, called by `ci.yml` as its `mutation` job
+# wherever that workflow's `slow-jobs` is set: informational, no score threshold, and outside
+# `ci-gate`, so it never holds a merge. StrykerJS has no sharding, so `tools/mutation-shards.mjs` splits each
 # package's source files into shards balanced by the tests their mutants ran last time, and the
 # matrix runs every shard in parallel against the package's saved results.
 #
@@ -36,9 +36,9 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     env:
-      # Shards per package, sized from the measured full-run cost, under the
+      # Shards per crate's package, sized from the measured full-run cost, under the
       # 20 jobs a free plan runs at once.
-      MUTATION_SHARDS: '{"contracts": 3}'
+      MUTATION_SHARDS: '{"sidekicks-contracts": 3}'
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -57,7 +57,7 @@ jobs:
       - name: Restore mutation results
         uses: actions/cache/restore@v4
         with:
-          path: packages/*/.stryker/incremental.json
+          path: crates/*/js/.stryker/incremental.json
           key: stryker-incremental-${{ github.sha }}
           restore-keys: stryker-incremental-
 
@@ -68,7 +68,7 @@ jobs:
         run: echo "matrix=$(node tools/mutation-shards.mjs plan)" >> "$GITHUB_OUTPUT"
 
   mutation:
-    name: mutation (${{ matrix.package }} ${{ matrix.shard }})
+    name: mutation (${{ matrix.crate }} ${{ matrix.shard }})
     needs: [mutation-plan]
     if: needs.mutation-plan.outputs.matrix != '{"include":[]}'
     runs-on: ubuntu-latest
@@ -108,27 +108,27 @@ jobs:
       - name: Restore mutation results
         uses: actions/cache/restore@v4
         with:
-          path: packages/*/.stryker/incremental.json
+          path: crates/*/js/.stryker/incremental.json
           key: stryker-incremental-${{ github.sha }}
           restore-keys: stryker-incremental-
 
       # A pull request's summary lists the surviving mutants in the files it
       # changed; a full run's summary is the score table.
       - name: Mutation testing
-        working-directory: packages/${{ matrix.package }}
+        working-directory: crates/${{ matrix.crate }}/js
         env:
           MUTATE: ${{ matrix.mutate }}
           SHARD: ${{ matrix.shard }}
-          PACKAGE: ${{ matrix.package }}
+          CRATE: ${{ matrix.crate }}
           PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
         run: |
           report="$RUNNER_TEMP/mutation.txt"
           status=0
           static=()
           [[ "$PULL_REQUEST" == "true" ]] && static=(--ignoreStatic)
-          pnpm exec stryker run ../../stryker.config.json --mutate "$MUTATE" "${static[@]}" > "$report" 2>&1 || status=$?
+          pnpm exec stryker run ../../../stryker.config.json --mutate "$MUTATE" "${static[@]}" > "$report" 2>&1 || status=$?
           {
-            echo "### Mutation testing: $PACKAGE, shard $SHARD"
+            echo "### Mutation testing: $CRATE, shard $SHARD"
             echo '```text'
             if [[ $status -ne 0 ]]; then
               tail -n 60 "$report"
@@ -145,16 +145,16 @@ jobs:
         if: ${{ github.event_name != 'pull_request' }}
         env:
           MUTATE: ${{ matrix.mutate }}
-        run: printf '%s\n' "$MUTATE" > "packages/${{ matrix.package }}/.stryker/mutated-files.txt"
+        run: printf '%s\n' "$MUTATE" > "crates/${{ matrix.crate }}/js/.stryker/mutated-files.txt"
 
       - name: Upload shard results
         if: ${{ github.event_name != 'pull_request' }}
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.package }}--${{ matrix.shard }}
+          name: ${{ matrix.crate }}--${{ matrix.shard }}
           path: |
-            packages/${{ matrix.package }}/.stryker/incremental.json
-            packages/${{ matrix.package }}/.stryker/mutated-files.txt
+            crates/${{ matrix.crate }}/js/.stryker/incremental.json
+            crates/${{ matrix.crate }}/js/.stryker/mutated-files.txt
           # The results live under the package's `.stryker/` folder, which
           # upload-artifact skips as hidden unless told otherwise.
           include-hidden-files: true
@@ -187,14 +187,14 @@ jobs:
       - name: Restore mutation results
         uses: actions/cache/restore@v4
         with:
-          path: packages/*/.stryker/incremental.json
+          path: crates/*/js/.stryker/incremental.json
           key: stryker-incremental-${{ github.sha }}
           restore-keys: stryker-incremental-
 
       - name: Download shard results
         uses: actions/download-artifact@v8
         with:
-          # Shard artifacts are named `<package>--<shard>`; the run's other artifacts are not shards.
+          # Shard artifacts are named `<crate>--<shard>`; the run's other artifacts are not shards.
           pattern: "*--*"
           path: ${{ runner.temp }}/mutation-shards
 
@@ -204,5 +204,5 @@ jobs:
       - name: Save mutation results
         uses: actions/cache/save@v4
         with:
-          path: packages/*/.stryker/incremental.json
+          path: crates/*/js/.stryker/incremental.json
           key: stryker-incremental-${{ github.sha }}

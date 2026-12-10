@@ -1,5 +1,5 @@
 {
-  "$schema": "../../node_modules/turbo/schema.json",
+  "$schema": "../../../node_modules/turbo/schema.json",
   "extends": ["//"],
   "tasks": {
     // The build compiles `crates/sidekicks-compression` to WebAssembly and lays out `dist/` through

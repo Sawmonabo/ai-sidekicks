@@ -1,5 +1,5 @@
 //! What each contract module hands the TypeScript generator: the module's path in
-//! `packages/contracts`, its definitions, the constants a client reads as values and its method
+//! the crate's `js` package, its definitions, the constants a client reads as values and its method
 //! tables. The crate root collects every module's description.
 
 use std::borrow::Cow;
@@ -11,7 +11,7 @@ use crate::method::MethodTable;
 /// One contract module's TypeScript face, written to `<path>.ts` under the generated folder.
 #[derive(Clone, Copy, Debug)]
 pub struct TypeScriptModule {
-    /// The module's path under `packages/contracts/src`, kebab-case folders, without `.ts`.
+    /// The module's path under the `js` package's `src`, kebab-case folders, without `.ts`.
     pub path: &'static str,
     /// The generated file's head comment.
     pub doc: &'static str,

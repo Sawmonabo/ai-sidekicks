@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/tsconfig",
   // Type-checks the generator, which Node runs as stripped TypeScript. Nothing is emitted, and
   // `composite: false` keeps it out of the project-references graph.
-  "extends": "../../../tsconfig.node.json",
+  "extends": "../../../../tsconfig.node.json",
   "compilerOptions": {
     "noEmit": true,
     "composite": false,

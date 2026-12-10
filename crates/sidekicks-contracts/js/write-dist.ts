@@ -12,10 +12,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { builtModuleOf, writeWasmDist } from "../../tools/wasm-dist.ts";
+import { builtModuleOf, writeWasmDist } from "../../../tools/wasm-dist.ts";
 
 const PACKAGE_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
-const REPOSITORY_DIRECTORY = path.resolve(PACKAGE_DIRECTORY, "../..");
+const REPOSITORY_DIRECTORY = path.resolve(PACKAGE_DIRECTORY, "../../..");
 const STANDARD_INPUT = 0;
 const CRATE_LIBRARY_NAME = "sidekicks_contracts";
 /** The name `wasm-bindgen` gives what it writes, and the module's and glue's names in `dist/`. */
