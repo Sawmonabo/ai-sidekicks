@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use sidekicks_contracts::session::id::SessionId;
@@ -11,6 +12,7 @@ use sidekicks_provider::port::tool_server_route::{
 use sidekicks_provider::process_identity::ProviderProcessIds as _;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
+use sidekicks_std::mutex_lock::lock;
 
 use crate::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_codex_service,
@@ -29,9 +31,11 @@ mod runs_left_standing;
 mod unanswered_start;
 
 /// A route that opens every entry it is asked for at a fixed address under a fixed secret, moved
-/// off an earlier start's address where `has_moved`, and then adopting no conversation.
+/// off an earlier start's address where `is_moved`, and then adopting no conversation of a session
+/// it opened no entry of.
 struct EveryEntryRoute {
-    has_moved: bool,
+    is_moved: bool,
+    opened_sessions: Mutex<HashSet<SessionId>>,
 }
 
 // Killed by dropping the profile's read-back, and by dropping the let-go of the conversation a
@@ -81,7 +85,10 @@ async fn a_start_whose_hook_rows_codex_does_not_list_lets_its_conversation_go() 
     let mut session = TestCodexSession::start().await;
     let folder = tempfile::tempdir().expect("the test makes a folder");
     let establishment = session.establishment(folder.path());
-    let route: Arc<dyn ToolServerRoute> = Arc::new(EveryEntryRoute { has_moved: false });
+    let route: Arc<dyn ToolServerRoute> = Arc::new(EveryEntryRoute {
+        is_moved: false,
+        opened_sessions: Mutex::default(),
+    });
     assert!(
         establishment
             .dependencies
@@ -173,6 +180,16 @@ async fn a_resume_whose_mode_update_fails_leaves_the_record_and_the_new_service_
 }
 
 impl EveryEntryRoute {
+    // `spawn`'s entries, its session noted as opened.
+    fn open_entries(
+        &self,
+        spawn: &ToolServerSpawn,
+        server_names: &[&str],
+    ) -> OpenedToolServerRoute {
+        lock(&self.opened_sessions).insert(spawn.session_id);
+        Self::entries(server_names)
+    }
+
     fn entries(server_names: &[&str]) -> OpenedToolServerRoute {
         let entries = server_names
             .iter()
@@ -188,25 +205,24 @@ impl EveryEntryRoute {
 }
 
 impl ToolServerRoute for EveryEntryRoute {
-    fn open(
-        &self,
-        _spawn: ToolServerSpawn,
-        server_names: &[&'static str],
-    ) -> OpenedToolServerRoute {
-        Self::entries(server_names)
+    fn open(&self, spawn: ToolServerSpawn, server_names: &[&'static str]) -> OpenedToolServerRoute {
+        self.open_entries(&spawn, server_names)
     }
 
     fn adopt(
         &self,
-        _spawn: ToolServerSpawn,
+        spawn: ToolServerSpawn,
         server_names: &[&'static str],
     ) -> OpenedToolServerRoute {
-        assert!(!self.has_moved, "a moved route adopts no conversation");
-        Self::entries(server_names)
+        assert!(
+            !self.has_moved_for(spawn.session_id),
+            "a moved route adopts no conversation of a session it opened no entry of"
+        );
+        self.open_entries(&spawn, server_names)
     }
 
-    fn has_moved(&self) -> bool {
-        self.has_moved
+    fn has_moved_for(&self, session_id: SessionId) -> bool {
+        self.is_moved && !lock(&self.opened_sessions).contains(&session_id)
     }
 }
 

@@ -75,10 +75,11 @@ pub trait ToolServerRoute: Send + Sync {
     fn adopt(&self, spawn: ToolServerSpawn, server_names: &[&'static str])
     -> OpenedToolServerRoute;
 
-    /// Whether the servers moved off the address an earlier start of the daemon gave its
-    /// conversations, so one the provider still runs from then calls an address no longer served
-    /// and is loaded again on this route rather than adopted.
-    fn has_moved(&self) -> bool;
+    /// Whether a conversation of `session_id` the provider still runs may call the address an
+    /// earlier start of the daemon gave it, which is no longer served: the servers moved off it
+    /// and this start opened no entry of the session, so such a conversation moves onto this route
+    /// rather than being adopted.
+    fn has_moved_for(&self, session_id: SessionId) -> bool;
 }
 
 impl OpenedToolServerRoute {

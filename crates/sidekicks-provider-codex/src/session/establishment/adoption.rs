@@ -154,11 +154,12 @@ impl CodexSessionEstablishment {
             .dependencies
             .tool_server_route
             .port()
-            .is_some_and(|route| route.has_moved());
+            .is_some_and(|route| route.has_moved_for(session_id));
         let callback_tools = params.callback_tools.clone().unwrap_or_default();
         // A loaded conversation takes no new table, so it keeps calling at the address and with
-        // the secret an earlier start of the daemon gave it, which the adopted entries answer. Once
-        // the servers moved, none is adopted, so a secret sent to the old address opens nothing.
+        // the secret a start of the daemon gave it, which the adopted entries answer. Once the
+        // servers moved off an earlier start's address, a session this start opened no entry of is
+        // not adopted, so a secret sent to that old address opens nothing.
         let daemon_tool_servers = if is_loaded && !is_moved {
             CodexDaemonToolServers::adopt(
                 &self.dependencies.tool_server_route,

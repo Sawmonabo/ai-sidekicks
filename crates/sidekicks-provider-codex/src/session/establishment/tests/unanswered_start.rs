@@ -8,7 +8,8 @@ use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
 use sidekicks_provider::driver::test_registry::new_run_id;
 
 use super::adoption::{
-    AdoptionScript, CONTINUATION_TURN, ROOT_TURN, adopt, cut_turn_listed, lead_run, page_turn,
+    AdoptionScript, CONTINUATION_TURN, ROOT_TURN, RouteScript, adopt, cut_turn_listed, lead_run,
+    page_turn,
 };
 use crate::service::supervisor::test_service::start_scripted_codex_service;
 use crate::session::test_fixture::TestCodexSession;
@@ -39,7 +40,7 @@ async fn a_continuation_start_left_unanswered_is_held_where_a_second_resume_show
             listed_turns: json!([cut_turn_listed()]),
             turn_start_answer: None,
             helpers: Vec::new(),
-            is_route_moved: false,
+            route: RouteScript::Unregistered,
         },
     )
     .await;

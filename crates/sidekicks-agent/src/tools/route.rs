@@ -3,11 +3,14 @@
 //! configuration carries as an `Authorization` header, so the address itself holds no secret and
 //! a later start of the daemon makes the same secret again.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::port::tool_server_route::{
     OpenedToolServerRoute, ToolServerRoute, ToolServerRouteEntry, ToolServerSpawn,
 };
+use sidekicks_std::mutex_lock::lock;
 
 use crate::tools::entries::{ToolServerEntries, ToolServerEntryGuard};
 use crate::tools::group::AgentTool;
@@ -30,6 +33,9 @@ pub struct AgentToolServerRoute {
     port: u16,
     /// The port an earlier start kept, which another program held, so the listener moved off it.
     moved_from: Option<u16>,
+    /// Each session this start opened an entry of, kept only once the listener moved: a
+    /// conversation of one of them calls this start's address, not the earlier one.
+    opened_sessions: Mutex<HashSet<SessionId>>,
     /// The key every entry's secret is derived from.
     key: Arc<ToolServerSecretKey>,
     /// The bytes of the largest input schema the offered session tools list, plus the margin.
@@ -61,6 +67,7 @@ impl AgentToolServerRoute {
             entries,
             port,
             moved_from,
+            opened_sessions: Mutex::default(),
             key,
             schema_bound_bytes: largest_schema_bytes + SCHEMA_BOUND_MARGIN_BYTES,
         }
@@ -73,6 +80,9 @@ impl AgentToolServerRoute {
         spawn: ToolServerSpawn,
         server_names: &[&'static str],
     ) -> (Vec<ToolServerRouteEntry>, ToolServerEntryGuard) {
+        if self.moved_from.is_some() {
+            lock(&self.opened_sessions).insert(spawn.session_id);
+        }
         let mut entries = Vec::with_capacity(server_names.len());
         let mut servers = Vec::with_capacity(server_names.len());
         for server_name in server_names {
@@ -117,8 +127,8 @@ impl ToolServerRoute for AgentToolServerRoute {
         OpenedToolServerRoute::new(entries, Box::new((adoption, guard)))
     }
 
-    fn has_moved(&self) -> bool {
-        self.moved_from.is_some()
+    fn has_moved_for(&self, session_id: SessionId) -> bool {
+        self.moved_from.is_some() && !lock(&self.opened_sessions).contains(&session_id)
     }
 }
 

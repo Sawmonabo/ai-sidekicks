@@ -6,6 +6,7 @@ use std::io;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
 
+use nix::sys::prctl::set_dumpable;
 use nix::unistd::{getgid, getuid};
 
 // The files a new user namespace's maps are written to, from inside it.
@@ -27,11 +28,14 @@ pub fn can_create_user_namespace() -> io::Result<bool> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: the closure runs in the forked child before any exec and makes only `unshare`,
-    // `open`, `write`, `close` and `_exit`, which are async-signal-safe, on bytes made before the
-    // fork, so it allocates nothing.
+    // SAFETY: the closure runs in the forked child before any exec and makes only `prctl`,
+    // `unshare`, `open`, `write`, `close` and `_exit`, which are async-signal-safe, on bytes made
+    // before the fork, so it allocates nothing.
     unsafe {
         command.pre_exec(move || {
+            // A child forked from a process that is not dumpable is not dumpable either, and the
+            // kernel then gives its own /proc files to root, so it could not write its maps.
+            set_dumpable(true)?;
             enter_own_user_namespace(&user_map, &group_map)?;
             check_step(libc::unshare(libc::CLONE_NEWNS))?;
             libc::_exit(0)
@@ -97,4 +101,23 @@ fn write_file(file: &CStr, bytes: &[u8]) -> io::Result<()> {
         return Err(write_error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use nix::sys::prctl::set_dumpable;
+
+    use super::can_create_user_namespace;
+
+    // The daemon makes itself not dumpable at its start, and its forked children inherit that.
+    #[test]
+    fn a_process_that_is_not_dumpable_can_still_make_a_user_namespace() {
+        if !can_create_user_namespace().expect("the check runs") {
+            return;
+        }
+        set_dumpable(false).expect("the process is made not dumpable");
+        let answer = can_create_user_namespace();
+        set_dumpable(true).expect("the process is made dumpable again");
+        assert!(answer.expect("the check runs"));
+    }
 }

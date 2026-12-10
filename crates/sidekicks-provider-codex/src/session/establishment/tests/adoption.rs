@@ -3,7 +3,8 @@
 //! adoption sent and answered; and a loaded conversation's adoption once the daemon's tool servers
 //! moved.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -83,8 +84,7 @@ impl Adoption {
 // status each resume reads it at, the turns of each resume's page in order (none past the list, or
 // where an entry is `None`), the turns it lists, each `turn/start`'s answer (a refusal where it
 // holds an error), left unanswered where it is `None`, and how it answers for each helper; and
-// whether the daemon's tool servers are reached on a route that moved off an earlier start's
-// address, its hook rows listed trusted.
+// how the daemon's tool servers are reached, its hook rows listed trusted.
 pub(super) struct AdoptionScript {
     pub(super) is_loaded: bool,
     pub(super) status: &'static str,
@@ -92,7 +92,16 @@ pub(super) struct AdoptionScript {
     pub(super) listed_turns: Value,
     pub(super) turn_start_answer: Option<Value>,
     pub(super) helpers: Vec<HelperScript>,
-    pub(super) is_route_moved: bool,
+    pub(super) route: RouteScript,
+}
+
+// How the daemon's tool servers are reached: on no registered route, or on one that moved off an
+// earlier start's address, where this start may already have opened an entry of the session.
+#[derive(Clone, Copy)]
+pub(super) enum RouteScript {
+    Unregistered,
+    Moved,
+    MovedAfterOpening,
 }
 
 // How the service answers for one helper's conversation: whether it holds it loaded, its resume's
@@ -116,7 +125,7 @@ impl AdoptionScript {
             listed_turns,
             turn_start_answer: Some(turn_start_answer),
             helpers: Vec::new(),
-            is_route_moved: false,
+            route: RouteScript::Unregistered,
         }
     }
 
@@ -130,7 +139,7 @@ impl AdoptionScript {
             listed_turns,
             turn_start_answer: None,
             helpers: Vec::new(),
-            is_route_moved: false,
+            route: RouteScript::Unregistered,
         }
     }
 }
@@ -138,14 +147,20 @@ impl AdoptionScript {
 // A conversation Codex holds loaded from an earlier start, once the daemon's tool servers moved
 // off the address that start gave it, is never adopted there, so no secret the old address saw
 // opens anything: running or idle, it is joined as it stands, on entries opened fresh, and owes the
-// fork that moves it onto them, with nothing let go or waited on. Killed by adopting it at the old
-// address, which the moved route refuses, by letting it go, which fails the running one Codex does
-// not unload and reloads the idle one, and by either left owing nothing.
+// fork that moves it onto them, with nothing let go or waited on. A session this start already
+// opened an entry of calls this start's address, so it is adopted as it stands, owing no fork.
+// Killed by adopting it at the old address, which the moved route refuses, by letting it go, which
+// fails the running one Codex does not unload and reloads the idle one, by either left owing
+// nothing, and by a session this start opened owing the fork.
 #[rstest]
-#[case::running("active")]
-#[case::idle("idle")]
+#[case::running("active", RouteScript::Moved)]
+#[case::idle("idle", RouteScript::Moved)]
+#[case::opened_this_start("active", RouteScript::MovedAfterOpening)]
 #[tokio::test(start_paused = true)]
-async fn a_loaded_conversation_moves_onto_the_moved_tool_servers(#[case] status: &'static str) {
+async fn a_loaded_conversation_moves_onto_the_moved_tool_servers(
+    #[case] status: &'static str,
+    #[case] route: RouteScript,
+) {
     let mut session = TestCodexSession::start_on(start_scripted_codex_service()).await;
 
     let adoption = adopt(
@@ -158,7 +173,7 @@ async fn a_loaded_conversation_moves_onto_the_moved_tool_servers(#[case] status:
             listed_turns: json!([]),
             turn_start_answer: None,
             helpers: Vec::new(),
-            is_route_moved: true,
+            route,
         },
     )
     .await;
@@ -167,7 +182,10 @@ async fn a_loaded_conversation_moves_onto_the_moved_tool_servers(#[case] status:
         .established
         .as_ref()
         .unwrap_or_else(|| panic!("the conversation is adopted: {:?}", adoption.result));
-    assert!(established.record.is_config_fork_owed);
+    assert_eq!(
+        established.record.is_config_fork_owed,
+        matches!(route, RouteScript::Moved)
+    );
     let [resume] = adoption.resumes.as_slice() else {
         panic!("the conversation is joined once: {:?}", adoption.resumes);
     };
@@ -219,8 +237,17 @@ pub(super) async fn adopt_continuing(
 ) -> Adoption {
     let folder = tempfile::tempdir().expect("the test makes a folder");
     let establishment = session.establishment(folder.path());
-    if answers.is_route_moved {
-        let route: Arc<dyn ToolServerRoute> = Arc::new(EveryEntryRoute { has_moved: true });
+    let session_id = new_session_id();
+    let opened_sessions = match answers.route {
+        RouteScript::Unregistered => None,
+        RouteScript::Moved => Some(HashSet::new()),
+        RouteScript::MovedAfterOpening => Some(HashSet::from([session_id])),
+    };
+    if let Some(opened_sessions) = opened_sessions {
+        let route: Arc<dyn ToolServerRoute> = Arc::new(EveryEntryRoute {
+            is_moved: true,
+            opened_sessions: Mutex::new(opened_sessions),
+        });
         let dependencies = &establishment.dependencies;
         assert!(dependencies.tool_server_route.register(route).is_ok());
         assert!(
@@ -242,7 +269,7 @@ pub(super) async fn adopt_continuing(
         .create(input)
         .await
         .expect("the binding is recorded");
-    let mut params = compose_test_resume_params(new_session_id(), &binding, live_runs);
+    let mut params = compose_test_resume_params(session_id, &binding, live_runs);
     params.held_run_continue = held_run_continue;
     let AdoptionScript {
         is_loaded,
@@ -251,7 +278,7 @@ pub(super) async fn adopt_continuing(
         listed_turns,
         turn_start_answer,
         helpers,
-        is_route_moved: _,
+        route: _,
     } = answers;
     let loaded = |unsubscribes: &[Value]| -> Vec<&str> {
         let is_unloaded = |thread_id: &str| {
