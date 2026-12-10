@@ -3,17 +3,22 @@
 //! conversation cut names the newest as the last one Claude Code saw.
 //! The earliest signal that Claude Code took a message reports it once, under the run it was
 //! written for and saying whether this process wrote it; a message not yet taken keeps its run
-//! going into Claude Code's next turn.
+//! going into Claude Code's next turn. A message written for the session's next turn belongs to no
+//! run until that turn starts with it, and is reported under the run that takes that turn. A
+//! review written for the next turn opens that turn as the daemon's own opening, and is known by
+//! its target until the turn starts with it or Claude Code drops it.
 
 use std::collections::{HashMap, HashSet};
 
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 
-// A message written to the live process and not yet reported taken.
+// A message written to the live process and not yet reported taken, for its run, or for the
+// session's next turn when `None`.
 struct UnreportedPrompt {
     session_id: SessionId,
-    run_id: RunId,
+    run_id: Option<RunId>,
 }
 
 // One session's messages its process settled, taken or dropped, by the turn whose `result` came
@@ -52,6 +57,9 @@ pub(crate) struct ClaudeSentPrompts {
     // Each session's openings written for a turn the daemon made, a review, which carries none of
     // the person's words, until that turn opens.
     daemon_openings_by_session: HashMap<SessionId, HashSet<String>>,
+    // The reviews written for a turn of their own that has not started yet, by uuid, with the
+    // session and what each covers.
+    next_turn_reviews: HashMap<String, (SessionId, SessionReviewTarget)>,
 }
 
 impl ClaudeSentPrompts {
@@ -76,8 +84,92 @@ impl ClaudeSentPrompts {
         }
         self.unreported.insert(
             message_uuid.to_owned(),
-            UnreportedPrompt { session_id, run_id },
+            UnreportedPrompt {
+                session_id,
+                run_id: Some(run_id),
+            },
         );
+    }
+
+    /// Records a message written to the session's process for its next turn, which no running
+    /// turn takes, as its newest, not yet reported taken: it keeps no run going, and the turn it
+    /// starts is one of Claude Code's, whose run it is reported under.
+    pub(crate) fn record_written_for_next_turn(
+        &mut self,
+        session_id: SessionId,
+        message_uuid: &str,
+    ) {
+        self.written_by_session
+            .entry(session_id)
+            .or_default()
+            .push(message_uuid.to_owned());
+        self.unreported.insert(
+            message_uuid.to_owned(),
+            UnreportedPrompt {
+                session_id,
+                run_id: None,
+            },
+        );
+    }
+
+    /// Records a review of `target` written to the session's process for its next turn, as
+    /// [`ClaudeSentPrompts::record_written_for_next_turn`] records a message, except that the turn
+    /// it starts opens at it, as the daemon's own opening, once that turn starts.
+    pub(crate) fn record_review_for_next_turn(
+        &mut self,
+        session_id: SessionId,
+        message_uuid: &str,
+        target: SessionReviewTarget,
+    ) {
+        self.record_written_for_next_turn(session_id, message_uuid);
+        self.record_review_opening(session_id, message_uuid, target);
+    }
+
+    /// Claude Code started `message_uuid`: where it is a review written for the next turn, the
+    /// turn starting now opens at it. Read at its `started` rather than at the write, since a turn
+    /// Claude Code starts ahead of it, with a message queued before it, must not open at it.
+    pub(crate) fn note_review_turn_start(&mut self, session_id: SessionId, message_uuid: &str) {
+        if !self.next_turn_reviews.contains_key(message_uuid)
+            || !self.opens_turn_of_its_own(message_uuid)
+        {
+            return;
+        }
+        let unopened = self.unopened_by_session.entry(session_id).or_default();
+        if !unopened.iter().any(|uuid| uuid == message_uuid) {
+            unopened.push(message_uuid.to_owned());
+        }
+    }
+
+    /// Records that `message_uuid`, about to be written to the session's process, is a review of
+    /// `target` that opens a turn of its own: the daemon's opening, whose start begins the review.
+    pub(crate) fn record_review_opening(
+        &mut self,
+        session_id: SessionId,
+        message_uuid: &str,
+        target: SessionReviewTarget,
+    ) {
+        self.record_daemon_opening(session_id, message_uuid);
+        self.next_turn_reviews
+            .insert(message_uuid.to_owned(), (session_id, target));
+    }
+
+    /// What the review `message_uuid` covers, once Claude Code starts its turn; it is forgotten
+    /// here, and `None` for any other message.
+    pub(crate) fn take_started_review(
+        &mut self,
+        message_uuid: &str,
+    ) -> Option<SessionReviewTarget> {
+        self.next_turn_reviews
+            .remove(message_uuid)
+            .map(|(_session_id, target)| target)
+    }
+
+    /// Whether `message_uuid` was written for the session's next turn and not yet taken, so the
+    /// turn it starts is one Claude Code starts, for a run of its own.
+    pub(crate) fn opens_turn_of_its_own(&self, message_uuid: &str) -> bool {
+        self.unreported
+            .get(message_uuid)
+            .is_some_and(|prompt| prompt.run_id.is_none())
     }
 
     /// Records a command the session's own process runs as a turn of its own, such as its
@@ -113,14 +205,18 @@ impl ClaudeSentPrompts {
 
     /// Claude Code took `message_uuid` (its `started` state, a turn's `user_message_uuids` or its
     /// replayed echo): answers the run to report it under, the run recorded at the write or, for a
-    /// message this process never recorded, `lead_run`, with whether it was recorded; `None` once
-    /// the message is settled.
+    /// message written for the next turn or one this process never recorded, `lead_run`, with
+    /// whether it was recorded; `None` once the message is settled, and for a message written for
+    /// the next turn while no run holds the turn, which waits for the turn's next signal.
     pub(crate) fn record_taken(
         &mut self,
         session_id: SessionId,
         message_uuid: &str,
         lead_run: Option<RunId>,
     ) -> Option<ClaudeTakenPrompt> {
+        if lead_run.is_none() && self.opens_turn_of_its_own(message_uuid) {
+            return None;
+        }
         if !self.settle(session_id, message_uuid) {
             return None;
         }
@@ -132,7 +228,7 @@ impl ClaudeSentPrompts {
         }
         match self.unreported.remove(message_uuid) {
             Some(prompt) => Some(ClaudeTakenPrompt {
-                run_id: prompt.run_id,
+                run_id: prompt.run_id.or(lead_run)?,
                 is_written: true,
             }),
             None => lead_run.map(|run_id| ClaudeTakenPrompt {
@@ -152,7 +248,7 @@ impl ClaudeSentPrompts {
         message_uuid: &str,
     ) -> Option<RunId> {
         self.settle_untaken(session_id, message_uuid)
-            .map(|prompt| prompt.run_id)
+            .and_then(|prompt| prompt.run_id)
     }
 
     /// The session's turn ended, its `result` read: the messages settled before the turn before
@@ -183,6 +279,7 @@ impl ClaudeSentPrompts {
         if let Some(openings) = self.daemon_openings_by_session.get_mut(&session_id) {
             openings.remove(message_uuid);
         }
+        self.next_turn_reviews.remove(message_uuid);
         self.unreported.remove(message_uuid)
     }
 
@@ -191,7 +288,7 @@ impl ClaudeSentPrompts {
     pub(crate) fn has_untaken_message(&self, run_id: RunId) -> bool {
         self.unreported
             .values()
-            .any(|prompt| prompt.run_id == run_id)
+            .any(|prompt| prompt.run_id == Some(run_id))
     }
 
     /// The uuids of the messages written to the session's process for `run_id`, steers included,
@@ -204,7 +301,7 @@ impl ClaudeSentPrompts {
         self.unreported
             .iter()
             .filter(move |(_uuid, prompt)| {
-                prompt.session_id == session_id && prompt.run_id == run_id
+                prompt.session_id == session_id && prompt.run_id == Some(run_id)
             })
             .map(|(uuid, _prompt)| uuid.as_str())
     }
@@ -248,6 +345,8 @@ impl ClaudeSentPrompts {
         self.settled_by_session.remove(&session_id);
         self.unreported
             .retain(|_uuid, prompt| prompt.session_id != session_id);
+        self.next_turn_reviews
+            .retain(|_uuid, (review_session_id, _target)| *review_session_id != session_id);
     }
 
     // Settles `message_uuid` on the session, answering `false` where it was settled already.
@@ -261,6 +360,7 @@ impl ClaudeSentPrompts {
 #[cfg(test)]
 mod tests {
     use sidekicks_contracts::run::id::RunId;
+    use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
 
@@ -313,5 +413,35 @@ mod tests {
             prompts.take_turn_opening(session_id).as_deref(),
             Some("real")
         );
+    }
+
+    // Kills: a review written for the next turn opening a turn Claude Code starts ahead of it, or
+    // landing as the person's words instead of opening its own, its start not beginning the review
+    // or beginning it twice, and a review Claude Code dropped, by a withdraw or an interrupt that
+    // cancels what waits, begun anyway.
+    #[test]
+    fn a_review_for_the_next_turn_opens_its_own_turn_and_begins_once_unless_dropped() {
+        let session_id = session();
+        let mut prompts = ClaudeSentPrompts::default();
+        prompts.record_written_for_next_turn(session_id, "message");
+        prompts.record_review_for_next_turn(session_id, "dropped", SessionReviewTarget::Branch);
+        prompts.record_review_for_next_turn(session_id, "review", SessionReviewTarget::Branch);
+        prompts.record_dropped(session_id, "dropped");
+
+        prompts.note_review_turn_start(session_id, "message");
+        assert_eq!(prompts.take_turn_opening(session_id), None);
+        prompts.note_review_turn_start(session_id, "dropped");
+        prompts.note_review_turn_start(session_id, "review");
+        assert_eq!(
+            prompts.take_turn_opening(session_id).as_deref(),
+            Some("review")
+        );
+        assert!(prompts.take_daemon_opening(session_id, "review"));
+        assert_eq!(
+            prompts.take_started_review("review"),
+            Some(SessionReviewTarget::Branch)
+        );
+        assert_eq!(prompts.take_started_review("review"), None);
+        assert_eq!(prompts.take_started_review("dropped"), None);
     }
 }

@@ -3,7 +3,8 @@
 //! session's changes, the person's compaction held behind a running turn, or a message the daemon
 //! sends for a plan's verdict, which goes the same way but is never handed into a running or
 //! continued turn: a review or a plan message opens a run of its own once the messages before it
-//! went, and a compaction runs once no turn runs and never continues a run resting from a limit;
+//! went, a review behind the running turn where the delivery hands it there for after that turn,
+//! and a compaction runs once no turn runs and never continues a run resting from a limit;
 //! an edit of a waiting message, which takes its place; and a retry of an item not delivered, which
 //! goes again as a new message with the same words and files, as the same review, compaction or
 //! plan message, while the failed one reads superseded. Each is one write, taken under the queue's
@@ -182,7 +183,8 @@ impl QueueSends {
 
     /// A new item: a message into the lead run that is live, the current one resting interrupted,
     /// or as the opening of the next one; a review, a compaction or a plan message waits for the
-    /// same run, behind its turn or the messages its continue opens with, or opens the next one.
+    /// same run, behind its turn or the messages its continue opens with, or opens the next one,
+    /// a review going to the delivery, which may hand it behind the live run's turn.
     /// `retries` names a not-delivered message it sends again, which reads superseded in the same
     /// write. Called under `hold`; refuses a session closed or being purged, a retry whose message
     /// left meanwhile, a key spent meanwhile answers the item it saved, and a lead run that changed
@@ -201,6 +203,7 @@ impl QueueSends {
             | QueueSendItem::PlanMessage { .. } => true,
         };
         let is_compaction = matches!(item, QueueSendItem::Compaction { .. });
+        let is_review = matches!(item, QueueSendItem::Review { .. });
         let attachment_kinds = self.read_attachment_kinds(session_id, &item).await?;
         let mut attempt = 1;
         loop {
@@ -253,8 +256,17 @@ impl QueueSends {
             };
             let resumes = match live_run_id {
                 // A review, a compaction or a plan message waits behind the live run's turn; the
-                // run's end moves it on, a review or a plan message to a run of its own.
-                Some(_) if waits_behind_turn => None,
+                // run's end moves it on, a review or a plan message to a run of its own, unless a
+                // review goes behind that turn now, which only the delivery reads.
+                Some(_) if waits_behind_turn => {
+                    if is_review {
+                        self.deps
+                            .delivery
+                            .accept_send(hold, &recorded, run_id)
+                            .await?;
+                    }
+                    None
+                }
                 Some(_) => {
                     self.deps
                         .delivery

@@ -33,7 +33,9 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
-use sidekicks_provider::driver::ports::{ContinueGivenBackListener, ProcessGoneListener};
+use sidekicks_provider::driver::ports::{
+    ContinueGivenBackListener, LeadFreeRunner, ProcessGoneListener,
+};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::process_identity::ProviderProcessIds;
 use sidekicks_session::changes::refuse_unchangeable_session;
@@ -60,6 +62,7 @@ use tokio_util::task::TaskTracker;
 
 use self::answer_continue::HaltedRunRecord;
 use self::compaction::{CompactionsAtRest, HoldSessionAwake};
+use self::lead_hold::QueueLeadFreeRunner;
 use crate::admission::compactions::QueuedCompactions;
 use crate::admission::refused_turn_cut::RefusedTurnCuts;
 use crate::admission::{QUEUE_DELIVERY_TIMEOUT, QueueAdmission, QueueAdmissionDeps, RunOpenings};
@@ -347,6 +350,12 @@ impl RunQueue {
     /// what the process kept for runs that ended; it holds the queue's run lifecycle weakly.
     pub fn process_gone_listener(&self) -> Arc<dyn ProcessGoneListener> {
         Arc::new(RunLifecycleListener(Arc::downgrade(&self.lifecycle)))
+    }
+
+    /// The runner a driver writes through outside every hold on a session's lead; it holds the
+    /// queue weakly.
+    pub fn lead_free_runner(&self) -> Arc<dyn LeadFreeRunner> {
+        Arc::new(QueueLeadFreeRunner(self.this.clone()))
     }
 
     /// The listener a driver tells of a held lead's continue it did not carry, which gives each

@@ -28,9 +28,9 @@ use tokio::sync::{oneshot, watch};
 use tracing::Instrument as _;
 
 use crate::delivery::run_end::failed_delivery_outcome;
-use crate::delivery::state::{DeliveryState, HandRoute};
+use crate::delivery::state::{DeliveryState, HandRoute, LeadHoldId};
 use crate::delivery::withdraw::{LateWithdraw, WithdrawJob};
-use crate::delivery::{DeliveryError, QueueDelivery, steer_of};
+use crate::delivery::{DeliveryError, LeadHand, QueueDelivery, steer_of};
 
 /// One session's jobs in push order, and the run a `Hand` or `ToolBoundary` job is inside its
 /// driver call for.
@@ -41,16 +41,18 @@ pub(super) struct SessionChain {
 
 /// A job on a session's chain.
 pub(super) enum ChainJob {
-    /// Steers each message, in order, into a run whose provider takes them at once.
+    /// Steers each message, in order, into a run whose provider takes them at once, or, for its
+    /// next turn, during its turn.
     Hand {
         /// The run.
         run_id: RunId,
         /// The run's driver, resolved at the hand.
         driver: Arc<dyn ProviderDriver>,
-        /// The messages, marked handed.
-        items: Vec<QueueItemRecord>,
-        /// Whether the provider reads them ahead of what it holds: a person's `Send now`.
-        is_priority: bool,
+        /// The messages, marked handed, each at the rank the provider reads it.
+        items: Vec<LeadHand>,
+        /// The compaction's own hold on the session's lead the items go behind, which alone lets
+        /// the hand through; `None` for a hand any hold stops.
+        behind_hold: Option<LeadHoldId>,
     },
     /// Steers every message at once, in order, at a tool boundary of the run's turn.
     ToolBoundary {
@@ -59,7 +61,7 @@ pub(super) enum ChainJob {
         /// The run's driver, resolved at the boundary.
         driver: Arc<dyn ProviderDriver>,
         /// The messages, marked handed.
-        items: Vec<QueueItemRecord>,
+        items: Vec<LeadHand>,
     },
     /// Takes messages back from their provider ahead of a change to them.
     Withdraw(WithdrawJob),
@@ -150,13 +152,14 @@ impl QueueDelivery {
                 run_id,
                 driver,
                 items,
-                is_priority,
+                behind_hold,
             } => {
-                for item in &items {
+                for hand in items {
+                    let item_id = hand.item.id;
                     let handed = self
-                        .hand(session_id, run_id, driver.as_ref(), item, is_priority)
+                        .hand(session_id, run_id, driver.as_ref(), hand, behind_hold)
                         .await;
-                    log_job_failure(session_id, item.id, handed);
+                    log_job_failure(session_id, item_id, handed);
                 }
             }
             ChainJob::ToolBoundary {
@@ -164,7 +167,7 @@ impl QueueDelivery {
                 driver,
                 items,
             } => {
-                self.steer_at_boundary(session_id, run_id, driver.as_ref(), &items)
+                self.steer_at_boundary(session_id, run_id, driver.as_ref(), items)
                     .await;
             }
             ChainJob::Withdraw(job) => self.withdraw_all(session_id, job).await,
@@ -191,18 +194,20 @@ impl QueueDelivery {
         }
     }
 
-    // Steers `item` into `run_id`, unless an interrupt now holds the run, its choice then deciding
-    // the message, or a hold the session's lead, the message then waiting for its release; either
-    // way it waits unhanded. The run is marked in flight for the driver call, which either hold
-    // waits out.
+    // Steers the item `hand` carries into `run_id`, unless an interrupt now holds the run and stops
+    // the hand, its choice then deciding the item, or a hold the session's lead other than
+    // `behind_hold`, the item then waiting for its release; either way it waits unhanded. The run
+    // is marked in flight for the driver call, which either hold waits out. A hand behind a
+    // compaction the driver refuses waits unhanded too.
     async fn hand(
         &self,
         session_id: SessionId,
         run_id: RunId,
         driver: &dyn ProviderDriver,
-        item: &QueueItemRecord,
-        is_priority: bool,
+        hand: LeadHand,
+        behind_hold: Option<LeadHoldId>,
     ) -> Result<(), DeliveryError> {
+        let LeadHand { item, payload } = hand;
         let run = match self.read_run(run_id).await {
             Ok(Some(run)) => run,
             // A run gone with its session takes nothing.
@@ -217,8 +222,8 @@ impl QueueDelivery {
         };
         {
             let mut state = self.lock_state();
-            if state.interrupt_holds.contains_key(&run_id)
-                || state.lead_holds.contains_key(&session_id)
+            if state.is_hand_stopped_by_interrupt(run_id, payload.rank)
+                || state.is_lead_held_beyond(session_id, behind_hold)
             {
                 state.forget_hand(&item.id);
                 return Ok(());
@@ -226,17 +231,19 @@ impl QueueDelivery {
             chain_of(&state, session_id).mark_in_flight(Some(run_id));
         }
         let steered = driver
-            .apply_intervention(steer_of(item, run_id, run.version, is_priority))
+            .apply_intervention(steer_of(item.id, payload, run_id, run.version))
             .await;
         chain_of(&self.lock_state(), session_id).mark_in_flight(None);
         match steered {
-            // A message that settled a held choice started the next turn, which took it.
-            Ok(response) => match response.delivered_run_id {
-                Some(delivered_run_id) => self.record_admission(item, delivered_run_id).await,
-                None => Ok(()),
-            },
+            Ok(_) => Ok(()),
+            // A refusal sent nothing, and behind a compaction it may only say the compaction ended
+            // first, so the item waits for its run's own start.
+            Err(DriverError::Refused(_)) if behind_hold.is_some() => {
+                self.forget_hand(item.id);
+                Ok(())
+            }
             Err(error) => {
-                self.settle_failed_hand(session_id, item, run_id, error)
+                self.settle_failed_hand(session_id, &item, run_id, error)
                     .await
             }
         }
@@ -244,23 +251,23 @@ impl QueueDelivery {
 
     // Makes every steer in send order before any is awaited, then settles each that failed; one the
     // driver sent stays handed and waiting until the provider's record of it. An interrupt that now
-    // holds the run decides the messages instead, which wait unhanded for its choice, since the
-    // provider drops a steer when its turn is aborted; an undo or a compaction that now holds the
-    // session's lead leaves them unhanded for its release. The run is marked in flight for the
-    // driver calls, which either hold waits out.
+    // holds the run and stops a hand decides its item instead, which waits unhanded for its choice,
+    // since the provider drops a steer when its turn is aborted; an undo or a compaction that now
+    // holds the session's lead leaves them unhanded for its release. The run is marked in flight
+    // for the driver calls, which either hold waits out.
     async fn steer_at_boundary(
         &self,
         session_id: SessionId,
         run_id: RunId,
         driver: &dyn ProviderDriver,
-        items: &[QueueItemRecord],
+        hands: Vec<LeadHand>,
     ) {
         let run = match self.read_run(run_id).await {
             Ok(Some(run)) => run,
             // Nothing was sent, so the messages wait for the run's next hand.
             read => {
-                for item in items {
-                    self.forget_hand(item.id);
+                for hand in &hands {
+                    self.forget_hand(hand.item.id);
                 }
                 if let Err(error) = read {
                     tracing::error!(
@@ -273,23 +280,26 @@ impl QueueDelivery {
                 return;
             }
         };
-        {
+        let (items, payloads): (Vec<_>, Vec<_>) = {
             let mut state = self.lock_state();
-            if state.interrupt_holds.contains_key(&run_id)
-                || state.lead_holds.contains_key(&session_id)
-            {
-                for item in items {
-                    state.forget_hand(&item.id);
-                }
+            let is_lead_held = state.lead_holds.contains_key(&session_id);
+            let (stopped, sent): (Vec<_>, Vec<_>) = hands.into_iter().partition(|hand| {
+                is_lead_held || state.is_hand_stopped_by_interrupt(run_id, hand.payload.rank)
+            });
+            for hand in &stopped {
+                state.forget_hand(&hand.item.id);
+            }
+            if sent.is_empty() {
                 return;
             }
             chain_of(&state, session_id).mark_in_flight(Some(run_id));
-        }
-        let answers = join_all(
-            items
-                .iter()
-                .map(|item| driver.apply_intervention(steer_of(item, run_id, run.version, false))),
-        )
+            sent.into_iter()
+                .map(|hand| (hand.item, hand.payload))
+                .unzip()
+        };
+        let answers = join_all(items.iter().zip(payloads).map(|(item, payload)| {
+            driver.apply_intervention(steer_of(item.id, payload, run_id, run.version))
+        }))
         .await;
         chain_of(&self.lock_state(), session_id).mark_in_flight(None);
         for (item, answer) in items.iter().zip(answers) {
@@ -302,10 +312,11 @@ impl QueueDelivery {
         }
     }
 
-    // A hand that failed: a steer whose turn ended waits for the next turn quietly; one the
-    // provider refused as too long goes back to the person, and any other failure reads not
-    // delivered, while the run has not ended. The hand is forgotten once the write lands, so no
-    // hand in between sends the message again.
+    // A hand that failed: a steer whose turn ended waits for the next turn quietly, and so does a
+    // review the provider refused behind the turn, kept from the next hand, as it then opens a run
+    // of its own whose start answers for it; one the provider refused as too long goes back to
+    // the person, and any other failure reads not delivered, while the run has not ended. The
+    // hand is forgotten once the write lands, so no hand in between sends the message again.
     async fn settle_failed_hand(
         &self,
         session_id: SessionId,
@@ -315,6 +326,14 @@ impl QueueDelivery {
     ) -> Result<(), DeliveryError> {
         if matches!(error, DriverError::SteerTurnEnded(_)) {
             self.forget_hand(item.id);
+            return Ok(());
+        }
+        if matches!(error, DriverError::Refused(_))
+            && matches!(item.body, QueueItemBody::Review { .. })
+        {
+            let mut state = self.lock_state();
+            state.forget_hand(&item.id);
+            state.next_turn_runs.insert(item.id, run_id);
             return Ok(());
         }
         tracing::warn!(

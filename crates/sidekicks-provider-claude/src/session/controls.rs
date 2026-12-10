@@ -9,6 +9,7 @@ use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::future::BoxFuture;
+use serde_json::{Map, Value};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
@@ -47,7 +48,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::delivery::commands::{ClaudeCommandChannel, ClaudeCommandChannels};
-use crate::event_normalizer::is_claude_result_frame_kind;
+use crate::delivery::system::{ClaudeCommandLifecycle, read_claude_command_lifecycle};
+use crate::event_normalizer::{ClaudeWireFrameKind, is_claude_result_frame_kind};
 use crate::hooks::helper_limit::copy::ClaudeSessionHelperCount;
 use crate::pricing::{ClaudeOneTurnCharge, ClaudeOneTurnPricing};
 use crate::run::start::ClaudeRunStart;
@@ -78,6 +80,8 @@ use crate::spawn::settings::{ClaudePreApprovals, ClaudeSessionAdvisor};
 mod command_list;
 mod review;
 mod staged_review;
+
+pub(crate) use review::{require_review_skill, review_text};
 
 /// Reads a session's command list as the driver answers it now; `None` before it holds one.
 pub(crate) type ClaudeCommandListReader =
@@ -415,12 +419,31 @@ impl ClaudeSessionControls {
         Ok(answer)
     }
 
-    /// Reads one frame of the session's own thread on its task: a new `system/init` or a whole
-    /// `/` list sent again gives the followers the new list, and a `result` finishes a review
-    /// running as the session's turn.
-    pub(crate) async fn observe_lead_frame(&self, session_id: SessionId, frame_kind: &str) {
+    /// Reads one frame of the session's own thread on its task, after a turn Claude Code started
+    /// by itself has its run: a new `system/init` or a whole `/` list sent again gives the
+    /// followers the new list, the `started` of a review written for the next turn begins that
+    /// review, and a `result` finishes a review running as the session's turn.
+    pub(crate) async fn observe_lead_frame(
+        &self,
+        session_id: SessionId,
+        frame_kind: &str,
+        text: &str,
+    ) {
         if matches!(frame_kind, "system/init" | "system/commands_changed") {
             self.send_live_list(session_id);
+            return;
+        }
+        if ClaudeWireFrameKind::read(frame_kind) == Some(ClaudeWireFrameKind::CommandLifecycle) {
+            let frame = serde_json::from_str::<Map<String, Value>>(text).unwrap_or_default();
+            let Some(ClaudeCommandLifecycle::Started { command_uuid }) =
+                read_claude_command_lifecycle(&frame)
+            else {
+                return;
+            };
+            let started = lock(&self.run_start.prompts).take_started_review(command_uuid);
+            if let Some(target) = started {
+                self.start_claimed_review(session_id, target).await;
+            }
             return;
         }
         if is_claude_result_frame_kind(frame_kind) {

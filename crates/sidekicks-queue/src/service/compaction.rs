@@ -5,11 +5,14 @@
 //! refuses with nothing sent, for a turn in flight or while the session's process starts or ends,
 //! stays waiting, first, to be asked again once that changes. Either way the session's lead
 //! is held for the whole driver call, so no start, continue or hand of the lead reaches the
-//! provider while it compacts, and an undo's provider calls wait for the compaction's to end.
+//! provider while it compacts, but the hand of the items behind a held compaction for a queued run
+//! once its command holds the session's turn, which a provider that keeps them out of that turn
+//! runs right after it; an undo's provider calls wait for the compaction's to end.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::error::Error;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use futures::FutureExt as _;
@@ -182,7 +185,9 @@ impl RunQueue {
         let (lead, call) = self.hold_lead_for_compaction(&hold).await;
         // Never held across the driver's call, which every send of the session would wait on.
         drop(hold);
-        let answered = self.call_compaction(session_id, driver.as_ref()).await;
+        let answered = self
+            .call_compaction(session_id, driver.as_ref(), None)
+            .await;
         drop(call);
         let queue_hold = self.session_lock.hold_session(session_id).await;
         let answered = match answered {
@@ -244,7 +249,7 @@ impl RunQueue {
         };
         let (lead, call) = self.hold_lead_for_compaction(&hold).await;
         drop(hold);
-        let answered = self.compact_opened(session_id, run_id).await;
+        let answered = self.compact_opened(session_id, run_id, lead.hold_id).await;
         drop(call);
         let queue_hold = self.session_lock.hold_session(session_id).await;
         let (answered, turn_changed) = match answered {
@@ -364,11 +369,13 @@ impl RunQueue {
     // the compaction's answer or failure, with the driver's signal of the session's next turn
     // change, taken before the call so a change during it still wakes, or at once where the
     // process the queue held open is gone, forgotten so the next ask opens it; fails as the open
-    // or the forget fails.
+    // or the forget fails. The items behind it go under the compaction's lead hold `hold_id`, as
+    // `call_compaction_handing_behind` hands them.
     async fn compact_opened(
         &self,
         session_id: SessionId,
         run_id: RunId,
+        hold_id: LeadHoldId,
     ) -> Result<(Result<CompactionAnswer, QueueError>, BoxFuture<'static, ()>), QueueError> {
         let never = || futures::future::pending().boxed();
         let driver = match self.read_compaction_driver(session_id).await {
@@ -384,7 +391,9 @@ impl RunQueue {
         // Both marks are taken before the ask, so a change while it runs still wakes the wait.
         let turn_changed = driver.when_turn_changes(session_id);
         let process_before = driver.session_process_state(&session_id);
-        let answered = self.call_compaction(session_id, driver.as_ref()).await;
+        let answered = self
+            .call_compaction_handing_behind(session_id, run_id, hold_id, &driver)
+            .await;
         let changed = match &answered {
             Err(QueueError::Driver(error)) if is_session_process_unavailable(error) => {
                 let is_gone = matches!(
@@ -407,12 +416,55 @@ impl RunQueue {
         Ok((answered, changed))
     }
 
+    // The held compaction's call for the queued run `run_id`, the items waiting behind it handed
+    // under the compaction's lead hold `hold_id` once the driver's turn signal, taken before the
+    // call, answers the command's own hold of the session's turn. The chain is drained before the
+    // answer, so the run's start reads each hand settled; a hand that could not be read leaves its
+    // items to that start.
+    async fn call_compaction_handing_behind(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        hold_id: LeadHoldId,
+        driver: &Arc<dyn ProviderDriver>,
+    ) -> Result<CompactionAnswer, QueueError> {
+        let command_holds_turn = driver.when_turn_changes(session_id);
+        let mut call = pin!(self.call_compaction(session_id, driver.as_ref(), Some(run_id)));
+        let answered = tokio::select! {
+            // An answer ready beside the signal wins, so nothing is handed behind a call that
+            // already ended.
+            biased;
+            answered = &mut call => return answered,
+            () = command_holds_turn => {
+                let hold = self.session_lock.hold_session(session_id).await;
+                let handed = self
+                    .delivery
+                    .hand_behind_compaction(&hold, run_id, hold_id, driver)
+                    .await;
+                drop(hold);
+                if let Err(error) = handed {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        run_id = %run_id,
+                        error = &error as &(dyn Error + 'static),
+                        "the items behind a held compaction could not be read to hand; the run's \
+                         own start opens them"
+                    );
+                }
+                call.await
+            }
+        };
+        self.delivery.settle(session_id).await;
+        answered
+    }
+
     // The driver's compaction of the session, its process held up, woken first where it sleeps;
-    // the driver's answer is data.
+    // `run_id` is the queued run it runs first for, if any. The driver's answer is data.
     async fn call_compaction(
         &self,
         session_id: SessionId,
         driver: &dyn ProviderDriver,
+        run_id: Option<RunId>,
     ) -> Result<CompactionAnswer, QueueError> {
         let _awake = self
             .awake
@@ -420,7 +472,7 @@ impl RunQueue {
             .await
             .map_err(QueueError::NotAwake)?;
         Ok(driver
-            .compact_context(CompactContextParams { session_id })
+            .compact_context(CompactContextParams { session_id, run_id })
             .await?)
     }
 

@@ -19,6 +19,7 @@ use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{RunOpeningItem, StartRunParams};
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
+use sidekicks_provider::driver::ports::LeadFreeRunner;
 use sidekicks_provider::driver::run_control::{
     DaemonTurnBindingError, DaemonTurnBindingResolver, DaemonTurnProcess, DriverRunRefusal,
 };
@@ -118,6 +119,8 @@ pub(crate) struct ClaudeRunStart {
     pub(crate) idle_sleep: Arc<ClaudeIdleSleep>,
     /// The daemon's wake of a sleeping session, once registered.
     pub(crate) session_wakes: Arc<PortRegistration<Arc<dyn SessionWaker>>>,
+    /// The run queue's run of a write outside every hold on the session's lead, once registered.
+    pub(crate) lead_free_runs: Arc<PortRegistration<Arc<dyn LeadFreeRunner>>>,
     /// The session's restarts, which start a move parked for the turn once a run lets the turn go
     /// with no turn's settlement after it.
     pub(crate) restarts: Arc<ClaudeSessionRestarts>,

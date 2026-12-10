@@ -308,7 +308,9 @@ mod tests {
     use sidekicks_provider::driver::contract::MockProviderDriver;
     use sidekicks_provider::driver::contract::error::DriverError;
     use sidekicks_provider::driver::error_causes::session_process_unavailable;
-    use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding};
+    use sidekicks_provider::driver::message_handing::{
+        HandMoment, MessageHanding, NextTurnHandMoment,
+    };
     use sidekicks_provider::driver::run_control::{
         ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus, TakenMessages,
     };
@@ -351,6 +353,7 @@ mod tests {
         can_withdraw: true,
         kept_by_process: false,
         reads_priority_message: false,
+        hands_next_turn_at: NextTurnHandMoment::AtTurnEnd,
     };
 
     /// What the provider's record of the run's conversation answers a lookup of the session's
@@ -615,7 +618,6 @@ mod tests {
                     Ok(ApplyInterventionResponse {
                         status: InterventionResultStatus::Applied,
                         fallback_action: None,
-                        delivered_run_id: None,
                         canceled: Vec::new(),
                     })
                 }

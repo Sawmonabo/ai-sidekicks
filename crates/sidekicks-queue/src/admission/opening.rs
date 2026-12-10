@@ -209,6 +209,37 @@ impl QueueAdmission {
         Some(opening)
     }
 
+    /// Waits while `item_id`, the opening of the queued run `run_id`, stays handed to the provider,
+    /// which starts a turn of its own with it that a run of its own takes: until a lead run holds
+    /// the session's turn or the hand ends, read again at each change of the session's runs and
+    /// each hand forgotten. Answers `false` once the daemon's stop or the session's close ends the
+    /// wait, which leaves the run as it is. Never called under the session's queue lock; fails as
+    /// a read fails.
+    pub(super) async fn wait_out_handed_opening(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        item_id: QueueItemId,
+    ) -> Result<bool, QueueError> {
+        let mut run_changes = self.run_changes.follow(session_id);
+        let mut forgotten_hands = self.deps.delivery.follow_forgotten_hands();
+        let mut stopping = self.stopping.subscribe();
+        // Read after following both, so a change before the follow is seen here.
+        while self.deps.delivery.is_handed(&item_id)
+            && !read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await?
+        {
+            let followed = tokio::select! {
+                _ = stopping.wait_for(|is_stopping| *is_stopping) => return Ok(false),
+                changed = run_changes.changed() => changed,
+                changed = forgotten_hands.changed() => changed,
+            };
+            if followed.is_err() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Reserves `item_id` as the opening of `run_id`, replacing any earlier reservation of the run,
     /// so the run's next read of its opening takes it whatever the queue's order says and no hand,
     /// take-back or reorder moves it meanwhile. Called under the session's queue lock.

@@ -60,7 +60,7 @@ use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
 };
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding};
+use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
 use sidekicks_provider::driver::rewind::{
     RewindConversationParams, RewindConversationResult, RewindTargetAsk, RewindTargetPresence,
 };
@@ -167,12 +167,14 @@ pub use self::calibration::store::CODEX_CALIBRATION_STATEMENT_CAPACITY;
 pub use self::descriptor::DESCRIPTOR;
 
 /// Codex takes a message the run queue hands a running turn as a steer between its steps, has no
-/// verb that takes one back, keeps nothing past its run, and marks no message as priority.
+/// verb that takes one back, keeps nothing past its run, marks no message as priority, and holds
+/// no message for after the turn, so the queue keeps a next turn's message until the turn ends.
 const CODEX_MESSAGE_HANDING: MessageHanding = MessageHanding {
     hands_at: HandMoment::AtToolBoundary,
     can_withdraw: false,
     kept_by_process: false,
     reads_priority_message: false,
+    hands_next_turn_at: NextTurnHandMoment::AtTurnEnd,
 };
 
 /// The session options the Codex driver declares: none.

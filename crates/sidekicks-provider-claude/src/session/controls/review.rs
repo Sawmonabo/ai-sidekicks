@@ -1,6 +1,7 @@
 //! Claude Code's own review of the session's changes with its bundled `code-review` skill, between
-//! the `reviewStarted` and `reviewFinished` notices, as the turn of the run the queue admitted. The
-//! staged set alone is reviewed by a one-turn process apart from the session's own.
+//! the `reviewStarted` and `reviewFinished` notices, as the turn of the run the queue admitted or
+//! the turn Claude Code starts by itself with a review written for its next turn. The staged set
+//! alone is reviewed by a one-turn process apart from the session's own.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 
 use super::{ClaudeReviewProgress, ClaudeSessionControls};
 use crate::run::routes::ClaudeBoundRun;
-use crate::run::start::claude_session_unavailable;
+use crate::run::start::{ClaudeRunStart, claude_session_unavailable};
 use crate::session::errors::ClaudeSessionUnavailableReason;
 use crate::session::state::LiveClaudeSession;
 
@@ -35,7 +36,7 @@ impl ClaudeSessionControls {
         let opening = &params.opening;
         let session_id = opening.session_id;
         let live = self.run_start.live_session(session_id)?;
-        self.require_review_skill(&live)?;
+        require_review_skill(&self.run_start, &live)?;
         if target == SessionReviewTarget::Staged {
             let run = ClaudeBoundRun {
                 run_id: params.run_id,
@@ -53,27 +54,17 @@ impl ClaudeSessionControls {
         .await
     }
 
-    // Refuses a review on a process whose build lists no `code-review` skill.
-    fn require_review_skill(&self, live: &LiveClaudeSession) -> Result<(), DriverError> {
-        let has_skill = self
-            .run_start
-            .handshakes
-            .held_handshake_for(live.session_id, &live.provider_session_id)
-            .is_some_and(|held| {
-                held.declaration
-                    .skills
-                    .iter()
-                    .any(|skill| skill == CLAUDE_REVIEW_SKILL_NAME)
-            });
-        if has_skill {
-            return Ok(());
-        }
-        Err(claude_session_unavailable(
-            ClaudeSessionUnavailableReason::ReviewSkillAbsent,
-            live.session_id,
-            None,
-        )
-        .into())
+    /// Begins the review of `target` that a turn Claude Code started by itself opened with, a
+    /// review written for the session's next turn: between its notices, as a queued review's turn.
+    pub(super) async fn start_claimed_review(
+        &self,
+        session_id: SessionId,
+        target: SessionReviewTarget,
+    ) {
+        self.lock()
+            .reviews
+            .insert(session_id, ClaudeReviewProgress::default());
+        self.post_review_started(session_id, target).await;
     }
 
     // Runs the review's turn start between its notices. The review is held before the turn
@@ -91,6 +82,13 @@ impl ClaudeSessionControls {
             self.lock().reviews.remove(&session_id);
             return Err(error);
         }
+        self.post_review_started(session_id, target).await;
+        Ok(())
+    }
+
+    // Posts the start notice of the review held for the session, then its finish where its turn
+    // ended while the start notice went.
+    async fn post_review_started(&self, session_id: SessionId, target: SessionReviewTarget) {
         self.post_notice(
             session_id,
             SessionNotice::ReviewStarted { session_id, target },
@@ -115,14 +113,39 @@ impl ClaudeSessionControls {
             self.post_notice(session_id, SessionNotice::ReviewFinished { session_id })
                 .await;
         }
-        Ok(())
     }
+}
+
+/// Refuses a review on the process `live` runs when its build lists no `code-review` skill, as
+/// `ReviewSkillAbsent`.
+pub(crate) fn require_review_skill(
+    start: &ClaudeRunStart,
+    live: &LiveClaudeSession,
+) -> Result<(), DriverError> {
+    let has_skill = start
+        .handshakes
+        .held_handshake_for(live.session_id, &live.provider_session_id)
+        .is_some_and(|held| {
+            held.declaration
+                .skills
+                .iter()
+                .any(|skill| skill == CLAUDE_REVIEW_SKILL_NAME)
+        });
+    if has_skill {
+        return Ok(());
+    }
+    Err(claude_session_unavailable(
+        ClaudeSessionUnavailableReason::ReviewSkillAbsent,
+        live.session_id,
+        None,
+    )
+    .into())
 }
 
 /// The review command for `target`, typed as a person's words: with no words the skill reads the
 /// branch's commits ahead of its upstream and every uncommitted change; the working tree alone is
 /// named in words.
-pub(super) fn review_text(target: SessionReviewTarget) -> OutboundText {
+pub(crate) fn review_text(target: SessionReviewTarget) -> OutboundText {
     let text = match target {
         SessionReviewTarget::Branch => format!("/{CLAUDE_REVIEW_SKILL_NAME}"),
         SessionReviewTarget::WorkingTree | SessionReviewTarget::Staged => {

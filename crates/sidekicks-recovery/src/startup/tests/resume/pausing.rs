@@ -124,7 +124,6 @@ async fn a_pass_keeps_paused_runs_paused_and_opens_no_session_for_them() {
                 Ok(ApplyInterventionResponse {
                     status: InterventionResultStatus::Applied,
                     fallback_action: None,
-                    delivered_run_id: None,
                     canceled: Vec::new(),
                 })
             }

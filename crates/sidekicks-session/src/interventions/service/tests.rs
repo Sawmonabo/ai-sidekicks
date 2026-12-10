@@ -23,7 +23,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::error_causes::unanswered;
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding};
+use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
 use sidekicks_provider::driver::run_control::{
     ApplyInterventionResponse, InterruptPendingChoice, InterventionResultStatus,
 };
@@ -84,7 +84,6 @@ pub(crate) fn applied() -> ApplyInterventionResponse {
     ApplyInterventionResponse {
         status: InterventionResultStatus::Applied,
         fallback_action: None,
-        delivered_run_id: None,
         canceled: Vec::new(),
     }
 }
@@ -272,6 +271,7 @@ async fn harness_reading_priority(
             can_withdraw: true,
             kept_by_process: false,
             reads_priority_message,
+            hands_next_turn_at: NextTurnHandMoment::AtTurnEnd,
         });
     let database = TestDatabase::new(
         schema_parts()

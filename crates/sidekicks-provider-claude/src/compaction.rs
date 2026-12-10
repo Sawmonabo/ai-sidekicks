@@ -2,7 +2,9 @@
 //! runs as a turn of its own, so the command holds the session's turn, under the uuid it was
 //! written with, until the `result` naming that uuid, its drop before its turn started, a write of
 //! it that never left or the process's end; a cut of the conversation in place keeps it. It is
-//! applied only on the typed compaction frame of the command's own turn, which proves it ran.
+//! applied only on the typed compaction frame of the command's own turn, which proves it ran. A
+//! queued run the compaction runs first for is routed to the session until the call ends, so the
+//! steers handed to it follow the command once it is written.
 
 use std::sync::Arc;
 
@@ -10,6 +12,7 @@ use serde_json::{Map, Value, json};
 use sidekicks_contracts::provider::driver::compaction::{
     CompactionAnswer, CompactionFailure, CompactionRefusal,
 };
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -43,7 +46,8 @@ pub(crate) fn names_compaction_command(named: &str, command_uuid: Uuid) -> bool 
 }
 
 /// Sends `/compact` on a live session whose handshake lists it and answers `applied` only on the
-/// typed compaction frame of the command's own turn, recording every other end as a diagnostic.
+/// typed compaction frame of the command's own turn, recording every other end as a diagnostic;
+/// `run_id`, the queued run it runs first for, is routed to the session until the answer.
 /// Fails, nothing sent, with the provider-neutral process-unavailable refusal while the session has
 /// no stream of its process (that process starting or ending), and
 /// `DriverError::SessionTurnInFlight` while a turn of the session is held or the session's own last
@@ -56,6 +60,7 @@ pub(crate) async fn compact_claude_context(
     start: &ClaudeRunStart,
     restarts: &Arc<ClaudeSessionRestarts>,
     pending_compactions: &PendingCompactionRegistry,
+    run_id: Option<RunId>,
 ) -> Result<CompactionAnswer, DriverError> {
     let session_id = live.session_id;
     let routes = &*start.routes;
@@ -79,6 +84,8 @@ pub(crate) async fn compact_claude_context(
     // Claude Code names the command's turn by the uuid it was written under, so the hold and the
     // stream know it before Claude Code can start that turn.
     let command_uuid = mint_uuid_v7();
+    // Routed before the turn's hold, the change the queue hands behind the command on.
+    let compaction_run = run_id.map(|run_id| routes.keep_compaction_run(session_id, run_id));
     // Held before the write, so no run starts into the command's turn, and refused while a run or
     // a command holds it; a command whose `result` freed the hold before its own turn settled
     // still counts.
@@ -133,7 +140,12 @@ pub(crate) async fn compact_claude_context(
             delivery: ClaudeWriteDelivery::Indeterminate,
             cause,
         } => Some(describe_error(&cause)),
-        ClaudeWriteAttempt::Written => None,
+        ClaudeWriteAttempt::Written => {
+            if let Some(compaction_run) = &compaction_run {
+                compaction_run.note_written();
+            }
+            None
+        }
     };
     let terminal = wait.settled().await;
     let failure_detail = terminal.failure_detail();

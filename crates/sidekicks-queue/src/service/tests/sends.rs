@@ -7,12 +7,14 @@
 //! message's extras, and is removed by a person only when it builds the plan, never when it seeds a
 //! hand-off; and a compaction, which holds the lead's starts while it compacts at rest, and asked
 //! behind a running turn waits on the lead's queue and runs at the run's end ahead of the next
-//! run's start.
+//! run's start, the message behind it handed for after its command's turn where the provider
+//! keeps one out of a turn, the run then never started.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use rstest::rstest;
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::plan::PlanId;
@@ -483,6 +485,91 @@ async fn a_compaction_held_during_a_turn_runs_at_its_end_ahead_of_the_next_start
         fixture.stored_state(queue_item_id),
         RecordedQueueItemState::Admitted
     );
+}
+
+// A held compaction whose command holds the session's turn hands the message waiting behind it
+// for after that turn, and the run it waits for gives way rather than start with it; a hand the
+// driver refuses, nothing sent, leaves the message to open the run. Killed by handing nothing (the
+// run then opens its own turn after the compaction), by handing before the turn changes, by
+// handing for the running turn rather than after it, by the run's start taking the handed message
+// anyway (the provider would run it twice), and by marking a refused one not delivered.
+#[rstest]
+#[case::taken(false)]
+#[case::refused(true)]
+#[tokio::test]
+async fn a_held_compaction_hands_the_message_behind_it_once_its_command_holds_the_turn(
+    #[case] is_refused: bool,
+) {
+    let calls = Arc::new(DriverCalls::default());
+    calls
+        .is_next_turn_handed_during_turn
+        .store(true, Ordering::SeqCst);
+    calls
+        .refused_steers_left
+        .store(usize::from(is_refused), Ordering::SeqCst);
+    let fixture = fixture(recording_driver(&calls)).await;
+    fixture.offer_compaction();
+    let ended_run_id = fixture.insert_run("running").await;
+    fixture.set_run_state(ended_run_id, "completed");
+    let run_id = fixture.insert_run("queued").await;
+    let compaction_id = fixture
+        .queue_body(run_id, QueueItemBody::Compaction {})
+        .await;
+    let message_id = fixture.queue_message(run_id).await;
+    let compaction = calls.compaction_pause.arm();
+
+    let reconciled = fixture.queue.lifecycle.reconcile(fixture.session_id);
+    timeout(WAIT, compaction.reached)
+        .await
+        .expect("the run's start compacts first")
+        .expect("the compaction reaches the driver");
+    sleep(HELD_WATCH).await;
+    let steers_before_the_turn_changes = calls.steers();
+    calls.turn_changes.notify_one();
+    timeout(WAIT, async {
+        while calls.steers().is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the message is handed behind the compaction");
+    compaction.release.send(()).expect("the compaction waits");
+    timeout(WAIT, async {
+        while fixture.stored_state(compaction_id) == RecordedQueueItemState::Queued {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the compaction's end is written");
+    sleep(HELD_WATCH).await;
+    timeout(WAIT, fixture.queue.stop())
+        .await
+        .expect("the run's start settles, or gives up its wait at the stop");
+    drop(reconciled);
+
+    assert!(
+        steers_before_the_turn_changes.is_empty(),
+        "{steers_before_the_turn_changes:?}"
+    );
+    assert_eq!(calls.steers(), [(message_id, false)]);
+    assert_eq!(
+        fixture.stored_state(compaction_id),
+        RecordedQueueItemState::Admitted
+    );
+    if is_refused {
+        assert_eq!(calls.starts(), [(run_id, message_id)]);
+        assert_eq!(
+            fixture.stored_state(message_id),
+            RecordedQueueItemState::Admitted
+        );
+    } else {
+        assert!(calls.starts().is_empty(), "{:?}", calls.starts());
+        assert_eq!(
+            fixture.stored_state(message_id),
+            RecordedQueueItemState::Queued
+        );
+        assert_eq!(fixture.run_state(run_id), "queued");
+    }
 }
 
 impl Fixture {

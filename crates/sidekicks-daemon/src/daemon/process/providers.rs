@@ -44,7 +44,7 @@ use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
 use sidekicks_provider::driver::ports::{
-    ContinueGivenBackListener, DriverPorts, ProcessGoneListener, SessionPlace,
+    ContinueGivenBackListener, DriverPorts, LeadFreeRunner, ProcessGoneListener, SessionPlace,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::{
@@ -201,6 +201,8 @@ pub(crate) struct DriverPortOwners {
     pub(crate) process_gone: Arc<dyn ProcessGoneListener>,
     /// The run queue's intake of a held lead's continue its provider did not carry.
     pub(crate) continue_given_back: Arc<dyn ContinueGivenBackListener>,
+    /// The run queue's run of a driver's own write outside every hold on a session's lead.
+    pub(crate) lead_free_runner: Arc<dyn LeadFreeRunner>,
     /// The approval pipeline's permission asks.
     pub(crate) permission_asks: Arc<PermissionAsks>,
     /// The questions card's service.
@@ -470,6 +472,7 @@ pub(crate) fn register_driver_ports(
     ports
         .continue_given_back
         .register(owners.continue_given_back)?;
+    ports.lead_free_runs.register(owners.lead_free_runner)?;
     ports.permission_asks.register(owners.permission_asks)?;
     ports.questions.register(owners.questions)?;
     ports.server_prompts.register(owners.server_prompts)?;

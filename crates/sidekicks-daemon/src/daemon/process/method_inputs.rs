@@ -528,6 +528,7 @@ pub(crate) async fn register_method_inputs(
             queue_delivery: session.queue.delivery(),
             process_gone: session.queue.process_gone_listener(),
             continue_given_back: session.queue.continue_given_back_listener(),
+            lead_free_runner: session.queue.lead_free_runner(),
             permission_asks: Arc::clone(&session.approvals.asks),
             questions: Arc::clone(&session.questions),
             server_prompts: Arc::clone(&mcp_client) as _,

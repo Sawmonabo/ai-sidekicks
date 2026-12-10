@@ -19,7 +19,9 @@
 //! wait times out, before its opening is read and before its driver call it gives way to that run,
 //! and the engine gives way for it when its driver start is refused for a turn in flight, ending
 //! `stopped` with nothing marked not delivered; what waited for it goes on at that end, into that
-//! run while it lives. A continue gives way the same, its run staying interrupted.
+//! run while it lives. A continue gives way the same, its run staying interrupted. A queued run
+//! whose opening was handed behind its compaction waits for the turn the provider starts with it,
+//! then gives way the same.
 //!
 //! The place the gate grants is the run's until it ends: the run lifecycle parks it while the run
 //! waits on a person, and while it rests interrupted with its provider process alive, so a continue
@@ -90,6 +92,7 @@ use crate::session_lock::QueueSessionLock;
 pub(crate) mod compactions;
 mod continues;
 mod gate;
+pub(crate) mod next_lead_run;
 mod opening;
 mod queued_run_end;
 pub(crate) mod refused_turn_cut;
@@ -498,6 +501,19 @@ impl QueueAdmission {
                 Vec::new()
             };
             match self.take_opening(pending, &candidates) {
+                // Handed behind a compaction, it starts a turn of the provider's own, whose run
+                // takes it, so the run gives way once that run holds the session's turn.
+                Some(opening) if self.deps.delivery.is_handed(&opening.id) => {
+                    self.deps.openings.remove(run_id);
+                    drop(hold);
+                    if !self
+                        .wait_out_handed_opening(session_id, run_id, opening.id)
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                    pending = self.pending_reservation(run_id);
+                }
                 Some(opening) => {
                     if let Some(driver_opening) = DriverOpening::of(&opening) {
                         break (opening, driver_opening);

@@ -593,7 +593,6 @@ fn applied() -> ApplyInterventionResponse {
     ApplyInterventionResponse {
         status: InterventionResultStatus::Applied,
         fallback_action: None,
-        delivered_run_id: None,
         canceled: Vec::new(),
     }
 }

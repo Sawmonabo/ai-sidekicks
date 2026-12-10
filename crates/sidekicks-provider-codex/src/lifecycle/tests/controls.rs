@@ -88,7 +88,10 @@ async fn a_compaction_ends_applied_on_codexs_compaction_item() {
         engine,
         ..
     } = LiveCodexSession::idle().await;
-    let compacting = driver.compact_context(CompactContextParams { session_id });
+    let compacting = driver.compact_context(CompactContextParams {
+        session_id,
+        run_id: None,
+    });
     let answering = async {
         let request = scripted.next_request("thread/compact/start").await;
         let script = &scripted.script;
@@ -156,7 +159,10 @@ async fn a_failed_codex_compaction_ends_not_compacted_with_codexs_words() {
         .slots
         .require_live(session_id)
         .expect("the session is live");
-    let compacting = driver.compact_context(CompactContextParams { session_id });
+    let compacting = driver.compact_context(CompactContextParams {
+        session_id,
+        run_id: None,
+    });
     let failure = json!({
         "message": "Error running remote compact task: You’ve hit your usage limit.",
         "codexErrorInfo": "usageLimitExceeded",
@@ -244,7 +250,10 @@ async fn a_codex_compaction_settles_on_the_turn_its_item_confirms() {
         engine,
         ..
     } = LiveCodexSession::idle().await;
-    let compacting = driver.compact_context(CompactContextParams { session_id });
+    let compacting = driver.compact_context(CompactContextParams {
+        session_id,
+        run_id: None,
+    });
     let answering = async {
         let request = scripted.next_request("thread/compact/start").await;
         let script = &scripted.script;

@@ -230,7 +230,7 @@ impl ClaudeSessionTask {
                 .observe_lead_frame(session_id, frame_kind, text);
             services
                 .controls
-                .observe_lead_frame(session_id, frame_kind)
+                .observe_lead_frame(session_id, frame_kind, text)
                 .await;
             if let Some(handshake) = &observation.handshake {
                 if let Some(servers) = &handshake.mcp_servers {

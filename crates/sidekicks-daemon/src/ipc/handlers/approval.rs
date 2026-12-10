@@ -7,7 +7,7 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sidekicks_approval::permission_asks::PermissionAsks;
 use sidekicks_approval::projection::read::{ApprovalProjectionReadError, read_approval_projection};
-use sidekicks_approval::reviewer_denials::ReviewerDenials;
+use sidekicks_approval::reviewer_denials::{DenialOverrideError, ReviewerDenials};
 use sidekicks_approval::rules::ApprovalRules;
 use sidekicks_contracts::approval::{
     ApprovalDenialOverride, ApprovalList, ApprovalListRequest, ApprovalListResponse,
@@ -19,6 +19,7 @@ use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_provider::run::state_entry::RunStateEntry;
+use sidekicks_queue::error::driver_failure_answer;
 use sidekicks_queue::service::RunQueue;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_store::database::connection::read_pool::{
@@ -39,7 +40,8 @@ pub(crate) struct ApprovalMethodSources {
     pub(crate) rules: Arc<ApprovalRules>,
     /// Allows a reviewer's block once.
     pub(crate) reviewer_denials: Arc<ReviewerDenials>,
-    /// Continues a lead the restart held once its orphaned answers are given.
+    /// Continues a lead the restart held once its orphaned answers are given, and runs an
+    /// `Allow once` outside every hold on the session's lead.
     pub(crate) queue: Arc<RunQueue>,
 }
 
@@ -61,8 +63,9 @@ enum ApprovalListReadError {
 /// Registers `approval.resolve`, `approval.list`, `approval.rule.list`, `approval.rule.revoke` and
 /// `approval.denial.override` over `sources`. An answer with no calling device is a fault in the
 /// daemon, answered as an internal error; an orphaned answer is answered once it is recorded, its
-/// lead's continue run after on the queue's own task. Fails the start when one is already
-/// registered.
+/// lead's continue run after on the queue's own task. An `Allow once`, which can open the lead's
+/// turn, runs outside every undo's and compaction's hold on the session's lead. Fails the start
+/// when one is already registered.
 pub(crate) fn register_approval_methods(
     registry: &mut MethodRegistryBuilder,
     sources: &Arc<ApprovalMethodSources>,
@@ -102,8 +105,33 @@ pub(crate) fn register_approval_methods(
     let override_sources = Arc::clone(sources);
     registry.register::<ApprovalDenialOverride, _>(move |request, _context: HandlerContext| {
         let sources = Arc::clone(&override_sources);
-        async move { Ok(sources.reviewer_denials.override_denial(&request).await?) }.boxed()
+        async move {
+            let overridden = sources
+                .queue
+                .run_with_lead_free(
+                    request.session_id,
+                    sources.reviewer_denials.override_denial(&request),
+                )
+                .await?;
+            overridden.map_err(denial_override_answer)
+        }
+        .boxed()
     })
+}
+
+// What a refused or failed `Allow once` answers: a driver's failure as `driver_failure_answer`
+// says, a failed wake of the session's process among them, the rest as the override's own.
+fn denial_override_answer(error: DenialOverrideError) -> HandlerError {
+    match error {
+        DenialOverrideError::Driver(driver) => driver_failure_answer(driver),
+        other @ (DenialOverrideError::Refused(_)
+        | DenialOverrideError::Read(_)
+        | DenialOverrideError::Pool(_)
+        | DenialOverrideError::StoredDenial(_)
+        | DenialOverrideError::NoBinding { .. }
+        | DenialOverrideError::Draft(_)
+        | DenialOverrideError::Append(_)) => other.into(),
+    }
 }
 
 impl From<ApprovalListReadError> for HandlerError {

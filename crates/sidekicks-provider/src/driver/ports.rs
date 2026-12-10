@@ -104,6 +104,19 @@ pub trait ContinueGivenBackListener: Send + Sync {
     fn continue_given_back(&self, session_id: SessionId, lead_run_id: RunId);
 }
 
+/// The run queue's run of a driver's own write that can open a session's lead turn, outside every
+/// undo's and compaction's hold on that lead.
+pub trait LeadFreeRunner: Send + Sync {
+    /// Runs `work` on `session_id` under the queue's lock of the session once no undo or compaction
+    /// holds its lead, its process woken first where it sleeps. Fails, `work` not run, as the wake
+    /// fails or once the queue has stopped.
+    fn run_with_lead_free<'a>(
+        &'a self,
+        session_id: SessionId,
+        work: BoxFuture<'a, ()>,
+    ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>>;
+}
+
 /// The run queue's intake of a session's provider process that ended, on its own or for a move to
 /// a new build, so a message it kept for a turn of its own went with it.
 pub trait ProcessGoneListener: Send + Sync {
@@ -254,6 +267,9 @@ pub struct DriverPorts {
     pub message_given_back: Arc<PortRegistration<Arc<dyn MessageGivenBackListener>>>,
     /// The run queue's intake of a held lead's continue its provider did not carry.
     pub continue_given_back: Arc<PortRegistration<Arc<dyn ContinueGivenBackListener>>>,
+    /// The run queue's run of a driver's own write outside every hold on a session's lead; while
+    /// it is unregistered the write goes at once.
+    pub lead_free_runs: Arc<PortRegistration<Arc<dyn LeadFreeRunner>>>,
     /// The session directory's intake of a relaunch.
     pub session_relaunched: Arc<PortRegistration<Arc<dyn SessionRelaunchListener>>>,
     /// The run queue's intake of an ended process.
@@ -388,6 +404,7 @@ impl DriverPorts {
             message_refused: Arc::new(PortRegistration::new("message refused")),
             message_given_back: Arc::new(PortRegistration::new("message given back")),
             continue_given_back: Arc::new(PortRegistration::new("continue given back")),
+            lead_free_runs: Arc::new(PortRegistration::new("lead free runs")),
             session_relaunched: Arc::new(PortRegistration::new("session relaunched")),
             process_gone: Arc::new(PortRegistration::new("process gone")),
             usage: Arc::new(PortRegistration::new("usage")),

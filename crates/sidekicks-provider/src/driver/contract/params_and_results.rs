@@ -224,6 +224,10 @@ pub struct GetCapabilitiesResult {
 pub struct CompactContextParams {
     /// The session.
     pub session_id: SessionId,
+    /// The queued run the compaction runs first for, as an item of the lead's queue: a driver
+    /// whose provider keeps an item out of a turn for after it takes that run's steers behind the
+    /// compaction while it runs; `None` for one asked with nothing waiting.
+    pub run_id: Option<RunId>,
 }
 
 /// Params of `list_provider_commands` (gated on `providerCommands`); addresses one binding, with

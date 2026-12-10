@@ -31,6 +31,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::MockProviderDriver;
@@ -39,11 +40,11 @@ use sidekicks_provider::driver::contract::params_and_results::{
     RunOpeningItem, SessionProcessState,
 };
 use sidekicks_provider::driver::error_causes::provider_failure_refusal;
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding};
+use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
 use sidekicks_provider::driver::registry::test_provider;
 use sidekicks_provider::driver::run_control::{
     ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus, ResumeRunOutcome,
-    SteerTurnEndedError, WithdrawQueuedMessageResult,
+    SteerRank, SteerTurnEndedError, WithdrawQueuedMessageResult,
 };
 use sidekicks_provider::driver::session_control::ProviderSessionHandle;
 use sidekicks_provider::driver::test_registry::registered_test_accounts;
@@ -139,8 +140,13 @@ struct DriverCalls {
     start_failures_left: AtomicUsize,
     /// How many priority steers find their turn ended before one is taken.
     dropped_priority_steers_left: AtomicUsize,
+    /// How many steers are refused, nothing sent, before one is taken.
+    refused_steers_left: AtomicUsize,
     /// Whether the provider's process keeps a message it took past its run's end.
     is_kept_by_process: AtomicBool,
+    /// Whether the provider keeps a message for its next turn out of the running one, rather than
+    /// being handed it at the turn's end.
+    is_next_turn_handed_during_turn: AtomicBool,
     /// How many compactions were asked.
     compactions: AtomicUsize,
     /// Holds a compaction before it answers.
@@ -195,7 +201,8 @@ fn take_one(left: &AtomicUsize) -> bool {
 }
 
 /// A driver whose provider takes messages at once, reads a priority message and gives back what
-/// it was handed, its process keeping one past the run's end as `calls` says, recording each
+/// it was handed, its process keeping one past the run's end and its next turn's messages handed
+/// during a turn or at its end as `calls` says, recording each
 /// start, steer, resume and compaction in `calls`; a start, unrecorded, and a compaction are
 /// refused while `calls` says a turn is in flight.
 fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
@@ -208,6 +215,14 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
             can_withdraw: true,
             kept_by_process: handing.is_kept_by_process.load(Ordering::SeqCst),
             reads_priority_message: true,
+            hands_next_turn_at: if handing
+                .is_next_turn_handed_during_turn
+                .load(Ordering::SeqCst)
+            {
+                NextTurnHandMoment::DuringTurn
+            } else {
+                NextTurnHandMoment::AtTurnEnd
+            },
         });
     driver
         .expect_starts_process()
@@ -275,11 +290,19 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
         else {
             panic!("the queue only steers");
         };
-        lock(&steering.steers).push((client_idempotency_key, payload.is_priority));
-        let is_dropped = payload.is_priority && take_one(&steering.dropped_priority_steers_left);
+        let is_priority = payload.rank == SteerRank::Priority;
+        lock(&steering.steers).push((client_idempotency_key, is_priority));
+        let is_dropped = is_priority && take_one(&steering.dropped_priority_steers_left);
+        let is_refused = take_one(&steering.refused_steers_left);
         let steering = Arc::clone(&steering);
         async move {
             steering.steer_pause.pass().await;
+            if is_refused {
+                return Err(DriverError::Refused(Box::new(DomainError::new(
+                    "the test's run is not live",
+                    RefusalCode::AgentRunNotFound,
+                ))));
+            }
             if is_dropped {
                 return Err(DriverError::SteerTurnEnded(SteerTurnEndedError {
                     run_id: target_run_id,
@@ -329,7 +352,6 @@ fn applied() -> ApplyInterventionResponse {
     ApplyInterventionResponse {
         status: InterventionResultStatus::Applied,
         fallback_action: None,
-        delivered_run_id: None,
         canceled: Vec::new(),
     }
 }

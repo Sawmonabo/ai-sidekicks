@@ -54,7 +54,7 @@ use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
 };
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding};
+use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
 use sidekicks_provider::driver::rewind::{
     RewindConversationParams, RewindConversationResult, RewindTargetAsk, RewindTargetPresence,
 };
@@ -143,12 +143,15 @@ mod written_names;
 pub use self::descriptor::DESCRIPTOR;
 
 /// Claude Code takes a message at once into its own queue, reads a priority one at its turn's next
-/// step, can give back one it has not read, and keeps one past the run for a turn of its own.
+/// step, can give back one it has not read, and keeps one past the run for a turn of its own. A
+/// message for the next turn goes into its queue during the turn at its `later` rank, which no
+/// running turn takes and which runs at the turn's end ahead of a job that came due meanwhile.
 const CLAUDE_MESSAGE_HANDING: MessageHanding = MessageHanding {
     hands_at: HandMoment::AtOnce,
     can_withdraw: true,
     kept_by_process: true,
     reads_priority_message: true,
+    hands_next_turn_at: NextTurnHandMoment::DuringTurn,
 };
 
 /// The member of a tool call's `_meta` naming the tool use Claude Code's stream made it as.

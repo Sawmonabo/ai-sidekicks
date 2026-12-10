@@ -20,25 +20,21 @@ use sidekicks_contracts::run::queue::{
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord, QueueMessageBody};
-use sidekicks_session::run::agent::read_lead_agent_through;
 use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::start_request::RunContinueRequest;
-use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::compactions::CompactionsRun;
+use super::next_lead_run::NextLeadRun;
 use super::opening::DriverOpening;
 use super::{
     Placed, QueueAdmission, is_invalid_transition, is_turn_taken_refusal, is_waiting, log_failure,
 };
 use crate::delivery::run_end::failed_delivery_reason;
 use crate::error::QueueError;
-use crate::recorder::{RetargetRun, lead_run_queued};
 
 impl QueueAdmission {
     pub(super) async fn continue_interrupted(
@@ -115,8 +111,13 @@ impl QueueAdmission {
             }
             let head = self.take_opening(pending, &messages);
             let own_run_id = if head.is_none() && !own_run_items.is_empty() {
-                self.queue_own_run_items(&hold, &own_run_items, provider_account_id)
+                match self
+                    .queue_next_lead_run(&hold, &own_run_items, provider_account_id)
                     .await?
+                {
+                    NextLeadRun::Queued(own_run_id) => Some(own_run_id),
+                    NextLeadRun::Live(_) => None,
+                }
             } else {
                 None
             };
@@ -261,7 +262,7 @@ impl QueueAdmission {
         run_id: RunId,
         provider_account_id: ProviderAccountId,
     ) -> Result<(), QueueError> {
-        let next_run_id = {
+        let next_run = {
             let hold = self.hold_session_for_opening(session_id).await;
             let waiting: Vec<QueueItemRecord> = self
                 .read_waiting(run_id)
@@ -272,75 +273,23 @@ impl QueueAdmission {
             if waiting.is_empty() {
                 None
             } else {
-                self.queue_own_run_items(&hold, &waiting, provider_account_id)
-                    .await?
+                Some(
+                    self.queue_next_lead_run(&hold, &waiting, provider_account_id)
+                        .await?,
+                )
             }
         };
-        if let Some(next_run_id) = next_run_id {
+        if let Some(NextLeadRun::Queued(next_run_id)) = next_run {
             self.start(session_id, next_run_id);
         }
         Ok(())
     }
 
-    // Queues the session's next lead run for `own_run_items`, the items left waiting for its
-    // interrupted lead run that open a run of their own (its reviews and plan messages, or all of
-    // them once a cut rolled that run back whole), pointing each at it, on
-    // `provider_account_id`'s account, the one the interrupted run ran on, and answers its id to
-    // start; a lead run opened since the interrupted run was read, such as a turn its provider
-    // started, takes them instead as a live run, and nothing is answered. Called under `hold`;
-    // fails as a read or a write fails.
-    pub(super) async fn queue_own_run_items(
-        &self,
-        hold: &KeyHold<'_, SessionId>,
-        own_run_items: &[QueueItemRecord],
-        provider_account_id: ProviderAccountId,
-    ) -> Result<Option<RunId>, QueueError> {
-        let session_id = *hold.key();
-        let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-        let agent_id = read_lead_agent_through::<QueueError>(&self.deps.pool, session_id).await?;
-        let run_config = self.lead_run_config(session_id).await?;
-        let queued = lead_run_queued(
-            session_id,
-            run_id,
-            agent_id,
-            provider_account_id,
-            run_config,
-        );
-        let now = WireInstant::now();
-        let recorder = &self.deps.recorder;
-        let mut is_tried_again = false;
-        loop {
-            let refused = match recorder
-                .record_next_run(queued.clone(), own_run_items, &now)
-                .await
-            {
-                Ok(()) => return Ok(Some(run_id)),
-                Err(refused) if refused.is_refused() => refused,
-                Err(error) => return Err(error.into()),
-            };
-            // A lead run opened since the read refused the write and takes the items; one that
-            // ended between the reads leaves the write or the retarget to try once more.
-            if let Some(live_run_id) = self.read_live_lead_run(session_id).await? {
-                match recorder
-                    .record_retarget(RetargetRun::Live(live_run_id), own_run_items, &now)
-                    .await
-                {
-                    Ok(()) => {
-                        self.deps.delivery.hand_waiting(hold, live_run_id).await?;
-                        return Ok(None);
-                    }
-                    Err(retarget) if retarget.is_refused() && !is_tried_again => {}
-                    Err(error) => return Err(error.into()),
-                }
-            } else if is_tried_again {
-                return Err(refused.into());
-            }
-            is_tried_again = true;
-        }
-    }
-
     // The session's newest lead run that has not ended.
-    async fn read_live_lead_run(&self, session_id: SessionId) -> Result<Option<RunId>, QueueError> {
+    pub(super) async fn read_live_lead_run(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<RunId>, QueueError> {
         self.deps
             .pool
             .read(ReadLength::Short, move |reader| {
@@ -405,8 +354,8 @@ impl QueueAdmission {
                 }
                 // The run rests; its held compactions go to a run of their own.
                 if !compactions.is_empty()
-                    && let Some(own_run_id) = self
-                        .queue_own_run_items(&hold, &compactions, provider_account_id)
+                    && let NextLeadRun::Queued(own_run_id) = self
+                        .queue_next_lead_run(&hold, &compactions, provider_account_id)
                         .await?
                 {
                     self.start(session_id, own_run_id);

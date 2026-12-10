@@ -154,17 +154,23 @@ static LIVE_LEAD_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Matches the session's lead runs that hold its turn: past `starting` and not ended. A queued run
-// has not reached the provider, and a starting one's driver start is ordered against the provider's
-// own turn by the driver.
+// Matches the session's lead runs that hold its turn: any state but ended, queued, starting (the
+// driver orders its start) and held on the person (the provider's own turn may take that lead).
 static TURN_HOLDING_LEAD_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT 1 FROM runs
   WHERE session_id = @session_id AND {}
-    AND state IN ({})",
+    AND state NOT IN ({}, {})",
         compose_lead_run_predicate("runs"),
+        *RUN_TERMINAL_STATES_SQL,
         sql_list_of(
-            [RunState::Running, RunState::Pausing, RunState::Paused].map(<&'static str>::from)
+            [
+                RunState::Queued,
+                RunState::Starting,
+                RunState::WaitingForApproval,
+                RunState::WaitingForInput,
+            ]
+            .map(<&'static str>::from)
         )
     )
 });

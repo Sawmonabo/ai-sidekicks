@@ -129,21 +129,21 @@ impl ClaudeDriver {
             &parts.run_start,
             &parts.restarts,
             &self.pending_compactions,
+            params.run_id,
         )
         .await
     }
 
-    /// Answers once the session's turn changes after this call, as the routes count it: a hold let
-    /// go, a run's end written, or the session's own `/compact` settled. A driver not running, or
-    /// a session whose turn no hold has kept, holds no turn to change, so it never answers.
+    /// Answers once the session's turn changes after this call, as the routes count it: a hold
+    /// taken or let go, a run's end written, or the session's own `/compact` settled; a session
+    /// whose turn nothing kept yet is kept from this call, so its first change answers. A driver
+    /// not running holds no turn to change, so it never answers.
     pub(crate) fn when_turn_changes(&self, session_id: SessionId) -> BoxFuture<'static, ()> {
         let Ok(parts) = self.parts() else {
             return futures::future::pending().boxed();
         };
         let routes = Arc::clone(&parts.run_start.routes);
-        let Some(mark) = routes.kept_turn_mark(session_id) else {
-            return futures::future::pending().boxed();
-        };
+        let mark = routes.follow_turn_mark(session_id);
         async move {
             // No deadline: the change itself is the only wake.
             routes
