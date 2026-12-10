@@ -75,8 +75,8 @@ use crate::transcript::window::{TranscriptReadError, read_transcript_window};
 /// a position, a stored row, a window's bodies and the turn attribution's three seeds).
 pub const SESSION_SERVICE_STATEMENT_CAPACITY: usize = 7 + 3 + 5 + 6;
 
-// A negative limit reads every event.
-const NO_LIMIT: i64 = -1;
+/// A negative limit reads every event.
+pub(crate) const NO_LIMIT: i64 = -1;
 
 const SELECT_ROW_SQL: &str = "SELECT state, shape, name, muted_at, pending_working_folder,
        created_at, updated_at, place, waiting_changes, added_folders

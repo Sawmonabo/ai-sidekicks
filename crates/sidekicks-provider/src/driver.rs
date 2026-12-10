@@ -79,6 +79,7 @@ pub mod message_handing;
 pub mod ports;
 pub mod prior_usage;
 pub mod question_answers;
+pub mod record_reading;
 pub mod registry;
 pub mod reorder_buffer;
 pub mod rewind;

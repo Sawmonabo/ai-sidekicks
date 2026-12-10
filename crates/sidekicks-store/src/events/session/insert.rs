@@ -55,8 +55,9 @@ const HEAD_SEQUENCE_SQL: &str = "SELECT sequence
       ORDER BY sequence DESC
       LIMIT 1";
 
-// The payload members that name the provider message and block a piece belongs to.
-const PROVIDER_MESSAGE_ID_PAYLOAD_KEY: &str = "providerMessageId";
+/// The payload member that names the provider message a piece belongs to.
+pub const PROVIDER_MESSAGE_ID_PAYLOAD_KEY: &str = "providerMessageId";
+// The payload member that names the provider block a piece belongs to.
 const PROVIDER_BLOCK_PAYLOAD_KEY: &str = "providerBlock";
 
 /// The payload member that names the tool call a tool row belongs to.
