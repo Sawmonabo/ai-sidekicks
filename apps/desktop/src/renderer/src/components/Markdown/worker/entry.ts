@@ -13,7 +13,7 @@
 // it cannot cut, or make into a copy, is answered with the reason, and the worker goes on with the
 // rest.
 
-import parserModuleUrl from "@ai-sidekicks/markdown-parser/satteri.wasm?url";
+import parserModuleUrl from "@bruits/satteri-wasm32-wasi/satteri_napi.wasm32-wasi.wasm?url";
 import textCompressionModuleUrl from "@ai-sidekicks/compression/lz4.wasm?url";
 import fuzzyMatcherModuleUrl from "@ai-sidekicks/search-ranking/matcher.wasm?url";
 import workflowCheckModuleUrl from "@ai-sidekicks/contracts/workflow/definition/check.wasm?url";

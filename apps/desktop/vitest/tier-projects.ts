@@ -40,18 +40,17 @@ const TIERS: readonly TestProjectInlineConfiguration[] = [
       environment: "happy-dom",
       include: ["src/renderer/src/**/*.test.{ts,tsx}"],
       // No worker runs under happy-dom, so the app's markdown worker answers in this process, with
-      // the app's compiled parser, set where Sätteri's Node build reads it before anything loads it,
-      // and the app's fuzzy matcher and workflow checks are handed the modules the worker would
-      // compile.
+      // the app's compiled parser, compiled from the package Sätteri's Node build runs, and the
+      // app's fuzzy matcher and workflow checks are handed the modules the worker would compile.
       setupFiles: [
         "tests/helpers/markdown-parser-module.ts",
         "tests/helpers/markdown-worker.ts",
         "tests/helpers/fuzzy-matcher-module.ts",
         "tests/helpers/workflow-check-module.ts",
       ],
-      // Sätteri's Node build loads the native parser the install adds for this machine unless told
-      // otherwise; this makes it load its WebAssembly build, which runs the app's own compiled
-      // parser, and throw rather than fall back to the native one.
+      // Sätteri's Node build loads the native parser the install adds for this machine, the
+      // release's build without the app's fix, unless told otherwise; this makes it load its
+      // WebAssembly build, the app's own parser, and throw rather than fall back to the native one.
       env: { NAPI_RS_FORCE_WASI: "error" },
       globals: true,
       // Vitest answers every stylesheet with nothing unless listed here, `?raw` reads included.

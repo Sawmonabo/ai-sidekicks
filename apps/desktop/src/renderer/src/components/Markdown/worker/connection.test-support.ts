@@ -228,8 +228,8 @@ const IN_THREAD_WORKFLOW_CHECKS: CompiledPageModule = {
 
 /**
  * The module a stand-in worker compiles and hands the page: the app's compiled parser, which the
- * tier's setup put on the global Sätteri's loaders read, and which its Node build runs. Fails the
- * test when no setup put it there.
+ * tier's setup compiled from the package Sätteri's Node build runs and put on the global the page's
+ * loader reads. Fails the test when no setup put it there.
  */
 export function inThreadParserModule(): WebAssembly.Module {
   return (

@@ -852,7 +852,7 @@ The remainder widens the namespace-handler-registration scope; the validation su
 
 **Text folds case with `icu_casemap` 2.3.0 in both the contracts' name fold and the search index's tokenizer**, so one full Unicode fold serves both; `caseless` was weighed and is stale.
 
-**The markdown parser is Sätteri's 0.10.5 release with our indented-code-block fix, one commit on the user's fork**, named in the root manifest by `git` and `rev` and read by the parser's WebAssembly build from the same commit's archive. A path patch was weighed and refused: Turbo cannot hash a path package that is not a workspace member from `Cargo.lock` (Turbo PR #13340), and a committed member copy costs a pnpm install before every Cargo job, the copy's warnings under deny and 41 lock packages.
+**The markdown parser is Sätteri's 0.11.7 release with our indented-code-block fix, one commit on the user's fork**, named in the root manifest by `git` and `rev`; the desktop installs the parser's WebAssembly package built from the same commit, kept in the repository at `apps/desktop/vendor/satteri/`. A path patch was weighed and refused: Turbo cannot hash a path package that is not a workspace member from `Cargo.lock` (Turbo PR #13340), and a committed member copy costs a pnpm install before every Cargo job, the copy's warnings under deny and 41 lock packages.
 
 **Credential Manager's listing uses `windows-native-keyring-store`'s `search` feature**: without it the Windows listing that moves and erases the daemon's items would be a stub, and it adds only `regex`, which the workspace already builds.
 

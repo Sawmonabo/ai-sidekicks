@@ -68,9 +68,9 @@ const BUNDLED_NOTICE_SOURCES: Readonly<Record<string, BundledNoticeSource>> = {
     // The workflow checks' glue; main and the preload import the package's types and checks alone.
     carrierModule: "dist/workflow-check.js",
   },
-  "@ai-sidekicks/markdown-parser": {
-    noticesFile: "dist/THIRD_PARTY_NOTICES.md",
-    licensesDirectory: "dist/THIRD_PARTY_LICENSES",
+  "@bruits/satteri-wasm32-wasi": {
+    noticesFile: "THIRD_PARTY_NOTICES.md",
+    licensesDirectory: "THIRD_PARTY_LICENSES",
   },
 };
 

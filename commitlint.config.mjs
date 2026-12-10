@@ -16,7 +16,6 @@ export default {
         "search",
         "search-ranking",
         "compression",
-        "markdown-parser",
         "daemon",
         "control-plane",
         "desktop",

@@ -65,12 +65,6 @@
       matchUpdateTypes: ["major"],
       labels: ["ci-actions", "review-required"],
     },
-    // napi's WebAssembly build refuses to run unless emnapi and its two runtime packages are the
-    // same version, so they move in one PR.
-    {
-      matchPackageNames: ["emnapi", "@emnapi/core", "@emnapi/runtime"],
-      groupName: "emnapi",
-    },
     // A direct crate bump waits a day after it is published, as an npm one does.
     {
       matchManagers: ["cargo"],

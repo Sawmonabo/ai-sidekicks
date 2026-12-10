@@ -95,8 +95,6 @@ const repositoryConfig = defineConfig(
       // Scoped to `tmp/`, matching .gitignore: `.agents/` itself is not ignored, so `.agents/**`
       // would exempt future committed content.
       "**/.agents/tmp/**",
-      // Sätteri's source with our fix, which the markdown parser's build unpacks.
-      "packages/markdown-parser/satteri/**",
       // The contracts' TypeScript, which the contracts generator writes and no one edits.
       "packages/contracts/src/generated/**",
       // The packages the Rust port deletes, unchecked until the change that deletes each one.

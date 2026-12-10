@@ -107,7 +107,7 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
-              # The tool the compression and markdown parser builds lay out their `dist/` with.
+              # The tool the WebAssembly builds of those crates lay out their `dist/` with.
               - 'tools/wasm-dist.ts'
               - '.github/workflows/ci.yml'
               - '.github/actions/setup-electron-display/**'
@@ -224,18 +224,6 @@ jobs:
 
       - name: Format check (full repo)
         run: pnpm -w exec prettier --check .
-
-      # The markdown parser's build compiles Sätteri's released source with the Rust its
-      # `rust-toolchain.toml` pins, for the WebAssembly target Sätteri's release builds for; a
-      # newer Rust fails to link the module. Installed once here, before the newest stable Rust so
-      # that one stays the default, and never by a Cargo run on a cache miss. Every job that builds
-      # the desktop repeats this step through the anchor.
-      - &markdown-parser-rust
-        name: Set up Rust for the markdown parser
-        uses: ./.github/actions/setup-rust
-        with:
-          toolchain: 1.95.0
-          targets: wasm32-wasip1-threads
 
       # Two Rust crates build here with this Rust: the session search's addon, which the desktop's
       # typecheck builds with the TypeScript daemon it starts, and the compression module, built for
@@ -488,9 +476,6 @@ jobs:
         with:
           window-manager: ${{ contains(matrix.tier, 'e2e') }}
 
-      # The Rust the markdown parser pins, before the newest stable Rust (see the `test` job).
-      - *markdown-parser-rust
-
       # A tier's turbo edges build the daemon with the session search's addon and the desktop with
       # the compression module, both compiled from Rust. The remote cache above returns them
       # while their inputs are unchanged; on a miss they compile with this toolchain, not whichever
@@ -589,9 +574,6 @@ jobs:
 
       - name: Set up Electron on a display
         uses: ./.github/actions/setup-electron-display
-
-      # The Rust the markdown parser pins, before the newest stable Rust (see the `test` job).
-      - *markdown-parser-rust
 
       # The fixture bundle's edges build the daemon's session search addon and the compression
       # module, both compiled from Rust on a cache miss; the WebAssembly target is installed once
@@ -728,9 +710,6 @@ jobs:
       # inputs are unchanged, the session search's addon among them. SHA-pinned.
       - name: Turborepo remote cache (GitHub Actions cache backend)
         uses: rharkor/caching-for-turbo@2238fae6eb9a9936f92356f54cb3660200d105e7 # v2.5.1
-
-      # The Rust the markdown parser pins, before the newest stable Rust (see the `test` job).
-      - *markdown-parser-rust
 
       # On a cache miss the daemon's build compiles the session search's addon and the desktop's
       # compiles the compression module, both from Rust; the WebAssembly target is installed

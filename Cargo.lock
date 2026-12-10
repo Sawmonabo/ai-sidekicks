@@ -7867,8 +7867,8 @@ dependencies = [
 
 [[package]]
 name = "satteri-arena"
-version = "0.3.1"
-source = "git+https://github.com/Sawmonabo/satteri?rev=e16b7bcd04445ce2435fa3f0efbd21835821294d#e16b7bcd04445ce2435fa3f0efbd21835821294d"
+version = "0.4.3"
+source = "git+https://github.com/Sawmonabo/satteri?rev=2e105ee7d29bec15038d4c7905a40dc67d1d8e8a#2e105ee7d29bec15038d4c7905a40dc67d1d8e8a"
 dependencies = [
  "memchr",
  "rustc-hash 2.1.3",
@@ -7876,9 +7876,10 @@ dependencies = [
 
 [[package]]
 name = "satteri-ast"
-version = "0.5.3"
-source = "git+https://github.com/Sawmonabo/satteri?rev=e16b7bcd04445ce2435fa3f0efbd21835821294d#e16b7bcd04445ce2435fa3f0efbd21835821294d"
+version = "0.6.3"
+source = "git+https://github.com/Sawmonabo/satteri?rev=2e105ee7d29bec15038d4c7905a40dc67d1d8e8a#2e105ee7d29bec15038d4c7905a40dc67d1d8e8a"
 dependencies = [
+ "memchr",
  "rustc-hash 2.1.3",
  "satteri-arena",
  "satteri-property-info",
@@ -7889,13 +7890,13 @@ dependencies = [
 
 [[package]]
 name = "satteri-property-info"
-version = "0.2.0"
-source = "git+https://github.com/Sawmonabo/satteri?rev=e16b7bcd04445ce2435fa3f0efbd21835821294d#e16b7bcd04445ce2435fa3f0efbd21835821294d"
+version = "0.2.1"
+source = "git+https://github.com/Sawmonabo/satteri?rev=2e105ee7d29bec15038d4c7905a40dc67d1d8e8a#2e105ee7d29bec15038d4c7905a40dc67d1d8e8a"
 
 [[package]]
 name = "satteri-pulldown-cmark"
-version = "0.6.3"
-source = "git+https://github.com/Sawmonabo/satteri?rev=e16b7bcd04445ce2435fa3f0efbd21835821294d#e16b7bcd04445ce2435fa3f0efbd21835821294d"
+version = "0.6.7"
+source = "git+https://github.com/Sawmonabo/satteri?rev=2e105ee7d29bec15038d4c7905a40dc67d1d8e8a#2e105ee7d29bec15038d4c7905a40dc67d1d8e8a"
 dependencies = [
  "bitflags 2.13.2",
  "memchr",

@@ -248,11 +248,6 @@
       "ignoreBinaries": ["wasm-bindgen"]
     },
     "packages/search-ranking": {},
-    "packages/markdown-parser": {
-      // `rustup` installs the Rust Sätteri's source pins, and its WebAssembly target, for the build;
-      // it comes with the Rust installation, never as a package dependency.
-      "ignoreBinaries": ["rustup"]
-    },
     "packages/client-sdk": {
       // The package's loader is the file its addon build writes, not source: its fallbacks name
       // the per-platform packages napi-rs publishes for other projects, and this one publishes

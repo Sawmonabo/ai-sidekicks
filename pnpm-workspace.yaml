@@ -141,8 +141,16 @@ supportedArchitectures:
     - current
     - wasm32
 
+# The markdown parser's WebAssembly package: Sätteri's published package of this version with its
+# module built from the fork commit the root `Cargo.toml` patch names, by
+# `sidekicks/build-wasm-package.mjs` on the fork's `ai-sidekicks` branch. Sätteri's own dependency
+# on it resolves here too, so one copy is installed. A rebuild does not give the same bytes, so the
+# file kept here is the one the lockfile pins.
+overrides:
+  "@bruits/satteri-wasm32-wasi": "file:apps/desktop/vendor/satteri/bruits-satteri-wasm32-wasi-0.11.7.tgz"
+
 patchedDependencies:
-  "@bruits/satteri-wasm32-wasi@0.10.5": patches/@bruits__satteri-wasm32-wasi@0.10.5.patch
+  "@bruits/satteri-wasm32-wasi@0.11.7": patches/@bruits__satteri-wasm32-wasi@0.11.7.patch
   "@xterm/xterm@6.0.0": patches/@xterm__xterm@6.0.0.patch
   "@xyflow/react@12.12.0": patches/@xyflow__react@12.12.0.patch
   "@xyflow/system@0.0.83": patches/@xyflow__system@0.0.83.patch
@@ -150,5 +158,5 @@ patchedDependencies:
   hast-util-to-text@4.0.2: patches/hast-util-to-text@4.0.2.patch
   node-pty@1.2.0-beta.15: patches/node-pty@1.2.0-beta.15.patch
   overlayscrollbars@2.16.0: patches/overlayscrollbars@2.16.0.patch
-  satteri@0.10.5: patches/satteri@0.10.5.patch
+  satteri@0.11.7: patches/satteri@0.11.7.patch
   signalsmith-stretch@1.3.2: patches/signalsmith-stretch@1.3.2.patch
