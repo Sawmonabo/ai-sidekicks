@@ -128,9 +128,10 @@ export type ProcessExit =
 /**
  * Why the daemon itself ended a run `stopped`: the run passed the token limit the person set, the
  * person stopped it with every other agent, the person stopped the service before the run started,
- * or the person removed every message the run was queued for.
+ * the person removed every message the run was queued for, or a turn its provider started took the
+ * session's turn before the run reached the provider.
  */
-export type StopTrigger = "tokenLimit" | "stopAll" | "daemonStop" | "messagesRemoved";
+export type StopTrigger = "tokenLimit" | "stopAll" | "daemonStop" | "messagesRemoved" | "turnTaken";
 /**
  * One run state transition as `agent.run.subscribe` delivers it, tagged on its new state, with its
  * new run version; only a transition into `failed` carries a failure cause or a process exit with

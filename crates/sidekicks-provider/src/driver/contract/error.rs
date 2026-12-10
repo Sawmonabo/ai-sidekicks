@@ -5,7 +5,7 @@ use std::error::Error;
 use std::io;
 use std::sync::Arc;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
@@ -43,6 +43,36 @@ pub fn session_turn_in_flight_refusal(
         "sessionId": session_id,
         "reason": SESSION_TURN_IN_FLIGHT_REASON,
     }))
+}
+
+/// Whether `error`, or a failure underneath it, is a call a running turn of its session kept from
+/// being sent: [`DriverError::SessionTurnInFlight`], or the refusal
+/// [`session_turn_in_flight_refusal`] makes, bare or as [`DriverError::Refused`], whose own
+/// `source` skips the refusal.
+pub fn is_session_turn_in_flight(error: &(dyn Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |&cause| cause.source()).any(|cause| {
+        if let Some(driver_error) = cause.downcast_ref::<DriverError>() {
+            return matches!(driver_error, DriverError::SessionTurnInFlight { .. })
+                || matches!(
+                    driver_error,
+                    DriverError::Refused(refusal) if is_turn_in_flight_refusal(refusal)
+                );
+        }
+        cause
+            .downcast_ref::<DomainError>()
+            .is_some_and(is_turn_in_flight_refusal)
+    })
+}
+
+// Whether `refusal` is the one `session_turn_in_flight_refusal` makes.
+fn is_turn_in_flight_refusal(refusal: &DomainError) -> bool {
+    refusal.code == RefusalCode::ProviderUnavailable
+        && refusal
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.get("reason"))
+            .and_then(Value::as_str)
+            == Some(SESSION_TURN_IN_FLIGHT_REASON)
 }
 
 /// Why a driver operation did not answer: a refusal a client reads by its code, a request the

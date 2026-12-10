@@ -1,9 +1,16 @@
 //! A run's start waits for its session's process to settle before its binding is opened: within
 //! the delivery timeout, and on the leg the process settled on; a send on a provider no driver
 //! answers starts nothing and posts the session's `providerMissing` notice, unless the session is
-//! closed; and a turn the daemon starts on a session not yet opened opens its process for its own
-//! run, admitted on the session's bound account.
+//! closed; a turn the daemon starts on a session not yet opened opens its process for its own run,
+//! admitted on the session's bound account; and a turn the provider starts by itself gets its run
+//! beside a lead run queued behind the turn that ended, in either order.
 
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use futures::FutureExt as _;
+use futures::future;
+use rstest::rstest;
 use rusqlite::params;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -14,11 +21,13 @@ use sidekicks_contracts::run::queue::QueueItemNotDeliveredReason;
 use sidekicks_contracts::session::controls::events::SessionNotice;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::run_control::DaemonTurnBindingResolver as _;
+use sidekicks_provider::driver::test_registry::first_provider;
+use sidekicks_provider::port::run_host::{DaemonTurnHeld, RunHost, RunHostError};
+use sidekicks_provider::run::start_request::{DaemonTurnStartRequest, DriverStep};
 use sidekicks_provider::runtime_binding::store::{RuntimeBindingRelaunch, RuntimeBindingStore};
-use sidekicks_provider::runtime_binding::test_store::spawned_build;
+use sidekicks_provider::runtime_binding::test_store::{spawned_build, test_provider_account_id};
 use sidekicks_session::queue_store::RecordedQueueItemState;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-use std::sync::Arc;
 use tokio::time::timeout;
 
 use super::{DriverCalls, Fixture, READ_STATEMENT_CAPACITY, WAIT, fixture, recording_driver};
@@ -216,7 +225,171 @@ async fn a_daemon_turn_is_admitted_on_the_sessions_bound_account() {
     assert_eq!(admission.execution_posture, posture);
 }
 
+/// What comes first at the end of a turn with a lead run queued behind it.
+#[derive(Clone, Copy, Debug)]
+enum FirstAtTurnEnd {
+    /// A turn the provider started by itself, before the queued run's start.
+    ProviderTurn,
+    /// The queued run's start, which reaches the provider first.
+    QueueStart,
+    /// A turn the provider started while the queued run's start waits on the driver.
+    ProviderTurnDuringStart,
+}
+
+// A turn the provider starts by itself at the end of a turn, with a message waiting for the lead
+// run queued behind that turn, gets its run and its rows: the queued run gives it the turn, ends
+// stopped `turnTaken` with nothing marked not delivered, and its message goes into the provider's
+// turn, as the provider alone would take it. The queue's start that reaches the provider first
+// runs, the provider's turn refused only while that run holds the turn and opened once it ends.
+// Killed by the provider run's insert counting a queued run, which refuses it, by a queued run
+// that starts anyway, and by a start the driver refused for the provider's turn ending failed with
+// its message not delivered.
+#[rstest]
+#[case::provider_turn(FirstAtTurnEnd::ProviderTurn)]
+#[case::queue_start(FirstAtTurnEnd::QueueStart)]
+#[case::provider_turn_during_start(FirstAtTurnEnd::ProviderTurnDuringStart)]
+#[tokio::test]
+async fn a_turn_the_provider_starts_beside_a_queued_run_gets_its_run(
+    #[case] first: FirstAtTurnEnd,
+) {
+    let calls = Arc::new(DriverCalls::default());
+    let fixture = fixture(recording_driver(&calls)).await;
+    // The turn that ended left the session's process open and a message waiting for the lead run
+    // queued behind it.
+    let ended_run_id = fixture.insert_run("running").await;
+    fixture.set_run_state(ended_run_id, "completed");
+    let queued_run_id = fixture.insert_run("queued").await;
+    let item_id = fixture.queue_message(queued_run_id).await;
+
+    let (provider_run_id, queued_run_moves) = match first {
+        FirstAtTurnEnd::ProviderTurn => {
+            let provider_run_id = fixture
+                .open_provider_turn()
+                .await
+                .expect("the provider's turn opens beside the queued run");
+            fixture.reconcile().await;
+            (
+                provider_run_id,
+                vec!["agent.run.queued", "agent.run.stopped:turnTaken"],
+            )
+        }
+        FirstAtTurnEnd::QueueStart => {
+            fixture.reconcile().await;
+            timeout(WAIT, fixture.queue.stop())
+                .await
+                .expect("the queued run's start settles");
+            let held = fixture
+                .open_provider_turn()
+                .await
+                .expect_err("the provider's turn waits while the queued run holds the turn");
+            assert!(held.downcast_ref::<DaemonTurnHeld>().is_some(), "{held:?}");
+            fixture.set_run_state(queued_run_id, "completed");
+            let provider_run_id = fixture
+                .open_provider_turn()
+                .await
+                .expect("the provider's turn opens once the run before it ended");
+            (
+                provider_run_id,
+                vec![
+                    "agent.run.queued",
+                    "agent.run.starting",
+                    "agent.run.running",
+                ],
+            )
+        }
+        FirstAtTurnEnd::ProviderTurnDuringStart => {
+            let start = calls.start_pause.arm();
+            fixture.reconcile().await;
+            timeout(WAIT, start.reached)
+                .await
+                .expect("the queued run's start reaches the driver")
+                .expect("the start waits");
+            calls.is_turn_in_flight.store(true, Ordering::SeqCst);
+            let provider_run_id = fixture
+                .open_provider_turn()
+                .await
+                .expect("the provider's turn opens beside the starting run");
+            start.release.send(()).expect("the start waits");
+            (
+                provider_run_id,
+                vec![
+                    "agent.run.queued",
+                    "agent.run.starting",
+                    "agent.run.stopped:turnTaken",
+                ],
+            )
+        }
+    };
+    timeout(WAIT, fixture.queue.stop())
+        .await
+        .expect("the queue settles");
+
+    assert_eq!(fixture.run_state(provider_run_id), "running");
+    assert_eq!(fixture.run_moves(queued_run_id), queued_run_moves);
+    let item = fixture.stored_item(item_id);
+    if let FirstAtTurnEnd::QueueStart = first {
+        assert_eq!(calls.starts(), [(queued_run_id, item_id)]);
+        assert_eq!(item.state, RecordedQueueItemState::Admitted);
+        return;
+    }
+    assert!(calls.starts().is_empty(), "{:?}", calls.starts());
+    assert_eq!(item.target_run_id, Some(provider_run_id));
+    assert!(
+        !matches!(item.state, RecordedQueueItemState::NotDelivered { .. }),
+        "{:?}",
+        item.state
+    );
+    assert_eq!(calls.steers(), [(item_id, false)]);
+}
+
 impl Fixture {
+    /// Opens a turn the provider started by itself as the session's lead run, its leg bound as a
+    /// driver binds it. Fails as the engine refuses or fails it.
+    async fn open_provider_turn(&self) -> Result<RunId, RunHostError> {
+        let execution_posture = self
+            .queue
+            .provider_sessions
+            .read_execution_posture(self.session_id, test_provider_account_id())
+            .await
+            .expect("the posture reads");
+        let request = DaemonTurnStartRequest {
+            session_id: self.session_id,
+            provider: first_provider(),
+            admitted_provider_account_id: test_provider_account_id(),
+            execution_posture,
+            is_provider_started: true,
+            start_turn: Box::new(|_run_id: RunId| -> DriverStep { future::ready(Ok(())).boxed() }),
+            interrupt_turn: Box::new(|_run_id: RunId| -> DriverStep {
+                future::ready(Ok(())).boxed()
+            }),
+        };
+        let run_id = RunHost::start_daemon_turn(self.queue.engine.as_ref(), request).await?;
+        self.open_session(run_id).await;
+        Ok(run_id)
+    }
+
+    /// The type of each state event of `run_id` in the log's order, from its queuing on, a stop's
+    /// trigger after a colon.
+    fn run_moves(&self, run_id: RunId) -> Vec<String> {
+        self.database
+            .reader()
+            .prepare(
+                "SELECT type || COALESCE(':' || json_extract(payload, '$.trigger'), '')
+                   FROM session_events
+                  WHERE run_id = ?1
+                    AND type IN ('agent.run.queued', 'agent.run.starting', 'agent.run.running',
+                      'agent.run.completed', 'agent.run.interrupted', 'agent.run.stopped',
+                      'agent.run.failed')
+                  ORDER BY sequence",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([run_id.text().as_str()], |row| row.get(0))?
+                    .collect::<Result<_, _>>()
+            })
+            .expect("the test reads the run's events")
+    }
+
     /// The resume handle of the binding `run_id` was given.
     fn run_resume_handle(&self, run_id: RunId) -> String {
         self.database

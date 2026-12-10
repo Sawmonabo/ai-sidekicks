@@ -12,7 +12,9 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
-use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
+use sidekicks_provider::driver::contract::error::{
+    DriverError, bound_failure_detail, session_turn_in_flight_refusal,
+};
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
@@ -239,8 +241,10 @@ impl ClaudeSessionError {
 }
 
 impl From<ClaudeSessionError> for DriverError {
-    /// An unavailable session and an unwritable input answer `provider.unavailable` and a refused
-    /// sign-in `provider.account.notAuthenticated`, each with the failure's words bounded as
+    /// A session's turn held by another turn answers the provider-neutral turn-in-flight refusal,
+    /// which the run engine reads to give way; any other unavailable session and an unwritable
+    /// input answer `provider.unavailable` and a refused sign-in
+    /// `provider.account.notAuthenticated`, each with the failure's words bounded as
     /// `providerFailureDetail`; a request with no answer is `Unanswered`, `provider.timeout` past
     /// its deadline and `provider.unavailable` otherwise; a refused `cancel_async_message`,
     /// `mcp_set_servers` or `rewind_conversation` means the build lacks it, answered
@@ -250,6 +254,13 @@ impl From<ClaudeSessionError> for DriverError {
     fn from(error: ClaudeSessionError) -> Self {
         let provider = DESCRIPTOR.provider_id();
         match &error {
+            ClaudeSessionError::Unavailable {
+                reason: ClaudeSessionUnavailableReason::SessionTurnInFlight,
+                session_id: Some(session_id),
+                ..
+            } => Self::from(
+                session_turn_in_flight_refusal(error.to_string(), *session_id).with_source(error),
+            ),
             ClaudeSessionError::Unavailable { .. } | ClaudeSessionError::InputUnwritable(_) => {
                 Self::from(provider_failure_refusal(
                     &provider,

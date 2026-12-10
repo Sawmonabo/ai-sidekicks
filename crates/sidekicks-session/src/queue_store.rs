@@ -136,7 +136,8 @@ static SESSION_TAKES_MESSAGES_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Matches the session's lead runs that have not ended; a send that starts one expects none.
+// Matches the session's lead runs that have not ended, queued ones among them; a send that starts
+// one expects none.
 static LIVE_LEAD_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT 1 FROM runs
@@ -144,6 +145,28 @@ static LIVE_LEAD_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
     AND state NOT IN ({})",
         compose_lead_run_predicate("runs"),
         *RUN_TERMINAL_STATES_SQL
+    )
+});
+
+// Matches the session's lead runs that hold its turn: past `starting` and not ended. A queued run
+// has not reached the provider, and a starting one's driver start is ordered against the provider's
+// own turn by the driver.
+static TURN_HOLDING_LEAD_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM runs
+  WHERE session_id = @session_id AND {}
+    AND state IN ({})",
+        compose_lead_run_predicate("runs"),
+        sql_list_of(
+            [
+                RunState::Running,
+                RunState::WaitingForApproval,
+                RunState::WaitingForInput,
+                RunState::Pausing,
+                RunState::Paused,
+            ]
+            .map(<&'static str>::from)
+        )
     )
 });
 
@@ -160,8 +183,9 @@ static SESSIONS_WITH_UNSTARTED_WAITING_SQL: LazyLock<String> = LazyLock::new(|| 
     )
 });
 
-// The session's current lead run, whatever its state: its newest but those whose start failed. Run
-// ids are minted in time order.
+// The session's current lead run, whatever its state: its newest but those whose start failed. A
+// lead run never reaches the provider after a newer lead run of its session exists, so id order is
+// start order.
 static CURRENT_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT run_id, state FROM runs
@@ -180,6 +204,16 @@ static NO_NEWER_CURRENT_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
         AND newer.run_id > runs.run_id AND {})",
         compose_lead_run_predicate("newer"),
         compose_current_lead_run_predicate("newer")
+    )
+});
+
+// Matches the lead run bound at the one `?` while a newer lead run of its session counts as
+// current.
+static NEWER_CURRENT_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM runs WHERE run_id = ? AND {} AND NOT ({})",
+        compose_lead_run_predicate("runs"),
+        *NO_NEWER_CURRENT_LEAD_RUN_SQL
     )
 });
 
@@ -582,9 +616,15 @@ pub fn session_takes_messages_statement(session_id: &SessionId) -> WriteStatemen
     session_statement(&SESSION_TAKES_MESSAGES_SQL, session_id, 1)
 }
 
-/// Holds only while the session has no lead run that has not ended.
+/// Holds only while the session has no lead run that has not ended, queued or live.
 pub fn no_live_lead_run_statement(session_id: &SessionId) -> WriteStatement {
     session_statement(&LIVE_LEAD_RUNS_SQL, session_id, 0)
+}
+
+/// Holds only while no lead run of the session holds its turn past `starting`; a queued or starting
+/// lead run does not count.
+pub(crate) fn no_turn_holding_lead_run_statement(session_id: &SessionId) -> WriteStatement {
+    session_statement(&TURN_HOLDING_LEAD_RUNS_SQL, session_id, 0)
 }
 
 /// Holds only while `run_id` reads interrupted and is its session's current lead run.
@@ -712,6 +752,18 @@ impl<'reader> QueueItemReader<'reader> {
             .optional()
     }
 
+    /// Whether `run_id` is a lead run and a lead run of its session minted after it counts as
+    /// current: a turn its provider started, which takes the session's turn from a queued,
+    /// starting or resting run; `false` for a helper's run.
+    pub fn has_newer_current_lead_run(&self, run_id: &RunId) -> rusqlite::Result<bool> {
+        Ok(self
+            .reader
+            .prepare_cached(&NEWER_CURRENT_LEAD_RUN_SQL)?
+            .query_row([run_id.text().as_str()], |_row| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
     /// The sessions with a lead message waiting for a run that ended or has not started.
     pub fn list_sessions_with_unstarted_waiting(&self) -> rusqlite::Result<Vec<SessionId>> {
         self.reader
@@ -792,6 +844,7 @@ fn session_statement(
         expected_row_count: Some(expected_row_count),
     }
 }
+
 // The condition that the lead run `alias` names counts as its session's current one: any but one
 // whose start failed before it ever ran, such as the run of a turn a provider started itself that
 // failed to open, which never stood in for the run before it.

@@ -4,7 +4,8 @@
 //! session as a resume names them to the provider, with their open turns; the ended runs
 //! that hold a turn with no end, across every session or in one; the provider subagents beneath
 //! one run that are live or hold a turn with no end; and the provider a run runs on, from its
-//! runtime binding or the binding of the parent whose provider process it runs in.
+//! runtime binding or the binding of the parent whose provider process it runs in; and whether
+//! a newer lead run of its session, a turn its provider started, took a lead run's turn.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -39,6 +40,7 @@ use sidekicks_store::database::stored_column::{
 };
 use sidekicks_store::events::session::read::readable_event_sql;
 
+use crate::queue_store::QueueItemReader;
 use crate::run::engine::turns::guards::{open_turns_sql, turn_holds_no_end_sql};
 use crate::run::restart::read_is_run_stopping;
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
@@ -509,6 +511,22 @@ where
 {
     pool.read(ReadLength::Short, move |reader| -> Result<_, Failure> {
         Ok(RunStateReader::new(reader).read_run(&run_id)?)
+    })
+    .await
+}
+
+/// Whether `run_id` is a lead run and a newer lead run of its session, a turn its provider
+/// started, counts as current, so the session's turn is that run's, read through `pool`. Fails as
+/// the pool and the read do.
+pub async fn read_turn_taken_through<Failure>(
+    pool: &DatabaseReadPool,
+    run_id: RunId,
+) -> Result<bool, Failure>
+where
+    Failure: From<DatabaseReadError> + From<rusqlite::Error> + Send + 'static,
+{
+    pool.read(ReadLength::Short, move |reader| -> Result<_, Failure> {
+        Ok(QueueItemReader::new(reader).has_newer_current_lead_run(&run_id)?)
     })
     .await
 }

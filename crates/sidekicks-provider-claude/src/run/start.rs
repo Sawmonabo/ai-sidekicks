@@ -3,7 +3,9 @@
 //! applied. A turn the daemon starts itself (a goal, an `Allow once` with no run) or one
 //! Claude Code started by itself is started as the session's own run through the run engine before
 //! anything is written, at the session's current posture, so every row of the turn has a run; on a
-//! session with no live process the run's binding opens one.
+//! session with no live process the run's binding opens one. A turn the daemon starts that meets
+//! one Claude Code started by itself gives way to it, and what it opens with goes to that turn's
+//! run.
 
 use std::error::Error;
 use std::sync::{Arc, Mutex};
@@ -26,6 +28,7 @@ use sidekicks_provider::port::session_wake::SessionWaker;
 use sidekicks_provider::run::start_request::DaemonTurnStartRequest;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
+use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
 use crate::attachments::{ClaudeAttachmentError, compose_claude_attachment_blocks};
@@ -136,8 +139,10 @@ impl ClaudeRunStart {
     /// Writes the run's opening words `text` to its session's live process, with the staged files
     /// `attachments`, waking the session first where it sleeps. Claude Code takes one turn at a
     /// time, so a run already holding the turn is refused `RunAlreadyDispatched` and one while
-    /// another holds it `SessionTurnInFlight`; a run whose last turn an interrupt is ending first
-    /// waits, within the request deadline, for that turn's end. Fails with no live session, a
+    /// another holds it `SessionTurnInFlight`, at once where a run Claude Code opened holds it; a
+    /// run whose last turn an interrupt is ending first waits, within the request deadline, for
+    /// that turn's end, and one that meets a turn Claude Code started by itself whose run is still
+    /// opening waits, within that deadline, for that run to hold it. Fails with no live session, a
     /// failed wake, a run the session's process cannot carry, files that cannot be read (before
     /// anything is held), and the failed write; nothing is resent. Words that would reset the
     /// session refuse the run, with nothing held or written.
@@ -338,6 +343,62 @@ impl ClaudeRunStart {
             })
     }
 
+    /// Runs `hold`, a hold or a read of the session's turn, and where it is refused while a turn
+    /// Claude Code started by itself holds the turn for its opening run, or the turn changed as it
+    /// ran, waits within the request deadline for that run to hold the turn or the opening's hold
+    /// to go, then runs it again; nothing is awaited after a hold that succeeds. Answers `hold`'s
+    /// refusal once the turn is held otherwise, unchanged, or the deadline passes first.
+    pub(crate) async fn hold_after_claude_code_opening<Held, Refusal>(
+        &self,
+        session_id: SessionId,
+        mut hold: impl FnMut() -> Result<Held, Refusal>,
+    ) -> Result<Held, Refusal> {
+        let deadline = Instant::now() + CLAUDE_REQUEST_DEADLINE;
+        loop {
+            // Taken before the try, so an opening that takes the turn as it runs is seen.
+            let mark = self.routes.turn_mark(session_id);
+            let refusal = match hold() {
+                Ok(held) => return Ok(held),
+                Err(refusal) => refusal,
+            };
+            let is_settled = !self.routes.is_turn_opening(session_id)
+                && self.routes.turn_mark(session_id) == mark;
+            if is_settled
+                || !self
+                    .routes
+                    .when_turn_changed_after(
+                        session_id,
+                        mark,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )
+                    .await
+            {
+                return Err(refusal);
+            }
+        }
+    }
+
+    /// The run of a turn Claude Code started by itself that holds the session's turn, where a
+    /// daemon turn's start was refused `SessionTurnInFlight`, read once such a turn whose run is
+    /// still opening has that run or lets its hold go, within the request deadline; `None` for any
+    /// other failure, or when no such run holds the turn then. A daemon turn that meets one hands
+    /// its opening to that run, as Claude Code alone takes what is written during its own turn at
+    /// its next step.
+    pub(crate) async fn find_claude_code_turn_run(
+        &self,
+        session_id: SessionId,
+        refusal: &DriverError,
+    ) -> Option<ClaudeBoundRun> {
+        if !is_unavailable_for(refusal, ClaudeSessionUnavailableReason::SessionTurnInFlight) {
+            return None;
+        }
+        self.hold_after_claude_code_opening(session_id, || {
+            self.routes.claude_code_turn_run(session_id).ok_or(())
+        })
+        .await
+        .ok()
+    }
+
     /// Runs `attempt`, and where it is refused because the session's turn is held, by a command,
     /// another run or a run whose end is not yet written, waits within the request deadline for
     /// the turn's next change and runs it once more. The mark is taken before the first try, so a
@@ -404,11 +465,11 @@ impl ClaudeRunStart {
                         ClaudeTurnOpener::ClaudeCode,
                     )
                     .map_err(|_held| {
-                        claude_session_unavailable(
+                        DriverError::from(claude_session_unavailable(
                             ClaudeSessionUnavailableReason::SessionTurnInFlight,
                             session_id,
                             Some(run_id),
-                        )
+                        ))
                     })?;
                 if let Some(live) = self.slots.live_session(session_id) {
                     live.record_served_binding(run.binding_id);
@@ -474,7 +535,8 @@ impl ClaudeRunStart {
     // Holds the session's turn for the run and writes its opening words and files, after the
     // output-speed level it asks for, recorded as the daemon's own where `is_daemons_opening`, as
     // a review's or a daemon turn's, which carries none of the person's words. The hold is taken
-    // before any await, so it covers the level's request, and before the write, since an
+    // before any other await, waiting only while a turn Claude Code started by itself holds the
+    // turn for its opening run, so it covers the level's request, and before the write, since an
     // interrupt racing the words must find the run. Words that would reset the session refuse the
     // run before anything is held, sent or recorded.
     #[expect(
@@ -499,20 +561,22 @@ impl ClaudeRunStart {
         }
         let ClaudeBoundRun { run_id, binding_id } = run;
         let session_id = live.session_id;
-        self.routes
-            .hold_turn(
+        self.hold_after_claude_code_opening(session_id, || {
+            self.routes.hold_turn(
                 run_id,
                 session_id,
                 binding_id.clone(),
                 ClaudeTurnOpener::Daemon,
             )
-            .map_err(|_held| {
-                DriverError::from(claude_session_unavailable(
-                    ClaudeSessionUnavailableReason::SessionTurnInFlight,
-                    session_id,
-                    Some(run_id),
-                ))
-            })?;
+        })
+        .await
+        .map_err(|_held| {
+            DriverError::from(claude_session_unavailable(
+                ClaudeSessionUnavailableReason::SessionTurnInFlight,
+                session_id,
+                Some(run_id),
+            ))
+        })?;
         // `live` was read before the start's awaits; a transition that took the slot since keeps
         // the turn for the process it brings, never for this run.
         self.refuse_unless_live(live, run_id)?;

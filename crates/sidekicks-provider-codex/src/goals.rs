@@ -10,7 +10,10 @@
 //! never begins is not taken: Codex's goal is put back with its objective, status and budget. A
 //! goal set on a session with no process opens it: the goal goes as a turn the daemon starts on
 //! the session, whose binding brings the conversation up, and the turn Codex starts for the goal
-//! is that run's.
+//! is that run's. A turn Codex starts by itself as the conversation comes up, before that run
+//! claims the next one, as an active goal's does on a resume, takes the goal, and the daemon's
+//! run's start is refused as a turn in flight: it gives way to that turn's run where that run is
+//! current, and fails on words naming that turn otherwise.
 
 use std::error::Error;
 use std::sync::{Arc, Mutex};
@@ -21,6 +24,7 @@ use serde_json::{Value, json};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::contract::error::{DriverError, session_turn_in_flight_refusal};
 use sidekicks_provider::driver::run_control::{
     DaemonTurnBinding, DaemonTurnBindingResolver, DaemonTurnProcess,
 };
@@ -71,6 +75,15 @@ struct ThreadGoalGetAnswer {
 #[derive(Deserialize)]
 struct ThreadGoalSetAnswer {
     goal: Option<Value>,
+}
+
+// The turn a goal set on a session with no process ran in: the one Codex started for the goal,
+// routed to the goal's run by its claim; one Codex started by itself before the claim, whether or
+// not a run of its own took it; or none in time.
+enum CodexGoalRunTurn {
+    Claimed,
+    Unclaimed,
+    Absent,
 }
 
 // A conversation's goal as `thread/goal/get` answers it, in the members a set puts back.
@@ -156,7 +169,11 @@ impl CodexSessionGoals {
 
     // Sets the goal as a turn the daemon starts on the session, admitted as a new run of the
     // session is, whose binding brings the session's process up. A set whose turn never started
-    // answers `Degraded`, and the run ends failed, on one set of words.
+    // answers `Degraded`, and the run ends `failed`, on one set of words. A set a turn Codex
+    // started by itself before the claim took answers `Applied`, and the run's start is refused as
+    // a turn in flight on words naming that turn: the run ends `stopped`, giving way, where that
+    // turn's run is current, and `failed` on those words otherwise. Any other failed start ends
+    // the run `failed`.
     async fn set_on_session_not_open(
         &self,
         params: SetSessionGoalParams,
@@ -200,16 +217,32 @@ impl CodexSessionGoals {
                     let set = goals
                         .set_for_run(session_id, run_id, binding, goal_text)
                         .await;
-                    let (answer, started) = match set {
-                        Ok(true) => (Ok(DriverGoalResult::Applied {}), Ok(())),
-                        Ok(false) => {
+                    let (answer, started): (_, Result<(), Box<dyn Error + Send + Sync>>) = match set
+                    {
+                        Ok(CodexGoalRunTurn::Claimed) => (Ok(DriverGoalResult::Applied {}), Ok(())),
+                        // Codex steered the goal into that turn, so the run's start is refused
+                        // as a turn in flight, and the engine reads whether that turn's run took
+                        // the turn.
+                        Ok(CodexGoalRunTurn::Unclaimed) => {
+                            let words = format!(
+                                "The goal was set in a turn Codex started on session \
+                                 \"{session_id}\" by itself."
+                            );
+                            let refusal = session_turn_in_flight_refusal(words, session_id);
+                            (
+                                Ok(DriverGoalResult::Applied {}),
+                                Err(DriverError::from(refusal).into()),
+                            )
+                        }
+                        Ok(CodexGoalRunTurn::Absent) => {
                             let words = no_turn_words();
                             (
                                 Ok(not_applied(words.clone())),
                                 Err(CodexError::Transport {
                                     detail: words,
                                     cause: None,
-                                }),
+                                }
+                                .into()),
                             )
                         }
                         // The caller reads the set's own failure; the run ends on its words.
@@ -222,7 +255,8 @@ impl CodexSessionGoals {
                                 Err(CodexError::Transport {
                                     detail,
                                     cause: None,
-                                }),
+                                }
+                                .into()),
                             )
                         }
                     };
@@ -258,16 +292,18 @@ impl CodexSessionGoals {
     }
 
     // Sets the goal on the session `run_id`'s binding brought up, with the session's next turn
-    // Codex starts by itself claimed for the run: `true` once that turn routed to the run, `false`
-    // when no turn started within the turn-start deadline and Codex's goal was put back. A run
-    // whose turn did not route keeps no route. Fails as the set fails.
+    // Codex starts by itself claimed for the run, and answers the turn it ran in: the one routed to
+    // the run, one Codex started by itself before the claim, such as an active goal's on the
+    // conversation's resume, which keeps the goal whether or not a run of its own took it, or none
+    // within the turn-start deadline, Codex's goal then put back. A run whose turn did not route
+    // keeps no route. Fails as the set fails.
     async fn set_for_run(
         &self,
         session_id: SessionId,
         run_id: RunId,
         binding: DaemonTurnBinding,
         goal_text: String,
-    ) -> Result<bool, CodexError> {
+    ) -> Result<CodexGoalRunTurn, CodexError> {
         let run_routes = &self.run_routes;
         let set = self
             .send(session_id, |inbound, reading| async move {
@@ -281,9 +317,9 @@ impl CodexSessionGoals {
                     },
                 );
                 run_routes.claim_goal_turn(session_id, run_id);
-                // The turn's start took the claim; one still held is taken back before Codex's
-                // goal is put back, and the run marked ending, so a turn the restored goal starts
-                // opens a run of its own once this one ended failed.
+                // The turn's start took the claim; one still held is taken back, and the run marked
+                // ending, so a turn the restored goal starts opens a run of its own once this one
+                // ended.
                 let take_back = || {
                     let is_held = run_routes.take_goal_turn_claim(session_id).is_some();
                     if is_held {
@@ -291,17 +327,25 @@ impl CodexSessionGoals {
                     }
                     is_held
                 };
+                let mut is_claim_held = false;
                 let set = self
-                    .set_goal(session_id, inbound, reading, goal_text, |_has_turn| {
-                        !take_back()
+                    .set_goal(session_id, inbound, reading, goal_text, |has_turn| {
+                        is_claim_held = take_back();
+                        // A turn running past a claim still held started before it, and Codex
+                        // steers the goal into that turn as into any running one.
+                        has_turn || !is_claim_held
                     })
                     .await;
                 // A set that failed before its turn wait ended still holds the claim.
                 take_back();
-                set
+                set.map(|is_kept| match (is_kept, is_claim_held) {
+                    (false, _) => CodexGoalRunTurn::Absent,
+                    (true, true) => CodexGoalRunTurn::Unclaimed,
+                    (true, false) => CodexGoalRunTurn::Claimed,
+                })
             })
             .await;
-        if !matches!(set, Ok(true)) {
+        if !matches!(set, Ok(CodexGoalRunTurn::Claimed)) {
             run_routes.forget_run(run_id);
         }
         set

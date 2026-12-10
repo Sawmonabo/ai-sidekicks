@@ -2,9 +2,10 @@
 //! outcome is not yet written, with the openings an undo's release reserved and the compactions
 //! running beside it; the lock a read of a run's opening takes once no hold on the session's lead
 //! stands; what the driver is handed for an opening, which a compaction never is; the driver's
-//! start of the run's turn with it; and the admission and binding of a turn the daemon starts on a
-//! session itself, which opens a session this daemon has not opened as an admitted run does, after
-//! a place at the memory gate.
+//! start of the run's turn with it, given up once a newer lead run, a turn its provider started,
+//! took the session's turn, for the engine to give way to that run; and the admission and binding
+//! of a turn the daemon starts on a session itself, which opens a session this daemon has not
+//! opened as an admitted run does, after a place at the memory gate.
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -22,6 +23,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     RunOpening, RunOpeningItem, StartRunParams,
 };
@@ -34,6 +36,7 @@ use sidekicks_session::queue_store::{
     QueueItemBody, QueueItemReader, QueueItemRecord, QueueMessageBody,
 };
 use sidekicks_session::run::agent::read_lead_agent_through;
+use sidekicks_session::run::read::read_turn_taken_through;
 use sidekicks_session::run::start_request::RunTurnStart;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
@@ -234,8 +237,9 @@ impl QueueAdmission {
     }
 
     /// The turn start of `run_id` opening with `opening`: the driver's start of it once the run's
-    /// setup gates pass, and its interrupt. A continue's start is given up when a newer lead run
-    /// took the opening over while the gates ran.
+    /// setup gates pass, and its interrupt. The start is given up before the driver is asked when
+    /// a newer lead run took the session's turn, or a continue's opening, refused as the driver
+    /// refuses a start for a turn in flight; the engine then gives way to that run.
     pub(super) fn turn_start(
         self: &Arc<Self>,
         session_id: SessionId,
@@ -264,7 +268,7 @@ impl QueueAdmission {
                             is_continue,
                         )
                         .await
-                        .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)
+                        .map_err(box_start_failure)
                 }
                 .boxed()
             }
@@ -296,7 +300,9 @@ impl QueueAdmission {
 
     // Opens the session's provider session once the setup gates have made its working folder,
     // waits for its process to settle, then hands the driver the run's opening on the run's own
-    // binding, opened on the leg the process settled on.
+    // binding, opened on the leg the process settled on. A newer lead run that took the session's
+    // turn, or a continue's opening, before the driver call gives the start up, opening nothing,
+    // refused as the driver refuses a start for a turn in flight.
     async fn start_driver(
         &self,
         session_id: SessionId,
@@ -312,6 +318,7 @@ impl QueueAdmission {
             output_speed_for_turn,
             ..
         } = opening;
+        let turn_in_flight = || QueueError::from(DriverError::SessionTurnInFlight { session_id });
         if is_continue {
             let current = self
                 .deps
@@ -321,8 +328,11 @@ impl QueueAdmission {
                 })
                 .await?;
             if current.and_then(|current| current.target_run_id) != Some(run_id) {
-                return Err(QueueError::ContinueTakenOver { run_id });
+                return Err(turn_in_flight());
             }
+        }
+        if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
+            return Err(turn_in_flight());
         }
         self.deps.provider_sessions.open(session_id, run_id).await?;
         self.settle_session(session_id, driver).await?;
@@ -492,6 +502,16 @@ impl DaemonTurnBindingResolver for QueueAdmission {
         }
         .boxed()
     }
+}
+
+// A start's failure as the engine reads it: the driver's own error boxed bare, since the queue's
+// wrapping of it is transparent and would hide it from a walk of the failure's causes, and any
+// other failure whole.
+fn box_start_failure(error: QueueError) -> Box<dyn Error + Send + Sync> {
+    if let QueueError::Driver(driver_error) = error {
+        return Box::new(driver_error);
+    }
+    Box::new(error)
 }
 
 // A daemon turn on `session_id` whose admission failed: a refusal kept for the client to read by

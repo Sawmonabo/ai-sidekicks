@@ -1,6 +1,7 @@
 //! The end of a run that never left `queued`: stopped once the person removed every message it
-//! waited for, or failed with every message not delivered, the messages' outcomes in the run's own
-//! write; and a single message's move to not delivered.
+//! waited for, stopped once a newer lead run, a turn its provider started, took the session's turn,
+//! or failed with every message not delivered, the messages' outcomes in the run's own write; and
+//! a single message's move to not delivered.
 
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::run::control::{RunFailureCategory, StopTrigger};
@@ -13,6 +14,8 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_session::queue_store::{QueueItemOutcome, QueueItemRecord};
+use sidekicks_session::run::engine::errors::RunEngineError;
+use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::state_change::RunStateChange;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::statement::WriteStatement;
@@ -40,6 +43,30 @@ impl QueueAdmission {
         };
         let end = RunStateChange::new(run_id, stopped);
         self.end_queued_run(hold, end, outcomes, statements).await
+    }
+
+    /// Ends the queued run `run_id` `stopped`, quietly, for a newer lead run, a turn its provider
+    /// started, that took the session's turn: what waits for it goes on at that end as any ended
+    /// run's leftovers do, into that run while it lives. Called under `hold`; a run an interrupt
+    /// ended or moved on first keeps that, and fails as the write fails otherwise.
+    pub(super) async fn yield_queued_run(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        run_id: RunId,
+    ) -> Result<(), QueueError> {
+        let stopped = RunStateEntry::Stopped {
+            intended_close: None,
+            trigger: Some(StopTrigger::TurnTaken),
+        };
+        let end = RunStateChange::new(run_id, stopped);
+        let ended = self.end_queued_run(hold, end, Vec::new(), Vec::new()).await;
+        if let Err(QueueError::Engine(RunEngineError::Refused(
+            RunRefusal::InvalidTransition { .. } | RunRefusal::AlreadyEnded { .. },
+        ))) = &ended
+        {
+            return Ok(());
+        }
+        ended
     }
 
     /// Ends the queued run `run_id` failed in setup, `detail` saying why, with every message

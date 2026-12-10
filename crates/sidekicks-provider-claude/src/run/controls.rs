@@ -221,9 +221,10 @@ impl ClaudeRunControls {
     /// with the messages as the person's words when there are any, each file a line naming its
     /// path; the lead's waiting messages go as user messages with their files, the first starting
     /// its next turn when its last one ended on the pause, after Claude Code's continuation words
-    /// where the continue owes them. Fails `NoLiveSession`,
-    /// `SessionTurnInFlight` while another turn holds the session, as the files' read fails before
-    /// anything is sent, with the run's refusal for a lead's picture Claude Code refuses,
+    /// where the continue owes them; a turn Claude Code started by itself whose run is opening is
+    /// waited out, within the request deadline. Fails `NoLiveSession`, `SessionTurnInFlight` while
+    /// another turn holds the session, as the files' read fails before anything is sent, with the
+    /// run's refusal for a lead's picture Claude Code refuses,
     /// `session.message.resetRefused` with nothing written for a lead's message that would reset
     /// the session, and as a write fails. Answers whether the run's pause lost a held call, `false`
     /// where the run was not held.
@@ -298,8 +299,12 @@ impl ClaudeRunControls {
         // run that already holds a turn Claude Code opened takes it as the daemon's.
         if params.is_continuation_owed || !params.messages.is_empty() {
             self.start
-                .routes
-                .hold_turn_again(params.run_id, ClaudeTurnOpener::Daemon)
+                .hold_after_claude_code_opening(session_id, || {
+                    self.start
+                        .routes
+                        .hold_turn_again(params.run_id, ClaudeTurnOpener::Daemon)
+                })
+                .await
                 .map_err(|_refused| {
                     DriverError::from(claude_session_unavailable(
                         ClaudeSessionUnavailableReason::SessionTurnInFlight,
@@ -333,10 +338,11 @@ impl ClaudeRunControls {
 
     /// Continues, on the session's live process, the turn of a lead the restart held on the person:
     /// the lead takes the session's turn again on the turn's binding, the stream reads on as that
-    /// turn, and `answers`, the person's answers, go as its next message. Fails `NoLiveSession`,
-    /// `SessionTurnInFlight` while another run or a command holds the turn, and as the write
-    /// fails, the lead then let go of the turn, the stream reading the turn it read before and the
-    /// answers recorded dropped, so no later turn waits on them.
+    /// turn, and `answers`, the person's answers, go as its next message; a turn Claude Code
+    /// started by itself whose run is opening is waited out, within the request deadline. Fails
+    /// `NoLiveSession`, `SessionTurnInFlight` while another run or a command holds the turn, and
+    /// as the write fails, the lead then let go of the turn, the stream reading the turn it read
+    /// before and the answers recorded dropped, so no later turn waits on them.
     pub(crate) async fn continue_held_lead(
         &self,
         session_id: SessionId,
@@ -354,14 +360,18 @@ impl ClaudeRunControls {
             .get(session_id)
             .ok_or_else(|| unavailable(ClaudeSessionUnavailableReason::NoLiveSession))?;
         self.start
-            .routes
-            .hold_turn(
-                run_id,
-                session_id,
-                turn.run.binding_id.clone(),
-                ClaudeTurnOpener::Daemon,
-            )
+            .hold_after_claude_code_opening(session_id, || {
+                self.start.routes.hold_turn(
+                    run_id,
+                    session_id,
+                    turn.run.binding_id.clone(),
+                    ClaudeTurnOpener::Daemon,
+                )
+            })
+            .await
             .map_err(|_held| unavailable(ClaudeSessionUnavailableReason::SessionTurnInFlight))?;
+        // A fork or a close that took the slot while the hold waited leaves no hold here.
+        self.start.refuse_unless_live(&live, run_id)?;
         // Continued before the write, so the process's first frames for the answers, which can
         // arrive before the write returns, read as the lead's turn.
         let before = stream.continue_turn(&turn.run, turn.turn_number, turn.provider_turn_id);

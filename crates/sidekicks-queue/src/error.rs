@@ -7,7 +7,6 @@ use std::sync::Arc;
 use serde_json::json;
 use sidekicks_contracts::event::session::SessionEventReadError;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -77,12 +76,6 @@ pub enum QueueError {
     /// of it, which only a drain that panicked does.
     #[error("the session's drain ended before it answered")]
     DrainEnded,
-    /// A newer lead run took over the messages an interrupted run's continue was opening with.
-    #[error("a newer lead run took over the messages of run {run_id}")]
-    ContinueTakenOver {
-        /// The interrupted run.
-        run_id: RunId,
-    },
     /// A port the queue reads through is not registered yet.
     #[error(transparent)]
     Port(#[from] PortRegistrationError),
@@ -126,7 +119,6 @@ impl From<QueueError> for HandlerError {
             | QueueError::Agent(_)
             | QueueError::Gate(_)
             | QueueError::DrainEnded
-            | QueueError::ContinueTakenOver { .. }
             | QueueError::Port(_)
             | QueueError::Summaries(_)) => Self::Internal(Box::new(fault)),
         }

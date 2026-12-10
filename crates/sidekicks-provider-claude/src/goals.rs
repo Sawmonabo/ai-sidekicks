@@ -3,11 +3,12 @@
 //! the session's own run; while the lead's run works it is written onto that run at once, Claude
 //! Code runs it when that turn ends, and the run carries into it. On a session with no live process
 //! the command's run opens the session's process first, and the command is written only where that
-//! process lists it. The goal is applied once Claude
-//! Code started the command (`command_lifecycle` `started` under its message's uuid) and answered
-//! it: its command output, or a `result` that reports no error. A command started with no answer
-//! in time is settled by a bare `/goal`, which prints the goal Claude Code holds. One command waits
-//! per session; a second replaces the first, which then reads unanswered.
+//! process lists it; a turn that process starts by itself before the command's run holds the turn
+//! takes the command as a working lead's run does. The goal is applied once Claude Code started
+//! the command (`command_lifecycle` `started` under its message's uuid) and answered it: its
+//! command output, or a `result` that reports no error. A command started with no answer in time
+//! is settled by a bare `/goal`, which prints the goal Claude Code holds. One command waits per
+//! session; a second replaces the first, which then reads unanswered.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -100,14 +101,16 @@ impl ClaudeGoalCommands {
     /// is `live`: as the session's own run while nothing holds its turn, written onto the lead's
     /// run while that run works, which Claude Code runs when its turn ends, and after a command's
     /// turn is released. With no live process the command's own run opens the session's process and
-    /// writes it there. Answers `Applied` once Claude Code started the command and answered it,
-    /// and `Degraded` when Claude Code dropped it, reported an error, a command's turn outlasted
-    /// the request deadline, or the process's handshake lists no `goal` command, in which case
-    /// nothing is sent. A started command with no answer within that deadline is read back with a
-    /// bare `/goal`: `Applied` when it shows the goal asked for, `Degraded` when it shows the goal
-    /// as it was before, unless no goal was held and the conversation file recorded the goal set
-    /// since, which Claude Code then met. Fails as the write or the run's start fails, and when the
-    /// read-back is unanswered within the deadline, taken back then, or shows neither goal.
+    /// writes it there, or, where that process started a turn by itself first, gives way to it and
+    /// the command is written onto that turn's run as onto a working lead's. Answers `Applied` once
+    /// Claude Code started the command and answered it, and `Degraded` when Claude Code dropped it,
+    /// reported an error, a command's turn outlasted the request deadline, or the process's
+    /// handshake lists no `goal` command, in which case nothing is sent. A started command with no
+    /// answer within that deadline is read back with a bare `/goal`: `Applied` when it shows the
+    /// goal asked for, `Degraded` when it shows the goal as it was before, unless no goal was held
+    /// and the conversation file recorded the goal set since, which Claude Code then met. Fails as
+    /// the write or the run's start fails, and when the read-back is unanswered within the
+    /// deadline, taken back then, or shows neither goal.
     pub(crate) async fn send(
         &self,
         session_id: SessionId,
@@ -151,7 +154,7 @@ impl ClaudeGoalCommands {
                 .write_to_lead(session_id, text(), message_uuid.clone())
                 .await
         } else {
-            start
+            let started = start
                 .start_daemon_turn(
                     session_id,
                     ClaudeDaemonTurnOpening::Command {
@@ -160,8 +163,30 @@ impl ClaudeGoalCommands {
                         message_id: message_uuid.clone(),
                     },
                 )
-                .await
-                .map(drop)
+                .await;
+            match started {
+                Ok(_run_id) => Ok(()),
+                // The process the run opened started a turn by itself first, which takes the
+                // command as a working lead's turn does, where that process lists it.
+                Err(refusal) => {
+                    let is_taken = start
+                        .find_claude_code_turn_run(session_id, &refusal)
+                        .await
+                        .is_some();
+                    match start.slots.live_session(session_id).filter(|_| is_taken) {
+                        Some(opened) => {
+                            if !start.lists_command(&opened, CLAUDE_GOAL_COMMAND_NAME) {
+                                self.let_go(session_id, &message_uuid);
+                                return Ok(degraded());
+                            }
+                            controls
+                                .write_to_lead(session_id, text(), message_uuid.clone())
+                                .await
+                        }
+                        None => Err(refusal),
+                    }
+                }
+            }
         };
         if let Err(error) = written {
             self.let_go(session_id, &message_uuid);

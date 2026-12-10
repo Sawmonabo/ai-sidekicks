@@ -81,9 +81,11 @@ pub trait RunHost: Send + Sync {
     ) -> BoxFuture<'_, Result<(), RunHostError>>;
 
     /// Starts a turn the daemon or its provider starts on a session itself, as the session's own
-    /// run, and answers the run. Fails with a boxed [`DaemonTurnHeld`], writing nothing, while the
-    /// session's turn is held for another of its runs, and as the run's start or the driver's start
-    /// of its turn fails.
+    /// run, and answers the run. Fails with a boxed [`DaemonTurnHeld`] while the session's turn is
+    /// held for another of its runs: writing nothing when the hold refuses the run, and with the
+    /// run written and ended `stopped` with `turnTaken` when its turn's start was refused because
+    /// a newer lead run took the session's turn. Fails as the run's start or the driver's start of
+    /// its turn otherwise fails.
     fn start_daemon_turn(
         &self,
         request: DaemonTurnStartRequest,

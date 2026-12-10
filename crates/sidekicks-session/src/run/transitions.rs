@@ -34,8 +34,10 @@ pub(crate) fn is_transition_allowed(from: RunState, to: RunStateChangeState) -> 
 
 // The states each state may move to. A move several triggers share, such as `running -> failed`
 // on an error during execution or at a restart, is one entry; the token limit's stop is the one
-// way into `stopped` from a waiting or pausing state, and `queued -> stopped` is taken by the
-// person's stop of the service and by the removal of every message a queued run waited for.
+// way into `stopped` from a waiting or pausing state, `queued -> stopped` is taken by the person's
+// stop of the service, by the removal of every message a queued run waited for and by a queued run
+// that gave the session's turn to a turn its provider started, and `starting -> stopped` is a
+// start that gave it so.
 fn next_states(from: RunState) -> &'static [RunStateChangeState] {
     use RunStateChangeState as Next;
     match from {
@@ -45,6 +47,7 @@ fn next_states(from: RunState) -> &'static [RunStateChangeState] {
             Next::Failed,
             Next::Interrupted,
             Next::WaitingForInput,
+            Next::Stopped,
         ],
         // A paused helper, or a held lead the person continued, whose continue of the lead the
         // restart held failed goes back to its pause, as an answered wait goes back to its wait.

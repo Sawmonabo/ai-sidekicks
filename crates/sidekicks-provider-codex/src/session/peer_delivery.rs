@@ -431,8 +431,9 @@ impl CodexPeerDelivery {
     /// session's posture on the account its process was admitted against, and answers the run's
     /// id. Fails with `CodexError::SessionTurnInFlight`, before any run exists, while a turn of
     /// the session runs, starts or still ends, or the engine holds the session's turn for another
-    /// run; as the session's slot and reading fail; and as the engine's start fails, the run then
-    /// ended `failed` by the engine.
+    /// run, and once the run's start was refused for a turn a newer lead run took, the run then
+    /// ended `stopped`; as the session's slot and reading fail; and as the engine's start fails
+    /// otherwise, the run then ended `failed` by the engine.
     async fn deliver_to_idle(
         &self,
         session_id: SessionId,
@@ -502,7 +503,8 @@ impl CodexPeerDelivery {
                             step_bound: binding.step_bound,
                         })
                         .await
-                        .inspect_err(|_| put_back_reply_chain(&reply_chains, kept))?;
+                        .inspect_err(|_| put_back_reply_chain(&reply_chains, kept))
+                        .map_err(DriverError::from)?;
                     Ok(())
                 }
                 .boxed()

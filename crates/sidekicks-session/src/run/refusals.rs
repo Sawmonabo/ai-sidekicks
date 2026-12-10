@@ -74,9 +74,10 @@ pub enum RunRefusal {
         source: Option<Box<dyn Error + Send + Sync>>,
     },
     /// A turn the daemon or the provider would start on a session whose next turn is held for
-    /// another run: the continue of its interrupted lead run with the messages waiting for it, or
-    /// a lead run that has not ended (`provider.unavailable`, `sessionTurnInFlight`, as a driver
-    /// refuses a turn the daemon starts while another holds the session).
+    /// another run: for a turn the provider started, a lead run holding the turn past `starting`;
+    /// for one the daemon starts, also a queued lead run or the continue of the interrupted lead
+    /// run with the messages waiting for it (`provider.unavailable`, `sessionTurnInFlight`, as a
+    /// driver refuses a turn the daemon starts while another holds the session).
     #[error("The session's next turn is held for another of its runs, so this turn waits")]
     SessionTurnHeld {
         /// The session whose turn is held.
@@ -84,6 +85,18 @@ pub enum RunRefusal {
         /// The guard that found the turn held.
         #[source]
         source: Box<dyn Error + Send + Sync>,
+    },
+    /// A newer lead run of the session, a turn its provider started, took the session's turn
+    /// before this run reached the provider: a start ends `stopped`, a continue stays interrupted,
+    /// and what waited for either goes on to that run (`sessionTurnInFlight`; the queue reads it, a
+    /// driver's daemon turn reads it as the session's turn held, and no client is answered with
+    /// it).
+    #[error("A newer lead run took the session's turn before run {run_id} reached the provider")]
+    TurnTaken {
+        /// The session whose turn was taken.
+        session_id: SessionId,
+        /// The run that gave way.
+        run_id: RunId,
     },
 }
 
@@ -165,6 +178,9 @@ impl From<RunRefusal> for DomainError {
                 .with_optional_source(source),
             RunRefusal::SessionTurnHeld { session_id, source } => {
                 session_turn_in_flight_refusal(message, session_id).with_source(source)
+            }
+            RunRefusal::TurnTaken { session_id, .. } => {
+                session_turn_in_flight_refusal(message, session_id)
             }
         }
     }

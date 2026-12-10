@@ -534,18 +534,27 @@ interface RunStateChangeEvent {
   // stop-condition provenance (ADR-017): rides agent.run.interrupted when the service interrupts a
   // run itself, at the step limit or the spend limit the person set (D-013-6), because its workflow
   // phase was canceled, or because a restart ended a child held in a pause; and rides
-  // agent.run.stopped as one of three words: `tokenLimit`, the run passed its token limit, which
-  // ends the run; `daemonStop`, the person stopped the service before the run started;
-  // `messagesRemoved`, the person removed every message the run was queued for before it started.
+  // agent.run.stopped as one of these words: `tokenLimit`, the run passed its token limit, which
+  // ends the run; `stopAll`, the person stopped every agent at once; `daemonStop`, the person
+  // stopped the service before the run started; `messagesRemoved`, the person removed every
+  // message the run was queued for before it started; `turnTaken`, a turn its provider started by
+  // itself took the session's turn before the queued run reached the provider, and what waited for
+  // it went on to that turn's run.
   // A restart that settles the daemon's pending limit stop writes the limit's own value. Absent on
   // natural completion and on the person's own interrupt or stop of a run, including the person's
   // interrupt a restart settles. The console has no runs pane to render it in: a stopped run's
   // cause is told on the working line, which is where a run is paused and interrupted, and in the
   // transcript's own state-changing rows
   // ([Spec-021 §Required Behavior](../../specs/021-desktop-app-and-renderer.md#required-behavior)).
-  // Typed per state: InterruptReason on interrupted, "tokenLimit", "daemonStop" or
-  // "messagesRemoved" on stopped, never elsewhere.
-  trigger?: InterruptReason | "tokenLimit" | "daemonStop" | "messagesRemoved";
+  // Typed per state: InterruptReason on interrupted, "tokenLimit", "stopAll", "daemonStop",
+  // "messagesRemoved" or "turnTaken" on stopped, never elsewhere.
+  trigger?:
+    | InterruptReason
+    | "tokenLimit"
+    | "stopAll"
+    | "daemonStop"
+    | "messagesRemoved"
+    | "turnTaken";
   // A run's linkage and its admission stamps ride the agent.run.queued row alone
   // (AgentRunQueuedPayload, orchestration-payloads.md §Plan-013), never this stream.
   timestamp: string;

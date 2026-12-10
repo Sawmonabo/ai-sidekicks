@@ -14,7 +14,12 @@
 //! opening to the interrupt's choice. No start or continue reads its opening while an undo or a
 //! compaction holds the session's lead: it waits for the hold's release, then opens with the item
 //! an undo's release reserved; one that leaves before that read, whatever the exit, drops the
-//! reservation and writes nothing for it.
+//! reservation and writes nothing for it. A queued run never reaches the provider once a newer lead
+//! run, a turn its provider started, counts as current: before its wait at the gate, when that
+//! wait times out, before its opening is read and before its driver call it gives way to that run,
+//! and the engine gives way for it when its driver start is refused for a turn in flight, ending
+//! `stopped` with nothing marked not delivered; what waited for it goes on at that end, into that
+//! run while it lives. A continue gives way the same, its run staying interrupted.
 //!
 //! The place the gate grants is the run's until it ends: the run lifecycle parks it while the run
 //! waits on a person, and while it rests interrupted with its provider process alive, so a continue
@@ -55,7 +60,7 @@ use sidekicks_session::queue_store::{
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
-use sidekicks_session::run::read::read_run_through;
+use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::start_request::RunStartRequest;
 use sidekicks_std::error_description::describe_error;
@@ -406,6 +411,10 @@ impl QueueAdmission {
         run_id: RunId,
     ) -> Result<(), QueueError> {
         let mut pending = self.pending_reservation(run_id);
+        if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
+            let hold = self.deps.session_lock.hold_session(session_id).await;
+            return self.yield_queued_run(&hold, run_id).await;
+        }
         let (provider, provider_account_id, driver) =
             self.read_run_driver(session_id, run_id).await?;
         match self
@@ -424,6 +433,10 @@ impl QueueAdmission {
                 // The resend ends not delivered with the rest, its reservation dropped first.
                 drop(pending);
                 let hold = self.deps.session_lock.hold_session(session_id).await;
+                // A turn its provider started while the run waited takes what waits for it.
+                if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
+                    return self.yield_queued_run(&hold, run_id).await;
+                }
                 return self
                     .end_undelivered(&hold, run_id, QueueItemNotDeliveredReason::TimedOut {})
                     .await;
@@ -439,6 +452,9 @@ impl QueueAdmission {
             has_ended_compaction |= self.run_first_compactions(session_id, run_id).await?;
             // Taken under the lock, so a removal either lands first or finds the opening taken.
             let hold = self.hold_session_for_opening(session_id).await;
+            if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
+                return self.yield_queued_run(&hold, run_id).await;
+            }
             let is_placed = self.lock().places.contains_key(&run_id);
             let candidates = if is_placed {
                 self.read_waiting(run_id).await?
@@ -490,6 +506,11 @@ impl QueueAdmission {
             // end, keeps the rest for the next run, and one an interrupt claimed leaves the
             // opening to the interrupt's choice.
             self.deps.openings.remove(run_id);
+            // A start that gave way to a newer lead run ended `stopped`, and what waited for it,
+            // the opening among it, goes on at that end.
+            if let RunEngineError::Refused(RunRefusal::TurnTaken { .. }) = start_error {
+                return Ok(());
+            }
             let state = read_run_through::<QueueError>(&self.deps.pool, run_id)
                 .await?
                 .map(|run| run.state);
@@ -811,6 +832,15 @@ fn is_invalid_transition(error: &QueueError) -> bool {
         QueueError::Engine(RunEngineError::Refused(
             RunRefusal::InvalidTransition { .. }
         ))
+    )
+}
+
+// Whether the run gave way to a newer lead run, a turn its provider started, that took the
+// session's turn.
+fn is_turn_taken_refusal(error: &QueueError) -> bool {
+    matches!(
+        error,
+        QueueError::Engine(RunEngineError::Refused(RunRefusal::TurnTaken { .. }))
     )
 }
 

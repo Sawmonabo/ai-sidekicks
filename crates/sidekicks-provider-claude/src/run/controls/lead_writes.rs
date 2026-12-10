@@ -1,6 +1,7 @@
 //! Words the daemon writes to a session's lead: a steer into the turn running, or the session's
 //! own run opened with them while no run holds its turn, tried once more after the turn changes
-//! where the start found it held.
+//! where the start found it held. A start that meets a turn Claude Code started by itself steers
+//! the words into that turn's run instead.
 
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -30,7 +31,8 @@ impl ClaudeRunControls {
 
     /// One try of [`Self::write_to_lead`]: a steer into the turn running, else the session's own
     /// run, which `is_live_only` opens only on a live, awake process, refusing `NoLiveSession`
-    /// otherwise. Fails as `write_to_lead` does, with no wait.
+    /// otherwise; a run that gives way to a turn Claude Code started by itself leaves the steer to
+    /// that turn's run. Fails as `write_to_lead` does, with no wait but for that turn's opening.
     pub(super) async fn write_to_lead_once(
         &self,
         session_id: SessionId,
@@ -38,21 +40,29 @@ impl ClaudeRunControls {
         message_uuid: String,
         is_live_only: bool,
     ) -> Result<(), DriverError> {
-        let Some(lead) = self.start.routes.lead_run_on(session_id) else {
+        let lead = if let Some(lead) = self.start.routes.lead_run_on(session_id) {
+            lead
+        } else {
             let opening = if is_live_only {
                 ClaudeDaemonTurnOpening::Narration {
-                    text,
-                    message_id: message_uuid,
+                    text: text.clone(),
+                    message_id: message_uuid.clone(),
                 }
             } else {
                 ClaudeDaemonTurnOpening::Text {
-                    text,
-                    message_id: message_uuid,
+                    text: text.clone(),
+                    message_id: message_uuid.clone(),
                     attachment_blocks: Vec::new(),
                 }
             };
-            self.start.start_daemon_turn(session_id, opening).await?;
-            return Ok(());
+            let Err(refusal) = self.start.start_daemon_turn(session_id, opening).await else {
+                return Ok(());
+            };
+            let claude_code_run = self
+                .start
+                .find_claude_code_turn_run(session_id, &refusal)
+                .await;
+            claude_code_run.ok_or(refusal)?
         };
         // Written into the turn running, it is a steer and opens no turn of its own.
         let live = self.start.live_session(session_id)?;

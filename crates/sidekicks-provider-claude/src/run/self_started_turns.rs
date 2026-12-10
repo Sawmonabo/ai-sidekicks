@@ -1,15 +1,20 @@
-//! A turn Claude Code starts by itself, with a message a turn ended without taking or when a
-//! background command it ran ends: no run holds the session's turn when its `system/init` arrives,
-//! so the session's own run opens for it, awaited on the session's task so no later arrival reaches
-//! the run engine before the run exists. A command waiting for its own turn keeps its hold under
-//! that run, and the command's own turn opens no run. A paused lead run takes the turn itself,
-//! since its pause stops that turn again. A turn whose run cannot open is interrupted, so no turn
-//! runs with no run.
+//! A turn Claude Code starts by itself, with a message a turn ended without taking, when a
+//! background command it ran ends or when a job it keeps comes due: no run holds the session's turn
+//! when its `system/init` arrives, so the session's own run opens for it, awaited on the session's
+//! task so no later arrival reaches the run engine before the run exists. The turn is held for that
+//! opening from its `system/init`, so a start of the daemon's waits for the run to hold it, then
+//! gives way to it, what it opens with going to that run. A command waiting for its own turn keeps
+//! its hold under that run, and the command's own turn opens no run. A paused lead run takes the
+//! turn itself, since its pause stops that turn again. A turn whose run cannot open, as one Claude
+//! Code starts while a lead run of the session waits on the person, is interrupted, so no turn
+//! runs with no run; a run of the daemon's that has not reached Claude Code gives way to the turn
+//! instead, so it is never the reason for the interrupt.
 
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
@@ -22,7 +27,7 @@ use crate::DESCRIPTOR;
 use crate::delivery::stream::ClaudeSessionStream;
 use crate::hooks::pause::ClaudeRunPauses;
 use crate::intervention::send_claude_interrupt;
-use crate::run::routes::ClaudeTurnOpener;
+use crate::run::routes::{ClaudeRunRoutes, ClaudeTurnOpener};
 use crate::run::start::{ClaudeDaemonTurnOpening, ClaudeRunStart};
 use crate::session::state::LiveClaudeSession;
 
@@ -49,10 +54,13 @@ impl ClaudeSelfStartedTurns {
     /// Reads one frame on the session's task: a turn's `system/init` that no run held the
     /// session's turn for, as it was read and now (a helper's aside), and that `stream` does not
     /// read as opening the session's own `/compact`'s turn, gets its run before the frame goes on,
-    /// over the hold of a command waiting for its own turn; only a fork's predecessor whose hold
-    /// on the turn the fork already let go takes no turn. A run that cannot open is recorded, and
-    /// the turn interrupted unless a run started meanwhile holds it or the process is not the
-    /// session's live one; the interrupt's failure is recorded too.
+    /// over the hold of a command waiting for its own turn, the turn held for it while that run
+    /// opens; only a fork's predecessor whose hold on the turn the fork already let go takes no
+    /// turn, and a run of the daemon's that took the turn first takes its frames. An open that ends
+    /// or is dropped with its run not holding the turn lets that hold go, to the command waiting
+    /// under it. A run that cannot open, as while a lead run of the session waits on the person,
+    /// is recorded, and the turn interrupted unless a run started meanwhile holds it or the process
+    /// is not the session's live one, the interrupt's failure recorded too.
     pub(crate) async fn open_for_frame(
         &self,
         live: &Arc<LiveClaudeSession>,
@@ -86,11 +94,19 @@ impl ClaudeSelfStartedTurns {
         }) {
             return;
         }
-        let Err(error) = self
+        // Held from here until the run takes it, so no start of the daemon's writes into this turn
+        // while its run opens; a run of the daemon's that took the turn since takes its frames.
+        if routes.hold_turn_for_opening(session_id).is_err() {
+            return;
+        }
+        let opening_hold = ClaudeOpeningHold { routes, session_id };
+        let started = self
             .start
             .start_daemon_turn(session_id, ClaudeDaemonTurnOpening::Provider)
-            .await
-        else {
+            .await;
+        // Let go before the interrupt, to the command waiting under it.
+        drop(opening_hold);
+        let Err(error) = started else {
             return;
         };
         report(live, "no run could open for it", &describe_error(&error));
@@ -103,6 +119,20 @@ impl ClaudeSelfStartedTurns {
         if let Err(error) = send_claude_interrupt(live, false).await {
             report(live, "its interrupt failed", &describe_error(&error));
         }
+    }
+}
+
+// The turn held for a turn Claude Code started by itself while its run opens, let go when dropped,
+// so an open that ends or is dropped part way never leaves it standing; a run that took the turn
+// keeps it, as only the opening's own hold is let go.
+struct ClaudeOpeningHold<'routes> {
+    routes: &'routes ClaudeRunRoutes,
+    session_id: SessionId,
+}
+
+impl Drop for ClaudeOpeningHold<'_> {
+    fn drop(&mut self) {
+        self.routes.release_opening_hold(self.session_id);
     }
 }
 

@@ -1,11 +1,13 @@
 //! The held compactions run before anything else of a run. A run's start or continue runs each
-//! compaction first among the lead's items waiting for it, one after another, asking one the
-//! driver refuses, sending nothing to the provider, again with a growing pause: a turn still
-//! running, since the turn that ended may not yet be let go or a turn no run holds may be ending,
-//! or the session's process out of reach while it starts or ends. One still refused at the
-//! delivery timeout ends not delivered, timed out, and what waits behind it goes on. A run that
-//! enters a wait on the person asks each compaction first once, with no pause, and one refused
-//! waits, first, for the run's next wait or its end.
+//! compaction first among the lead's items waiting for it, one after another. One the driver
+//! refuses, sending nothing to the provider, while a newer lead run, a turn its provider started,
+//! holds the session's turn waits with no pause and no timeout: the run gives way to that run, and
+//! the compaction goes on with what waits for it, asked again at that run's end. One refused with
+//! no such run is asked again with a growing pause: the turn that ended may not yet be let go, a
+//! turn no run holds may be ending, or the session's process is out of reach while it starts or
+//! ends; one still refused at the delivery timeout ends not delivered, timed out, and what waits
+//! behind it goes on. A run that enters a wait on the person asks each compaction first once, with
+//! no pause, and one refused waits, first, for the run's next wait or its end.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +16,7 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_session::run::read::read_run_through;
+use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
 use tokio::time::Instant;
 use tracing::Instrument as _;
 
@@ -57,11 +59,12 @@ pub(crate) enum FirstCompaction {
 impl QueueAdmission {
     /// Runs each compaction first among the lead's items waiting for `run_id`, one after another,
     /// while the run stays in the state it was read in, and answers whether any ended. One the
-    /// driver refuses for now is asked again after a pause that doubles up to two seconds, its
-    /// last ask at the delivery timeout ending it timed out. Each ask takes the session's queue
-    /// lock, about eight database reads, a lead hold and its release, and one driver call that
-    /// sends nothing to the provider. Never called under the session's queue lock; fails as a read
-    /// or an end's write fails.
+    /// driver refuses for now while a newer lead run counts as current is left first and answered
+    /// at once, for the run to give that run the turn; with none, it is asked again after a pause
+    /// that doubles up to two seconds, its last ask at the delivery timeout ending it timed out.
+    /// Each ask takes the session's queue lock, about eight database reads, a lead hold and its
+    /// release, and one driver call that sends nothing to the provider. Never called under the
+    /// session's queue lock; fails as a read or an end's write fails.
     pub(super) async fn run_first_compactions(
         &self,
         session_id: SessionId,
@@ -89,6 +92,11 @@ impl QueueAdmission {
                     pause = FIRST_PAUSE;
                 }
                 FirstCompaction::RefusedForNow => {
+                    // A turn its provider started holds the session's turn: that run's end asks
+                    // again.
+                    if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
+                        return Ok(has_ended);
+                    }
                     // The last ask lands at the deadline.
                     let left = deadline.saturating_duration_since(Instant::now());
                     tokio::time::sleep(pause.min(left)).await;

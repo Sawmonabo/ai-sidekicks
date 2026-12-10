@@ -339,9 +339,12 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
                 Some(StopTrigger::TokenLimit) => true,
                 // A stop of every agent raises nothing, and neither does a run the person ended
                 // before it started, by stopping the service or removing every message it was
-                // queued for.
+                // queued for, nor one that gave the session's turn to a turn its provider started.
                 Some(
-                    StopTrigger::StopAll | StopTrigger::DaemonStop | StopTrigger::MessagesRemoved,
+                    StopTrigger::StopAll
+                    | StopTrigger::DaemonStop
+                    | StopTrigger::MessagesRemoved
+                    | StopTrigger::TurnTaken,
                 )
                 | None => false,
             };

@@ -1,7 +1,8 @@
 //! A steer's write: in the order handed over, after the choice its run is held on is settled, into
-//! the run's running turn or, when settling the choice ended the run, as the session's next turn.
-//! A person's `Send now` is written with Claude Code's `now` mark, and held while Claude Code holds
-//! an ask open, since `now` would cancel the open card; a helper's steer waits for its hooks.
+//! the run's running turn or, when settling the choice ended the run, as the session's next turn,
+//! or into a turn Claude Code started by itself that the next turn meets. A person's `Send now` is
+//! written with Claude Code's `now` mark, and held while Claude Code holds an ask open, since `now`
+//! would cancel the open card; a helper's steer waits for its hooks.
 
 use std::sync::Arc;
 
@@ -29,6 +30,13 @@ use crate::session::transport::user_message::{
     ClaudeMessagePriority, ClaudeWriteAttempt, ClaudeWriteDelivery, compose_claude_user_frame,
     is_reset_request, reset_refusal,
 };
+
+// Where a steer sent as the session's next turn goes: the run its own turn started, or the run of
+// a turn Claude Code started by itself, which takes it instead.
+enum ClaudeNextTurn {
+    Started(RunId),
+    ClaudeCodeTurn(RunId),
+}
 
 impl ClaudeInterventions {
     // A steer's place is taken before anything is awaited: the session's fair lock is asked for
@@ -157,7 +165,7 @@ impl ClaudeSteerWriter {
             let written = match self.write_steer(live, row.clone()).await {
                 // No caller can take the row back for the run's next turn, so it opens one.
                 Err(DriverError::SteerTurnEnded(_)) => {
-                    self.send_as_next_turn(live.session_id, row).await.map(drop)
+                    self.send_as_next_turn(live, row).await.map(drop)
                 }
                 written => written.map(drop),
             };
@@ -190,7 +198,7 @@ impl ClaudeSteerWriter {
         )
         .await?
         {
-            let delivered_run_id = self.send_as_next_turn(session_id, steer).await?;
+            let delivered_run_id = self.send_as_next_turn(live, steer).await?;
             return Ok(ApplyInterventionResponse {
                 delivered_run_id: Some(delivered_run_id),
                 ..applied()
@@ -245,28 +253,52 @@ impl ClaudeSteerWriter {
         }
     }
 
-    // Sends a steer as the session's next turn, its own run; a start refused while the ended
-    // run's turn is still held, its end not yet written, tries once more after the turn changes.
+    // Sends a steer as the session's next turn, its own run, and answers the run it went to; a
+    // start refused while the ended run's turn is still held, its end not yet written, tries once
+    // more after the turn changes. A start that meets a turn Claude Code started by itself, other
+    // than the ended run's, steers it into that turn's run instead, as Claude Code alone takes a
+    // message written during its turn; a `Send now` keeps its `now` mark there, as asked.
     async fn send_as_next_turn(
         &self,
-        session_id: SessionId,
+        live: &Arc<LiveClaudeSession>,
         steer: ClaudeSteer,
     ) -> Result<RunId, DriverError> {
         let start = &self.start;
-        start
-            .retry_after_turn_change(session_id, || {
-                start.start_daemon_turn(
-                    session_id,
-                    ClaudeDaemonTurnOpening::Text {
-                        text: OutboundText {
-                            text: steer.content.clone(),
-                            origin: OutboundTextOrigin::HumanText,
+        let session_id = live.session_id;
+        let sending = &steer;
+        let sent = start
+            .retry_after_turn_change(session_id, move || async move {
+                let started = start
+                    .start_daemon_turn(
+                        session_id,
+                        ClaudeDaemonTurnOpening::Text {
+                            text: OutboundText {
+                                text: sending.content.clone(),
+                                origin: OutboundTextOrigin::HumanText,
+                            },
+                            message_id: sending.message_id.to_string(),
+                            attachment_blocks: sending.attachment_blocks.clone(),
                         },
-                        message_id: steer.message_id.to_string(),
-                        attachment_blocks: steer.attachment_blocks.clone(),
-                    },
-                )
+                    )
+                    .await;
+                let refusal = match started {
+                    Ok(run_id) => return Ok(ClaudeNextTurn::Started(run_id)),
+                    Err(refusal) => refusal,
+                };
+                let claude_code_run = start.find_claude_code_turn_run(session_id, &refusal).await;
+                claude_code_run
+                    .filter(|run| run.run_id != sending.run_id)
+                    .map(|run| ClaudeNextTurn::ClaudeCodeTurn(run.run_id))
+                    .ok_or(refusal)
             })
-            .await
+            .await?;
+        let run_id = match sent {
+            ClaudeNextTurn::Started(run_id) => return Ok(run_id),
+            ClaudeNextTurn::ClaudeCodeTurn(run_id) => run_id,
+        };
+        let joined = ClaudeSteer { run_id, ..steer };
+        // Settling a choice that run is held on may end it in turn, which sends the steer on.
+        let written = Box::pin(self.write_steer(live, joined)).await?;
+        Ok(written.delivered_run_id.unwrap_or(run_id))
     }
 }

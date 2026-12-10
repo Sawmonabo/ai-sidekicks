@@ -168,7 +168,8 @@ pub enum ProcessExit {
 
 /// Why the daemon itself ended a run `stopped`: the run passed the token limit the person set, the
 /// person stopped it with every other agent, the person stopped the service before the run started,
-/// or the person removed every message the run was queued for.
+/// the person removed every message the run was queued for, or a turn its provider started took the
+/// session's turn before the run reached the provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum StopTrigger {
@@ -180,6 +181,9 @@ pub enum StopTrigger {
     DaemonStop,
     /// Every message the run was queued for was removed before it started.
     MessagesRemoved,
+    /// A turn its provider started took the session's turn before this queued run reached the
+    /// provider; what waited for it went on to that turn's run.
+    TurnTaken,
 }
 
 /// Declares the four bodies of a state change: each carries the members every transition has and

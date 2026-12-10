@@ -1,6 +1,7 @@
 //! The run engine as the drivers' run host: each call a driver makes through its port, its
-//! failure handed over whole but a daemon turn refused for a held turn or by its binding, which
-//! reaches the driver typed, and the stored leg a driver reads read through the engine's pool.
+//! failure handed over whole but a daemon turn refused for a held turn, given way to a newer lead
+//! run or refused by its binding, which reaches the driver typed, and the stored leg a driver
+//! reads read through the engine's pool.
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -115,14 +116,20 @@ impl RunHost for RunEngine {
     }
 }
 
-// A daemon turn refused because the session's turn is held reaches the driver as
-// [`DaemonTurnHeld`], and one its binding refused, or found no process for, as that
-// [`DaemonTurnBindingError`], so it can tell either from a failure; any other error goes whole.
+// A daemon turn refused because the session's turn is held, or that gave way to a newer lead run
+// holding it, reaches the driver as [`DaemonTurnHeld`], and one its binding refused, or found no
+// process for, as that [`DaemonTurnBindingError`], so it can tell either from a failure; any other
+// error goes whole.
 fn daemon_turn_failure(error: RunEngineError) -> RunHostError {
     if let RunEngineError::DaemonTurn(queue_error) = &error
         && let DaemonTurnQueueError::Refused(RunRefusal::SessionTurnHeld { session_id, .. }) =
             &**queue_error
     {
+        return Box::new(DaemonTurnHeld {
+            session_id: *session_id,
+        });
+    }
+    if let RunEngineError::Refused(RunRefusal::TurnTaken { session_id, .. }) = &error {
         return Box::new(DaemonTurnHeld {
             session_id: *session_id,
         });

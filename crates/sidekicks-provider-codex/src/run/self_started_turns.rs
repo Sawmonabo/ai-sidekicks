@@ -6,15 +6,15 @@
 //! the session's task before that frame is delivered, so the frames behind it wait in the
 //! session's queue, in order, and none of the turn's frames reaches the run engine before its run
 //! exists. The open runs on the conversation as it stands and waits for no config fork, whose call
-//! sits behind it in the same queue. A turn whose run cannot open, such as one Codex starts while a
-//! lead run waits to start, is interrupted, so no turn runs with no run, and a start waits for its
-//! end; while the person's compaction is marked no such turn is interrupted, since Codex's
-//! interrupt names no turn and one queued behind the compaction would end the compaction's own
-//! turn, so the turns spared are interrupted once the mark clears unproven. Each turn Codex starts
-//! by itself while the compaction waits for its turn is held by it, with no run, until proven the
-//! compaction's; one it gives back, or that Codex goes on with once it refused the compaction, has
-//! its run opened by its id before the frame that let it go, or the next one, is delivered, and
-//! its start, which went by while it was held, opened on that run.
+//! sits behind it in the same queue. A turn whose run cannot open, as one Codex starts while a lead
+//! run of the session waits on the person, is interrupted, so no turn runs with no run, and a start
+//! waits for its end; while the person's compaction is marked no such turn is interrupted, since
+//! Codex's interrupt names no turn and one queued behind the compaction would end the compaction's
+//! own turn, so the turns spared are interrupted once the mark clears unproven. Each turn Codex
+//! starts by itself while the compaction waits for its turn is held by it, with no run, until
+//! proven the compaction's; one it gives back, or that Codex goes on with once it refused the
+//! compaction, has its run opened by its id before the frame that let it go, or the next one, is
+//! delivered, and its start, which went by while it was held, opened on that run.
 
 use std::error::Error;
 use std::sync::{Arc, Mutex};

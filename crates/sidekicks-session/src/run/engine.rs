@@ -100,12 +100,13 @@ pub(crate) mod usage_tallies;
 /// (`UNSETTLED_HELD_OF_RUN_SQL`), its plans still holding a request (its plan holds' read) and its
 /// open choices (the newest request of each dialog and whether it was settled since), a driver's
 /// read of a session's stored leg (the session's runs and their bindings), whether a run ended at
-/// its setup, a restart's re-arm of a live run (its newest open turn with its steps, and the
+/// its setup, whether a newer lead run took a run's turn when its driver step was refused for a
+/// turn in flight, a restart's re-arm of a live run (its newest open turn with its steps, and the
 /// session's step bound), a provider subagent's node by its provider's id, the run a provider's
-/// helper was dispatched beneath, a turn start's reads of the message that opened it and of
-/// where its run stands (the run's rollbacks, and its turn starts and steers), and a late row's
+/// helper was dispatched beneath, a turn start's reads of the message that opened it and of where
+/// its run stands (the run's rollbacks, and its turn starts and steers), and a late row's
 /// reads of the tool call it closes, of its run's superseded turns and of its binding.
-pub const RUN_ENGINE_STATEMENT_CAPACITY: usize = 34 + RUN_AGENT_STATEMENT_CAPACITY;
+pub const RUN_ENGINE_STATEMENT_CAPACITY: usize = 35 + RUN_AGENT_STATEMENT_CAPACITY;
 
 // Reads of a live run before a guarded append gives up on a run that keeps moving under it.
 const LIVE_APPEND_ATTEMPTS: usize = 3;

@@ -125,11 +125,7 @@ async fn a_failed_start_leaves_its_opening_not_delivered_and_the_rest_to_a_next_
     let opening = fixture.queue_message(run_id).await;
     let rest = fixture.queue_message(run_id).await;
 
-    timeout(WAIT, fixture.queue.lifecycle.reconcile(fixture.session_id))
-        .await
-        .expect("the reconcile answers")
-        .expect("the reconcile is heard")
-        .expect("the reconcile starts the queued run");
+    fixture.reconcile().await;
     timeout(WAIT, fixture.queue.stop())
         .await
         .expect("the failed start settles");
@@ -314,14 +310,5 @@ impl Fixture {
                 sequence: SafeInt::new(1).expect("a sequence"),
             })
             .expect("the running event reads as its type");
-    }
-
-    // Reconciles the session and waits for its answer.
-    async fn reconcile(&self) {
-        timeout(WAIT, self.queue.lifecycle.reconcile(self.session_id))
-            .await
-            .expect("the reconcile answers")
-            .expect("the reconcile is heard")
-            .expect("the reconcile reads the session");
     }
 }

@@ -95,8 +95,9 @@ pub mod withdrawal;
 /// the messages waiting for a run, a run's row, its provider, its agent and account, a session's
 /// state, its lead and its step bound, a binding by its id, the events at a sequence, a run's
 /// rollbacks, a session's live runs with their open turns and its ended runs holding an open
-/// turn) are in the idle sleep's, the run engine's, the run pause's, the binding store's, the
-/// snapshot list's, the session service's, the provider sessions' and the restart settle's sets.
+/// turn, whether a newer lead run took a run's turn) are in the idle sleep's, the run engine's,
+/// the run pause's, the binding store's, the snapshot list's, the session service's, the provider
+/// sessions' and the restart settle's sets.
 pub const RUN_QUEUE_STATEMENT_CAPACITY: usize = 15;
 
 /// What the run queue reads, writes and calls.

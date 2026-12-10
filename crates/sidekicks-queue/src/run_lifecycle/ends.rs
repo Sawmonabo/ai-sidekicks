@@ -1,7 +1,8 @@
 //! What a run's end leaves of its place at the memory gate and of the lead's messages still
 //! waiting for it: the place parked for an interrupted run that rests for its continue, else
 //! released, and the messages moved on to the run before it resting again, the lead run live, else
-//! a next run queued for them on the account the ended run was admitted against.
+//! a next run queued for them on the account the ended run was admitted against; a turn its
+//! provider started that opened a lead run between the read and that queuing takes them instead.
 
 use std::sync::Arc;
 
@@ -88,7 +89,8 @@ impl QueueRunLifecycle {
     }
 
     // The ended run's leftovers go to the run before it resting interrupted again, the lead run
-    // live, else a next run queued for them.
+    // live, else a next run queued for them; a lead run that opened before that run's write takes
+    // them as a live one.
     async fn move_leftovers(
         self: &Arc<Self>,
         hold: &KeyHold<'_, SessionId>,
@@ -121,50 +123,64 @@ impl QueueRunLifecycle {
         if waiting.is_empty() {
             return Ok(());
         }
-        let live_run_id = self
-            .deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(QueueItemReader::new(reader).read_live_lead_run(&session_id)?)
-            })
-            .await?;
-        if let Some(live_run_id) = live_run_id {
-            recorder
-                .record_retarget(RetargetRun::Live(live_run_id), &waiting, &now)
+        let mut is_read_again = false;
+        loop {
+            let live_run_id = self
+                .deps
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, QueueError>(
+                        QueueItemReader::new(reader).read_live_lead_run(&session_id)?,
+                    )
+                })
                 .await?;
-            self.note_moved(session_id, run_id, live_run_id, &waiting);
-            self.deps.delivery.hand_waiting(hold, live_run_id).await?;
-            return Ok(());
-        }
-        let next_run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-        let agent_id = read_lead_agent_through::<QueueError>(&self.deps.pool, session_id).await?;
-        // The messages go on in the session the ended run ran in, so on the account it ran on.
-        let provider_account_id = self
-            .deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(
-                    RunAgentReader::new(reader).read_admitted_account(&session_id, &run_id)?,
+            if let Some(live_run_id) = live_run_id {
+                recorder
+                    .record_retarget(RetargetRun::Live(live_run_id), &waiting, &now)
+                    .await?;
+                self.note_moved(session_id, run_id, live_run_id, &waiting);
+                self.deps.delivery.hand_waiting(hold, live_run_id).await?;
+                return Ok(());
+            }
+            let next_run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+            let agent_id =
+                read_lead_agent_through::<QueueError>(&self.deps.pool, session_id).await?;
+            // The messages go on in the session the ended run ran in, so on the account it ran on.
+            let provider_account_id = self
+                .deps
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, QueueError>(
+                        RunAgentReader::new(reader).read_admitted_account(&session_id, &run_id)?,
+                    )
+                })
+                .await?;
+            let run_config = self.deps.admission.lead_run_config(session_id).await?;
+            let queued = recorder
+                .record_next_run(
+                    lead_run_queued(
+                        session_id,
+                        next_run_id,
+                        agent_id,
+                        provider_account_id,
+                        run_config,
+                    ),
+                    &waiting,
+                    &now,
                 )
-            })
-            .await?;
-        let run_config = self.deps.admission.lead_run_config(session_id).await?;
-        recorder
-            .record_next_run(
-                lead_run_queued(
-                    session_id,
-                    next_run_id,
-                    agent_id,
-                    provider_account_id,
-                    run_config,
-                ),
-                &waiting,
-                &now,
-            )
-            .await?;
-        self.note_moved(session_id, run_id, next_run_id, &waiting);
-        self.deps.admission.start(session_id, next_run_id);
-        Ok(())
+                .await;
+            match queued {
+                Ok(()) => {
+                    self.note_moved(session_id, run_id, next_run_id, &waiting);
+                    self.deps.admission.start(session_id, next_run_id);
+                    return Ok(());
+                }
+                // A lead run opened since the read, such as a turn its provider started, refuses
+                // the write; it takes the leftovers once read again.
+                Err(refused) if refused.is_refused() && !is_read_again => is_read_again = true,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     fn note_moved(

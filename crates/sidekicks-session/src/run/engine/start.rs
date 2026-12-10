@@ -2,7 +2,8 @@
 //! session pass `starting`, every setup gate and the driver's start before `running`; an
 //! interrupted run is continued on its next turn through the gates and the driver again; a paused
 //! run is resumed, written `running` only once its driver took the resume. What a run whose
-//! failed setup or continue ends with, and the release of what its gates took, are here too.
+//! failed setup or continue ends with, a start that gave way to a newer lead run of its session
+//! among them, and the release of what its gates took, are here too.
 
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,17 +14,20 @@ use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::run::control::RunFailureCategory;
+use sidekicks_contracts::run::control::{RunFailureCategory, StopTrigger};
 use sidekicks_contracts::run::events::RunStateChangeState;
 use sidekicks_contracts::run::failure_cause::{
     DaemonFailureOrigin, RunFailureCause, RunRefusedOrigin,
 };
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::contract::error::bound_failure_detail;
+use sidekicks_provider::driver::contract::error::{
+    bound_failure_detail, is_session_turn_in_flight,
+};
 use sidekicks_provider::driver::run_control::DriverRunRefusal;
 use sidekicks_provider::run::start_request::DaemonTurnStartRequest;
 use sidekicks_provider::run::state_entry::RunStateEntry;
@@ -42,7 +46,7 @@ use crate::run::daemon_turn::queue_daemon_turn_run;
 use crate::run::engine::errors::{RunEngineError, RunResumeError};
 use crate::run::engine::live::{ContinuingGuard, StartingGuard, StartingRun};
 use crate::run::engine::{RunEngine, with_cleanup_failures};
-use crate::run::read::{RunRead, RunStateReader, read_run_provider};
+use crate::run::read::{RunRead, RunStateReader, read_run_provider, read_turn_taken_through};
 use crate::run::refusals::{RunRefusal, require_expected_version};
 use crate::run::start_request::{RunContinueRequest, RunStartRequest, RunTurnStart};
 use crate::run::state_change::{RunStateChange, RunWriteCompanions};
@@ -71,8 +75,10 @@ impl RunEngine {
     /// claimed or ended it first, and is returned; a run interrupted in its gates is never handed
     /// to the driver; a driver's failure ends the run `failed` and is returned, and so does a
     /// `running` write that fails once the driver has the run, after the driver's turn is
-    /// interrupted. An interrupt that arrives after the gates is routed once the start settles (see
-    /// `RunEngine::route_interrupt`).
+    /// interrupted. A lead run whose driver step is refused for a turn in flight while a newer lead
+    /// run of its session, a turn its provider started, counts as current gives way to it: it
+    /// ends `stopped` and returns [`RunRefusal::TurnTaken`]. An interrupt that
+    /// arrives after the gates is routed once the start settles (see `RunEngine::route_interrupt`).
     pub async fn start_run(&self, request: RunStartRequest) -> Result<RunRead, RunEngineError> {
         let RunStartRequest {
             turn:
@@ -184,9 +190,13 @@ impl RunEngine {
             lock(&self.live).carried_output_speeds.insert(run_id, speed);
         }
         if let Err(source) = start_driver(resolved_posture.clone()).await {
-            return Err(self
-                .fail_start(run_id, RunEngineError::Driver { run_id, source })
-                .await);
+            let driver_error = self
+                .driver_step_failure(starting.session_id, run_id, source)
+                .await;
+            if let RunEngineError::Refused(RunRefusal::TurnTaken { .. }) = driver_error {
+                return Err(self.yield_start(run_id, driver_error).await);
+            }
+            return Err(self.fail_start(run_id, driver_error).await);
         }
         guard.has_driver_run = true;
         // Written before a waiting interrupt is released, so a stop the driver applies never ends
@@ -232,12 +242,16 @@ impl RunEngine {
     /// session's own run: `agent.run.queued` naming the session's lead and no parent, then the
     /// start [`RunEngine::start_run`] makes, its setup gates given no queue item, and returns the
     /// new run's id once it is `running`. Refuses with [`RunRefusal::SessionTurnHeld`], writing
-    /// nothing, while a lead run of the session is live, and for a turn the daemon starts while a
-    /// lead message waits for the session's interrupted lead run, whose continue is the session's
-    /// next turn; a turn in a process of its own is neither refused nor the session's lead run.
+    /// nothing: a turn the provider started while a lead run of the session holds its turn past
+    /// `starting`, and a turn the daemon starts while a lead run of the session is queued or live,
+    /// or a lead message waits for the session's interrupted lead run, whose continue is the
+    /// session's next turn; a turn in a process of its own is neither refused nor the session's
+    /// lead run.
     /// The run of a provider's own turn takes over, in its `running` write, the lead messages
     /// waiting for the session's interrupted lead runs, so a turn that fails to open leaves them
-    /// where they were. Fails as [`RunEngine::start_run`] does.
+    /// where they were. Fails as [`RunEngine::start_run`] does: a turn whose driver step is
+    /// refused for a turn in flight while a newer lead run, a turn its provider started, counts as
+    /// current gives way to it, ending `stopped` with [`RunRefusal::TurnTaken`].
     pub(crate) async fn start_daemon_turn(
         &self,
         request: DaemonTurnStartRequest,
@@ -292,9 +306,11 @@ impl RunEngine {
     /// driver's start of the turn with the posture the posture gate resolved, then `running`
     /// stamped with it; what the provider reports meanwhile waits for that write. A gate's or the
     /// driver's failure leaves the run interrupted, every terminal hook releasing what the gates
-    /// took for the continue, and is returned; a `running` write that fails once the driver started
-    /// the turn does so after the turn is interrupted. Fails with [`RunRefusal::InvalidTransition`]
-    /// for a run that does not read interrupted or is already being continued.
+    /// took for the continue, and is returned, as [`RunRefusal::TurnTaken`] where the driver was
+    /// refused for a turn in flight while a newer lead run of its session counts as current; a
+    /// `running` write that fails once the driver started the turn does so after the turn is
+    /// interrupted. Fails with [`RunRefusal::InvalidTransition`] for a run that does not read
+    /// interrupted or is already being continued.
     pub async fn continue_run(
         &self,
         request: RunContinueRequest,
@@ -341,9 +357,11 @@ impl RunEngine {
                 .execution_postures
                 .resolved_posture_for(&run_id)
                 .ok_or(RunEngineError::NoResolvedPosture { run_id })?;
-            start_driver(resolved_posture.clone())
-                .await
-                .map_err(|source| RunEngineError::Driver { run_id, source })?;
+            if let Err(source) = start_driver(resolved_posture.clone()).await {
+                return Err(self
+                    .driver_step_failure(run.session_id, run_id, source)
+                    .await);
+            }
             entry.is_turn_started.store(true, Ordering::Release);
             self.change(
                 RunStateChange {
@@ -534,6 +552,65 @@ impl RunEngine {
                 driver_error,
                 [Err(fail_error)],
                 "the driver could not start a run, and ending the run or a terminal hook failed",
+            ),
+        }
+    }
+
+    // Ends a start that gave way to a newer lead run `stopped`, as no turn of its ran; a run an
+    // interrupt moved out of `starting` meanwhile keeps that end. Returns what the start fails
+    // with.
+    async fn yield_start(&self, run_id: RunId, taken: RunEngineError) -> RunEngineError {
+        let stopped = RunStateChange {
+            expected_state: Some(RunState::Starting),
+            ..RunStateChange::new(
+                run_id,
+                RunStateEntry::Stopped {
+                    intended_close: None,
+                    trigger: Some(StopTrigger::TurnTaken),
+                },
+            )
+        };
+        match self
+            .change(stopped, RunWriteCompanions::default(), None)
+            .await
+        {
+            Ok(_) | Err(RunEngineError::Refused(RunRefusal::AlreadyEnded { .. })) => taken,
+            Err(RunEngineError::Refused(RunRefusal::InvalidTransition { from_state, .. }))
+                if from_state != RunState::Starting =>
+            {
+                taken
+            }
+            Err(stop_error) => with_cleanup_failures(
+                taken,
+                [Err(stop_error)],
+                "a start gave way to a newer lead run, and ending the run or a terminal hook \
+                 failed",
+            ),
+        }
+    }
+
+    // The failure of the driver step of the run `run_id` of `session_id`: a refusal for a turn in
+    // flight while a newer lead run of its session counts as current is that run's take of the
+    // turn; any other failure is the driver's own, whole.
+    async fn driver_step_failure(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        source: Box<dyn Error + Send + Sync>,
+    ) -> RunEngineError {
+        let is_turn_in_flight = is_session_turn_in_flight(&*source as &(dyn Error + 'static));
+        let driver_error = RunEngineError::Driver { run_id, source };
+        if !is_turn_in_flight {
+            return driver_error;
+        }
+        match read_turn_taken_through::<RunEngineError>(&self.pool, run_id).await {
+            Ok(true) => RunRefusal::TurnTaken { session_id, run_id }.into(),
+            Ok(false) => driver_error,
+            Err(read_error) => with_cleanup_failures(
+                driver_error,
+                [Err(read_error)],
+                "a run's driver step was refused for a turn in flight, and reading whether a \
+                 newer lead run took its turn failed",
             ),
         }
     }

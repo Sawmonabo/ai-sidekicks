@@ -72,6 +72,7 @@ use sidekicks_workspace::lost_folder::LostFolderCheck;
 use sidekicks_workspace::repo::mount::health::RepoMountHealthReprobe;
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
 use tempfile::TempDir;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use super::answer_continue::HaltedRunRecord;
@@ -135,7 +136,7 @@ struct DriverCalls {
     compactions: AtomicUsize,
     /// Holds a compaction before it answers.
     compaction_pause: PausePoint,
-    /// Whether a compaction is refused for a turn in flight.
+    /// Whether a start or a compaction is refused, sending nothing, for a turn in flight.
     is_turn_in_flight: AtomicBool,
 }
 
@@ -167,8 +168,8 @@ fn take_one(left: &AtomicUsize) -> bool {
 
 /// A driver whose provider takes messages at once, reads a priority message and gives back what
 /// it was handed, its process keeping one past the run's end as `calls` says, recording each
-/// start, steer, resume and compaction in `calls`; a compaction applies unless `calls` says a turn
-/// is in flight.
+/// start, steer, resume and compaction in `calls`; a start, unrecorded, and a compaction are
+/// refused while `calls` says a turn is in flight.
 fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
     let mut driver = MockProviderDriver::new();
     let handing = Arc::clone(calls);
@@ -211,6 +212,11 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
         let calls = Arc::clone(&starting);
         async move {
             calls.start_pause.pass().await;
+            if calls.is_turn_in_flight.load(Ordering::SeqCst) {
+                return Err(DriverError::SessionTurnInFlight {
+                    session_id: params.opening.session_id,
+                });
+            }
             lock(&calls.starts).push((params.run_id, params.opening.message_id));
             lock(&calls.opening_items).push(params.opening.item);
             if take_one(&calls.start_failures_left) {
@@ -626,6 +632,16 @@ impl Fixture {
 
     fn run_state(&self, run_id: RunId) -> String {
         stored_run_state(&self.database, &run_id).0
+    }
+
+    /// Reconciles the session, which starts a queued run its waiting messages name as a run's end
+    /// does, and waits for its answer.
+    async fn reconcile(&self) {
+        timeout(WAIT, self.queue.lifecycle.reconcile(self.session_id))
+            .await
+            .expect("the reconcile answers")
+            .expect("the reconcile is heard")
+            .expect("the reconcile reads the session");
     }
 
     /// The events the session's log holds, only those of `event_type` and about the queue item
