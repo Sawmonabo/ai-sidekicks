@@ -61,9 +61,10 @@ pub fn checked_request(
     })
 }
 
-/// A client failure in the wire's error shape: the daemon's own error as it sent it, a link that
-/// is down as `connection.unavailable` with its reason, a held call's cancel as
-/// `request.canceled`, and any other failure as an internal error with its causes in the message.
+/// A client failure in the wire's error shape: the daemon's own error as it sent it, a daemon the
+/// call could not reach as `connection.unavailable` with its reason, which says whether the request
+/// left, a held call's cancel as `request.canceled`, and any other failure as an internal error
+/// with its causes in the message.
 pub fn wire_error(error: &ClientError) -> JsonRpcError {
     match error {
         ClientError::Remote(remote) => JsonRpcError {

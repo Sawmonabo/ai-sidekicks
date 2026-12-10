@@ -2,7 +2,7 @@
 // set; a daemon-side one is the daemon's own. Rejections are normalized once by `callDaemon`,
 // so nothing here reads one. A failed send's line reads its refusal's code as words, never the
 // service's sentence, which can name an id. A call the connection refused reads by its own refusal:
-// one whose connect failed never left, `Not connected`; any other reads the code's words alone.
+// one that never left, as no link stood, `Not connected`; any other reads the code's words alone.
 
 import {
   CONNECTION_UNAVAILABLE_CODE,
@@ -41,7 +41,7 @@ export function unparsableIdentifier(): Refusal {
 
 /**
  * The line a failed send leaves in the transcript: `Send failed · <cause>`, the cause the code's
- * words, `Not connected` for a call whose connect failed, and for a message the provider refused
+ * words, `Not connected` for a call that never left, and for a message the provider refused
  * as too long, its name and the limit it named.
  */
 export function sendFailedLabel(
@@ -66,10 +66,11 @@ export function sendFailedLabel(
   return `Send failed · ${refusalCause(refusal.code, refusal.reason, refusal.detail)}`;
 }
 
-/** The reasons a connect that failed gives, so a call refused with one never left. */
+/** The reasons a call that never left gives: no link stood to send it on. */
 const NEVER_CONNECTED_REASONS: ReadonlySet<string> = new Set<ConnectionUnavailableReason>([
   "notListening",
   "accessDenied",
+  "notConnected",
 ]);
 
 /** The refusal a provider's limit on one message's length raises. */

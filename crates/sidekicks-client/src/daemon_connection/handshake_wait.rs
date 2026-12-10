@@ -10,7 +10,6 @@ use std::pin::pin;
 use std::time::Duration;
 
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
-use sidekicks_contracts::jsonrpc::message::ConnectionUnavailableReason;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use tokio::time::{Instant, sleep};
 
@@ -59,7 +58,11 @@ where
                 Err(failure) => failure,
             },
             output = &mut ended_early => return Ok(HandshakeWaitEnd::Ended(output)),
-            () = &mut gives_up => return Err(last_failure.unwrap_or_else(unanswered)),
+            // A deadline that passed before any attempt finished: no link stood.
+            () = &mut gives_up => {
+                return Err(last_failure
+                    .unwrap_or_else(|| ClientError::not_connected(LinkFault::Silent)));
+            }
         };
         if let ClientError::Remote(refusal) = &failure
             && let Some(details) = refusal.repairing_details()
@@ -91,13 +94,5 @@ pub fn is_not_ready_yet(failure: &ClientError) -> bool {
         | ClientError::Request { .. }
         | ClientError::Canceled
         | ClientError::RunFolder(_) => false,
-    }
-}
-
-/// The failure of a wait whose deadline passed before any attempt finished.
-fn unanswered() -> ClientError {
-    ClientError::Unavailable {
-        reason: ConnectionUnavailableReason::Unreachable,
-        cause: LinkFault::Silent,
     }
 }

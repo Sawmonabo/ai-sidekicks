@@ -23,7 +23,6 @@ use sidekicks_contracts::daemon::lifecycle::{
     DaemonLifecycleAccepted, DaemonPing, DaemonRestart, DaemonStop,
 };
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
-use sidekicks_contracts::jsonrpc::message::ConnectionUnavailableReason;
 use sidekicks_contracts::jsonrpc::negotiation::{
     CURRENT_PROTOCOL_VERSION, ConnectionInitializeRequest, ConnectionInitializeResponse,
     NegotiationText, ProtocolVersion, SUPPORTED_PROTOCOL_VERSIONS,
@@ -559,10 +558,7 @@ async fn open_link_with_token<C: DaemonConnector>(
     let outcome = match timeout(HANDSHAKE_DEADLINE, handshake).await {
         Ok(outcome) => outcome,
         // The handshake's link ends as its future is dropped.
-        Err(_elapsed) => Err(ClientError::Unavailable {
-            reason: ConnectionUnavailableReason::Unreachable,
-            cause: LinkFault::Silent,
-        }),
+        Err(_elapsed) => Err(ClientError::not_connected(LinkFault::Silent)),
     };
     (token, outcome)
 }

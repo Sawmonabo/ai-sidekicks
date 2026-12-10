@@ -103,7 +103,8 @@ pub enum RequestError {
 /// A daemon call's failure.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    /// No daemon answers at the socket, or the link to it is down (`connection.unavailable`).
+    /// No daemon answers at the socket, no link to it stands, or the link a call was sent on went
+    /// down (`connection.unavailable`).
     #[error("The background service is not answering")]
     Unavailable {
         /// Why, as `connection.unavailable`'s `fields.reason` names it.
@@ -152,14 +153,23 @@ pub enum ClientError {
 }
 
 impl ClientError {
-    /// The failure every call on a link that went down settles with.
+    /// The failure a call sent on a link settles with when that link goes down before its answer.
     pub fn link_down(cause: LinkFault) -> Self {
         Self::Unavailable {
             reason: ConnectionUnavailableReason::Unreachable,
             cause,
         }
     }
+
+    /// The failure a call settles with when no link stood to send it on, so it never left.
+    pub fn not_connected(cause: LinkFault) -> Self {
+        Self::Unavailable {
+            reason: ConnectionUnavailableReason::NotConnected,
+            cause,
+        }
+    }
 }
+
 impl From<JsonRpcError> for RemoteError {
     fn from(error: JsonRpcError) -> Self {
         Self {

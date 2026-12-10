@@ -34,7 +34,7 @@ ts_constants! {
     /// with a new dated protocol version, so a conforming client is never refused.
     pub const MAX_CALLS_IN_FLIGHT: usize = 100;
     /// The refusal a client reports when the daemon cannot be reached: nothing listens on its
-    /// socket, or the link to it is down; `fields.reason` says why.
+    /// socket, no link stands, or the link to it dropped; `fields.reason` says which.
     CONNECTION_UNAVAILABLE_CODE = RefusalCode::ConnectionUnavailable;
 }
 
@@ -528,7 +528,8 @@ pub struct ProtocolVersionInvalidDetails {
     pub observed_type: Option<ObservedType>,
 }
 
-/// Why a socket cannot reach the daemon, the `fields.reason` of `connection.unavailable`.
+/// Why a call cannot reach the daemon, the `fields.reason` of `connection.unavailable`; only
+/// `unreachable` says the request left, the others that it was never sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum ConnectionUnavailableReason {
@@ -536,7 +537,12 @@ pub enum ConnectionUnavailableReason {
     NotListening,
     /// The client may not open the socket (`EACCES` or `EPERM`).
     AccessDenied,
-    /// Any other socket failure.
+    /// No link to the daemon stood, so the request was never sent: the connect failed for another
+    /// cause, the link ended during the handshake or its deadline passed, or the client stopped
+    /// opening the link.
+    NotConnected,
+    /// The link dropped after the request was sent, and a keyed call's one resend on the next link
+    /// was lost too or never found a link.
     Unreachable,
 }
 

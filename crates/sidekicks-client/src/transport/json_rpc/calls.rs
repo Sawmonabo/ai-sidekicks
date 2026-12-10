@@ -263,10 +263,11 @@ impl ClientShared {
         let mut guard = self.lock();
         let state = &mut *guard;
         if let Some(link) = pinned {
-            // Checked under the client's lock: a link that ends after this settles the call.
+            // Checked under the client's lock: a link that ends after this settles the call. One
+            // already ended sends nothing, so the call never left.
             if let Some(fault) = link.fault() {
                 drop(guard);
-                call.answer.fail(ClientError::link_down(fault));
+                call.answer.fail(ClientError::not_connected(fault));
                 return key;
             }
             state.calls.insert(key, call);
@@ -277,7 +278,7 @@ impl ClientShared {
             LinkStatus::Down(fault) => {
                 let fault = fault.clone();
                 drop(guard);
-                call.answer.fail(ClientError::link_down(fault));
+                call.answer.fail(ClientError::not_connected(fault));
             }
             LinkStatus::Open(link)
                 if !takes_slot
@@ -458,14 +459,15 @@ impl ClientShared {
     }
 
     /// Makes `link` the client's, closing any link open before it, then sends the held calls, a
-    /// dropped link's keyed calls first; fails with the link's fault where it ended meanwhile.
+    /// dropped link's keyed calls first; fails as not connected, with the link's fault, where it
+    /// ended meanwhile, since no held call went out on it.
     pub(crate) fn install(&self, link: &Arc<LinkShared>) -> Result<(), ClientError> {
         if let Some(previous) = self.open_link() {
             self.end_link(&previous, LinkFault::Closed);
         }
         let mut state = self.lock();
         if let Some(fault) = link.fault() {
-            return Err(ClientError::link_down(fault));
+            return Err(ClientError::not_connected(fault));
         }
         state.link = LinkStatus::Open(Arc::clone(link));
         state.slots_in_use = 0;
@@ -473,9 +475,10 @@ impl ClientShared {
         Ok(())
     }
 
-    /// Takes the client down for `cause`: the open link ends, every held call and every call
-    /// waiting to be sent again settles `ClientError::link_down(cause)`, and so does every call
-    /// made until a link opens again.
+    /// Takes the client down for `cause`: the open link ends, every call waiting to be sent again
+    /// after a drop settles `ClientError::link_down(cause)`, as its one resend found no link, and
+    /// every other held call, never sent, settles `ClientError::not_connected(cause)`, as does
+    /// every call made until a link opens again.
     pub(crate) fn abandon(&self, cause: LinkFault) {
         if let Some(link) = self.open_link() {
             self.end_link(&link, cause.clone());
@@ -484,7 +487,12 @@ impl ClientShared {
         let state = &mut *guard;
         for key in std::mem::take(&mut state.held) {
             if let Some(call) = state.calls.remove(&key) {
-                call.answer.fail(ClientError::link_down(cause.clone()));
+                let failure = if call.is_resent {
+                    ClientError::link_down(cause.clone())
+                } else {
+                    ClientError::not_connected(cause.clone())
+                };
+                call.answer.fail(failure);
             }
         }
         state.link = LinkStatus::Down(cause);

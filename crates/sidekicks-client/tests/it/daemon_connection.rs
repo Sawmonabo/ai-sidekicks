@@ -3,7 +3,8 @@
 //! refused before the client writes a byte; over in-memory streams on the paused clock, the link
 //! watch keeps a link that frames still reach, and a lost link is opened again on the client's
 //! schedule, each attempt held to the handshake deadline, until the reopen window passes and only a
-//! retry reopens it, and a close while an attempt runs ends it and starts no other. A repairing
+//! retry reopens it, and a close while an attempt runs ends it and starts no other. A call that
+//! never left reads as not connected and one lost past its resend as unreachable. A repairing
 //! daemon's refusal moves the handshake wait's deadline.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +25,7 @@ use sidekicks_contracts::jsonrpc::message::ConnectionUnavailableReason;
 use sidekicks_contracts::jsonrpc::negotiation::NegotiationText;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::Method;
+use sidekicks_contracts::session::directory::SessionCreate;
 use sidekicks_contracts::session::methods::SessionRead;
 use sidekicks_std::mutex_lock::lock;
 use tokio::io::{AsyncReadExt as _, DuplexStream};
@@ -313,6 +315,69 @@ async fn a_close_while_an_attempt_runs_ends_the_attempt_and_starts_no_other() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_call_that_never_left_is_not_connected_and_one_lost_past_its_resend_unreachable() {
+    let (connector, mut daemons) = memory_daemons();
+
+    // A handshake the daemon takes and never answers: the connect fails at its deadline, and no
+    // request left.
+    let connecting = tokio::spawn(DaemonConnection::connect(connector.clone()));
+    let (mut silent, _attempt_at) = daemons.accept().await;
+    silent.next_message().await;
+    let unanswered = connecting.await.expect("the connect task runs");
+    assert_unavailable(unanswered, ConnectionUnavailableReason::NotConnected);
+    drop(silent);
+
+    // A keyed call in flight when the link drops goes once more on the next link; a drop of that
+    // link too settles it as a call that left.
+    let (connection, mut daemon, _opened_at) = connect(connector, &mut daemons).await;
+    let mut states = connection.state_changes();
+    let never = CancellationToken::new();
+    let keyed_params = json!({ "clientIdempotencyKey": "key-1" });
+    let keyed = connection.client().call_raw(
+        raw_request(&SessionCreate::DESCRIPTOR, &keyed_params),
+        &never,
+    );
+    assert_eq!(daemon.next_message().await["params"], keyed_params);
+    drop(daemon);
+    wait_for_state(
+        &mut states,
+        ConnectionState::Reconnecting { was_silent: false },
+    )
+    .await;
+    let (mut daemon, _attempt_at) = daemons.accept().await;
+    daemon.answer_initialize_with_token(TOKEN).await;
+    assert_eq!(daemon.next_message().await["params"], keyed_params);
+    let second_params = json!({ "clientIdempotencyKey": "key-2" });
+    let second = connection.client().call_raw(
+        raw_request(&SessionCreate::DESCRIPTOR, &second_params),
+        &never,
+    );
+    assert_eq!(daemon.next_message().await["params"], second_params);
+    drop(daemon);
+    assert_unavailable(keyed.await, ConnectionUnavailableReason::Unreachable);
+
+    // While every reopen's handshake goes unanswered, the second keyed call waits for its resend
+    // and a call made now is held. Once the reopen window passes the keyed call settles as one
+    // that left, and the held call, never sent, as not connected, as does a call made while down.
+    let held = connection.client().call_raw(
+        raw_request(&SessionRead::DESCRIPTOR, &json!({ "held": true })),
+        &never,
+    );
+    assert_unavailable(held.await, ConnectionUnavailableReason::NotConnected);
+    assert_unavailable(second.await, ConnectionUnavailableReason::Unreachable);
+    assert_eq!(connection.state(), ConnectionState::Down);
+    let while_down = connection
+        .client()
+        .call_raw(
+            raw_request(&SessionRead::DESCRIPTOR, &json!({ "held": false })),
+            &never,
+        )
+        .now_or_never()
+        .expect("a call made while down settles at once");
+    assert_unavailable(while_down, ConnectionUnavailableReason::NotConnected);
+}
+
+#[tokio::test(start_paused = true)]
 async fn each_repairing_answer_moves_the_handshake_wait_deadline_on() {
     let (connector, mut daemons) = memory_daemons();
     let handed = Arc::new(Mutex::new(Vec::new()));
@@ -475,6 +540,15 @@ async fn connect(
         .expect("the connect task runs")
         .expect("the link opens");
     (connection, daemon, opened_at)
+}
+
+/// Asserts that `outcome` failed as `connection.unavailable` for `expected`.
+fn assert_unavailable<T>(outcome: Result<T, ClientError>, expected: ConnectionUnavailableReason) {
+    let error = outcome.err();
+    assert!(
+        matches!(&error, Some(ClientError::Unavailable { reason, .. }) if *reason == expected),
+        "{error:?}"
+    );
 }
 
 /// Asserts that `elapsed` is `expected`, give or take the timer's ticks.

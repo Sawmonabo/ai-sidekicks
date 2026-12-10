@@ -101,8 +101,9 @@ impl JsonRpcClient {
     /// new ids in their order, then the held calls go out up to the cap. A `daemon.repairing`
     /// refusal keeps the link open but not the client's, so no held call goes out on a link that
     /// serves only the lifecycle verbs; the caller installs it with [`Self::install`] or closes
-    /// it. Any other error answer, a reply that does not read, or the link ending first closes it
-    /// and fails with that error.
+    /// it. Any other error answer or a reply that does not read closes it and fails with that
+    /// error; a link that ends first, or before it becomes the client's, fails as not connected
+    /// with its fault, since no call went out on it.
     pub async fn open_link<S>(
         &self,
         stream: S,
@@ -137,6 +138,9 @@ impl JsonRpcClient {
             {
                 HandshakeAnswer::Repairing(refusal)
             }
+            Err(ClientError::Unavailable { cause, .. }) => {
+                return Err(ClientError::not_connected(cause));
+            }
             Err(error) => return Err(error),
         };
         if let HandshakeAnswer::Initialized(_) = answer {
@@ -150,7 +154,8 @@ impl JsonRpcClient {
     }
 
     /// Makes `link`, opened on this client with a `daemon.repairing` answer, the client's, so
-    /// calls go out on it; fails with the link's fault where it ended meanwhile.
+    /// calls go out on it; fails as not connected, with the link's fault, where it ended
+    /// meanwhile.
     pub(crate) fn install(&self, link: &Link) -> Result<(), ClientError> {
         self.shared.install(link.shared())
     }
@@ -249,8 +254,10 @@ impl JsonRpcClient {
         async move { read_reply::<M::Result>(M::DESCRIPTOR.method, answer.await?) }
     }
 
-    /// Takes the client down: every call held or waiting to be sent again settles with
-    /// `ClientError::link_down(cause)`, and so does every call made until [`Self::hold_calls`] or
+    /// Takes the client down: the open link ends, so a call in flight on it settles as a drop
+    /// does; every call waiting to be sent again after a drop settles with
+    /// `ClientError::link_down(cause)`, and every other held call with
+    /// `ClientError::not_connected(cause)`, as does every call made until [`Self::hold_calls`] or
     /// a link opens again.
     pub fn abandon(&self, cause: LinkFault) {
         self.shared.abandon(cause);

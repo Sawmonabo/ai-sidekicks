@@ -215,14 +215,15 @@ impl<T> Subscription<T> {
     }
 
     /// Ends the stream and sends `$/subscription/cancel`, which takes no call slot, answering its
-    /// `canceled`; fails with the link's fault once the link is down, or as any call fails.
+    /// `canceled`; fails as not connected, with the link's fault, once the link is down, since the
+    /// cancel is then never sent, or as any call fails.
     pub async fn cancel(&self) -> Result<bool, ClientError> {
         self.handle.stop();
         if let Some(fault) = self.handle.link.fault() {
-            return Err(ClientError::link_down(fault));
+            return Err(ClientError::not_connected(fault));
         }
         let Some(client) = self.handle.client.upgrade() else {
-            return Err(ClientError::link_down(LinkFault::Closed));
+            return Err(ClientError::not_connected(LinkFault::Closed));
         };
         let request = SubscriptionCancelRequest {
             subscription_id: self.handle.subscription_id,
