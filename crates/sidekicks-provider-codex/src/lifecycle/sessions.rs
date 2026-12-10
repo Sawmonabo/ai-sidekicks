@@ -203,13 +203,15 @@ impl CodexDriver {
     }
 
     /// Deletes every conversation the session opened from its account's home, and its helpers'
-    /// role files; a service that leaves a delete unanswered is restarted through the recovery,
-    /// its other sessions' conversations resumed on the new process. Fails with every step that
-    /// failed, after the rest were tried, and as the session pieces cannot be composed.
+    /// role files, and drops the instruction files and folder kept for it; a service that leaves a
+    /// delete unanswered is restarted through the recovery, its other sessions' conversations
+    /// resumed on the new process. Fails with every step that failed, after the rest were tried,
+    /// and as the session pieces cannot be composed.
     pub(crate) async fn purge_session(
         &self,
         params: PurgeSessionParams,
     ) -> Result<(), DriverError> {
+        self.views.forget_thread_paths(params.session_id);
         purge_codex_conversations(
             &self.registry,
             &self.parts()?.recovery,
@@ -225,7 +227,8 @@ impl CodexDriver {
     /// is marked, so a turn that ends now ends as closed and no turn starts, and its turns are
     /// stopped; then, after any transition in flight settles, each run the record held ends as the
     /// daemon's intended close, and the record is let go; the conversations it moved off are
-    /// released last. A session with no record needs nothing more.
+    /// released last, and the instruction files and folder kept for it go once the record is. A
+    /// session with no record needs nothing more.
     pub(crate) async fn close_session(
         &self,
         params: CloseSessionParams,
@@ -285,6 +288,8 @@ impl CodexDriver {
         self.stopped_helpers.forget_session(session_id);
         self.call_checks.forget_session(session_id);
         self.forget_relayed_commands(session_id).await;
+        // After the record's let-go, so no later showing of it keeps them again.
+        self.views.forget_thread_paths(session_id);
         Ok(())
     }
 

@@ -1,10 +1,11 @@
 //! Readers of a Codex thread's replies: the thread and where it stands, the reasoning effort and
-//! the permission profile a start, resume or fork runs under, the turn a turn request names, and
-//! the `thread/read` of a thread's name, preview, source, status, folder, whether it takes direct
-//! input and, for a helper, its nickname, role and model, and of where it keeps its rollout file. A
-//! thread takes no direct input when Codex says so in `canAcceptDirectInput`, or, where the reply
-//! carries no answer, when it is a multi-agent v2 helper, whose spawn names the path of its task;
-//! a helper whose spawn names none was started by the older multi-agent tools.
+//! the permission profile a start, resume or fork runs under, the instruction files and folder it
+//! names, the turn a turn request names, and the `thread/read` of a thread's name, preview,
+//! source, status, folder, whether it takes direct input and, for a helper, its nickname, role and
+//! model, and of where it keeps its rollout file. A thread takes no direct input when Codex says
+//! so in `canAcceptDirectInput`, or, where the reply carries no answer, when it is a multi-agent
+//! v2 helper, whose spawn names the path of its task; a helper whose spawn names none was started
+//! by the older multi-agent tools.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -87,6 +88,24 @@ pub(crate) enum CodexThreadFile {
     /// Nowhere, and never: an ephemeral thread, or one Codex holds neither loaded nor stored, which
     /// no listing or file will ever name.
     Never,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadPathsReply {
+    instruction_sources: Option<Box<RawValue>>,
+    cwd: Option<Box<RawValue>>,
+}
+
+/// The instruction files Codex loaded for a conversation and the folder it runs it in, as the
+/// conversation's latest start, resume or fork reply named them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CodexThreadPaths {
+    /// Each instruction file, `instructionSources`, in Codex's order and words; empty where the
+    /// reply names none.
+    pub(crate) instruction_sources: Vec<String>,
+    /// The folder, `cwd`, `None` where the reply names none or a blank one.
+    pub(crate) cwd: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -298,6 +317,21 @@ pub(crate) fn read_thread(reply: &RawValue, method: &str) -> Result<CodexThreadV
         session_id,
         status,
     })
+}
+
+/// The instruction files and folder a start, resume or fork reply names. A member that does not
+/// read as its type reads as absent: no files, no folder.
+pub(crate) fn read_thread_paths(reply: &RawValue) -> CodexThreadPaths {
+    let Some(paths) = read_codex_object::<ThreadPathsReply>(reply.get()) else {
+        return CodexThreadPaths::default();
+    };
+    CodexThreadPaths {
+        instruction_sources: paths
+            .instruction_sources
+            .and_then(|sources| serde_json::from_str::<Vec<String>>(sources.get()).ok())
+            .unwrap_or_default(),
+        cwd: paths.cwd.and_then(|cwd| read_codex_given_text(&cwd)),
+    }
 }
 
 /// The reasoning effort a start, resume or fork reply names, or `None` for none or an empty one.

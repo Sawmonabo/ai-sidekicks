@@ -107,6 +107,7 @@ use crate::session::slots::CodexSessionSlots;
 use crate::session::state::{CodexEstablishedConversation, CodexSessionRecord};
 use crate::telemetry::exported_response::CodexExportedResponse;
 use crate::thread::settings::CodexThreadSettings;
+use crate::thread::view::CodexThreadPaths;
 use crate::transport::connection::CodexForgottenRequest;
 use crate::transport::connection::scripted_service::ScriptedService;
 
@@ -624,6 +625,7 @@ pub(crate) async fn open_test_record(
         output_speed_request: None,
         declared_output_speed: None,
         reasoning_effort: None,
+        thread_paths: CodexThreadPaths::default(),
         on_mcp_server_status: None,
         daemon_tool_servers: None,
     });

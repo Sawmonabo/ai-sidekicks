@@ -4,14 +4,21 @@ use crate::session::fork::establish_codex_fork;
 use crate::session::test_fixture::{
     TEST_THREAD, TestCodexSession, answer_loaded_servers_reads, fork_reply, no_turns,
 };
+use crate::thread::view::CodexThreadPaths;
 
-// Kills: pointing the binding at the fork after the conversation the session leaves is let go.
+// Kills: pointing the binding at the fork after the conversation the session leaves is let go,
+// and keeping the start's instruction files and folder in place of the ones the fork's reply
+// names.
 #[tokio::test(start_paused = true)]
 async fn a_fork_rebinds_before_it_lets_go_of_the_conversation_left() {
     let mut session = TestCodexSession::start().await;
     let binding_id = session.record_binding().await;
     session.task.record.binding_id = Some(binding_id.clone());
     session.task.record.is_config_fork_owed = true;
+    session.task.record.thread_paths = CodexThreadPaths {
+        instruction_sources: vec!["/work/repository/AGENTS.md".to_owned()],
+        cwd: Some("/work/repository".to_owned()),
+    };
     let settings = session.task.record.thread_settings.clone();
     let (mut task, dependencies) = session.task.split();
     let fork = establish_codex_fork(
@@ -27,7 +34,10 @@ async fn a_fork_rebinds_before_it_lets_go_of_the_conversation_left() {
         let forked = script.next_sent().await;
         assert_eq!(forked["method"], "thread/fork");
         assert_eq!(forked["params"]["threadId"], TEST_THREAD);
-        script.answer(&forked, &fork_reply("thread-2", &settings));
+        let mut reply = fork_reply("thread-2", &settings);
+        reply["instructionSources"] = json!(["/work/repository/fork/AGENTS.md"]);
+        reply["cwd"] = json!("/work/repository/fork");
+        script.answer(&forked, &reply);
         let mode = script.next_sent().await;
         assert_eq!(mode["method"], "thread/settings/update");
         script.answer(&mode, &json!({}));
@@ -59,4 +69,11 @@ async fn a_fork_rebinds_before_it_lets_go_of_the_conversation_left() {
     forked.expect("the session moves onto the fork");
     assert_eq!(session.task.record.thread_id, "thread-2");
     assert!(!session.task.record.is_config_fork_owed);
+    assert_eq!(
+        session.task.record.thread_paths,
+        CodexThreadPaths {
+            instruction_sources: vec!["/work/repository/fork/AGENTS.md".to_owned()],
+            cwd: Some("/work/repository/fork".to_owned()),
+        }
+    );
 }

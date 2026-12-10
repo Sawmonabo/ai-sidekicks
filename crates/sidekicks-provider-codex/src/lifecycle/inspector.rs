@@ -38,17 +38,13 @@ impl CodexDriver {
             }
         };
         let hook_commands = service.hook_commands();
-        // The folder sent at the conversation's start, standing in for the one Codex reports.
-        let live_cwd = live
-            .as_ref()
-            .map(|view| view.working_directory.to_string_lossy().into_owned());
-        let conversation =
-            live.as_ref()
-                .zip(live_cwd.as_deref())
-                .map(|(view, cwd)| CodexListedConversation {
-                    thread_id: &view.thread_id,
-                    cwd,
-                });
+        // A conversation whose reply named no folder is listed by the session's folder alone.
+        let conversation = live.as_ref().and_then(|view| {
+            view.cwd.as_deref().map(|cwd| CodexListedConversation {
+                thread_id: &view.thread_id,
+                cwd,
+            })
+        });
         let source = list_session_hooks_on(
             &*service.connection()?,
             conversation,

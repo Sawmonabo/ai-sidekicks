@@ -1,9 +1,11 @@
 //! What each session's task shows of its record to the driver's reads that answer at once and so
 //! cannot wait their turn on the task: the service and conversation the session runs on, its
-//! account, folder, model and one live run, for its command list, a request's answer and its name,
-//! the tier it declared, and its open turns, which the daemon's stop interrupts. The task updates a
-//! view after each item it handles, only where it changed, and takes it away as it lets the record
-//! go.
+//! account, folder, the folder Codex reported, model and one live run, for its command list, a
+//! request's answer, its name and its hooks, the tier it declared, and its open turns, which the
+//! daemon's stop interrupts. The task updates a view after each item it handles, only where it
+//! changed, and takes it away as it lets the record go. Beside the views, the instruction files
+//! and folder each session's conversation was last named, kept past the record until the
+//! session's close or purge.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,6 +20,7 @@ use sidekicks_std::mutex_lock::lock;
 use crate::commands::CodexCommandSource;
 use crate::service::supervisor::CodexService;
 use crate::session::state::CodexSessionRecord;
+use crate::thread::view::CodexThreadPaths;
 
 /// One live session's view.
 struct CodexSessionView {
@@ -25,14 +28,16 @@ struct CodexSessionView {
     thread_id: String,
     provider_account_id: ProviderAccountId,
     working_directory: PathBuf,
+    cwd: Option<String>,
     model: String,
     run_id: Option<RunId>,
     declared_output_speed: Option<ProviderOutputSpeedState>,
     open_turn_ids: Vec<String>,
 }
 
-/// A live session's conversation as its name is drawn and told: the service it is loaded on, the
-/// conversation, the account it runs on, the folder it runs in and the model it runs.
+/// A live session's conversation as its name is drawn and told and its hooks are listed: the
+/// service it is loaded on, the conversation, the account it runs on, the folder it runs in, the
+/// folder Codex reported for it and the model it runs.
 pub(crate) struct CodexConversationView {
     /// The service.
     pub(crate) service: Arc<CodexService>,
@@ -42,15 +47,21 @@ pub(crate) struct CodexConversationView {
     pub(crate) provider_account_id: ProviderAccountId,
     /// The session's folder.
     pub(crate) working_directory: PathBuf,
+    /// The folder the conversation's latest start, resume or fork reply named, `None` where it
+    /// named none.
+    pub(crate) cwd: Option<String>,
     /// The session's model.
     pub(crate) model: String,
 }
 
-/// Every live session's view, for every session of one driver.
+/// Every live session's view, and every session's kept paths, for every session of one driver.
 #[derive(Default)]
 pub(crate) struct CodexSessionViews {
     /// Never held across an await.
     views: Mutex<HashMap<SessionId, CodexSessionView>>,
+    /// The paths each session's record last held, by session; never held across an await, and
+    /// never taken together with `views`.
+    thread_paths: Mutex<HashMap<SessionId, CodexThreadPaths>>,
 }
 
 impl CodexSessionView {
@@ -60,6 +71,7 @@ impl CodexSessionView {
             thread_id: record.thread_id.clone(),
             provider_account_id: record.provider_account_id.clone(),
             working_directory: record.thread_settings.working_directory.clone(),
+            cwd: record.thread_paths.cwd.clone(),
             model: record.thread_settings.model.clone(),
             run_id: record.sole_active_run(),
             declared_output_speed: record.declared_output_speed.clone(),
@@ -76,6 +88,7 @@ impl CodexSessionView {
             && self.thread_id == record.thread_id
             && self.provider_account_id == record.provider_account_id
             && self.working_directory == record.thread_settings.working_directory
+            && self.cwd == record.thread_paths.cwd
             && self.model == record.thread_settings.model
             && self.run_id == record.sole_active_run()
             && self.declared_output_speed == record.declared_output_speed
@@ -87,8 +100,9 @@ impl CodexSessionView {
 }
 
 impl CodexSessionViews {
-    /// Shows `record` as it stands, where its view changed.
+    /// Shows `record` as it stands, where its view or its paths changed.
     pub(crate) fn show(&self, record: &CodexSessionRecord) {
+        self.keep_thread_paths(record);
         let mut views = self.lock();
         if views
             .get(&record.session_id)
@@ -99,9 +113,24 @@ impl CodexSessionViews {
         views.insert(record.session_id, CodexSessionView::of(record));
     }
 
-    /// Takes `session_id`'s view away as its record is let go.
+    /// Takes `session_id`'s view away as its record is let go; its kept paths stay.
     pub(crate) fn remove(&self, session_id: SessionId) {
         self.lock().remove(&session_id);
+    }
+
+    /// The instruction files and folder `session_id`'s conversation was last named, kept past its
+    /// record; `None` before any record of it was shown, and after its close or purge.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the session inspector's memory read calls it")
+    )]
+    pub(crate) fn thread_paths(&self, session_id: SessionId) -> Option<CodexThreadPaths> {
+        lock(&self.thread_paths).get(&session_id).cloned()
+    }
+
+    /// Drops `session_id`'s kept paths at its close or purge.
+    pub(crate) fn forget_thread_paths(&self, session_id: SessionId) {
+        lock(&self.thread_paths).remove(&session_id);
     }
 
     /// What `session_id`'s command list is read from, `None` with no live record.
@@ -133,6 +162,7 @@ impl CodexSessionViews {
                 thread_id: view.thread_id.clone(),
                 provider_account_id: view.provider_account_id.clone(),
                 working_directory: view.working_directory.clone(),
+                cwd: view.cwd.clone(),
                 model: view.model.clone(),
             })
     }
@@ -164,7 +194,42 @@ impl CodexSessionViews {
             .and_then(|view| view.declared_output_speed.clone())
     }
 
+    // Copies the record's paths, only where they changed.
+    fn keep_thread_paths(&self, record: &CodexSessionRecord) {
+        let mut kept = lock(&self.thread_paths);
+        if kept.get(&record.session_id) != Some(&record.thread_paths) {
+            kept.insert(record.session_id, record.thread_paths.clone());
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, CodexSessionView>> {
         lock(&self.views)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CodexSessionViews;
+    use crate::session::test_fixture::TestCodexSession;
+    use crate::thread::view::CodexThreadPaths;
+
+    // Kills keeping the paths on the record alone, or dropping them with the view: a session whose
+    // record was let go or disposed would read as never loaded until its close.
+    #[tokio::test(start_paused = true)]
+    async fn a_let_go_records_paths_are_still_answered() {
+        let mut session = TestCodexSession::start().await;
+        let paths = CodexThreadPaths {
+            instruction_sources: vec!["/work/repository/AGENTS.md".to_owned()],
+            cwd: Some("/work/repository".to_owned()),
+        };
+        session.task.record.thread_paths = paths.clone();
+        let session_id = session.task.record.session_id;
+        let views = CodexSessionViews::default();
+        views.show(&session.task.record);
+
+        views.remove(session_id);
+        drop(session);
+
+        assert_eq!(views.thread_paths(session_id), Some(paths));
     }
 }

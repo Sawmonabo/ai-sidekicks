@@ -59,7 +59,9 @@ use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use crate::thread::settings::{
     CodexServiceTierChange, CodexThreadSettings, compose_codex_thread_fork_params,
 };
-use crate::thread::view::{assert_codex_thread_profile, read_thread, read_thread_reasoning_effort};
+use crate::thread::view::{
+    assert_codex_thread_profile, read_thread, read_thread_paths, read_thread_reasoning_effort,
+};
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
@@ -493,6 +495,7 @@ async fn move_record_to_fork(
         CodexThreadPermissionProfiles::established(&record.thread_settings);
     record.declared_output_speed = read_codex_declared_tier(session_id, &forked.reply);
     record.reasoning_effort = read_thread_reasoning_effort(&forked.reply);
+    record.thread_paths = read_thread_paths(&forked.reply);
     record.turn_id_by_client_message_id.clear();
     record.cut_client_message_ids.clear();
     if is_rebound {
@@ -541,9 +544,10 @@ async fn move_record_to_fork(
         );
     }
     service.register_thread(forked.thread_id.clone(), session_id);
+    let auto_memory = task.record.thread_settings.auto_memory;
     dependencies
         .release
-        .let_go(&service, pre_fork_thread_id, session_id)
+        .let_go(&service, pre_fork_thread_id, session_id, auto_memory)
         .await;
     Ok(routed)
 }

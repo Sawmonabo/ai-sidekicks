@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::test_registry::new_session_id;
@@ -17,7 +18,7 @@ const THREAD: &str = "thread-1";
 #[tokio::test]
 async fn ending_a_session_terminates_every_listed_command_then_cleans_then_unsubscribes() {
     let mut scripted = start_scripted_codex_service();
-    let (session_id, _received) = hold_with_a_running_command(&mut scripted).await;
+    let (session_id, _received) = hold_with_a_running_command(&mut scripted, None).await;
 
     let release = Arc::clone(&scripted.dependencies.release);
     let forgotten = tokio::spawn(async move { release.forget_session(&session_id).await });
@@ -53,10 +54,45 @@ async fn ending_a_session_terminates_every_listed_command_then_cleans_then_unsub
     );
 }
 
-// Holds `THREAD` for a session with a queue attached, answering the first list read with one
-// running command.
+// Fails when the resume of a held conversation on a connection opened again drops the session's
+// memory switch, so the reloaded conversation runs on the home's memory setting instead of the
+// session's: a set switch sends both keys, a never-set one none.
+#[rstest]
+#[case::set_on(Some(true))]
+#[case::set_off(Some(false))]
+#[case::never_set(None)]
+#[tokio::test]
+async fn a_held_conversations_resume_carries_the_sessions_memory_switch(
+    #[case] auto_memory: Option<bool>,
+) {
+    let mut scripted = start_scripted_codex_service();
+    let _held = hold_with_a_running_command(&mut scripted, auto_memory).await;
+
+    let release = Arc::clone(&scripted.dependencies.release);
+    let service = Arc::clone(&scripted.service);
+    let resubscribing = tokio::spawn(async move { release.resubscribe_service(&service).await });
+    let resume = next_thread_request(&mut scripted, "thread/resume").await;
+    resubscribing.abort();
+
+    let config = &resume["params"]["config"];
+    match auto_memory {
+        Some(switch) => {
+            assert_eq!(config["memories.use_memories"], json!(switch), "{resume}");
+            assert_eq!(
+                config["memories.generate_memories"],
+                json!(switch),
+                "{resume}"
+            );
+        }
+        None => assert!(config.is_null(), "{resume}"),
+    }
+}
+
+// Holds `THREAD` for a session with a queue attached and the memory switch `auto_memory`,
+// answering the first list read with one running command.
 async fn hold_with_a_running_command(
     scripted: &mut ScriptedCodexService,
+    auto_memory: Option<bool>,
 ) -> (SessionId, CodexSessionInboundReceiver) {
     let session_id = new_session_id();
     let (queue, received) = codex_session_inbound(session_id);
@@ -65,7 +101,7 @@ async fn hold_with_a_running_command(
     let service = Arc::clone(&scripted.service);
     let held = tokio::spawn(async move {
         release
-            .let_go(&service, THREAD.to_owned(), session_id)
+            .let_go(&service, THREAD.to_owned(), session_id, auto_memory)
             .await;
     });
     let list = next_thread_request(scripted, "thread/backgroundTerminals/list").await;

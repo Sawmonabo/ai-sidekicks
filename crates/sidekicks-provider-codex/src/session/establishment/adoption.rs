@@ -75,7 +75,7 @@ use crate::thread::settings::{
     memories::compose_codex_bare_thread_resume_with_memory_switch,
     tool_servers::CodexDaemonToolServers,
 };
-use crate::thread::view::{CodexThreadStatus, request_thread_reading};
+use crate::thread::view::{CodexThreadPaths, CodexThreadStatus, request_thread_reading};
 use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
 
 /// A helper an adopted conversation holds again: its conversation, its newest turn, and what was
@@ -194,6 +194,8 @@ impl CodexSessionEstablishment {
                 .map(|level| level.as_str().to_owned()),
             declared_output_speed: None,
             reasoning_effort: None,
+            // Read from the resume's reply once it answers.
+            thread_paths: CodexThreadPaths::default(),
             // The resume's own sink, bound to the binding it runs under.
             on_mcp_server_status: params.on_mcp_server_status.clone(),
             daemon_tool_servers,
@@ -276,6 +278,7 @@ impl CodexSessionEstablishment {
             .collect();
         record.declared_output_speed = resumed.declared_output_speed.take();
         record.reasoning_effort = resumed.reasoning_effort.take();
+        record.thread_paths = std::mem::take(&mut resumed.thread_paths);
         let binding = CodexRunBinding {
             session_id,
             binding_id: params.binding_id.clone(),

@@ -33,6 +33,7 @@ use crate::session::recovery::in_place_resume::CodexHelperReopenWaits;
 use crate::thread::permission_profiles::CodexThreadPermissionProfiles;
 use crate::thread::settings::CodexThreadSettings;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
+use crate::thread::view::CodexThreadPaths;
 
 /// How many interrupted runs whose ends are still owed a session keeps; past it the interrupt is
 /// refused rather than an entry dropped, since a dropped entry's end would reach no run.
@@ -169,6 +170,9 @@ pub(crate) struct CodexSessionRecord {
     pub(crate) declared_output_speed: Option<ProviderOutputSpeedState>,
     /// The reasoning effort Codex last reported; a mode move sends it back.
     pub(crate) reasoning_effort: Option<String>,
+    /// The instruction files and folder the conversation's latest start, resume or fork reply
+    /// named; a bare resume keeps them.
+    pub(crate) thread_paths: CodexThreadPaths,
     /// Accepted turns, by turn id, whose run has yet to report the tier it settled at.
     pub(crate) unsettled_output_speed_runs: HashMap<String, CodexUnsettledOutputSpeedRun>,
     /// Every live turn with its run, oldest first; a run can hold several live turns.
@@ -262,6 +266,8 @@ pub(crate) struct CodexEstablishedConversation {
     pub(crate) declared_output_speed: Option<ProviderOutputSpeedState>,
     /// The reasoning effort the establishment's reply named.
     pub(crate) reasoning_effort: Option<String>,
+    /// The instruction files and folder the establishment's reply named.
+    pub(crate) thread_paths: CodexThreadPaths,
     /// The status sink the create or resume handed in, bound to the established leg.
     pub(crate) on_mcp_server_status: Option<McpServerStatusProducer>,
     /// The established spawn's hold on the daemon's tool servers.
@@ -309,6 +315,7 @@ impl CodexSessionRecord {
             output_speed_request: established.output_speed_request,
             declared_output_speed: established.declared_output_speed,
             reasoning_effort: established.reasoning_effort,
+            thread_paths: established.thread_paths,
             unsettled_output_speed_runs: HashMap::new(),
             active_turns: Vec::new(),
             settled_turn_ids: VecDeque::new(),

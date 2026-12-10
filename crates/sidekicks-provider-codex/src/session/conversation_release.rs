@@ -26,18 +26,20 @@ use crate::session::background_terminals::{
 };
 use crate::session::inbound::CodexSessionInbound;
 use crate::session::slots::let_go_codex_thread;
-use crate::thread::settings::compose_codex_bare_thread_resume_params;
+use crate::thread::settings::memories::compose_codex_bare_thread_resume_with_memory_switch;
 use crate::transport::connection::read_codex_object;
 use crate::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic};
 
 /// The status type of a conversation with no turn running.
 const CODEX_IDLE_THREAD_STATUS: &str = "idle";
 
-// A conversation held only for the commands it still runs, and the session it belonged to.
+// A conversation held only for the commands it still runs, the session it belonged to and that
+// session's memory switch, which a resume on a connection opened again carries.
 struct HeldConversation {
     service: Weak<CodexService>,
     service_id: CodexServiceId,
     session_id: SessionId,
+    auto_memory: Option<bool>,
     // Set when its running-command list could not be read, so its next frame reads it again.
     is_list_read_owed: bool,
     // Told apart from a later hold of the same conversation, so a stale read lets nothing go.
@@ -79,13 +81,15 @@ impl CodexConversationRelease {
     }
 
     /// Lets go of `thread_id` now, or once the commands it still runs have ended; until then its
-    /// frames stay routed to `session_id`, its command frames as the session's own. The holding
-    /// is done before the first await, so no frame of the conversation finds it unregistered.
+    /// frames stay routed to `session_id`, its command frames as the session's own, and a resume
+    /// of it carries the session's memory switch `auto_memory`. The holding is done before the
+    /// first await, so no frame of the conversation finds it unregistered.
     pub(crate) async fn let_go(
         self: &Arc<Self>,
         service: &Arc<CodexService>,
         thread_id: String,
         session_id: SessionId,
+        auto_memory: Option<bool>,
     ) {
         let generation = {
             let mut state = self.lock();
@@ -97,6 +101,7 @@ impl CodexConversationRelease {
                     service: Arc::downgrade(service),
                     service_id: service.id(),
                     session_id,
+                    auto_memory,
                     is_list_read_owed: false,
                     generation,
                 },
@@ -189,22 +194,33 @@ impl CodexConversationRelease {
 
     /// Subscribes again to each conversation held on a service whose connection was opened again,
     /// since a new connection holds none of the daemon's subscriptions, before any of them is let
-    /// go; each then reads its list again. A conversation that cannot be subscribed to again is
-    /// reported and dropped: no client holds it, so Codex unloads it and its commands end with it.
+    /// go, each resume carrying its session's memory switch; each then reads its list again. A
+    /// conversation that cannot be subscribed to again is reported and dropped: no client holds
+    /// it, so Codex unloads it and its commands end with it.
     pub(crate) async fn resubscribe_service(self: &Arc<Self>, service: &Arc<CodexService>) {
-        let held: Vec<(String, SessionId, u64)> = self
+        let held: Vec<(String, SessionId, Option<bool>, u64)> = self
             .lock()
             .held
             .iter()
             .filter(|(_, held)| held.service_id == service.id())
-            .map(|(thread_id, held)| (thread_id.clone(), held.session_id, held.generation))
+            .map(|(thread_id, held)| {
+                (
+                    thread_id.clone(),
+                    held.session_id,
+                    held.auto_memory,
+                    held.generation,
+                )
+            })
             .collect();
-        for (thread_id, session_id, generation) in held {
+        for (thread_id, session_id, auto_memory, generation) in held {
             let resumed = match service.connection() {
                 Ok(connection) => connection
                     .request(
                         THREAD_RESUME_METHOD,
-                        &compose_codex_bare_thread_resume_params(thread_id.clone()),
+                        &compose_codex_bare_thread_resume_with_memory_switch(
+                            thread_id.clone(),
+                            auto_memory,
+                        ),
                     )
                     .await
                     .map(drop),

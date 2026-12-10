@@ -16,12 +16,15 @@ use crate::session::controls::update_codex_session_mode;
 use crate::session::errors::CodexError;
 use crate::session::history::{CodexListedTurn, read_codex_resumed_newest_turn, read_codex_turns};
 use crate::session::state::CodexSessionRecord;
-use crate::thread::view::{CodexThreadStatus, read_thread, read_thread_reasoning_effort};
+use crate::thread::view::{
+    CodexThreadPaths, CodexThreadStatus, read_thread, read_thread_paths,
+    read_thread_reasoning_effort,
+};
 use crate::transport::connection::CodexAppServerConnection;
 
 /// What a resume reads back: the conversation's turns, the newest of them, whether the session
 /// held the conversation on the service before it, where the conversation stands, its declared
-/// tier and its effort.
+/// tier, its effort, and the instruction files and folder the reply names.
 pub(super) struct CodexResumedThread {
     /// The conversation's turns, oldest first, each with its items not loaded.
     pub(super) listed_turns: Vec<CodexListedTurn>,
@@ -35,6 +38,8 @@ pub(super) struct CodexResumedThread {
     pub(super) declared_output_speed: Option<ProviderOutputSpeedState>,
     /// The effort the reply names.
     pub(super) reasoning_effort: Option<String>,
+    /// The instruction files and folder the reply names.
+    pub(super) thread_paths: CodexThreadPaths,
 }
 
 /// `thread/resume` of `thread_id` with `params`, and the reply. Fails as the request does, and
@@ -83,6 +88,7 @@ pub(super) async fn read_resumed_thread(
         status: read_thread(reply, THREAD_RESUME_METHOD)?.status,
         declared_output_speed: read_codex_declared_tier(record.session_id, reply),
         reasoning_effort: read_thread_reasoning_effort(reply),
+        thread_paths: read_thread_paths(reply),
     })
 }
 

@@ -251,6 +251,40 @@ async fn the_daemons_stop_refuses_a_create_and_lets_go_one_claimed_before_it_wit
     }
 }
 
+// Real time under a timeout, as above. Killed by leaving the kept instruction files and folder in
+// place at the close, where a later session's memory read would list the closed one's.
+#[tokio::test]
+async fn a_close_drops_the_sessions_kept_paths() {
+    let LiveCodexSession {
+        driver,
+        session_id,
+        mut scripted,
+        ..
+    } = LiveCodexSession::idle().await;
+    let was_kept = driver.views.thread_paths(session_id).is_some();
+
+    let close = driver.close_session(CloseSessionParams {
+        session_id,
+        cause: SessionCloseCause::Person,
+    });
+    tokio::pin!(close);
+    let deadline = tokio::time::sleep(CLOSE_BOUND);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            () = &mut deadline => panic!("the close ends within its bound"),
+            closed = &mut close => {
+                closed.expect("the session closes");
+                break;
+            }
+            sent = scripted.script.next_sent() => answer_stopping_request(&scripted.script, &sent),
+        }
+    }
+
+    assert!(was_kept, "the live session's paths were kept");
+    assert_eq!(driver.views.thread_paths(session_id), None);
+}
+
 // That `turn_id` was interrupted once, before the conversation was unsubscribed.
 // A live session whose service its crash loop left down reads stopped after the loop, the read a
 // send takes to start the provider again before it writes its message. Killed by a crash loop

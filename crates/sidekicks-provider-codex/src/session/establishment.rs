@@ -74,7 +74,8 @@ use crate::thread::settings::{
     compose_codex_thread_start_params,
 };
 use crate::thread::view::{
-    CodexThreadStatus, assert_codex_thread_profile, read_thread, read_thread_reasoning_effort,
+    CodexThreadStatus, assert_codex_thread_profile, read_thread, read_thread_paths,
+    read_thread_reasoning_effort,
 };
 use crate::transport::connection::CodexAppServerConnection;
 pub(crate) mod adoption;
@@ -370,6 +371,7 @@ impl CodexSessionEstablishment {
                 .map(|level| level.as_str().to_owned()),
             declared_output_speed: read_codex_declared_tier(params.session_id, &reply),
             reasoning_effort: read_thread_reasoning_effort(&reply),
+            thread_paths: read_thread_paths(&reply),
             on_mcp_server_status: params.on_mcp_server_status.clone(),
             daemon_tool_servers: tool_servers,
         });
