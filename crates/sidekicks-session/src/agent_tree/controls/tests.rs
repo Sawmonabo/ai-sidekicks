@@ -2,9 +2,8 @@
 //! test harness with a stand-in driver for the interrupt, another for the pause, and none for the
 //! messages a continue delivers.
 
-use std::sync::Arc;
-
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use futures::FutureExt as _;
 use rstest::rstest;
@@ -29,6 +28,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::{False, True};
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::MockProviderDriver;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::unanswered;
 use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding};
 use sidekicks_provider::driver::registry::ProviderRegistry;
@@ -47,7 +47,7 @@ use crate::agent_tree::sweep::stops::tests::appender;
 use crate::agents::projection::test_fixture::run_statements;
 use crate::interventions::limit_stop::tests::owed_limit::NoWaitingMessages;
 use crate::interventions::service::tests::{Harness, applied, harness};
-use crate::run::engine::test_fixture::insert_run;
+use crate::run::engine::test_fixture::{insert_run, move_run_under_the_resume};
 use crate::run::pause::{RUN_PAUSE_STATEMENT_CAPACITY, RunPauseControl};
 
 // A handle the target run holds no child under, and a stale version of the run the child
@@ -168,6 +168,79 @@ async fn a_set_the_child_stands_in_calls_no_driver(
         child.not_held(false)
     };
     assert_eq!(answer, expected);
+}
+
+// A continue whose child's own run moved while its provider took it, past the version the control
+// read, is refused by the pause service's move, and the control answers from the child as read
+// again: one a process exit stopped is refused `childEnded`. The `pausing` case stands in for a
+// child read again in a state that has not ended, which no real race produces under the continue's
+// hold, and is answered held. Killed by answering the refusal without reading the child again.
+#[rstest]
+#[case::stopped("stopped")]
+#[case::not_ended("pausing")]
+#[tokio::test]
+async fn a_child_moved_under_its_continue_is_answered_as_it_now_stands(
+    #[case] moved_to: &'static str,
+) {
+    let mut pause_driver = MockProviderDriver::new();
+    let own_run = move_run_under_the_resume(&mut pause_driver, moved_to);
+    let child = child_of_a_run(MockProviderDriver::new(), pause_driver, "paused").await;
+    *own_run.lock().expect("the child's run reads") =
+        Some((child.harness.database.path(), child.harness.run_id));
+
+    let answer = child.set_paused(child.parent_run_id, 1, false).await;
+
+    if moved_to == "stopped" {
+        let error = answer.expect_err("a child that ended under the continue is refused");
+        assert!(
+            matches!(
+                error,
+                ChildRunControlError::Refused {
+                    reason: AgentChildRunControlRefusedReason::ChildEnded
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            refusal_code(error),
+            RefusalCode::AgentChildRunControlRefused
+        );
+    } else {
+        assert_eq!(
+            answer.expect("a child that has not ended is answered"),
+            child.held()
+        );
+    }
+}
+
+// A pause the child's provider refuses is refused `providerRefused`, never a fault in the daemon.
+// Killed by answering the driver's refusal as an internal error.
+#[tokio::test]
+async fn a_set_the_provider_refuses_is_refused_as_provider_refused() {
+    let mut pause_driver = MockProviderDriver::new();
+    pause_driver.expect_pause_run().times(1).returning(|_| {
+        async { Err(DriverError::Internal("the provider would not pause".into())) }.boxed()
+    });
+    let child = child_of_a_run(MockProviderDriver::new(), pause_driver, "running").await;
+
+    let error = child
+        .set_paused(child.parent_run_id, 1, true)
+        .await
+        .expect_err("a pause the provider refuses is refused");
+
+    assert!(
+        matches!(
+            error,
+            ChildRunControlError::Refused {
+                reason: AgentChildRunControlRefusedReason::ProviderRefused
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        refusal_code(error),
+        RefusalCode::AgentChildRunControlRefused
+    );
 }
 
 // Controls reading the database at `path`, a whole session's log readable, acting through

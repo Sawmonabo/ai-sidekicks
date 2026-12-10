@@ -35,7 +35,9 @@ use tokio::sync::oneshot;
 use self::waiting_messages::WaitingMessages;
 use super::{RUN_PAUSE_STATEMENT_CAPACITY, RunPauseControl, RunPauseError};
 use crate::questions::schema::schema_parts;
-use crate::run::engine::test_fixture::{insert_run, test_engine};
+use crate::run::engine::test_fixture::{
+    insert_run, move_run_under_the_resume, stored_run_state, test_engine,
+};
 use crate::run::engine::tests::SETTLE_WAIT;
 use crate::run::engine::{InterruptRoute, RunEngine};
 use crate::run::refusals::RunRefusal;
@@ -141,24 +143,7 @@ async fn a_run_ended_under_the_resume_is_not_moved(
     #[case] expected: Refusal,
 ) {
     let mut driver = MockProviderDriver::new();
-    let database = Arc::new(Mutex::new(None::<(std::path::PathBuf, RunId)>));
-    let exit = Arc::clone(&database);
-    driver.expect_resume_run().times(1).returning(move |_| {
-        let (path, run_id) = exit
-            .lock()
-            .expect("the run reads")
-            .clone()
-            .expect("the test names its run");
-        rusqlite::Connection::open(path)
-            .and_then(|connection| {
-                connection.execute(
-                    "UPDATE runs SET state = ?2, run_version = 2 WHERE run_id = ?1",
-                    params![run_id.text().as_str(), ended_as],
-                )
-            })
-            .expect("the process exit ends the run");
-        async { Ok(ResumeRunOutcome::default()) }.boxed()
-    });
+    let database = move_run_under_the_resume(&mut driver, ended_as);
     driver.expect_find_taken_messages().returning(|params| {
         let taken = params.message_ids;
         async move { Ok(TakenMessages { taken }) }.boxed()
@@ -372,7 +357,7 @@ impl Fixture {
 
     /// The run's state and version as stored.
     fn run(&self) -> (String, i64) {
-        stored_run(&self.database, self.run_id)
+        stored_run_state(&self.database, &self.run_id)
     }
 
     /// Asks the control to resume the run, which the caller read at `version`.
@@ -454,17 +439,6 @@ fn set_run(database: &TestDatabase, run_id: RunId, state: &str, version: i64) {
             params![run_id.text().as_str(), state, version],
         )
         .expect("the test moves the run");
-}
-
-fn stored_run(database: &TestDatabase, run_id: RunId) -> (String, i64) {
-    database
-        .reader()
-        .query_row(
-            "SELECT state, run_version FROM runs WHERE run_id = ?1",
-            [run_id.text().as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .expect("the test reads the run")
 }
 
 fn safe(version: u64) -> SafeInt<0> {
