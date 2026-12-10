@@ -5,7 +5,7 @@
 import type { AgentId } from "@ai-sidekicks/contracts/agent/definition";
 import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
-import { encodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
+import { decodeEventCursor, encodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
 import { START_OF_LOG_POSITION } from "@ai-sidekicks/contracts/session/id";
 import type { SessionLiveRun, SessionReadResponse } from "@ai-sidekicks/contracts/session/methods";
 import { describe, expect, it } from "vitest";
@@ -144,6 +144,10 @@ describe("sessionReadThroughDaemon — the base state a store opens on", () => {
     ] as const) {
       expect(read.baseState).toStrictEqual({
         shape: "project",
+        pendingWorkingFolderRead: {
+          pendingWorkingFolder: null,
+          readThroughSequence: decodeEventCursor(read.cursors.latest),
+        },
         entities: [],
         standingEvents: expect.any(Array),
         streamAfterCursor,

@@ -60,6 +60,7 @@ export function ComposerStrip(props: ComposerStripProps): React.JSX.Element {
             <WorktreeSwitcher
               bridge={props.bridge}
               sessionId={props.sessionId}
+              sessionStore={props.sessionStore}
               project={project}
               currentName={session.branch ?? project.name}
               sessionNameOf={sessionNameOf}

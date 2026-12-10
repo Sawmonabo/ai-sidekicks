@@ -16,6 +16,7 @@ import type { FilePathRef } from "#shared/preload-api.js";
 import { processEndWords } from "#shared/signal-words.js";
 
 import { refusalCause } from "#renderer/lib/code-words.js";
+import { lastPathSegment } from "#renderer/lib/path-segment.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { formatWholeDuration, formatWireString } from "#renderer/lib/wire/figures.js";
 import {
@@ -244,7 +245,7 @@ function settingsIgnoredWords(
   if (banner.file !== undefined && banner.line !== undefined) {
     return [
       `${providerName} ignored its config file`,
-      `line ${String(banner.line)} of ${fileNameOf(banner.file)}`,
+      `line ${String(banner.line)} of ${lastPathSegment(banner.file)}`,
     ];
   }
   // A dropped key or file names the file from the nearest place it sits in, once those are read.
@@ -288,11 +289,6 @@ function pathInside(
   return path.startsWith(root) && (separator === "/" || separator === "\\")
     ? { separator, rest: path.slice(root.length + 1) }
     : undefined;
-}
-
-// The last segment of a path, on either separator.
-function fileNameOf(path: string): string {
-  return path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
 }
 
 // What a crash loop's banner names: exactly one of the four the notice carries.

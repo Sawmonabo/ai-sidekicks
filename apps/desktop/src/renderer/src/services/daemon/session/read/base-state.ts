@@ -5,7 +5,8 @@
 // reopened where the opening says. The record's live runs become the run entities, their facts
 // holding through the record's newest position, since a window opened below a run's events never
 // reads the events that set its state; the window's reply serves the facts of the runs its rows
-// name; and the record's standing events become the store's, for the facts they carry. Every other
+// name; the record's standing events become the store's, for the facts they carry; and its pending
+// working-folder move holds through the record's newest position, as its live runs do. Every other
 // position is relayed as the daemon issued it and never read for a sequence: the window's rows
 // carry their own.
 
@@ -26,6 +27,7 @@ import type {
 import { projectLiveRun } from "#renderer/store/session/events/run/lifecycle-projector.js";
 import {
   heldRowCursor,
+  type PendingWorkingFolderRead,
   type RepairReopening,
   type SessionBaseState,
 } from "#renderer/store/session/state.js";
@@ -87,6 +89,7 @@ function windowBaseStateOf(
   return {
     ...(newest === undefined ? {} : { cursor: newest.sequence }),
     shape: record.session.shape,
+    pendingWorkingFolderRead: pendingWorkingFolderReadOf(record),
     entities: liveRunEntitiesOf(record),
     runs: page.runs,
     transcript: page.events,
@@ -112,6 +115,7 @@ function repairBaseStateOf(
       : (reopening.headCursor ?? record.transcriptCursors.earliest);
   return {
     shape: record.session.shape,
+    pendingWorkingFolderRead: pendingWorkingFolderReadOf(record),
     entities: liveRunEntitiesOf(record),
     standingEvents: standingEventsOf(record),
     streamAfterCursor: openableCursor(position, refusedCursors),
@@ -122,6 +126,14 @@ function repairBaseStateOf(
 function liveRunEntitiesOf(record: SessionReadResponse): StoredEntity[] {
   const readThroughSequence = decodeEventCursor(record.transcriptCursors.latest);
   return record.liveRuns.map((run) => projectLiveRun(run, readThroughSequence));
+}
+
+/** The record's pending working-folder move, true through its newest position. */
+function pendingWorkingFolderReadOf(record: SessionReadResponse): PendingWorkingFolderRead {
+  return {
+    pendingWorkingFolder: record.session.pendingWorkingFolder,
+    readThroughSequence: decodeEventCursor(record.transcriptCursors.latest),
+  };
 }
 
 /**

@@ -1,14 +1,16 @@
 // The newest event of each kind a standing fact is read from, held apart from the window: a run's
 // newest window measurement and compaction, the session's newest compaction no run held, a shell's
 // newest change of holder, each event that brought an agent into the session, each agent's newest
-// switch of provider binding, the newest notice a session banner stands on, and each mount's
-// newest change of health. The window lets go of rows far from the reader and the tail detaches,
-// but these facts stand until a newer event of the same kind and subject replaces them, so the
-// store keeps the events and every reader folds them as it would the log.
+// switch of provider binding, the newest notice a session banner stands on, each mount's newest
+// change of health, and the session's newest change of the move waiting for its run to end. The
+// window lets go of rows far from the reader and the tail detaches, but these facts stand until a
+// newer event of the same kind and subject replaces them, so the store keeps the events and every
+// reader folds them as it would the log.
 //
 // A read seeds them (`session.read`'s standing events), and every row the stream admits, a page
 // recovers or a window read carries advances them. Newest by sequence wins whatever order rows
-// arrive in, since a backward page delivers older rows after newer ones.
+// arrive in, since a backward page delivers older rows after newer ones. The read's record, not
+// its standing events, seeds the pending move; a change event stands over it only once newer.
 
 import { AGENT_PROVIDER_BINDING_CHANGED_EVENT } from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
@@ -31,6 +33,15 @@ export const SESSION_NOTICE_EVENT_KIND: Extract<SessionEventType, "session.notic
 /** The event a mount's changed health arrives as, on the stream of every session on it. */
 export const MOUNT_HEALTH_EVENT_KIND: Extract<SessionEventType, "repoMount.health.changed"> =
   "repoMount.health.changed";
+
+/**
+ * The event a change of the session's pending working-folder move arrives as, carrying the move
+ * that waits now or `null`.
+ */
+export const PENDING_WORKING_FOLDER_EVENT_KIND: Extract<
+  SessionEventType,
+  "session.pendingWorkingFolder.changed"
+> = "session.pendingWorkingFolder.changed";
 
 /**
  * The event kind of the session's birth, which brings the lead into the session. Typed against the
@@ -91,6 +102,7 @@ function standingSubjectOf(event: ProjectedSessionEvent): string | undefined {
     case TERMINAL_CONTROL_CHANGED_EVENT:
       return readWireString(event.payload?.["terminalId"]) ?? UNNAMED_SUBJECT;
     case SESSION_CREATED_EVENT_KIND:
+    case PENDING_WORKING_FOLDER_EVENT_KIND:
       return UNNAMED_SUBJECT;
     case RUN_QUEUED_EVENT_KIND:
       return readResolvedAgentId(event.payload);

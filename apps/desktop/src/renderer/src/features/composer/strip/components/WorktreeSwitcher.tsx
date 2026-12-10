@@ -2,7 +2,8 @@
 // ahead, behind and uncommitted figures and who occupies it, a trash on a tree the app made, a
 // rule, and `Details`. Picking a row moves the session there, at once when idle or when the run
 // ends, and a refused move is said on the row pressed; a removal confirms in the row's place and
-// leaves `<name> removed · Put back` behind.
+// leaves `<name> removed · Put back` behind. The move that waits for the run's end is the
+// session's, read from its store, so every window of the session draws it and drops it alike.
 
 import { Popover } from "@base-ui/react/popover";
 import { useState } from "react";
@@ -22,6 +23,7 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { OverlayPopoverPopup } from "#renderer/components/OverlayPopups/OverlayPopoverPopup.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { lastPathSegment } from "#renderer/lib/path-segment.js";
 import { formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -29,20 +31,25 @@ import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
-import {
-  useHeldWorktreeMove,
-  type MoveTarget,
-  type PickedRow,
-} from "../hooks/useHeldWorktreeMove.js";
+import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
+import { selectPendingWorkingFolder } from "#renderer/store/session/selectors.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import { useWorktreeStatus } from "../hooks/useWorktreeStatus.js";
 import { moveRefusalLine, type MovedTree } from "../move-refusal.js";
 import { NewWorktreeForm } from "./NewWorktreeForm.js";
-import { readWorktreeRow, type WorktreeRow } from "../worktrees.js";
+import {
+  folderNameIn,
+  isProjectCheckout,
+  readWorktreeRow,
+  type WorktreeRow,
+} from "../worktrees.js";
 
 /** What the switcher reads and moves: the session, its project, and where the session works now. */
 export interface WorktreeSwitcherProps {
   readonly bridge: PlatformBridge;
   readonly sessionId: SessionId;
+  /** The session's store, whose pending move the chip and the rows draw. */
+  readonly sessionStore: SessionStore;
   /** The session's project, whose own checkout the root row moves to before the list is read. */
   readonly project: ProjectListEntry;
   /** The name the chip reads: the tree the session works in now. */
@@ -64,33 +71,24 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
   const [isMakingNew, setIsMakingNew] = useState(false);
   const [refusal, setRefusal] = useState<ExtendedRefusal | undefined>(undefined);
   const [moveRefusal, setMoveRefusal] = useState<MoveRefusal | undefined>(undefined);
-  const { pending, isRootNameAwaited, holdMove, nameRoot } = useHeldWorktreeMove(props.currentName);
-  // A root picked before the read landed is named by that read, open or closed.
-  const { reading, readAgain } = useWorktreeStatus(
+  const pendingMove = useSessionStore(props.sessionStore, selectPendingWorkingFolder);
+  // The trees are read to name the pending move's folder too, with the popover open or closed.
+  const { reading, lastStatus, readAgain } = useWorktreeStatus(
     props.bridge,
-    props.project.projectId,
+    props.project,
     props.sessionId,
-    { isOpen, openingCount, isRootNameAwaited },
-    (status) => {
-      nameRoot(status.repoRoot.branchName);
-    },
+    { isOpen, openingCount, pendingPath: pendingMove?.path },
   );
-  // `row` is the row pressed, where a refusal is said; `target` is the picked tree, or `undefined`
-  // for a cancel, which leaves no move.
-  const moveTo = (row: PickedRow, tree: MovedTree, target: MoveTarget | undefined): void => {
-    const fromName = props.currentName;
+  // `row` is the row pressed, where a refusal is said. A move left waiting reaches the chip and
+  // the rows through the session's store, as one asked from another window does.
+  const moveTo = (row: PickedRow, tree: MovedTree): void => {
     void callDaemon(props.bridge, "session.workingFolder.update", {
       sessionId: props.sessionId,
       path: tree.path,
     }).then((reply) => {
-      if (reply.status === "refused") {
-        setMoveRefusal({ row, refusal: reply.refusal, line: moveRefusalLine(reply.refusal, tree) });
-        return;
-      }
-      setMoveRefusal(undefined);
-      holdMove(
-        reply.value.disposition === "pending" && target !== undefined
-          ? { name: target.name, branchName: target.branchName, row, fromName }
+      setMoveRefusal(
+        reply.status === "refused"
+          ? { row, refusal: reply.refusal, line: moveRefusalLine(reply.refusal, tree) }
           : undefined,
       );
     });
@@ -120,14 +118,16 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
       readAgain();
     });
   };
-  const rootTarget: MoveTarget =
-    reading.kind === "loaded"
-      ? { name: reading.status.repoRoot.branchName, branchName: reading.status.repoRoot.branchName }
-      : { name: props.project.name, branchName: undefined };
-  // What a row says after its pick: the held move with its `Cancel`, then a refused move.
+  const rootPath =
+    reading.kind === "loaded" ? reading.status.repoRoot.path : props.project.folderPath;
+  const rootName =
+    reading.kind === "loaded" ? reading.status.repoRoot.branchName : props.project.name;
+  const pendingRow =
+    pendingMove === undefined ? undefined : rowAt(pendingMove.path, lastStatus, props.project);
+  // What a row says after its pick: the pending move with its `Cancel`, then a refused move.
   const pickLines = (row: PickedRow): React.JSX.Element => (
     <>
-      {pending !== undefined && isSameRow(pending.row, row) && reading.kind === "loaded" ? (
+      {pendingRow !== undefined && isSameRow(pendingRow, row) && reading.kind === "loaded" ? (
         <span className="meridian-composer-worktrees__faint">
           switching when this run ends{" "}
           <button
@@ -135,7 +135,7 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
             className="meridian-clickable-word"
             onClick={() => {
               // Re-targeting the tree the session works in now cancels the move.
-              moveTo(row, currentTreeIn(reading.status, props.sessionId), undefined);
+              moveTo(row, currentTreeIn(reading.status, props.sessionId));
             }}
           >
             Cancel
@@ -147,17 +147,19 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
       ) : null}
     </>
   );
+  const pendingName =
+    pendingMove === undefined
+      ? undefined
+      : pendingFolderName(pendingMove.path, lastStatus, props.project);
   const chipWords =
-    pending === undefined
+    pendingName === undefined
       ? props.currentName
-      : `${props.currentName} → ${pending.name} when this run ends`;
+      : `${props.currentName} → ${pendingName} when this run ends`;
   // A refused move's line stays on its row, and stands in for it once a later read drops the tree.
   const unlistedRefusalRow =
     moveRefusal !== undefined && reading.kind === "loaded"
       ? unlistedRow(moveRefusal.row, reading.status)
       : undefined;
-  const rootPath =
-    reading.kind === "loaded" ? reading.status.repoRoot.path : props.project.folderPath;
   return (
     <Popover.Root
       open={isOpen}
@@ -184,10 +186,10 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
             type="button"
             className="meridian-composer-worktrees__pick"
             onClick={() => {
-              moveTo(ROOT_ROW, { path: rootPath, name: rootTarget.name }, rootTarget);
+              moveTo(ROOT_ROW, { path: rootPath, name: rootName });
             }}
           >
-            {rootTarget.name}
+            {rootName}
           </button>
           {pickLines(ROOT_ROW)}
         </div>
@@ -293,7 +295,7 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
                     type="button"
                     className="meridian-composer-worktrees__pick"
                     onClick={() => {
-                      moveTo({ kind: "worktree", path: row.path }, row, row);
+                      moveTo({ kind: "worktree", path: row.path }, row);
                     }}
                   >
                     <span>{row.name}</span>
@@ -372,6 +374,9 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
   );
 }
 
+/** A row of the popover: the repo root's, whichever path it was read with, or a tree's. */
+type PickedRow = { readonly kind: "root" } | { readonly kind: "worktree"; readonly path: string };
+
 const ROOT_ROW: PickedRow = { kind: "root" };
 
 /** A move the daemon refused: the row it was pressed on, the refusal, and the line it reads. */
@@ -387,6 +392,34 @@ function unlistedRow(row: PickedRow, status: WorktreeStatusReadResponse): Picked
   return path !== undefined && !status.worktrees.some((record) => record.path === path)
     ? row
     : undefined;
+}
+
+/**
+ * The row of the folder at `path`: the root's for the project's own checkout, whichever path it
+ * was asked with, else the tree's.
+ */
+function rowAt(
+  path: string,
+  status: WorktreeStatusReadResponse | undefined,
+  project: ProjectListEntry,
+): PickedRow {
+  return isProjectCheckout(path, project, status) ? ROOT_ROW : { kind: "worktree", path };
+}
+
+/**
+ * The name the chip gives the pending move's folder: the name a read of the trees gives it, else
+ * the project's for its own checkout, else the folder's own name.
+ */
+function pendingFolderName(
+  path: string,
+  status: WorktreeStatusReadResponse | undefined,
+  project: ProjectListEntry,
+): string {
+  const listedName = status === undefined ? undefined : folderNameIn(status, project, path);
+  if (listedName !== undefined) {
+    return listedName;
+  }
+  return isProjectCheckout(path, project, status) ? project.name : lastPathSegment(path);
 }
 
 function isSameRow(picked: PickedRow, row: PickedRow): boolean {

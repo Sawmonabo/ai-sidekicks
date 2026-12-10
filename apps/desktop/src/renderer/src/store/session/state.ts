@@ -3,7 +3,7 @@
 // writing class would force every reader to import the writer.
 
 import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
-import type { SessionShape } from "@ai-sidekicks/contracts/session/methods";
+import type { SessionRecord, SessionShape } from "@ai-sidekicks/contracts/session/methods";
 import type { TranscriptRunFacts } from "@ai-sidekicks/contracts/transcript/operations";
 
 import { worstDegradedCause, type SessionDegradedCause } from "./degradation.js";
@@ -47,6 +47,15 @@ export interface ReleasedEventStretch {
   readonly firstHeldCursorAfter: EventCursor;
 }
 
+/**
+ * The working-folder move a read found waiting for the session's run to end, and the newest
+ * sequence the read is true through, past which a change event stands over it.
+ */
+export interface PendingWorkingFolderRead {
+  readonly pendingWorkingFolder: SessionRecord["pendingWorkingFolder"];
+  readonly readThroughSequence: number;
+}
+
 /** The immutable state one session store holds. */
 export interface SessionStoreState {
   readonly sessionId: string;
@@ -56,6 +65,8 @@ export interface SessionStoreState {
    * Whether the session is a chat or a project, as its newest read said; unknown until one lands.
    */
   readonly shape: SessionShape | undefined;
+  /** The pending working-folder move as its newest read said; unknown until one lands. */
+  readonly pendingWorkingFolderRead: PendingWorkingFolderRead | undefined;
   /** Entity maps, one per kind. Only touched partitions change identity. */
   readonly partitions: SessionPartitions;
   /**
@@ -160,6 +171,8 @@ export type RepairResumePoint =
 export interface SessionBaseState {
   /** Whether the session is a chat or a project, as the session's record says. */
   readonly shape: SessionShape;
+  /** The pending working-folder move the session's record carried. */
+  readonly pendingWorkingFolderRead?: PendingWorkingFolderRead;
   /**
    * The sequence the base state is current as of: the newest row it carried. Absent when it
    * carried none, and the store learns the sequence from the first event the stream delivers.
@@ -272,6 +285,7 @@ export function uninitializedState(input: {
     sessionId: input.sessionId,
     initialized: false,
     shape: undefined,
+    pendingWorkingFolderRead: undefined,
     partitions: emptyPartitions(),
     transcript: [],
     cursor: UNPLACED_CURSOR,
@@ -322,6 +336,7 @@ export function establishedState(input: {
     sessionId: input.sessionId,
     initialized: true,
     shape: input.baseState.shape,
+    pendingWorkingFolderRead: input.baseState.pendingWorkingFolderRead,
     partitions: input.partitions,
     transcript: input.orderedTranscript,
     cursor: input.cursor,

@@ -1,15 +1,16 @@
 // The narrow reads a view may make of a session store's state: the transcript, the standing
-// events, a whole partition or one entity, never a composed whole-pane object, so
-// `useSyncExternalStore` bails on `Object.is` for every kind the last transition did not touch.
+// events, the pending working-folder move, a whole partition or one entity, never a composed
+// whole-pane object, so `useSyncExternalStore` bails on `Object.is` for every kind the last
+// transition did not touch.
 //
-// No selector names a wire shape. `entities/vocabulary.ts` keeps the store free of wire knowledge,
-// and a validating body read needs the canonical shape, which only the daemon service owns. A
-// store hook that wants one takes it as an injected reader.
+// No selector checks a wire body: a validating body read needs the canonical shape, which only the
+// daemon service owns, so a store hook that wants one takes it as an injected reader.
 
-import type { SessionShape } from "@ai-sidekicks/contracts/session/methods";
+import type { SessionRecord, SessionShape } from "@ai-sidekicks/contracts/session/methods";
 
-import type { ProjectedSessionEvent, StoredEntity } from "./entities/vocabulary.js";
+import { payloadOf, type ProjectedSessionEvent, type StoredEntity } from "./entities/vocabulary.js";
 import type { EntityKind, EntityRef } from "#renderer/lib/entity-kinds.js";
+import { PENDING_WORKING_FOLDER_EVENT_KIND } from "./standing-events.js";
 import type { SessionStoreState } from "./state.js";
 
 /**
@@ -23,6 +24,25 @@ export function selectTranscript(state: SessionStoreState): readonly ProjectedSe
 /** Whether the session is a chat or a project, or `undefined` until its first read lands. */
 export function selectSessionShape(state: SessionStoreState): SessionShape | undefined {
   return state.shape;
+}
+
+/**
+ * The move waiting for the session's run to end, the folder it goes to, or `undefined` when none
+ * waits or before the first read lands: the newest change event where it lies past the read, else
+ * the read's.
+ */
+export function selectPendingWorkingFolder(
+  state: SessionStoreState,
+): NonNullable<SessionRecord["pendingWorkingFolder"]> | undefined {
+  const read = state.pendingWorkingFolderRead;
+  const changed = state.standingEvents.find(
+    (event) => event.kind === PENDING_WORKING_FOLDER_EVENT_KIND,
+  );
+  const pending =
+    changed !== undefined && (read === undefined || changed.sequence > read.readThroughSequence)
+      ? payloadOf(changed, PENDING_WORKING_FOLDER_EVENT_KIND)?.pendingWorkingFolder
+      : read?.pendingWorkingFolder;
+  return pending ?? undefined;
 }
 
 /** The events the newest batch admitted, the transcript's tail held or not. */

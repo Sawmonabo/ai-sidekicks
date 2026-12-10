@@ -279,11 +279,12 @@ export class SessionStore {
     if (!unseeded.initialized || !admitsBaseState(unseeded)) {
       return false;
     }
-    // The read's standing events and shape are as true of the window as of what replays: both
-    // take them.
+    // The read's standing events, shape and pending move are as true of the window as of what
+    // replays: both take them.
     const window = {
       ...withStandingEvents(unseeded, baseState.standingEvents ?? []),
       shape: baseState.shape,
+      pendingWorkingFolderRead: baseState.pendingWorkingFolderRead,
     };
     if (reopening.from === "head") {
       this.#replayFromHead(window, baseState);
@@ -302,6 +303,8 @@ export class SessionStore {
     if (replay !== undefined) {
       replay.advance({
         ...withStandingEvents(replay.state, window.standingEvents),
+        shape: window.shape,
+        pendingWorkingFolderRead: window.pendingWorkingFolderRead,
         degradedCause: undefined,
         lastReadFailed: false,
       });
@@ -678,6 +681,7 @@ export class SessionStore {
       ...source,
       ...REPLAY_START,
       shape: window.shape,
+      pendingWorkingFolderRead: window.pendingWorkingFolderRead,
       partitions: admitKeptRunFacts(point.partitions, window.partitions),
       // A replay under way lacks what the window took since it started and what the read carried.
       standingEvents: mergeStandingEvents(source.standingEvents, window.standingEvents),
