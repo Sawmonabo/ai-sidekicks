@@ -485,6 +485,7 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::SessionEventCompacted(_)
         | SessionEvent::AgentMessageSent(_)
         | SessionEvent::UserMessageSent(_)
+        | SessionEvent::UserMessageMoved(_)
         | SessionEvent::AgentThinkingUpdated(_)
         | SessionEvent::AgentToolCallInvoked(_)
         | SessionEvent::AgentToolCallBackgrounded(_)

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use strum::{EnumDiscriminants, IntoStaticStr, VariantArray};
 
 use self::hand_back::{AgentQueueItemHandedBackPayload, QueueItemHandBackReason};
+use self::moved::UserMessageMovedPayload;
 use self::refusals::{
     AgentQueueItemChangeRefusedDetails, AgentQueueItemChangeRefusedReason,
     SessionMessageTooLargeDetails,
@@ -40,6 +41,7 @@ use crate::wire::text::{FreeFormText, NON_BLANK_NUL_FREE_PATTERN, NulFreeText, i
 use crate::wire::{Never, literal};
 
 pub mod hand_back;
+pub mod moved;
 pub mod refusals;
 pub mod summary;
 
@@ -656,6 +658,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<PlanMessageKind>(),
         Definition::read::<PlanMessage>(),
         Definition::read::<UserMessageSentPayload>(),
+        Definition::read::<UserMessageMovedPayload>(),
         Definition::read::<AgentQueueItemCreatedPayload>(),
         Definition::read::<AgentQueueItemAdmittedPayload>(),
         Definition::read::<AgentQueueItemSupersededPayload>(),

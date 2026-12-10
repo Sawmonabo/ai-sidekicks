@@ -429,9 +429,8 @@ function rowOf(
       ...common,
       kind: "rollbackBoundary",
       category: TRANSCRIPT_RUN_LIFECYCLE_CATEGORY,
-      runId: attributed.runId,
       ...attributed.stamp,
     };
   }
-  return { ...common, kind: "run", runId: attributed.runId, ...attributed.stamp };
+  return { ...common, kind: "run", ...attributed.stamp };
 }

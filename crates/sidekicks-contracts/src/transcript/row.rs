@@ -25,8 +25,8 @@ use crate::transcript::run_attribution::{
     transcript_run_id_of,
 };
 use crate::transcript::turn_attribution::{
-    RUN_POSITION_EVENT_TYPES, RUN_START_POSITION, TOOL_CALL_OPENING_EVENT_TYPE,
-    TURN_STARTED_EVENT_TYPE,
+    MESSAGE_MOVED_EVENT_TYPE, RUN_POSITION_EVENT_TYPES, RUN_START_POSITION,
+    TOOL_CALL_OPENING_EVENT_TYPE, TURN_STARTED_EVENT_TYPE,
 };
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::instant::WireInstant;
@@ -58,6 +58,9 @@ ts_constants! {
     /// The event type that opens a tool call; the call's later rows take the run position it
     /// opened at.
     TOOL_CALL_OPENING_EVENT_TYPE = TOOL_CALL_OPENING_EVENT_TYPE;
+    /// The event type that moves one of the person's waiting messages to another run; the
+    /// message's sent row takes the run this row names and the stamp this row takes.
+    MESSAGE_MOVED_EVENT_TYPE = MESSAGE_MOVED_EVENT_TYPE;
     /// Where every run starts: the first epoch, before the first of the person's messages it
     /// takes.
     RUN_START_POSITION = RUN_START_POSITION;
@@ -559,15 +562,18 @@ impl TranscriptReadRow {
     }
 }
 
-/// The run attribution the daemon stamps on one event of a run: its run position, its execution
-/// epoch and, when the position was rolled back, the superseded marker, which ranks below the
-/// position.
+/// The run attribution the daemon stamps on one event of a run: the run it belongs to, its run
+/// position, its execution epoch and, when the position was rolled back, the superseded marker,
+/// which ranks below the position.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
 )]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct TranscriptRunStamp {
+    /// The run the event belongs to: the one its payload names, or for a message that moved while
+    /// it waited, the run that holds it.
+    pub run_id: RunId,
     /// The run position: the person's messages the run took (a turn's opening or a steer).
     #[garde(custom(|position: &SourcePosition, (): &()| {
         require_marker_to_outrank_row(*position, self.superseded.as_ref())

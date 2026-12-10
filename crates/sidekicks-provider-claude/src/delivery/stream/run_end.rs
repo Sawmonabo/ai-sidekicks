@@ -403,9 +403,12 @@ impl ClaudeDeliveryStream {
         // under a cut or an interrupt of its own. The refusal is written first, so a run that
         // ends any other way, a restart's settle among them, still has the turn cut and handed
         // back; this end is on the session's task, which spawns the cut only once it returns.
-        if marked.is_none() && end.too_long_message().is_some() {
+        if marked.is_none()
+            && let Some(message) = end.too_long_message()
+        {
             let marker = RunMarker::ContextWindowExceeded {
                 run_id: lead.run_id,
+                cut_target_id: FreeFormText::new(message.to_owned()).ok(),
             };
             self.send_marker(session, lead, marker, Some("result"))
                 .await;

@@ -3,7 +3,8 @@
 // person's messages the run took, a turn's opening or a steer, not turns. A turn boundary or a
 // steer moves the run to its next position, an accepted rollback ends the epoch it rewound and
 // opens the next at its point, and a row stamped late or belonging to a tool call takes the
-// position it was made at. Each accepted rollback cuts the epoch it rewound; a position above its
+// position it was made at. A message moved, while it waited, to another run takes that run and the
+// position that run stood at when it moved. Each accepted rollback cuts the epoch it rewound; a position above its
 // epoch's cut is superseded, and a later cut below an earlier epoch's point supersedes that
 // epoch's positions down to it too, because the earlier epoch's surviving prefix is part of the
 // history the later cut rewound.
@@ -15,7 +16,7 @@ import {
   type SourcePosition,
 } from "../generated/event/envelope.js";
 import type { RunId } from "../generated/run/id.js";
-import type { TranscriptRunStamp } from "../generated/transcript/row.js";
+import { MESSAGE_MOVED_EVENT_TYPE, type TranscriptRunStamp } from "../generated/transcript/row.js";
 
 /** An execution epoch and a run position within it. */
 export interface EpochPosition {
@@ -56,9 +57,10 @@ export function transcriptRunStampAt(
   source: EpochPosition,
 ): TranscriptRunStamp {
   const cut = turns.cuts[source.epoch];
+  const stamp = { runId: turns.runId, position: source.position, epoch: source.epoch };
   return cut !== undefined && source.position > cut.point
-    ? { position: source.position, epoch: source.epoch, superseded: { targetPosition: cut.point } }
-    : { position: source.position, epoch: source.epoch };
+    ? { ...stamp, superseded: { targetPosition: cut.point } }
+    : stamp;
 }
 
 /**
@@ -104,6 +106,20 @@ export function transcriptToolCallIdOf(
 ): string | undefined {
   const toolCallId = payload["toolCallId"];
   return category === "toolActivity" && typeof toolCallId === "string" ? toolCallId : undefined;
+}
+
+/**
+ * The queue item whose sent row a row of `eventType` moves to the run it names, or `undefined` for
+ * a row that moves none.
+ */
+export function movedMessageIdOf(
+  eventType: string,
+  payload: Readonly<Record<string, unknown>>,
+): string | undefined {
+  const queueItemId = payload["queueItemId"];
+  return eventType === MESSAGE_MOVED_EVENT_TYPE && typeof queueItemId === "string"
+    ? queueItemId
+    : undefined;
 }
 
 /** A JSON number that is a whole number from 0 to 2^53 − 1, else `undefined`. */

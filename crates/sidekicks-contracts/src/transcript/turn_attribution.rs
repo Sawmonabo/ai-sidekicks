@@ -3,7 +3,8 @@
 //! person's messages the run took, a turn's opening or a steer, not turns. A turn boundary or a
 //! steer moves the run to its next position, an accepted rollback ends the epoch it rewound and
 //! opens the next at its point, and a row stamped late or belonging to a tool call takes the
-//! position it was made at. Each accepted rollback cuts the epoch it rewound; a position above its
+//! position it was made at. A message moved, while it waited, to another run takes that run and
+//! the position that run stood at when it moved. Each accepted rollback cuts the epoch it rewound; a position above its
 //! epoch's cut is superseded, and a later cut below an earlier epoch's point supersedes that
 //! epoch's positions down to it too, because the earlier epoch's surviving prefix is part of the
 //! history the later cut rewound.
@@ -41,6 +42,10 @@ pub const TURN_END_EVENT_TYPES: [&str; 3] = [
 /// The event type that opens a tool call; the call's later rows take the run position it opened
 /// at.
 pub const TOOL_CALL_OPENING_EVENT_TYPE: &str = SessionEventType::AgentToolCallInvoked.as_str();
+
+/// The event type that moves one of the person's waiting messages to another run; the message's
+/// sent row takes the run this row names and the stamp this row takes.
+pub const MESSAGE_MOVED_EVENT_TYPE: &str = SessionEventType::UserMessageMoved.as_str();
 
 /// An execution epoch and a run position within it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +124,7 @@ pub fn transcript_run_stamp_at(
             target_position: cut.point,
         });
     TranscriptRunStamp {
+        run_id: turns.run_id,
         position: source.position,
         epoch: source.epoch,
         superseded,
@@ -186,6 +192,19 @@ pub fn transcript_tool_call_id_of(
     }
 }
 
+/// The queue item whose sent row a row of `event_type` moves to the run it names, or `None` for a
+/// row that moves none.
+pub fn moved_message_id_of<'payload>(
+    event_type: &str,
+    payload: &'payload Map<String, Value>,
+) -> Option<&'payload str> {
+    if event_type == MESSAGE_MOVED_EVENT_TYPE {
+        payload.get("queueItemId")?.as_str()
+    } else {
+        None
+    }
+}
+
 /// A JSON number that is a whole number from 0 to 2^53 − 1.
 fn whole_number_of(value: &Value) -> Option<SafeInt<0>> {
     value
@@ -213,9 +232,9 @@ mod tests {
     use serde_json::{Map, Value};
 
     use super::{
-        EpochPosition, SupersededTurns, add_superseding_cut, stamped_source_of,
-        standing_after_message_taken, standing_after_rollback, transcript_run_stamp_at,
-        transcript_tool_call_id_of,
+        EpochPosition, SupersededTurns, add_superseding_cut, moved_message_id_of,
+        stamped_source_of, standing_after_message_taken, standing_after_rollback,
+        transcript_run_stamp_at, transcript_tool_call_id_of,
     };
     use crate::event::envelope::{EventCategory, SourcePosition};
     use crate::transcript::row::TranscriptRunStamp;
@@ -264,6 +283,12 @@ mod tests {
         TranscriptToolCallIdOf {
             note: String,
             category: Option<EventCategory>,
+            payload: Map<String, Value>,
+            expected: Option<String>,
+        },
+        MovedMessageIdOf {
+            note: String,
+            event_type: String,
             payload: Map<String, Value>,
             expected: Option<String>,
         },
@@ -329,6 +354,18 @@ mod tests {
                 } => {
                     assert_eq!(
                         transcript_tool_call_id_of(category, &payload),
+                        expected.as_deref(),
+                        "{note}"
+                    );
+                }
+                TurnCase::MovedMessageIdOf {
+                    note,
+                    event_type,
+                    payload,
+                    expected,
+                } => {
+                    assert_eq!(
+                        moved_message_id_of(&event_type, &payload),
                         expected.as_deref(),
                         "{note}"
                     );

@@ -53,6 +53,12 @@ export const RUN_POSITION_EVENT_TYPES = ["agent.turn.started", "agent.turn.steer
 export const TOOL_CALL_OPENING_EVENT_TYPE = "agent.toolCall.invoked" as const;
 
 /**
+ * The event type that moves one of the person's waiting messages to another run; the
+ * message's sent row takes the run this row names and the stamp this row takes.
+ */
+export const MESSAGE_MOVED_EVENT_TYPE = "user.message.moved" as const;
+
+/**
  * Where every run starts: the first epoch, before the first of the person's messages it
  * takes.
  */
@@ -349,11 +355,16 @@ export interface TranscriptOmittedPatch {
   size: number;
 }
 /**
- * The run attribution the daemon stamps on one event of a run: its run position, its execution
- * epoch and, when the position was rolled back, the superseded marker, which ranks below the
- * position.
+ * The run attribution the daemon stamps on one event of a run: the run it belongs to, its run
+ * position, its execution epoch and, when the position was rolled back, the superseded marker,
+ * which ranks below the position.
  */
 export interface TranscriptRunStamp {
+  /**
+   * The run the event belongs to: the one its payload names, or for a message that moved while
+   * it waited, the run that holds it.
+   */
+  runId: RunId;
   /**
    * The run position: the person's messages the run took (a turn's opening or a steer).
    */

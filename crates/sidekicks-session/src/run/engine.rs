@@ -824,13 +824,15 @@ fn run_marker_event(marker: RunMarker, run: &RunRead) -> SessionEvent {
                 reason,
             })
         }
-        RunMarker::ContextWindowExceeded { run_id } => {
-            SessionEvent::AgentRunContextWindowExceeded(AgentRunContextWindowExceededPayload {
-                session_id,
-                run_id,
-                run_version,
-            })
-        }
+        RunMarker::ContextWindowExceeded {
+            run_id,
+            cut_target_id,
+        } => SessionEvent::AgentRunContextWindowExceeded(AgentRunContextWindowExceededPayload {
+            session_id,
+            run_id,
+            run_version,
+            cut_target_id,
+        }),
     }
 }
 

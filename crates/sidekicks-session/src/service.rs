@@ -71,9 +71,10 @@ use crate::transcript::window::{TranscriptReadError, read_transcript_window};
 /// The statements the service's reads run: its own seven (the row, the tags, the live runs, the
 /// standing sequences, the level and the console's two reads), the run facts' three, the five
 /// shared event reads (the head, the rows after a position of every type and of named types, a
-/// sequence window and the rows at named sequences), and the transcript reads' six (the rows before
-/// a position, a stored row, a window's bodies and the turn attribution's three seeds).
-pub const SESSION_SERVICE_STATEMENT_CAPACITY: usize = 7 + 3 + 5 + 6;
+/// sequence window and the rows at named sequences), and the transcript reads' seven (the rows
+/// before a position, a stored row, a window's bodies, the turn attribution's three seeds and its
+/// read of a sent message's move).
+pub const SESSION_SERVICE_STATEMENT_CAPACITY: usize = 7 + 3 + 5 + 7;
 
 // A negative limit reads every event.
 const NO_LIMIT: i64 = -1;

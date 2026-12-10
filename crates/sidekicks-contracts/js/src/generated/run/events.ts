@@ -683,6 +683,12 @@ export interface AgentRunContextWindowExceededPayload {
    * The run version when the event was recorded.
    */
   runVersion: number;
+  /**
+   * The provider's own id the cut of the refused turn is asked before, as its driver
+   * names it: the refused message's, or the turn's where the provider cuts by turn; absent
+   * where the provider named none.
+   */
+  cutTargetId?: string;
 }
 /**
  * The `agent.run.parentCorrected` payload: the run now hangs under `parentRunId`, the run whose

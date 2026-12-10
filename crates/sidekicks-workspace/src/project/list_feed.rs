@@ -476,6 +476,7 @@ fn sessions_named(event: &CommittedEvent) -> Result<Vec<SessionId>, serde_json::
         | SessionEventType::AgentInterventionExpired
         | SessionEventType::AgentInterventionFailed
         | SessionEventType::UserMessageSent
+        | SessionEventType::UserMessageMoved
         | SessionEventType::QuestionAsked
         | SessionEventType::QuestionOpened
         | SessionEventType::QuestionCanceled

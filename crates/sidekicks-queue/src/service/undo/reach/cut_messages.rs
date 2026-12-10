@@ -111,12 +111,13 @@ pub(in crate::service::undo) fn read_cut_messages(
     // of the group its landing names where the undo goes back before it, else, with the
     // conversation in scope, those that name the pressed message as their group's first, or,
     // where it opened its turn, those that name that turn's opening, with those that name the
-    // opening of each later turn that reopened it, as a retry turn does.
-    let grouped: HashSet<QueueItemId> = match group {
-        Some((turn_number, start)) if checkpoint.checkpoint_id != pressed.checkpoint_id => {
+    // opening of each later turn that reopened it, as a retry turn does. With no message pressed,
+    // nothing goes with one.
+    let grouped: HashSet<QueueItemId> = match (group, pressed_message_id) {
+        (Some((turn_number, start)), _) if checkpoint.checkpoint_id != pressed.checkpoint_id => {
             group_members(*turn_number, start)?
         }
-        None if has_conversation => {
+        (None, Some(pressed_message_id)) if has_conversation => {
             let led = group_members(
                 pressed.turn_number,
                 &GroupStart::Message(pressed_message_id),
@@ -138,7 +139,7 @@ pub(in crate::service::undo) fn read_cut_messages(
             }
             grouped
         }
-        Some(_) | None => HashSet::new(),
+        (Some(_) | None, _) => HashSet::new(),
     };
     let is_turn_reach = checkpoint.checkpoint_id != pressed.checkpoint_id;
     let is_resent = |cut: &Checkpoint, queue_item_id: QueueItemId| {

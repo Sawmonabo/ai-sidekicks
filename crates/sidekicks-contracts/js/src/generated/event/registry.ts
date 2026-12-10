@@ -64,6 +64,7 @@ export type SessionEventType =
   | "agent.intervention.expired"
   | "agent.intervention.failed"
   | "user.message.sent"
+  | "user.message.moved"
   | "question.asked"
   | "question.opened"
   | "question.canceled"

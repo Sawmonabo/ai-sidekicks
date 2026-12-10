@@ -53,7 +53,12 @@
       "cuts": [{ "sourceEpoch": 0, "point": 2 }]
     },
     "source": { "epoch": 0, "position": 3 },
-    "expected": { "position": 3, "epoch": 0, "superseded": { "targetPosition": 2 } }
+    "expected": {
+      "runId": "0190f2a0-0000-7000-8000-000000000001",
+      "position": 3,
+      "epoch": 0,
+      "superseded": { "targetPosition": 2 }
+    }
   },
   {
     "step": "transcriptRunStampAt",
@@ -63,7 +68,11 @@
       "cuts": [{ "sourceEpoch": 0, "point": 2 }]
     },
     "source": { "epoch": 0, "position": 2 },
-    "expected": { "position": 2, "epoch": 0 }
+    "expected": {
+      "runId": "0190f2a0-0000-7000-8000-000000000001",
+      "position": 2,
+      "epoch": 0
+    }
   },
   {
     "step": "transcriptRunStampAt",
@@ -73,7 +82,11 @@
       "cuts": [{ "sourceEpoch": 0, "point": 2 }]
     },
     "source": { "epoch": 1, "position": 9 },
-    "expected": { "position": 9, "epoch": 1 }
+    "expected": {
+      "runId": "0190f2a0-0000-7000-8000-000000000001",
+      "position": 9,
+      "epoch": 1
+    }
   },
   {
     "step": "standingAfterMessageTaken",
@@ -174,5 +187,12 @@
     "category": null,
     "payload": { "toolCallId": "call-1" },
     "expected": null
+  },
+  {
+    "step": "movedMessageIdOf",
+    "note": "a message moved to another run hands its sent row that run, so an undo of the run it was sent toward leaves the row that ran",
+    "eventType": "user.message.moved",
+    "payload": { "queueItemId": "item-1", "runId": "run-2" },
+    "expected": "item-1"
   }
 ]

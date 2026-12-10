@@ -70,6 +70,7 @@ use crate::run::provider_choice::{
     AgentRunUsageCreditsChoiceRequestedPayload, AgentRunUsageCreditsChoiceResolvedPayload,
 };
 use crate::run::queue::hand_back::AgentQueueItemHandedBackPayload;
+use crate::run::queue::moved::UserMessageMovedPayload;
 use crate::run::queue::{
     AgentQueueItemAdmittedPayload, AgentQueueItemCanceledPayload, AgentQueueItemCreatedPayload,
     AgentQueueItemNotDeliveredPayload, AgentQueueItemSupersededPayload, UserMessageSentPayload,
@@ -360,6 +361,9 @@ session_events! {
     QuestionWaitSettled(QuestionWaitSettledPayload) = "question.wait.settled",
     /// Emitted when the daemon accepts a message the person sent, or a voice call hears one.
     UserMessageSent(UserMessageSentPayload) = "user.message.sent" => optional,
+    /// Emitted when a message the person sent moves, while it waits, to another run than the one
+    /// it was sent toward.
+    UserMessageMoved(UserMessageMovedPayload) = "user.message.moved" => required,
     /// Emitted when a message the person sent is queued.
     AgentQueueItemCreated(AgentQueueItemCreatedPayload) = "agent.queueItem.created",
     /// Emitted when the agent takes a queued message.

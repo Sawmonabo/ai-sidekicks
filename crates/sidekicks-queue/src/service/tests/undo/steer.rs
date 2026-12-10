@@ -187,7 +187,8 @@ async fn restoring_files_on_a_steer_is_exact_where_it_has_no_point_of_its_own() 
         .expect("the reach reads")
         .reach;
 
-    assert_eq!(reach.message_id, scene.target_message_id);
+    assert_eq!(reach.pressed_message_id, Some(scene.target_message_id));
+    assert_eq!(reach.opening, None);
     assert_eq!(fixture.restored_paths(&reach.checkpoint), [STEER_EDIT]);
     assert_eq!(scene.rewinds.load(Ordering::SeqCst), 0);
 }

@@ -4,7 +4,9 @@
 //! compaction is never a continue's opening: one left waiting for the run with no message beside
 //! it goes on to a next run of its own. A continue that finds a newer lead run, a turn its provider
 //! started, holding the session's turn gives way to that run: the run stays interrupted and its
-//! messages, marked nothing, go to that run, which takes them over as it runs.
+//! messages, marked nothing, go to that run, which takes them over as it runs. A continue whose run
+//! the cut of an earlier turn too long for the context window rolled back whole does not go on:
+//! what is left waiting for it opens a next run of its own.
 
 use std::sync::Arc;
 
@@ -54,10 +56,20 @@ impl QueueAdmission {
         {
             return Ok(());
         }
-        self.deps
+        if self
+            .deps
             .refused_turn_cuts
             .cut_refused_turn(session_id, Some(run_id))
-            .await;
+            .await
+        {
+            // The cut of an earlier turn too long for the context window rolled the run back whole
+            // and handed back what it took, so it does not go on: the messages left waiting for it
+            // open the session's next lead run instead; the run's reservation goes with `pending`.
+            self.release(run_id);
+            return self
+                .queue_rolled_back_run_waiting(session_id, run_id, provider_account_id)
+                .await;
+        }
         let execution_posture = self
             .deps
             .provider_sessions
@@ -215,8 +227,39 @@ impl QueueAdmission {
         }
     }
 
-    // Queues the session's next lead run for `own_run_items`, the reviews and plan messages left
-    // waiting for its interrupted lead run, which open a run of their own, pointing each at it, on
+    // Moves the lead items left waiting for `run_id`, which a cut rolled back whole, to the
+    // session's next lead run, on `provider_account_id`'s account, and starts that run; a lead run
+    // opened since takes them instead. Fails as a read or a write fails.
+    async fn queue_rolled_back_run_waiting(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        run_id: RunId,
+        provider_account_id: ProviderAccountId,
+    ) -> Result<(), QueueError> {
+        let next_run_id = {
+            let hold = self.hold_session_for_opening(session_id).await;
+            let waiting: Vec<QueueItemRecord> = self
+                .read_waiting(run_id)
+                .await?
+                .into_iter()
+                .filter(|item| item.child_handle.is_none())
+                .collect();
+            if waiting.is_empty() {
+                None
+            } else {
+                self.queue_own_run_items(&hold, &waiting, provider_account_id)
+                    .await?
+            }
+        };
+        if let Some(next_run_id) = next_run_id {
+            self.start(session_id, next_run_id);
+        }
+        Ok(())
+    }
+
+    // Queues the session's next lead run for `own_run_items`, the items left waiting for its
+    // interrupted lead run that open a run of their own (its reviews and plan messages, or all of
+    // them once a cut rolled that run back whole), pointing each at it, on
     // `provider_account_id`'s account, the one the interrupted run ran on, and answers its id to
     // start; a lead run opened since the interrupted run was read, such as a turn its provider
     // started, takes them instead as a live run, and nothing is answered. Called under `hold`;

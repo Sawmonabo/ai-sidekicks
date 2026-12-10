@@ -60,6 +60,7 @@ export const SESSION_EVENT_CATEGORY_RECORD = {
   "agent.intervention.expired": "interactiveRequest",
   "agent.intervention.failed": "interactiveRequest",
   "user.message.sent": "interactiveRequest",
+  "user.message.moved": "interactiveRequest",
   "question.asked": "interactiveRequest",
   "question.opened": "interactiveRequest",
   "question.canceled": "interactiveRequest",

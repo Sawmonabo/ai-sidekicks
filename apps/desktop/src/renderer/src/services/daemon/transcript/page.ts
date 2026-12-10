@@ -82,6 +82,7 @@ function runStampOf(row: TranscriptReadRow): TranscriptRunStamp | undefined {
     return undefined;
   }
   return {
+    runId: row.runId,
     position: row.position,
     epoch: row.epoch,
     ...(row.superseded === undefined ? {} : { superseded: row.superseded }),

@@ -339,6 +339,8 @@ pub enum RunMarker {
     ContextWindowExceeded {
         /// The run.
         run_id: RunId,
+        /// The provider's own id the turn's cut is asked before, where it named one.
+        cut_target_id: Option<FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>>,
     },
 }
 
@@ -557,7 +559,7 @@ impl RunMarker {
         match self {
             Self::ProviderInitialized { run_id, .. }
             | Self::WorkerShuttingDown { run_id, .. }
-            | Self::ContextWindowExceeded { run_id } => *run_id,
+            | Self::ContextWindowExceeded { run_id, .. } => *run_id,
         }
     }
 }

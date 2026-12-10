@@ -1,6 +1,7 @@
 // The run group fold, driven with no store and no React: the headers it stands, the folds a
 // person holds, and the window of a long run it lets through.
 
+import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import { describe, expect, it } from "vitest";
 import { type ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import { RunGroupFold } from "./run-group-fold.js";
@@ -45,7 +46,7 @@ function eventsOf(
     kind: row.kind,
     occurredAt: transcriptFixtureStampAt(index),
     payload: { sessionId: SESSION_ID, runId: row.runId },
-    runStamp: { position: index, epoch: 0 },
+    runStamp: { runId: row.runId as RunId, position: index, epoch: 0 },
   }));
 }
 

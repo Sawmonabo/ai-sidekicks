@@ -647,6 +647,7 @@ impl CodexFrameDelivery {
                 },
                 marker: RunMarker::ContextWindowExceeded {
                     run_id: turn_run.run_id,
+                    cut_target_id: FreeFormText::new(turn_id.to_owned()).ok(),
                 },
             };
             self.send(record, refusal, TURN_COMPLETED_METHOD).await;

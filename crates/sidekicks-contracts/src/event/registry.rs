@@ -145,6 +145,7 @@ session_event_types! {
         AgentInterventionExpired = "agent.intervention.expired",
         AgentInterventionFailed = "agent.intervention.failed",
         UserMessageSent = "user.message.sent",
+        UserMessageMoved = "user.message.moved",
         QuestionAsked = "question.asked",
         QuestionOpened = "question.opened",
         QuestionCanceled = "question.canceled",

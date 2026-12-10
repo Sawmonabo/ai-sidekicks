@@ -1280,6 +1280,24 @@ export interface UserMessageSentPayload {
   planMessage?: PlanMessage;
 }
 /**
+ * The `user.message.moved` payload: a message the person sent waits now for `run_id`, not the run
+ * its `user.message.sent` names, so its row takes that run and that run's standing at the move.
+ */
+export interface UserMessageMovedPayload {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The message's queue item, which its `user.message.sent` names.
+   */
+  queueItemId: QueueItemId;
+  /**
+   * The run that holds it now.
+   */
+  runId: RunId;
+}
+/**
  * The `agent.queueItem.created` payload: a message entered the queue. The words stay on
  * `user.message.sent`.
  */
@@ -1563,5 +1581,6 @@ export {
   validateQueueItemNotDeliveredReason,
   validateQueueItemSummary,
   validateSessionMessageTooLargeDetails,
+  validateUserMessageMovedPayload,
   validateUserMessageSentPayload,
 } from "../checks/run/queue.js";

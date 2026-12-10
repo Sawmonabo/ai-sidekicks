@@ -1,6 +1,7 @@
 // A long run for the cases about its window: one run's tool calls, each named for its place, with
 // a row that draws nothing at a steady interval, so a count that takes rows for calls is wrong.
 
+import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import { type ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import { SessionStore } from "#renderer/store/session/store.js";
 import {
@@ -37,7 +38,7 @@ export function longRunEvents(eventCount: number): readonly ProjectedSessionEven
       toolName: `tool_${String(index)}`,
       toolCallId: `call-${String(index)}`,
     },
-    runStamp: { position: index, epoch: 0 },
+    runStamp: { runId: LIVE_RUN_ID as RunId, position: index, epoch: 0 },
   }));
 }
 

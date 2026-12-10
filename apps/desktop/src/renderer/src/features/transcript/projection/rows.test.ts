@@ -1,3 +1,4 @@
+import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import { describe, expect, it } from "vitest";
 
 // The row-id namespace comes from the transcript scenario that declares it: a stem
@@ -45,7 +46,7 @@ function runEvent(
     sequence,
     kind,
     payload: { sessionId: SESSION_ID, runId },
-    runStamp: { position: sequence, epoch: 0 },
+    runStamp: { runId: runId as RunId, position: sequence, epoch: 0 },
   });
 }
 
@@ -127,7 +128,7 @@ describe("which payload member names a row's run", () => {
         expectedRunVersion: 1,
         clientIdempotencyKey: `${EVENT_ID_STEM}0001`,
       },
-      runStamp: { position: sequence, epoch: 0 },
+      runStamp: { runId: targetRunId as RunId, position: sequence, epoch: 0 },
     });
   }
 
@@ -162,7 +163,7 @@ describe("which payload member names a row's run", () => {
           parentRunId: RUN_ONE,
           agentId: AGENT_TWO,
         },
-        runStamp: { position: 0, epoch: 0 },
+        runStamp: { runId: RUN_TWO as RunId, position: 0, epoch: 0 },
       }),
     ]);
 

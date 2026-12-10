@@ -101,6 +101,7 @@ pub(crate) fn run_outcome_of(
         | SessionEventType::AgentInterventionExpired
         | SessionEventType::AgentInterventionFailed
         | SessionEventType::UserMessageSent
+        | SessionEventType::UserMessageMoved
         | SessionEventType::QuestionAsked
         | SessionEventType::QuestionOpened
         | SessionEventType::QuestionCanceled
