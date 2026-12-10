@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,8 +9,9 @@ use rusqlite::params;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::id::MachineId;
-use sidekicks_contracts::machine::settings::MachineSettings;
+use sidekicks_contracts::machine::settings::{MachineSettings, ProviderKnobs};
 use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::ExecutionMode;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::directory::{
@@ -21,6 +23,7 @@ use sidekicks_contracts::session::groups::SessionGroupId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
+use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
@@ -29,7 +32,9 @@ use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::registry::test_token;
 use sidekicks_provider::driver::session_control::StartingLevel;
 use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
-use sidekicks_provider::driver::test_registry::{first_provider, registry_of_first_provider};
+use sidekicks_provider::driver::test_registry::{
+    first_provider, registry_of_first_provider, second_provider,
+};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
@@ -109,6 +114,8 @@ pub(super) struct Fixture {
     _scratch: TempDir,
     _writes: mpsc::Receiver<sidekicks_workspace::managed::write_watcher::ManagedWorkspaceReport>,
     managed_workspaces: Arc<ManagedWorkspaceService>,
+    // The settings the creation reads, which a test changes.
+    settings: Arc<StoredSettings>,
     pub(super) creation: Arc<SessionCreation>,
 }
 
@@ -240,8 +247,23 @@ impl Fixture {
             _scratch: scratch,
             _writes: writes,
             managed_workspaces,
+            settings,
             creation,
         }
+    }
+
+    // Turns `provider` off for new sessions, the only provider with a knob set.
+    fn turn_off_for_new_sessions(&self, provider: ProviderId) {
+        let knobs = ProviderKnobs {
+            available_for_new_sessions: Some(false),
+            ..ProviderKnobs::default()
+        };
+        self.settings
+            .0
+            .lock()
+            .expect("the settings are not poisoned")
+            .provider_knobs = Record::new(BTreeMap::from([(provider, knobs)]))
+            .expect("a provider id is a record key");
     }
 
     /// The count `sql` reads.
@@ -580,6 +602,47 @@ async fn a_create_whose_caller_stops_waiting_still_activates_its_session() {
         fixture.text("SELECT state FROM sessions"),
         Some("active".to_owned())
     );
+}
+
+// Dies to the check of the provider's knob dropped: the chat is then born, its folder made, on a
+// provider turned off for new sessions.
+#[tokio::test]
+async fn a_lead_on_a_provider_turned_off_for_new_sessions_is_refused_and_nothing_lands() {
+    let fixture = Fixture::new().await;
+    fixture.turn_off_for_new_sessions(first_provider());
+
+    let refused = fixture
+        .creation
+        .create(chat_request(new_key()))
+        .await
+        .expect_err("a provider turned off for new sessions is refused");
+
+    assert_eq!(refusal_code(refused), RefusalCode::ProviderUnavailable);
+    assert_eq!(fixture.count("SELECT count(*) FROM sessions"), 0);
+    assert_eq!(
+        fixture.count("SELECT count(*) FROM session_create_requests"),
+        0
+    );
+    assert_eq!(
+        fixture.count("SELECT count(*) FROM repo_mounts WHERE managed_session_id IS NOT NULL"),
+        0
+    );
+}
+
+// Dies to a check that applies another provider's knob: only the second provider is turned off.
+#[tokio::test]
+async fn a_lead_on_a_provider_with_no_knob_set_is_created() {
+    let fixture = Fixture::new().await;
+    fixture.turn_off_for_new_sessions(second_provider());
+
+    let created = fixture
+        .creation
+        .create(project_request(new_key(), None))
+        .await
+        .expect("a provider with no knob set takes new sessions");
+
+    assert_eq!(created.state, SessionState::Active);
+    assert_eq!(fixture.count("SELECT count(*) FROM sessions"), 1);
 }
 
 fn refusal_of(error: SessionCreateError) -> DomainError {

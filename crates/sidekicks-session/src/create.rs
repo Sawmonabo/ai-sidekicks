@@ -214,8 +214,8 @@ pub struct SessionCreation {
 /// Why a create, or the finish of a session left provisioning, failed.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionCreateError {
-    /// A refusal sent with its code: `project.notFound`, `repoMount.notFound`,
-    /// `session.group.refused` or `session.notFound`.
+    /// A refusal sent with its code: `provider.unavailable`, `project.notFound`,
+    /// `repoMount.notFound`, `session.group.refused` or `session.notFound`.
     #[error(transparent)]
     Refused(#[from] DomainError),
     /// The lead's driver refused or failed, `agent.providerAxisInvalid` among its refusals, or the
@@ -360,10 +360,10 @@ impl SessionCreation {
     /// key, so a caller that stops waiting never leaves it part made. Refuses, writing nothing,
     /// `agent.providerAxisInvalid` for a provider no driver answers or a lead binding its driver's
     /// check refuses, `provider.account.notRegistered` for a lead whose provider has no account,
-    /// `project.notFound`, `repoMount.notFound` for a project with no attached folder that is not
-    /// cloning, and `session.group.refused` for a group of another project. A failure after
-    /// `session.created` leaves the session `provisioning` for a retry or the daemon's next start
-    /// to finish.
+    /// `provider.unavailable` for a provider turned off for new sessions, `project.notFound`,
+    /// `repoMount.notFound` for a project with no attached folder that is not cloning, and
+    /// `session.group.refused` for a group of another project. A failure after `session.created`
+    /// leaves the session `provisioning` for a retry or the daemon's next start to finish.
     pub async fn create(
         self: &Arc<Self>,
         request: SessionCreateRequest,
@@ -431,9 +431,10 @@ impl SessionCreation {
     }
 
     // What a session's birth reads and checks before its `session.created`, for `target` under
-    // `session_id`: the lead's driver and its check of the lead's binding, the agent's name, the
-    // provider's current account and the advisor the app picked, with no place and no name. Refuses
-    // as `create` says for the lead and its account.
+    // `session_id`: the lead's driver, whether its provider takes new sessions, the driver's check
+    // of the lead's binding, the agent's name, the provider's current account and the advisor the
+    // app picked, with no place and no name. Refuses as `create` says for the lead, its provider
+    // turned off for new sessions and its account.
     async fn prepare_birth<'request>(
         &self,
         target: CreateTarget<'request>,
@@ -442,6 +443,18 @@ impl SessionCreation {
         let lead = target.lead;
         let agent_id = AgentId::try_from(mint_uuid_v7()).expect("a minted UUID is an agent id");
         let driver = self.lead_driver(agent_id, &lead.provider_name)?;
+        let settings = self
+            .settings
+            .read_machine_settings()
+            .await
+            .map_err(SessionCreateError::Settings)?;
+        if !settings
+            .provider_knobs
+            .knobs_of(&lead.provider_name)
+            .is_available_for_new_sessions()
+        {
+            return Err(provider_turned_off(&lead.provider_name).into());
+        }
         driver.check_lead_binding(LeadBindingCheckParams {
             agent_id,
             model_id: lead.model_id.clone(),
@@ -450,11 +463,6 @@ impl SessionCreation {
         })?;
         let agent_name = self.providers.descriptor(&lead.provider_name)?.name;
         let account = self.resolve_account(&lead.provider_name).await?;
-        let settings = self
-            .settings
-            .read_machine_settings()
-            .await
-            .map_err(SessionCreateError::Settings)?;
         let app_values = settings
             .provider_settings
             .as_map()
@@ -833,6 +841,15 @@ pub(crate) fn project_folder_not_attached(project_id: ProjectId) -> DomainError 
         RefusalCode::RepoMountNotFound,
     )
     .with_detail(json!({ "projectId": project_id }))
+}
+
+// `provider.unavailable` for a lead whose provider is turned off for new sessions.
+fn provider_turned_off(provider: &ProviderId) -> DomainError {
+    DomainError::new(
+        "The provider is turned off for new sessions.",
+        RefusalCode::ProviderUnavailable,
+    )
+    .with_detail(json!({ "providerId": provider }))
 }
 
 fn read_recorded_create(

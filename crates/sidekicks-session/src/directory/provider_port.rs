@@ -14,7 +14,7 @@ use rusqlite::OptionalExtension;
 use serde_json::Map;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::machine::settings::{
-    MachineSettings, ProviderKnobValues, ProviderKnobs, ProviderRowValues, ProviderSettingValues,
+    MachineSettings, ProviderKnobValues, ProviderRowValues, ProviderSettingValues,
 };
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -25,7 +25,6 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::WorkspaceState;
 use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::TextError;
 use sidekicks_mcp::binding::resolver::McpAttributionTable;
 use sidekicks_mcp::binding::session_tool_servers::{
@@ -304,7 +303,10 @@ impl SessionDirectoryProviderPort {
             running_model,
         } = lead;
         let row_values = row_values_of(&standing.provider_settings, &binding.provider_name);
-        let helpers_at_once = helpers_at_once_of(&standing.provider_knobs, &binding.provider_name);
+        let helpers_at_once = standing
+            .provider_knobs
+            .knobs_of(&binding.provider_name)
+            .helpers_at_once_limit();
         let root = self
             .deps
             .project_records
@@ -740,14 +742,6 @@ impl SessionRelaunchListener for SessionDirectoryProviderPort {
 // The row values set in the app on `provider`'s rows, empty where none is set.
 fn row_values_of(settings: &ProviderSettingValues, provider: &ProviderId) -> ProviderRowValues {
     settings.as_map().get(provider).cloned().unwrap_or_default()
-}
-
-// How many helpers `provider` runs at once, `None` for no limit, as for a provider left unset.
-fn helpers_at_once_of(knobs: &ProviderKnobValues, provider: &ProviderId) -> Option<SafeInt<0>> {
-    knobs
-        .as_map()
-        .get(provider)
-        .and_then(ProviderKnobs::helpers_at_once_limit)
 }
 
 #[cfg(test)]

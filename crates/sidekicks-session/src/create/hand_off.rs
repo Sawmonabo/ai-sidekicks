@@ -338,7 +338,7 @@ impl SessionCreation {
     /// answers at once, leaving it as it reads; the birth runs whole in a task of its own under the
     /// key. Refuses `session.notFound` for a key no hand-off holds or a planning session gone,
     /// `project.notFound` for a planning project forgotten, and as `create` refuses for the lead,
-    /// its account and the project's folder.
+    /// its account, its provider turned off for new sessions and the project's folder.
     pub async fn create_handed_off(
         self: &Arc<Self>,
         key: ClientUuid,

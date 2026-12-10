@@ -127,6 +127,13 @@ impl ProviderKnobs {
 /// never reads `__proto__`, which its pattern excludes, and the schema refuses it too.
 pub type ProviderKnobValues = Record<ProviderId, ProviderKnobs>;
 
+impl Record<ProviderId, ProviderKnobs> {
+    /// `provider`'s knobs, every knob unset for a provider left out.
+    pub fn knobs_of(&self, provider: &ProviderId) -> ProviderKnobs {
+        self.as_map().get(provider).cloned().unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
