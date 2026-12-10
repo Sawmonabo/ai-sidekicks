@@ -145,10 +145,12 @@ async fn open_held_running_continuation(session: &mut TestCodexSession, folder: 
             .held_continuation_turn_ids
             .contains(CONTINUATION_TURN)
     );
-    let opened = session
-        .establishment(folder)
-        .open(established, UsageAxisCounts::default())
-        .await;
+    let opened = Box::pin(
+        session
+            .establishment(folder)
+            .open(established, UsageAxisCounts::default()),
+    )
+    .await;
     session.task.record = opened.record;
     session.task.routing = opened.routing;
     run_id

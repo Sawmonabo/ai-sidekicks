@@ -32,7 +32,7 @@ use sidekicks_session::interventions::service::InterventionService;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
-use sidekicks_session::run::read::{RunStateReader, read_run_provider};
+use sidekicks_session::run::read::RunStateReader;
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::restart::ResumedRunMove;
 use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions};
@@ -723,7 +723,10 @@ mod tests {
             .expect("the resumed runs are settled with no binding read");
 
         assert_eq!(fixture.item_state(item_id), RecordedQueueItemState::Queued);
-        assert_eq!(stored_run_state(&fixture.database, &run_id).0, "interrupted");
+        assert_eq!(
+            stored_run_state(&fixture.database, &run_id).0,
+            "interrupted"
+        );
     }
 
     // An unreadable record ends the messages waiting for the run not delivered once, in the run's

@@ -661,10 +661,7 @@ impl ProviderSessions {
         self.deps
             .resumed_runs
             .require_port()?
-            .take_resumed_runs(
-                driver,
-                ResumedRuns { session_id, runs },
-            )
+            .take_resumed_runs(driver, ResumedRuns { session_id, runs })
             .await
             .map_err(|cause| ProviderSessionError::ResumedRuns { session_id, cause })
     }

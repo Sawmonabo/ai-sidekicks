@@ -75,10 +75,12 @@ impl CodexDriver {
             .into());
         }
         let (handle, established) = parts.establishment.create(&params).await?;
-        let opened = parts
-            .establishment
-            .open(established, UsageAxisCounts::default())
-            .await;
+        let opened = Box::pin(
+            parts
+                .establishment
+                .open(established, UsageAxisCounts::default()),
+        )
+        .await;
         claim.install(opened.record.inbound.clone());
         self.spawn_session_task(parts, opened);
         Ok(handle)
@@ -123,7 +125,7 @@ impl CodexDriver {
             .await;
         }
         let answer_steer = established.take_answer_steer();
-        let opened = parts.establishment.open(established, prior_emitted).await;
+        let opened = Box::pin(parts.establishment.open(established, prior_emitted)).await;
         let inbound = opened.record.inbound.clone();
         claim.install(inbound.clone());
         self.spawn_session_task(parts, opened);
