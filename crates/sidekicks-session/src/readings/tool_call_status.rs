@@ -37,15 +37,15 @@ pub struct ToolCallStatuses {
     open_sessions: Arc<OpenSessions>,
 }
 
-// The held sessions behind one lock, and the runtime a held-back line's send is timed on.
+// Each session's statuses behind one lock, and the runtime a held-back line's send is timed on.
 struct HeldStatuses {
     runtime: Handle,
-    sessions: Mutex<HeldSessions>,
+    sessions: Mutex<StatusesBySession>,
 }
 
 // Each session's entry, every entry and armed send stamped from one counter, so a detach or a
 // send that outlived what it was armed for never reaches what is held after it.
-struct HeldSessions {
+struct StatusesBySession {
     next_stamp: u64,
     by_session: HashMap<SessionId, SessionStatuses>,
 }
@@ -78,7 +78,7 @@ impl ToolCallStatuses {
     pub fn new(pool: Arc<DatabaseReadPool>, open_sessions: &Arc<OpenSessions>) -> Self {
         let held = Arc::new(HeldStatuses {
             runtime: Handle::current(),
-            sessions: Mutex::new(HeldSessions {
+            sessions: Mutex::new(StatusesBySession {
                 next_stamp: 0,
                 by_session: HashMap::new(),
             }),
@@ -152,7 +152,7 @@ impl HeldStatuses {
     ) {
         let now = Instant::now();
         let mut sessions = self.lock();
-        let HeldSessions {
+        let StatusesBySession {
             next_stamp,
             by_session,
         } = &mut *sessions;
@@ -255,7 +255,7 @@ impl HeldStatuses {
         outlet: KeyedLatestValueOutlet<ToolCallId, ToolCallStatusUpdate>,
     ) -> (u64, LatestValueOutletId) {
         let mut sessions = self.lock();
-        let HeldSessions {
+        let StatusesBySession {
             next_stamp,
             by_session,
         } = &mut *sessions;
@@ -297,8 +297,8 @@ impl HeldStatuses {
         drop(released);
     }
 
-    fn lock(&self) -> MutexGuard<'_, HeldSessions> {
-        // Every change keeps the held sessions whole.
+    fn lock(&self) -> MutexGuard<'_, StatusesBySession> {
+        // Every change keeps each session's statuses whole.
         lock(&self.sessions)
     }
 }

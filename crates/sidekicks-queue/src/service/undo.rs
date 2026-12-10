@@ -484,8 +484,8 @@ impl RunQueue {
 
     // Closes the fork `driver` cut `session_id` onto, which no write recorded, and answers
     // `ForkUnrecorded` with `unrecorded`, or with the close's failure beside it where the fork
-    // still runs. The caller holds no lock the driver's close appends under, since Claude Code's
-    // close appends the closed runs' ends under the session's append lock.
+    // still runs. The caller holds no lock the driver's close appends under, since a driver's close
+    // may append the closed runs' ends under the session's append lock.
     async fn close_untaken_fork(
         &self,
         driver: Arc<dyn ProviderDriver>,

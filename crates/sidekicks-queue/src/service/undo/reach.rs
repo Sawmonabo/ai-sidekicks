@@ -146,7 +146,7 @@ pub enum TurnOpening {
         /// What it carried, which its transcript row shows.
         kind: QueuedOpeningKind,
     },
-    /// No queue item opened it: the provider began it, as Codex's answer to a question.
+    /// No queue item opened it: the provider began it itself, as when it answers a question.
     Unqueued,
 }
 

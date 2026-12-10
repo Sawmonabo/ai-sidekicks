@@ -271,7 +271,7 @@ pub(crate) async fn test_purge(
             Arc::new(|_: &SessionId| None),
             Arc::new(|_: &ProviderId| None),
         )),
-        reading_sessions: OpenSessions::new(&log.followers),
+        open_sessions: OpenSessions::new(&log.followers),
         execution_postures: Arc::new(ExecutionPostureService::new(
             home.path(),
             home.path().join("daemon.token"),

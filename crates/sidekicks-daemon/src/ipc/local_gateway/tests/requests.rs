@@ -3,9 +3,10 @@
 
 use rstest::rstest;
 use serde_json::{Value, json};
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 
-use super::{SESSION_TOKEN, assert_refusal, call, cancel_request, harness, lock, settle};
+use super::{HookCall, SESSION_TOKEN, assert_refusal, call, cancel_request, harness, lock, settle};
 
 #[tokio::test(start_paused = true)]
 async fn an_id_past_its_bound_is_refused_unechoed_and_the_connection_reads_on() {
@@ -139,4 +140,40 @@ async fn an_ordered_call_is_admitted_before_the_next_message_is_read() {
     let answer = connection.client.answer().await;
     assert_eq!(answer["result"], json!({}), "{answer}");
     assert_eq!(*lock(&harness.admitted), ["test.write"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_past_its_cap_is_refused_under_its_id_and_the_connection_reads_on() {
+    let harness = harness();
+    let mut connection = harness.connect(64 * 1024);
+
+    connection
+        .client
+        .send(&call(1, "test.oversized", &json!({})))
+        .await;
+    let refusal = connection.client.answer().await;
+    assert_eq!(refusal["id"], json!(1), "{refusal}");
+    assert_eq!(refusal["error"]["code"], json!(-32603), "{refusal}");
+    assert!(
+        refusal["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(&MAX_MESSAGE_BYTES.to_string())),
+        "{refusal}"
+    );
+
+    connection
+        .client
+        .send(&call(2, "test.read", &json!({})))
+        .await;
+    let answer = connection.client.answer().await;
+    assert_eq!(answer["id"], json!(2), "{answer}");
+    assert_eq!(answer["result"], json!({ "method": "test.read" }));
+    assert!(
+        !harness
+            .hooks
+            .of(connection.transport)
+            .iter()
+            .any(|hook| matches!(hook, HookCall::Disconnect(..))),
+        "the connection stays open"
+    );
 }

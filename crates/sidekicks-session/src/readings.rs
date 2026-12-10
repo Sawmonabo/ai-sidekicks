@@ -97,14 +97,14 @@ fn is_open(state: SessionState) -> bool {
 /// The sessions the readings hold readings for: those open now, one set every reading shares, so
 /// nothing is held for a session that closed and the set never outgrows the open sessions.
 pub struct OpenSessions {
-    held: Mutex<HeldSessions>,
+    held: Mutex<OpenSessionsAndReleases>,
     // Takes a session in at its create and lets it go at its close; dropped with the set.
     _lifetimes: FollowerAttachment,
 }
 
 // The open sessions and how each reading lets go of what it holds for one.
 #[derive(Default)]
-struct HeldSessions {
+struct OpenSessionsAndReleases {
     open: HashSet<SessionId>,
     releases: Vec<Box<dyn Fn(SessionId) + Send + Sync>>,
 }

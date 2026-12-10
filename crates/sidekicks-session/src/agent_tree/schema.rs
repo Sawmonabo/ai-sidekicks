@@ -18,14 +18,14 @@ CREATE TABLE agent_tree_nodes (
   subagent_id          TEXT NOT NULL,           -- the helper's id in its provider
   parent_subagent_id   TEXT,                    -- its parent's provider id; NULL under the lead
   parent_child_handle  TEXT REFERENCES agent_tree_nodes(child_handle), -- NULL under the lead
-  name                 TEXT,                    -- Codex's nickname; NULL on Claude
-  role                 TEXT,                    -- Claude's subagent type or Codex's agent role
-  provider_path        TEXT,                    -- the helper's path in Codex's tree; NULL on Claude
+  name                 TEXT,                    -- its nickname; NULL where its provider gives none
+  role                 TEXT,                    -- its type or role, as its provider names it
+  provider_path        TEXT,                    -- its path in its provider's tree, if any
   ask                  TEXT,                    -- the ask its first start named
   model_id             TEXT,                    -- the model its first start named
   effort               TEXT,                    -- the effort its first start named
-  -- The Claude call that started the newest own run, which an automatic resume names again; NULL
-  -- on Codex.
+  -- The provider's call that started the newest own run, which an automatic resume names again;
+  -- NULL where its provider resumes a helper without one.
   start_call_id        TEXT,
   own_run_id           TEXT NOT NULL,           -- the newest own run; its state
   started_at           TEXT NOT NULL,           -- the first own run's start

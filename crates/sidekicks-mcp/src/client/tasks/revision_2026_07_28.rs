@@ -10,7 +10,8 @@
 //!   with an empty list, and sampling with method-not-found, which fails a call; a task has no
 //!   way to carry that error back, so it is canceled instead of left waiting until its TTL, before
 //!   any of its other requests is asked, so none flashes on the card.
-//! - A task's input requests past the first 16 are ignored, as Claude Code ignores them.
+//! - A task's input requests past the first 16 are ignored, as a provider's own client ignores
+//!   them.
 
 use std::collections::BTreeMap;
 use std::error::Error;

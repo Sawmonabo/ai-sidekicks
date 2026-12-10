@@ -244,9 +244,9 @@ pub(crate) struct SessionPurgeDeps {
     pub(crate) recovery: Arc<RecoveryStatusTracker>,
     /// The session reads, which let go of the block cuts they kept for a purged session.
     pub(crate) sessions: Arc<SessionService>,
-    /// The sessions the latest readings hold, which let go everything held for a purged session
+    /// The open sessions the readings hold, which let go everything held for a purged session
     /// and drop anything published for it afterwards.
-    pub(crate) reading_sessions: Arc<OpenSessions>,
+    pub(crate) open_sessions: Arc<OpenSessions>,
     /// The runs' postures, which forget the level moves they kept for a purged session.
     pub(crate) execution_postures: Arc<ExecutionPostureService>,
     /// The questions, which forget the secret answers they kept in memory for a purged session.
@@ -393,7 +393,7 @@ impl SessionPurge {
             );
         }
         deps.sessions.forget_session_block_cuts(&session_id);
-        deps.reading_sessions.forget_purged_session(session_id);
+        deps.open_sessions.forget_purged_session(session_id);
         deps.execution_postures.forget_session(&session_id);
         deps.questions.forget_purged_session(session_id);
         deps.list_feed.refresh([session_id]);

@@ -135,7 +135,7 @@ pub(crate) fn build_stored_data_methods(start: StoredDataMethodsStart<'_>) -> St
         truncation: Arc::clone(&database.truncation),
         recovery: Arc::clone(&database.status),
         sessions: Arc::clone(&session_services.sessions),
-        reading_sessions: Arc::clone(&session_services.open_sessions),
+        open_sessions: Arc::clone(&session_services.open_sessions),
         execution_postures,
         questions: Arc::clone(&session_services.questions),
         stop_intent: Arc::clone(&stop_intent),

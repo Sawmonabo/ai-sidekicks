@@ -666,9 +666,9 @@ impl PermissionCheck {
     }
 }
 
-/// The id of the tool call `ask` holds as its card keeps it, where its provider named one: cut as
-/// Codex's tool rows cut their call ids, so the held call's row draws its mark; Claude Code draws
-/// no row for an id past the bound.
+/// The id of the tool call `ask` holds as its card keeps it, where its provider named one: cut to
+/// the bound a provider's tool rows cut their call ids to, so the held call's row draws its mark;
+/// a provider that draws no row for an id past the bound shows no mark there.
 pub(crate) fn card_tool_call_id(ask: &ProviderPermissionAsk) -> Option<ToolCallId> {
     ask.tool_call_id.as_deref().and_then(|id| {
         ToolCallId::new(cut_to_code_points(id, PROVIDER_WIRE_HANDLE_MAX_LEN).to_owned()).ok()

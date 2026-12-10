@@ -26,7 +26,7 @@ use sidekicks_contracts::jsonrpc::streaming::{
     SUBSCRIPTION_END_METHOD, SUBSCRIPTION_NOTIFY_METHOD, SubscriptionEndParams, SubscriptionId,
     SubscriptionNotifyParams,
 };
-use sidekicks_ipc::registry::EncodedValue;
+use sidekicks_ipc::registry::{DispatchError, EncodedValue};
 use sidekicks_ipc::stream::feed::{SendGate, SubscriptionClosed};
 use sidekicks_ipc::stream::subscriptions::{Subscription, SubscriptionFrame};
 use sidekicks_std::mutex_lock::lock;
@@ -45,7 +45,8 @@ const CONTENDED_PIECE_BYTES: u32 = 16_384;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct LaneKey(u64);
 
-/// Why a message could not be written for the wire; its connection closes.
+/// Why a message could not be written for the wire: one past its cap ends only its own call or
+/// subscription, and any other fault closes its connection.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MessageEncodeError {
     /// The message's JSON could not be written.
@@ -217,8 +218,9 @@ pub(crate) async fn write_pieces<W>(
 }
 
 /// Drives one subscription once its acknowledgment is written: each frame its gate lets through
-/// goes onto its lane, the end with CLOSE; a canceled subscription's lane is aborted. A message
-/// past its cap closes the connection.
+/// goes onto its lane, the end with CLOSE; a canceled subscription's lane is aborted. A value past
+/// its cap ends the subscription refused; any other message that cannot be written closes the
+/// connection.
 pub(crate) async fn drive_subscription(
     outbox: Arc<Outbox>,
     close: Arc<ConnectionClose>,
@@ -232,7 +234,7 @@ pub(crate) async fn drive_subscription(
     let Some(gate) = outbox.gate(key) else {
         return;
     };
-    loop {
+    let end = loop {
         match subscription.next_frame(&gate).await {
             Some(SubscriptionFrame::Notify(value)) => {
                 match encode_notify(*subscription.subscription_id(), value) {
@@ -245,32 +247,34 @@ pub(crate) async fn drive_subscription(
                             after_written: AfterWritten::Nothing,
                         },
                     ),
-                    Err(error) => {
-                        close.fail(SupervisionDisconnectReason::ServerClose, &error);
-                        return;
-                    }
+                    Err(error) => match error.into_past_cap_fault() {
+                        Ok(fault) => break subscription.end_refused(fault),
+                        Err(error) => {
+                            close.fail(SupervisionDisconnectReason::ServerClose, &error);
+                            return;
+                        }
+                    },
                 }
             }
-            Some(SubscriptionFrame::End(end)) => {
-                match encode_end(&end) {
-                    Ok(message) => outbox.push_subscription_lane(
-                        key,
-                        OutgoingMessage {
-                            remaining: message,
-                            closes_lane: true,
-                            permit: None,
-                            after_written: AfterWritten::LaneClosed(subscription),
-                        },
-                    ),
-                    Err(error) => close.fail(SupervisionDisconnectReason::ServerClose, &error),
-                }
-                return;
-            }
-            None => {
-                outbox.abort_lane(key, subscription);
-                return;
-            }
+            Some(SubscriptionFrame::End(end)) => break Some(end),
+            None => break None,
         }
+    };
+    let Some(end) = end else {
+        outbox.abort_lane(key, subscription);
+        return;
+    };
+    match encode_end(&end) {
+        Ok(message) => outbox.push_subscription_lane(
+            key,
+            OutgoingMessage {
+                remaining: message,
+                closes_lane: true,
+                permit: None,
+                after_written: AfterWritten::LaneClosed(subscription),
+            },
+        ),
+        Err(error) => close.fail(SupervisionDisconnectReason::ServerClose, &error),
     }
 }
 
@@ -290,6 +294,18 @@ pub(crate) fn encode_response(
 ) -> Result<Bytes, MessageEncodeError> {
     let result = RawValue::from_string(String::from_utf8(value.json)?)?;
     encode_message(&JsonRpcMessage::Response { id, result }, value.attachments)
+}
+
+impl MessageEncodeError {
+    /// The internal fault a message past its cap answers its own call or ends its own subscription
+    /// with, naming the cap and the size; any other error is given back, to close the connection.
+    pub(crate) fn into_past_cap_fault(self) -> Result<DispatchError, Self> {
+        if matches!(self, Self::Framing(FramingError::MessageTooLarge { .. })) {
+            Ok(DispatchError::Internal(Box::new(self)))
+        } else {
+            Err(self)
+        }
+    }
 }
 
 impl Outbox {
