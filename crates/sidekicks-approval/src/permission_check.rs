@@ -252,6 +252,7 @@ impl PermissionCheck {
             .await?;
         let designed = answer_provider_ask(
             &ask.action,
+            ask.is_asked_by_rule,
             reading.command_refusal,
             &self.deps.agent_memory_folder,
         )

@@ -35,10 +35,17 @@ impl OwnerFolderWork {
     }
 
     /// Spawns `task` off its caller's path on the current runtime, ended where it stands by
-    /// [`OwnerFolderWork::cut`], and at once when spawned after it.
+    /// [`OwnerFolderWork::cut`], and never polled once the cut fired, so no file work begins past
+    /// it.
     pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        self.tracker
-            .spawn(self.cut.clone().run_until_cancelled_owned(task));
+        let cut = self.cut.clone();
+        self.tracker.spawn(async move {
+            tokio::select! {
+                biased;
+                () = cut.cancelled() => {}
+                () = task => {}
+            }
+        });
     }
 
     /// Ends every task [`OwnerFolderWork::spawn`] started where it stands, before the first await.

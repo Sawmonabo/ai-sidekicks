@@ -164,30 +164,31 @@ pub(in crate::service::undo) fn read_cut_messages(
             ReachedRow::Item(item) => *item,
             ReachedRow::TurnStart => {
                 if is_reach {
-                    opening = Some(match *turn_opening_id {
-                        Some(queue_item_id) => TurnOpening::Queued {
+                    opening = match *turn_opening_id {
+                        Some(queue_item_id) => QueuedOpeningKind::of(
+                            &items
+                                .get(&queue_item_id)
+                                .map_err(QueueError::from)?
+                                .ok_or(ConversationCutError::MessageNotQueued)?
+                                .body,
+                        )
+                        .map(|kind| TurnOpening::Queued {
                             queue_item_id,
-                            kind: QueuedOpeningKind::of(
-                                &items
-                                    .get(&queue_item_id)
-                                    .map_err(QueueError::from)?
-                                    .ok_or(ConversationCutError::MessageNotQueued)?
-                                    .body,
-                            ),
-                        },
-                        None => TurnOpening::Unqueued,
-                    });
+                            kind,
+                        }),
+                        None => Some(TurnOpening::Unqueued),
+                    };
                 }
                 continue;
             }
         };
         let queue_item_id = item.id;
         let body = item.body;
-        if is_reach {
+        if is_reach && let Some(kind) = QueuedOpeningKind::of(&body) {
             is_opened_by_its_row = true;
             opening = Some(TurnOpening::Queued {
                 queue_item_id,
-                kind: QueuedOpeningKind::of(&body),
+                kind,
             });
         }
         // A review or a plan's message is the daemon's, not the person's words, and a message the

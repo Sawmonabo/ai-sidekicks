@@ -739,15 +739,16 @@ mod tests {
     // An entry's owner reads as the person's for their own file and as no one's for an absent
     // entry, and a read the system refuses fails as `notReadable` rather than reading as not
     // owned. Killed by turning every failed read into `false`, and by refusing an absent entry.
-    #[cfg(unix)]
     #[test]
     fn an_owner_read_the_system_refuses_fails_and_an_absent_entry_is_not_owned() {
         use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-        use sidekicks_platforms::{is_superuser, make_unreadable};
+        use sidekicks_platforms::{
+            CAN_OPEN_INSIDE_UNREADABLE_FOLDER, is_superuser, make_unreadable,
+        };
 
         use super::read_entry_owner;
 
-        if is_superuser() {
+        if is_superuser() || CAN_OPEN_INSIDE_UNREADABLE_FOLDER {
             return;
         }
         let folder = tempfile::tempdir().expect("a temporary folder");

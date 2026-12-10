@@ -90,6 +90,9 @@ pub struct ProviderPermissionAsk {
     /// Whether the provider's own safety check flagged the call and offers no standing allow on
     /// it, so no rule in force answers it.
     pub is_provider_flagged: bool,
+    /// Whether one of the provider's own ask rules raised the ask, which an allowance the daemon
+    /// makes in the provider's place yields to, as the provider's own does.
+    pub is_asked_by_rule: bool,
     /// The held tool call's id, where the provider sent one.
     pub tool_call_id: Option<String>,
     /// The provider's prompt, where it sent one.

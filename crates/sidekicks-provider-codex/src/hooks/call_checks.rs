@@ -349,6 +349,7 @@ impl CodexCallChecks {
                 // daemon keeps; no project file is written from it.
                 rule_scopes: vec![RememberedScopeKind::Session],
                 is_provider_flagged: false,
+                is_asked_by_rule: false,
                 tool_call_id: input.tool_use_id.clone(),
                 prompt: None,
                 correction_of: None,

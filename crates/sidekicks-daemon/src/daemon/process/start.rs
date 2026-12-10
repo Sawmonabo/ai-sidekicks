@@ -606,14 +606,16 @@ impl DaemonProcess {
         );
         // Settles what the last stop left before any other follow of the log or any folder watch
         // starts.
-        self.recovery
+        let has_recovery_run = self
+            .recovery
             .as_ref()
             .expect("the recovery pass is built with the start's inputs")
             .run(&self.work_stop)
             .await;
-        // A recovery pass the stop ended may have left a damaged session unmarked, so the
-        // capture's pass is left for the stop to cut, and the next start lists those turn ends.
-        if !self.work_stop.is_cancelled() {
+        // A recovery pass the stop ended or that failed may have left a damaged session unmarked,
+        // so the capture's pass is left for the stop to cut, and the next start lists those turn
+        // ends.
+        if has_recovery_run {
             recovery_ran.notify_one();
         }
         // Right after the recovery pass, so the sweep reads what the last stop left before the

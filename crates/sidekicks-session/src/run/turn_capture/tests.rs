@@ -2,17 +2,20 @@ use std::ffi::OsString;
 use std::future::ready;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rusqlite::OptionalExtension as _;
 use sidekicks_contracts::event::envelope::SourcePosition;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::transcript::turn_attribution::TURN_END_EVENT_TYPES;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
 use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
@@ -183,6 +186,45 @@ async fn a_turn_end_whose_capture_fails_is_named_by_the_dry_run_and_a_captured_o
             turn_end(3, UncapturedTurnCause::ServiceStopped, None),
         ]
     );
+}
+
+// Killed by a start whose pass fails on one turn end that does not read, one that panics on an
+// instant past the last one jiff holds, and one that moves the run's mark past either: turn 1's
+// end lies past that instant, turn 2's is no instant at all, turn 3's reads, and none had a
+// capture, so settling turn 3 would move the mark past the two damaged ones.
+#[tokio::test]
+async fn a_damaged_turn_end_fails_no_start_and_holds_its_runs_mark() {
+    let fixture = Fixture::new().await;
+    for turn_number in 1..=3 {
+        fixture.start_turn(fixture.run_id).await;
+        fixture.end_turn(fixture.run_id, turn_number).await;
+    }
+    let damage = format!(
+        "UPDATE session_events SET occurred_at = ?1
+          WHERE run_id = ?2 AND turn_number = ?3 AND type IN ({})",
+        sql_list_of(TURN_END_EVENT_TYPES)
+    );
+    for (occurred_at, turn_number) in [("9999-12-31T00:00:00.000Z", 1), ("not an instant", 2)] {
+        let changed = fixture
+            .database
+            .reader()
+            .execute(
+                &damage,
+                rusqlite::params![occurred_at, fixture.run_id.to_string(), turn_number],
+            )
+            .expect("the test damages the turn end");
+        assert_eq!(changed, 1, "turn {turn_number}'s end is damaged");
+    }
+
+    let capture = fixture.capture();
+    let capturing = capture.start(&fixture.log.followers, ready(()));
+    tokio::time::timeout(Duration::from_secs(60), capture.wait_for_last_run())
+        .await
+        .expect("the start's pass ends")
+        .expect("the start lists the turn ends that read");
+    stop(capturing).await;
+
+    assert_eq!(fixture.turn_end_mark(), None);
 }
 
 // Stops `capturing` as the daemon's stop does: the captures first, then their cut and the runs'

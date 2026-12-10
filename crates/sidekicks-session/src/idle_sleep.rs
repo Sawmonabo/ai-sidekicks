@@ -251,7 +251,7 @@ impl SessionIdleSleep {
     /// Takes up each session the stored schedules name, counted asleep unless already followed
     /// awake: its recurring jobs past their expiry are dropped and its rows rewritten without them,
     /// its resume is begun, never awaited, while it keeps a live one, and the wake of its next
-    /// one-shot fire is armed otherwise; then schedules the check every five minutes. Fails when
+    /// one-shot job is armed otherwise; then schedules the check every five minutes. Fails when
     /// the stored schedules do not read or the scheduler refuses the check.
     pub async fn start(&self) -> Result<(), IdleSleepError> {
         let stored = self

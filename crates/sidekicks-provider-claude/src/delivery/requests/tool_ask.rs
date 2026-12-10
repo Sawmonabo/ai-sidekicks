@@ -3,7 +3,7 @@
 //! would do and handed to the approval pipeline once its run admits it. An ask its run does not
 //! admit is denied, so Claude Code never waits on an ask no card will answer.
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sidekicks_provider::port::permission_ask::ProviderPermissionAsk;
 
 use super::answers::{
@@ -53,11 +53,9 @@ impl ClaudeInboundRequests {
                 .await;
             return;
         }
-        let flags = Map::from_iter([(
-            "suppress_always_allow_rule".to_owned(),
-            Value::Bool(ask.suppress_always_allow_rule == Some(true)),
-        )]);
-        let reading = read_claude_ask_action(&tool_name, &input, &flags);
+        let is_flagged = ask.suppress_always_allow_rule == Some(true);
+        let reason = ask.decision_reason_type.as_deref();
+        let reading = read_claude_ask_action(&tool_name, &input, is_flagged, reason);
         let prompt = ask.title.filter(|title| !title.is_empty()).or(ask
             .description
             .filter(|description| !description.is_empty()));
@@ -105,6 +103,7 @@ impl ClaudeInboundRequests {
             action: reading.action,
             rule_scopes: reading.rule_scopes,
             is_provider_flagged: reading.is_provider_flagged,
+            is_asked_by_rule: reading.is_asked_by_rule,
             tool_call_id,
             prompt,
             correction_of: None,

@@ -4,7 +4,8 @@
 //! and a sleeping session wakes two minutes before it. A recurring job holds the session for as
 //! long as the provider reports it, with no time of the daemon's own, since its runs are the
 //! provider's to make and a sleeping session's job makes none. The idle sleep stores a session's
-//! fires as its driver reports them, replacing its rows whole when they changed.
+//! fires as its driver reports them, replacing its rows whole when they changed. A fire with no
+//! job id is a wake-up, which a resume never brings back, so it wakes no sleeping session.
 
 use std::borrow::Cow;
 use std::error::Error;
@@ -189,14 +190,18 @@ pub(super) fn holds_awake(schedule: &KeptSchedule, now: Timestamp) -> bool {
 }
 
 /// The earliest instant one of `schedules` wakes its sleeping session: two minutes before its next
-/// one-shot fire after `now`; `None` when none is ahead. A recurring job books no wake: its session
-/// is resumed at once instead.
+/// one-shot job's fire after `now`; `None` when none is ahead. A recurring job books no wake: its
+/// session is resumed at once instead. A fire with no job id books none either: it is a wake-up,
+/// which a resume does not bring back, so nothing would fire.
 pub(super) fn next_wake_at(schedules: &[KeptSchedule], now: Timestamp) -> Option<Timestamp> {
     schedules
         .iter()
         .filter_map(|schedule| match schedule {
-            KeptSchedule::Once { fires_at, .. } => (*fires_at > now).then_some(*fires_at),
-            KeptSchedule::Recurring { .. } => None,
+            KeptSchedule::Once {
+                fires_at,
+                job_id: Some(_),
+            } => (*fires_at > now).then_some(*fires_at),
+            KeptSchedule::Once { job_id: None, .. } | KeptSchedule::Recurring { .. } => None,
         })
         .min()
         .map(|fire| shifted(fire, -FIRE_MARGIN))

@@ -46,7 +46,10 @@ use super::{
 };
 use crate::daemon::release_version::this_build_release_version;
 use crate::daemon::schema::schema_parts;
-use crate::ipc::handlers::driver::{DRIVER_METHODS_STATEMENT_CAPACITY, DriverMethodSources};
+use crate::ipc::handlers::driver::DriverMethodSources;
+
+/// The statements each read connection of the tests keeps prepared.
+const READ_STATEMENT_CAPACITY: usize = 2;
 
 // A session on the first provider over the driver `driver` builds on the session's binding
 // store, whose stored leg holds its `tracker` server on and whose one live leg reads it as
@@ -297,7 +300,7 @@ async fn session_reading(
         sources: Arc::new(DriverMethodSources {
             pool: Arc::new(DatabaseReadPool::new(
                 database.path(),
-                DRIVER_METHODS_STATEMENT_CAPACITY,
+                READ_STATEMENT_CAPACITY,
             )),
             providers: Arc::new(registry_of_first_provider(Arc::new(driver(bindings)))),
             read_damaged_from_sequence: Arc::new(|_: &SessionId| None),

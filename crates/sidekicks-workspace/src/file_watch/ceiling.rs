@@ -1,11 +1,12 @@
 //! The system's ceiling on watches: what it refused, and the retry that watches it all again once
-//! there is room, as often as the ceiling is reached.
+//! there is room and walks again what it missed, as often as the ceiling is reached.
 
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::io;
+use std::mem;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use notify::{ErrorKind, Watcher};
@@ -15,8 +16,8 @@ use sidekicks_std::mutex_lock::lock;
 use tokio_util::sync::CancellationToken;
 
 use super::root_watchers::RootWatchers;
-use super::walk::ROOT_MODE;
-use super::whole_seconds_now;
+use super::walk::{ROOT_MODE, WalkRequest};
+use super::{FileWatch, whole_seconds_now};
 
 /// How long the watch waits after the ceiling refused a watch before it tries again.
 pub(super) const CEILING_RETRY_WAIT: Duration = Duration::from_secs(5);
@@ -104,6 +105,50 @@ pub(super) async fn retry_after_ceiling<W: Watcher + Send + 'static>(
             // Still no room.
             Ok(None) => {}
             Err(failure) => return Some(CeilingRetryOutcome::Interrupted(failure)),
+        }
+    }
+}
+
+impl<W: Watcher + Send + 'static> FileWatch<W> {
+    /// Once the ceiling refused a watch, tries again after a wait, on a task the watch tracks,
+    /// until every refused root is watched or refused for another reason; one retry waits at a
+    /// time, and the task ends with the watch.
+    pub(super) fn retry_after_ceiling(&mut self) {
+        if self.is_ceiling_retry_waiting {
+            return;
+        }
+        self.is_ceiling_retry_waiting = true;
+        let watcher = Arc::downgrade(&self.watcher);
+        let misses = Arc::downgrade(&self.ceiling_misses);
+        let stop = self.retry_stop.clone();
+        let outcomes = self.ceiling_retry_sender.clone();
+        self.retries.spawn(async move {
+            let Some(outcome) = retry_after_ceiling(watcher, misses, stop).await else {
+                return;
+            };
+            // A watch dropped meanwhile reads nothing more.
+            if outcomes.send(outcome).await.is_err() {
+                tracing::debug!("a file watch ended before its retry after the ceiling was told");
+            }
+        });
+    }
+
+    /// The retry found room: the watch is complete again, and every root a watch was refused or
+    /// skipped under is walked again, its folders watched and what changed since the first
+    /// refusal told; a refusal on the way records it again and tells `Incomplete` again.
+    pub(super) fn walk_ceiling_misses(&mut self) {
+        self.is_ceiling_retry_waiting = false;
+        let (roots, since) = {
+            let mut misses = lock(&self.ceiling_misses);
+            (mem::take(&mut misses.roots), misses.since.take())
+        };
+        for root in roots {
+            self.queue_walk(WalkRequest {
+                start: root.clone(),
+                root,
+                rearms_root: false,
+                modified_since: since,
+            });
         }
     }
 }

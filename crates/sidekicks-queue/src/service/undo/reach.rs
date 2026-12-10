@@ -334,16 +334,14 @@ impl UndoReach {
 }
 
 impl QueuedOpeningKind {
-    fn of(body: &QueueItemBody) -> Self {
+    // What `body` carried as its turn's opening; `None` for a compaction, which carries nothing
+    // the ask could name and opens no turn with a message.
+    fn of(body: &QueueItemBody) -> Option<Self> {
         match body {
-            QueueItemBody::Message(message) => Self::Message(message.content.clone()),
-            QueueItemBody::Review { target } => Self::Review(*target),
-            QueueItemBody::PlanMessage { text, .. } => Self::PlanMessage(text.clone()),
-            // A turn's opening and a sent message are only ever an item a driver was handed:
-            // `DriverOpening::of` makes none of a compaction, which writes no sent message.
-            QueueItemBody::Compaction {} => {
-                unreachable!("no turn opened with a compaction and none was sent as a message")
-            }
+            QueueItemBody::Message(message) => Some(Self::Message(message.content.clone())),
+            QueueItemBody::Review { target } => Some(Self::Review(*target)),
+            QueueItemBody::PlanMessage { text, .. } => Some(Self::PlanMessage(text.clone())),
+            QueueItemBody::Compaction {} => None,
         }
     }
 }
