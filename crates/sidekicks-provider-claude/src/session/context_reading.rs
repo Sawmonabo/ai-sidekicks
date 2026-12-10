@@ -529,6 +529,28 @@ pub(crate) fn compose_claude_context_read(
     })
 }
 
+/// The names a `get_context_usage` `reply` lists the session's tool-server tools under
+/// (`mcpTools[].name`), the names Claude Code delivers them to its model under, in the reply's
+/// order; none for a reply that lists none or does not read.
+pub(crate) fn read_claude_delivered_tool_names(reply: Option<&RawValue>) -> Vec<String> {
+    let Some(reply) = reply else {
+        return Vec::new();
+    };
+    let reply =
+        <ClaudeContextReply as Lenient>::read(&mut serde_json::Deserializer::from_str(reply.get()))
+            .ok()
+            .flatten();
+    reply
+        .and_then(|reply| reply.mcp_tools)
+        .map_or_else(Vec::new, |tools| {
+            tools
+                .0
+                .into_iter()
+                .filter_map(|tool| tool.name.filter(|name| !name.is_empty()))
+                .collect()
+        })
+}
+
 // `files`, each named as the person's own where `person_files` stand in for it, a file then named
 // twice kept once with both counts: the person's `CLAUDE.md` under the one-line import of it that
 // stands in for it where the system refuses a file link, whose tokens are theirs to read.

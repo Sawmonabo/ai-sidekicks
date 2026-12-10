@@ -33,7 +33,8 @@ use sidekicks_mcp::binding::session_tool_servers::{
 use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_provider::driver::ports::SessionRelaunchListener;
 use sidekicks_provider::driver::session_control::{
-    CreateSessionParams, DriverResumeResult, SessionAccountPin, SessionToolServer, SubagentPolicy,
+    CreateSessionParams, DriverResumeResult, SessionAccountPin, SessionToolServer,
+    SubagentDefinition, SubagentPolicy,
 };
 use sidekicks_provider::driver::{
     AccountFoldersError, ProviderAccountFolders, ProviderAccountReader, ProviderDescriptorLookup,
@@ -340,10 +341,9 @@ impl SessionDirectoryProviderPort {
                 .options
                 .map_or_default(|options| options.as_slice().to_vec()),
             row_values,
-            // No saved agent definition reaches a spawn yet.
             subagent_policy: Some(SubagentPolicy::from_helper_limit(
                 helpers_at_once,
-                Vec::new(),
+                read_spawn_subagent_definitions(),
             )),
             callback_tools: Some((self.deps.callback_tools)(
                 descriptor.and_then(|descriptor| descriptor.own_wake_up_tool),
@@ -737,6 +737,13 @@ impl SessionRelaunchListener for SessionDirectoryProviderPort {
         }
         .boxed()
     }
+}
+
+/// The saved agent definitions a session's spawn hands its provider as helpers, which a read of the
+/// names the session knows offers too, so both offer the same agents. Answers none: no saved agent
+/// definition reaches a spawn.
+pub fn read_spawn_subagent_definitions() -> Vec<SubagentDefinition> {
+    Vec::new()
 }
 
 // The row values set in the app on `provider`'s rows, empty where none is set.

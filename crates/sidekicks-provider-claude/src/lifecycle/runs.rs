@@ -1,6 +1,9 @@
 //! A run on Claude Code: its start, the answer to a plan's verdict, the session goal's send, the
 //! context compaction, and the command list and the agents the session offers, a live session's as
-//! its process declared them and a resting one's read afresh.
+//! its process declared them and a resting one's read afresh, and the names its tools are delivered
+//! under.
+
+use std::sync::Arc;
 
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBinding, ProviderCommandBindingGroup,
@@ -24,7 +27,10 @@ use sidekicks_std::mutex_lock::lock;
 
 use super::ClaudeDriver;
 use crate::compaction::compact_claude_context;
+use crate::session::context_reading::read_claude_delivered_tool_names;
+use crate::session::state::LiveClaudeSession;
 use crate::session::ultracode::{apply_claude_ultracode, requested_claude_ultracode};
+use crate::spawn::launch::control_only::read_claude_context_usage;
 
 impl ClaudeDriver {
     /// Starts one run's turn on the session's live process: a message's words as typed with its
@@ -144,21 +150,24 @@ impl ClaudeDriver {
         &self,
         params: ListProviderCommandsParams,
     ) -> Result<ProviderCommandBindingGroup, DriverError> {
-        let (group, _agents) = self
+        let (group, _agents, _live) = self
             .read_listing(params.session_id, params.binding, params.run_id, &[])
             .await?;
         Ok(group)
     }
 
-    /// Every name the session knows on Claude Code: the entries `list_provider_commands` lists and
-    /// the agents the process offers, a live session's as its `initialize` reply declared them and
-    /// a resting session's from the one process its command list starts, offered the params'
-    /// helpers. Fails as `list_provider_commands` fails.
+    /// Every name the session knows on Claude Code: the entries `list_provider_commands` lists,
+    /// the agents the process offers and the names its tool-server tools are delivered under. A
+    /// live session's agents are as its `initialize` reply declared them, and its tool names are
+    /// read from its process with one `get_context_usage` (`mcpTools`); a resting session's come
+    /// from the one process its command list starts, offered the params' helpers, which loads no
+    /// tool server, so it reports no tool names. Fails as `list_provider_commands` fails and as the
+    /// live context read fails; a build that refuses that read reports no tool names.
     pub(crate) async fn list_known_names(
         &self,
         params: KnownNamesParams,
     ) -> Result<ProviderKnownNames, DriverError> {
-        let (group, agents) = self
+        let (group, agents, live) = self
             .read_listing(
                 params.session_id,
                 params.binding,
@@ -166,34 +175,51 @@ impl ClaudeDriver {
                 &params.subagent_definitions,
             )
             .await?;
+        let tool_names = match live {
+            Some(live) => {
+                let usage = read_claude_context_usage(&*live.channel).await?;
+                read_claude_delivered_tool_names(usage.as_deref())
+            }
+            None => Vec::new(),
+        };
         Ok(ProviderKnownNames {
             entries: group.entries,
             agents,
+            tool_names,
         })
     }
 
-    // The session's command group with `run_id` and `binding`, and the agents it offers: a live
-    // session's as its process declared them, once any restart in flight settles; a resting
-    // session's from one process that keeps nothing, offered `offered` as its agents, which
-    // concurrent reads offering the same helpers share and none keeps.
+    // The session's command group with `run_id` and `binding`, the agents it offers, and its live
+    // process where one runs: a live session's as its process declared them, once any restart in
+    // flight settles; a resting session's from one process that keeps nothing, offered `offered`
+    // as its agents, which concurrent reads offering the same helpers share and none keeps.
     async fn read_listing(
         &self,
         session_id: SessionId,
         binding: ProviderCommandBinding,
         run_id: Option<RunId>,
         offered: &[SubagentDefinition],
-    ) -> Result<(ProviderCommandBindingGroup, Vec<ProviderAgent>), DriverError> {
+    ) -> Result<
+        (
+            ProviderCommandBindingGroup,
+            Vec<ProviderAgent>,
+            Option<Arc<LiveClaudeSession>>,
+        ),
+        DriverError,
+    > {
         let parts = self.parts()?;
         let handshakes = &parts.run_start.handshakes;
         if let Some(live) = parts.slots().live_after_transitions(session_id).await {
             let group =
                 handshakes.enumerate_provider_commands(session_id, binding, run_id, &live)?;
-            return Ok((group, live.initialize.agents.clone()));
+            let agents = live.initialize.agents.clone();
+            return Ok((group, agents, Some(live)));
         }
-        parts
+        let (group, agents) = parts
             .resting_listings
             .read(session_id, binding, run_id, offered)
-            .await
+            .await?;
+        Ok((group, agents, None))
     }
 
     /// Sends `/goal` with `goal_text`, or its clear with none: as the session's own run, which

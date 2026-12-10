@@ -306,28 +306,28 @@ impl ClaudeShortProcess {
             .response)
     }
 
-    /// Reads the process's context usage; `None` where Claude Code refused the read, which a build
-    /// without it does, so no window is ever guessed. Fails as any other request does.
-    pub(crate) async fn read_context_usage(
-        &self,
-    ) -> Result<Option<Box<RawValue>>, ClaudeSessionError> {
-        match self
-            .process
-            .send_control_request(ClaudeControlRequest::GetContextUsage {
-                detail: ClaudeContextUsageDetail::Summary,
-            })
-            .await
-        {
-            Ok(answer) => Ok(answer.response),
-            Err(ClaudeSessionError::ControlRequestRefused { .. }) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
     /// Closes the process as a session closes: its input closed, then stopped past the request
     /// deadline.
     pub(crate) async fn close(self) {
         self.process.close().await;
+    }
+}
+
+/// Reads the context usage of the process behind `channel`, a short process or a session's live
+/// one; `None` where Claude Code refused the read, which a build without it does, so no window is
+/// ever guessed. Fails as any other request does.
+pub(crate) async fn read_claude_context_usage(
+    channel: &dyn ClaudeProcessChannel,
+) -> Result<Option<Box<RawValue>>, ClaudeSessionError> {
+    match channel
+        .send_control_request(ClaudeControlRequest::GetContextUsage {
+            detail: ClaudeContextUsageDetail::Summary,
+        })
+        .await
+    {
+        Ok(answer) => Ok(answer.response),
+        Err(ClaudeSessionError::ControlRequestRefused { .. }) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -453,7 +453,7 @@ pub(crate) async fn read_claude_model_catalog(
     let read = async {
         Ok::<_, ClaudeSessionError>(ClaudeModelCatalogReading {
             initialize: short.initialize().await?,
-            context_usage: short.read_context_usage().await?,
+            context_usage: read_claude_context_usage(&*short.process).await?,
         })
     }
     .await;

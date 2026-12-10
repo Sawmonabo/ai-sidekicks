@@ -32,7 +32,9 @@ use crate::session::transport::readings::{
     ClaudeReplyReserveReads, ClaudeSessionFolderReadRequest,
 };
 use crate::session::transport::user_message::{ClaudeWriteAttempt, compose_claude_user_frame};
-use crate::spawn::launch::control_only::{ClaudeShortProcess, ClaudeShortProcessArrival};
+use crate::spawn::launch::control_only::{
+    ClaudeShortProcess, ClaudeShortProcessArrival, read_claude_context_usage,
+};
 use crate::spawn::launch::initialize_reply::{
     read_claude_initialize_declaration, read_claude_listed_commands,
 };
@@ -214,7 +216,7 @@ async fn read_context_windows(
 ) -> Result<Vec<ClaudeModelContextRead>, ClaudeSessionError> {
     let mut reads = Vec::new();
     if !read_models.contains(model) {
-        let usage = short.read_context_usage().await?;
+        let usage = read_claude_context_usage(&*short.process).await?;
         let reported_model = usage
             .as_deref()
             .and_then(|usage| serde_json::from_str::<ContextUsageModel>(usage.get()).ok())
@@ -245,7 +247,7 @@ async fn read_context_windows(
             })
             .await;
         let usage = match moved {
-            Ok(_) => short.read_context_usage().await?,
+            Ok(_) => read_claude_context_usage(&*short.process).await?,
             Err(ClaudeSessionError::ControlRequestRefused { .. }) => None,
             Err(error) => return Err(error),
         };

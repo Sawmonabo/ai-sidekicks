@@ -360,9 +360,9 @@ impl CodexDriver {
         })
     }
 
-    /// Every name the session knows on Codex: the entries `list_provider_commands` lists, and no
-    /// agents, since Codex's app server lists no agent roles and an agent has no written form on
-    /// Codex. Fails as `list_provider_commands` fails.
+    /// Every name the session knows on Codex: the entries `list_provider_commands` lists, no
+    /// agents, since Codex's app server lists no agent roles, and no tool names, since Codex
+    /// reports no tool's model-visible name before a call. Fails as `list_provider_commands` fails.
     pub(crate) async fn list_known_names(
         &self,
         params: KnownNamesParams,
@@ -373,6 +373,7 @@ impl CodexDriver {
         Ok(ProviderKnownNames {
             entries,
             agents: Vec::new(),
+            tool_names: Vec::new(),
         })
     }
 

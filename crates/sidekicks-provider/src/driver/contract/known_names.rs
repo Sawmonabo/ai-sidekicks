@@ -1,5 +1,6 @@
 //! Every name a session knows on its provider, which a seed crossing to another provider is cleaned
-//! of: the provider's commands, skills and prompts, and the agents the session offers.
+//! of: the provider's commands, skills and prompts, the agents the session offers, and the names
+//! its tool-server tools are delivered under.
 
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBinding, ProviderCommandEntry,
@@ -30,12 +31,15 @@ pub struct ProviderAgent {
     pub description: Option<String>,
 }
 
-/// Every name a session knows on its provider: the entries its command list holds and the agents
-/// it offers, each in the provider's order.
+/// Every name a session knows on its provider: the entries its command list holds, the agents it
+/// offers and the names its tool-server tools are delivered under, each in the provider's order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderKnownNames {
     /// The commands, skills and prompts.
     pub entries: Vec<ProviderCommandEntry>,
     /// The agents.
     pub agents: Vec<ProviderAgent>,
+    /// The names the session's tool-server tools are delivered under, as the provider reports
+    /// them; none where the provider reports no tool's name before a call.
+    pub tool_names: Vec<String>,
 }

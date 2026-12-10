@@ -547,8 +547,8 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
 
     /// Every name the bound session knows on its provider, which a seed crossing to another
     /// provider is cleaned of (gated on `providerCommands`): the entries `list_provider_commands`
-    /// would list, live or at rest, and the agents the session offers. It reads the provider once
-    /// and holds nothing.
+    /// would list, live or at rest, the agents the session offers, and the names its tool-server
+    /// tools are delivered under, where the provider reports them. It holds nothing.
     fn list_known_names(
         &self,
         params: KnownNamesParams,
