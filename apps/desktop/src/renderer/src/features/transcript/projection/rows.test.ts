@@ -171,4 +171,31 @@ describe("which payload member names a row's run", () => {
     expect(row?.kind).toBe("run");
     expect(row?.kind === "run" ? row.runId : undefined).toBe(RUN_TWO);
   });
+
+  it("files a message moved while it waited under the run that took it, its payload kept", () => {
+    // The payload keeps the run the message was sent toward; the stamp names the run that took
+    // it. Reading the payload would draw the message in the old run's group, and a contract that
+    // held the two to agree would refuse the row.
+    const payload = {
+      sessionId: SESSION_ID,
+      queueItemId: `${EVENT_ID_STEM}0009`,
+      runId: RUN_ONE,
+      actor: USER,
+      message: "carry on",
+      firstWords: "carry on",
+    };
+    const [row] = rowsOf([
+      event({
+        sequence: 1,
+        kind: "user.message.sent",
+        payload,
+        runStamp: { runId: RUN_TWO as RunId, position: 1, epoch: 0 },
+        content: { status: "unavailable", reason: "absent" },
+      }),
+    ]);
+
+    expect(row?.kind === "run" ? row.runId : undefined).toBe(RUN_TWO);
+    expect(row?.payload).toStrictEqual(payload);
+    expect(row === undefined ? false : isContractTranscriptReadRow(row)).toBe(true);
+  });
 });
