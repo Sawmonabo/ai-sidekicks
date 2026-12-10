@@ -68,10 +68,10 @@ impl ClaudeHeldFigures {
         Arc::clone(&self.lock())
     }
 
-    /// Starts an empty store when `version` names another build than the one held. The store held
-    /// before any build was noted takes `version` and keeps its figures: the daemon's first
-    /// processes, whose figures were read beside them, ran on the build they report.
-    pub(crate) fn note_build(&self, version: &str) {
+    /// Starts an empty store when `version` names another build than the one held, and answers
+    /// the store of `version`. The store held before any build was noted takes `version`: its
+    /// figures were recorded only by reads whose own process reported that build.
+    pub(crate) fn note_build(&self, version: &str) -> Arc<ClaudeModelFigures> {
         let mut current = self.lock();
         let is_held_build = current.build_version.get().map(|held| held == version);
         match is_held_build {
@@ -87,6 +87,7 @@ impl ClaudeHeldFigures {
                 current.build_version.get_or_init(|| version.to_owned());
             }
         }
+        Arc::clone(&current)
     }
 
     /// Reads the figures of a session spawned on `legs` on `provider_account_id`'s account beside
@@ -94,7 +95,7 @@ impl ClaudeHeldFigures {
     /// a figure already held is not read again. Never fails: a failed read is recorded and held as
     /// its reason.
     pub(crate) fn read_creation_figures(
-        &self,
+        self: &Arc<Self>,
         legs: &ClaudeSpawnBoundLegs,
         provider_account_id: &ProviderAccountId,
     ) -> ClaudeHeldCommandChoices {
@@ -137,7 +138,7 @@ impl ClaudeHeldFigures {
     /// every session and Settings read waiting on the same folder and config folder. Fails with
     /// the read's failure, which is not held.
     pub(crate) async fn read_command_choices(
-        &self,
+        self: &Arc<Self>,
         place: &ClaudeSessionFolderReadRequest,
     ) -> ClaudeFigureResult<ClaudeCommandChoices> {
         let figures = self.current();
@@ -190,28 +191,30 @@ impl ClaudeHeldFigures {
     }
 
     // The one process that reads both creation figures, started by whichever figure is read
-    // first once a read turn is free, which records the context windows it read.
+    // first once a read turn is free, which notes the build it ran and records the context
+    // windows it read in that build's store.
     fn creation_read(
-        &self,
+        self: &Arc<Self>,
         figures: &Arc<ClaudeModelFigures>,
         place: &ClaudeSessionFolderReadRequest,
     ) -> CreationRead {
-        let starts = Arc::clone(&self.starts);
+        let held = Arc::clone(self);
         let figures = Arc::clone(figures);
         let place = place.clone();
-        let read_turns = Arc::clone(&self.read_turns);
         async move {
             // Taken before the read models are listed, so a read that waited skips what the reads
             // before it found.
-            let _turn = take_read_turn(&read_turns).await;
+            let _turn = take_read_turn(&held.read_turns).await;
             let read_models = figures.context_read_models(&place.spawn_environment);
             let environment = place.spawn_environment.clone();
             let model = place.model.clone();
-            let mut reading = starts
+            let mut reading = held
+                .starts
                 .read_creation_figures(place, read_models)
                 .await
                 .map_err(Arc::new)?;
-            figures.record_context_reads(&environment, std::mem::take(&mut reading.context_reads));
+            let store = held.note_build(&reading.build_version);
+            store.record_context_reads(&environment, std::mem::take(&mut reading.context_reads));
             Ok(CreationFigures {
                 command_choices: read_claude_command_choices(&reading),
                 reply_reserve: derive_claude_reply_reserve(&model, &reading.reply_reserve_reads),

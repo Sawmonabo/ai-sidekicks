@@ -594,9 +594,11 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
     }
 }
 
-// The version text a process's `get_binary_version` reply carries: the canonical version alone,
-// else the reply's text.
-async fn read_version_text(channel: &dyn ClaudeProcessChannel) -> Result<String, DriverError> {
+/// The version text a process's `get_binary_version` reply carries: the canonical version alone,
+/// else the reply's text. Fails as the request does.
+pub(crate) async fn read_version_text(
+    channel: &dyn ClaudeProcessChannel,
+) -> Result<String, DriverError> {
     let answer = channel
         .send_control_request(ClaudeControlRequest::GetBinaryVersion {})
         .await

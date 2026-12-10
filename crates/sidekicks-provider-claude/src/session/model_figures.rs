@@ -85,8 +85,8 @@ struct EndpointContextReads {
 
 /// The figures held for one installed Claude Code build.
 pub(crate) struct ClaudeModelFigures {
-    /// The build version these figures describe; unset until the daemon notes one, and then the
-    /// build the figures read before it ran on.
+    /// The build version these figures describe; unset until the daemon notes one, which a figure
+    /// read notes for its own process before it records a figure.
     pub(crate) build_version: OnceLock<String>,
     rules: PathRules,
     command_choices: HeldReads<ClaudeChoicesKey, ClaudeCommandChoices>,
