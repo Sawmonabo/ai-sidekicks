@@ -39,6 +39,20 @@ export function modelsFor(
 }
 
 /**
+ * A model's name as its driver lists it, from the first row with its id, or `undefined` where the
+ * catalog is unread or does not list it.
+ */
+export function modelNameFor(
+  catalog: DriverCatalogReading | undefined,
+  driverName: string,
+  modelId: string,
+): string | undefined {
+  return catalog === undefined
+    ? undefined
+    : modelsFor(catalog, driverName).find((model) => model.id === modelId)?.name;
+}
+
+/**
  * One model's effort vocabulary, on the row the choice names. `undefined` means the model
  * publishes none, so a form shows no effort control rather than an empty select.
  */

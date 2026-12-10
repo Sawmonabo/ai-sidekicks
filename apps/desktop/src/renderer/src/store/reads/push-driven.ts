@@ -20,7 +20,9 @@
 // signal synchronously from inside its own `subscribe`. `dispose()` beats all of it.
 //
 // A read built to retry its failures by itself takes its timed retries (`ReadRetries`) through the
-// scheduler, and its `failed` arm says whether it is still retrying or its retries are spent.
+// scheduler, and its `failed` arm says whether it is still retrying or its retries are spent. A
+// value that was read but is partly failed is shown as read and counts as a failed read all the
+// same, so its retries go on until a read comes back whole or they are spent.
 import type { Unsubscribe } from "#shared/preload-api.js";
 
 import { Emitter } from "#renderer/lib/emitter.js";
@@ -69,6 +71,12 @@ export interface PushDrivenReadOptions<TValue> {
    * event. Absent, a failure waits for an event at once.
    */
   readonly shouldRetryFailedReads?: boolean;
+  /**
+   * Whether a value that was read still counts as a failed read for the timed retries, as a reply
+   * one of whose parts failed does; the value is shown all the same. Absent, every value read
+   * counts as a read that worked.
+   */
+  readonly isPartlyFailed?: (value: TValue) => boolean;
 }
 
 /**
@@ -230,7 +238,13 @@ export class PushDrivenRead<TValue> {
       if (round.signal.aborted) {
         return;
       }
-      this.#retries?.noteRead();
+      if (this.#options.isPartlyFailed?.(value) === true) {
+        this.#retries?.noteFailed(() => {
+          this.refresh("timed-retry");
+        });
+      } else {
+        this.#retries?.noteRead();
+      }
       this.#settle({ kind: "loaded", value });
     } catch (error) {
       if (round.signal.aborted) {

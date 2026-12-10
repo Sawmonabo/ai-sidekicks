@@ -1,7 +1,7 @@
 // One preference and one choice, in the settings row. Written once for the settings pages that
-// share it: a native select, so the keyboard, the label and an option that cannot be picked come
-// from the platform. The row never decides whether a setting may change; `value` and `isPending`
-// come from the page.
+// share it: a native select, so the keyboard, the label, a group's label and an option that cannot
+// be picked come from the platform. The row never decides whether a setting may change; `value`
+// and `isPending` come from the page.
 
 import { useId, type ReactNode } from "react";
 
@@ -18,6 +18,15 @@ export interface PreferenceChoiceOption {
   readonly isHidden?: boolean | undefined;
 }
 
+/** Options listed together under a label the choice draws above them and that cannot be picked. */
+export interface PreferenceChoiceGroup {
+  readonly label: string;
+  readonly options: readonly PreferenceChoiceOption[];
+}
+
+/** One entry of a choice's list: an option, or a group of options under its label. */
+export type PreferenceChoiceEntry = PreferenceChoiceOption | PreferenceChoiceGroup;
+
 /** Props for {@link PreferenceChoiceRow}. */
 export interface PreferenceChoiceRowProps {
   /** The findable control the row draws, whose label it shows. */
@@ -25,10 +34,13 @@ export interface PreferenceChoiceRowProps {
   /** The lines under the label, each its own paragraph, tied to the choice as its description. */
   readonly descriptionLines?: readonly ReactNode[] | undefined;
   /** Every entry, in the order the choice lists them. */
-  readonly options: readonly PreferenceChoiceOption[];
-  /** The value picked now; one of `options`. */
+  readonly options: readonly PreferenceChoiceEntry[];
+  /** The value picked now; one of the options `options` lists, in a group or not. */
   readonly value: string;
-  /** The entry the setting ships with, one of `options`; any other value draws the changed mark. */
+  /**
+   * The entry the setting ships with, one of the options `options` lists, in a group or not; any
+   * other value draws the changed mark.
+   */
   readonly defaultOption: PreferenceChoiceOption;
   /** True while a write for this key is in flight. The choice stops taking picks. */
   readonly isPending?: boolean | undefined;
@@ -59,18 +71,31 @@ export function PreferenceChoiceRow(props: PreferenceChoiceRowProps): React.JSX.
             props.onChoose(event.currentTarget.value);
           }}
         >
-          {props.options.map((option) => (
-            <option
-              key={option.value}
-              value={option.value}
-              disabled={option.isDisabled ?? false}
-              hidden={option.isHidden ?? false}
-            >
-              {option.label}
-            </option>
-          ))}
+          {props.options.map((entry, index) =>
+            "options" in entry ? (
+              // Keyed by place, since two groups may read alike.
+              <optgroup key={`group:${index}`} label={entry.label}>
+                {entry.options.map(choiceOptionElement)}
+              </optgroup>
+            ) : (
+              choiceOptionElement(entry)
+            ),
+          )}
         </select>
       )}
     />
+  );
+}
+
+function choiceOptionElement(option: PreferenceChoiceOption): React.JSX.Element {
+  return (
+    <option
+      key={option.value}
+      value={option.value}
+      disabled={option.isDisabled ?? false}
+      hidden={option.isHidden ?? false}
+    >
+      {option.label}
+    </option>
   );
 }

@@ -3,13 +3,15 @@
 //
 // Each `app` value is a string the main process chose, so it renders through `WireFigure`:
 // verbatim, in mono, never re-cased or abbreviated. The update block draws the window's one
-// reading of the updater, which the window binds, and this page's machine-settings binding. Every
-// row kept in the settings file stands from the first frame with its label, reading `Loading…` or
-// the failed read with `Try again` in its control's place until the file is read, so none shows a
-// value the file does not hold and the page does not move when the read lands; the rows read the
-// page's one loading delay, so the page arms one timer for them. A refused write leaves its
-// control where it was and draws the refusal in the strip under it, with `Try again` sending the
-// same change again.
+// reading of the updater, which the window binds, and this page's machine-settings binding. The
+// page reads the providers' models once, for the commit text choice and the line naming the last
+// model used, which waits for that read and names the model by its id where the read left it out.
+// Every row kept in the settings file stands from the first frame with its label, reading
+// `Loading…` or the failed read with `Try again` in its control's place until the file is read, so
+// none shows a value the file does not hold and the page does not move when the read lands; the
+// rows read the page's one loading delay, so the page arms one timer for them. A refused write
+// leaves its control where it was and draws the refusal in the strip under it, with `Try again`
+// sending the same change again.
 
 import type { ReactNode } from "react";
 
@@ -19,6 +21,7 @@ import {
 } from "@ai-sidekicks/contracts/machine/settings";
 import type { ExecutionMode } from "@ai-sidekicks/contracts/repo/mount";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { modelNameFor } from "#renderer/lib/provider-binding/driver-catalog.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { MachineSettingRow } from "../../components/MachineSettingRow.js";
 import { MachineSettingSwitchRow } from "../../components/MachineSettingSwitchRow.js";
@@ -29,14 +32,17 @@ import {
 import { SettingsFact } from "../../components/SettingsFact.js";
 import { useMachineSettings } from "../../machine/hooks/useMachineSettings.js";
 import { useSettingsFileLoadingDelay } from "../../machine/hooks/useSettingsFileLoadingDelay.js";
-import type { SettingsControl, SettingsPageContext } from "../../types.js";
-import { GENERAL_CONTROLS, keepAwakeControlOn } from "./controls.js";
+import type { SettingsPageContext } from "../../types.js";
+import { CommitTextModelRow } from "./commit-text/CommitTextModelRow.js";
+import { descriptionLinesOf, GENERAL_CONTROLS, keepAwakeControlOn } from "./controls.js";
 import { EditorChoiceRow } from "./editor/EditorChoiceRow.js";
+import { useProviderModelList, type ProviderModelList } from "./hooks/useProviderModelList.js";
 import { UpdatesBlock } from "./updates/UpdatesBlock.js";
 
 /**
  * The General page: the running version, platform, architecture and locale, the update block and
- * the crash-report switch, then the machine's preferences for new sessions and opening files.
+ * the crash-report switch, then the machine's preferences for new sessions, opening files and the
+ * text Generate writes.
  */
 export function GeneralPage(props: { readonly context: SettingsPageContext }): ReactNode {
   const { bridge, updateReading } = props.context;
@@ -44,6 +50,7 @@ export function GeneralPage(props: { readonly context: SettingsPageContext }): R
   const preferences = useMachineSettings(bridge);
   const clock = useClock();
   const isPastLoadingDelay = useSettingsFileLoadingDelay(preferences.snapshot, clock);
+  const modelList = useProviderModelList(bridge, clock);
   const { settings } = preferences;
   const keepAwakeControl = keepAwakeControlOn(app.platform);
   return (
@@ -84,10 +91,7 @@ export function GeneralPage(props: { readonly context: SettingsPageContext }): R
           preferences={preferences}
           member="newSessionCarriesLastModel"
           control={GENERAL_CONTROLS.startOnLastModel}
-          descriptionLines={[
-            ...descriptionLinesOf(GENERAL_CONTROLS.startOnLastModel),
-            ...lastUsedLines(settings.lastLeadModel),
-          ]}
+          descriptionLines={lastUsedLines(settings.lastLeadModel, modelList)}
           isPastLoadingDelay={isPastLoadingDelay}
         />
         <MachineSettingSwitchRow
@@ -101,6 +105,11 @@ export function GeneralPage(props: { readonly context: SettingsPageContext }): R
           bridge={bridge}
           preferences={preferences}
           clock={clock}
+          isPastLoadingDelay={isPastLoadingDelay}
+        />
+        <CommitTextModelRow
+          preferences={preferences}
+          modelList={modelList}
           isPastLoadingDelay={isPastLoadingDelay}
         />
         <MachineSettingRow
@@ -140,27 +149,20 @@ const CHECKOUT_OPTIONS: Readonly<Record<ExecutionMode, PreferenceChoiceOption>> 
   boundRoot: { value: "boundRoot", label: "The checkout the project already has" },
 };
 
-/** A control's hint as the row's one line, or no line where it has none. */
-function descriptionLinesOf(control: SettingsControl): readonly string[] {
-  return control.hint === undefined ? [] : [control.hint];
-}
-
 /**
- * What a new session would carry, its model and effort drawn as the wire sent them, or no line
- * before the first model was picked.
+ * What a new session would carry: the model by the name the newest read lists it under, or by its
+ * id where that read left it out, and the effort as the wire sent it, `auto` at the provider's
+ * default. No line before the first model was picked or before the first read has come back.
  */
-function lastUsedLines(lastLeadModel: LastLeadModel | null): readonly ReactNode[] {
-  if (lastLeadModel === null) {
+function lastUsedLines(
+  lastLeadModel: LastLeadModel | null,
+  modelList: ProviderModelList,
+): readonly string[] {
+  if (lastLeadModel === null || !modelList.hasSettled) {
     return [];
   }
-  const model = <WireFigure value={lastLeadModel.modelId} />;
-  return [
-    lastLeadModel.effort === null ? (
-      <>Last used: {model}.</>
-    ) : (
-      <>
-        Last used: {model}, at <WireFigure value={lastLeadModel.effort} /> effort.
-      </>
-    ),
-  ];
+  const modelName =
+    modelNameFor(modelList.reading, lastLeadModel.providerName, lastLeadModel.modelId) ??
+    lastLeadModel.modelId;
+  return [`Last used: ${modelName}, at ${lastLeadModel.effort ?? "auto"} effort`];
 }

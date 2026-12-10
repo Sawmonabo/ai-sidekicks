@@ -16,6 +16,7 @@ export const GENERAL_CONTROLS: Readonly<
     | "keepCrashReports"
     | "startOnLastModel"
     | "editor"
+    | "commitTextModel"
     | "defaultCheckout",
     SettingsControl
   >
@@ -37,11 +38,13 @@ export const GENERAL_CONTROLS: Readonly<
   startOnLastModel: {
     id: "start-on-last-model",
     label: "Start a new session on the last model and effort used",
-    hint:
-      "The permission level is never carried over. A new session starts at the level the " +
-      "provider's own settings give for its project, or at YOLO when they set none.",
   },
   editor: { id: "editor", label: "Editor that opens files" },
+  commitTextModel: {
+    id: "commit-text-model",
+    label: "Commit and pull request text",
+    hint: "Writes the text Generate fills in",
+  },
   defaultCheckout: {
     id: "default-checkout",
     label: "Default checkout for a new project session",
@@ -61,6 +64,11 @@ export function keepAwakeControlOn(platform: SupportedPlatform): SettingsControl
   };
 }
 
+/** A control's hint as the row's one line, or no line where it has none. */
+export function descriptionLinesOf(control: SettingsControl): readonly string[] {
+  return control.hint === undefined ? [] : [control.hint];
+}
+
 /** Every row the General page draws on `platform` that search finds, in the page's order. */
 export function generalControlListOn(platform: SupportedPlatform): readonly SettingsControl[] {
   return [
@@ -73,6 +81,7 @@ export function generalControlListOn(platform: SupportedPlatform): readonly Sett
     GENERAL_CONTROLS.startOnLastModel,
     keepAwakeControlOn(platform),
     GENERAL_CONTROLS.editor,
+    GENERAL_CONTROLS.commitTextModel,
     GENERAL_CONTROLS.defaultCheckout,
   ];
 }
