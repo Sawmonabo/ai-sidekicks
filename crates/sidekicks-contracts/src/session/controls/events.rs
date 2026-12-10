@@ -1,8 +1,9 @@
 //! A session's notices and flow rows: the rows its controls write, the notices about its provider
 //! (its build, its restarts, its warnings, its ignored settings, a level that cannot run here), the
 //! moves of its level and mode, the notices about the WSL 2 distribution it runs in, the rebuild of
-//! its worktree folder, the flag from a provider's own reviewer, the live frame of a provider's
-//! safety hold on a turn, and the changes to its level and rules its process has yet to take.
+//! its worktree folder, the turning on and off of voice, the flag from a provider's own reviewer,
+//! the live frame of a provider's safety hold on a turn, and the changes to its level and rules its
+//! process has yet to take.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ use crate::command::ExitCode;
 use crate::error::ERROR_MESSAGE_MAX_LEN;
 use crate::free_form_string::FilesystemPath;
 use crate::git::shared::GitRefName;
+use crate::machine::settings::VoiceMode;
 use crate::place::{DistroName, Place};
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::driver::methods::{PROVIDER_WIRE_HANDLE_MAX_LEN, PROVIDER_WIRE_TOKEN_MAX_LEN};
@@ -235,6 +237,18 @@ pub enum SessionNotice {
     },
     /// A review finished.
     ReviewFinished {
+        /// The session.
+        session_id: SessionId,
+    },
+    /// Voice was turned on in the session.
+    VoiceStarted {
+        /// The session.
+        session_id: SessionId,
+        /// How the person speaks: held while talking, or tapped to start and stop.
+        mode: VoiceMode,
+    },
+    /// Voice was turned off in the session.
+    VoiceEnded {
         /// The session.
         session_id: SessionId,
     },
@@ -507,6 +521,8 @@ impl SessionNotice {
             Self::ConversationReloaded { .. }
             | Self::ReviewStarted { .. }
             | Self::ReviewFinished { .. }
+            | Self::VoiceStarted { .. }
+            | Self::VoiceEnded { .. }
             | Self::GoalNotMet { .. }
             | Self::GoalCheckUnfinished { .. }
             | Self::ProviderWarning { .. }

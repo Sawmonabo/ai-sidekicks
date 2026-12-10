@@ -17,6 +17,7 @@ use crate::provider::id::ProviderId;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::attachment::Bytes;
+use crate::wire::integer::SafeInt;
 use crate::wire::list::closed_list_key;
 use crate::wire::text::NonEmptyText;
 use crate::wire::{NullableSchema, literal, nullable};
@@ -100,8 +101,11 @@ pub struct VoiceDictationStartRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VoiceDictationWriteRequest {
-    /// The frame; an odd length would end mid-sample.
-    #[garde(custom(|audio: &Bytes<1, VOICE_DICTATION_FRAME_MAX_BYTES>, (): &()| {
+    /// The frame's place in the recording, counted from 0.
+    #[garde(skip)]
+    pub sequence_number: SafeInt<0>,
+    /// The frame, at least one whole sample; an odd length would end mid-sample.
+    #[garde(custom(|audio: &Bytes<2, VOICE_DICTATION_FRAME_MAX_BYTES>, (): &()| {
         if audio.as_bytes().len().is_multiple_of(2) {
             Ok(())
         } else {
@@ -109,7 +113,7 @@ pub struct VoiceDictationWriteRequest {
         }
     }))]
     #[schemars(extend("evenBytes" = true))]
-    pub audio: Bytes<1, VOICE_DICTATION_FRAME_MAX_BYTES>,
+    pub audio: Bytes<2, VOICE_DICTATION_FRAME_MAX_BYTES>,
 }
 
 /// `voice.dictation.stop`: stops the recording; `cancel` drops it, and its words with it.
@@ -331,6 +335,15 @@ pub enum VoiceCallFrame {
     Error(VoiceCallErrorFrame),
 }
 
+/// `voice.list`: the provider whose voices are asked for; its driver answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct VoiceListRequest {
+    /// The provider.
+    pub provider: ProviderId,
+}
+
 /// The voices the provider offers a call, and the one it uses until the person picks another.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -350,7 +363,7 @@ methods! {
             mutating: true,
             params: VoiceState,
             result: VoiceState,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, VoiceAccountNotEntitled],
         },
         /// Follows which session voice is on in.
         VoiceStateSubscribe = subscription "voice.state.subscribe" {
@@ -365,7 +378,12 @@ methods! {
             mutating: true,
             params: VoiceDictationStartRequest,
             result: EmptyPayload,
-            refusals: [SessionNotFound, VoiceAccountNotEntitled, ProviderCapabilityUnsupported],
+            refusals: [
+                SessionNotFound,
+                VoiceNotOn,
+                VoiceAccountNotEntitled,
+                ProviderCapabilityUnsupported,
+            ],
         },
         /// Sends one frame of the recording.
         VoiceDictationWrite = mutation "voice.dictation.write" {
@@ -396,6 +414,7 @@ methods! {
             result: VoiceCallStartResponse,
             refusals: [
                 SessionNotFound,
+                VoiceNotOn,
                 VoiceAccountNotEntitled,
                 ProviderCapabilityUnsupported,
                 VoiceCallStartFailed,
@@ -422,9 +441,9 @@ methods! {
         /// The voices the provider offers a call.
         VoiceList = query "voice.list" {
             mutating: false,
-            params: EmptyPayload,
+            params: VoiceListRequest,
             result: VoiceListResponse,
-            refusals: [],
+            refusals: [ProviderNotFound, ProviderCapabilityUnsupported, ProviderUnavailable],
         },
     ];
 }
@@ -449,6 +468,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<VoiceCallStartRequest>(),
         Definition::read::<VoiceCallStartResponse>(),
         Definition::read::<VoiceCallFrame>(),
+        Definition::read::<VoiceListRequest>(),
         Definition::read::<VoiceListResponse>(),
     ],
     constants: TS_CONSTANTS,

@@ -32,12 +32,16 @@ There is one recording and one call at a time on this computer, so the verbs on 
 | `voice.call.subscribe` | `subscription` | `EmptyPayload` | `VoiceCallFrame` (stream) |
 | `voice.list` | `query` | `VoiceListRequest` | `VoiceListResponse` |
 
-Voice on an account whose sign-in kind its provider gives no voice (on Claude Code, an API-key or cloud-provider account) is refused with `voice.accountNotEntitled` (403), `data.fields` `{reason: signInKindNotEntitled, provider}`, `provider` the session's, and the strip draws one sentence, the same on every provider: `Voice isn't available on <account>.` A provider or installed build without voice refuses `voice.dictation.start` and `voice.call.start` with `provider.capability.unsupported`. `voice.call.start` refuses with `voice.call.startFailed` (503) when the provider's realtime service or the network failed before its answer arrived, with `provider.account.notAuthenticated` when the provider refused the account's sign-in, with `provider.account.allowanceExhausted` (429) when the account's allowance is spent, and with `provider.timeout` when no answer came in time. `voice.dictation.start` and `voice.call.start` in a session voice is not on in refuse with `voice.notOn` (409). A second start in the same session stops the recording or call in progress without canceling it, keeping its words, and starts the new one.
+Voice on an account whose sign-in kind its provider gives no voice (on Claude Code, an API-key or cloud-provider account) is refused with `voice.accountNotEntitled` (403) on `voice.state.update` and on each start, `data.fields` `{reason: signInKindNotEntitled, provider}`, `provider` the session's, and the strip draws one sentence, the same on every provider: `Voice isn't available on <account>.` A provider or installed build without voice refuses `voice.dictation.start` and `voice.call.start` with `provider.capability.unsupported`, `data.fields` `{providerId, leg}` with `leg` `dictation` or `voiceCall`. `voice.call.start` refuses with `voice.call.startFailed` (503) when the provider's realtime service or the network failed before its answer arrived, with `provider.account.notAuthenticated` when the provider refused the account's sign-in, with `provider.account.allowanceExhausted` (429) when the account's allowance is spent, and with `provider.timeout` when no answer came in time. `voice.dictation.start` and `voice.call.start` in a session voice is not on in refuse with `voice.notOn` (409). A second start in the same session stops the recording or call in progress without canceling it, keeping its words, and starts the new one. `voice.list {provider}` is answered by that provider's driver: an id no driver answers is refused `provider.notFound`, a provider without a spoken call `provider.capability.unsupported` with `leg` `voiceCall`, and a list call the provider fails `provider.unavailable` with its own words.
 
 ```ts
 // Which session voice is on in, or null when it is off: the request of `voice.state.update`, its
 // result, and each delivery of `voice.state.subscribe`, the first of which is the current state.
-// Moving it ends the other session's call, and `Voice ended` lands there.
+// Moving it ends the other session's call, and `Voice ended` lands there. Turning voice on or off
+// stores a `session.notice.posted` notice in the session, `voiceStarted {sessionId, mode}` or
+// `voiceEnded {sessionId}`, so every device and a reload show it; `Voice is already off` is never
+// stored. On an account its provider gives no voice the update is refused with
+// `voice.accountNotEntitled`: nothing turns on and no notice lands.
 interface VoiceState {
   sessionId: SessionId | null;
 }

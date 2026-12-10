@@ -720,6 +720,9 @@ refusal_codes! {
     /// The provider could not start the call `voice.call.start` asked for, for a passing reason:
     /// its realtime service or the network failed, or the call closed before its answer.
     VoiceCallStartFailed = "voice.call.startFailed" (Unavailable, 503);
+    /// `voice.dictation.start` or `voice.call.start` named a session voice is not on in; nothing
+    /// starts.
+    VoiceNotOn = "voice.notOn" (FailedPrecondition, 409);
     /// A full-tier Code step whose package install did not finish.
     WorkflowCodeInstallFailed = "workflow.code.installFailed" (Internal, 500);
     /// A Code step over its memory budget, 256 MiB per node by default and settable.
