@@ -17,6 +17,7 @@ Applies to every change under `crates/sidekicks-platforms/`, where all operating
 ## The socket path
 
 - **A socket path** is checked with `std::os::unix::net::SocketAddr::from_pathname` (Windows: `uds_windows`' own check) before binding: std refuses an over-long path with `InvalidInput` before any system call, so no probe waits for `EINVAL`; one fresh test checks a path at the limit and one past it.
+- **A connect to a path past the limit** (`connect_unix_domain_socket` on macOS and Linux) dials the socket the path's links name, resolved with `real_path`, as a provider's own clients do when the provider binds a short socket and advertises a long link to it (Codex's `app-server-control.sock` under a long home).
 
 ## Ctrl-C
 
