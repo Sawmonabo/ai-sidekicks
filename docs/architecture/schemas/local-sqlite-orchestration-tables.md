@@ -138,6 +138,25 @@ CREATE INDEX idx_agent_tree_nodes_provider_path ON agent_tree_nodes(session_id, 
 CREATE INDEX idx_agent_tree_nodes_own_run ON agent_tree_nodes(own_run_id);
 CREATE INDEX idx_agent_tree_nodes_parent ON agent_tree_nodes(parent_child_handle); -- a deleted node's children
 
+-- The agent verbs' handles: one row per `h-<number>` an agent's `agent_run` answered, numbered from
+-- 1 within its session in the order minted, so a handle resolves after a tool-server or daemon
+-- restart. Row-canonical daemon state, never rebuilt from the log. The agents a row names are kept
+-- by value with no `REFERENCES agents`, since a rebuild of `agents` deletes its rows; the handle's
+-- run is the bridged agent's newest run, read from the run link and the `agents` row, never copied
+-- here. A session's purge deletes its rows with the session's other rows.
+CREATE TABLE agent_bridge_handles (
+  session_id        TEXT NOT NULL,
+  number            INTEGER NOT NULL CHECK(number >= 1), -- minted as the session's highest + 1 in the insert
+  bridged_agent_id  TEXT NOT NULL,                       -- the agent the handle reaches
+  caller_agent_id   TEXT NOT NULL,                       -- the agent whose agent_run minted it
+  opened_at         TEXT NOT NULL,
+  closed_at         TEXT,                                -- NULL while the handle is open
+  close_reason      TEXT CHECK(close_reason IN ('callerClosed', 'closeClockRanOut', 'callerExited',
+                                                'sessionEnded')),
+  CHECK((closed_at IS NULL) = (close_reason IS NULL)),
+  PRIMARY KEY (session_id, number)
+) STRICT;
+
 -- Two sessions trading messages. [Spec-014 §State And Data Implications](../../specs/014-multi-agent-orchestration.md#state-and-data-implications)
 -- declares the four tables below durable, session-scoped daemon state, because a daemon restart
 -- mid-exchange must deliver what it was holding, answer or wake every call still waiting, fire every

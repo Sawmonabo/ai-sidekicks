@@ -188,12 +188,12 @@ const RUN_KEYED_DELETES: [&str; 5] = [
 // beside the asks they answer, the person's words with them. A checkpoint's versions go first, then
 // a window's links to the shadows it stood on, then the windows and the uncaptured turn ends, then
 // the checkpoints, then the shadows, which a version or a link names. The agent tree goes in one
-// statement, each node with the children that name it. The attention rows go after the machine's
-// attention count is raised, so its readers drop the session's entries, and an entry's delivery
-// before the entry it is found through. The messaging rows go at either end of a pair, a message
+// statement, each node with the children that name it; the agent verbs' handles name no row, so
+// they go anywhere. The attention rows go after the machine's attention count is raised, so its
+// readers drop the session's entries, and an entry's delivery before the entry it is found through. The messaging rows go at either end of a pair, a message
 // held from the session or a wait on it among them. A fork of the session stays whole and names no
 // parent once its parent is gone.
-const DELETES_THROUGH_SESSION_ROW: [&str; 50] = [
+const DELETES_THROUGH_SESSION_ROW: [&str; 51] = [
     "DELETE FROM session_snapshots WHERE session_id = @sessionId",
     "DELETE FROM recovery_checkpoints WHERE session_id = @sessionId",
     "DELETE FROM session_events WHERE session_id = @sessionId",
@@ -230,6 +230,7 @@ const DELETES_THROUGH_SESSION_ROW: [&str; 50] = [
     "DELETE FROM checkpoint_shadows WHERE session_id = @sessionId",
     "DELETE FROM checkpoint_volume_folders WHERE session_id = @sessionId",
     "DELETE FROM agent_tree_nodes WHERE session_id = @sessionId",
+    "DELETE FROM agent_bridge_handles WHERE session_id = @sessionId",
     "DELETE FROM agents WHERE session_id = @sessionId",
     "DELETE FROM session_budgets WHERE session_id = @sessionId",
     "DELETE FROM usage_sightings WHERE session_id = @sessionId",
