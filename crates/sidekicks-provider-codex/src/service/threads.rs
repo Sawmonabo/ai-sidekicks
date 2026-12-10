@@ -19,12 +19,19 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::time::Instant;
 
-use crate::app_server_protocol::{THREAD_CLOSED_METHOD, THREAD_STARTED_METHOD};
+use crate::app_server_protocol::{
+    THREAD_CLOSED_METHOD, THREAD_STARTED_METHOD, THREAD_STATUS_CHANGED_METHOD,
+};
 
 /// Lifecycle broadcasts every connection sees for every conversation on the service, the person's
-/// own and a throwaway title conversation among them; held only while a claim is open, and never a
-/// fault when no session holds the conversation.
-const CODEX_UNHELD_THREAD_BROADCASTS: [&str; 2] = [THREAD_STARTED_METHOD, THREAD_CLOSED_METHOD];
+/// own, a throwaway title conversation and one a stopped daemon left loaded on a joined service
+/// among them; held only while a claim is open, and never a fault when no session holds the
+/// conversation: a session that takes one back reads where it stands from Codex's resume reply.
+const CODEX_UNHELD_THREAD_BROADCASTS: [&str; 3] = [
+    THREAD_STARTED_METHOD,
+    THREAD_CLOSED_METHOD,
+    THREAD_STATUS_CHANGED_METHOD,
+];
 
 /// How many released threads one service remembers; past it the oldest is forgotten and logged.
 /// A thread's last exported record follows its release within one log batch interval.
@@ -405,8 +412,9 @@ impl CodexServiceThreads {
         }
     }
 
-    // Takes out the frames held for the timeout or longer at `now`: they arrived in order, so they
-    // are the oldest.
+    // Takes out the frames held for the timeout or longer at `now`, which arrived in order, so they
+    // are the oldest, and answers those that are a fault: a lifecycle broadcast no claim took is
+    // let go unreported.
     fn take_expired(&mut self, now: Instant) -> Vec<CodexHeldThreadFrame> {
         let timeout = self.held_frame_timeout;
         let mut expired = Vec::new();
@@ -415,7 +423,9 @@ impl CodexServiceThreads {
             .pop_front_if(|(arrived_at, _)| now.saturating_duration_since(*arrived_at) >= timeout)
         {
             self.held_bytes -= frame.params.get().len();
-            expired.push(frame);
+            if !CODEX_UNHELD_THREAD_BROADCASTS.contains(&frame.method.as_str()) {
+                expired.push(frame);
+            }
         }
         self.rearm_expiry();
         expired

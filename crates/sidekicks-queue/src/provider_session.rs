@@ -54,6 +54,7 @@ use sidekicks_session::directory::provider_port::OpeningToolServers;
 use sidekicks_session::idle_sleep::openings::SessionProcessFollower;
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
+use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::read::read_run_provider;
 use sidekicks_session::run::session_posture::SessionPostureSource;
 use sidekicks_session::run::stored_leg::read_session_leg;
@@ -212,16 +213,22 @@ pub struct ProviderSessions {
     unclosed_forks: Mutex<HashMap<SessionId, Arc<dyn ProviderDriver>>>,
     // The account switch each start waits on and each resume failed on a removed account asks.
     account_starts: PortRegistration<Arc<dyn SessionAccountStarts>>,
-    // The runs the queue's admissions are opening, which a resume leaves to their own starts.
+    // The runs a start is opening, which a resume leaves to their own starts.
     runs_being_opened: OnceLock<Arc<dyn RunsBeingOpened>>,
 }
 
-/// The runs an admission in this daemon is opening, from before its run is written starting until
-/// its admission is written: a resume that names one leaves it to that admission while it holds no
-/// binding.
+/// The runs a start in this daemon is opening, an admission's or a daemon's turn's, from before
+/// the run is written starting until its driver has it: a resume that names one leaves it to that
+/// start while it holds no binding.
 pub(crate) trait RunsBeingOpened: Send + Sync {
-    /// Whether an admission is opening `run_id`.
+    /// Whether a start is opening `run_id`.
     fn is_being_opened(&self, run_id: RunId) -> bool;
+}
+
+impl RunsBeingOpened for RunEngine {
+    fn is_being_opened(&self, run_id: RunId) -> bool {
+        self.is_start_in_flight(run_id)
+    }
 }
 
 impl ProviderSessions {
@@ -237,10 +244,10 @@ impl ProviderSessions {
         }
     }
 
-    /// Registers the runs the queue's admissions are opening; a later registration is ignored,
-    /// since the queue that owns them registers once.
+    /// Registers the runs a start is opening; a later registration is ignored, since the queue
+    /// registers its run engine once.
     pub(crate) fn register_runs_being_opened(&self, runs: Arc<dyn RunsBeingOpened>) {
-        // The first registration stands; the queue registers its one table at its build.
+        // The first registration stands; the queue registers its run engine at its build.
         let _registered = self.runs_being_opened.set(runs).is_ok();
     }
 

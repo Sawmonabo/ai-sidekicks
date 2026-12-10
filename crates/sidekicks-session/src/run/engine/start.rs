@@ -45,7 +45,7 @@ use crate::queue_store::{QueueItemReader, take_over_interrupted_statement};
 use crate::run::agent::RunAgentReader;
 use crate::run::daemon_turn::queue_daemon_turn_run;
 use crate::run::engine::errors::{RunEngineError, RunResumeError};
-use crate::run::engine::live::{ContinuingGuard, StartingGuard, StartingRun};
+use crate::run::engine::live::{ContinuingGuard, StartInFlightGuard, StartingGuard, StartingRun};
 use crate::run::engine::{RunEngine, with_cleanup_failures};
 use crate::run::read::{RunRead, RunStateReader, read_run_provider, read_turn_taken_through};
 use crate::run::refusals::{RunRefusal, require_expected_version};
@@ -72,6 +72,13 @@ static SETUP_FAILURE_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX
     });
 
 impl RunEngine {
+    /// Whether a start of `run_id` in this engine is in flight, from just before its `starting`
+    /// write until its driver has it or the start returned: the run's own start opens its
+    /// provider process and records its binding, a daemon's turn's included.
+    pub fn is_start_in_flight(&self, run_id: RunId) -> bool {
+        lock(&self.live).starts_in_flight.contains_key(&run_id)
+    }
+
     /// Starts a queued run: `starting`, every setup gate in order, the driver's start with the
     /// posture the posture gate resolved, then `running` stamped with that posture. A gate's
     /// failure ends the run `failed` with the gate's failure as its cause, unless an interrupt
@@ -112,6 +119,8 @@ impl RunEngine {
             }
             None => None,
         };
+        // Marked before the write, so no reader sees the run `starting` and not being started.
+        let start_in_flight = StartInFlightGuard::new(&self.live, run_id);
         let starting = self
             .change(
                 RunStateChange {
@@ -209,6 +218,7 @@ impl RunEngine {
             return Err(self.fail_start(run_id, driver_error).await);
         }
         guard.has_driver_run = true;
+        drop(start_in_flight);
         // Written before a waiting interrupt is released, so a stop the driver applies never ends
         // the run under its own `running` write.
         let running = self

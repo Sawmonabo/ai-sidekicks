@@ -41,7 +41,7 @@ mod reattach;
 /// The recurring job the wake's test stores for the session.
 const CRON: &str = "0 9 * * 1";
 
-/// An admission in flight opening its one run.
+/// A start in flight opening its one run, an admission's or a daemon turn's.
 struct OpeningOf(RunId);
 
 impl RunsBeingOpened for OpeningOf {
@@ -177,9 +177,9 @@ async fn a_failed_binding_after_a_resume_leaves_one_process_for_the_next_message
 // records it as the session's opening, so the next admission binds its run to that process and
 // resumes nothing. Killed by a resume composed without the stored fires, by the wake no longer
 // recording the opening (the open resumes a second time), and by an opening not telling the idle
-// sleep (the session is not followed awake). A run an admission is opening with no binding yet,
-// which the wake's resume names as it ran between that admission's `starting` write and its open,
-// is left to the admission; killed by its answer settled (the admission's run ends as gone).
+// sleep (the session is not followed awake). A run a start is opening with no binding yet, which
+// the wake's resume names as it ran between that start's `starting` write and its open, is left to
+// the start; killed by its answer settled (the started run ends as gone).
 #[tokio::test]
 async fn a_wake_resumes_a_sleeping_session_once_with_its_kept_schedules() {
     let resumes = Arc::new(Mutex::new(Vec::new()));

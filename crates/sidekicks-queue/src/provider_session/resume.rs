@@ -282,11 +282,11 @@ impl ProviderSessions {
         Ok(resumed)
     }
 
-    // Leaves out of `runs` each run an admission in this daemon is opening with no binding yet:
-    // the one `relaunch` admits, and any other whose opening is in flight, as a wake's resume may
-    // run between an admission's `starting` write and its own open. The provider holds nothing of
-    // such a run, and its own start follows. A continued run is bound, so it keeps its settle.
-    // Fails as a binding's read does.
+    // Leaves out of `runs` each run a start in this daemon is opening with no binding yet: the
+    // one `relaunch` admits, and any other whose start is in flight, an admission's or a daemon
+    // turn's, as a wake's resume may run between that start's `starting` write and its open. The
+    // provider holds nothing of such a run, and its own start follows. A continued run is bound,
+    // so it keeps its settle. Fails as a binding's read does.
     async fn leave_runs_being_opened(
         &self,
         relaunch: Relaunch,

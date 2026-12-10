@@ -226,7 +226,7 @@ impl RunQueue {
             let session_lock = Arc::new(QueueSessionLock::new());
             let openings = Arc::new(RunOpenings::default());
             provider_sessions
-                .register_runs_being_opened(Arc::clone(&openings) as Arc<dyn RunsBeingOpened>);
+                .register_runs_being_opened(Arc::clone(&engine) as Arc<dyn RunsBeingOpened>);
             let send_attachments = Arc::clone(&attachments);
             let list_attachments = Arc::clone(&attachments);
             let undo_reads = (
