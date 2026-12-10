@@ -52,6 +52,7 @@ import {
 import {
   TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE,
   TRANSCRIPT_RUN_LIFECYCLE_CATEGORY,
+  type TranscriptRunStamp,
 } from "@ai-sidekicks/contracts/transcript/row";
 import { transcriptOwnRunIdOf } from "@ai-sidekicks/contracts/transcript/run-attribution";
 import {
@@ -67,10 +68,7 @@ import { mergeStandingEvents } from "#renderer/store/session/standing-events.js"
 import type { ScenarioEngine } from "../engine.fixture.js";
 import { composeScenarioEventEnvelope } from "../event/envelope.fixture.js";
 import type { ScenarioRefusalEnvelope } from "./reply.fixture.js";
-import {
-  ScenarioTurnAttribution,
-  type ScenarioRunAttribution,
-} from "./turn-attribution.fixture.js";
+import { ScenarioTurnAttribution } from "./turn-attribution.fixture.js";
 
 /**
  * Answer one `transcript.read` from the delivered log. Throws the wire's refusal for a cursor that
@@ -400,7 +398,7 @@ function rowsOf(
 /** One delivered event as the daemon projects it into a row: general, run or rollback boundary. */
 function rowOf(
   event: ProjectedSessionEvent,
-  attributed: ScenarioRunAttribution | undefined,
+  runStamp: TranscriptRunStamp | undefined,
   storedBody: string | undefined,
 ): Readonly<Record<string, unknown>> {
   const category = SESSION_EVENT_CATEGORY_BY_TYPE.get(event.kind as SessionEventType);
@@ -421,7 +419,7 @@ function rowOf(
         : { byteLength: measureUtf8ByteLength(storedBody), body: storedBody },
     ),
   };
-  if (attributed === undefined) {
+  if (runStamp === undefined) {
     return { ...common, kind: "general" };
   }
   if (event.kind === TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE) {
@@ -429,8 +427,8 @@ function rowOf(
       ...common,
       kind: "rollbackBoundary",
       category: TRANSCRIPT_RUN_LIFECYCLE_CATEGORY,
-      ...attributed.stamp,
+      ...runStamp,
     };
   }
-  return { ...common, kind: "run", ...attributed.stamp };
+  return { ...common, kind: "run", ...runStamp };
 }

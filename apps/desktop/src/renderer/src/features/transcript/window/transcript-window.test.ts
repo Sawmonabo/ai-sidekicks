@@ -580,7 +580,7 @@ function scriptedSession(): {
   const stamped = [...TRANSCRIPT_STATES_SCENARIO.beats.map((beat) => beat.event), ...extension].map(
     (event) => {
       delivered.push(event);
-      const runStamp = attribution.attribute(event)?.stamp;
+      const runStamp = attribution.attribute(event);
       return runStamp === undefined ? event : { ...event, runStamp };
     },
   );

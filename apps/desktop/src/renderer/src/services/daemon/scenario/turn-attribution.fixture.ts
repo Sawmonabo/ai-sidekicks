@@ -34,12 +34,6 @@ import {
 
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 
-/** One event of a run, attributed: the run it belongs to and the stamp the daemon gives it. */
-export interface ScenarioRunAttribution {
-  readonly runId: string;
-  readonly stamp: TranscriptRunStamp;
-}
-
 /** The turns of every run in one scenario log, folded event by event in sequence order. */
 export class ScenarioTurnAttribution {
   readonly #readLog: () => readonly ProjectedSessionEvent[];
@@ -50,8 +44,11 @@ export class ScenarioTurnAttribution {
     this.#readLog = readLog;
   }
 
-  /** The attribution of the next event of the stretch, or `undefined` for one naming no run. */
-  public attribute(event: ProjectedSessionEvent): ScenarioRunAttribution | undefined {
+  /**
+   * The stamp the daemon gives the next event of the stretch, which names the run it belongs to,
+   * or `undefined` for one naming no run.
+   */
+  public attribute(event: ProjectedSessionEvent): TranscriptRunStamp | undefined {
     const rollback = rollbackOf(event);
     if (rollback !== undefined) {
       return this.#attributeRollback(rollback, event.sequence);
@@ -64,19 +61,19 @@ export class ScenarioTurnAttribution {
     const payload = event.payload ?? {};
     if (takesRunPosition(event)) {
       fold.standing = standingAfterMessageTaken(fold.standing, payload);
-      return { runId, stamp: transcriptRunStampAt(fold.turns, fold.standing) };
+      return transcriptRunStampAt(fold.turns, fold.standing);
     }
     const toolCallId = transcriptToolCallIdOf(categoryOf(event), payload);
     if (toolCallId !== undefined && event.kind === TOOL_CALL_OPENING_EVENT_TYPE) {
       const opening = stampedSourceOf(payload) ?? fold.standing;
       fold.openedToolCalls.set(toolCallId, opening);
-      return { runId, stamp: transcriptRunStampAt(fold.turns, opening) };
+      return transcriptRunStampAt(fold.turns, opening);
     }
     const source = this.#sourceOf(event, runId, fold, toolCallId);
-    return { runId, stamp: transcriptRunStampAt(fold.turns, source) };
+    return transcriptRunStampAt(fold.turns, source);
   }
 
-  #attributeRollback(rollback: ScenarioRollback, sequence: number): ScenarioRunAttribution {
+  #attributeRollback(rollback: ScenarioRollback, sequence: number): TranscriptRunStamp {
     const fold = this.#foldFor(rollback.runId, sequence);
     const rewoundEpoch = fold.standing.epoch;
     // A rollback the seed already counted holds its cut.
@@ -85,7 +82,7 @@ export class ScenarioTurnAttribution {
     }
     const boundary: EpochPosition = { epoch: rewoundEpoch, position: rollback.targetPosition };
     fold.standing = standingAfterRollback(fold.standing, rollback.targetPosition);
-    return { runId: rollback.runId, stamp: transcriptRunStampAt(fold.turns, boundary) };
+    return transcriptRunStampAt(fold.turns, boundary);
   }
 
   // The run position a row of the run belongs to. A row of a tool call ends its held opening, and a

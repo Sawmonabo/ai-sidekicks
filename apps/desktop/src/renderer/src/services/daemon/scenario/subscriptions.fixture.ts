@@ -126,7 +126,7 @@ export function subscribeToScenario(
     return engine.subscribe(
       (events) => {
         const following = events.slice(skippedCount).map((event) => {
-          const runStamp = attribution.attribute(event)?.stamp;
+          const runStamp = attribution.attribute(event);
           return runStamp === undefined ? event : { ...event, runStamp };
         });
         skippedCount = 0;
