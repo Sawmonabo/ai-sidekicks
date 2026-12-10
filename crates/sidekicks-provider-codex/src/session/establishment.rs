@@ -215,6 +215,7 @@ impl CodexSessionEstablishment {
                 session_id: params.session_id,
                 model: params.model.as_str(),
                 larger_window: params.larger_window,
+                effort: params.effort.as_ref(),
                 execution_posture: params.execution_posture.as_ref(),
                 subagent_policy: params.subagent_policy.as_ref(),
                 tool_servers: params.tool_servers.as_deref(),

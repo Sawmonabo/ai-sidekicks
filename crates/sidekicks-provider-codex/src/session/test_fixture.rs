@@ -654,6 +654,7 @@ pub(crate) fn test_thread_settings() -> CodexThreadSettings {
         working_directory: PathBuf::from("/work/repository"),
         model: "gpt-5".to_owned(),
         model_context_window: None,
+        effort: None,
         level: PermissionLevel::Ask,
         profile_folders: CodexProfileFolders {
             working_directory: PathBuf::from("/work/repository"),

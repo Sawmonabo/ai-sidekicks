@@ -16,7 +16,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_provider::driver::session_control::{
-    AskSideQuestionParams, ResumeSessionParams, SideQuestionPurpose,
+    AskSideQuestionParams, RequestedEffort, ResumeSessionParams, SideQuestionPurpose,
 };
 use sidekicks_provider::driver::test_registry::new_agent_id;
 use sidekicks_provider::run::posture::compose_execution_posture;
@@ -43,7 +43,8 @@ pub(super) const ANSWER: &str = "It reads the worktree.";
 /// The service's side of a copy's connection.
 pub(crate) type CopySocket = WebSocketStream<interprocess::local_socket::tokio::Stream>;
 
-/// The resume material of `session_id` at rest in `folder` on the test's account.
+/// The resume material of `session_id` at rest in `folder` on the test's account, at the `high`
+/// effort level.
 pub(crate) fn resting_session(session_id: SessionId, folder: &Path) -> ResumeSessionParams {
     ResumeSessionParams {
         session_id,
@@ -59,7 +60,9 @@ pub(crate) fn resting_session(session_id: SessionId, folder: &Path) -> ResumeSes
             FilesystemPath::new(folder.display().to_string()).expect("the folder is a path"),
         )),
         output_speed: None,
-        effort: None,
+        effort: Some(RequestedEffort::Level(
+            ProviderToken::new("high".to_owned()).expect("the level fits"),
+        )),
         options: Vec::new(),
         row_values: Record::default(),
         callback_tools: None,

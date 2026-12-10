@@ -11,7 +11,7 @@ use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::SessionSpawnContext;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{
-    ResumeSessionParams, SessionToolServer, SubagentDefinition, SubagentPolicy,
+    RequestedEffort, ResumeSessionParams, SessionToolServer, SubagentDefinition, SubagentPolicy,
 };
 use sidekicks_provider::spawn_environment::{
     ProviderEnvironmentRequest, SessionEnvironment, build_conversation_command_environment,
@@ -33,6 +33,7 @@ pub(super) struct CodexSettingsRequest<'params> {
     pub(super) session_id: SessionId,
     pub(super) model: &'params str,
     pub(super) larger_window: Option<SafeInt<1>>,
+    pub(super) effort: Option<&'params RequestedEffort>,
     pub(super) execution_posture: Option<&'params ExecutionPosture>,
     pub(super) subagent_policy: Option<&'params SubagentPolicy>,
     pub(super) tool_servers: Option<&'params [SessionToolServer]>,
@@ -127,6 +128,7 @@ impl CodexSessionEstablishment {
             // A resume sends the recorded figure whatever the catalog offers now; Codex refuses
             // one it cannot run, and that failure surfaces like any other.
             model_context_window: request.larger_window.map(SafeInt::get),
+            effort: request.effort.cloned(),
             level: posture.permission_level(),
             profile_folders: CodexProfileFolders {
                 working_directory: context.working_directory,
@@ -165,6 +167,7 @@ pub(super) fn compose_resume_settings_request(
         session_id: params.session_id,
         model: params.model.as_str(),
         larger_window: params.larger_window,
+        effort: params.effort.as_ref(),
         execution_posture: params.execution_posture.as_ref(),
         subagent_policy: params.subagent_policy.as_ref(),
         tool_servers: params.tool_servers.as_deref(),

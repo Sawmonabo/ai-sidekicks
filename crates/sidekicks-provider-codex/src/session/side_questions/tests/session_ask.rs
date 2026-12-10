@@ -19,6 +19,7 @@ use tokio_util::task::TaskTracker;
 use super::SERVE_WAIT;
 use crate::app_server_protocol::{THREAD_FORK_METHOD, THREAD_START_METHOD};
 use crate::exec_relay::CODEX_RELAY_ENVIRONMENT_ID;
+use crate::lifecycle::naming::REASONING_EFFORT_KEY;
 use crate::permission_level::{CodexProfileFolders, compose_codex_profile_name};
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::supervisor::test_service::{
@@ -94,6 +95,10 @@ async fn a_session_ask_copy_runs_untrusted_with_no_daemon_entry_and_answers_only
     for name in DAEMON_TOOL_SERVER_NAMES {
         assert!(servers.get(name).is_none(), "the copy holds {name}");
     }
+    assert_eq!(
+        fork["config"][REASONING_EFFORT_KEY], "high",
+        "the copy runs at the session's level"
+    );
     assert_eq!(
         answered.map(FreeFormText::into_string).as_deref(),
         Some(ANSWER)

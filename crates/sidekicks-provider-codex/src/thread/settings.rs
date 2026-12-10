@@ -1,26 +1,29 @@
 //! The settings every Codex conversation is started, resumed and forked with: its folder, model,
-//! permission level and profile, base instructions, and a `config` carrying its model's window, the
-//! features it runs with, its tool servers, the daemon's hook rows beside its hooks entry, its
-//! connectors' defaults, its commands' environment, its helper limit, its helpers' role files and
-//! the session's memory switch. A resume and a fork send them all again, so a conversation never
-//! falls back to what Codex persisted; a resume that joins a conversation the service holds loaded
-//! sends none, since Codex applies none there. A start and every turn select the session's own
-//! environment on the daemon's executor relay as the conversation's. Also the `turn/start` and
-//! `thread/settings/update` params, whose members carry absent, `null` and a value as three
-//! meanings, and the Build or Plan collaboration mode they carry.
+//! permission level and profile, base instructions, and a `config` carrying its model's window and
+//! effort level, the features it runs with, its tool servers, the daemon's hook rows beside its
+//! hooks entry, its connectors' defaults, its commands' environment, its helper limit, its helpers'
+//! role files and the session's memory switch. A resume and a fork send them all again, so a
+//! conversation never falls back to what Codex persisted; a resume that joins a conversation the
+//! service holds loaded sends none, since Codex applies none there. A start and every turn select
+//! the session's own environment on the daemon's executor relay as the conversation's. Also the
+//! `turn/start` and `thread/settings/update` params, whose members carry absent, `null` and a value
+//! as three meanings, and the Build or Plan collaboration mode they carry.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
-use sidekicks_provider::driver::session_control::{SessionToolServer, SubagentPolicy};
+use sidekicks_provider::driver::session_control::{
+    RequestedEffort, SessionToolServer, SubagentPolicy,
+};
 use sidekicks_provider::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
 
 use crate::app_server_protocol::{
     ApprovalsReviewer, AskForApproval, CollaborationMode, ModeKind, ReasoningEffort, Settings,
     ThreadForkParams, ThreadResumeParams, ThreadStartParams, TurnEnvironmentParams, UserInput,
 };
+use crate::lifecycle::naming::REASONING_EFFORT_KEY;
 use crate::permission_level::{
     CodexApprovalPolicy, CodexApprovalsReviewer, CodexProfileFolders,
     compose_codex_connector_defaults, compose_codex_level_settings,
@@ -48,6 +51,9 @@ pub(crate) struct CodexThreadSettings {
     /// The larger window the session chose for its model, in tokens, sent as
     /// `model_context_window`; `None` runs the model's default window and sends none.
     pub(crate) model_context_window: Option<u64>,
+    /// The effort the model reasons at. A level is sent as `model_reasoning_effort`, since a
+    /// request naming the model restores no saved effort; the model's default and `None` send none.
+    pub(crate) effort: Option<RequestedEffort>,
     /// The session's permission level.
     pub(crate) level: PermissionLevel,
     /// The folders and denies the level's profiles are built from.
@@ -383,6 +389,9 @@ fn compose_thread_config(
     if let Some(window) = settings.model_context_window {
         config.insert("model_context_window".to_owned(), json!(window));
     }
+    if let Some(RequestedEffort::Level(level)) = &settings.effort {
+        config.insert(REASONING_EFFORT_KEY.to_owned(), json!(level.as_str()));
+    }
     config.insert(
         "features.default_mode_request_user_input".to_owned(),
         json!(true),
@@ -478,4 +487,55 @@ fn into_object(members: &impl Serialize) -> Map<String, Value> {
     let value = serde_json::to_value(members)
         .expect("a level's config members are string-keyed maps and plain values");
     serde_json::from_value(value).expect("a struct serializes as a JSON object")
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use serde_json::{Map, Value};
+    use sidekicks_contracts::agent::definition::binding::ProviderToken;
+    use sidekicks_provider::driver::session_control::RequestedEffort;
+
+    use super::{
+        CodexThreadSettings, compose_codex_thread_fork_params, compose_codex_thread_resume_params,
+        compose_codex_thread_start_params,
+    };
+    use crate::exec_relay::CODEX_RELAY_ENVIRONMENT_ID;
+    use crate::lifecycle::naming::REASONING_EFFORT_KEY;
+    use crate::session::test_fixture::test_thread_settings;
+
+    // Killed by the key sent on the start alone, and by the model's default written as a level.
+    #[rstest]
+    #[case::a_level(Some("high"), Some("high"))]
+    #[case::the_models_default(Some("auto"), None)]
+    #[case::no_effort(None, None)]
+    fn a_level_rides_every_start_resume_and_fork(
+        #[case] stored: Option<&str>,
+        #[case] sent: Option<&str>,
+    ) {
+        let settings = CodexThreadSettings {
+            effort: stored.map(|word| {
+                RequestedEffort::from_token(
+                    ProviderToken::new(word.to_owned()).expect("the word is a token"),
+                )
+            }),
+            ..test_thread_settings()
+        };
+        let thread_id = "thread".to_owned();
+
+        let configs = [
+            compose_codex_thread_start_params(&settings, Map::new(), CODEX_RELAY_ENVIRONMENT_ID)
+                .config,
+            compose_codex_thread_resume_params(&settings, Map::new(), thread_id.clone()).config,
+            compose_codex_thread_fork_params(&settings, Map::new(), thread_id).config,
+        ];
+
+        for config in configs {
+            let config = config.expect("every start, resume and fork carries its config");
+            assert_eq!(
+                config.get(REASONING_EFFORT_KEY).and_then(Value::as_str),
+                sent
+            );
+        }
+    }
 }

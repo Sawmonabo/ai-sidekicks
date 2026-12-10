@@ -340,6 +340,7 @@ mod tests {
             working_directory: folders.working_directory.clone(),
             model: "gpt-5".to_owned(),
             model_context_window: None,
+            effort: None,
             level: PermissionLevel::Sandboxed,
             profile_folders: folders,
             command_environment: Vec::new(),
