@@ -15,7 +15,7 @@ use sidekicks_provider::driver::session_control::held_run_continue::{
     ContinueAnswer, ContinueEntry, HeldRunContinue,
 };
 use sidekicks_provider::driver::session_control::{
-    LiveRunResume, OpenTurnResume, ResumeSessionParams,
+    DriverResumeResult, LiveRunResume, OpenTurnResume, ProviderTurnAnswer, ResumeSessionParams,
 };
 use sidekicks_provider::driver::test_registry::new_run_id;
 
@@ -47,11 +47,13 @@ fn open_turn(turn_number: u64) -> OpenTurnResume {
     }
 }
 
-// A held lead's continue whose answers may have reached the live process keeps the lead holding
-// the session's turn, the stream reading the continued turn and the answers waiting to be taken,
-// since Claude Code may still start the lead's turn with them. Killed by the lead's hold dropped,
-// the stream's turn put back or the answers recorded dropped on that write: Claude Code's turn for
-// them would then open a fresh run instead of continuing the lead.
+// A held lead's continue whose answers may have reached the live process answers the resume with
+// the lead running on, so the continue stays handed and is never sent again, and keeps the lead
+// holding the session's turn, the stream reading the continued turn and the answers waiting to be
+// taken, since Claude Code may still start the lead's turn with them. Killed by the resume failing
+// on that write (the next relaunch would send the answers twice), and by the lead's hold dropped,
+// the stream's turn put back or the answers recorded dropped: Claude Code's turn for them would
+// then open a fresh run instead of continuing the lead.
 #[tokio::test(start_paused = true)]
 async fn an_uncertain_continue_write_keeps_the_lead_s_turn_and_its_answers() {
     let fixture = ScriptedDriver::new();
@@ -77,7 +79,7 @@ async fn an_uncertain_continue_write_keeps_the_lead_s_turn_and_its_answers() {
     let lead = new_run_id();
     channel.fail_next_user_write(ClaudeWriteDelivery::Indeterminate);
 
-    fixture
+    let resumed = fixture
         .driver
         .resume_session(ResumeSessionParams {
             live_runs: vec![lead_run(lead, vec![open_turn(2)])],
@@ -98,8 +100,16 @@ async fn an_uncertain_continue_write_keeps_the_lead_s_turn_and_its_answers() {
             ..params
         })
         .await
-        .expect_err("the continue's write fails");
+        .expect("the continue stands");
 
+    let DriverResumeResult::Resumed { runs, .. } = resumed else {
+        panic!("the live process answers the resume: {resumed:?}");
+    };
+    assert!(
+        runs.iter()
+            .any(|run| run.run_id == lead && run.turn == ProviderTurnAnswer::StillRunning),
+        "{runs:?}"
+    );
     let (turn, has_turn_message) = stream.open_turn();
     assert_eq!(turn.map(|turn| turn.run_id), Some(lead));
     assert!(has_turn_message);

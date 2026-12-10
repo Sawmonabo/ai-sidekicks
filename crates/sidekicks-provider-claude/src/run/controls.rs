@@ -341,10 +341,11 @@ impl ClaudeRunControls {
     /// turn, and `answers`, the person's answers, go as its next message; a turn Claude Code
     /// started by itself whose run is opening is waited out, within the request deadline. Fails
     /// `NoLiveSession`, `SessionTurnInFlight` while another run or a command holds the turn, and
-    /// as the write fails: answers that never left let the lead go of the turn, the stream reading
-    /// the turn it read before and the answers recorded dropped, so no later turn waits on them;
-    /// answers that may have left keep the lead's hold and its continued turn, since Claude Code
-    /// may still take them, and that turn's end lets the hold go.
+    /// as a write that never left fails, the lead then let go of the turn, the stream reading the
+    /// turn it read before and the answers recorded dropped, so no later turn waits on them.
+    /// Answers whose write may have left are continued as sent, the failure recorded: the lead
+    /// keeps its hold and its continued turn, since Claude Code may still take them, and that
+    /// turn's end lets the hold go.
     pub(crate) async fn continue_held_lead(
         &self,
         session_id: SessionId,
@@ -390,22 +391,32 @@ impl ClaudeRunControls {
                 true,
             )
             .await;
-        match &written {
-            Ok(()) => stream.confirm_continued_turn(before),
-            Err(failure) => match failure.delivery {
-                // Answers that never left free the turn for a move parked for it; the write
-                // already recorded them dropped.
-                ClaudeWriteDelivery::Unsent => {
-                    self.start.routes.unbind_run(run_id);
-                    self.start.restarts.start_moves_waiting_for_turn(&live);
-                    stream.restore_turn(before);
-                }
-                // Answers that may have left can still start Claude Code's turn, which the lead
-                // continues.
-                ClaudeWriteDelivery::Indeterminate => stream.confirm_continued_turn(before),
-            },
+        let Err(failure) = written else {
+            stream.confirm_continued_turn(before);
+            return Ok(());
+        };
+        match failure.delivery {
+            // Answers that never left free the turn for a move parked for it; the write already
+            // recorded them dropped.
+            ClaudeWriteDelivery::Unsent => {
+                self.start.routes.unbind_run(run_id);
+                self.start.restarts.start_moves_waiting_for_turn(&live);
+                stream.restore_turn(before);
+                Err(failure.into())
+            }
+            // Answers that may have left can still start Claude Code's turn, which the lead
+            // continues, so the continue stands and is not sent again.
+            ClaudeWriteDelivery::Indeterminate => {
+                stream.confirm_continued_turn(before);
+                record_unheard_claude_failure(
+                    DriverDiagnosticKind::ProcessReportFailed,
+                    session_id,
+                    "the held lead's answers, which Claude Code may still take,",
+                    &failure.error,
+                );
+                Ok(())
+            }
         }
-        written.map_err(DriverError::from)
     }
 
     /// Takes back a steer: one held behind a `Send now` is withdrawn with nothing sent; one

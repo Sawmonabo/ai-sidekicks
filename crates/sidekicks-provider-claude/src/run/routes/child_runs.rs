@@ -1,0 +1,78 @@
+//! The child runs of the helpers Claude Code starts, routed by the agent id each helper's frames
+//! and hook callbacks carry.
+
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::id::SessionId;
+use tokio::pin;
+
+use super::{ClaudeChildRunRoute, ClaudeRunRoutes};
+
+impl ClaudeRunRoutes {
+    /// Binds a helper's child run to its session and the agent id Claude Code gave it.
+    pub(crate) fn bind_child_run(&self, run_id: RunId, route: ClaudeChildRunRoute) {
+        self.lock().children.insert(run_id, route);
+        self.child_bound.notify_waiters();
+    }
+
+    /// The child run of the helper Claude Code named `agent_id` on a session, waiting for its
+    /// binding when the helper's frames came ahead of it; dropping the future ends the wait.
+    pub(crate) async fn bound_child_run_for(&self, session_id: SessionId, agent_id: &str) -> RunId {
+        loop {
+            let bound = self.child_bound.notified();
+            pin!(bound);
+            // Registered before the read, so a binding between the two still wakes it.
+            bound.as_mut().enable();
+            if let Some(run_id) = self.child_run_for(session_id, agent_id) {
+                return run_id;
+            }
+            bound.await;
+        }
+    }
+
+    /// Drops a child run's route once its helper ended.
+    pub(crate) fn retire_child_run(&self, run_id: RunId) {
+        self.lock().children.remove(&run_id);
+    }
+
+    /// The child run of the helper Claude Code named `agent_id` on a session, if one is bound.
+    pub(crate) fn child_run_for(&self, session_id: SessionId, agent_id: &str) -> Option<RunId> {
+        self.lock()
+            .children
+            .iter()
+            .find(|(_, route)| {
+                route.session_id == session_id && route.agent_id.as_str() == agent_id
+            })
+            .map(|(run_id, _)| *run_id)
+    }
+
+    /// The child run of the helper Claude Code named `agent_id` on a session and its route, if one
+    /// is bound.
+    pub(crate) fn child_route_for(
+        &self,
+        session_id: SessionId,
+        agent_id: &str,
+    ) -> Option<(RunId, ClaudeChildRunRoute)> {
+        self.lock()
+            .children
+            .iter()
+            .find(|(_, route)| {
+                route.session_id == session_id && route.agent_id.as_str() == agent_id
+            })
+            .map(|(run_id, route)| (*run_id, route.clone()))
+    }
+
+    /// Whether a helper of the session still has its child run bound, so it has not ended.
+    pub(crate) fn has_child_run_on(&self, session_id: SessionId) -> bool {
+        self.lock()
+            .children
+            .values()
+            .any(|route| route.session_id == session_id)
+    }
+
+    /// Drops every child route on a session whose process is gone; its helpers went with it.
+    pub(crate) fn retire_child_routes(&self, session_id: SessionId) {
+        self.lock()
+            .children
+            .retain(|_, route| route.session_id != session_id);
+    }
+}
