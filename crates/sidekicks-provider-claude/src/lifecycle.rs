@@ -269,6 +269,7 @@ impl ClaudeDriver {
             reserved_names: Arc::clone(&services.reserved_names),
             background_work: Arc::clone(&services.background_work),
             data_folder: services.data_folder.clone(),
+            provider_scratch_folder: services.provider_scratch_folder.clone(),
             home_folder: services.home_folder.clone(),
             processes: Arc::clone(&services.processes),
             command_channels: Arc::new(ClaudeCommandChannels::new(

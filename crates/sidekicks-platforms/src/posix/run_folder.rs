@@ -53,6 +53,15 @@ pub fn daemon_run_folder() -> io::Result<DaemonRunFolder> {
     ))
 }
 
+/// The session's runtime folder, a short folder of this user's alone: on Linux `$XDG_RUNTIME_DIR`
+/// where it names an absolute path, since a relative one is no folder a child can be handed;
+/// `None` on macOS, which keeps none.
+pub fn session_runtime_folder() -> Option<PathBuf> {
+    std::env::var_os(RUNTIME_FOLDER_VARIABLE)
+        .map(PathBuf::from)
+        .filter(|folder| cfg!(target_os = "linux") && folder.is_absolute())
+}
+
 /// The home the user database gives this account, even if the process overrides its home.
 pub(crate) fn native_account_home() -> io::Result<PathBuf> {
     read_current_user_home()

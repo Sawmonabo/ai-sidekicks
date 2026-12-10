@@ -31,7 +31,8 @@ const SERVICE_LOG_ENDINGS: [&str; 3] = [".previous.log.tmp", ".previous.log", ".
 
 /// The key a provider's home is known by in the daemon's files: the first 16 hex digits of the
 /// `blake3` hash of `home`, its path with every link resolved, so two spellings of one home share
-/// one key and nothing is written into the home itself.
+/// one key and nothing is written into the home itself. A folder whose path length is bounded, a
+/// provider's scratch folder, is named by its leading digits (`scratch_folder_key`).
 pub fn provider_home_key(home: &Path) -> String {
     let hash = blake3::hash(home.as_os_str().as_encoded_bytes()).to_hex();
     hash.as_str()[..HOME_KEY_HEX_DIGITS].to_owned()

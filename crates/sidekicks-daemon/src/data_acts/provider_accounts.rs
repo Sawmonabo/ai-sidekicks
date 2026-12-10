@@ -13,6 +13,7 @@ use sidekicks_provider::account::homes::{
 };
 use sidekicks_provider::command_search::ProviderCommandSearch;
 use sidekicks_provider::driver::HelperModeServices;
+use sidekicks_provider::scratch_folder::provider_scratch_folder;
 use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
 use sidekicks_store::database::connection::setup::open_database_reader;
 use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
@@ -108,6 +109,7 @@ pub(crate) async fn helper_mode_services(
         command_search: Arc::new(ProviderCommandSearch::new(spawner.clone())),
         spawner,
         data_folder: folders.data_folder.clone(),
+        provider_scratch_folder: provider_scratch_folder(&folders.data_folder),
         home_folder: folders.home_folder.clone(),
         base_environment: Arc::from(base_environment),
         reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(PROVIDERS)),

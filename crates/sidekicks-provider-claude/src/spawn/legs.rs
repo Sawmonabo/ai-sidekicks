@@ -108,6 +108,8 @@ pub(crate) struct ClaudeSpawnLegServices<'a> {
     posture_service: &'a ExecutionPostureService,
     /// The daemon's data folder, absolute.
     data_folder: Cow<'a, str>,
+    /// The providers' scratch folder, absolute.
+    provider_scratch_folder: &'a Path,
     /// The login shell's environment captured at the daemon's start.
     base_environment: &'a [(String, String)],
     /// The names no environment row may set.
@@ -125,6 +127,7 @@ impl<'a> ClaudeSpawnLegServices<'a> {
         Self {
             posture_service: &sources.execution_postures,
             data_folder: sources.data_folder.to_string_lossy(),
+            provider_scratch_folder: &sources.provider_scratch_folder,
             base_environment: &sources.base_environment,
             reserved_names: &sources.reserved_names,
             background_work: &sources.background_work,
@@ -206,7 +209,7 @@ pub(crate) async fn build_claude_spawn_bound_legs(
             home: ClaudeProcessHome::Account {
                 folders: &context.account_folders,
             },
-            data_folder: &services.data_folder,
+            provider_scratch_folder: services.provider_scratch_folder,
         },
         &resume_environment,
     )?;

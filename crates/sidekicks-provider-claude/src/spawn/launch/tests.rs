@@ -267,7 +267,6 @@ async fn an_account_process_signs_in_as_the_account_over_the_persons_settings_co
     ]
     .map(|(name, value)| (name.to_owned(), value.to_owned()));
     let reserved_names = ReservedEnvironmentNames::of_providers(&[&DESCRIPTOR]);
-    let data_folder = folder.path().to_string_lossy();
     let environment = compose_claude_process_environment(
         ClaudeProcessEnvironmentRequest {
             session: SessionEnvironment {
@@ -284,7 +283,7 @@ async fn an_account_process_signs_in_as_the_account_over_the_persons_settings_co
                     credential_store_folder: account_home.join("store").to_string_lossy().into(),
                 },
             },
-            data_folder: &data_folder,
+            provider_scratch_folder: folder.path(),
         },
         &[],
     )

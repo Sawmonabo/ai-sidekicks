@@ -445,6 +445,7 @@ pub use posix::relayed_terminal::run_relayed_terminal;
 #[cfg(unix)]
 pub use posix::run_folder::{
     RUN_FOLDER_FILE_MODE, check_private_run_folder, create_private_run_folder, daemon_run_folder,
+    session_runtime_folder,
 };
 #[cfg(unix)]
 pub use posix::secret_pipe::{SecretPipe, secret_pipe};
@@ -733,6 +734,7 @@ pub use windows::real_path::real_path;
 #[cfg(target_os = "windows")]
 pub use windows::run_folder::{
     RUN_FOLDER_FILE_MODE, check_private_run_folder, create_private_run_folder, daemon_run_folder,
+    session_runtime_folder,
 };
 #[cfg(target_os = "windows")]
 pub use windows::secret_pipe::{SecretPipe, secret_pipe};

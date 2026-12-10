@@ -1,19 +1,19 @@
 //! The one place a Claude Code process's environment is composed: the session's environment with
 //! the run's credential variables and the withheld names (the person's telemetry settings among
 //! them) removed, then the home it runs on: an account's folders with the scratch folder the
-//! daemon keeps under its own data folder for each configuration home, the daemon's plugin home
-//! signed in nowhere with its scratch folder beside it, a throwaway folder that holds all three
-//! for one read, or a throwaway folder on an account's own credential store; or, for a read that
-//! fills a server entry's variables, no home at all. The variables the app sets on every process
-//! travel in its settings document, never here, and a session that set its `Auto memory` switch
-//! starts without the inherited auto-memory variable.
+//! daemon keeps in the providers' scratch folder for each configuration home, the daemon's plugin
+//! home signed in nowhere with its scratch folder beside it, a throwaway folder that holds all
+//! three for one read, or a throwaway folder on an account's own credential store; or, for a read
+//! that fills a server entry's variables, no home at all. The variables the app sets on every
+//! process travel in its settings document, never here, and a session that set its `Auto memory`
+//! switch starts without the inherited auto-memory variable.
 
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::ProviderAccountFolders;
-use sidekicks_provider::service_log::provider_home_key;
+use sidekicks_provider::scratch_folder::scratch_folder_key;
 use sidekicks_provider::spawn_environment::{
     ProviderEnvironmentRequest, SessionEnvironment, SpawnEnvironmentError,
     WithheldEnvironmentNames, build_provider_process_environment, remove_environment_names,
@@ -35,10 +35,6 @@ const CLAUDE_TELEMETRY_WITHHELD: WithheldEnvironmentNames<'static> = WithheldEnv
     prefixes: &["OTEL_", "ANT_OTEL_"],
     names: &CLAUDE_TELEMETRY_VARIABLES,
 };
-
-// The data folder's folder of Claude Code scratch folders, and in it the folder of each home's.
-const CLAUDE_SCRATCH_FOLDER: &str = "claude-scratch";
-const HOME_SCRATCH_FOLDERS: &str = "homes";
 
 /// The key that has a resumed Claude Code process continue the turn its conversation left
 /// interrupted, which it otherwise leaves as it is.
@@ -225,19 +221,19 @@ pub(crate) struct ClaudeProcessEnvironmentRequest<'a> {
     pub(crate) deny_env_vars: &'a [&'a str],
     /// The home the process runs on.
     pub(crate) home: ClaudeProcessHome<'a>,
-    /// The daemon's data folder, an absolute path, which holds each home's scratch folder.
-    pub(crate) data_folder: &'a str,
+    /// The providers' scratch folder, an absolute path, which holds each home's scratch folder.
+    pub(crate) provider_scratch_folder: &'a Path,
 }
 
-/// The daemon's own scratch folder for the Claude Code configuration home `config_folder`, under
-/// `data_folder`, named by the home's key rather than its path: every process of that home takes
-/// it as `CLAUDE_CODE_TMPDIR`, whichever account it signs in to, so a session's temporary files
-/// stay beside its conversation and sit where its purge finds them.
-pub(crate) fn compose_claude_scratch_folder(data_folder: &str, config_folder: &Path) -> PathBuf {
-    Path::new(data_folder)
-        .join(CLAUDE_SCRATCH_FOLDER)
-        .join(HOME_SCRATCH_FOLDERS)
-        .join(provider_home_key(config_folder))
+/// The daemon's own scratch folder for the Claude Code configuration home `config_folder`, in
+/// `provider_scratch_folder`, named by the home's short key rather than its path: every process of
+/// that home takes it as `CLAUDE_CODE_TMPDIR`, whichever account it signs in to, so a session's
+/// temporary files stay apart from every other home's and sit where its purge finds them.
+pub(crate) fn compose_claude_scratch_folder(
+    provider_scratch_folder: &Path,
+    config_folder: &Path,
+) -> PathBuf {
+    provider_scratch_folder.join(scratch_folder_key(config_folder))
 }
 
 /// The config folder a Claude Code process started in `spawn_environment`, in a place that spells
@@ -318,7 +314,7 @@ pub(crate) fn compose_claude_process_environment(
                 folders.config_folder.clone(),
                 folders.credential_store_folder.clone(),
                 compose_claude_scratch_folder(
-                    request.data_folder,
+                    request.provider_scratch_folder,
                     Path::new(&folders.config_folder),
                 )
                 .to_string_lossy()
@@ -326,7 +322,8 @@ pub(crate) fn compose_claude_process_environment(
                 true,
             ),
             ClaudeProcessHome::PluginHome { folder } => {
-                let scratch_folder = compose_claude_scratch_folder(request.data_folder, folder);
+                let scratch_folder =
+                    compose_claude_scratch_folder(request.provider_scratch_folder, folder);
                 let folder = folder.to_string_lossy().into_owned();
                 (
                     folder.clone(),
@@ -488,11 +485,12 @@ mod tests {
     use std::path::Path;
 
     use sidekicks_platforms::PathRules;
+    use sidekicks_provider::scratch_folder::scratch_folder_key;
     use sidekicks_provider::spawn_environment::{ReservedEnvironmentNames, SessionEnvironment};
 
     use super::{
         CLAUDE_OAUTH_TOKEN_DESCRIPTOR_VARIABLE, ClaudeProcessEnvironmentRequest, ClaudeProcessHome,
-        compose_claude_process_environment,
+        compose_claude_process_environment, compose_claude_scratch_folder,
     };
     use crate::account::credentials::{OAUTH_TOKEN_VARIABLE, SECURE_STORAGE_FOLDER_VARIABLE};
 
@@ -528,7 +526,7 @@ mod tests {
                     folder: Path::new("/data/read"),
                     credential_store_folder: "/accounts/one/store",
                 },
-                data_folder: "/data",
+                provider_scratch_folder: Path::new("/scratch"),
             };
             let environment =
                 compose_claude_process_environment(request, &[]).expect("the environment builds");
@@ -543,5 +541,30 @@ mod tests {
             );
             assert_eq!(value("CLAUDE_CODE_TMPDIR"), Some("/data/read"));
         }
+    }
+
+    // Claude Code hands its commands its shared `/tmp/claude-<uid>` in place of the home's own
+    // once `<CLAUDE_CODE_TMPDIR>/claude-<uid>` passes 44 bytes, its bound for the sockets it binds
+    // there. The daemon's folder is `sk` and its data folder's short key in the session's runtime
+    // folder, as `provider_scratch_folder` makes it. Killed by a longer key, or a scratch folder
+    // named by the home's path. The data folder's own fallback, used where no runtime folder is
+    // kept, is not covered: it does not fit.
+    #[test]
+    fn a_home_s_scratch_folder_in_the_runtime_folder_fits_claude_code_s_socket_bound() {
+        let provider_scratch_folder = Path::new("/run/user/1000").join(format!(
+            "sk{}",
+            scratch_folder_key(Path::new("/home/person/.ai-sidekicks"))
+        ));
+        let scratch_folder = compose_claude_scratch_folder(
+            &provider_scratch_folder,
+            Path::new("/home/person/.ai-sidekicks/accounts/0f3c9a2e/claude"),
+        );
+        let per_user_folder = scratch_folder.join("claude-1000");
+
+        assert!(
+            per_user_folder.as_os_str().len() <= 44,
+            "{}",
+            per_user_folder.display()
+        );
     }
 }

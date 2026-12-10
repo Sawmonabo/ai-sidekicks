@@ -311,6 +311,9 @@ pub struct DriverServices {
     pub spawner: Spawner,
     /// The daemon's data folder.
     pub data_folder: PathBuf,
+    /// The folder each provider keeps its homes' scratch folders in, which
+    /// [`crate::scratch_folder::provider_scratch_folder`] resolves at the daemon's start.
+    pub provider_scratch_folder: PathBuf,
     /// The person's home folder.
     pub home_folder: PathBuf,
     /// The read pool every driver's database read goes through.
@@ -368,6 +371,9 @@ pub struct HelperModeServices {
     pub spawner: Spawner,
     /// The daemon's data folder.
     pub data_folder: PathBuf,
+    /// The folder each provider keeps its homes' scratch folders in, as
+    /// [`DriverServices::provider_scratch_folder`].
+    pub provider_scratch_folder: PathBuf,
     /// The person's home folder, below which a provider's command is searched for.
     pub home_folder: PathBuf,
     /// The search a provider's command falls back to once its environment's `PATH` holds none.
@@ -530,6 +536,7 @@ pub fn helper_mode_services_over(services: &DriverServices) -> HelperModeService
     HelperModeServices {
         spawner: services.spawner.clone(),
         data_folder: services.data_folder.clone(),
+        provider_scratch_folder: services.provider_scratch_folder.clone(),
         home_folder: services.home_folder.clone(),
         command_search: Arc::clone(&services.command_search),
         base_environment: Arc::clone(&services.base_environment),

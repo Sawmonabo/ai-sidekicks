@@ -46,6 +46,7 @@ pub mod project_rule_folders;
 pub mod record_readers;
 pub mod run;
 pub mod runtime_binding;
+pub mod scratch_folder;
 pub mod service_log;
 pub mod spawn_environment;
 pub mod spawned_version;

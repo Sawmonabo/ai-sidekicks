@@ -67,7 +67,7 @@ pub(super) async fn sign_out_claude_home(
         )
         .await?;
     let working_folder = compose_claude_scratch_folder(
-        &sources.0.data_folder.to_string_lossy(),
+        &sources.0.provider_scratch_folder,
         &folders.configuration_folder,
     );
     run_sign_out(
@@ -160,6 +160,7 @@ mod tests {
         .expect("the stand-in is written");
         let mut services = claude_test_driver_services();
         services.data_folder = root.join("data");
+        services.provider_scratch_folder = root.join("scratch");
         services.home_folder = root.join("home");
         services.base_environment = Arc::from([(
             "PATH".to_owned(),

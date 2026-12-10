@@ -215,7 +215,7 @@ async fn run_claude_plugin_list(
             .await
             .map_err(ClaudePluginListError::Build)?;
     let scratch_folder =
-        compose_claude_scratch_folder(&sources.data_folder.to_string_lossy(), plugin_home);
+        compose_claude_scratch_folder(&sources.provider_scratch_folder, plugin_home);
     tokio::fs::create_dir_all(&scratch_folder)
         .await
         .map_err(ClaudePluginListError::ScratchFolder)?;
@@ -448,6 +448,7 @@ mod tests {
         .expect("the stand-in is written");
         let mut services = claude_test_driver_services();
         services.data_folder = root.path().join("data");
+        services.provider_scratch_folder = root.path().join("scratch");
         services.home_folder = home;
         services.base_environment = Arc::from([(
             "PATH".to_owned(),

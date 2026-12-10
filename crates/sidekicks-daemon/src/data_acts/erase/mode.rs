@@ -396,6 +396,7 @@ mod tests {
             command_search: Arc::new(ProviderCommandSearch::new(spawner.clone())),
             spawner,
             data_folder: data.clone(),
+            provider_scratch_folder: root.path().join("scratch"),
             home_folder: root.path().join("home"),
             // A home of the test's own, so the sign-out hands over no one's own setup.
             base_environment: Arc::from([

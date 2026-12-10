@@ -626,9 +626,8 @@ impl ClaudeDriver {
         };
         // Claude Code's delete reads no account's settings, and its script names the home itself.
         let environment = sources.environment_without_home(&[], &[])?;
-        let data_folder = sources.data_folder.to_string_lossy();
         let place = ClaudePurgePlace {
-            data_folder: &data_folder,
+            provider_scratch_folder: &sources.provider_scratch_folder,
             spawner: &sources.spawner,
             environment: &environment,
         };

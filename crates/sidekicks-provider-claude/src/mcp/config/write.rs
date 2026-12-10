@@ -351,6 +351,7 @@ mod tests {
             .unwrap();
             let mut services = claude_test_driver_services();
             services.data_folder = root.path().join("data");
+            services.provider_scratch_folder = root.path().join("scratch");
             services.home_folder = root.path().join("home");
             services.base_environment = Arc::from([
                 (

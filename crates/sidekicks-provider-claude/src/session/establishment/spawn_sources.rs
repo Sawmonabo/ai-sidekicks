@@ -60,6 +60,8 @@ pub(crate) struct ClaudeSpawnSources {
     pub(crate) background_work: Arc<BackgroundWorkForms>,
     /// The daemon's data folder.
     pub(crate) data_folder: PathBuf,
+    /// The providers' scratch folder, which holds each home's scratch folder.
+    pub(crate) provider_scratch_folder: PathBuf,
     /// The person's home folder.
     pub(crate) home_folder: PathBuf,
     /// Which process runs each session.
@@ -91,13 +93,12 @@ impl ClaudeSpawnSources {
         every_project_rows: &[EnvironmentRow],
         project_rows: &[EnvironmentRow],
     ) -> Result<Vec<(String, String)>, DriverError> {
-        let data_folder = self.data_folder.to_string_lossy();
         compose_claude_process_environment(
             ClaudeProcessEnvironmentRequest {
                 session: self.session_environment(every_project_rows, project_rows),
                 deny_env_vars: &[],
                 home,
-                data_folder: &data_folder,
+                provider_scratch_folder: &self.provider_scratch_folder,
             },
             &[],
         )

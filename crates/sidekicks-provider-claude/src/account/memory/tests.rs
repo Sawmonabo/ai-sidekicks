@@ -18,6 +18,7 @@ use crate::session::scripted::claude_test_driver_services;
 fn claude_legs(fixture: &Fixture) -> Arc<dyn ProviderMemoryImportLegs> {
     let mut services = claude_test_driver_services();
     services.data_folder = fixture.data_folder.path().to_owned();
+    services.provider_scratch_folder = fixture.data_folder.path().join("provider-scratch");
     services.home_folder = fixture.own_home.path().to_owned();
     services.base_environment = Arc::from([(
         "CLAUDE_CONFIG_DIR".to_owned(),

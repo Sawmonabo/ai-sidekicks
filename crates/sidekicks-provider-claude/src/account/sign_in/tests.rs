@@ -63,6 +63,7 @@ async fn legs_running(root: &Path, script: String) -> ClaudeAccountLegs {
         .expect("the stand-in is written");
     let mut services = claude_test_driver_services();
     services.data_folder = root.join("data");
+    services.provider_scratch_folder = root.join("scratch");
     services.home_folder = root.join("own-home");
     let base_environment = [
         (

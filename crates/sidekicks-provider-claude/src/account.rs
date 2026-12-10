@@ -283,7 +283,6 @@ impl ClaudeAccountProcessSources {
         home: ClaudeProcessHome<'_>,
         deny_env_vars: &[&str],
     ) -> Result<Vec<(String, String)>, DriverError> {
-        let data_folder = self.0.data_folder.to_string_lossy();
         compose_claude_process_environment(
             ClaudeProcessEnvironmentRequest {
                 session: SessionEnvironment {
@@ -295,7 +294,7 @@ impl ClaudeAccountProcessSources {
                 },
                 deny_env_vars,
                 home,
-                data_folder: &data_folder,
+                provider_scratch_folder: &self.0.provider_scratch_folder,
             },
             &[],
         )

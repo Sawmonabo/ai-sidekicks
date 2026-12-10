@@ -59,6 +59,7 @@ use sidekicks_provider::port::session_level_follower::SessionLevelFollower;
 use sidekicks_provider::process_registry::{ProviderProcessListener, ProviderProcessRegistry};
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStore;
+use sidekicks_provider::scratch_folder::provider_scratch_folder;
 use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
 use sidekicks_queue::admission::QueueAdmission;
 use sidekicks_queue::delivery::QueueDelivery;
@@ -345,6 +346,7 @@ pub(crate) fn build_providers(
     ));
     let services = DriverServices {
         spawner: start.spawner.clone(),
+        provider_scratch_folder: provider_scratch_folder(&start.data_folder),
         data_folder: start.data_folder,
         home_folder: start.home_folder.clone(),
         pool: Arc::clone(&start.reads),

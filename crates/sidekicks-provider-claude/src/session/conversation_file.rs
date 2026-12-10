@@ -44,8 +44,8 @@ pub(crate) struct ClaudeConversationOutline {
 pub(crate) struct ClaudeConversationFolders<'a> {
     /// The configuration folder of the Claude Code home the conversations ran on.
     pub(crate) config_folder: &'a Path,
-    /// The daemon's data folder, which holds the home's scratch folder.
-    pub(crate) data_folder: &'a str,
+    /// The providers' scratch folder, which holds the home's scratch folder.
+    pub(crate) provider_scratch_folder: &'a Path,
 }
 
 /// A home's files of a batch of conversations in its project folders, as a purge lists them.
@@ -287,7 +287,7 @@ pub(crate) async fn delete_claude_side_files(
 ) -> io::Result<()> {
     let config_folder = folders.config_folder;
     let scratch_projects = list_scratch_projects(&compose_claude_scratch_folder(
-        folders.data_folder,
+        folders.provider_scratch_folder,
         config_folder,
     ))
     .await?;

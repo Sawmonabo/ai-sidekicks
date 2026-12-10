@@ -41,6 +41,11 @@ pub fn daemon_run_folder() -> io::Result<DaemonRunFolder> {
     ))
 }
 
+/// The session's runtime folder: `None`, since Windows keeps none.
+pub fn session_runtime_folder() -> Option<PathBuf> {
+    None
+}
+
 /// The configured `LocalAppData` run path an isolated home must avoid, even before it exists.
 pub(crate) fn account_run_paths(account_home: &Path) -> io::Result<[PathBuf; 1]> {
     let local_app_data = native_local_application_data()?;

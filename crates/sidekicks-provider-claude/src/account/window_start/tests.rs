@@ -75,6 +75,7 @@ async fn the_smallest_turn_runs_its_one_command_line_on_the_account_s_store_and_
         .expect("the stand-in is written");
     let mut services = claude_test_driver_services();
     services.data_folder = root.join("data");
+    services.provider_scratch_folder = root.join("scratch");
     services.home_folder = root.join("home");
     services.base_environment = Arc::from([(
         "PATH".to_owned(),

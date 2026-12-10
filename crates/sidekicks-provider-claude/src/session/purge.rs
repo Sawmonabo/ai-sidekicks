@@ -6,7 +6,7 @@
 use std::error::Error;
 use std::future::Future;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::Spawner;
@@ -25,8 +25,8 @@ use crate::session::conversation_home::read_claude_conversation_home;
 
 /// What every home's purge runs with.
 pub(crate) struct ClaudePurgePlace<'a> {
-    /// The daemon's data folder, which holds each home's scratch folder.
-    pub(crate) data_folder: &'a str,
+    /// The providers' scratch folder, which holds each home's scratch folder.
+    pub(crate) provider_scratch_folder: &'a Path,
     /// The thread Claude Code's delete is started from.
     pub(crate) spawner: &'a Spawner,
     /// The environment Claude Code's delete runs in.
@@ -218,7 +218,7 @@ where
     }
     let folders = ClaudeConversationFolders {
         config_folder: &home.home,
-        data_folder: place.data_folder,
+        provider_scratch_folder: place.provider_scratch_folder,
     };
     delete_claude_side_files(&folders, &home.handles, &plans)
         .await
@@ -305,8 +305,7 @@ mod tests {
         let home = folder.path().join("a").join("home");
         let work = folder.path().join("work");
         let elsewhere = folder.path().join("elsewhere");
-        let data = folder.path().join("data");
-        let data_text = data.to_str().expect("the folder is UTF-8");
+        let scratch = folder.path().join("scratch");
         let projects = home.join("projects");
         // A plan the daemon recorded under a name no transcript gives.
         let recorded_plan = work.join("plans").join("calm-heron.md");
@@ -352,7 +351,7 @@ mod tests {
             home.join("uploads").join(CONVERSATION).join("a.png"),
             home.join("dev-mods").join(CONVERSATION).join("m"),
             home.join("image-cache").join(CONVERSATION).join("i"),
-            compose_claude_scratch_folder(data_text, &home)
+            compose_claude_scratch_folder(&scratch, &home)
                 .join("claude-501")
                 .join("-work")
                 .join(CONVERSATION)
@@ -398,7 +397,7 @@ mod tests {
             std::env::var("PATH").expect("the test runs with a search path"),
         )];
         let place = ClaudePurgePlace {
-            data_folder: data_text,
+            provider_scratch_folder: &scratch,
             spawner: &spawner,
             environment: &environment,
         };

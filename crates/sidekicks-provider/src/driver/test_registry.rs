@@ -283,6 +283,7 @@ pub fn test_driver_services() -> DriverServices {
     DriverServices {
         spawner: spawner.clone(),
         data_folder: folder.join("data"),
+        provider_scratch_folder: folder.join("scratch"),
         home_folder: folder.join("home"),
         pool: Arc::new(DatabaseReadPool::new(
             folder.join("database.sqlite"),

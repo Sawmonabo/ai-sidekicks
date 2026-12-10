@@ -398,6 +398,7 @@ impl ScriptedDriver {
                 POOL_STATEMENT_CAPACITY,
             )),
             data_folder: folder.path().join("data"),
+            provider_scratch_folder: folder.path().join("scratch"),
             home_folder: home.clone(),
             // Claude Code's home in every composed environment is the fixture's own.
             base_environment: Arc::from([("HOME".to_owned(), home.display().to_string())]),

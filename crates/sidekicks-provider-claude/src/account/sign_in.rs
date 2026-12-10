@@ -217,7 +217,7 @@ pub(super) async fn start_claude_sign_in(
         )
         .await?;
     let working_folder = compose_claude_scratch_folder(
-        &legs.sources.0.data_folder.to_string_lossy(),
+        &legs.sources.0.provider_scratch_folder,
         Path::new(&folders.config_folder),
     );
     let account_home = Path::new(&folders.config_folder);

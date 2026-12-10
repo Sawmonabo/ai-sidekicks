@@ -33,6 +33,7 @@ use sidekicks_provider::account::homes::AccountHomesReadError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::daemon_stop::{DaemonStopIntent, RecordedServicesStop};
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::scratch_folder::provider_scratch_folder;
 use sidekicks_session::checkpoints::store::shadows::{
     VolumeFolder, every_volume_folder, owed_folders,
 };
@@ -398,7 +399,8 @@ pub(super) fn read_volume_folders(
 
 /// The erase's last steps: deletes every credential-store item the app made, runs
 /// `close_data_folder` whatever that answered, and only once every item is gone deletes the data
-/// folder but its backups. Never fails: what stayed is the outcome.
+/// folder but its backups, and the providers' scratch folder where it sits outside it. Never
+/// fails: what stayed is the outcome.
 pub(crate) async fn erase_data(
     secret_items: &SecretItems,
     data_folder: &Path,
@@ -410,16 +412,29 @@ pub(crate) async fn erase_data(
         return DataEraseOutcome::SecretsKept(refusal);
     }
     let folder = data_folder.to_path_buf();
-    let deleted = tokio::task::spawn_blocking(move || delete_data_folder(&folder))
-        .await
-        .unwrap_or_else(|ended| {
-            Err(DataFolderLeft {
-                entries: vec![DataFolderEntryLeft {
-                    path: data_folder.to_path_buf(),
-                    source: io::Error::other(ended),
-                }],
-            })
-        });
+    let deleted = tokio::task::spawn_blocking(move || {
+        let scratch_left = delete_provider_scratch_folder(&folder).err();
+        match delete_data_folder(&folder) {
+            Ok(()) => scratch_left.map_or(Ok(()), |entry| {
+                Err(DataFolderLeft {
+                    entries: vec![entry],
+                })
+            }),
+            Err(mut left) => {
+                left.entries.extend(scratch_left);
+                Err(left)
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|ended| {
+        Err(DataFolderLeft {
+            entries: vec![DataFolderEntryLeft {
+                path: data_folder.to_path_buf(),
+                source: io::Error::other(ended),
+            }],
+        })
+    });
     match deleted {
         Ok(()) => DataEraseOutcome::Erased,
         Err(left) => DataEraseOutcome::FolderNotDeletedWhole(left),
@@ -432,6 +447,23 @@ fn sign_out_failure(failure: &HomeSignOutError) -> DataEraseSignOutFailure {
         HomeSignOutError::NoProvider => DataEraseSignOutFailure::NoProvider,
         HomeSignOutError::SignOut(_) => DataEraseSignOutFailure::Refused,
         HomeSignOutError::Overran => DataEraseSignOutFailure::TimedOut,
+    }
+}
+
+// Deletes the providers' scratch folder of the daemon whose data folder is `data_folder`, kept in
+// the session's runtime folder where the system has one; one inside the data folder goes with it,
+// and one already gone is no failure. A link is deleted as a link, never followed.
+fn delete_provider_scratch_folder(data_folder: &Path) -> Result<(), DataFolderEntryLeft> {
+    let scratch_folder = provider_scratch_folder(data_folder);
+    if scratch_folder.starts_with(data_folder) {
+        return Ok(());
+    }
+    match fs::remove_dir_all(&scratch_folder) {
+        Err(source) if source.kind() != io::ErrorKind::NotFound => Err(DataFolderEntryLeft {
+            path: scratch_folder,
+            source,
+        }),
+        Ok(()) | Err(_) => Ok(()),
     }
 }
 
