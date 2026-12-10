@@ -73,18 +73,21 @@ pub enum McpServerFailedReason {
     CommandNotRunnable,
 }
 
-/// Where a provider's own configuration takes a declaration's place or switches it off: a project
-/// root or settings file at a path, or an administrator's layer the provider reads from no file.
+/// Where a provider's own configuration takes a declaration's place, switches it off or keeps it
+/// out: a project root or settings file at a path, or a managed layer the provider reads from no
+/// file.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum McpOverrideOrigin {
-    /// A project root, or the settings file whose entry overrides the declaration.
+    /// A project root, or the settings file whose entry overrides the declaration, switches it
+    /// off or keeps it out.
     Placed(PlacedPath),
-    /// An administrator's layer written in no file on the computer.
+    /// A managed layer written in no file on the computer.
     ManagedLayer(McpManagedLayer),
 }
 
-/// An administrator's layer of a provider's configuration that no file on the computer holds.
+/// A managed layer of a provider's configuration that no file on the computer holds: an
+/// administrator's, or one written under the person's own account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpManagedLayer {
@@ -92,7 +95,7 @@ pub struct McpManagedLayer {
     pub managed_layer: McpManagedLayerKind,
 }
 
-/// Where an administrator's layer that no file holds comes from.
+/// Where a managed layer that no file holds comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum McpManagedLayerKind {
@@ -100,6 +103,9 @@ pub enum McpManagedLayerKind {
     DeviceManagement,
     /// The organization's policy the provider fetches from its own service.
     OrganizationCloud,
+    /// A policy written under the person's own account, which the person can change; the
+    /// provider applies it only where no administrator's source is present.
+    UserPolicy,
 }
 
 // An origin's read holds every rule it has.

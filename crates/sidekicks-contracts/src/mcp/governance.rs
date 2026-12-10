@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::jsonrpc::refusal::RefusalCode;
 use crate::keychain::KeychainRefusalCause;
+use crate::mcp::server::inventory::McpOverrideOrigin;
+use crate::mcp::server::policy::McpKeepOutPolicy;
 use crate::mcp::server::registry::{McpRegistrySearchRequest, McpRegistrySearchResponse};
 use crate::mcp::server::requests::{
     McpServerDeleteRequest, McpServerDeleteResponse, McpServerEnabledUpdateRequest,
@@ -21,11 +23,13 @@ use crate::mcp::server::{
 };
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
+use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::driver::runtime_binding::RuntimeBindingId;
 use crate::provider::id::ProviderId;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::instant::WireInstant;
+use crate::wire::text::FreeFormText;
 use crate::wire::{Never, literal};
 
 literal! {
@@ -246,7 +250,8 @@ pub struct McpServerSignInCompletedPayload {
 }
 
 /// The `mcp.server.configFileInvalid` refusal's `data.fields`: the binding the write was for and
-/// the provider's config files. It is the one MCP refusal detail that names a path on this machine.
+/// the provider's config files. It is the one MCP refusal detail whose paths leave the daemon
+/// unredacted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpServerConfigFileInvalidDetails {
@@ -260,6 +265,30 @@ pub struct McpServerConfigFileInvalidDetails {
     /// layer with no file is named by its kind. A path read from the provider's words never goes
     /// in.
     pub config_files: Vec<String>,
+}
+
+/// The `mcp.server.blockedByPolicy` refusal's `data.fields`: the server, the policy that keeps it
+/// out and where that policy is set, and the provider's own words where it gave any. A path in
+/// `origin` leaves the daemon redacted, as in every refusal but a config file's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpServerBlockedByPolicyDetails {
+    /// The provider.
+    pub provider: ProviderId,
+    /// The server's name.
+    pub server_name: McpServerName,
+    /// The policy that keeps the server out.
+    pub policy: McpKeepOutPolicy,
+    /// Where the policy is set.
+    pub origin: McpOverrideOrigin,
+    /// The provider's own words, where its own command refused the server.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
+    pub provider_failure_detail: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
 }
 
 methods! {
@@ -294,6 +323,7 @@ methods! {
             result: McpServerMutationResponse,
             refusals: [
                 McpBindingStoreUnavailable,
+                McpServerBlockedByPolicy,
                 McpServerConfigInvalid,
                 McpServerConfigWriteConflict,
                 McpServerIdempotencyConflict,
@@ -354,6 +384,7 @@ methods! {
             refusals: [
                 McpBindingStoreUnavailable,
                 McpServerNotFound,
+                McpServerBlockedByPolicy,
                 McpServerIdempotencyConflict,
                 McpServerSignInFailed,
                 McpServerSignInUnsupported,
@@ -385,7 +416,12 @@ methods! {
             mutating: true,
             params: McpServerReconnectRequest,
             result: McpServerReconnectResponse,
-            refusals: [SessionNotFound, McpBindingStoreUnavailable, McpServerNotFound],
+            refusals: [
+                SessionNotFound,
+                McpBindingStoreUnavailable,
+                McpServerNotFound,
+                McpServerBlockedByPolicy,
+            ],
         },
     ];
 }
@@ -414,13 +450,13 @@ ts_constants! {
 }
 
 /// The TypeScript module of the `mcp.*` method table, the status notice, the sign-in payload, a
-/// write conflict's reason, a refused sign-in's reason, the binding store's cause and a config file
-/// refusal's details.
+/// write conflict's reason, a refused sign-in's reason, the binding store's cause, a config file
+/// refusal's details and a policy refusal's details.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "mcp/governance",
     doc: "The `mcp.*` method table, the sign-in event payload, the status notice, the refusal \
           codes, a write conflict's reason, a refused sign-in's reason, the binding store's \
-          cause and a config file refusal's details.",
+          cause, a config file refusal's details and a policy refusal's details.",
     definitions: &[
         Definition::read::<McpServerStatusChangedNotice>(),
         Definition::read::<McpServerSignInOutcome>(),
@@ -431,6 +467,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<McpBindingStoreUnavailableCause>(),
         Definition::read::<McpServerSignInCompletedPayload>(),
         Definition::read::<McpServerConfigFileInvalidDetails>(),
+        Definition::read::<McpServerBlockedByPolicyDetails>(),
     ],
     constants: TS_CONSTANTS,
     method_tables: &[&MCP_METHOD_DESCRIPTORS],

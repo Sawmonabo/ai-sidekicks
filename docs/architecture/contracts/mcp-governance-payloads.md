@@ -422,9 +422,9 @@ interface McpLiveApplicationResult {
 // service did not reload it, so the change applies at that service's next start; it says why, with
 // no config value or file path. Every change reply that carries `server` carries in it the status
 // the daemon last recorded and no plugin verdict, which only mcp.server.list and mcp.server.read
-// read. A server a provider's policy keeps out at the binding's scope is
-// refused with mcp.server.blockedByPolicy and nothing is written; on Claude Code its
-// `providerMessage` is the line Claude Code's own `claude mcp add` prints for that case
+// read. A server a provider's policy keeps out at the binding's scope is refused with
+// mcp.server.blockedByPolicy and nothing is written, its `providerFailureDetail` the provider's own
+// words where its own command refused the server
 //   mcp.server.delete      McpWritableBindingRef & {clientIdempotencyKey: string} → {applied:
 // McpApplicationGrade, liveResults?: McpLiveApplicationResult[], reloadFailure?: string} //
 // removing an emulated Codex
@@ -506,10 +506,10 @@ interface McpLiveApplicationResult {
 // LEG-ADDRESSABLE — exactly one leg when bindingId is given (with sessionId, both must name the
 // same leg), every live leg of one session when only sessionId is given, every live leg otherwise;
 // per-leg post-reconnect statuses, honest per leg; a server a provider's policy keeps out is
-// refused with mcp.server.blockedByPolicy and no connection is opened again, its `providerMessage`
-// `MCP server <name> is blocked by enterprise managed policy` for a server the daemon fronts, or
-// the provider's own reconnect error for a server the provider connects to itself. Session operations (Spec-024 §A session's own
-// tool servers), in the session.* namespace; none emits a governance event:
+// refused with mcp.server.blockedByPolicy and no connection is opened again, its
+// `providerFailureDetail` the provider's own words where its reconnect refused the server.
+// Session operations (Spec-024 §A session's own tool servers), in the session.* namespace; none
+// emits a governance event:
 // `serverName` is the server's name in the session's own list, the name each provider starts the
 // session's servers by.
 //   session.mcpServer.subscribe   {sessionId} → {sessionId, servers, switchScope}: a live list of

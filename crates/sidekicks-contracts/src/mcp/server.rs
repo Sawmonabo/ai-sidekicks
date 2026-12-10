@@ -25,6 +25,7 @@ use crate::wire::text::{FreeFormText, pattern_text};
 
 pub mod config;
 pub mod inventory;
+pub mod policy;
 pub mod registry;
 pub mod requests;
 
@@ -529,12 +530,13 @@ binding_addressed! {
     }
 }
 
-/// The TypeScript module of the bindings, their inventory, and the `mcp.*` requests and replies.
+/// The TypeScript module of the bindings, their inventory, the policies that keep a server out of
+/// a provider's sessions, and the `mcp.*` requests and replies.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "mcp/server",
-    doc: "MCP server bindings: what a binding is, what the daemon reports about it, what a \
-          mutation did to the live sessions behind it, and each `mcp.*` method's request and \
-          reply.",
+    doc: "MCP server bindings: what a binding is, what the daemon reports about it, the policies \
+          that keep a server out of a provider's sessions, what a mutation did to the live \
+          sessions behind it, and each `mcp.*` method's request and reply.",
     definitions: &[
         Definition::read::<McpServerStatus>(),
         Definition::read::<McpApplicationGrade>(),
@@ -561,6 +563,10 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<inventory::McpAnsweredInventoryEntry>(),
         Definition::read::<inventory::McpStoreUnavailableInventoryEntry>(),
         Definition::read::<inventory::McpServerInventoryEntry>(),
+        Definition::read::<policy::McpKeepOutPolicy>(),
+        Definition::read::<policy::McpPolicyKeepOut>(),
+        Definition::read::<policy::McpProviderPolicyKind>(),
+        Definition::read::<policy::McpProviderPolicy>(),
         Definition::read::<requests::McpServerListRequest>(),
         Definition::read::<requests::McpProviderReadFailure>(),
         Definition::read::<requests::McpRootReadFailure>(),

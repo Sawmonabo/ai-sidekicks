@@ -283,6 +283,10 @@ refusal_codes! {
     /// The registry search could not leave this machine: the registry's name did not resolve, or
     /// this machine has no route to any of the registry's addresses.
     McpRegistryNoNetwork = "mcp.registry.noNetwork" (Unavailable, 503);
+    /// A policy the provider applies keeps the server out of its sessions, so the sign-in, the
+    /// write or the reconnect does nothing for it (`data.fields`:
+    /// `McpServerBlockedByPolicyDetails`).
+    McpServerBlockedByPolicy = "mcp.server.blockedByPolicy" (PermissionDenied, 403);
     /// The provider's own config does not load, so nothing was written and only an edit of the file
     /// fixes it; the message is the provider's words, with no config value (`data.fields`:
     /// `McpServerConfigFileInvalidDetails`).
@@ -315,13 +319,13 @@ refusal_codes! {
     /// reached at an address, its sign-in settings name a metadata address that is not `https:`,
     /// its address does not read, or it publishes no sign-in route or none the daemon can use.
     McpServerSignInUnsupported = "mcp.server.signInUnsupported" (Unimplemented, 422);
+    /// The keychain refused to delete the server's sign-in, so it stays held and in use
+    /// (`data.fields`: `provider`, `scope`, `serverName`, and the keychain's `cause`).
+    McpServerSignOutFailed = "mcp.server.signOutFailed" (Unavailable, 503);
     /// A `fresh` verdict handed the plan off but a step after that did not finish; the plan stays
     /// handed off and the next `fresh` runs the unfinished steps again (`data.fields`:
     /// `PlanHandOffUnfinishedDetails`).
     PlanHandOffUnfinished = "plan.handOffUnfinished" (FailedPrecondition, 409);
-    /// The keychain refused to delete the server's sign-in, so it stays held and in use
-    /// (`data.fields`: `provider`, `scope`, `serverName`, and the keychain's `cause`).
-    McpServerSignOutFailed = "mcp.server.signOutFailed" (Unavailable, 503);
     /// `plan.resolve` named a plan the daemon does not hold.
     PlanNotFound = "plan.notFound" (NotFound, 404);
     /// An address Preview will not open.
