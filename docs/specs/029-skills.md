@@ -30,7 +30,7 @@ The consequence this spec is built on: **a skill authored once can be made avail
 
   Project folders travel with the repository. The daemon watches all of them.
 
-- **One list across the origins.** Every skill folder appears once, with the origin and scope it was found at, its folder path, how many files it holds, where it is available and what a person types to call it, and whether its provider switches it off or it fails to load.
+- **One list across the origins.** Every skill folder appears once, with the origin and scope it was found at, its folder path, how many files it holds, where it is available and what a person types to call it, and, for each provider, whether that provider switches it off or it fails to load there.
 - **The folder is the unit.** The editor authors the folder, not one file: a Files list with the entry file first and every supporting file after it, with adding, renaming and deleting a file, and each file opening in the same editor. Availability, widening and the scan apply to the folder as a whole.
 - **Availability across providers.** A setting per folder with a default derived from origin, a one-click widening whose scan reports and never refuses, and one switch per provider with no lock, written through that provider's own per-session off switch.
 - **Authoring and editing.** A new skill is written under the console's own tree, global or project as chosen. A skill found in a provider's own tree is edited where it already is.
@@ -91,7 +91,7 @@ The consequence this spec is built on: **a skill authored once can be made avail
   - **the availability line** — `Available on:` and one control per installed provider, `Available on: Claude Code · Codex` today, each a control that reads as pressed or not pressed, to assistive technology as well as to the eye;
   - **the call form** — one line naming what a person types, per provider the skill reaches;
   - **the widen warning** — where the scan has something to say, the one line it writes, in place;
-  - **the provider facts** — `Off in <provider>` (`Off in Codex`) while that provider's own configuration switches the skill off, and `Didn't load · <reason>` while its folder fails to load, each drawn only while it holds, each its own mark, and both drawn when both hold. Both are read from the daemon's own parse of the folder, never from a provider's list alone.
+  - **the provider facts** — `Off in <provider>` (`Off in Codex`) while that provider's own configuration switches the skill off, and `Didn't load · <reason>` while its folder fails to load on that provider, each drawn only while it holds, each its own mark, and both drawn when both hold. Both are read from the daemon's own parse of the folder, never from a provider's list alone.
 - Rows order by folder name under `Intl.Collator`.
 - Search matches the folder name, the summary line, the origin words and every file path inside the folder, case-folded substring, never fuzzy. A search matching nothing says so in place of the rows and lists none.
 - Opening a row opens that folder at its entry file.
@@ -304,7 +304,7 @@ Described here; the shapes belong to [Plan-026](../plans/026-skills.md).
 - [ ] A skill saved mid-session is live on Codex on its change notice and on Claude Code after the daemon's reload request.
 - [ ] The session composer's skills group and this list show the same skills, name for name and line for line.
 - [ ] The list holds every skill folder across the origins; a plugin's skill is marked `plugin · <plugin name>`, lists its folder under the daemon's plugin home, is available on the plugin's provider with no availability control pressable, and opens with no control and the line `Installed by a plugin. Update or remove it in Browse plugins.`
-- [ ] A row draws `Off in <provider>` while that provider switches the skill off and `Didn't load · <reason>` while its folder fails to load, each only while it holds and both when both hold, from the daemon's own parse.
+- [ ] A row draws `Off in <provider>` while that provider switches the skill off and `Didn't load · <reason>` while its folder fails to load on that provider, each only while it holds and both when both hold, from the daemon's own parse.
 - [ ] A skill whose folder was renamed or deleted outside the console is drawn in a `Folder gone` group after the rows with its icon, where it was available and its last path; `Reattach…` attaches the record to a folder picked in the platform's chooser, `Discard` drops it after asking in place, and nothing is dropped silently.
 - [ ] A plugin's skill's call form reads `/<plugin name>:<skill name>` on Claude Code and `$<plugin name>:<skill name>` on Codex, always; a Claude Code skill packed for Codex reads `$claude:<name>` and a Codex skill packed for Claude Code `/codex:<name>`; only a skill made in the console reads `sidekicks:<name>`; of two folders of one origin sharing a name, at two places or at one, the later one in the provider's own root order packs with `-2`.
 - [ ] Editing the name of a folder of the console's own renames the folder; a name another of its own holds in the same place is refused under the name field as `skill.nameTaken`, naming that folder, and nothing is renamed.

@@ -114,7 +114,7 @@ const CODEMOD_SKILL = {
   ],
   orphaned: false,
   disabledInProvider: [],
-  loadError: null,
+  loadErrors: [],
 };
 
 describe("CommandList — the list activates its active row", () => {

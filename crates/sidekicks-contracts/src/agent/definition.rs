@@ -21,7 +21,7 @@ use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::inline_scalar_definition;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
-use crate::wire::list::BoundedVec;
+use crate::wire::list::{BoundedVec, ListKey, UniqueList};
 use crate::wire::record::{JsonRecord, Record, RecordKey};
 use crate::wire::text::{FreeFormText, NonEmptyText};
 use binding::{AgentDefinitionBindings, AgentListedBindings, AgentProviderBinding};
@@ -391,12 +391,40 @@ definition_record! {
         pub orphaned: bool,
         /// The provider's own configuration switches the agent off.
         pub disabled_in_provider: bool,
-        /// Why the file failed the daemon's own parse.
-        #[serde(deserialize_with = "crate::wire::nullable")]
-        #[schemars(with = "crate::wire::NullableSchema<FreeFormText<AGENT_REASON_MAX_LEN>>")]
-        pub load_error: Option<FreeFormText<AGENT_REASON_MAX_LEN>>,
+        /// Each provider whose load of the file fails, with the reason; empty when every provider
+        /// loads it.
+        #[garde(dive)]
+        pub load_errors: ProviderLoadErrors,
     }
 }
+
+/// One provider's failure to load a definition's file or a skill's folder, with the reason, so the
+/// entry grays on that provider alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderLoadError {
+    /// The provider whose load fails.
+    pub provider: ProviderId,
+    /// Why it fails.
+    pub reason: FreeFormText<AGENT_REASON_MAX_LEN>,
+}
+
+impl ListKey for ProviderLoadError {
+    type Key = ProviderId;
+    const KEY_MEMBER: Option<&'static str> = Some("provider");
+
+    fn list_key(&self) -> ProviderId {
+        self.provider.clone()
+    }
+
+    // It carries no rule its read does not hold.
+    fn validate_item(&self, _parent: &mut dyn FnMut() -> garde::Path, _report: &mut garde::Report) {
+    }
+}
+
+/// Every provider whose load of an entry fails, one failure per provider; empty when every
+/// provider loads it. The listed agents and skills share it.
+pub type ProviderLoadErrors = UniqueList<ProviderLoadError, 0, { usize::MAX }>;
 
 /// What a running agent was started with, echoed on whichever reply started it: a record of the
 /// start with the resolved binding, never a live view of the definition, which may have moved.
@@ -447,6 +475,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         ),
         Definition::read::<AgentDefinitionScope>(),
         Definition::read::<AgentDefinitionOrigin>(),
+        Definition::read::<ProviderLoadError>(),
         Definition::read::<AgentDefinition>(),
         Definition::read::<AgentDefinitionListEntry>(),
         Definition::read::<AgentResolvedConfiguration>(),
@@ -471,3 +500,73 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     constants: TS_CONSTANTS,
     method_tables: &[],
 };
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use serde_json::{Value, json};
+
+    use super::AgentDefinitionListEntry;
+    use crate::wire::attachment::{ReceivedError, parse_received};
+
+    #[rstest]
+    #[case::two_providers_fail(
+        json!([
+            { "provider": "claude", "reason": "The front matter is not YAML." },
+            { "provider": "codex", "reason": "The name is too long." },
+        ]),
+        true
+    )]
+    #[case::one_provider_twice(
+        json!([
+            { "provider": "codex", "reason": "The front matter is not YAML." },
+            { "provider": "codex", "reason": "The name is too long." },
+        ]),
+        false
+    )]
+    #[case::every_provider_loads(json!([]), true)]
+    fn keeps_one_load_error_per_provider(#[case] load_errors: Value, #[case] is_taken: bool) {
+        let sent = json!({
+            "definitionId": "0190f1c4-7e3a-7b1c-9d2e-3f4a5b6c7d91",
+            "name": "reviewer",
+            "description": "Reviews a change.",
+            "icon": null,
+            "accentHue": null,
+            "bindings": {
+                "default": {
+                    "providerName": "claude",
+                    "modelId": "claude-opus-4-5",
+                    "providerAccountId": null,
+                    "effort": null,
+                },
+                "overrides": [],
+            },
+            "instructions": "Review the change.",
+            "goal": null,
+            "toolAllowlist": null,
+            "turnCap": null,
+            "hooks": null,
+            "memoryScope": null,
+            "createdAt": "2026-11-14T10:00:00.000Z",
+            "updatedAt": "2026-11-14T10:00:00.000Z",
+            "origin": "ours",
+            "scope": "global",
+            "sourcePath": "/tmp/agents/reviewer.md",
+            "orphaned": false,
+            "disabledInProvider": false,
+            "loadErrors": load_errors,
+        });
+        let bytes = serde_json::to_vec(&sent).expect("the case serializes");
+        let parsed = parse_received::<AgentDefinitionListEntry>(&bytes, Vec::new());
+        if is_taken {
+            let entry = parsed.expect("an entry with one failure per provider reads");
+            let written = serde_json::to_value(&entry).expect("an entry serializes");
+            assert_eq!(written, sent, "an accepted entry writes back as sent");
+        } else {
+            assert!(
+                matches!(parsed, Err(ReceivedError::Rule { .. })),
+                "a provider's second failure is refused: {parsed:?}"
+            );
+        }
+    }
+}

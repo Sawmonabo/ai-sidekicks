@@ -173,12 +173,18 @@ type AgentDefinitionListEntry = AgentDefinition & {
   place?: WslPlace; // the WSL 2 distribution the file is in, its path in Linux form there; absent elsewhere
   orphaned: boolean; // a provider's file was renamed or deleted outside the app: the record keeps its extras until it is reattached or discarded
   disabledInProvider: boolean; // the provider's own configuration switches the agent off
-  loadError: string | null; // its file failed to load: the reason, from the daemon's own parse
+  loadErrors: ProviderLoadError[]; // one per provider whose load of the file fails, unique by provider; [] when every provider loads it, so the entry grays only on the provider it fails on
   // A definition whose file names a provider this app doesn't run is listed too, its chip reading
   // `<name> · not supported here`. The read carries that name apart from the binding's ProviderId,
   // and starting the definition is refused with `agent.definition.resolutionRefused`, reason
   // `providerUnsupported`, until another provider is picked.
 };
+// One provider's failure to load an entry, with the reason. The agent list and the skill list share
+// the one type.
+interface ProviderLoadError {
+  provider: ProviderId;
+  reason: string;
+}
 interface AgentDefinitionListResponse {
   definitions: AgentDefinitionListEntry[];
   // How many workflow definitions bind each definition, folded per reply over the current body of

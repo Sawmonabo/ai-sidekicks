@@ -379,7 +379,7 @@ fn add_transformed(samples: &mut SerializerSamples<'_>) {
         "sourcePath": "/tmp/project/agents/reviewer.md",
         "orphaned": false,
         "disabledInProvider": false,
-        "loadError": null,
+        "loadErrors": [{ "provider": "codex", "reason": "The front matter is not YAML." }],
     })));
     samples.add(read::<AgentDefinitionCreateRequest>(json!({
         "name": "reviewer",
@@ -444,7 +444,7 @@ fn add_transformed(samples: &mut SerializerSamples<'_>) {
         "callForms": [{ "provider": "claude", "callForm": "/review" }],
         "orphaned": false,
         "disabledInProvider": [],
-        "loadError": null,
+        "loadErrors": [],
     })));
     samples.add(read::<SkillCreateRequest>(json!({
         "name": "review",

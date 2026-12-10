@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
 use crate::agent::definition::{
-    AGENT_REASON_MAX_LEN, AgentDefinitionOrigin, AgentDefinitionScope, add_plugin_origin_rule,
+    AgentDefinitionOrigin, AgentDefinitionScope, ProviderLoadErrors, add_plugin_origin_rule,
     add_project_scope_rule, add_provider_origin_rule, entry_names_its_origin_and_project,
     project_matches_scope,
 };
@@ -209,10 +209,10 @@ pub struct SkillListEntry {
     pub orphaned: bool,
     /// The providers whose own configuration switches it off.
     pub disabled_in_provider: Vec<ProviderId>,
-    /// The daemon's own parse failed, with the reason; `null` otherwise.
-    #[serde(deserialize_with = "nullable")]
-    #[schemars(with = "NullableSchema<FreeFormText<AGENT_REASON_MAX_LEN>>")]
-    pub load_error: Option<FreeFormText<AGENT_REASON_MAX_LEN>>,
+    /// Each provider whose load of the folder fails, with the reason; empty when every provider
+    /// loads it.
+    #[garde(dive)]
+    pub load_errors: ProviderLoadErrors,
 }
 
 /// Every skill folder across the four origins, orphaned records included. A file the daemon

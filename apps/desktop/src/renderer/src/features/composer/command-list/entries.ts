@@ -56,7 +56,7 @@ export interface SkillCommandEntry {
   readonly originProvider: ProviderId | undefined;
   readonly pluginName: string | undefined;
   readonly scope: SkillListEntry["scope"];
-  /** The daemon's own reason it could not load the skill, which grays the row. */
+  /** Why the addressed provider could not load the skill, which grays the row. */
   readonly loadError: string | undefined;
 }
 
@@ -170,7 +170,9 @@ export function composeCommandList(input: {
       originProvider: skill.originProvider,
       pluginName: skill.pluginName,
       scope: skill.scope,
-      loadError: skill.loadError ?? undefined,
+      // Only the addressed provider's own failure grays the row; another provider's leaves it live.
+      loadError: skill.loadErrors.find((failure) => failure.provider === input.providerName)
+        ?.reason,
     });
   }
   return [...consoleEntries, ...providerEntries, ...skillEntries];
