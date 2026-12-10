@@ -163,12 +163,6 @@ pub(crate) fn read_claude_result_message_uuids(text: &str) -> Vec<String> {
         .map_or_default(|uuids| uuids.0)
 }
 
-/// The message a lead `result` names as the input of the turn it ends, by its `user_message_uuid`,
-/// as Claude Code names a command's own turn; `None` when it names none or no uuid.
-pub(crate) fn read_claude_result_user_message_uuid(text: &str) -> Option<Uuid> {
-    read_result_naming(text).and_then(ResultNaming::into_user_message_uuid)
-}
-
 /// Composes the end one settling `result` frame of `run_id`, read as `kind`, asks for under
 /// `marks`.
 pub(crate) fn compose_claude_turn_end(
@@ -211,7 +205,8 @@ pub(crate) fn compose_claude_turn_end(
         return interrupted(None, TurnOutcome::Interrupted(None), true);
     }
     // A `result` of a subtype the census does not list, or of none, still ends its turn, as a
-    // failure that names the subtype or its absence, so a turn's end never vanishes.
+    // failure with Claude Code's own words, so a turn's end never vanishes; the stream records
+    // the unlisted or missing subtype.
     let unlisted_subtype = if let ClaudeWireFrameKind::ResultUnlisted { subtype } = kind {
         Some(subtype.as_deref())
     } else {
@@ -251,13 +246,11 @@ pub(crate) fn compose_claude_turn_end(
                     })
             };
             let words = describe_turn_failure(members);
-            let named = unlisted_subtype
-                .map(|subtype| subtype.unwrap_or(CLAUDE_RESULT_WITHOUT_SUBTYPE).to_owned());
-            let detail = bound_provider_words(&match named {
+            let detail = bound_provider_words(&match unlisted_subtype.flatten() {
                 Some(named) if !words.is_empty() && words != named => {
                     format!("{named}: {words}")
                 }
-                Some(named) => named,
+                Some(named) => named.to_owned(),
                 None => words,
             });
             (
@@ -409,9 +402,6 @@ fn set_intended_close(entry: &mut RunStateEntry, intended: Option<True>) {
         | RunStateEntry::Paused => {}
     }
 }
-
-// How a failure detail names a `result` that carries no subtype.
-const CLAUDE_RESULT_WITHOUT_SUBTYPE: &str = "result with no subtype";
 
 // Claude Code's own words for a failed turn: the `result` text, else its `errors`, else the
 // terminal reason, else the subtype.

@@ -17,6 +17,7 @@ use sidekicks_provider::tool_call_arguments::ToolCallArgumentStore;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, timeout};
+use uuid::Uuid;
 
 use super::compaction::ClaudeCompactionReading;
 use crate::delivery::commands::ClaudeHeldCommand;
@@ -374,7 +375,8 @@ impl ClaudeSessionStream {
         self.lock().command_tasks.command_ids_of_run(run_id)
     }
 
-    /// Whether the lead `result` in `text` ends the session's turn, read on the process's reader.
+    /// Whether the lead `result` in `text`, naming `result_input_uuid` as its turn's input, ends
+    /// the session's turn, read on the process's reader.
     /// A `result` naming no steer written `now` while one waits is Claude Code's abort for that
     /// steer and ends nothing; one naming it ends the turn and settles the steer. A run with a
     /// message still waiting, a steer or a resume's message, keeps the turn through the
@@ -385,13 +387,13 @@ impl ClaudeSessionStream {
     /// otherwise. The session's own `/compact`'s `result` always ends its turn, since a `now` steer
     /// belongs to a run's turn, never to it, and carries no run over, since a run holding the turn
     /// over that command ends no turn there.
-    pub(crate) fn is_turn_ending(&self, text: &str) -> bool {
+    pub(crate) fn is_turn_ending(&self, text: &str, result_input_uuid: Option<Uuid>) -> bool {
         if is_claude_task_notification_result(text)
             && self.routes.is_turn_held_by_daemon(self.session_id)
         {
             return false;
         }
-        if self.is_compaction_command_result(text) {
+        if self.is_compaction_command_result(result_input_uuid) {
             return true;
         }
         let is_ending = {

@@ -55,8 +55,7 @@ pub(crate) enum CodexConnectorApprovalMode {
 }
 
 /// One filesystem entry's access, as Codex's profiles spell it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CodexPathAccess {
     /// Readable only.
     Read,
@@ -64,6 +63,24 @@ pub(crate) enum CodexPathAccess {
     Write,
     /// Neither.
     Deny,
+}
+
+impl CodexPathAccess {
+    /// Codex's word for the access, as a profile's filesystem entry and a `config/read` reply
+    /// spell it.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+impl Serialize for CodexPathAccess {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
 }
 
 /// The built-in profile a daemon profile extends, written as Codex's id for it.

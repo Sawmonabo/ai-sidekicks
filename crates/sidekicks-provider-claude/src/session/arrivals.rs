@@ -379,7 +379,10 @@ impl ClaudeProcessListener for ClaudeSessionListener {
         let decided = lock(&self.turn_ending).take();
         let is_turn_ending = is_lead_result
             && decided.as_ref().map_or_else(
-                || self.stream.is_turn_ending(&frame.text),
+                || {
+                    self.stream
+                        .is_turn_ending(&frame.text, frame.observation.result_input_uuid)
+                },
                 |(is_ending, _)| *is_ending,
             );
         // A `result` the reader released the turn for is read as the turn was before the release,
@@ -420,7 +423,9 @@ impl ClaudeProcessListener for ClaudeSessionListener {
 
     fn is_turn_ending(&self, frame: &ClaudeStreamFrame) -> bool {
         let before_release = self.stream.turn_at_read();
-        let is_turn_ending = self.stream.is_turn_ending(&frame.text);
+        let is_turn_ending = self
+            .stream
+            .is_turn_ending(&frame.text, frame.observation.result_input_uuid);
         *lock(&self.turn_ending) = Some((is_turn_ending, before_release));
         is_turn_ending
     }

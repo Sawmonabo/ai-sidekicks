@@ -298,11 +298,10 @@ impl ProviderMemoryImportLegs for CodexAccountLegs {
     }
 }
 
-// The home a sign-in, sign-out, limits read or renewal on `provider_account_id`'s home,
-// `codex_home`, holds a service on: the account's plain kind, whose sign-in Codex keeps in the
-// home's own `auth.json`. None of them starts a process on an API-key account's home: the limits
-// read answers out of scope first, a sign-in there is refused, only a ChatGPT sign-in is renewed,
-// and a sign-out there runs on the home's lasting service.
+// The home a sign-in, sign-out or renewal on `provider_account_id`'s home, `codex_home`, holds a
+// service on: the account's plain kind, whose sign-in Codex keeps in the home's own `auth.json`.
+// None of them starts a process on an API-key account's home: a sign-in there is refused, only a
+// ChatGPT sign-in is renewed, and a sign-out there runs on the home's lasting service.
 fn account_service_home(
     provider_account_id: ProviderAccountId,
     codex_home: PathBuf,

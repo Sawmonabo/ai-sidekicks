@@ -251,9 +251,9 @@ impl ClaudeSentPrompts {
             .and_then(|prompt| prompt.run_id)
     }
 
-    /// The session's turn ended, its `result` read: the messages settled before the turn before
-    /// it are forgotten, since Claude Code sends nothing more of them, so a long-lived process
-    /// keeps the messages of two turns at most.
+    /// The session's turn ended, its `result` read, whether a run led it or none did: the messages
+    /// settled before the turn before it are forgotten, since Claude Code sends nothing more of
+    /// them, so a long-lived process keeps the messages of two turns at most.
     pub(crate) fn note_turn_end(&mut self, session_id: SessionId) {
         if let Some(settled) = self.settled_by_session.get_mut(&session_id) {
             settled.before_last_turn_end = std::mem::take(&mut settled.since_last_turn_end);

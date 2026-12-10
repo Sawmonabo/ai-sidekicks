@@ -726,7 +726,7 @@ impl ClaudeSessionArrivalHandler for ClaudeSessionTask {
                 ClaudeSessionArrival::Terminal if !self.is_bound() => {}
                 ClaudeSessionArrival::Terminal => {
                     self.stream.forget_lead_helper_calls();
-                    // Taken at every turn's end, so no turn's reading reaches a later compaction.
+                    // Read at every turn's end, so no other turn's reading reaches a compaction.
                     let compaction_end = self.stream.take_compaction_turn_end();
                     if compaction_end.is_some() {
                         let routes = &self.services.self_started.start.routes;

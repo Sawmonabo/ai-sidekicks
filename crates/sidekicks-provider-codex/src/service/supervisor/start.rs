@@ -503,8 +503,8 @@ pub(super) async fn join_former_service(
 }
 
 /// Every conversation the service has loaded, read page by page. Fails as a page's request does,
-/// and with `CodexError::Transport` for a reply that is not a page, that names the cursor it was
-/// sent again, or a cursor past the bound.
+/// and with `CodexError::Transport` for a reply that is not a page, that names a cursor an earlier
+/// page named, or a cursor past the bound.
 pub(crate) async fn read_codex_loaded_threads(
     connection: &CodexAppServerConnection,
 ) -> Result<Vec<String>, CodexError> {

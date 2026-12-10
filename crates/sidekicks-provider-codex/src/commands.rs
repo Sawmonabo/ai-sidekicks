@@ -376,13 +376,21 @@ impl CodexProviderCommandCache {
         }
     }
 
-    /// Forgets a closed session: its listing, its generation, its listeners and their watches.
+    /// Forgets a closed session: its listing, its generation, its listeners and their watches, and
+    /// its reads at rest, stopped with their services.
     pub(crate) fn forget_session(&self, session_id: SessionId) {
         let listeners = {
             let mut state = lock(&self.state);
             state.listings.remove(&session_id);
             state.generation_by_session.remove(&session_id);
             state.failing_sessions.remove(&session_id);
+            state.reads_at_rest.retain(|key, read| {
+                let is_session_read = key.0 == session_id;
+                if is_session_read {
+                    read.task.abort();
+                }
+                !is_session_read
+            });
             state.listeners.remove(&session_id).unwrap_or_default()
         };
         for stop_watching in listeners.into_iter().filter_map(|kept| kept.stop_watching) {
@@ -484,6 +492,15 @@ impl CodexProviderCommandCache {
         let key = (session_id, provider_account_id);
         {
             let mut state = lock(&self.state);
+            // A listener gone since the send was asked for, its session's close among the ways,
+            // starts no read.
+            let is_listening = state
+                .listeners
+                .get(&session_id)
+                .is_some_and(|listeners| listeners.iter().any(|kept| kept.id == listener_id));
+            if !is_listening {
+                return;
+            }
             if let Some(read) = state.reads_at_rest.get_mut(&key) {
                 // A listener already waiting takes the newer ticket, so its answer goes out once.
                 let waiting = read
@@ -518,10 +535,11 @@ impl CodexProviderCommandCache {
     }
 
     // Runs the read at rest `key` names to its end while any listener waits on it, once more where
-    // a change came after it began and never more, so changes that keep coming start no read after
-    // read, then forgets it and hands its answer to every listener that waited on it, each under
-    // its own ticket, or reports its failure once.
-    async fn run_read_at_rest(&self, key: RestingReadKey) {
+    // a change came after it began, then forgets it and hands its answer to every listener that
+    // waited on it, each under its own ticket, or reports its failure once. A change after that
+    // second read began starts a read of its own once the answer is out, so changes that keep
+    // coming hold no answer back and never run two reads at once.
+    async fn run_read_at_rest(self: &Arc<Self>, key: RestingReadKey) {
         let (session_id, provider_account_id) = key.clone();
         let mut has_read_again = false;
         loop {
@@ -540,10 +558,20 @@ impl CodexProviderCommandCache {
                 }
                 state.reads_at_rest.remove(&key)
             };
-            let waiters = settled.map_or_default(|held| held.waiters);
+            let (waiters, is_stale) = settled.map_or_default(|held| (held.waiters, held.is_stale));
             if let Some(list) = self.settle_list_read(session_id, read) {
-                for waiter in waiters {
+                for waiter in &waiters {
                     self.deliver(session_id, waiter.listener_id, waiter.ticket, list.clone());
+                }
+            }
+            if is_stale {
+                for waiter in waiters {
+                    self.send_list(
+                        session_id,
+                        waiter.listener_id,
+                        provider_account_id.clone(),
+                        ListSendReason::Subscribe,
+                    );
                 }
             }
             return;
@@ -551,12 +579,12 @@ impl CodexProviderCommandCache {
     }
 
     // The session's whole list read at rest in the folder its runs work in, Codex's own default
-    // where the session names none yet, with no run, on `provider_account_id`'s home: through the account's lasting service while it serves, else a
-    // service started for the read alone and stopped once it settles. With no account the
-    // provider's current one is read on, on the switching service where it is up now, which the
-    // read never starts, stops or waits for, else on that account's home. Fails as the folder or
-    // the current account cannot be read, as a service's start fails and as the read fails, a
-    // service that goes down mid-read among them.
+    // where the session names none yet, with no run, on `provider_account_id`'s home: through the
+    // account's lasting service while it serves, else a service started for the read alone and
+    // stopped once it settles. With no account the provider's current one is read on, on the
+    // switching service where it is up now, which the read never starts, stops or waits for, else
+    // on that account's home. Fails as the folder or the current account cannot be read, as a
+    // service's start fails and as the read fails, a service that goes down mid-read among them.
     async fn read_list_at_rest(
         &self,
         session_id: SessionId,
@@ -606,10 +634,15 @@ impl CodexProviderCommandCache {
             Err(error) => error,
         };
         let words = error.to_string();
-        let is_new = lock(&self.state)
-            .failing_sessions
-            .insert(session_id, words.clone())
-            .is_none_or(|reported| reported != words);
+        let is_new = {
+            let mut state = lock(&self.state);
+            // A session no one listens to any more, a closed one among them, keeps no entry.
+            !state.listeners.contains_key(&session_id)
+                || state
+                    .failing_sessions
+                    .insert(session_id, words.clone())
+                    .is_none_or(|reported| reported != words)
+        };
         if is_new {
             CodexTransportDiagnostic::ProviderCommandListFailed {
                 session_id,

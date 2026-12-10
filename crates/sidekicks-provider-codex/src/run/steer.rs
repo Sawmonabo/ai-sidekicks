@@ -57,9 +57,9 @@ pub(crate) struct CodexSteerSend {
     answered: oneshot::Sender<()>,
 }
 
-/// What an ended turn's unechoed steers come to: those the person's own hook refused, each with its
-/// words where it gave any, the app's helper move notes it refused, each with its words where it gave any, and those
-/// a pause or a retry stopped the turn under, which the queue gives back.
+/// What an ended turn's unechoed steers come to: those the person's own hook refused and the app's
+/// helper move notes it refused, each with its words where it gave any, and those a pause or a
+/// retry stopped the turn under, which the queue gives back.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct CodexEndedTurnSteers {
     /// The refused steers' messages and their hooks' words where they gave any, in send order.

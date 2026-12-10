@@ -104,8 +104,15 @@ struct CompactionTurnFrame {
     turn_id: Option<String>,
     turn: Option<CompactionFrameTurn>,
     item: Option<FrameItem>,
-    // Kept whole, as the reader of a stopping hook's words takes it.
-    run: Option<Map<String, Value>>,
+    // Left raw: only a pre-compact hook's run is read further.
+    run: Option<Box<RawValue>>,
+}
+
+/// The member of a frame's hook run that names the hook's event.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HookRunEvent {
+    event_name: Option<String>,
 }
 
 /// The members of a frame's turn the hold reads.
@@ -155,9 +162,12 @@ pub(crate) fn follow_codex_compaction_turn(
     let turn_id = frame
         .turn_id
         .or_else(|| turn.id.filter(|id| !id.is_empty()))?;
-    let pre_compact_run = frame
-        .run
-        .filter(|run| run.get("eventName").and_then(Value::as_str) == Some(CODEX_PRE_COMPACT_HOOK));
+    let pre_compact_run = frame.run.filter(|run| {
+        read_codex_object::<HookRunEvent>(run.get())
+            .and_then(|run| run.event_name)
+            .as_deref()
+            == Some(CODEX_PRE_COMPACT_HOOK)
+    });
     match method {
         TURN_STARTED_METHOD => {
             // Codex runs one turn at a time, so another turn's start ends the one held unproven,
@@ -227,7 +237,10 @@ pub(crate) fn follow_codex_compaction_turn(
                 ..
             }) = &mut record.delivery.compaction
                 && *running == turn_id
-                && let Some(words) = pre_compact_run.as_ref().and_then(read_hook_stop_words)
+                && let Some(run) = pre_compact_run
+                    .as_deref()
+                    .and_then(|run| read_codex_object::<Map<String, Value>>(run.get()))
+                && let Some(words) = read_hook_stop_words(&run)
             {
                 hook_stop_words.get_or_insert_default().extend(words);
             }

@@ -10,6 +10,7 @@ use std::error::Error;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::diagnostics::{
@@ -156,6 +157,14 @@ impl CodexModelWindowCache {
             Some(windows) => windows,
             None => self.refresh(service, None).await,
         }
+    }
+
+    /// Drops the windows and the calibration's catalogs and limits kept for
+    /// `provider_account_id`'s account, which was removed.
+    pub(crate) fn forget_account(&self, provider_account_id: &ProviderAccountId) {
+        let owner = CodexCatalogOwner::Account(provider_account_id.clone());
+        lock(&self.readings).remove(&owner);
+        self.compaction_limits.forget_owner(&owner);
     }
 
     /// The windows the catalog of `service`'s account gives now, kept in place of an earlier read

@@ -1,9 +1,10 @@
 //! The control requests a Claude Code process has not answered yet, keyed by the id each is written
 //! under. Ids count up per process, written in decimal, so an answer for an id already retired is
 //! told apart from one the process never got, and both from Claude Code's echo of an answer the
-//! daemon wrote, which carries Claude Code's own id. A request waits at most its deadline, then is withdrawn; every one fails
-//! at once when the process exits, and a later one is refused before it is written, so nothing
-//! waits on a process that will never answer. The table's lock is never held across a wait.
+//! daemon wrote, which carries Claude Code's own id. A request waits at most its deadline, then
+//! is withdrawn; every one fails at once when the process exits, and a later one is refused before
+//! it is written, so nothing waits on a process that will never answer. The table's lock is never
+//! held across a wait.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};

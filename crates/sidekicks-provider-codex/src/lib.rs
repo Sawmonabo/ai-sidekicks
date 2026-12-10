@@ -774,10 +774,12 @@ impl ProviderDriver for CodexDriver {
         Arc::clone(&self.account_legs) as _
     }
 
-    // The account legs' count of dead renewals and the service on the account's home are all the
-    // driver keeps by account; the service stops on the driver's tracked tasks.
+    // The account legs' count of dead renewals, the service on the account's home and the model
+    // catalogs read on its sign-in are all the driver keeps by account; the service stops on the
+    // driver's tracked tasks.
     fn forget_account(&self, provider_account_id: &ProviderAccountId) {
         let _stopping = self.account_legs.forget_account(provider_account_id);
+        self.model_windows.forget_account(provider_account_id);
     }
 
     fn expire_account_home_diagnostics(

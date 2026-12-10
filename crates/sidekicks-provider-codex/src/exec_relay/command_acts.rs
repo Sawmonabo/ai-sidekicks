@@ -6,6 +6,7 @@
 //! Typed input goes to the executor, sent again under the same write id when its answer is late,
 //! which the executor takes once.
 
+use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -90,11 +91,12 @@ impl CodexDriver {
     /// included, with the parties the wrapper's stop reached; otherwise as Codex's background
     /// terminal, answered done only on Codex's `terminated: true`. A command whose item already
     /// ended, or whose process exited while its item is still open, is answered done, and so is
-    /// one whose item ended during the stop once its process ended within the wait. Refused
-    /// `agent.command.notStopped` when it still runs, or when its wrapper did not end it and its
-    /// open item names no terminal; fails as the session's live record is missing there, as the
-    /// command's item cannot be read, so Codex would not be told of its end, and as the service's
-    /// request fails.
+    /// one whose item ended during the stop once its process ended within the wait. A command its
+    /// wrapper ended is answered done with the parties the stop reached even where Codex could not
+    /// be told its terminal stopped, which is logged. Refused `agent.command.notStopped` when it
+    /// still runs, or when its wrapper did not end it and its open item names no terminal; fails as
+    /// the session's live record is missing there, as the command's item cannot be read, so Codex
+    /// would not be told of its end, and as the service's request fails.
     pub(crate) async fn stop_command(
         &self,
         params: StopCommandParams,
@@ -141,12 +143,25 @@ impl CodexDriver {
             // A command still running after its wrapper was asked is refused before Codex's
             // terminate, which would kill the wrapper while it ends its command's group.
             WrapperStop::StillRunning => return Err(not_stopped(&params.command_id).into()),
-            // The command ended: the terminate only has Codex record its terminal stopped.
+            // The command ended: the terminate only has Codex record its terminal stopped, so a
+            // failure there leaves the stop done, with the parties it reached.
             WrapperStop::Ended => {
-                let Some(terminal) = reading?.and_then(CommandTerminal::of) else {
-                    return Ok(parties);
+                let recorded = match reading {
+                    Ok(reading) => match reading.and_then(CommandTerminal::of) {
+                        Some(terminal) => terminal.terminate(&service).await.map(drop),
+                        None => Ok(()),
+                    },
+                    Err(error) => Err(error),
                 };
-                Some(terminal)
+                if let Err(error) = recorded {
+                    tracing::warn!(
+                        session_id = %params.session_id,
+                        command_id = params.command_id.as_str(),
+                        error = &error as &(dyn Error + 'static),
+                        "codex could not be told a command its wrapper ended stopped its terminal"
+                    );
+                }
+                return Ok(parties);
             }
             // With no open row the item ended during the stop, so only the end checks below tell
             // whether its process still runs.
@@ -162,7 +177,7 @@ impl CodexDriver {
             Some(terminal) => terminal.terminate(&service).await?,
             None => false,
         };
-        if is_terminated || matches!(stop, WrapperStop::Ended) {
+        if is_terminated {
             return Ok(parties);
         }
         // The terminal can end while the service is answering the stop. Match its own process

@@ -1,6 +1,6 @@
-//! Codex's sign-in state as `account/read` reports it, read into the driver's probe answer and into
-//! the account a sign-in left, the sign-in read that tells a failed resume needing a new sign-in
-//! from one needing recovery, and the renewing read that has Codex renew a home's sign-in.
+//! Codex's sign-in state as `account/read` reports it, read into the account signed in, the
+//! sign-in read that tells a failed resume needing a new sign-in from one needing recovery, and the
+//! renewing read that has Codex renew a home's sign-in.
 
 use std::time::Duration;
 
@@ -9,9 +9,6 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAuthMode;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
-use sidekicks_provider::driver::session_control::auth_probe::{
-    DriverAuthProbeResult, DriverAuthProbeStatus,
-};
 use sidekicks_provider::lenient_json::read_lenient;
 
 use crate::app_server_protocol::{ACCOUNT_READ_METHOD, GetAccountParams};
@@ -110,16 +107,6 @@ pub(crate) async fn read_codex_account(
     })
 }
 
-/// Asks `connection` for its sign-in, without a refresh, waiting at most `timeout`. Fails as the
-/// request does.
-pub(crate) async fn read_codex_auth_status(
-    connection: &CodexAppServerConnection,
-    timeout: Duration,
-) -> Result<DriverAuthProbeResult, CodexError> {
-    let reply = request_account(connection, false, timeout).await?;
-    Ok(classify_codex_auth_status(&reply))
-}
-
 /// Asks `connection`'s service to renew the sign-in it holds, waiting at most `timeout`: Codex
 /// renews it with its own refresh token under its own refresh lock and writes what it got to its
 /// home's `auth.json`. Its reply is not read, since Codex does not report the renewal there; the
@@ -146,13 +133,11 @@ pub(crate) async fn classify_codex_resume_recovery_condition(
     let Ok(connection) = service.connection() else {
         return RecoveryCondition::RecoveryNeeded;
     };
-    match request_account(&connection, false, CODEX_RESUME_AUTH_CLASSIFICATION_TIMEOUT).await {
-        Ok(reply) => match classify_codex_auth_status(&reply).status {
-            DriverAuthProbeStatus::Unauthenticated => RecoveryCondition::ReauthRequired,
-            DriverAuthProbeStatus::Authenticated | DriverAuthProbeStatus::Indeterminate => {
-                RecoveryCondition::RecoveryNeeded
-            }
-        },
+    match read_codex_account(&connection, CODEX_RESUME_AUTH_CLASSIFICATION_TIMEOUT).await {
+        Ok(CodexAccountReading::SignedOut) => RecoveryCondition::ReauthRequired,
+        Ok(CodexAccountReading::SignedIn { .. } | CodexAccountReading::Unreadable) => {
+            RecoveryCondition::RecoveryNeeded
+        }
         Err(error) => {
             CodexTransportDiagnostic::ResumeAuthClassificationFailed {
                 error: Box::new(error),
@@ -161,26 +146,6 @@ pub(crate) async fn classify_codex_resume_recovery_condition(
             RecoveryCondition::RecoveryNeeded
         }
     }
-}
-
-/// Reads an `account/read` reply into the sign-in read's answer: an account of a readable sign-in
-/// kind is signed in, no account is signed out, and a reply that cannot be read is indeterminate,
-/// never a verdict on the sign-in.
-fn classify_codex_auth_status(reply: &RawValue) -> DriverAuthProbeResult {
-    let status = match read_codex_object::<AccountReadReply>(reply.get()).map(|reply| reply.account)
-    {
-        Some(Some(Some(account))) => {
-            match read_codex_object::<AccountKind>(account.get()).and_then(|account| account.kind) {
-                Some(Value::String(kind)) if !kind.is_empty() => {
-                    DriverAuthProbeStatus::Authenticated
-                }
-                _ => DriverAuthProbeStatus::Indeterminate,
-            }
-        }
-        Some(Some(None)) => DriverAuthProbeStatus::Unauthenticated,
-        Some(None) | None => DriverAuthProbeStatus::Indeterminate,
-    };
-    DriverAuthProbeResult { status }
 }
 
 // Sends `account/read`, which answers the sign-in Codex holds without touching a conversation,

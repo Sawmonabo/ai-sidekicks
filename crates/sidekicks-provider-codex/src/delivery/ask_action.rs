@@ -46,9 +46,8 @@ pub(crate) struct CodexAskReading {
 /// file itself; `called_tool` is the tool of the one tool call in flight on the ask's thread for
 /// its server, where there is exactly one, since Codex's own ask before a tool call names no tool.
 /// No other ask reads them. A command's line is read on `reader`, the ask's own, which runs on the
-/// daemon-wide shell-line bound's blocking thread, and shown as Codex unwraps it from its shell
-/// where its parse leaves the line whole, else without the `-lc` wrapper of any of `line_shells`,
-/// the shells Codex starts a command's line with, as well as a system shell's.
+/// daemon-wide shell-line bound's blocking thread, and shown without the `-lc` wrapper of any of
+/// `line_shells`, the shells Codex starts a command's line with, or of a system shell.
 pub(crate) fn read_codex_ask_action(
     method: &str,
     params: &Map<String, Value>,

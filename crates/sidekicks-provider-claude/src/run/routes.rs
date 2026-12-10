@@ -319,8 +319,8 @@ impl ClaudeRunRoutes {
         }
     }
 
-    /// Counts a turn freed though its holder does not change: a run's end written, or the end of the
-    /// session's own `/compact` at its turn's settlement. An unkept turn has no waiter to wake.
+    /// Counts a turn freed though its holder does not change: a run's end written, or the end of
+    /// the session's own `/compact` at its turn's settlement. An unkept turn has no waiter to wake.
     pub(crate) fn note_turn_freed(&self, session_id: SessionId) {
         if let Some(turn) = self.lock().turns.get(&session_id) {
             turn.send_modify(|state| state.changes += 1);

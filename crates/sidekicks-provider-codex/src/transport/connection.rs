@@ -396,12 +396,16 @@ impl CodexAppServerConnection {
         })?;
         let deadline = Instant::now() + timeout;
         // A service that stops reading holds the write, and every request behind it, past any
-        // answer's wait; a write cut at the deadline may have reached it in part or whole.
+        // answer's wait; a write cut at the deadline may have reached it in part or whole, and is
+        // noted as an unanswered request, so the silence watch restarts a service that stalled.
         tokio::time::timeout_at(deadline, self.shared.send_text(method, text))
             .await
-            .map_err(|_elapsed| CodexError::Unanswered {
-                method: method.to_owned(),
-                cause: CodexUnansweredCause::Deadline { timeout },
+            .map_err(|_elapsed| {
+                self.shared.note_request_timed_out();
+                CodexError::Unanswered {
+                    method: method.to_owned(),
+                    cause: CodexUnansweredCause::Deadline { timeout },
+                }
             })??;
         slot.note_sent();
         let outcome = match tokio::time::timeout_at(deadline, answer).await {

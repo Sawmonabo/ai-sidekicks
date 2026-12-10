@@ -12,7 +12,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
     RespondToRequestParams, SessionProcessState,
 };
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
-use sidekicks_provider::driver::ports::require_run_folder;
+use sidekicks_provider::driver::ports::resolve_run_folder;
 use sidekicks_provider::driver::run_control::{InterruptRunRequest, PickedSkill};
 
 use super::CodexDriver;
@@ -76,11 +76,11 @@ impl CodexDriver {
     }
 
     /// Runs `read` with `session_id`'s command source: the live session's own, else one at rest
-    /// over the folder the session's runs work in, with no run, on a service on the home of
-    /// `provider_account_id`, the account the session's runs are admitted against, held as the
-    /// registry's `read_on_account_home` holds one, so an idle session's read leaves no Codex
-    /// process behind. Fails as the folder cannot be resolved, as the service cannot be
-    /// held and as `read` fails.
+    /// over the folder the session's runs work in, Codex's own default where the session names
+    /// none yet, with no run, on a service on the home of `provider_account_id`, the account the
+    /// session's runs are admitted against, held as the registry's `read_on_account_home` holds
+    /// one, so an idle session's read leaves no Codex process behind. Fails as the folder cannot be
+    /// resolved, as the service cannot be held and as `read` fails.
     pub(super) async fn read_with_command_source<Answer, Reading>(
         &self,
         session_id: SessionId,
@@ -93,7 +93,7 @@ impl CodexDriver {
         if let Some(source) = self.views.command_source(session_id) {
             return read(source).await;
         }
-        let run_folder = require_run_folder(&self.spawn_contexts, session_id).await?;
+        let run_folder = resolve_run_folder(&self.spawn_contexts, session_id).await?;
         let account = provider_account_id.clone();
         Box::pin(
             self.registry
@@ -102,7 +102,7 @@ impl CodexDriver {
                         session_id,
                         service,
                         account,
-                        Some(&run_folder),
+                        run_folder.as_deref(),
                     ))
                 }),
         )

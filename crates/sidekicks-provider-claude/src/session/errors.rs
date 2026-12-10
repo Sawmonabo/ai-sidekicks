@@ -226,8 +226,7 @@ impl ClaudeSessionError {
 impl From<ClaudeSessionError> for DriverError {
     /// A session's turn held by another turn answers the provider-neutral turn-in-flight refusal,
     /// which the run engine reads to give way; any other unavailable session and an unwritable
-    /// input answer `provider.unavailable` and a refused sign-in
-    /// `provider.account.notAuthenticated`, none with words of Claude Code's own; a request with no
+    /// input answer `provider.unavailable`, with no words of Claude Code's own; a request with no
     /// answer is `Unanswered`, `provider.timeout` past its deadline and `provider.unavailable`
     /// otherwise; a refused `cancel_async_message`, `mcp_set_servers` or `rewind_conversation`
     /// means the build lacks it, answered `provider.capability.unsupported` on the steer,

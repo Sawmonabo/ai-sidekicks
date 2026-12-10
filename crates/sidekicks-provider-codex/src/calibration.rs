@@ -165,6 +165,15 @@ impl CodexCompactionLimits {
         }
     }
 
+    /// Drops the catalogs and limits kept for `owner`, whose account was removed. A settle under
+    /// way for it then may still keep the catalog and the limit it reads before its service stops.
+    pub(crate) fn forget_owner(&self, owner: &CodexCatalogOwner) {
+        // `limits` before `catalogs`, as wherever both are held.
+        let mut limits = lock(&self.limits);
+        limits.retain(|key, _state| key.catalog.owner != *owner);
+        lock(&self.catalogs).retain(|key, _catalog| key.owner != *owner);
+    }
+
     // Reads or measures `key`'s limit in the background on its catalog's newest read and keeps
     // what came of it; a result whose catalog was replaced meanwhile is dropped and the limit
     // settled again on the newer one.
