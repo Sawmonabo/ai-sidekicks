@@ -15,7 +15,8 @@ import { agentNameOf, type SessionAgentListState } from "#renderer/store/agents/
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
 import type { ChildRunLinksRead } from "#renderer/services/daemon/child-run-links.js";
-import { childRunTreeRows, isChildRunSettled } from "../child-run-tree.js";
+import { isRunSettled } from "#renderer/lib/run-state.js";
+import { childRunTreeRows } from "../child-run-tree.js";
 import { type AgentsPaneModels } from "../models.js";
 
 /** What the list reads from: the session's models and its agent list, which names each child. */
@@ -103,7 +104,7 @@ function ChildRunRow(props: {
   const className = [
     "meridian-child-runs__row",
     props.depth > 0 ? "meridian-child-runs__row--nested" : undefined,
-    isChildRunSettled(state) ? "meridian-child-runs__row--settled" : undefined,
+    isRunSettled(state) ? "meridian-child-runs__row--settled" : undefined,
   ]
     .filter((name) => name !== undefined)
     .join(" ");

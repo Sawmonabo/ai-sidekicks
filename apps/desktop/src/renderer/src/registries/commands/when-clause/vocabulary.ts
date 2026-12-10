@@ -8,8 +8,9 @@ import type { Keybinding } from "../keybinding.js";
  * The `when`-clause keys the window publishes: one per main-window route kind, `sessionActive`,
  * `transcriptHoldsRunGroup`, whether the window's transcript holds a run group, `paneFocused`,
  * whether the window's focus is in one of a session's panes, and `commandCanMoveToBackground`,
- * whether the open session runs a command its provider offers to move to the background. The types
- * below derive from it, so a new key is a compile error until every context builder supplies it.
+ * whether the open session's lead waits on a command its provider offers to move to the background
+ * or on a helper in the foreground. The types below derive from it, so a new key is a compile
+ * error until every context builder supplies it.
  */
 export const WHEN_CLAUSE_KEYS = [
   "sessionActive",

@@ -1,24 +1,37 @@
-// Moving the command the agent waits on to the background, asked from anywhere in the window
-// (Ctrl+B) and answered by the mounted composer, which follows its session's running commands. The
-// ask is an event, not a store: an ask with no composer mounted reaches nobody. Whether a command
-// can move is published beside it, so Ctrl+B is bound only then and is otherwise the line's own
-// key.
+// Moving what the lead's turn waits on in the foreground to the background, asked from anywhere in
+// the window (Ctrl+B) and answered by the mounted composer, which follows its session's running
+// commands and its agent tree. The ask is an event, not a store: an ask with no composer mounted
+// reaches nobody. Whether anything can move is published beside it, so Ctrl+B is bound only then
+// and is otherwise the line's own key.
 
 import type {
   AgentCommandBackgroundRequest,
+  AgentCommandBackgroundTarget,
   RunningCommand,
 } from "@ai-sidekicks/contracts/command";
+import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { Emitter } from "#renderer/lib/emitter.js";
+import { isRunSettled } from "#renderer/lib/run-state.js";
+
+/** What the lead's turn may wait on in the foreground, as the composer last read it. */
+export interface LeadForeground {
+  /** The session's running commands. */
+  readonly commands: readonly RunningCommand[];
+  /** The session's agent tree. */
+  readonly children: readonly ChildRunLink[];
+  /** Whether the lead's provider reports that it moves a helper of its own. */
+  readonly canMoveHelpers: boolean;
+}
 
 /** The one thing the ask carries: that somebody asked. */
 type BackgroundRequest = Readonly<Record<string, never>>;
 
 const backgroundRequests = new Emitter<BackgroundRequest>("composer background request");
 
-/** Ask the mounted composer to move its session's waited-on command to the background. */
+/** Ask the mounted composer to move what its session's lead waits on to the background. */
 export function requestMoveToBackground(): void {
   backgroundRequests.emit({});
 }
@@ -30,43 +43,88 @@ export function subscribeToBackgroundRequests(act: () => void): Unsubscribe {
   });
 }
 
-/** Say whether a running command can move now; the composer publishes `false` as it unmounts. */
+/** Say whether anything can move now; the composer publishes `false` as it unmounts. */
 export function publishCanMoveToBackground(canMove: boolean): void {
   backgroundMoveAvailability.publish(canMove);
 }
 
-/** Whether a running command can move now, as the mounted composer last said. */
+/** Whether anything can move now, as the mounted composer last said. */
 export function readCanMoveToBackground(): boolean {
   return backgroundMoveAvailability.read();
 }
 
-/** Watch whether a running command can move. */
+/** Watch whether anything can move. */
 export function subscribeToCanMoveToBackground(listener: () => void): Unsubscribe {
   return backgroundMoveAvailability.subscribe(listener);
 }
 
 /**
- * Send the background request for the newest running command the provider offers to move, or
- * send nothing where none does: the control does not exist then. The request names the session
- * and the command, nothing else.
+ * Send one background request for each thing the lead's turn waits on in the foreground: every
+ * running command of the lead the provider offers to move, then every helper of the lead not in
+ * the background, as the provider's own Ctrl+B moves all of them at once. Sends nothing where
+ * there is none: the control does not exist then. Each request names the session and one target.
  */
-export function moveCommandToBackground(
+export function moveToBackground(
   sessionId: SessionId,
-  commands: readonly RunningCommand[],
+  foreground: LeadForeground,
   send: (request: AgentCommandBackgroundRequest) => void,
 ): void {
-  const command = commands.findLast(canMoveToBackground);
-  if (command !== undefined) {
-    send({ sessionId, target: { kind: "command", commandId: command.commandId } });
+  for (const target of findForegroundTargets(foreground)) {
+    send({ sessionId, target });
   }
 }
 
-/** Whether the provider offers to move this running command to the background. */
-export function canMoveToBackground(command: RunningCommand): boolean {
-  return command.canMoveToBackground;
+/** Whether the lead waits on anything in the foreground that can move to the background. */
+export function canMoveToBackground(foreground: LeadForeground): boolean {
+  return findForegroundTargets(foreground).length > 0;
 }
 
-/** Whether the mounted composer's session runs a command its provider offers to move. */
+/** A provider's own helper as the agent tree names it. */
+type HelperLink = Extract<ChildRunLink, { kind: "providerChild" }>;
+
+/**
+ * The lead's movable commands, then its own helpers still live and not in the background. A
+ * command or helper inside a child run is that child's, and a helper under another helper is
+ * waited on by that helper, so none of them holds the lead's turn. Until the tree is read no run
+ * is known to be a child's, so every movable command counts as the lead's.
+ */
+function findForegroundTargets(
+  foreground: LeadForeground,
+): readonly AgentCommandBackgroundTarget[] {
+  const childRunIds = new Set(
+    foreground.children.flatMap((link) => (link.kind === "run" ? [link.childRunId] : [])),
+  );
+  const commands = foreground.commands
+    .filter((command) => command.canMoveToBackground && !childRunIds.has(command.runId))
+    .map(
+      (command): AgentCommandBackgroundTarget => ({
+        kind: "command",
+        commandId: command.commandId,
+      }),
+    );
+  if (!foreground.canMoveHelpers) {
+    return commands;
+  }
+  const helpers = foreground.children
+    .filter(
+      (link): link is HelperLink =>
+        link.kind === "providerChild" &&
+        link.parentChildHandle === undefined &&
+        !childRunIds.has(link.runId) &&
+        !link.isInBackground &&
+        !isRunSettled(link.state),
+    )
+    .map(
+      (helper): AgentCommandBackgroundTarget => ({
+        kind: "helper",
+        runId: helper.runId,
+        childHandle: helper.childHandle,
+      }),
+    );
+  return [...commands, ...helpers];
+}
+
+/** Whether the mounted composer's session waits on anything it can move to the background. */
 class BackgroundMoveAvailability {
   readonly #changes = new Emitter<void>("composer background move availability");
   #canMove = false;

@@ -1,48 +1,118 @@
-// The composer's answer to Ctrl+B: it follows the session's running commands for as long as it is
-// mounted, publishes whether one can move so Ctrl+B is bound only then, and an ask moves the newest
-// one the provider offers to move. A refusal is held for the session it was refused in and read
-// back to be drawn under the line.
+// The composer's answer to Ctrl+B: for as long as it is mounted it follows the session's running
+// commands, holds a lease on the session's shared agent tree read, which reads again whenever a
+// helper moves to or from the background, and reads whether the lead's provider moves a helper of
+// its own. It publishes whether anything can move, so Ctrl+B is bound only then, and an ask moves
+// every command of the lead the provider offers to move and every foreground helper of the lead. A
+// refusal is held for the session it was refused in and read back to be drawn under the line.
 
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 
 import type { RunningCommand } from "@ai-sidekicks/contracts/command";
+import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
+import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
+import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import { agentListFeedFor } from "#renderer/services/daemon/agent-list.js";
+import {
+  createChildRunLinks,
+  readChildRunLinks,
+} from "#renderer/services/daemon/child-run-links.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { followRunningCommands } from "#renderer/services/daemon/running-commands.js";
-import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
+import { heldIdAsWireId, readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgentList.js";
+import type { SessionAgentListState } from "#renderer/store/agents/list.js";
+import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { useSessionChildRunLinks } from "#renderer/store/session/hooks/useSessionChildRunLinks.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import {
   canMoveToBackground,
-  moveCommandToBackground,
+  moveToBackground,
   publishCanMoveToBackground,
   subscribeToBackgroundRequests,
+  type LeadForeground,
 } from "../background-requests.js";
+import { findSessionLead } from "../session-lead.js";
 
-/** The last background request's refusal in `sessionId`, or `undefined`. */
+/** The last background request's refusal in `sessionStore`'s session, or `undefined`. */
 export function useMoveToBackground(
   bridge: PlatformBridge,
-  sessionId: string,
+  sessionStore: SessionStore,
 ): Refusal | undefined {
-  // Read at the ask, never rendered, so the stream's sets re-render nothing.
-  const commandsRef = useRef<readonly RunningCommand[]>(NO_COMMANDS);
+  const sessionId = sessionStore.sessionId;
+  const clock = useClock();
+  const links = useSessionChildRunLinks(sessionStore, () =>
+    createChildRunLinks(bridge, sessionStore, clock, readChildRunLinks),
+  );
+  // An id the wire does not admit opens no agent list, as it follows no commands.
+  const listedSessionId = readSessionId(sessionId);
+  const agents = useSessionAgentList(
+    listedSessionId === undefined ? undefined : agentListFeedFor(bridge),
+    listedSessionId ?? heldIdAsWireId<SessionId>(sessionId),
+  );
+  const providerSections = useContext(ProviderSectionsContext);
+  const canMoveHelpers = canLeadMoveHelpers(
+    agents,
+    providerSections?.state.status === "served" ? providerSections.state.sections : [],
+  );
+  const sessionIdRef = useLatestRef(sessionId);
+  // Read at the ask, never rendered, so the streams' sets re-render nothing.
+  const heldRef = useRef<HeldForeground>({
+    commands: NO_COMMANDS,
+    childrenSessionId: undefined,
+    children: NO_CHILDREN,
+    canMoveHelpers: false,
+  });
   const [refused, setRefused] = useState<
     { readonly sessionId: string; readonly refusal: Refusal } | undefined
   >(undefined);
   useEffect(() => {
+    const held = heldRef.current;
+    held.canMoveHelpers = canMoveHelpers;
+    publishCanMoveToBackground(canMoveToBackground(leadForegroundIn(held, sessionId)));
+  }, [canMoveHelpers, sessionId]);
+  useEffect(() => {
+    if (links === undefined) {
+      return undefined;
+    }
+    const held = heldRef.current;
+    // The read is the session's that was open when it was taken; another session's ask reads none
+    // of its helpers while the lease moves over.
+    const linksSessionId = sessionIdRef.current;
+    // A failed or unread tree aims at no helper: one it named may be gone.
+    const takeChildren = (): void => {
+      const state = links.state;
+      held.childrenSessionId = linksSessionId;
+      held.children = state.kind === "loaded" ? state.value.children : NO_CHILDREN;
+      publishCanMoveToBackground(canMoveToBackground(leadForegroundIn(held, sessionIdRef.current)));
+    };
+    takeChildren();
+    const stopWatching = links.onChange(takeChildren);
+    return () => {
+      stopWatching();
+      held.children = NO_CHILDREN;
+      publishCanMoveToBackground(canMoveToBackground(leadForegroundIn(held, sessionIdRef.current)));
+    };
+  }, [links, sessionIdRef]);
+  useEffect(() => {
+    const held = heldRef.current;
     const wireSessionId = readSessionId(sessionId);
-    commandsRef.current = NO_COMMANDS;
+    held.commands = NO_COMMANDS;
     if (wireSessionId === undefined) {
       return undefined;
     }
     // A lost set aims at nothing: a command it named may be gone.
     const stopFollowing = followRunningCommands(bridge, wireSessionId, (frame) => {
-      commandsRef.current = frame.kind === "commands" ? frame.commands : NO_COMMANDS;
-      publishCanMoveToBackground(commandsRef.current.some(canMoveToBackground));
+      held.commands = frame.kind === "commands" ? frame.commands : NO_COMMANDS;
+      publishCanMoveToBackground(canMoveToBackground(leadForegroundIn(held, sessionId)));
     });
     const stopListening = subscribeToBackgroundRequests(() => {
-      moveCommandToBackground(wireSessionId, commandsRef.current, (request) => {
-        setRefused(undefined);
+      setRefused(undefined);
+      moveToBackground(wireSessionId, leadForegroundIn(held, sessionId), (request) => {
         void callDaemon(bridge, "agent.command.background", request).then((reply) => {
           if (reply.status === "refused") {
             setRefused({ sessionId, refusal: reply.refusal });
@@ -53,11 +123,44 @@ export function useMoveToBackground(
     return () => {
       stopFollowing();
       stopListening();
+      held.commands = NO_COMMANDS;
       publishCanMoveToBackground(false);
     };
   }, [bridge, sessionId]);
   return refused?.sessionId === sessionId ? refused.refusal : undefined;
 }
 
+/** What the composer last read of the lead's foreground, and the session its tree belongs to. */
+interface HeldForeground {
+  commands: readonly RunningCommand[];
+  childrenSessionId: string | undefined;
+  children: readonly ChildRunLink[];
+  canMoveHelpers: boolean;
+}
+
+/** The held foreground as `sessionId` sees it: a tree read for another session counts as none. */
+function leadForegroundIn(held: HeldForeground, sessionId: string): LeadForeground {
+  return {
+    commands: held.commands,
+    children: held.childrenSessionId === sessionId ? held.children : NO_CHILDREN,
+    canMoveHelpers: held.canMoveHelpers,
+  };
+}
+
+/** Whether the session's lead runs on a provider that reports it moves a helper of its own. */
+function canLeadMoveHelpers(
+  agents: SessionAgentListState,
+  providerSections: readonly ProviderSection[],
+): boolean {
+  const lead = findSessionLead(agents);
+  return providerSections.some(
+    (section) =>
+      section.provider === lead?.binding.providerName && section.canMoveHelperToBackground,
+  );
+}
+
 /** No command running, or none known. */
 const NO_COMMANDS: readonly RunningCommand[] = [];
+
+/** No helper dispatched, or none known. */
+const NO_CHILDREN: readonly ChildRunLink[] = [];

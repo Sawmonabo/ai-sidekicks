@@ -1,10 +1,10 @@
-// The composer's commands: the palette row that asks for the composer, and the one that moves the
-// command the agent waits on to the background.
+// The composer's commands: the palette row that asks for the composer, and the one that moves what
+// the lead waits on to the background.
 //
 // Each asks rather than acts: the composer owns its input element and follows its session's
-// running commands, so it decides what the ask means. There is deliberately no `when` clause:
-// whether a composer is mounted is already answered by a listener existing, and an ask nobody
-// listens for is dropped.
+// running commands and helpers, so it decides what the ask means. There is deliberately no `when`
+// clause: whether a composer is mounted is already answered by a listener existing, and an ask
+// nobody listens for is dropped.
 
 import type { CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
@@ -18,7 +18,7 @@ import { requestComposerFocus } from "../focus-requests.js";
 export const COMPOSER_FOCUS_COMMAND_ID = "frame.focusComposer";
 
 /** Id of the move-to-background command, shared by the command and its keybinding. */
-export const MOVE_TO_BACKGROUND_COMMAND_ID = "composer.moveCommandToBackground";
+export const MOVE_TO_BACKGROUND_COMMAND_ID = "composer.moveToBackground";
 
 /** The palette category the composer's own commands sit under. */
 export const COMPOSE_COMMAND_GROUP = "Compose";
@@ -39,7 +39,7 @@ const MOVE_TO_BACKGROUND_COMMAND: CommandDefinition = {
   id: MOVE_TO_BACKGROUND_COMMAND_ID,
   title: "Move to background",
   group: COMPOSE_COMMAND_GROUP,
-  keywords: ["command", "background", "running"],
+  keywords: ["command", "helper", "background", "running"],
   run: () => {
     requestMoveToBackground();
   },

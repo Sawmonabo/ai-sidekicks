@@ -85,7 +85,7 @@ export function MessageComposer(props: ComposerProps): React.JSX.Element {
     props.sessionStore.sessionId,
     props.draftStore,
   );
-  const backgroundRefusal = useMoveToBackground(props.bridge, props.sessionStore.sessionId);
+  const backgroundRefusal = useMoveToBackground(props.bridge, props.sessionStore);
   // One follow of the session's context reading for every part of the composer that reads it.
   const sessionContext = useFollowedSessionContext(props.bridge, props.sessionStore.sessionId);
   const { sendNow } = useLeadRunControlCommands(props.bridge, props.sessionStore);

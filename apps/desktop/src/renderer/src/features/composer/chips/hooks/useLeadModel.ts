@@ -23,9 +23,9 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { createDriverCatalogRead } from "#renderer/services/provider-models/catalog.js";
 import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgentList.js";
-import type { SessionAgentListState } from "#renderer/store/agents/list.js";
 import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
+import { findSessionLead } from "../../session-lead.js";
 
 /** The lead's model row, its speed levels and the level it runs at, each absent until read. */
 export interface LeadModel {
@@ -49,7 +49,7 @@ export function useLeadModel(bridge: PlatformBridge, sessionId: SessionId): Lead
   }, [catalogRead]);
   const catalog = usePushDrivenRead(catalogRead);
   const sections = useContext(ProviderSectionsContext);
-  const lead = leadOf(agents);
+  const lead = findSessionLead(agents);
   if (lead === undefined || catalog.kind !== "loaded") {
     return NOTHING_READ;
   }
@@ -58,13 +58,6 @@ export function useLeadModel(bridge: PlatformBridge, sessionId: SessionId): Lead
     sections?.state.status === "served" ? sections.state.sections : [],
     lead,
   );
-}
-
-/** The session's lead: the one agent with no ancestry. */
-function leadOf(agents: SessionAgentListState): AgentSubscribeEntry | undefined {
-  return agents.status === "served"
-    ? agents.agents.find((agent) => agent.ancestry.length === 0)
-    : undefined;
 }
 
 /** The lead's row in `catalog`, its levels from the row or its provider's section. */

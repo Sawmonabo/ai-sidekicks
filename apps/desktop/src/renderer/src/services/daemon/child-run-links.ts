@@ -1,8 +1,9 @@
 // The session's agent tree read off `agent.childRunLink.list`: every child run and provider helper
 // with its head, the badge's counts and the refused creates, and the push-driven read the Agents
-// pane and the composer's badge both hold, refreshed by the kinds that move the links. The reply
-// is checked with the method's generated check; a refusal is thrown, so the read that asked
-// settles failed. The clock is the caller's, so the scenario clock drives every debounce.
+// pane, the composer's badge and its move to the background hold, refreshed by the kinds that move
+// the links. The reply is checked with the method's generated check; a refusal is thrown, so the
+// read that asked settles failed. The clock is the caller's, so the scenario clock drives every
+// debounce.
 
 import type {
   AgentChildRunLinkListRequest,
@@ -69,8 +70,8 @@ export function createChildRunLinks(
 
 /**
  * The kinds that move the session's child links: every run state change (a child queued, started,
- * waiting, finished), a provider's helper starting, ending or moving to the background, and
- * `agent.run.rejected`, the only record of a refused create (no link row is left).
+ * waiting, finished), a provider's helper starting, ending or moving to or from the background,
+ * and `agent.run.rejected`, the only record of a refused create (no link row is left).
  */
 const CHILD_RUN_LINK_EVENT_KINDS: readonly SessionEventType[] = [
   ...RUN_STATE_EVENT_TYPES,
@@ -78,6 +79,7 @@ const CHILD_RUN_LINK_EVENT_KINDS: readonly SessionEventType[] = [
   "agent.subagent.completed",
   "agent.subagent.stopped",
   "agent.subagent.backgrounded",
+  "agent.subagent.foregrounded",
   "agent.run.rejected",
 ];
 

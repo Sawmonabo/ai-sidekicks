@@ -4,7 +4,6 @@
 // the roots never meets a cycle.
 
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
-import { RUN_TERMINAL_STATES, type RunState } from "@ai-sidekicks/contracts/run/state";
 
 /** One child as the tree draws it: the link, its stable key and how deep it sits. */
 export interface ChildRunTreeRow {
@@ -42,13 +41,6 @@ export function childRunTreeRows(children: readonly ChildRunLink[]): readonly Ch
   }
   return rows;
 }
-
-/** Whether a child in this state has finished, so its row dims where it stands. */
-export function isChildRunSettled(state: RunState): boolean {
-  return SETTLED_STATES.has(state);
-}
-
-const SETTLED_STATES: ReadonlySet<RunState> = new Set<RunState>(RUN_TERMINAL_STATES);
 
 /** A run child by its run; a provider's helper by its run and handle, unique only within it. */
 function keyOf(link: ChildRunLink): string {
