@@ -13,12 +13,12 @@ use serde_json::Value;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::events::CutGroupStart;
+use sidekicks_contracts::run::failure_cause::{TooLongTurnCutFailure, TooLongTurnCutFailureCause};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
-use sidekicks_contracts::session::restore::SessionRestoreFailure;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery};
+use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, RunMarker};
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_provider::run::turn_end::ProviderTurnEnd;
 use sidekicks_provider::terminal_emission_gate::{TerminalEmissionDecision, TerminalRunFrame};
@@ -34,16 +34,11 @@ use crate::delivery::run_readings::{
     ClaudeEndedAs, ClaudeOpenTurn, ClaudeTooLongRun, ClaudeTurnEndDelivery,
 };
 use crate::delivery::turn_end::{
-    ClaudeTurnEndMarks, claude_conversation_failure, compose_claude_turn_end,
+    ClaudeTurnEndMarks, compose_claude_turn_end, too_long_cut_failure,
 };
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::hooks::peer_send::ClaudeTurnSenders;
 use crate::run::routes::{ClaudeBoundRun, ClaudeTurnOpener};
-
-// Why the conversation still holds a turn too long for the window that ended while another cut or
-// an interrupt of the daemon's was under way, which sends no cut of its own.
-const CLAUDE_TOO_LONG_TURN_UNDER_CUT: &str =
-    "Another cut or interrupt was under way, so the turn was not cut";
 
 /// Why a run ended failed when the run engine could not take the end Claude Code reported.
 const CLAUDE_UNRECORDED_TURN_END_DETAIL: &str =
@@ -305,7 +300,21 @@ impl ClaudeDeliveryStream {
                 .as_ref()
                 .filter(|too_long| too_long.run_id == lead.run_id)
                 .map(|too_long| too_long.failure.is_some());
-            if let Some(is_held) = held_for_cut {
+            // So does a run whose too-long end an unanswered interrupt holds: the `result` of the
+            // steer that rode its turn is not the run's end, and the turn stays the session's.
+            let is_held_under_interrupt =
+                readings
+                    .daemon_ended
+                    .get(&lead.run_id)
+                    .is_some_and(|marked| {
+                        marked.is_for_interrupt
+                            && !marked.is_confirmed
+                            && marked
+                                .held
+                                .as_ref()
+                                .is_some_and(|held| held.end.too_long_message().is_some())
+                    });
+            if let Some(is_held) = held_for_cut.or(is_held_under_interrupt.then_some(true)) {
                 if is_held && readings.turn.is_none() {
                     readings.turn = open_turn;
                 }
@@ -374,8 +383,9 @@ impl ClaudeDeliveryStream {
         // failure, delivered should that cut not land or that interrupt not reach Claude Code,
         // says the conversation still holds it; an interrupt Claude Code answers has it cut.
         if marked.is_some() && end.too_long_message().is_some() {
-            end.set_conversation_failure(Some(claude_conversation_failure(
-                CLAUDE_TOO_LONG_TURN_UNDER_CUT.to_owned(),
+            end.set_cut_failure(Some(too_long_cut_failure(
+                TooLongTurnCutFailureCause::AnotherCutUnderWay,
+                None,
             )));
         }
         let goal_ending =
@@ -390,8 +400,15 @@ impl ClaudeDeliveryStream {
         // A turn too long for the window even after compaction is cut out of the conversation
         // before its run fails: the failure waits for that cut's answer, the run keeping its turn
         // open and the session's turn meanwhile. A run whose end the daemon already writes is
-        // under a cut or an interrupt of its own.
+        // under a cut or an interrupt of its own. The refusal is written first, so a run that
+        // ends any other way, a restart's settle among them, still has the turn cut and handed
+        // back; this end is on the session's task, which spawns the cut only once it returns.
         if marked.is_none() && end.too_long_message().is_some() {
+            let marker = RunMarker::ContextWindowExceeded {
+                run_id: lead.run_id,
+            };
+            self.send_marker(session, lead, marker, Some("result"))
+                .await;
             {
                 let mut readings = session.lock();
                 readings.too_long_run = Some(ClaudeTooLongRun::new(lead.run_id, delivery));
@@ -499,13 +516,13 @@ impl ClaudeDeliveryStream {
         &self,
         session: &ClaudeSessionStream,
         run_id: RunId,
-        conversation_failure: Option<SessionRestoreFailure>,
+        cut_failure: Option<TooLongTurnCutFailure>,
         removed: Vec<String>,
     ) {
         let Some(mut failure) = session.lock().take_too_long_failure(run_id) else {
             return;
         };
-        let is_landed = conversation_failure.is_none();
+        let is_landed = cut_failure.is_none();
         let untaken: Vec<String> = {
             let prompts = session.lock_prompts();
             let untaken: HashSet<&str> = prompts.untaken_for(session.session_id, run_id).collect();
@@ -517,7 +534,7 @@ impl ClaudeDeliveryStream {
         for uuid in &untaken {
             self.report_taken(session, uuid).await;
         }
-        failure.end.set_conversation_failure(conversation_failure);
+        failure.end.set_cut_failure(cut_failure);
         let routes = &self.dependencies.routes;
         {
             let mut readings = session.lock();

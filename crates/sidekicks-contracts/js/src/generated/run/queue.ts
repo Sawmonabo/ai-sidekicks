@@ -99,6 +99,9 @@ export type QueueItemHandBackReason =
       kind: "contextWindowExceeded";
     }
   | {
+      kind: "cutWithEarlierTooLongTurn";
+    }
+  | {
       kind: "messageTooLarge";
       /**
        * The provider's limit and the message's length, from the provider's refusal.

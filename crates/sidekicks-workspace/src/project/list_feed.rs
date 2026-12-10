@@ -424,6 +424,7 @@ fn sessions_named(event: &CommittedEvent) -> Result<Vec<SessionId>, serde_json::
         | SessionEventType::AgentChildrenStopped
         | SessionEventType::AgentTurnFailed
         | SessionEventType::AgentRunWorkerShuttingDown
+        | SessionEventType::AgentRunContextWindowExceeded
         | SessionEventType::AgentRunStepLimitReached
         | SessionEventType::AgentRunTokenLimitReached
         | SessionEventType::AgentRunRecoveryStepsAdded

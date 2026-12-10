@@ -30,6 +30,7 @@ export type SessionEventType =
   | "agent.children.stopped"
   | "agent.turn.failed"
   | "agent.run.workerShuttingDown"
+  | "agent.run.contextWindow.exceeded"
   | "agent.run.stepLimit.reached"
   | "agent.run.tokenLimit.reached"
   | "agent.run.recoverySteps.added"

@@ -26,6 +26,7 @@ export const SESSION_EVENT_CATEGORY_RECORD = {
   "agent.children.stopped": "runLifecycle",
   "agent.turn.failed": "runLifecycle",
   "agent.run.workerShuttingDown": "runLifecycle",
+  "agent.run.contextWindow.exceeded": "runLifecycle",
   "agent.run.stepLimit.reached": "runLifecycle",
   "agent.run.tokenLimit.reached": "runLifecycle",
   "agent.run.recoverySteps.added": "runLifecycle",

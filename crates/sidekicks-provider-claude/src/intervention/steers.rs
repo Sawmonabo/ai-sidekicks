@@ -246,9 +246,13 @@ impl ClaudeSteerWriter {
                 delivery: ClaudeWriteDelivery::Unsent,
                 cause,
             } => {
-                lock(&start.prompts).record_dropped(session_id, &message_uuid);
+                let carried_run = lock(&start.prompts).record_dropped(session_id, &message_uuid);
                 if let Some(stream) = &stream {
                     stream.unmark_now_steer(&message_uuid);
+                    // A turn end read while the write ran may have carried the run over for it.
+                    if let Some(run_id) = carried_run {
+                        stream.release_carried_turn(run_id);
+                    }
                 }
                 Err(ClaudeSessionError::InputUnwritable(cause).into())
             }

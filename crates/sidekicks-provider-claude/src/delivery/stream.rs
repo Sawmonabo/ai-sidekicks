@@ -15,6 +15,7 @@ use std::sync::Mutex;
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::usage::ModelRerouteScope;
+use sidekicks_contracts::run::failure_cause::TooLongTurnCutFailureCause;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::events::{
@@ -51,7 +52,7 @@ use crate::delivery::system::{
     read_claude_worker_shutdown_reason,
 };
 use crate::delivery::turn_end::{
-    ClaudeTerminalReason, claude_conversation_failure, is_claude_task_notification_result,
+    ClaudeTerminalReason, is_claude_task_notification_result, too_long_cut_failure,
 };
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::rate_limit_windows::read_claude_quota_windows;
@@ -615,9 +616,6 @@ impl ClaudeDeliveryStream {
         session: &ClaudeSessionStream,
         process: ProviderProcessIdentity,
     ) -> ClaudeExitHolds {
-        // Why the conversation still holds a turn too long for the window whose cut Claude Code
-        // never answered, its process having ended first.
-        const CLAUDE_EXIT_BEFORE_CUT: &str = "Claude Code ended before it answered the cut";
         // The cut can no longer answer, so the failure is handed back now, its run then no longer
         // bound for the exit to end again.
         let too_long_run = session
@@ -626,7 +624,8 @@ impl ClaudeDeliveryStream {
             .as_ref()
             .map(|too_long| too_long.run_id);
         if let Some(run_id) = too_long_run {
-            let failure = claude_conversation_failure(CLAUDE_EXIT_BEFORE_CUT.to_owned());
+            // Claude Code never answered the cut, its process having ended first.
+            let failure = too_long_cut_failure(TooLongTurnCutFailureCause::ProcessEnded, None);
             self.end_too_long_run(session, run_id, Some(failure), Vec::new())
                 .await;
         }

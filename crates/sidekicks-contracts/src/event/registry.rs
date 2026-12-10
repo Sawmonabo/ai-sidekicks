@@ -102,6 +102,7 @@ session_event_types! {
         AgentChildrenStopped = "agent.children.stopped",
         AgentTurnFailed = "agent.turn.failed",
         AgentRunWorkerShuttingDown = "agent.run.workerShuttingDown",
+        AgentRunContextWindowExceeded = "agent.run.contextWindow.exceeded",
         AgentRunStepLimitReached = "agent.run.stepLimit.reached",
         AgentRunTokenLimitReached = "agent.run.tokenLimit.reached",
         AgentRunRecoveryStepsAdded = "agent.run.recoverySteps.added",

@@ -63,6 +63,7 @@ import type {
   AgentInterventionRejectedPayload,
   AgentInterventionRequestedPayload,
   AgentRunCompletedPayload,
+  AgentRunContextWindowExceededPayload,
   AgentRunFailedPayload,
   AgentRunInterruptedPayload,
   AgentRunParentCorrectedPayload,
@@ -219,6 +220,7 @@ export const SESSION_EVENT_TYPES = [
   "agent.children.stopped",
   "agent.turn.failed",
   "agent.run.workerShuttingDown",
+  "agent.run.contextWindow.exceeded",
   "session.providerStatus.reported",
   "approval.rejected",
   "approval.canceled",
@@ -487,6 +489,10 @@ export type SessionEvent =
   | {
       type: "agent.run.workerShuttingDown";
       payload: AgentRunWorkerShuttingDownPayload;
+    }
+  | {
+      type: "agent.run.contextWindow.exceeded";
+      payload: AgentRunContextWindowExceededPayload;
     }
   | {
       type: "session.providerStatus.reported";

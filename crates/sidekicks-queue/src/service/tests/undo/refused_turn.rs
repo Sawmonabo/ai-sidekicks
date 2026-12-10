@@ -2,7 +2,8 @@
 //! session's next lead turn is sent, its process brought back first where it ended, its run and
 //! every later lead run rolled back with the cut and the messages they took handed back, and a cut
 //! the provider refuses again still lets that turn go. The daemon's start hands back the messages
-//! of a refused turn whose run's end did not.
+//! of a refused turn whose run's end did not, and a refusal whose run ended before its failure was
+//! written is read from its note.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -25,17 +26,20 @@ use crate::test_items::Form;
 // The provider's second cut lands, on the process still up or on one brought back after it ended,
 // or it refuses it again with a fallback of its own; either way the person's next send starts its
 // run, the cut asked before it. A start between the failure and the send hands the refused turn's
-// message back first.
+// message back first. A run that ended another way between the refusal's note and its failure,
+// a stop's end among them, is read as refused with its cut unknown.
 #[rstest]
-#[case::landed(true, true, false)]
-#[case::refused_again(false, true, false)]
-#[case::process_ended(true, false, false)]
-#[case::restarted_and_refused_again(false, true, true)]
+#[case::landed(true, true, false, true)]
+#[case::refused_again(false, true, false, true)]
+#[case::process_ended(true, false, false, true)]
+#[case::restarted_and_refused_again(false, true, true, true)]
+#[case::ended_before_the_failure(true, true, true, false)]
 #[tokio::test]
 async fn a_refused_turn_still_held_is_cut_before_the_next_turn(
     #[case] is_cut: bool,
     #[case] is_process_up: bool,
     #[case] is_recovered: bool,
+    #[case] is_failure_written: bool,
 ) {
     let answer: RewindAnswer = if is_cut {
         applied_in_place()
@@ -52,6 +56,12 @@ async fn a_refused_turn_still_held_is_cut_before_the_next_turn(
     fixture
         .append_turn_event(run_id, "agent.turn.started", TARGET_TURN_NUMBER)
         .await;
+    // The driver writes the refusal before its cut, and so before the turn's end.
+    fixture.insert_event(
+        run_id,
+        SessionEventType::AgentRunContextWindowExceeded,
+        &json!({ "runId": run_id }),
+    );
     let turn_failed: SessionEvent = serde_json::from_value(json!({
         "type": "agent.turn.failed",
         "payload": {
@@ -64,7 +74,14 @@ async fn a_refused_turn_still_held_is_cut_before_the_next_turn(
     }))
     .expect("the test writes the turn's failure");
     append(&fixture.queue.engine, fixture.session_id, &turn_failed).await;
-    fixture.set_run_state(run_id, "failed");
+    fixture.set_run_state(
+        run_id,
+        if is_failure_written {
+            "failed"
+        } else {
+            "stopped"
+        },
+    );
     // A later lead run that failed for another cause, holding a message the cut takes with it.
     let later_run_id = fixture.insert_run("failed").await;
     let (later_message_id, later_sequence) = fixture
@@ -84,19 +101,21 @@ async fn a_refused_turn_still_held_is_cut_before_the_next_turn(
             .binding_cursors()
             .forget_binding(&binding_id);
     }
-    fixture.insert_event(
-        run_id,
-        SessionEventType::AgentRunFailed,
-        &json!({
+    if is_failure_written {
+        fixture.insert_event(
+            run_id,
+            SessionEventType::AgentRunFailed,
+            &json!({
             "runId": run_id,
             "failureCause": {
                 "cause": "contextWindowExceeded",
                 "origin": "provider",
                 "returnedMessageId": scene.target_message_id,
-                "conversationFailure": { "reason": "turn_running" },
+                "cutFailure": { "cause": "cutRefused", "providerFailureDetail": "turn_running" },
             },
-        }),
-    );
+            }),
+        );
+    }
 
     if is_recovered {
         let failures = fixture

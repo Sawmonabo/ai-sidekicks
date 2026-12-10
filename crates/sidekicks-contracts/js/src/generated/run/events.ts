@@ -666,6 +666,25 @@ export interface AgentRunWorkerShuttingDownPayload {
   reason?: string;
 }
 /**
+ * The `agent.run.contextWindow.exceeded` payload: the provider refused the run's newest turn
+ * as too long for the context window even after compaction. Written before the daemon cuts
+ * that turn, so a run that ends any other way still has it cut and its messages handed back.
+ */
+export interface AgentRunContextWindowExceededPayload {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The run.
+   */
+  runId: RunId;
+  /**
+   * The run version when the event was recorded.
+   */
+  runVersion: number;
+}
+/**
  * The `agent.run.parentCorrected` payload: the run now hangs under `parentRunId`, the run whose
  * call started it.
  */
@@ -903,6 +922,7 @@ export {
   validateAgentInterventionRejectedPayload,
   validateAgentInterventionRequestedPayload,
   validateAgentRunCompletedPayload,
+  validateAgentRunContextWindowExceededPayload,
   validateAgentRunFailedPayload,
   validateAgentRunInterruptedPayload,
   validateAgentRunParentCorrectedPayload,

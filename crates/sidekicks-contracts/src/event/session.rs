@@ -57,13 +57,13 @@ use crate::run::events::{
     AgentChildrenStoppedPayload, AgentInterventionAcceptedPayload, AgentInterventionAppliedPayload,
     AgentInterventionDegradedPayload, AgentInterventionExpiredPayload,
     AgentInterventionFailedPayload, AgentInterventionRejectedPayload,
-    AgentInterventionRequestedPayload, AgentRunCompletedPayload, AgentRunFailedPayload,
-    AgentRunInterruptedPayload, AgentRunParentCorrectedPayload, AgentRunPausedPayload,
-    AgentRunPausingPayload, AgentRunProviderInitializedPayload, AgentRunRunningPayload,
-    AgentRunStartingPayload, AgentRunStoppedPayload, AgentRunWaitingForApprovalPayload,
-    AgentRunWaitingForInputPayload, AgentRunWorkerShuttingDownPayload, AgentTurnCompletedPayload,
-    AgentTurnFailedPayload, AgentTurnInterruptedPayload, AgentTurnStartedPayload,
-    AgentTurnSteeredPayload,
+    AgentInterventionRequestedPayload, AgentRunCompletedPayload,
+    AgentRunContextWindowExceededPayload, AgentRunFailedPayload, AgentRunInterruptedPayload,
+    AgentRunParentCorrectedPayload, AgentRunPausedPayload, AgentRunPausingPayload,
+    AgentRunProviderInitializedPayload, AgentRunRunningPayload, AgentRunStartingPayload,
+    AgentRunStoppedPayload, AgentRunWaitingForApprovalPayload, AgentRunWaitingForInputPayload,
+    AgentRunWorkerShuttingDownPayload, AgentTurnCompletedPayload, AgentTurnFailedPayload,
+    AgentTurnInterruptedPayload, AgentTurnStartedPayload, AgentTurnSteeredPayload,
 };
 use crate::run::provider_choice::{
     AgentRunRefusalChoiceRequestedPayload, AgentRunRefusalChoiceResolvedPayload,
@@ -317,6 +317,10 @@ session_events! {
     /// Emitted when the provider says its worker is shutting down mid-run; never the run's end.
     AgentRunWorkerShuttingDown(AgentRunWorkerShuttingDownPayload) = "agent.run.workerShuttingDown"
         => versioned,
+    /// Emitted when the provider refuses a run's turn as too long for the context window, before
+    /// the daemon cuts it; never the run's end.
+    AgentRunContextWindowExceeded(AgentRunContextWindowExceededPayload)
+        = "agent.run.contextWindow.exceeded" => versioned,
     /// Emitted when the provider reports a coarse status for its session.
     SessionProviderStatusReported(#[garde(dive)] SessionProviderStatusReportedPayload)
         = "session.providerStatus.reported" => optional,

@@ -85,7 +85,11 @@ pub(super) fn hand_back_bindings(
             serde_json::to_string(length)
                 .expect("a provider's limit and a message's length serialize to JSON"),
         ),
-        Some(QueueItemHandBackReason::ContextWindowExceeded {}) | None => None,
+        Some(
+            QueueItemHandBackReason::ContextWindowExceeded {}
+            | QueueItemHandBackReason::CutWithEarlierTooLongTurn {},
+        )
+        | None => None,
     };
     [
         nullable_text_binding("@handed_back_reason", kind),
@@ -109,10 +113,20 @@ pub(super) fn read_hand_back_reason(
         (Some(QueueItemHandBackKind::ContextWindowExceeded), None) => {
             Some(QueueItemHandBackReason::ContextWindowExceeded {})
         }
+        (Some(QueueItemHandBackKind::CutWithEarlierTooLongTurn), None) => {
+            Some(QueueItemHandBackReason::CutWithEarlierTooLongTurn {})
+        }
         (Some(QueueItemHandBackKind::MessageTooLarge), Some(length)) => {
             Some(QueueItemHandBackReason::MessageTooLarge { length })
         }
-        (Some(QueueItemHandBackKind::ContextWindowExceeded) | None, Some(_))
+        (
+            Some(
+                QueueItemHandBackKind::ContextWindowExceeded
+                | QueueItemHandBackKind::CutWithEarlierTooLongTurn,
+            )
+            | None,
+            Some(_),
+        )
         | (Some(QueueItemHandBackKind::MessageTooLarge), None) => {
             return Err(unpaired_hand_back());
         }

@@ -502,6 +502,7 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::AgentChildrenStopped(_)
         | SessionEvent::AgentTurnFailed(_)
         | SessionEvent::AgentRunWorkerShuttingDown(_)
+        | SessionEvent::AgentRunContextWindowExceeded(_)
         | SessionEvent::SessionProviderStatusReported(_)
         | SessionEvent::ApprovalRejected(_)
         | SessionEvent::ApprovalCanceled(_)

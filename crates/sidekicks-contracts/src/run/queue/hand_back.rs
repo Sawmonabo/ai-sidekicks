@@ -42,6 +42,9 @@ use crate::wire::literal;
 pub enum QueueItemHandBackReason {
     /// Its turn was too long for the context window even after compaction.
     ContextWindowExceeded {},
+    /// A later run took it, and the cut of an earlier turn too long for the context window took
+    /// that run's turns with it.
+    CutWithEarlierTooLongTurn {},
     /// It is longer than the provider takes in one message.
     MessageTooLarge {
         /// The provider's limit and the message's length, from the provider's refusal.

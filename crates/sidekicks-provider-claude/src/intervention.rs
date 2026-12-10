@@ -29,6 +29,7 @@ use sidekicks_provider::driver::run_control::{
     InterventionResultStatus,
 };
 use sidekicks_std::mutex_lock::lock;
+use tokio::time::{Instant, timeout_at};
 
 use self::held_steers::ClaudeHeldSteers;
 use crate::delivery::dialogs::ClaudeProviderDialogs;
@@ -263,6 +264,12 @@ impl ClaudeInterventions {
         run_id: RunId,
         payload: &InterruptPayload,
     ) -> Result<ApplyInterventionResponse, DriverError> {
+        // The Stop answers within one request deadline of the press, however many requests the
+        // choice's settle, the helpers' moves, the interrupt and a cut of a turn too long for the
+        // window send: every request and wait below takes what is left of it. The cut goes on past
+        // the answer and its failure stays the run's end unless another lands first, whose
+        // refused turn the queue then cuts and hands back.
+        let answer_by = Instant::now() + CLAUDE_REQUEST_DEADLINE;
         let routes = &self.writer.start.routes;
         // A run apart from the session's process stops its own process, whose end the daemon
         // writes.
@@ -277,11 +284,12 @@ impl ClaudeInterventions {
         let stream = self.writer.start.streams.get(session_id);
         // A run whose turn did not fit the window ends failed as the cut of that turn answers, a
         // cut that stops any turn Claude Code runs meanwhile, so nothing is sent and the stop
-        // answers once that end is written, which the run engine's own end then finds.
+        // answers once that end is written, which the run engine's own end then finds, or at the
+        // answer's deadline.
         if let Some(stream) = &stream
             && stream.is_end_held_for_cut(run_id)
         {
-            stream.when_too_long_run_ended(run_id).await;
+            drop(timeout_at(answer_by, stream.when_too_long_run_ended(run_id)).await);
             return Ok(applied());
         }
         // Held before a refusal's cancel goes, so the turn end Claude Code sends once it reads the
@@ -289,38 +297,52 @@ impl ClaudeInterventions {
         if let Some(stream) = &stream {
             stream.hold_turn_end_for_interrupt(run_id);
         }
-        let is_refusal_canceled = match settle_claude_choice(
-            &self.writer.dialogs,
-            &live,
-            run_id,
-            ClaudeChoiceSettling::PersonInterrupt,
-        )
-        .await
-        {
-            Ok(is_refusal_canceled) => is_refusal_canceled,
-            Err(error) => {
+        let takes_messages_back =
+            payload.reorders_waiting || payload.pending != InterruptPendingChoice::NextTurn;
+        let can_cancel_queued = self.declares_cancel_queued(&live);
+        // Every request the Stop sends, a write that stalls included, goes within the answer's
+        // deadline; `None` where a refusal's cancel settled the run instead.
+        let sent = timeout_at(answer_by, async {
+            if settle_claude_choice(
+                &self.writer.dialogs,
+                &live,
+                run_id,
+                ClaudeChoiceSettling::PersonInterrupt,
+            )
+            .await?
+            {
+                return Ok(None);
+            }
+            // A process stopped while its helpers moved ends its turn as surely as the interrupt.
+            if self.background_foreground_helpers(&live).await {
+                return Ok(Some(Ok(ClaudeInterruptOutcome::Stopped)));
+            }
+            Ok::<_, DriverError>(Some(
+                send_claude_interrupt(&live, takes_messages_back && can_cancel_queued).await,
+            ))
+        })
+        .await;
+        let outcome = match sent {
+            Ok(Ok(Some(outcome))) => outcome,
+            Ok(Ok(None)) => {
+                // The run engine writes the run's end with this interrupt's verdict.
+                if let Some(stream) = &stream {
+                    stream.confirm_daemon_end(run_id);
+                }
+                return Ok(applied());
+            }
+            Ok(Err(error)) => {
                 if let Some(stream) = &stream {
                     stream.release_daemon_end(run_id);
                 }
                 return Err(error);
             }
-        };
-        if is_refusal_canceled {
-            // The run engine writes the run's end with this interrupt's verdict.
-            if let Some(stream) = &stream {
-                stream.confirm_daemon_end(run_id);
+            // Past the deadline the process is stopped, which ends the turn as surely as the
+            // interrupt it did not answer.
+            Err(_elapsed) => {
+                live.channel.terminate().await;
+                Ok(ClaudeInterruptOutcome::Stopped)
             }
-            return Ok(applied());
-        }
-        let is_stopped_first = self.background_foreground_helpers(&live).await;
-        let takes_messages_back =
-            payload.reorders_waiting || payload.pending != InterruptPendingChoice::NextTurn;
-        let can_cancel_queued = self.declares_cancel_queued(&live);
-        // A process stopped while its helpers moved ends its turn as surely as the interrupt.
-        let outcome = if is_stopped_first {
-            Ok(ClaudeInterruptOutcome::Stopped)
-        } else {
-            send_claude_interrupt(&live, takes_messages_back && can_cancel_queued).await
         };
         let is_answered = match &outcome {
             Ok(_) | Err(ClaudeSessionError::ControlRequestRefused { .. }) => true,
@@ -336,11 +358,14 @@ impl ClaudeInterventions {
                     && !stream.is_end_held_for_cut(run_id)
                 {
                     stream
-                        .when_open_turn_ended(run_id, CLAUDE_REQUEST_DEADLINE)
+                        .when_open_turn_ended(
+                            run_id,
+                            answer_by.saturating_duration_since(Instant::now()),
+                        )
                         .await;
                 }
                 // A turn too long for the window is cut instead, its failure the run's one end.
-                stream.when_too_long_run_ended(run_id).await;
+                drop(timeout_at(answer_by, stream.when_too_long_run_ended(run_id)).await);
             } else {
                 stream.release_daemon_end(run_id);
             }
@@ -488,23 +513,33 @@ impl ClaudeInterventions {
             })
     }
 
-    // The receipt's dropped messages that read as queue items, each settled with no report.
+    // The receipt's dropped messages that read as queue items, each settled with no report, and
+    // a run carried over for one of them let go.
     fn take_canceled(
         &self,
         session_id: SessionId,
         receipt: ClaudeInterruptReceipt,
     ) -> Vec<QueueItemId> {
-        let mut prompts = lock(&self.writer.start.prompts);
-        receipt
-            .cancelled
-            .map_or_default(|canceled| canceled.0)
-            .into_iter()
-            .filter_map(|uuid| {
-                let item_id = QueueItemId::new(&uuid).ok()?;
-                prompts.record_dropped(session_id, &uuid);
-                Some(item_id)
-            })
-            .collect()
+        let mut carried_runs = Vec::new();
+        let canceled = {
+            let mut prompts = lock(&self.writer.start.prompts);
+            receipt
+                .cancelled
+                .map_or_default(|canceled| canceled.0)
+                .into_iter()
+                .filter_map(|uuid| {
+                    let item_id = QueueItemId::new(&uuid).ok()?;
+                    carried_runs.extend(prompts.record_dropped(session_id, &uuid));
+                    Some(item_id)
+                })
+                .collect()
+        };
+        if let Some(stream) = self.writer.start.streams.get(session_id) {
+            for run_id in carried_runs {
+                stream.release_carried_turn(run_id);
+            }
+        }
+        canceled
     }
 }
 

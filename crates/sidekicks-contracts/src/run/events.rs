@@ -456,6 +456,11 @@ run_event_payloads! {
         #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
         pub reason: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     }
+
+    /// The `agent.run.contextWindow.exceeded` payload: the provider refused the run's newest turn
+    /// as too long for the context window even after compaction. Written before the daemon cuts
+    /// that turn, so a run that ends any other way still has it cut and its messages handed back.
+    pub struct AgentRunContextWindowExceededPayload {}
 }
 
 /// The `agent.run.parentCorrected` payload: the run now hangs under `parentRunId`, the run whose
@@ -652,6 +657,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AgentChildrenStoppedPayload>(),
         Definition::read::<AgentTurnFailedPayload>(),
         Definition::read::<AgentRunWorkerShuttingDownPayload>(),
+        Definition::read::<AgentRunContextWindowExceededPayload>(),
         Definition::read::<AgentRunParentCorrectedPayload>(),
         Definition::read::<InterventionActor>(),
         Definition::read::<AgentInterventionRequestedPayload>(),

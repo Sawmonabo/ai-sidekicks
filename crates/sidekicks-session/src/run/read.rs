@@ -645,7 +645,7 @@ pub fn safe_run_version(version: i64) -> SafeInt<0> {
 /// The cause on `run_id`'s newest readable `agent.run.failed` in `session_id` while it reads
 /// `failed`, read on `reader` up to `read_bound`; `None` for a run that does not, or a failure with
 /// no cause. Fails when SQLite refuses the read or the stored cause does not read as one.
-pub fn read_run_failure_cause(
+pub(crate) fn read_run_failure_cause(
     reader: &Connection,
     session_id: &SessionId,
     run_id: &RunId,
