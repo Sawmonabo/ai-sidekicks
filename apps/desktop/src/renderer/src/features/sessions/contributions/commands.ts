@@ -4,25 +4,21 @@
 // reads.
 //
 // The moves are chords in the window's table, live only with focus in a pane, and the inspector's
-// is live anywhere in a session: the table skips a press in a text field, the terminal's body
-// among them, so there the keys reach the field or the shell. Focusing and closing stay on the
-// block's own element behind the wider `isEditableTarget` (`lib/editable-target.ts`), since a
-// listbox in a pane takes bare arrows.
+// is live anywhere in a session: the table skips a press in a text field, so there the keys reach
+// the field, and inside the terminal the table answers only the key it derives for a chord (⌘
+// chords on macOS, Ctrl+Shift elsewhere); every other press reaches the shell. Focusing and
+// closing stay on the block's own element behind the wider `isEditableTarget`
+// (`lib/editable-target.ts`), since a listbox in a pane takes bare arrows.
 
 import { raiseCommandRefusal } from "#renderer/registries/commands/refusal.js";
 import { readCommandWindow } from "#renderer/registries/commands/command-window.js";
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { type CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
+import { PANE_LAYOUT_COMMAND_GROUP } from "#renderer/registries/commands/groups.js";
 import { type Keybinding } from "#renderer/registries/commands/keybinding.js";
 import { WHEN_SESSION_ACTIVE } from "#renderer/registries/commands/when-clause/vocabulary.js";
 import type { PaneLayoutActName, PaneLayoutActs } from "../pane-layout/acts.js";
 import { mountedPaneLayouts, type MountedPaneLayouts } from "../pane-layout/mounted.js";
-
-/**
- * The palette group these rows sit under. A single binding, because the group is also a
- * secondary match field and two spellings would split the rows across two categories.
- */
-export const PANE_LAYOUT_COMMAND_GROUP = "Panes";
 
 /**
  * The owner string this contribution carries. The command registry is owner-scoped, so
@@ -100,6 +96,8 @@ export function paneLayoutPaletteCommands(acts: PaneLayoutActs): readonly Comman
       id: PANE_MOVE_COMMAND_IDS.movePaneLeft,
       title: "Move pane left",
       group: PANE_LAYOUT_COMMAND_GROUP,
+      description:
+        "Moves the focused pane one place to the left, and past the end to the other side of the conversation.",
       when: WHEN_SESSION_ACTIVE,
       keywords: ["pane", "reorder", "rearrange", "side"],
       run: acts.moveFocusedPaneLeft,
@@ -108,6 +106,8 @@ export function paneLayoutPaletteCommands(acts: PaneLayoutActs): readonly Comman
       id: PANE_MOVE_COMMAND_IDS.movePaneRight,
       title: "Move pane right",
       group: PANE_LAYOUT_COMMAND_GROUP,
+      description:
+        "Moves the focused pane one place to the right, and past the end to the other side of the conversation.",
       when: WHEN_SESSION_ACTIVE,
       keywords: ["pane", "reorder", "rearrange", "side"],
       run: acts.moveFocusedPaneRight,
@@ -116,6 +116,7 @@ export function paneLayoutPaletteCommands(acts: PaneLayoutActs): readonly Comman
       id: PANE_MOVE_COMMAND_IDS.moveTerminalUp,
       title: "Move terminal up",
       group: PANE_LAYOUT_COMMAND_GROUP,
+      description: "Puts the terminal above the panes.",
       when: WHEN_SESSION_ACTIVE,
       keywords: ["terminal", "shell", "above"],
       run: acts.moveTerminalUp,
@@ -124,6 +125,7 @@ export function paneLayoutPaletteCommands(acts: PaneLayoutActs): readonly Comman
       id: PANE_MOVE_COMMAND_IDS.moveTerminalDown,
       title: "Move terminal down",
       group: PANE_LAYOUT_COMMAND_GROUP,
+      description: "Puts the terminal below the panes.",
       when: WHEN_SESSION_ACTIVE,
       keywords: ["terminal", "shell", "below"],
       run: acts.moveTerminalDown,

@@ -219,3 +219,11 @@
   font-size: var(--meridian-text-sm);
   line-height: 1.5;
 }
+
+/* A line under a settings row's name that says what it does, on every page's rows. */
+.meridian-settings-page__row-description {
+  margin: 0;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+  line-height: 1.5;
+}

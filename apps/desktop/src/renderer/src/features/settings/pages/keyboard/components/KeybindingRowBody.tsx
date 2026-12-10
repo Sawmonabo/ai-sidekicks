@@ -63,7 +63,7 @@ export function KeybindingRowBody(props: KeybindingRowBodyProps): ReactNode {
         )}
       </div>
       {row.description === undefined ? null : (
-        <p className="meridian-keymap__description">{row.description}</p>
+        <p className="meridian-settings-page__row-description">{row.description}</p>
       )}
       <div className="meridian-keymap__controls">
         <button

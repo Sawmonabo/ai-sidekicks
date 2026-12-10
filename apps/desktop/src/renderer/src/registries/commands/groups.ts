@@ -2,6 +2,12 @@
 // imports nothing from this folder, so the registry, the features and the page share it without an
 // import cycle.
 
+/**
+ * The group of a session's panes. One binding, because the group is also a palette match field and
+ * two spellings would split the rows across two categories.
+ */
+export const PANE_LAYOUT_COMMAND_GROUP = "Panes";
+
 /** The group of the acts on sessions: the sessions list, moving through sessions and a turn's keys. */
 export const SESSIONS_COMMAND_GROUP = "Sessions";
 
@@ -11,6 +17,27 @@ export const SESSIONS_COMMAND_GROUP = "Sessions";
  * row arrives. A group whose rows are not yet gathered under it is listed when they are.
  */
 export const GROUP_ROW_ORDER: Readonly<Record<string, readonly string[]>> = {
+  [PANE_LAYOUT_COMMAND_GROUP]: [
+    "Review",
+    "Preview",
+    "Inspect",
+    "Terminal",
+    "Sidekicks",
+    "Inspector",
+    "Open in new window",
+    "Move pane left",
+    "Move pane right",
+    "Move terminal up",
+    "Move terminal down",
+    "Scroll terminal up",
+    "Scroll terminal down",
+    "Scroll terminal to top",
+    "Scroll terminal to bottom",
+    "Scroll terminal up one line",
+    "Scroll terminal down one line",
+    "Next file",
+    "Previous file",
+  ],
   [SESSIONS_COMMAND_GROUP]: [
     "Sessions list",
     "Search sessions",

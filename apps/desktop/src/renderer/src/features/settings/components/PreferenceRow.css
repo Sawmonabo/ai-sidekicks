@@ -1,5 +1,5 @@
-/* The preference row around its switch or choice; imported by the row frame so any page that
- * renders a row gets the styles. */
+/* The preference row's frame, label and changed mark around its switch or choice; its lines take
+ * the shared row-line class from `settings-page.css`. */
 
 /* --- One preference row -------------------------------------------------- */
 
@@ -44,11 +44,4 @@
 /* Only a label tied to a drawn control takes a press; a row whose control is not drawn does not. */
 label.meridian-settings-row__label {
   cursor: pointer;
-}
-
-.meridian-settings-row__description {
-  margin: 0;
-  color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-xs);
-  line-height: 1.5;
 }

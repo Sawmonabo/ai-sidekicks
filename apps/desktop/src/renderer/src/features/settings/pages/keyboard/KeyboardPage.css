@@ -48,13 +48,6 @@
   font-size: var(--meridian-text-sm);
 }
 
-.meridian-keymap__description {
-  margin: 0;
-  color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-xs);
-  line-height: 1.5;
-}
-
 .meridian-keymap__unavailable {
   margin: 0;
   color: var(--meridian-red-text);

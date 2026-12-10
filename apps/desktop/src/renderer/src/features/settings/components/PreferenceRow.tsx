@@ -54,7 +54,7 @@ export function PreferenceRow(props: PreferenceRowProps): React.JSX.Element {
         </span>
         {props.descriptionLines.map((line, index) => (
           <p
-            className="meridian-settings-row__description"
+            className="meridian-settings-page__row-description"
             id={lineIds[index]}
             key={lineIds[index]}
           >
