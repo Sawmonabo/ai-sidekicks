@@ -25,6 +25,8 @@ use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::events::log_service::EventAppendError;
+use sidekicks_store::events::session::appender::SessionEventAppendError;
 
 /// The statements `approval.list` prepares on a read connection: whether the session exists, the
 /// place of the ask a page continues after, and its asks.
@@ -119,18 +121,22 @@ pub(crate) fn register_approval_methods(
     })
 }
 
-// What a refused or failed `Allow once` answers: a driver's failure as `driver_failure_answer`
-// says, a failed wake of the session's process among them, the rest as the override's own.
+// What a refused or failed `Allow once` answers: a refusal by its code, the session's refusal of
+// the record among them; a driver's failure as `driver_failure_answer` says, a failed wake of the
+// session's process among them; the rest are faults in the daemon.
 fn denial_override_answer(error: DenialOverrideError) -> HandlerError {
     match error {
+        DenialOverrideError::Refused(refusal) => HandlerError::Refused(refusal),
+        DenialOverrideError::Append(SessionEventAppendError::Append(
+            EventAppendError::SessionWriteRefused(refusal),
+        )) => HandlerError::Refused(refusal.into()),
         DenialOverrideError::Driver(driver) => driver_failure_answer(driver),
-        other @ (DenialOverrideError::Refused(_)
-        | DenialOverrideError::Read(_)
+        fault @ (DenialOverrideError::Read(_)
         | DenialOverrideError::Pool(_)
         | DenialOverrideError::StoredDenial(_)
         | DenialOverrideError::NoBinding { .. }
         | DenialOverrideError::Draft(_)
-        | DenialOverrideError::Append(_)) => other.into(),
+        | DenialOverrideError::Append(_)) => HandlerError::Internal(Box::new(fault)),
     }
 }
 

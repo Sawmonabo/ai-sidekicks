@@ -41,7 +41,6 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
-use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::RequestUnanswered;
 use sidekicks_provider::driver::registry::ProviderRegistry;
@@ -64,7 +63,6 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::schema::session_directory::read_session_state;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::text_column;
-use sidekicks_store::events::log_service::EventAppendError;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
     SessionEventLinkage, UnsequencedEventEnvelope,
@@ -605,26 +603,6 @@ impl ReviewerDenialPort for ReviewerDenials {
             } => sent_to != binding_id,
             HeldPress::Answered { .. } => true,
         });
-    }
-}
-
-impl From<DenialOverrideError> for HandlerError {
-    /// A refusal answers by its code, the session's refusal of the record among them, and a
-    /// driver's error as a driver error answers; the rest are faults in the daemon.
-    fn from(error: DenialOverrideError) -> Self {
-        match error {
-            DenialOverrideError::Refused(refusal) => Self::Refused(refusal),
-            DenialOverrideError::Append(SessionEventAppendError::Append(
-                EventAppendError::SessionWriteRefused(refusal),
-            )) => Self::Refused(refusal.into()),
-            DenialOverrideError::Driver(driver) => driver.into(),
-            fault @ (DenialOverrideError::Read(_)
-            | DenialOverrideError::Pool(_)
-            | DenialOverrideError::StoredDenial(_)
-            | DenialOverrideError::NoBinding { .. }
-            | DenialOverrideError::Draft(_)
-            | DenialOverrideError::Append(_)) => Self::Internal(Box::new(fault)),
-        }
     }
 }
 
