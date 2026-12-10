@@ -58,6 +58,13 @@ pub(crate) enum CodexLifecycleCall {
         /// Where the move's failure goes.
         reply: oneshot::Sender<Result<(), CodexError>>,
     },
+    /// Settles the continuation the record owes `run_id` once its window ended.
+    SettleOwedContinuation {
+        /// The run.
+        run_id: RunId,
+        /// Answered once it settled.
+        reply: oneshot::Sender<()>,
+    },
     /// Asks a side question on a read-only copy of the conversation.
     AskSideQuestion {
         /// The question.

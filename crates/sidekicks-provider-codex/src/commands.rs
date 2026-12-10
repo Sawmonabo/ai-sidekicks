@@ -55,26 +55,28 @@ pub(crate) struct CodexCommandSource {
     pub(crate) provider_account_id: ProviderAccountId,
     /// The session's own folder, or for a session with no live process the folder its runs work
     /// in: one service holds every session of the account, so the default folder would be the
-    /// service's.
-    pub(crate) working_directory: String,
+    /// service's. `None` for a session that names no folder yet, which Codex reads in its own
+    /// default folder.
+    pub(crate) working_directory: Option<String>,
     /// The session's one live run, where one runs.
     pub(crate) run_id: Option<RunId>,
 }
 
 impl CodexCommandSource {
     /// The source of a session with no live process: `service` on `provider_account_id`'s
-    /// account, over `run_folder`, the folder the session's runs work in, with no run.
+    /// account, over `run_folder`, the folder the session's runs work in, `None` where it names
+    /// none yet, with no run.
     pub(crate) fn at_rest(
         session_id: SessionId,
         service: Arc<CodexService>,
         provider_account_id: ProviderAccountId,
-        run_folder: &Path,
+        run_folder: Option<&Path>,
     ) -> Self {
         Self {
             session_id,
             service,
             provider_account_id,
-            working_directory: run_folder.to_string_lossy().into_owned(),
+            working_directory: run_folder.map(|folder| folder.to_string_lossy().into_owned()),
             run_id: None,
         }
     }
@@ -548,8 +550,8 @@ impl CodexProviderCommandCache {
         }
     }
 
-    // The session's whole list read at rest in the folder its runs work in, with no run, on
-    // `provider_account_id`'s home: through the account's lasting service while it serves, else a
+    // The session's whole list read at rest in the folder its runs work in, Codex's own default
+    // where the session names none yet, with no run, on `provider_account_id`'s home: through the account's lasting service while it serves, else a
     // service started for the read alone and stopped once it settles. With no account the
     // provider's current one is read on, on the switching service where it is up now, which the
     // read never starts, stops or waits for, else on that account's home. Fails as the folder or
@@ -573,7 +575,7 @@ impl CodexProviderCommandCache {
             None => read_current_account(&self.provider_accounts, DESCRIPTOR.provider_id()).await?,
         };
         let account = &provider_account_id;
-        let folder = run_folder.as_path();
+        let folder = run_folder.as_deref();
         // The `skills/list` and the compose, everything the read sends to the service.
         let read = |service: Arc<CodexService>| async move {
             let source = CodexCommandSource::at_rest(session_id, service, account.clone(), folder);
@@ -748,14 +750,14 @@ impl CodexSkillRejection {
     }
 }
 
-// Asks the service for the skills of `working_directory`, with no forced re-scan: freshness comes
-// from `skills/changed`.
+// Asks the service for the skills of `working_directory`, Codex's own default folder where it is
+// `None`, with no forced re-scan: freshness comes from `skills/changed`.
 async fn request_skills(
     service: &CodexService,
-    working_directory: String,
+    working_directory: Option<String>,
 ) -> Result<Value, CodexError> {
     let params = SkillsListParams {
-        cwds: vec![working_directory],
+        cwds: working_directory.into_iter().collect(),
         force_reload: None,
     };
     let reply = service

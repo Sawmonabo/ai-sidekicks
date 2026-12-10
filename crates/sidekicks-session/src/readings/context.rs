@@ -4,8 +4,10 @@
 //! `session_context_readings` row per session replaced in publish order, and one published while
 //! the session's last write failed is written again, so a follow after a restart answers the
 //! session's latest reading at once, until its provider's process publishes again; whether a
-//! compaction runs is live only and never kept. A session's reading, held and kept, and that state
-//! go once the session is no longer open, and one published after that is dropped.
+//! compaction runs is live only and never kept. A reading of the session's settings carries no
+//! usage and takes the usage of the reading held, else of the one kept, on the same window. A
+//! session's reading, held and kept, and that state go once the session is no longer open, and one
+//! published after that is dropped.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -64,6 +66,7 @@ static KEEP_READING_SQL: LazyLock<String> = LazyLock::new(|| {
 /// Each session's latest context reading and its subscribers, with whether a compaction of the
 /// session's conversation runs now; the context readings' intake that the daemon registers for the
 /// drivers. The compacting state is live only and never written anywhere.
+#[derive(Clone)]
 pub struct ContextReadings {
     pool: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
@@ -73,7 +76,19 @@ pub struct ContextReadings {
     compacting: Arc<Mutex<HashSet<SessionId>>>,
     // The sessions whose newest write of their kept row is in flight or failed.
     kept_writes: Arc<Mutex<KeptWrites>>,
+    // The settings readings reading their session's kept row, since none was held.
+    settings_merges: Arc<Mutex<SettingsMerges>>,
     open_sessions: Arc<OpenSessions>,
+}
+
+/// The newest settings reading of each session that reads its kept row for the usage to keep,
+/// numbered so only the newest is held, and only while no other reading was published since.
+#[derive(Default)]
+struct SettingsMerges {
+    /// The number the next one takes.
+    next_merge: u64,
+    /// The newest of each session.
+    by_session: HashMap<SessionId, u64>,
 }
 
 /// The newest write of each session's kept row while it is in flight or failed, numbered so only
@@ -113,11 +128,16 @@ impl ContextReadings {
         let readings = Arc::new(LatestReadings::default());
         let compacting = Arc::new(Mutex::new(HashSet::new()));
         let kept_writes = Arc::new(Mutex::new(KeptWrites::default()));
+        let settings_merges = Arc::new(Mutex::new(SettingsMerges::default()));
         open_sessions.register_release({
             let readings = Arc::clone(&readings);
             let compacting = Arc::clone(&compacting);
             let kept_writes = Arc::clone(&kept_writes);
-            move |session_id| release_session(&readings, &compacting, &kept_writes, session_id)
+            let settings_merges = Arc::clone(&settings_merges);
+            move |session_id| {
+                lock(&settings_merges).by_session.remove(&session_id);
+                release_session(&readings, &compacting, &kept_writes, session_id);
+            }
         });
         Self {
             pool,
@@ -125,6 +145,7 @@ impl ContextReadings {
             readings,
             compacting,
             kept_writes,
+            settings_merges,
             open_sessions: Arc::clone(open_sessions),
         }
     }
@@ -233,38 +254,26 @@ impl ContextReadings {
 }
 
 impl ContextReadingPublisher for ContextReadings {
-    // The write of a changed reading, or of any reading while the session's last write failed, is
-    // queued under the locks that order the publish, so the kept rows follow the publish order,
-    // and awaited on a task of its own.
-    fn publish_context_reading(&self, mut reading: SessionContextReading) {
+    fn publish_context_reading(&self, reading: SessionContextReading) {
+        self.hold_published(reading, |_held, _published| true);
+    }
+
+    // Merged at once with the reading held; with none held, with the kept row, read off the
+    // caller's task.
+    fn publish_settings_reading(&self, reading: SessionContextReading) {
         let session_id = reading.session_id;
-        let mut queued = None;
-        self.open_sessions.publish_if_open(session_id, || {
-            let compacting = lock(&self.compacting);
-            reading.is_compacting = compacting.contains(&session_id);
-            let replaced = self.readings.publish(session_id, reading.clone());
-            let mut kept_writes = lock(&self.kept_writes);
-            if replaced.is_none_or(|held| !is_same_kept_reading(&held, &reading))
-                || kept_writes.has_failed(session_id)
-            {
-                let write = kept_writes.start(session_id);
-                let pending = self.writer.enqueue(
-                    WriteJob {
-                        statements: vec![keep_reading_statement(&reading)],
-                        events: Vec::new(),
-                    },
-                    None,
-                );
-                queued = Some((write, pending));
-            }
+        let mut merge = None;
+        self.hold_published(reading.clone(), |held, published| {
+            let Some(held) = held else {
+                merge = Some(lock(&self.settings_merges).start(session_id));
+                return false;
+            };
+            keep_usage_of_same_window(published, held);
+            true
         });
-        if let Some((write, pending)) = queued {
-            tokio::spawn(settle_kept_write(
-                Arc::clone(&self.kept_writes),
-                session_id,
-                write,
-                pending,
-            ));
+        if let Some(merge) = merge {
+            let readings = self.clone();
+            tokio::spawn(async move { readings.merge_with_kept(reading, merge).await });
         }
     }
 
@@ -283,6 +292,124 @@ impl ContextReadingPublisher for ContextReadings {
                 });
             }
         });
+    }
+}
+
+impl ContextReadings {
+    // Holds `reading` as its open session's latest where `merge`, handed the reading held and
+    // changing `reading` by it, answers that it is held, stamped with the session's compacting
+    // state, and queues the write of a changed reading, or of any reading while the session's last
+    // write failed, under the locks that order the publish, so the kept rows follow the publish
+    // order, awaited on a task of its own.
+    fn hold_published(
+        &self,
+        mut reading: SessionContextReading,
+        merge: impl FnOnce(Option<&SessionContextReading>, &mut SessionContextReading) -> bool,
+    ) {
+        let session_id = reading.session_id;
+        let mut queued = None;
+        self.open_sessions.publish_if_open(session_id, || {
+            let compacting = lock(&self.compacting);
+            let held = self.readings.latest(&session_id);
+            if merge(held.as_ref(), &mut reading) {
+                queued = self.hold_locked(&compacting, reading);
+            }
+        });
+        if let Some((write, pending)) = queued {
+            tokio::spawn(settle_kept_write(
+                Arc::clone(&self.kept_writes),
+                session_id,
+                write,
+                pending,
+            ));
+        }
+    }
+
+    // Holds `reading` as its session's latest under `compacting`, the publish's own lock, which
+    // outdates every settings reading of the session still reading its kept row, and answers the
+    // queued write of its kept row, if it changed or the last write failed.
+    fn hold_locked(
+        &self,
+        compacting: &HashSet<SessionId>,
+        mut reading: SessionContextReading,
+    ) -> Option<(u64, Result<PendingWrite, WriteError>)> {
+        let session_id = reading.session_id;
+        lock(&self.settings_merges).by_session.remove(&session_id);
+        reading.is_compacting = compacting.contains(&session_id);
+        let replaced = self.readings.publish(session_id, reading.clone());
+        let mut kept_writes = lock(&self.kept_writes);
+        if replaced.is_some_and(|held| is_same_kept_reading(&held, &reading))
+            && !kept_writes.has_failed(session_id)
+        {
+            return None;
+        }
+        let write = kept_writes.start(session_id);
+        let pending = self.writer.enqueue(
+            WriteJob {
+                statements: vec![keep_reading_statement(&reading)],
+                events: Vec::new(),
+            },
+            None,
+        );
+        Some((write, pending))
+    }
+
+    // Holds the settings reading `reading`, numbered `merge`, with the usage of its session's kept
+    // row on the same window, unless another reading was held since, which is newer; a row that
+    // cannot be read is logged and the reading held with no usage.
+    async fn merge_with_kept(&self, mut reading: SessionContextReading, merge: u64) {
+        let session_id = reading.session_id;
+        let kept = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                read_kept_reading(reader, session_id).map_err(ReadingFollowError::from)
+            })
+            .await;
+        match kept {
+            Ok(Some(kept)) => keep_usage_of_same_window(&mut reading, &kept),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                session_id = %session_id,
+                error = &error as &(dyn Error + 'static),
+                "a session's kept context reading could not be read for its usage"
+            ),
+        }
+        let mut queued = None;
+        self.open_sessions.publish_if_open(session_id, || {
+            let compacting = lock(&self.compacting);
+            if lock(&self.settings_merges).by_session.get(&session_id) != Some(&merge) {
+                return;
+            }
+            queued = self.hold_locked(&compacting, reading);
+        });
+        if let Some((write, pending)) = queued {
+            tokio::spawn(settle_kept_write(
+                Arc::clone(&self.kept_writes),
+                session_id,
+                write,
+                pending,
+            ));
+        }
+    }
+}
+
+impl SettingsMerges {
+    /// Numbers a new settings reading of `session_id` that reads the kept row, now its newest.
+    fn start(&mut self, session_id: SessionId) -> u64 {
+        let merge = self.next_merge;
+        self.next_merge += 1;
+        self.by_session.insert(session_id, merge);
+        merge
+    }
+}
+
+// Gives the settings reading `published` the usage of `source` where both name the same window.
+fn keep_usage_of_same_window(
+    published: &mut SessionContextReading,
+    source: &SessionContextReading,
+) {
+    if published.window_tokens == source.window_tokens {
+        published.usage.clone_from(&source.usage);
     }
 }
 

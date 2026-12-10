@@ -3,6 +3,8 @@
 //! the current one, so where the person's own layers set the legacy name, as Codex's `config/read`
 //! reports their origins, the session's On sets it too.
 
+use std::path::Path;
+
 use serde_json::{Map, Value};
 
 use super::compose_codex_bare_thread_resume_params;
@@ -61,6 +63,26 @@ pub(super) fn compose_codex_memory_config(
     config
 }
 
+/// A session's set `Auto memory` switch as a bare resume carries it, with the session's working
+/// folder, where Codex reads the person's layers for the legacy name.
+#[derive(Clone, Copy)]
+pub(crate) struct CodexMemorySwitch<'folder> {
+    /// Whether the switch is On.
+    pub(crate) is_on: bool,
+    /// The session's working folder.
+    pub(crate) working_directory: &'folder Path,
+}
+
+impl<'folder> CodexMemorySwitch<'folder> {
+    /// The switch `auto_memory` at `working_directory`; `None` where it was never set.
+    pub(crate) fn of(auto_memory: Option<bool>, working_directory: &'folder Path) -> Option<Self> {
+        auto_memory.map(|is_on| Self {
+            is_on,
+            working_directory,
+        })
+    }
+}
+
 /// Whether the person's own layers, their user or a project layer, set the memories feature's
 /// legacy name in what Codex merged for `read`.
 pub(crate) fn is_codex_legacy_memories_key_set<Config>(read: &CodexConfigRead<Config>) -> bool {
@@ -75,23 +97,28 @@ pub(crate) fn is_codex_legacy_memories_key_set<Config>(read: &CodexConfigRead<Co
 }
 
 /// The bare `thread/resume` params of `thread_id`, carrying the session's memory switch
-/// `auto_memory`, so a conversation the service loads again starts under it; for On, Codex's
-/// settings for no folder are read on `connection` first, for the legacy name. Fails as that read
-/// fails.
+/// `memory`, so a conversation the service loads again starts under it; for On, Codex's settings
+/// at the session's working folder are read on `connection` first, for the legacy name. Fails as
+/// that read fails.
 pub(crate) async fn compose_codex_bare_thread_resume_with_memory_switch(
     connection: &CodexAppServerConnection,
     thread_id: String,
-    auto_memory: Option<bool>,
+    memory: Option<CodexMemorySwitch<'_>>,
 ) -> Result<ThreadResumeParams, CodexError> {
-    let is_legacy_key_set = if auto_memory == Some(true) {
-        let read = read_codex_config::<Value>(connection, None, false).await?;
-        is_codex_legacy_memories_key_set(&read)
-    } else {
-        false
+    let is_legacy_key_set = match memory {
+        Some(CodexMemorySwitch {
+            is_on: true,
+            working_directory,
+        }) => {
+            let read =
+                read_codex_config::<Value>(connection, Some(working_directory), false).await?;
+            is_codex_legacy_memories_key_set(&read)
+        }
+        Some(_) | None => false,
     };
     Ok(ThreadResumeParams {
-        config: auto_memory
-            .map(|switch| compose_codex_memory_config(Some(switch), is_legacy_key_set)),
+        config: memory
+            .map(|switch| compose_codex_memory_config(Some(switch.is_on), is_legacy_key_set)),
         ..compose_codex_bare_thread_resume_params(thread_id)
     })
 }

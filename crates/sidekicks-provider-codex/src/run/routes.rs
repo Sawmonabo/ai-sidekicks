@@ -130,6 +130,12 @@ impl CodexRunRoutes {
         routes.output_speeds_for_turn.remove(&run_id);
     }
 
+    /// Forgets every route of a run that ended with no turn of it live.
+    pub(crate) fn forget_turnless_run(&self, run_id: RunId) {
+        self.forget_run(run_id);
+        self.lock().sessions.remove(&run_id);
+    }
+
     /// The session a run is routed to, or `None` once its last route is retired.
     pub(crate) fn session_id_for(&self, run_id: RunId) -> Option<SessionId> {
         self.lock().sessions.get(&run_id).copied()

@@ -41,6 +41,7 @@ use crate::run::turn_interrupt::{CodexTurnInterrupt, interrupt_codex_turn};
 use crate::session::calls::CodexSessionTask;
 use crate::session::context_reading::CodexSessionContextReadings;
 use crate::session::errors::CodexError;
+use crate::session::establishment::continuation::take_owed_codex_continuation;
 use crate::session::fork::bind_codex_first_run;
 use crate::session::state::CodexSessionRecord;
 use crate::transport::connection::read_codex_object;
@@ -120,8 +121,9 @@ async fn open_released_turn(
     }
 }
 
-// Opens the session's own run for the turn `turn_id` Codex started by itself, or routes it to the
-// goal's run that claimed it, and answers whether it did; a turn still running whose run does not
+// Opens the session's own run for the turn `turn_id` Codex started by itself, or holds it as the
+// continuation the record owes a run, or routes it to the goal's run that claimed it, and answers
+// whether it did; a turn still running whose run does not
 // open is kept as one no run holds and interrupted, and each failure reported.
 async fn open_self_started_turn_run(
     task: &mut CodexSessionTask<'_>,
@@ -132,6 +134,9 @@ async fn open_self_started_turn_run(
 ) -> bool {
     let turn_id = turn_id.to_owned();
     let record = &mut *task.record;
+    if take_owed_codex_continuation(&runs.run_routes, record, &turn_id) {
+        return true;
+    }
     // Taken before the waits settle, so the goal's run, woken by the turn in flight, finds its
     // claim gone.
     let claimed_run_id = runs.run_routes.take_goal_turn_claim(record.session_id);
@@ -232,6 +237,12 @@ async fn open_run(
             ),
             cause: None,
         })?;
+    // The daemon ended the lead it held on the person as this turn took the session.
+    if let Some(held) = record.held_lead_run_id.take()
+        && record.newest_active_turn_for_run(held).is_none()
+    {
+        runs.run_routes.forget_turnless_run(held);
+    }
     runs.run_routes.bind_run_delivery(
         run_id,
         CodexRunBinding {

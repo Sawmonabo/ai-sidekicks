@@ -1,7 +1,8 @@
-//! The Codex services the daemon starts: the capability read's, which ends with the daemon, and a
-//! lasting service, on the person's own Codex folder or an account home, which outlives it, writes
-//! to one log per folder and is found again from its record; their stops, a lasting service's
-//! drain and Codex's own shutdown request.
+//! The Codex services the daemon starts: a service of the daemon's own that no session runs on
+//! (the capability read's, a transient read's, an MCP sign-in's and a pasted key's status read's),
+//! which ends with the daemon, and a lasting service, on the person's own Codex folder or an
+//! account home, which outlives it, writes to one log per folder and is found again from its
+//! record; their stops, a lasting service's drain and Codex's own shutdown request.
 
 use std::error::Error;
 use std::fmt;
@@ -71,9 +72,9 @@ pub(crate) struct CodexProcessLaunch {
 /// a stop's wait both read it. Fails when the wait or a read failed.
 pub(crate) type CodexServiceExit = Shared<BoxFuture<'static, Result<ProcessExit, Arc<io::Error>>>>;
 
-/// The capability read's Codex service: a child of the daemon, prepared as every one is and
-/// recorded in the daemon's child records until its reap, killed when this handle drops, with the
-/// tail of what it printed kept for its exit.
+/// A Codex service of the daemon's own that no session runs on: a child of the daemon, prepared as
+/// every one is and recorded in the daemon's child records until its reap, killed when this handle
+/// drops, with the tail of what it printed kept for its exit.
 pub(crate) struct ManagedCodexService {
     process_id: Option<u32>,
     ends: ChildEnds,
@@ -177,10 +178,10 @@ impl ManagedCodexService {
     }
 }
 
-/// Starts the capability read's Codex service on `spawner`'s thread, prepared as every child of
-/// the daemon is and recorded in `child_records` until its reap, its standard input closed and
-/// both outputs kept in one tail. Fails with the record's error, the spawn's, or
-/// the spawner's when its thread has ended.
+/// Starts a Codex service of the daemon's own that no session runs on, on `spawner`'s thread,
+/// prepared as every child of the daemon is and recorded in `child_records` until its reap, its
+/// standard input closed and both outputs kept in one tail. Fails with the record's error, the
+/// spawn's, or the spawner's when its thread has ended.
 pub(crate) async fn start_managed_codex_service(
     spawner: &Spawner,
     child_records: &Arc<dyn DaemonChildRecords>,

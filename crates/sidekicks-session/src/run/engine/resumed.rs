@@ -25,7 +25,7 @@ use crate::run::engine::errors::RunEngineError;
 use crate::run::engine::settle::{SettleCaller, daemon_turn_outcome};
 use crate::run::engine::turns::StepCount;
 use crate::run::engine::turns::guards::turn_holds_no_end_sql;
-use crate::run::read::LiveRun;
+use crate::run::read::{LiveRun, RunStateReader};
 use crate::run::refusals::RunRefusal;
 use crate::run::restart::{
     RestartTurnEnd, ResumedRunFinalized, ResumedRunMove, decide_resumed_move,
@@ -126,6 +126,38 @@ impl RunEngine {
         if let Some(limit) = owed_limit {
             live.reached_limits.insert((run_id, limit));
         }
+        Ok(())
+    }
+
+    /// Ends `run_id`, a live run whose driver found the turn it owed it never started, as
+    /// [`Self::finalize_resumed_run`] settles a gone turn: by its stops, else interrupted with
+    /// `daemonRestart`. A run that ended meanwhile is left as it is. Fails as the reads fail and as
+    /// [`RunEngine::transition`] does.
+    pub(crate) async fn end_run_on_turn_gone(&self, run_id: RunId) -> Result<(), RunEngineError> {
+        let session_id = self.require_run(run_id).await?.session_id;
+        let (live, is_stopping) = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let live = RunStateReader::new(reader)
+                    .list_live_runs(Some(&session_id))?
+                    .into_iter()
+                    .find(|live| live.run_id == run_id);
+                Ok::<_, RunEngineError>((live, read_has_own_stop(reader, &run_id)?))
+            })
+            .await?;
+        let Some(live) = live else {
+            return Ok(());
+        };
+        self.settle_after_restart(
+            &live,
+            decide_turn_gone_settlement,
+            is_stopping,
+            &SettleCaller::TurnGone {
+                companions: RunWriteCompanions::default(),
+            },
+            None,
+        )
+        .await?;
         Ok(())
     }
 

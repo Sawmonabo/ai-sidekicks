@@ -59,10 +59,12 @@ use crate::session::context_reading::{CodexContextStart, CodexSessionContextRead
 use crate::session::controls::{
     move_codex_permission_level, observe_codex_reasoning_effort, update_codex_session_mode,
 };
+use crate::session::establishment::continuation::settle_owed_codex_continuation;
 use crate::session::inbound::{
     CodexAccountMove, CodexSessionCall, CodexSessionInboundHandler, CodexSessionInboundReceiver,
     drain_codex_session_inbound,
 };
+use crate::session::level_fallback::follow_owed_fallback_level;
 use crate::session::lifecycle_call::{
     CodexConversationReading, CodexLifecycleCall, CodexRunningCommandReading,
 };
@@ -152,14 +154,16 @@ impl CodexUnfiledPlace {
 impl CodexSessionIntake {
     /// The task of `record`'s session, routing through `routing`, its context reading starting as
     /// `context_start` says, with the record's view shown now, so the session reads live as soon
-    /// as its opening returns, before the task first runs.
+    /// as its opening returns, before the task first runs, and a level Codex fell back to handed
+    /// to the daemon's follow.
     pub(crate) fn new(
-        record: CodexSessionRecord,
+        mut record: CodexSessionRecord,
         routing: CodexSessionRouting,
         parts: Arc<CodexDriverParts>,
         context_start: CodexContextStart,
     ) -> Self {
         parts.views.show(&record);
+        follow_owed_fallback_level(&parts, &mut record);
         let session_id = record.session_id;
         let sessionless = Arc::clone(record.service.dependencies().exports.sessionless_spend());
         let unfiled_place = CodexUnfiledPlace::of(&record);
@@ -380,11 +384,13 @@ impl CodexSessionIntake {
         }
     }
 
-    // The waits each item may have answered settled, and the record's view shown as it stands.
+    // The waits each item may have answered settled, the record's view shown as it stands, and a
+    // level Codex fell back to handed to the daemon's follow.
     fn settle(&mut self) {
-        if let Some(record) = &self.record {
+        if let Some(record) = &mut self.record {
             self.waiters.settle(record);
             self.parts.views.show(record);
+            follow_owed_fallback_level(&self.parts, record);
             self.context_readings
                 .publish_settings_change(&self.parts, record);
             self.context_readings
@@ -519,6 +525,12 @@ impl CodexSessionIntake {
                 let switched =
                     switch_codex_session_servers(record, &parts.config_forks, tool_servers);
                 let _unheard = reply.send(switched);
+            }
+            CodexLifecycleCall::SettleOwedContinuation { run_id, reply } => {
+                let runs = &parts.calls.runs;
+                let engine = parts.self_started.engine.as_ref();
+                settle_owed_codex_continuation(&runs.run_routes, engine, record, run_id).await;
+                let _unheard = reply.send(());
             }
             CodexLifecycleCall::MoveMode { mode, reply } => {
                 // A service on its way back resumes the conversation in the mode the record holds.

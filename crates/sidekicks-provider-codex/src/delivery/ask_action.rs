@@ -22,7 +22,6 @@ use crate::app_server_protocol::{
     ITEM_COMMAND_EXECUTION_REQUEST_APPROVAL_METHOD, ITEM_FILE_CHANGE_REQUEST_APPROVAL_METHOD,
     MCP_SERVER_ELICITATION_REQUEST_METHOD,
 };
-use crate::delivery::tool_call_action::read_codex_parsed_command;
 
 // The answer that keeps an allow for the rest of the conversation, on a command's ask.
 const CODEX_SESSION_DECISION: &str = "acceptForSession";
@@ -132,12 +131,10 @@ fn read_command_ask(
     } else {
         // Never the rule words Codex proposes, which may name one command of several or a prefix.
         let reading = reader.read(command);
-        let shown = read_codex_parsed_command(params).map_or_else(
-            || unwrap_shell_command_line(command, line_shells).into_owned(),
-            str::to_owned,
-        );
         (
-            ProviderAskAction::Command { command: shown },
+            ProviderAskAction::Command {
+                command: unwrap_shell_command_line(command, line_shells).into_owned(),
+            },
             refuse_background_work(background_work, reader, &reading),
         )
     };

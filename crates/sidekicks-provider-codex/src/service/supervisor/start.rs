@@ -78,7 +78,7 @@ const LOADED_THREADS_PAGE_BOUND: usize = 20;
 
 /// A service process the daemon started or re-pinned.
 pub(crate) enum CodexServiceProcess {
-    /// The daemon's own child: the capability read's service, or a transient one.
+    /// The daemon's own child: a service of the daemon's own that no session runs on.
     Managed(ManagedCodexService),
     /// A lasting service, on the person's own Codex folder or an account home, with the file its
     /// record is kept in.

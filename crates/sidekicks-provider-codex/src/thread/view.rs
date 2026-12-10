@@ -13,9 +13,7 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use crate::app_server_protocol::{THREAD_READ_METHOD, ThreadReadParams};
-use crate::permission_level::compose_codex_profile_name;
 use crate::session::errors::CodexError;
-use crate::thread::settings::CodexThreadSettings;
 use crate::transport::connection::{
     CodexAppServerConnection, read_codex_given_text, read_codex_object,
 };
@@ -336,20 +334,6 @@ pub(crate) fn read_thread_sandbox_type(reply: &RawValue) -> Option<String> {
     read_codex_object::<SandboxReply>(reply.get())
         .and_then(|reply| reply.sandbox)
         .and_then(|sandbox| sandbox.sandbox_type)
-}
-
-/// Checks that a start, resume or fork reply runs the conversation under the profile `settings`'
-/// level selects. Fails as [`assert_active_permission_profile`] does.
-pub(crate) fn assert_codex_thread_profile(
-    reply: &RawValue,
-    settings: &CodexThreadSettings,
-    method: &str,
-) -> Result<(), CodexError> {
-    assert_active_permission_profile(
-        reply,
-        &compose_codex_profile_name(settings.level, &settings.profile_folders),
-        method,
-    )
 }
 
 /// The turn a `turn/steer` acknowledgement names, or `None`. Never fails, unlike

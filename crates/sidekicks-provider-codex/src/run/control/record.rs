@@ -113,6 +113,14 @@ pub(crate) fn run_codex_run_control_call(
 ) {
     match call {
         CodexRunControlCall::BeginInterrupt { run_id, reply } => {
+            // A stop ends a run owed a continuation, so a turn arriving later is no run's.
+            if record
+                .owed_continuation
+                .take_if(|owed| owed.run_id == run_id)
+                .is_some()
+            {
+                dependencies.run_routes.forget_turnless_run(run_id);
+            }
             let _unheard = reply.send(begin_interrupt(record, run_id));
         }
         CodexRunControlCall::SettleInterrupt {

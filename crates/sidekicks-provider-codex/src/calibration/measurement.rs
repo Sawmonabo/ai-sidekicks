@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sidekicks_platforms::{ChildTree, create_private_folder, start_child_tree};
+use sidekicks_platforms::create_private_folder;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -23,7 +23,9 @@ use crate::calibration::log_reading::{CodexTurnLimit, read_codex_turn_limit};
 use crate::calibration::stand_in::ModelEndpointStandIn;
 use crate::lifecycle::naming::lockdown::write_exec_overrides;
 use crate::model_windows::{CodexCatalogReading, read_codex_service_model_windows};
-use crate::service::command::read_codex_model_catalog_dump;
+use crate::service::command::{
+    read_codex_model_catalog_dump, start_codex_child_tree, stop_codex_child_tree,
+};
 use crate::service::command_line::{CodexServiceCommandLineInput, compose_codex_service_arguments};
 use crate::service::home::CodexServiceKind;
 use crate::service::registry::home_socket_path;
@@ -152,7 +154,7 @@ pub(super) struct CodexCalibrationCatalog {
 pub(super) async fn read_codex_service_catalog(
     service: &CodexService,
 ) -> Result<CodexCatalogReading, CodexCalibrationError> {
-    let dump = read_codex_model_catalog_dump(service).await?;
+    let dump = read_codex_model_catalog_dump(service).await?.text;
     let windows = read_codex_service_model_windows(Ok(&dump), service);
     Ok(CodexCatalogReading {
         dump: Arc::from(dump),
@@ -326,13 +328,9 @@ async fn run_calibration_turn(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let daemon_pid = std::process::id();
     // A tree of its own, so its end, and its drop on an early return, reach what Codex started.
-    let mut child = dependencies
-        .spawner
-        .run(move || start_child_tree(command, daemon_pid))
+    let mut child = start_codex_child_tree(&dependencies.spawner, command)
         .await
-        .and_then(|spawned| spawned)
         .map_err(CodexCalibrationError::Process)?;
     let standard_error = child
         .take_stderr()
@@ -363,7 +361,7 @@ async fn run_calibration_turn(
         },
         Err(error) => Err(error),
     };
-    stop_run_tree(&mut child)
+    stop_codex_child_tree(&mut child, CALIBRATION_STOP_GRACE)
         .await
         .map_err(CodexCalibrationError::Process)?;
     reading
@@ -376,21 +374,6 @@ async fn run_calibration_turn(
         .await
         .map_err(CodexCalibrationError::StandIn)?;
     measured
-}
-
-// Asks the run's Codex and everything it started to stop, waits up to the grace for Codex's exit,
-// then kills what is left of its tree and reaps Codex. Fails with the ask's, the wait's or the
-// end's error; the tree is ended whatever the ask or the wait did.
-async fn stop_run_tree(child: &mut ChildTree) -> io::Result<()> {
-    let asked = child.ask_tree_to_stop().await;
-    let waited = match asked {
-        Ok(()) => tokio::time::timeout(CALIBRATION_STOP_GRACE, child.wait_for_exit())
-            .await
-            .unwrap_or(Ok(())),
-        Err(error) => Err(error),
-    };
-    let ended = child.end_tree().await;
-    waited.and(ended)
 }
 
 // Dials the run's Codex once it listens on its home's socket, starts an ephemeral conversation on

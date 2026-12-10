@@ -105,13 +105,6 @@ pub enum SessionDirectoryProviderPortError {
         /// The session.
         session_id: SessionId,
     },
-    /// The session has no live workspace, or none naming a folder: the run folder's resolver
-    /// answers this, while an opening answers the typed [`Self::GitFolderUnavailable`].
-    #[error("session {session_id} has no workspace to work in")]
-    NoRunFolder {
-        /// The session.
-        session_id: SessionId,
-    },
     /// The session's readable log names no lead.
     #[error("session {session_id} names no lead to open")]
     NoLead {
@@ -377,11 +370,12 @@ impl SessionDirectoryProviderPort {
             .await
     }
 
-    // The place the session works in and the folder its runs work in.
+    // The place the session works in and the folder its runs work in, `None` where it names no
+    // folder yet.
     async fn read_run_folder(
         &self,
         session_id: SessionId,
-    ) -> Result<(Option<Place>, PathBuf), SessionDirectoryProviderPortError> {
+    ) -> Result<Option<(Option<Place>, PathBuf)>, SessionDirectoryProviderPortError> {
         let (place, folder) = self
             .deps
             .pool
@@ -397,8 +391,7 @@ impl SessionDirectoryProviderPort {
             })
             .await?
             .unwrap_or_default();
-        let folder = folder.ok_or(SessionDirectoryProviderPortError::NoRunFolder { session_id })?;
-        Ok((place, PathBuf::from(folder)))
+        Ok(folder.map(|folder| (place, PathBuf::from(folder))))
     }
 
     /// The common git folder of the repository `session_id` runs in, which the posture of
@@ -408,14 +401,10 @@ impl SessionDirectoryProviderPort {
         &self,
         session_id: SessionId,
     ) -> Result<SessionGitFolder, SessionDirectoryProviderPortError> {
-        let (place, run_folder) = match self.read_run_folder(session_id).await {
-            Ok(read) => read,
-            Err(SessionDirectoryProviderPortError::NoRunFolder { .. }) => {
-                return Ok(SessionGitFolder::Unavailable(
-                    GitFolderUnavailable::NoRunFolder,
-                ));
-            }
-            Err(failure) => return Err(failure),
+        let Some((place, run_folder)) = self.read_run_folder(session_id).await? else {
+            return Ok(SessionGitFolder::Unavailable(
+                GitFolderUnavailable::NoRunFolder,
+            ));
         };
         let git_folder = match self
             .read_git_common_folder_or_refusal(place.as_ref(), &run_folder)
@@ -662,15 +651,15 @@ impl SessionSpawnContextResolver for SessionDirectoryProviderPort {
     }
 
     /// The session's newest live workspace's prepared root, else the folder it was bound to, else
-    /// the checkout that holds it. Fails for a session with no live workspace naming one, and as
-    /// the read fails.
+    /// the checkout that holds it; `None` for a session with no live workspace naming one. Fails
+    /// as the read fails.
     fn resolve_run_folder(
         &self,
         session_id: SessionId,
-    ) -> BoxFuture<'_, Result<PathBuf, Box<dyn Error + Send + Sync>>> {
+    ) -> BoxFuture<'_, Result<Option<PathBuf>, Box<dyn Error + Send + Sync>>> {
         async move {
-            let (_, folder) = self.read_run_folder(session_id).await?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(folder)
+            let read = self.read_run_folder(session_id).await?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(read.map(|(_, folder)| folder))
         }
         .boxed()
     }

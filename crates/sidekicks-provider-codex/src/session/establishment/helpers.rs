@@ -22,6 +22,7 @@ use crate::session::calls::{CodexSessionCallDependencies, CodexSessionTask};
 use crate::session::errors::CodexError;
 use crate::session::history::{CodexListedTurn, read_codex_resumed_newest_turn};
 use crate::session::state::CodexSessionRecord;
+use crate::thread::settings::memories::CodexMemorySwitch;
 use crate::transport::connection::{
     CodexAppServerConnection, read_codex_given_text, read_codex_object,
 };
@@ -42,9 +43,9 @@ pub(crate) struct CodexReopenedHelper {
 pub(crate) async fn reopen_codex_helper(
     connection: &CodexAppServerConnection,
     thread_id: &str,
-    auto_memory: Option<bool>,
+    memory: Option<CodexMemorySwitch<'_>>,
 ) -> Result<CodexReopenedHelper, CodexError> {
-    let reply = request_bare_thread_resume(connection, thread_id, auto_memory).await?;
+    let reply = request_bare_thread_resume(connection, thread_id, memory).await?;
     Ok(CodexReopenedHelper {
         newest_turn: read_codex_resumed_newest_turn(&reply),
         model: read_resumed_model(&reply),
@@ -61,14 +62,14 @@ pub(crate) async fn reopen_registered_codex_helper(
     connection: &CodexAppServerConnection,
     session_id: SessionId,
     thread_id: &str,
-    auto_memory: Option<bool>,
+    memory: Option<CodexMemorySwitch<'_>>,
 ) -> Result<CodexReopenedHelper, CodexError> {
     let was_registered = service
         .threads_of(&session_id)
         .iter()
         .any(|registered| registered == thread_id);
     service.register_thread(thread_id.to_owned(), session_id);
-    let reopened = reopen_codex_helper(connection, thread_id, auto_memory).await;
+    let reopened = reopen_codex_helper(connection, thread_id, memory).await;
     if reopened.is_err() && !was_registered {
         service.release_thread(thread_id);
     }

@@ -1,11 +1,10 @@
-//! What a Codex tool item does, read from the item: a command's line as Codex unwraps it from its
-//! shell where its parse leaves the line whole, else past its shell's `-lc` wrapper, a change's
-//! first file, a viewed image's path, a web search's query or the host of the page it opens, a
-//! tool server's tool, else the open kind over the tool's name. Codex starts a web search with no
-//! query and names it only when the item completes, so that start records a search with no
-//! subject and the completed item records the act whole.
+//! What a Codex tool item does, read from the item: a command's whole line past its shell's `-lc`
+//! wrapper, as Codex's own screen shows it, a change's first file, a viewed image's path, a web
+//! search's query or the host of the page it opens, a tool server's tool, else the open kind over
+//! the tool's name. Codex starts a web search with no query and names it only when the item
+//! completes, so that start records a search with no subject and the completed item records the
+//! act whole.
 
-use std::borrow::Cow;
 use std::path::PathBuf;
 
 use serde_json::{Map, Value};
@@ -27,10 +26,6 @@ use crate::delivery::rows::item_type;
 
 /// The web search action that opens a page, whose `url` names the host it reaches.
 const CODEX_OPEN_PAGE_ACTION_TYPE: &str = "openPage";
-
-/// The command action Codex gives a line it does not parse into reads, listings and searches,
-/// naming the whole line past its shell.
-const CODEX_UNKNOWN_COMMAND_ACTION_TYPE: &str = "unknown";
 
 /// What the tool item `item`, named `tool_name` on its row, does as its start records it; a
 /// command's line is read without the `-lc` wrapper of any of `line_shells`, the shells Codex
@@ -63,11 +58,10 @@ fn read_codex_item_action(
     let read = |member: &str| read_non_empty_string(item, member);
     match item_type(item) {
         Some(COMMAND_EXECUTION_ITEM_TYPE) => read("command").and_then(|command| {
-            let shown = read_codex_parsed_command(item).map_or_else(
-                || unwrap_shell_command_line(command, line_shells),
-                Cow::Borrowed,
-            );
-            compose_tool_call_action(ToolCallActionKind::Command, &shown)
+            compose_tool_call_action(
+                ToolCallActionKind::Command,
+                &unwrap_shell_command_line(command, line_shells),
+            )
         }),
         // The first change naming a path, read alone, so no patch is read again to name it.
         Some(FILE_CHANGE_ITEM_TYPE) => item
@@ -91,22 +85,6 @@ fn read_codex_item_action(
             })
         }
         Some(_) | None => None,
-    }
-}
-
-/// The whole line of a command item or ask, `members`, as Codex unwraps it from its shell: its
-/// `commandActions` where they are one `unknown` action, which Codex gives for any line it does not
-/// read whole as reads, listings and searches; `None` otherwise, since a read, listing or search
-/// names only its primary command, a `cd` or a formatting step before or after it left out.
-pub(super) fn read_codex_parsed_command(members: &Map<String, Value>) -> Option<&str> {
-    match members.get("commandActions")?.as_array()?.as_slice() {
-        [action] => {
-            let action = action.as_object()?;
-            (action.get("type")?.as_str()? == CODEX_UNKNOWN_COMMAND_ACTION_TYPE)
-                .then(|| read_non_empty_string(action, "command"))
-                .flatten()
-        }
-        _ => None,
     }
 }
 

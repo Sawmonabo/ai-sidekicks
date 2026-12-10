@@ -112,8 +112,8 @@ pub(crate) struct CodexServiceDependencies {
     pub(crate) provider_services: Arc<ProviderServiceProcesses>,
     /// The daemon's provider processes, whose one spawn count each process pinned draws from.
     pub(crate) processes: Arc<ProviderProcessRegistry>,
-    /// The daemon's record of its own children, which the capability read's service is recorded
-    /// in; a lasting service keeps its own record and never enters it.
+    /// The daemon's record of its own children, which each service of the daemon's own that no
+    /// session runs on is recorded in; a lasting service keeps its own record and never enters it.
     pub(crate) child_records: Arc<dyn DaemonChildRecords>,
     /// Resolves the Codex command at each start.
     pub(crate) program: Arc<dyn CodexProgramResolver>,

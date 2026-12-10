@@ -659,9 +659,9 @@ impl ProviderDriver for CodexDriver {
         self.views.declared_output_speed(*session_id)
     }
 
-    // Codex reports no permission mode of its own.
-    fn reported_level(&self, _session_id: &SessionId) -> Option<ProviderReportedLevel> {
-        None
+    // Codex reports a level only where it fell back from the profile the session's level asked for.
+    fn reported_level(&self, session_id: &SessionId) -> Option<ProviderReportedLevel> {
+        self.views.reported_level(*session_id)
     }
 
     fn read_rows(

@@ -79,8 +79,8 @@ pub(crate) enum CodexConversationHome {
 pub(crate) enum CodexServiceKind {
     /// The daemon's own service with no hook switch: on an account home or the switching home a
     /// lasting service kept in its record, which a daemon restart keeps running and the next start
-    /// joins, and on the capability read's home and an MCP sign-in's the daemon's own child, which
-    /// the daemon's stop ends.
+    /// joins, and on the capability read's home, an MCP sign-in's and a pasted key's status read's
+    /// the daemon's own child, which the daemon's stop ends.
     Account,
     /// A service held by the reads and account acts no session names, on an account's home or the
     /// person's own Codex folder: the daemon's own child on a socket of its own beside the home's,
@@ -205,29 +205,7 @@ impl CodexHomeResolver for CodexHomes {
         &'call self,
         provider_account_id: &'call ProviderAccountId,
     ) -> BoxFuture<'call, Result<CodexServiceHome, DriverError>> {
-        async move {
-            let accounts = self
-                .provider_accounts
-                .require_port()
-                .map_err(|error| DriverError::Internal(Box::new(error)))?;
-            let folders = accounts
-                .resolve_account_folders(provider_account_id.clone())
-                .await?;
-            let mode = accounts
-                .read_observed_auth_mode(provider_account_id.clone())
-                .await
-                .map_err(DriverError::Internal)?;
-            let kind = if mode == Some(ProviderAuthMode::ApiKey) {
-                CodexHomeKind::ApiKeyAccount(provider_account_id.clone())
-            } else {
-                CodexHomeKind::Account(provider_account_id.clone())
-            };
-            Ok(CodexServiceHome {
-                codex_home: folders.configuration_folder,
-                kind,
-            })
-        }
-        .boxed()
+        resolve_codex_account_home(&self.provider_accounts, provider_account_id).boxed()
     }
 
     fn terminal_reach_home(&self) -> CodexServiceHome {
@@ -236,6 +214,34 @@ impl CodexHomeResolver for CodexHomes {
             kind: CodexHomeKind::PersonalFolder,
         }
     }
+}
+
+/// The home of `provider_account_id`'s account, read through `provider_accounts`: of the API-key
+/// kind where the account signs in with a pasted key. Fails as
+/// [`CodexHomeResolver::codex_home_for`] fails.
+pub(crate) async fn resolve_codex_account_home(
+    provider_accounts: &PortRegistration<Arc<dyn ProviderAccountReader>>,
+    provider_account_id: &ProviderAccountId,
+) -> Result<CodexServiceHome, DriverError> {
+    let accounts = provider_accounts
+        .require_port()
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    let folders = accounts
+        .resolve_account_folders(provider_account_id.clone())
+        .await?;
+    let mode = accounts
+        .read_observed_auth_mode(provider_account_id.clone())
+        .await
+        .map_err(DriverError::Internal)?;
+    let kind = if mode == Some(ProviderAuthMode::ApiKey) {
+        CodexHomeKind::ApiKeyAccount(provider_account_id.clone())
+    } else {
+        CodexHomeKind::Account(provider_account_id.clone())
+    };
+    Ok(CodexServiceHome {
+        codex_home: folders.configuration_folder,
+        kind,
+    })
 }
 
 // The person's own Codex folder: the login shell's `CODEX_HOME` where it names one, else `.codex`

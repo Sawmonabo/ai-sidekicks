@@ -12,7 +12,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
     RespondToRequestParams, SessionProcessState,
 };
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
-use sidekicks_provider::driver::ports::resolve_run_folder;
+use sidekicks_provider::driver::ports::require_run_folder;
 use sidekicks_provider::driver::run_control::{InterruptRunRequest, PickedSkill};
 
 use super::CodexDriver;
@@ -93,7 +93,7 @@ impl CodexDriver {
         if let Some(source) = self.views.command_source(session_id) {
             return read(source).await;
         }
-        let run_folder = resolve_run_folder(&self.spawn_contexts, session_id).await?;
+        let run_folder = require_run_folder(&self.spawn_contexts, session_id).await?;
         let account = provider_account_id.clone();
         Box::pin(
             self.registry
@@ -102,7 +102,7 @@ impl CodexDriver {
                         session_id,
                         service,
                         account,
-                        &run_folder,
+                        Some(&run_folder),
                     ))
                 }),
         )

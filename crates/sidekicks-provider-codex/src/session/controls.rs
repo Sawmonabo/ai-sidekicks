@@ -29,7 +29,7 @@ use crate::session::slots::CodexSessionSlots;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::{
     CodexThreadSettingsUpdateParams, compose_codex_collaboration_mode, compose_codex_level_config,
-    memories::compose_codex_bare_thread_resume_with_memory_switch,
+    memories::{CodexMemorySwitch, compose_codex_bare_thread_resume_with_memory_switch},
 };
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 
@@ -85,7 +85,8 @@ pub(crate) async fn update_codex_session_mode(
 /// through `thread/settings/update`, its profile noted as asked for first; the record then runs at
 /// that posture as handed in, and owes a fork onto the level's config where that changed, since
 /// only a fork carries it. On a service on its way back nothing is sent: its resume carries the
-/// level the record holds, and the fork waits for the next turn. Refused
+/// level the record holds, and the fork waits for the next turn. A move that follows the level
+/// Codex fell back to sends nothing either, since Codex already runs it. Refused
 /// `session.permissionLevel.notOffered` when Codex refuses the level; fails as the request fails,
 /// the level left as it was.
 pub(crate) async fn move_codex_permission_level(
@@ -99,7 +100,7 @@ pub(crate) async fn move_codex_permission_level(
     let config_before = compose_codex_level_config(record.thread_settings.level, folders);
     let config_after = compose_codex_level_config(level, folders);
     let is_coming_back = record.service.is_coming_back();
-    if !is_coming_back {
+    if !is_coming_back && !params.is_provider_reported {
         record.permission_profiles.note_asked(&posture.permissions);
         record
             .service
@@ -124,8 +125,11 @@ pub(crate) async fn move_codex_permission_level(
             })?;
     }
     // A resume after a crash sends the level the record holds, and a turn the daemon starts runs
-    // at its posture.
+    // at its posture. A move made settles a fallback: the daemon stored it, or the person chose
+    // another level.
     record.thread_settings.level = level;
+    record.fallback_level = None;
+    record.is_fallback_level_owed = false;
     record.execution_posture = params.execution_posture.clone();
     if config_before != config_after {
         if is_coming_back {
@@ -215,7 +219,7 @@ impl CodexSessionControls {
             thread_id,
             event,
             !reading.is_thread_loaded,
-            reading.auto_memory,
+            CodexMemorySwitch::of(reading.auto_memory, &reading.working_directory),
         )
         .await
     }
@@ -228,7 +232,7 @@ async fn send_approval(
     thread_id: String,
     event: Value,
     needs_resume: bool,
-    auto_memory: Option<bool>,
+    memory: Option<CodexMemorySwitch<'_>>,
 ) -> Result<(), CodexError> {
     if needs_resume {
         connection
@@ -237,7 +241,7 @@ async fn send_approval(
                 &compose_codex_bare_thread_resume_with_memory_switch(
                     connection,
                     thread_id.clone(),
-                    auto_memory,
+                    memory,
                 )
                 .await?,
             )

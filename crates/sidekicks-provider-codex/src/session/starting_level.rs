@@ -18,8 +18,7 @@ use sidekicks_provider::driver::contract::error::read_provider_words;
 use sidekicks_provider::driver::session_control::StartingLevel;
 
 use crate::config_read::permission_profiles::{
-    CODEX_FULL_ACCESS_PROFILE, CODEX_WORKSPACE_PROFILE, CodexPermissionConfig,
-    DEFAULT_PERMISSIONS_KEY, SANDBOX_MODE_KEY, walk_profile_chain,
+    CodexPermissionConfig, DEFAULT_PERMISSIONS_KEY, SANDBOX_MODE_KEY,
 };
 use crate::config_read::{CodexConfigRead, read_codex_config};
 use crate::lifecycle::naming::lockdown::read_config_server_names;
@@ -30,10 +29,6 @@ use crate::thread::permission_profiles::{CodexSettingsPosture, read_codex_settin
 /// The two keys a level is read from beside the sandbox's and the profiles'.
 const APPROVAL_POLICY_KEY: &str = "approval_policy";
 const APPROVALS_REVIEWER_KEY: &str = "approvals_reviewer";
-
-/// The sandboxes a conversation on Codex's older keys runs in, as its start names them.
-const FULL_ACCESS_SANDBOX_TYPE: &str = "dangerFullAccess";
-const WORKSPACE_WRITE_SANDBOX_TYPE: &str = "workspaceWrite";
 
 // The effective values the level is read from, and the rest of the config, whose tool servers the
 // throwaway conversation switches off.
@@ -73,10 +68,7 @@ pub(crate) async fn read_codex_starting_level(
             Ok(posture) => posture,
             Err(error) => return settle_refusal(error),
         };
-    Ok(compose_build_level(compose_starting_level(
-        &read.config,
-        &posture,
-    )?))
+    Ok(compose_build_level(read.config.level_under(&posture)?))
 }
 
 // Read-only with Codex's words where `error` is Codex's refusal of the settings; `error` itself
@@ -121,40 +113,15 @@ fn is_level_set(read: &CodexConfigRead<ConfigValues>) -> bool {
     .any(is_set)
 }
 
-// The level `posture` gives under the effective `values`: the built-in root of the profile Codex
-// reports active, else the sandbox its conversation runs in; a profile or sandbox no level matches
-// gives the nearest more careful one. Fails as an unreadable reply where the active profile's
-// chain meets a profile twice.
-fn compose_starting_level(
-    values: &ConfigValues,
-    posture: &CodexSettingsPosture,
-) -> Result<PermissionLevel, CodexError> {
-    let Some(active) = posture.profile.as_deref() else {
-        return Ok(match posture.sandbox_type.as_deref() {
-            Some(FULL_ACCESS_SANDBOX_TYPE) => PermissionLevel::Yolo,
-            Some(WORKSPACE_WRITE_SANDBOX_TYPE) => compose_workspace_level(values),
-            // Read-only, and a sandbox Codex added since, which no level is known to match.
-            _ => PermissionLevel::Readonly,
-        });
-    };
-    let chain = walk_profile_chain(active, values.permissions.permissions.as_ref())?;
-    Ok(match chain.built_in_root {
-        Some(CODEX_FULL_ACCESS_PROFILE) => PermissionLevel::Yolo,
-        Some(CODEX_WORKSPACE_PROFILE) => compose_workspace_level(values),
-        // Read-only, and a profile with no built-in parent, whose sandbox no reply tells.
-        _ => PermissionLevel::Readonly,
-    })
-}
-
-// The level of a sandbox that writes inside the workspace, by when Codex asks and who reviews.
-fn compose_workspace_level(values: &ConfigValues) -> PermissionLevel {
-    match values.approval_policy.as_ref().and_then(Value::as_str) {
-        Some("never") => PermissionLevel::Sandboxed,
-        // On request, or a granular table of the asks it lets through.
-        _ if values.approvals_reviewer.as_deref() == Some("auto_review") => {
-            PermissionLevel::Reviewed
-        }
-        _ => PermissionLevel::Ask,
+impl ConfigValues {
+    // The level `posture` gives under these effective values, its profiles and its asks. Fails as
+    // the posture's level does.
+    fn level_under(&self, posture: &CodexSettingsPosture) -> Result<PermissionLevel, CodexError> {
+        posture.level(
+            self.permissions.permissions.as_ref(),
+            self.approval_policy.as_ref(),
+            self.approvals_reviewer.as_deref(),
+        )
     }
 }
 
@@ -167,7 +134,7 @@ mod tests {
     use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
     use sidekicks_contracts::wire::text::FreeFormText;
 
-    use super::{ConfigValues, compose_starting_level, is_level_set, settle_refusal};
+    use super::{ConfigValues, is_level_set, settle_refusal};
     use crate::config_read::{CodexConfigRead, read_codex_config};
     use crate::thread::permission_profiles::CodexSettingsPosture;
     use crate::transport::connection::scripted_service::scripted_connection;
@@ -301,7 +268,10 @@ mod tests {
 
         assert!(is_level_set(&reply));
         assert_eq!(
-            compose_starting_level(&reply.config, &posture).expect("the level composes"),
+            reply
+                .config
+                .level_under(&posture)
+                .expect("the level composes"),
             level
         );
     }

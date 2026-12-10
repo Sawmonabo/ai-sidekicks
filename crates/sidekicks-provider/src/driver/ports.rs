@@ -432,16 +432,37 @@ impl DriverPorts {
     }
 }
 
-/// The folder `session_id`'s runs work in, read through the registered spawn contexts. Fails as
-/// [`DriverError::Internal`] while the port is unregistered and as the resolution fails.
+/// The session names no folder its runs work in yet, as before its workspace is set up.
+#[derive(Debug, thiserror::Error)]
+#[error("session {session_id} names no folder to work in yet")]
+pub struct NoRunFolder {
+    /// The session.
+    pub session_id: SessionId,
+}
+
+/// The folder `session_id`'s runs work in, read through the registered spawn contexts; `None`
+/// where the session names none yet. Fails as [`DriverError::Internal`] while the port is
+/// unregistered and as the resolution fails.
 pub async fn resolve_run_folder(
     spawn_contexts: &PortRegistration<Arc<dyn SessionSpawnContextResolver>>,
     session_id: SessionId,
-) -> Result<PathBuf, DriverError> {
+) -> Result<Option<PathBuf>, DriverError> {
     spawn_contexts
         .require_port()
         .map_err(|error| DriverError::Internal(Box::new(error)))?
         .resolve_run_folder(session_id)
         .await
         .map_err(DriverError::Internal)
+}
+
+/// The folder `session_id`'s runs work in, for a read that cannot go on without one. Fails as
+/// [`resolve_run_folder`] does, and as [`DriverError::Internal`] holding [`NoRunFolder`] where the
+/// session names none yet.
+pub async fn require_run_folder(
+    spawn_contexts: &PortRegistration<Arc<dyn SessionSpawnContextResolver>>,
+    session_id: SessionId,
+) -> Result<PathBuf, DriverError> {
+    resolve_run_folder(spawn_contexts, session_id)
+        .await?
+        .ok_or_else(|| DriverError::Internal(Box::new(NoRunFolder { session_id })))
 }

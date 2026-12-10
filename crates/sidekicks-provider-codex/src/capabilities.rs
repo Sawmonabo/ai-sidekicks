@@ -29,7 +29,7 @@ use sidekicks_provider::spawned_version::SpawnedProviderVersionReading;
 use super::DESCRIPTOR;
 use super::capability_probe::CAPABILITY_PROBE_RULES;
 use super::tools::codex_tool_metadata;
-use super::transport::connection::CodexAppServerConnection;
+use super::transport::connection::{CodexAppServerConnection, CodexPageCursors};
 use crate::app_server_protocol::{MODEL_LIST_METHOD, ModelListParams};
 
 /// The capability contract's version, which the writer compares to see a change; it moves
@@ -79,7 +79,7 @@ pub(crate) struct CodexModelCatalogReader {
     provider: ProviderId,
     models: Vec<ProviderModel>,
     seen_ids: HashSet<String>,
-    seen_cursors: HashSet<String>,
+    seen_cursors: CodexPageCursors,
     pages_read: usize,
 }
 
@@ -187,17 +187,19 @@ impl CodexModelCatalogReader {
             self.read_row(row, place, diagnostics)?;
         }
         self.pages_read = page;
-        let Some(cursor) = next_cursor else {
+        let next = self
+            .seen_cursors
+            .next(MODEL_LIST_METHOD, next_cursor)
+            .map_err(|_repeated| {
+                self.unreadable(&format!(
+                    "page {page} answers a cursor an earlier page already answered"
+                ))
+            })?;
+        let Some(cursor) = next else {
             return Ok(None);
         };
         if page == CODEX_MODEL_CATALOG_MAX_PAGES {
             return Err(self.past_limits(page));
-        }
-        // A cursor answered twice would drive the read in a circle.
-        if !self.seen_cursors.insert(cursor.clone()) {
-            return Err(self.unreadable(&format!(
-                "page {page} answers the cursor {cursor:?}, which an earlier page already answered"
-            )));
         }
         Ok(Some(cursor))
     }
@@ -392,7 +394,7 @@ impl Default for CodexModelCatalogReader {
             provider: DESCRIPTOR.provider_id(),
             models: Vec::new(),
             seen_ids: HashSet::new(),
-            seen_cursors: HashSet::new(),
+            seen_cursors: CodexPageCursors::default(),
             pages_read: 0,
         }
     }
