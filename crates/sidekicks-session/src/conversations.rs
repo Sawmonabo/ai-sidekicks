@@ -1,8 +1,8 @@
 //! The provider conversations a session ran on, each with the recovery data that names the home
-//! holding it, read for the whole-session purge and the memory switch, and the plan files the
-//! session's providers reported writing, read for the purge.
+//! holding it, read for the whole-session purge and the memory switch, and the plan files each of
+//! the session's providers reported writing, read for the purge.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
@@ -22,13 +22,16 @@ pub mod purge;
 /// left and its plan files.
 pub const SESSION_CONVERSATIONS_STATEMENT_CAPACITY: usize = 4;
 
-// Each plan file path the session's proposed plans name, through the index of a session's events
-// by type.
+// Each plan file path the session's proposed plans name, with the provider of the run that
+// proposed it, through the index of a session's events by type and the bindings' run index.
 static PLAN_FILE_PATHS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT DISTINCT json_extract(payload, '$.planFilePath') FROM session_events
-  WHERE session_id = ?1 AND type = '{}'
-    AND json_type(payload, '$.planFilePath') = 'text'",
+        "SELECT DISTINCT binding.provider_name, json_extract(event.payload, '$.planFilePath')
+  FROM session_events AS event
+  JOIN runtime_bindings AS binding
+    ON binding.run_id = json_extract(event.payload, '$.runId')
+  WHERE event.session_id = ?1 AND event.type = '{}'
+    AND json_type(event.payload, '$.planFilePath') = 'text'",
         SessionEventType::PlanProposed.as_str()
     )
 });
@@ -96,16 +99,24 @@ pub fn read_session_conversations(
     Ok(by_provider)
 }
 
-/// The plan files the providers of `session_id` reported writing, each once, as its `plan.proposed`
-/// events recorded them. Fails when the read fails.
+/// The plan files each provider of `session_id` reported writing, keyed by the provider id stored
+/// on the binding of the run whose `plan.proposed` event recorded it, each once per provider.
+/// Fails when the read fails.
 pub(crate) fn read_session_plan_file_paths(
     reader: &Connection,
     session_id: SessionId,
-) -> rusqlite::Result<Vec<PathBuf>> {
-    reader
-        .prepare_cached(&PLAN_FILE_PATHS_SQL)?
-        .query_map([session_id.text().as_str()], |row| {
-            row.get::<_, String>(0).map(PathBuf::from)
-        })?
-        .collect()
+) -> rusqlite::Result<HashMap<String, Vec<PathBuf>>> {
+    let mut by_provider: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut statement = reader.prepare_cached(&PLAN_FILE_PATHS_SQL)?;
+    let rows = statement.query_map([session_id.text().as_str()], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (provider, plan_file_path) = row?;
+        by_provider
+            .entry(provider)
+            .or_default()
+            .push(PathBuf::from(plan_file_path));
+    }
+    Ok(by_provider)
 }

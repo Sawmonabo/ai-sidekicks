@@ -95,7 +95,7 @@ pub(crate) struct InstalledVersionReadError {
 }
 
 /// What a call runs on: bun and the SDK's file, for the installed Claude Code version or the
-/// newest one held.
+/// newest one held, its folder kept from removal while this lives.
 pub(crate) struct AgentSdkReady {
     /// bun's path.
     pub(crate) bun: PathBuf,

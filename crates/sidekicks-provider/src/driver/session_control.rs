@@ -461,7 +461,8 @@ pub struct PurgeSessionParams {
     pub session_id: SessionId,
     /// Its conversations, newest first.
     pub conversations: Vec<SessionConversation>,
-    /// Each plan file a provider reported writing in the session, as the daemon recorded it.
+    /// Each plan file this driver's provider reported writing in the session, as the daemon
+    /// recorded it.
     pub plan_file_paths: Vec<PathBuf>,
 }
 

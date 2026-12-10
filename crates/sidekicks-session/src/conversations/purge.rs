@@ -32,7 +32,8 @@ pub enum ConversationPurgeError {
     Drivers(SettleFailures<DriverError>),
 }
 
-/// Deletes the provider's own copy of every conversation a session ran on.
+/// Deletes the provider's own copy of every conversation a session ran on, and hands each driver
+/// the plan files its own provider reported writing in the session.
 pub struct ConversationPurge {
     /// Where the session's runs, bindings and left conversations are read.
     reads: Arc<DatabaseReadPool>,
@@ -54,7 +55,7 @@ impl ConversationPurge {
         &self,
         session_id: SessionId,
     ) -> Result<(), ConversationPurgeError> {
-        let (conversations, plan_file_paths) = self
+        let (conversations, mut plan_file_paths) = self
             .reads
             .read(ReadLength::Long, move |reader| {
                 Ok::<_, ConversationPurgeError>((
@@ -74,7 +75,9 @@ impl ConversationPurge {
                 PurgeSessionParams {
                     session_id,
                     conversations,
-                    plan_file_paths: plan_file_paths.clone(),
+                    plan_file_paths: plan_file_paths
+                        .remove(provider.as_str())
+                        .unwrap_or_default(),
                 },
             ));
         }

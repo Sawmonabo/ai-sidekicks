@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::extract::Request;
 use axum::http::StatusCode;
@@ -25,12 +25,11 @@ use sidekicks_provider::driver::test_registry::test_driver_services;
 use sidekicks_provider::port::bun_program::{BunProgram, BunUnavailable};
 use sidekicks_std::outbound_http::download::CheckedDownloadError;
 use sidekicks_store::data_folder::tools_folder;
-use tokio::sync::{Notify, watch};
 
 use super::call::{AgentSdkReadyError, ClaudeAgentSdkCalls};
+use super::tarball::TAR_SIZE_CAP;
 use super::{
     AGENT_SDK_FOLDER_NAME, AgentSdkFetchError, AgentSdkModule, ClaudeAgentSdk, SDK_FILE_NAME,
-    TAR_SIZE_CAP,
 };
 
 // Where the loopback server answers the record.
@@ -42,23 +41,13 @@ const RUN_BOUND: Duration = Duration::from_secs(120);
 // What the loopback server answers.
 struct Registry {
     record: Vec<u8>,
-    // How many record requests are answered 503 before the record.
-    failed_records: usize,
     tarballs: HashMap<String, Vec<u8>>,
-    gate: Option<TarballGate>,
 }
 
-// Holds each tarball's answer until the test releases it, telling the test once it is asked.
-#[derive(Clone)]
-struct TarballGate {
-    requested: Arc<Notify>,
-    released: watch::Receiver<bool>,
-}
-
-// The loopback server: its origin and each request's path and arrival, in order.
+// The loopback server: its origin and each request's path, in order.
 struct RegistryServer {
     origin: String,
-    requests: Arc<Mutex<Vec<(String, Instant)>>>,
+    requests: Arc<Mutex<Vec<String>>>,
 }
 
 // How a case's tarball or its record entry is hostile.
@@ -104,9 +93,7 @@ async fn an_sdk_tarball_the_record_does_not_vouch_for_is_refused_and_nothing_is_
                 "0.3.318",
                 release(Some("2.1.318"), &tarball_url, &integrity),
             )]),
-            failed_records: 0,
             tarballs: HashMap::from([(path.clone(), tarball.clone())]),
-            gate: None,
         }
     })
     .await;
@@ -174,7 +161,7 @@ async fn a_delete_runs_on_the_newest_sdk_file_held_when_the_installed_version_is
         .await
         .expect("the newest file held answers");
 
-    assert_eq!(ready.module, AgentSdkModule::at(sdk_folder.join("2.1.10")));
+    assert_eq!(ready.module.folder, sdk_folder.join("2.1.10"));
 }
 
 // A bun the daemon already installed.
@@ -191,18 +178,13 @@ impl RegistryServer {
         Url::parse(&format!("{}{RECORD_PATH}", self.origin)).expect("a loopback address")
     }
 
-    fn arrivals(&self, path: &str) -> Vec<Instant> {
+    fn count(&self, path: &str) -> usize {
         self.requests
             .lock()
             .expect("not poisoned")
             .iter()
-            .filter(|(asked, _)| asked == path)
-            .map(|(_, arrived)| *arrived)
-            .collect()
-    }
-
-    fn count(&self, path: &str) -> usize {
-        self.arrivals(path).len()
+            .filter(|asked| *asked == path)
+            .count()
     }
 }
 
@@ -220,28 +202,13 @@ async fn serve_registry(build: impl FnOnce(&str, u16) -> Registry) -> RegistrySe
         let (registry, logged) = (Arc::clone(&registry), Arc::clone(&logged));
         async move {
             let path = request.uri().path().to_owned();
-            let seen = {
-                let mut logged = logged.lock().expect("not poisoned");
-                logged.push((path.clone(), Instant::now()));
-                logged.iter().filter(|(asked, _)| *asked == path).count()
-            };
+            logged.lock().expect("not poisoned").push(path.clone());
             if path == RECORD_PATH {
-                if seen <= registry.failed_records {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                }
                 return (StatusCode::OK, registry.record.clone()).into_response();
             }
             let Some(tarball) = registry.tarballs.get(&path) else {
                 return StatusCode::NOT_FOUND.into_response();
             };
-            if let Some(gate) = &registry.gate {
-                gate.requested.notify_one();
-                let mut released = gate.released.clone();
-                released
-                    .wait_for(|released| *released)
-                    .await
-                    .expect("the test holds the gate");
-            }
             (StatusCode::OK, tarball.clone()).into_response()
         }
     });
