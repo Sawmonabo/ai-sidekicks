@@ -6,6 +6,8 @@ use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_provider::driver::mcp_server::read::McpServerSignInSettings;
 
 use super::{ClaudeMcpConfigSources, ClaudePersonConfigFiles, read_claude_mcp_config};
+use crate::mcp::machine_probe::sent_entry::compose_tool_server_entry;
+use crate::session::transport::control::ClaudeToolServerEntry;
 
 fn write_json(file: &Path, value: &serde_json::Value) {
     fs::create_dir_all(file.parent().expect("a file sits in a folder"))
@@ -139,4 +141,43 @@ async fn a_declaration_reads_names_only_and_no_value_reaches_debug() {
             "{secret} reached the reading's Debug"
         );
     }
+}
+
+// An entry of Claude Code's `streamable-http` type lists and sends as an `http` server at its
+// address. Killed by the alias dropped at the read, where the server is left out, and at the
+// compose, where nothing is sent.
+#[tokio::test]
+async fn a_streamable_http_entry_lists_and_sends_as_http() {
+    let scratch = tempfile::tempdir().expect("a scratch folder");
+    let home = scratch.path().join("home");
+    let entry = json!({ "type": "streamable-http", "url": "https://docs.example.com/mcp" });
+    write_json(
+        &home.join(".claude.json"),
+        &json!({ "mcpServers": { "docs": entry } }),
+    );
+
+    let reading = read_claude_mcp_config(&ClaudeMcpConfigSources {
+        person: &ClaudePersonConfigFiles::resolve(&[], &home).await,
+        managed_settings_folder: None,
+        installed_plugins: &[],
+        roots: &[],
+    })
+    .await
+    .expect("the config reads");
+
+    let [server] = reading.user_servers.as_slice() else {
+        panic!("one user server: {reading:?}");
+    };
+    assert!(
+        matches!(
+            &server.config,
+            McpServerConfigView::Http { url, .. } if url == "https://docs.example.com/mcp"
+        ),
+        "the entry lists as an http server at its address: {:?}",
+        server.config
+    );
+    let Some(ClaudeToolServerEntry::Http { url, .. }) = compose_tool_server_entry(entry) else {
+        panic!("the entry composes as an http server");
+    };
+    assert_eq!(url, "https://docs.example.com/mcp");
 }

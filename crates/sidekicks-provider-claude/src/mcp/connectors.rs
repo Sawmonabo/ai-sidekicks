@@ -257,7 +257,7 @@ fn read_configured_addresses(
 
 // Whether `row` is one of the account's claude.ai connectors.
 fn is_connector_row(row: &ClaudeMcpServerStatusRow) -> bool {
-    row.source.as_deref().or(row.scope.as_deref()) == Some("claudeai")
+    row.origin() == Some("claudeai")
 }
 
 // The canonical version a `get_binary_version` `reply` reports; `None` where it reports none.

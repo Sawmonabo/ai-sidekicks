@@ -22,7 +22,7 @@ const CLAUDE_TOOL_APPROVAL_MODE: McpApprovalMode = McpApprovalMode::Prompt;
 
 /// The servers one account brings: its organization's servers and its connectors, with what the
 /// account's own process reported of each connector and each organization server, and each
-/// organization server's entry as written.
+/// organization server's entry that process loaded, as written.
 /// It derives no `Debug`, since an organization entry carries its headers' values.
 #[derive(Clone)]
 pub(crate) struct ClaudeMcpAccountServers {
@@ -38,7 +38,7 @@ pub(crate) struct ClaudeMcpAccountServers {
     /// status, error text and tools, so only a server it reports nothing settled of is probed.
     pub(crate) organization_readings: Vec<McpProbeReading>,
     /// Each organization server's entry as written in the account's managed settings, by its
-    /// name.
+    /// name, kept only where the account's process reports it loaded that entry.
     pub(crate) organization_entries: BTreeMap<McpServerName, Map<String, Value>>,
     /// Whether the account's process still reported fewer connectors than its connector list
     /// holds when the read stopped asking; such a read is never kept.

@@ -306,9 +306,10 @@ pub(crate) async fn sign_in_with_claude_client(
             binding: request.binding,
         }));
     }
-    // The entry goes to the folder as declared, since Claude Code fills its variables itself; none
-    // goes beside the administrator's file, so no entry's values reach disk for a file not handed
-    // to the process.
+    // The entry goes to the folder as declared, since Claude Code fills the variables of a
+    // person's entry or the administrator's MCP file's itself, and a loaded managed settings entry
+    // holds none. None goes beside the administrator's file, so no entry's values reach disk for a
+    // file not handed to the process.
     let servers: Map<String, Value> = if is_beside_managed_file {
         Map::new()
     } else {
@@ -530,10 +531,10 @@ fn sign_in_parent(data_folder: &Path) -> PathBuf {
 // `entries`, for a user, local, project or plugin server, a plugin's placeholders filled, since
 // Claude Code fills them only in the plugin's own files; and for an organization's server the
 // administrator's MCP file's entry of its name, else the one `account`'s managed settings
-// declare, since Claude Code takes the file's entry where both define a name.
-// Fails with `NoPersonServerEntry` for a connector, whose sign-in is the account's own, for an
-// organization's server the file does not declare and no `account` is read for, and where no
-// entry declares the server, so another provider's flow is asked.
+// declare where its process loaded it, since Claude Code takes the file's entry where both define
+// a name. Fails with `NoPersonServerEntry` for a connector, whose sign-in is the account's own,
+// for an organization's server the file does not declare and no `account` is read for, and where
+// no entry declares the server or Claude Code did not load it, so another provider's flow is asked.
 async fn read_sign_in_entry(
     sources: &ClaudeMcpSignInSources<'_>,
     entries: &mut ClaudeServerEntryReader<'_>,
@@ -568,7 +569,7 @@ async fn read_sign_in_entry(
                 organization_entry,
             )
             .await?
-            .map(Value::Object)
+            .map(|entry| Value::Object(entry.into_members()))
         }
         McpServerBindingRef::User { .. }
         | McpServerBindingRef::Local { .. }
@@ -600,7 +601,8 @@ async fn read_sign_in_entry(
 }
 
 // Whether `entry` declares its server at `address`, its `url` read with its variables filled from
-// `environment`, the sign-in process's own, as Claude Code fills them before it connects.
+// `environment`, the sign-in process's own, as Claude Code fills a person's entry or the
+// administrator's MCP file's before it connects.
 fn declares_server_at(
     entry: &Map<String, Value>,
     address: &McpServerAddress,

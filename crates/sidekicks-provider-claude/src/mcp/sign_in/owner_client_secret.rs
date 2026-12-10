@@ -461,7 +461,8 @@ mod tests {
     }
 
     // The failure of reading the owner's secret for an account's `managedMcpServers` entry
-    // `entry`, with `administrator_settings` the managed settings folder, where there is one.
+    // `entry`, which the account's process reports loaded, with `administrator_settings` the
+    // managed settings folder, where there is one.
     async fn read_owner_secret_error(
         entry: &Value,
         administrator_settings: Option<&std::path::Path>,
@@ -470,7 +471,9 @@ mod tests {
         std::fs::create_dir_all(&fixture.driver.sources.home_folder)
             .expect("the home folder is made");
         fixture.starts.script_account_servers(
-            json!({ "mcpServers": [] }),
+            json!({ "mcpServers": [
+                { "name": "org-signed", "status": "needs-auth", "scope": "managed" }
+            ] }),
             json!({ "effective": { "managedMcpServers": { "org-signed": entry } } }),
         );
         let request = McpServerAddressRead {

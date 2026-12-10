@@ -143,7 +143,6 @@ pub(crate) async fn read_claude_mcp_servers(
                 take_managed_entries(
                     &mut servers.organization_servers,
                     managed_mcp_servers.as_ref(),
-                    &servers.organization_entries,
                     &sources.base_environment,
                 )
                 .await;

@@ -10,7 +10,7 @@ use sidekicks_provider::driver::mcp_server::write::{
     apply_submitted_member, provider_words_without_values, set_member,
 };
 
-use super::{HTTP_TYPE, OAUTH_MEMBER, SSE_TYPE, STDIO_TYPE, URL_MEMBER};
+use super::{HTTP_TYPE, OAUTH_MEMBER, SSE_TYPE, STDIO_TYPE, URL_MEMBER, normalize_transport_type};
 
 /// The member of Claude Code's entry naming its transport, read as `stdio` where it is absent.
 pub(super) const TYPE_MEMBER: &str = "type";
@@ -73,9 +73,10 @@ pub(crate) fn compose_claude_mcp_entry(
     let mut members = match before {
         McpServerObservedEntry::Present(entry) => {
             let mut members = entry.members().clone();
+            // An alias of the submitted type keeps the person's spelling.
             let held_type = match members.get(TYPE_MEMBER) {
                 None => Some(STDIO_TYPE),
-                Some(held) => held.as_str(),
+                Some(held) => normalize_transport_type(held.as_str()),
             };
             if held_type != Some(submitted.transport_type) {
                 for member in submitted.other_transport_members {

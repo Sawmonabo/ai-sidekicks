@@ -5,7 +5,8 @@
 //! administrator's MCP file is deployed, and loads each probed plugin from its install root with
 //! `--plugin-dir-no-mcp`, so Claude Code's own plugin check decides whether it loads while the
 //! daemon sends its servers. Each declaration is re-read from the person's config or the plugin's
-//! files, its variables filled as Claude Code fills them on load, and dropped once sent. An entry
+//! files, its variables filled as Claude Code fills them on load, and dropped once sent; an
+//! organization's managed settings entry is sent as written, as Claude Code loads it. An entry
 //! the set cannot carry whole, one that fetches its headers or signs in itself, or one over a
 //! transport the set has no form for, is not sent and reads `unknown`, an organization's server
 //! included.
@@ -41,7 +42,7 @@ use crate::mcp::config::{
     ClaudeMcpRootConfig, ClaudePersonConfigFiles, ClaudePluginRoot, ClaudeServerEntryReader,
     is_kept_out_server,
 };
-use crate::mcp::organization::read_managed_entry;
+use crate::mcp::organization::{ClaudeManagedEntry, read_managed_entry};
 use crate::mcp::precedence::claude_reported_server_name;
 use crate::session::errors::ClaudeSessionError;
 use crate::session::transport::channel::ClaudeProcessChannel;
@@ -114,8 +115,9 @@ pub(crate) struct ClaudeMcpProbeSources<'sources> {
     /// The administrator's MCP file's servers, where one is deployed, whose entry of a name is
     /// the one sent in place of the account's.
     pub(crate) managed_mcp_servers: Option<&'sources Map<String, Value>>,
-    /// Each organization server's entry of the account as written, by its name; one with no
-    /// entry here or in the file, or one the set cannot carry whole, is not sent.
+    /// Each organization server's entry of the account that its process loaded, as written, by
+    /// its name; one with no entry here or in the file, or one the set cannot carry whole, is not
+    /// sent.
     pub(crate) organization_entries: &'sources BTreeMap<McpServerName, Map<String, Value>>,
 }
 
@@ -222,7 +224,8 @@ pub(crate) fn plan_claude_probe(
 /// Probes `targets` through `sources`, one process per attached root in turn: a `project` or
 /// `local` binding at its own root, every other binding at the first attached root, and plugins
 /// Claude Code loads under one name in processes of their own. An organization's server is sent as
-/// the administrator's MCP file declares it, else as its managed settings do, and every other
+/// the administrator's MCP file declares it, its variables filled, else as its managed settings
+/// declare it, as written and only where the account's process loaded it, and every other
 /// declaration is re-read from the person's config or its plugin's files, each file once. A
 /// plugin's server is sent only where Claude Code loaded its plugin, and reads `failed` with a
 /// plain line otherwise, or with Claude Code's notice, unsent, where a deployed managed MCP file
@@ -243,8 +246,8 @@ pub(crate) async fn probe_claude_mcp_servers(
         let mut asked: Vec<(&McpProbeTarget, String)> = Vec::new();
         for (target, name) in batch.targets {
             let sent = match &target.binding {
-                McpServerBindingRef::Managed { server_name, .. } => Some((
-                    read_managed_entry(
+                McpServerBindingRef::Managed { server_name, .. } => {
+                    let entry = read_managed_entry(
                         sources.managed_mcp_servers,
                         server_name,
                         ready(Ok::<_, Infallible>(
@@ -253,13 +256,20 @@ pub(crate) async fn probe_claude_mcp_servers(
                     )
                     .await
                     .ok()
-                    .flatten()
-                    .and_then(|entry| compose_tool_server_entry(Value::Object(entry)))
-                    .map_or(SentEntry::Unsendable, |entry| {
-                        SentEntry::Sent(expand_entry_variables(entry, &sources.environment, None))
-                    }),
-                    None,
-                )),
+                    .flatten();
+                    let sent = match entry {
+                        Some(ClaudeManagedEntry::McpFile(entry)) => {
+                            compose_tool_server_entry(Value::Object(entry)).map(|entry| {
+                                expand_entry_variables(entry, &sources.environment, None)
+                            })
+                        }
+                        Some(ClaudeManagedEntry::ManagedSettings(entry)) => {
+                            compose_tool_server_entry(Value::Object(entry))
+                        }
+                        None => None,
+                    };
+                    Some((sent.map_or(SentEntry::Unsendable, SentEntry::Sent), None))
+                }
                 binding @ (McpServerBindingRef::User { .. }
                 | McpServerBindingRef::Project { .. }
                 | McpServerBindingRef::Local { .. }

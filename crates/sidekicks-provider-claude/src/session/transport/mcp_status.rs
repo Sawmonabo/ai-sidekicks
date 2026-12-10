@@ -139,6 +139,11 @@ impl ClaudeMcpStatusReply {
 }
 
 impl ClaudeMcpServerStatusRow {
+    /// Where the server's definition came from: its `source`, or its `scope` where it sends none.
+    pub(crate) fn origin(&self) -> Option<&str> {
+        self.source.as_deref().or(self.scope.as_deref())
+    }
+
     /// The names of the row's tools that pass the wire bound; empty where it sends none.
     pub(crate) fn tool_names(&self) -> Vec<McpToolName> {
         self.tools

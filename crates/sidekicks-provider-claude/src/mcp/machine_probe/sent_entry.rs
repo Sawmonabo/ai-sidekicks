@@ -11,6 +11,7 @@ use serde_json::Value;
 use super::variables::{ClaudePluginPlaceholders, expand_entry_variables};
 use crate::mcp::config::{
     ClaudeDeclaredEntry, HEADERS_HELPER_MEMBER, HTTP_TYPE, OAUTH_MEMBER, SSE_TYPE, STDIO_TYPE,
+    normalize_transport_type,
 };
 use crate::session::transport::control::ClaudeToolServerEntry;
 
@@ -69,7 +70,7 @@ pub(crate) fn compose_tool_server_entry(entry: Value) -> Option<ClaudeToolServer
         return None;
     }
     let declared: ClaudeDeclaredServer = serde_json::from_value(entry).ok()?;
-    match declared.transport.as_deref() {
+    match normalize_transport_type(declared.transport.as_deref()) {
         None | Some(STDIO_TYPE) => Some(ClaudeToolServerEntry::Stdio {
             command: declared.command?,
             args: declared.args,

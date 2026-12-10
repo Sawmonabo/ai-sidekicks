@@ -99,6 +99,18 @@ pub(crate) const HTTP_TYPE: &str = "http";
 /// The `type` of an entry reached over server-sent events.
 pub(crate) const SSE_TYPE: &str = "sse";
 
+// Claude Code's alias for `http` in a server entry's `type`.
+const STREAMABLE_HTTP_TYPE: &str = "streamable-http";
+
+/// `transport`, a server entry's `type`, as Claude Code reads it: `streamable-http` as `http`,
+/// which Claude Code accepts in every server entry, and any other value as written.
+pub(crate) fn normalize_transport_type(transport: Option<&str>) -> Option<&str> {
+    match transport {
+        Some(STREAMABLE_HTTP_TYPE) => Some(HTTP_TYPE),
+        other => other,
+    }
+}
+
 /// A remote entry's `oauth` member, read leniently: one that is no object reads as naming nothing.
 pub(super) type ClaudeOAuthMember = Tolerated<ClaudeServerOAuth>;
 
@@ -682,7 +694,7 @@ fn read_server_entry(
     let names = |map: &Option<BTreeMap<String, IgnoredAny>>| {
         map.as_ref().map(|map| map.keys().cloned().collect())
     };
-    match entry.transport.as_deref() {
+    match normalize_transport_type(entry.transport.as_deref()) {
         None | Some(STDIO_TYPE) => {
             let command = entry.command.clone()?;
             let endpoint = ClaudeMcpEndpoint::Command {
