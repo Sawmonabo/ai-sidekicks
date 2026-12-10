@@ -19,7 +19,11 @@ import { classifyTranscriptRow } from "./kind.js";
 import { ThinkingRowWithRead } from "./thinking/ThinkingRowWithRead.js";
 import { reasoningRunIdOf } from "./thinking/reasoning-reading.js";
 import { ToolRow } from "./ToolRow.js";
-import { WaitingRowControls, WaitingRowNotice } from "../queue/components/WaitingRowControls.js";
+import {
+  WaitingRowControls,
+  WaitingRowGrip,
+  WaitingRowNotice,
+} from "../queue/components/WaitingRowControls.js";
 import { WaitingRowsContext } from "../queue/waiting-rows.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 
@@ -126,8 +130,14 @@ export function TranscriptRow(props: TranscriptRowProps): React.JSX.Element {
                       waitingRows={waitingRows}
                     />
                   ),
+                  grip: (
+                    <WaitingRowGrip
+                      rowKey={rowId}
+                      waitingRow={waitingRow}
+                      waitingRows={waitingRows}
+                    />
+                  ),
                   isEditing: waitingRows.editingRowKey === rowId,
-                  isUndelivered: waitingRow.item?.state === "notDelivered",
                   cardRef: waitingRows.drag.itemRef(rowId),
                 }
           }

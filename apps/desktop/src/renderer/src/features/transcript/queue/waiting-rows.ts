@@ -12,10 +12,20 @@ import { codeWords } from "#renderer/lib/code-words.js";
 import { readCompactionNotApplied } from "#renderer/lib/compaction.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import type { ReorderDrag } from "#renderer/lib/reorder-drag.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { ComposerRequests } from "#renderer/store/session/composer-requests.js";
 import type { WaitingRow } from "./placement.js";
 import type { QueueFeed } from "./reading.js";
+
+/** An act a waiting row offers, by the word it is pressed by. */
+export type WaitingRowAct = "Retry" | "Edit" | "Remove" | "Send now" | "Move";
+
+/** A refused act on a waiting row: the row it was pressed on, the act, and the refusal. */
+export interface WaitingRowRefusal {
+  readonly rowKey: string;
+  readonly act: WaitingRowAct;
+  readonly refusal: ExtendedRefusal;
+}
 
 /** The feed's waiting rows, the acts on them, and whether the service can be reached. */
 export interface WaitingRows {
@@ -35,8 +45,19 @@ export interface WaitingRows {
   readonly drag: ReorderDrag<string>;
   /** Moves a waiting row one place up (`-1`) or down (`1`), as ↑ and ↓ on its grip do. */
   readonly moveRow: (rowKey: string, step: -1 | 1) => void;
-  /** The last move's refusal, under the row it was asked of; cleared when another starts. */
-  readonly moveRefusal: { readonly rowKey: string; readonly refusal: Refusal } | undefined;
+  /** The last refused act, under the row it was pressed on; cleared at the next press. */
+  readonly refusal: WaitingRowRefusal | undefined;
+  /**
+   * Runs `call`, the act `act` on the row under `rowKey`, clearing the last refusal first; a
+   * refusal it ends in stands under that row, reported under `origin`, unless its item has already
+   * left the queue or a newer press came first.
+   */
+  readonly runAct: (
+    rowKey: string,
+    act: WaitingRowAct,
+    origin: string,
+    call: () => Promise<void>,
+  ) => void;
   /** The last move that landed, under the row it moved, with the words that name its new place. */
   readonly lastMove: { readonly rowKey: string; readonly sentence: string } | undefined;
 }
@@ -67,11 +88,6 @@ export class WaitingRowsChannel {
   }
 }
 
-/** The line that names the words of the person's own prompt hook, which blocked a message. */
-export function blockedByHookLine(hookWords: string): string {
-  return `Blocked by hook · ${hookWords}`;
-}
-
 /**
  * The reason line under a waiting row whose delivery failed, the same for every kind of item: the
  * hook's own words for one the person's prompt hook blocked, the cause for a compaction that did
@@ -98,3 +114,8 @@ export const WaitingRowsContext: Context<WaitingRowsChannel | undefined> = creat
 
 /** What a waiting row whose delivery failed says first, and is said as when it fails. */
 export const NOT_DELIVERED_WORDS = "Not delivered";
+
+// The line that names the words of the person's own prompt hook, which blocked a message.
+function blockedByHookLine(hookWords: string): string {
+  return `Blocked by hook · ${hookWords}`;
+}

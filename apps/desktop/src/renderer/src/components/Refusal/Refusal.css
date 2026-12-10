@@ -50,10 +50,13 @@
   color: var(--meridian-red-text);
 }
 
-/* quiet: a read the app is still retrying by itself, or could not after its own retries. Its
-   words in the secondary ink, with no red anywhere; a failure the person must act on stays red. */
+/* quiet: a read the app is still retrying by itself, or could not after its own retries, or a
+   refused act a row says under itself. Its words in the secondary ink and the strip's size unless
+   the caller sets `--meridian-refusal-quiet-color` and `--meridian-refusal-quiet-font-size`, with
+   no red anywhere; a failure the person must act on stays red. */
 .meridian-refusal--strip.meridian-refusal--quiet .meridian-refusal__message {
-  color: var(--meridian-text-muted);
+  color: var(--meridian-refusal-quiet-color, var(--meridian-text-muted));
+  font-size: var(--meridian-refusal-quiet-font-size, var(--meridian-text-sm));
 }
 
 .meridian-refusal__try-again {

@@ -32,9 +32,21 @@
   color: var(--meridian-text-faint);
 }
 
-/* A waiting message whose delivery failed: the same outline, in red. */
-.meridian-message-card--undelivered {
-  outline-color: var(--meridian-red-mark);
+/* The line a waiting message's grip hangs from, between its label and its words: no height, and
+   its negative margin takes back the card's gap, so the words stand where a delivered message's
+   do. */
+.meridian-message-card__grip-line {
+  position: relative;
+  block-size: 0;
+  margin-block-end: calc(-1 * var(--meridian-space-2));
+}
+
+/* The grip, a step left of the outline and level with the words' first line. */
+.meridian-message-card__grip {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: calc(100% + 2 * var(--meridian-space-1) + 1px);
+  display: flex;
 }
 
 /* The row the draft is editing holds its place with this one word. */

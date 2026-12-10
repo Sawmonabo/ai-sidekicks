@@ -1,6 +1,6 @@
-/* A waiting row's line and acts. The acts are quiet clickable words
-   (`meridian-clickable-word`); this sheet adds their row, the grip, the pending state and the line
-   under the words. */
+/* A waiting row's lines and acts. The acts are quiet clickable words
+   (`meridian-clickable-word`); this sheet adds their row, the grip beside the message, the pending
+   state and the lines under the words. */
 
 .meridian-waiting-row__acts {
   display: inline-flex;
@@ -33,8 +33,8 @@
   font-size: var(--meridian-text-xs);
 }
 
-/* A failed delivery: only the row's `Not delivered` line turns red. */
-.meridian-waiting-row__notice--failed {
+/* A failed delivery: only the words `Not delivered` are red; the dots and the acts stay quiet. */
+.meridian-waiting-row__not-delivered {
   color: var(--meridian-red-text);
 }
 
@@ -46,4 +46,12 @@
   color: var(--meridian-text-muted);
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+/* A refused act, under the row at its right edge in the notice's faint ink and size, no mark. */
+.meridian-waiting-row__refusal {
+  --meridian-refusal-inline-margin-block-start: 0;
+  --meridian-refusal-quiet-color: var(--meridian-text-faint);
+  --meridian-refusal-quiet-font-size: var(--meridian-text-xs);
+  align-self: flex-end;
 }

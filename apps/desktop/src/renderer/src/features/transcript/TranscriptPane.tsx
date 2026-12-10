@@ -41,8 +41,7 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
     context.frameStore,
     (state) => goneSessionRaiseOfThisMove(state)?.target,
   );
-  // A waiting message says it is not delivered yet while the service, once reported, does not
-  // answer.
+  // A waiting row reads `Queued` while the service, once reported, does not answer.
   const { connection } = useMainProcessState(context.frameStore);
   const isServiceUnreachable =
     connection.kind !== "unreported" && serviceBootStageOf(connection) !== "answered";
@@ -61,7 +60,6 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
       <TranscriptPaneBody
         rowRenderer={registeredTranscriptRowRenderer()}
         sessionStore={context.sessionStore}
-        frameStore={context.frameStore}
         messageAnchorCursor={sessionMessageAnchorCursor(route)}
         routeWriteCount={routeWriteCount}
         goneSessionTarget={goneSessionTarget}

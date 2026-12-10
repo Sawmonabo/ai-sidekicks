@@ -1,8 +1,10 @@
 // A send that fails after the feed's first read settled is said through the window's one
 // announcer: the failed line's words when a send of this window fails or its line's words change,
-// and `Not delivered` when a waiting row's delivery fails. The rows are drawn and drawn again
-// as the reader scrolls, so the feed says each failure once, as it arrives; what already stood
-// when the feed mounted, or when the queue was first read, is reached by browsing.
+// and a waiting row whose delivery fails as its row reads, `Not delivered` and then its reason
+// line where it has one; a retry's item is a new item, so a repeat block is said again. The rows
+// are drawn and drawn again as the reader scrolls, so the feed says each failure once, as it
+// arrives; what already stood when the feed mounted, or when the queue was first read, is reached
+// by browsing.
 
 import { useEffect, useRef, useSyncExternalStore } from "react";
 
@@ -10,7 +12,7 @@ import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { drawsWaitingRow } from "../item-words.js";
 import type { QueueFeed } from "../reading.js";
-import { NOT_DELIVERED_WORDS } from "../waiting-rows.js";
+import { NOT_DELIVERED_WORDS, notDeliveredReasonLine } from "../waiting-rows.js";
 
 /** Says each send failure that arrives while the feed is mounted, once. */
 export function useAnnounceSendFailures(sessionStore: SessionStore, queue: QueueFeed): void {
@@ -48,7 +50,11 @@ export function useAnnounceSendFailures(sessionStore: SessionStore, queue: Queue
       }
       held.add(item.id);
       if (!isFirstRead) {
-        announce(NOT_DELIVERED_WORDS, "assertive");
+        const reasonLine = notDeliveredReasonLine(item.notDeliveredReason);
+        announce(
+          reasonLine === undefined ? NOT_DELIVERED_WORDS : `${NOT_DELIVERED_WORDS}. ${reasonLine}`,
+          "assertive",
+        );
       }
     }
   }, [items, phase, announce]);

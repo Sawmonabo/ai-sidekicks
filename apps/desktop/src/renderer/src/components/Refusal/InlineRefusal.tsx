@@ -3,8 +3,8 @@
 // name an id, and a refusal the app wrote as its own sentence. Handed a try-again, it draws the
 // strip shape instead: no mark, the screen's own sentence for the failed read or write, and the
 // faint `Try again` word at the right end of the line. Quiet, the strip is a read the app retries
-// by itself, said while it retries and after: its words in the secondary ink, nothing red, and
-// `Try again` only once the caller hands it.
+// by itself, said while it retries and after, or a refused act a row says under itself: its words
+// in the secondary ink or the caller's, nothing red, and `Try again` only once the caller hands it.
 // `props.ts` declares the grammar and the props every shape shares.
 //
 // Not a live region: the line speaks through the app's announcer, on the assertive lane kept for
@@ -40,8 +40,10 @@ export interface InlineRefusalProps extends RefusalProps {
    */
   readonly isStanding?: boolean | undefined;
   /**
-   * The strip in its quiet look, for a read the app reads again by itself: the secondary ink and
-   * no red, with or without `onTryAgain`.
+   * The strip in its quiet look, for a read the app reads again by itself or a refused act a row
+   * says under itself: the secondary ink and the strip's size, or what
+   * `--meridian-refusal-quiet-color` and `--meridian-refusal-quiet-font-size` set, and no red, with
+   * or without `onTryAgain`.
    */
   readonly isQuiet?: boolean | undefined;
 }

@@ -5,7 +5,7 @@
 //
 //   - inline: nothing changed. It sits beside the control, and the control stays.
 //   - strip: a page's write or read failed and the control is as it was; it ends in `Try again`,
-//     except a quiet one whose read the app is still retrying by itself.
+//     except a quiet one whose read the app is still retrying by itself, or a row's refused act.
 //   - card: the session's history now contains it, so it belongs in the transcript.
 //   - banner: what the whole room can do has changed, so it spans the frame.
 //

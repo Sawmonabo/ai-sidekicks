@@ -1,12 +1,16 @@
 // What the feed hands its waiting rows: the acts on them, the drag and keys that move one within
 // the stack, and the edit the draft holds. A move sends the queue's whole new order and the rows
-// move when the reading reports it; a refused move puts the rows back and says the refusal's own
-// words under the row. A retry the person's own prompt hook blocks again hands its words back to
-// the draft, takes the row out and names the hook's words in the window's note, and a message the
-// service hands back after taking it goes back to the draft too, its line said as it arrives.
+// move when the reading reports it; a refused move puts the rows back. A refused act stands under
+// the row it was pressed on until the next press, and one whose item has already left the queue
+// says nothing, since the row catches up. A message the service hands back after taking it goes
+// back to the draft, its line said as it arrives.
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
+import {
+  AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE,
+  type AgentQueueItemChangeRefusedReason,
+} from "@ai-sidekicks/contracts/run/queue";
 import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
 
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
@@ -15,23 +19,17 @@ import type { Clock } from "#renderer/lib/clock.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { selectTranscript } from "#renderer/store/session/selectors.js";
-import type { SentMessageEntry } from "#renderer/store/session/sent-messages.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
-import type { WindowStore } from "#renderer/store/window/store.js";
 import { drawsWaitingRow, waitingRowNounOf } from "../item-words.js";
 import { reorderedQueueItemIds, type QueueMoveAnchor } from "../order.js";
 import { HANDED_BACK_LABEL, handedBackItemIdOf, type WaitingRow } from "../placement.js";
 import type { QueueFeed } from "../reading.js";
-import { blockedByHookLine, type WaitingRows } from "../waiting-rows.js";
+import type { WaitingRowAct, WaitingRowRefusal, WaitingRows } from "../waiting-rows.js";
 import { useAnnounceSendFailures } from "./useAnnounceSendFailures.js";
 
-/**
- * What `useWaitingRows` reads: the session, its queue reading, the rows the feed placed and the
- * window, whose note names a blocked retry's hook words.
- */
+/** What `useWaitingRows` reads: the session, its queue reading and the rows the feed placed. */
 export interface WaitingRowsInput {
   readonly sessionStore: SessionStore;
-  readonly frameStore: WindowStore;
   readonly queue: QueueFeed;
   readonly waitingRowByKey: ReadonlyMap<string, WaitingRow>;
   readonly hasActiveTurn: boolean;
@@ -41,18 +39,13 @@ export interface WaitingRowsInput {
 
 /** The waiting rows' context value for one feed, with the drag that moves them. */
 export function useWaitingRows(input: WaitingRowsInput): WaitingRows {
-  const {
-    sessionStore,
-    frameStore,
-    queue,
-    waitingRowByKey,
-    hasActiveTurn,
-    isServiceUnreachable,
-    clock,
-  } = input;
+  const { sessionStore, queue, waitingRowByKey, hasActiveTurn, isServiceUnreachable, clock } =
+    input;
   const { composerRequests } = sessionStore;
   const edit = useSyncExternalStore(composerRequests.subscribe, composerRequests.editSnapshot);
-  const [moveRefusal, setMoveRefusal] = useState<WaitingRows["moveRefusal"]>(undefined);
+  const [refusal, setRefusal] = useState<WaitingRowRefusal | undefined>(undefined);
+  // Counts the presses, so a slow act's refusal landing after a newer press says nothing.
+  const latestPress = useRef(0);
   const [lastMove, setLastMove] = useState<WaitingRows["lastMove"]>(undefined);
   // Only a row still waiting moves; a failed or unanswered one keeps its place.
   const movableKeys = useMemo(
@@ -77,15 +70,18 @@ export function useWaitingRows(input: WaitingRowsInput): WaitingRows {
       ) {
         return false;
       }
-      setMoveRefusal(undefined);
+      latestPress.current += 1;
+      const press = latestPress.current;
+      setRefusal(undefined);
       const anchor: QueueMoveAnchor =
         side === "before" ? { before: anchorItemId } : { after: anchorItemId };
       const order = reorderedQueueItemIds(items, movedItemId, anchor);
       try {
         await reorderItems(order);
       } catch (rejection) {
-        const refusal = coerceToRefusal(rejection, QUEUE_REORDER_ORIGIN);
-        setMoveRefusal({ rowKey, refusal });
+        if (press === latestPress.current) {
+          setRefusal(refusedAct(rowKey, "Move", QUEUE_REORDER_ORIGIN, rejection));
+        }
         return false;
       }
       setLastMove({
@@ -130,7 +126,26 @@ export function useWaitingRows(input: WaitingRowsInput): WaitingRows {
     },
     [movableKeys, move],
   );
-  useBlockedRetriesReturned(queue, sessionStore, frameStore);
+  const runAct = useCallback(
+    (rowKey: string, act: WaitingRowAct, origin: string, call: () => Promise<void>) => {
+      latestPress.current += 1;
+      const press = latestPress.current;
+      setRefusal(undefined);
+      call().catch((rejection: unknown) => {
+        if (press === latestPress.current) {
+          setRefusal(refusedAct(rowKey, act, origin, rejection));
+        }
+      });
+    },
+    [],
+  );
+  // Out of reach, a row reads `Queued` alone; a refusal from before is not said again after.
+  useEffect(() => {
+    if (isServiceUnreachable) {
+      latestPress.current += 1;
+      setRefusal(undefined);
+    }
+  }, [isServiceUnreachable]);
   useHandedBackSendsReturned(sessionStore);
   useAnnounceSendFailures(sessionStore, queue);
 
@@ -144,7 +159,8 @@ export function useWaitingRows(input: WaitingRowsInput): WaitingRows {
       isServiceUnreachable,
       drag,
       moveRow,
-      moveRefusal,
+      refusal,
+      runAct,
       lastMove,
     }),
     [
@@ -156,7 +172,8 @@ export function useWaitingRows(input: WaitingRowsInput): WaitingRows {
       isServiceUnreachable,
       drag,
       moveRow,
-      moveRefusal,
+      refusal,
+      runAct,
       lastMove,
     ],
   );
@@ -165,71 +182,24 @@ export function useWaitingRows(input: WaitingRowsInput): WaitingRows {
 /** Names the reorder in a refusal, so a failure says which call failed. */
 const QUEUE_REORDER_ORIGIN = "queue-reorder";
 
-/**
- * A retry the person's own prompt hook blocked again: its words go back to the draft once, its row
- * is taken out, so the person edits them there, and the window's note names the hook's words
- * until its time runs or the next send from the composer.
- */
-function useBlockedRetriesReturned(
-  queue: QueueFeed,
-  sessionStore: SessionStore,
-  frameStore: WindowStore,
-): void {
-  const returned = useRef(new Set<string>());
-  // The note raised last, with the sends that stood when it was raised.
-  const raisedNote = useRef<{ readonly id: number; readonly sendsBefore: Set<string> }>(undefined);
-  const { items, retriedItemFrom, cancelItem } = queue;
-  const { sentMessages } = sessionStore;
-  const sends = useSyncExternalStore(sentMessages.subscribe, sentMessages.snapshot);
-  useEffect(() => {
-    for (const item of items) {
-      if (
-        item.kind !== "message" ||
-        item.state !== "notDelivered" ||
-        item.notDeliveredReason.kind !== "refusedByHook" ||
-        !retriedItemFrom.has(item.id) ||
-        returned.current.has(item.id)
-      ) {
-        continue;
-      }
-      returned.current.add(item.id);
-      void sessionStore.composerRequests.returnToDraft({ words: item.content });
-      void cancelItem(item.id);
-      raisedNote.current = {
-        id: frameStore.showFadingNote({
-          words: blockedByHookLine(item.notDeliveredReason.words),
-          durationMs: BLOCKED_RETRY_NOTE_MS,
-        }),
-        sendsBefore: sendStamps(sentMessages.snapshot()),
-      };
-    }
-  }, [items, retriedItemFrom, cancelItem, sessionStore, sentMessages, frameStore]);
-  useEffect(() => {
-    const note = raisedNote.current;
-    if (note === undefined) {
-      return;
-    }
-    for (const stamp of sendStamps(sends)) {
-      if (!note.sendsBefore.has(stamp)) {
-        raisedNote.current = undefined;
-        frameStore.takeFadingNote(note.id);
-        return;
-      }
-    }
-  }, [sends, frameStore]);
-}
-
-/** How long the note naming a blocked retry's hook words stays, in milliseconds. */
-const BLOCKED_RETRY_NOTE_MS = 10_000;
+/** The reason a change is refused for an item that has already left the queue. */
+const ALREADY_TAKEN = "alreadyTaken" satisfies AgentQueueItemChangeRefusedReason;
 
 /**
- * Each press or edit of a message from the composer: a press is a new key, and an edit sends again
- * under its row's key at a new time, while a send's settling keeps both.
+ * The refusal `rejection` is, under the row it was pressed on and the call's `origin` (with
+ * `-failed` added, the code of a refusal that names none), or `undefined` for an item that has
+ * already left the queue (taken, replaced by another retry, or canceled), whose row catches up.
  */
-function sendStamps(entries: readonly SentMessageEntry[]): Set<string> {
-  return new Set(
-    entries.flatMap((entry) => (entry.kind === "sent" ? [`${entry.key} ${entry.sentAt}`] : [])),
-  );
+function refusedAct(
+  rowKey: string,
+  act: WaitingRowAct,
+  origin: string,
+  rejection: unknown,
+): WaitingRowRefusal | undefined {
+  const refusal = coerceToRefusal(rejection, origin, `${origin}-failed`);
+  return refusal.code === AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE && refusal.reason === ALREADY_TAKEN
+    ? undefined
+    : { rowKey, act, refusal };
 }
 
 /**

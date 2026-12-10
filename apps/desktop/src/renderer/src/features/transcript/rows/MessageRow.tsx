@@ -55,8 +55,9 @@ export interface MessageRowProps extends TranscriptCardProps {
    */
   readonly thinkingRow: React.ReactNode | undefined;
   /**
-   * A person's message the agent has not taken yet: drawn as an outline, with its line under the
-   * words and its acts in place of the edit control. Absent on every other row.
+   * A person's message the agent has not taken yet: drawn as an outline, with its grip at its
+   * left, its lines under the words and its acts in place of the edit control. Absent on every
+   * other row.
    */
   readonly waiting?: WaitingMessageFace | undefined;
 }
@@ -67,10 +68,10 @@ export interface WaitingMessageFace {
   readonly notice: React.ReactNode;
   /** The acts on the message, revealed as a delivered message's actions are. */
   readonly controls: React.ReactNode;
+  /** The grip that moves it, at its left and level with its first line, revealed with its acts. */
+  readonly grip: React.ReactNode;
   /** Whether its words are in the draft to edit, so the row holds its place with `Editing…`. */
   readonly isEditing: boolean;
-  /** Whether its delivery failed, so the row is drawn red. */
-  readonly isUndelivered: boolean;
   /** Registers the card a drag moves within the waiting stack. */
   readonly cardRef: (element: HTMLElement | null) => void;
 }
@@ -161,8 +162,7 @@ export function MessageRow(props: MessageRowProps): React.JSX.Element {
         ref={waiting?.cardRef}
         className={
           `meridian-message-card meridian-message-card--${rowKind.kind}` +
-          (waiting === undefined ? "" : " meridian-message-card--waiting") +
-          (waiting?.isUndelivered === true ? " meridian-message-card--undelivered" : "")
+          (waiting === undefined ? "" : " meridian-message-card--waiting")
         }
       >
         <span className="meridian-message-card__kind-label">
@@ -171,6 +171,14 @@ export function MessageRow(props: MessageRowProps): React.JSX.Element {
           )}
           {rowKind.label}
         </span>
+        {waiting === undefined ? null : (
+          // Between the label and the words, so the grip stands level with the words' first line.
+          <span className="meridian-message-card__grip-line">
+            <span className="meridian-message-card__grip meridian-transcript-row-layout__revealed">
+              {waiting.grip}
+            </span>
+          </span>
+        )}
         {/* The body alone is what a selection in the conversation copies out of this row. */}
         <div className="meridian-message-card__body" {...{ [COPY_FLAVOR_ATTRIBUTE]: copyFlavor }}>
           {waiting?.isEditing === true ? (
