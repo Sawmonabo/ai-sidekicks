@@ -43,7 +43,8 @@ pub(super) struct ResumeRetry {
 /// The slot a queued resume of one session takes inside its wake while the session's account is
 /// free: the first try that finds a slot checks the resume is still due and moves the session to
 /// waking. The slot is kept until the resume ends, its try after a deferral included, unless a
-/// sign-in or reset holds the account meanwhile, which gives it back to be taken again.
+/// sign-in or reset holds the account meanwhile, which gives it back to be taken again. A begun
+/// resume that a person's message or a held session waits on goes on without a slot.
 pub(super) struct QueuedResumeTurn<'a> {
     idle_sleep: &'a SessionIdleSleep,
     session_id: SessionId,
@@ -51,7 +52,7 @@ pub(super) struct QueuedResumeTurn<'a> {
     // Whether a try read the session, which took its queued mark there.
     was_checked: AtomicBool,
     // Whether a try found the resume due and moved the session to waking.
-    is_begun: AtomicBool,
+    has_begun: AtomicBool,
 }
 
 impl SessionIdleSleep {
@@ -77,7 +78,7 @@ impl SessionIdleSleep {
             session_id,
             slot: Mutex::new(None),
             was_checked: AtomicBool::new(false),
-            is_begun: AtomicBool::new(false),
+            has_begun: AtomicBool::new(false),
         };
         self.resume(session_id, Some(&turn)).await;
     }
@@ -85,8 +86,8 @@ impl SessionIdleSleep {
 
 impl QueuedResumeTurn<'_> {
     /// Whether a try found the resume due, so the session moved to waking.
-    pub(super) fn is_begun(&self) -> bool {
-        self.is_begun.load(Ordering::Relaxed)
+    pub(super) fn has_begun(&self) -> bool {
+        self.has_begun.load(Ordering::Relaxed)
     }
 
     /// Settles a resume whose wake ended with no slot taken: one that ended before any try read
@@ -117,6 +118,19 @@ impl QueuedResumeTurn<'_> {
         }
     }
 
+    // Whether the resume has begun and a person's message or a held session waits on it, so it
+    // takes no slot, as a resume they start takes none.
+    fn is_asked_for(&self) -> bool {
+        if !self.has_begun() {
+            return false;
+        }
+        let sessions = lock(&self.idle_sleep.sessions);
+        let Some(entry) = sessions.get(&self.session_id) else {
+            return false;
+        };
+        matches!(&entry.phase, SleepPhase::Waking { kept } if !kept.is_empty())
+    }
+
     // Moves the session to waking where its queued resume is still due, answering whether it was.
     fn begin_if_due(&self) -> bool {
         let mut sessions = lock(&self.idle_sleep.sessions);
@@ -140,7 +154,7 @@ impl SessionStartTurn for QueuedResumeTurn<'_> {
     fn try_take(&self) -> StartTurnTake {
         let mut slot = lock(&self.slot);
         // The try after a deferral finds the slot its first try took, unless it was given back.
-        if slot.is_some() {
+        if slot.is_some() || self.is_asked_for() {
             return StartTurnTake::Taken;
         }
         // None free, or closed at the daemon's stop, which the wait then answers.
@@ -148,8 +162,8 @@ impl SessionStartTurn for QueuedResumeTurn<'_> {
             return StartTurnTake::Busy;
         };
         self.was_checked.store(true, Ordering::Relaxed);
-        if self.is_begun() || self.begin_if_due() {
-            self.is_begun.store(true, Ordering::Relaxed);
+        if self.has_begun() || self.begin_if_due() {
+            self.has_begun.store(true, Ordering::Relaxed);
             *slot = Some(free);
             StartTurnTake::Taken
         } else {
@@ -163,9 +177,14 @@ impl SessionStartTurn for QueuedResumeTurn<'_> {
         async move {
             let slots = &self.idle_sleep.resume_slots;
             let mut freed = pin!(self.idle_sleep.resume_slot_freed.notified());
-            // Listening before the free slots are counted, so one given back meanwhile wakes it.
+            // Listening before the free slots and the waiting triggers are read, so a slot given
+            // back or a trigger kept meanwhile wakes it.
             let is_woken = freed.as_mut().enable();
-            if !is_woken && slots.available_permits() == 0 && !slots.is_closed() {
+            if !is_woken
+                && slots.available_permits() == 0
+                && !slots.is_closed()
+                && !self.is_asked_for()
+            {
                 freed.await;
             }
             !slots.is_closed()

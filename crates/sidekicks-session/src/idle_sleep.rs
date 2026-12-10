@@ -163,7 +163,7 @@ pub struct SessionIdleSleep {
     // The slots the resumes queued for a recurring job take, one per process coming up.
     resume_slots: Semaphore,
     // Wakes the resume waiting longest for a slot each time one is given back, and every one at
-    // the daemon's stop.
+    // the daemon's stop and when a trigger joins a waking session.
     resume_slot_freed: Notify,
     check_job: Mutex<Option<ScheduledJobHandle>>,
     this: Weak<SessionIdleSleep>,
@@ -382,7 +382,12 @@ impl SessionIdleSleep {
                     *idle_since = None;
                     return Ok(());
                 }
-                SleepPhase::Stopping { kept } | SleepPhase::Waking { kept } => kept.push(trigger),
+                SleepPhase::Stopping { kept } => kept.push(trigger),
+                SleepPhase::Waking { kept } => {
+                    kept.push(trigger);
+                    // A queued resume of it waiting for a slot now goes on without one.
+                    self.resume_slot_freed.notify_waiters();
+                }
                 SleepPhase::Asleep => self.begin_resume(session_id, entry, vec![trigger]),
             }
             woken
@@ -447,7 +452,7 @@ impl SessionIdleSleep {
         let start_turn = queued_turn.map(|turn| turn as &dyn SessionStartTurn);
         let mut outcome = self.wake_process(session_id, start_turn).await;
         if let Some(turn) = queued_turn
-            && !turn.is_begun()
+            && !turn.has_begun()
         {
             let failure = match outcome {
                 Ok(()) | Err(IdleSleepError::NotWoken { .. }) => None,
