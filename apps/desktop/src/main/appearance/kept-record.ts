@@ -15,6 +15,8 @@
 
 import type { NativeTheme } from "electron";
 
+import type { SettingsFileRepair } from "@ai-sidekicks/contracts/machine/settings";
+
 import type {
   AppearanceChoice,
   AppearanceGrounds,
@@ -66,6 +68,8 @@ export class KeptAppearance {
   #heldFailure: SchemeSaveFailure | null = null;
   /** What the listeners and the windows were last given; a new object only when it changes. */
   #painted: PaintedAppearance;
+  /** The repair the start's read made, kept until the next choice is written. */
+  #repair: SettingsFileRepair | undefined;
   /** Whether a write runs now. */
   #isWriting = false;
   #queued: QueuedRecord | undefined;
@@ -74,9 +78,11 @@ export class KeptAppearance {
   public constructor(options: KeptAppearanceOptions) {
     this.#file = options.file;
     this.#nativeTheme = options.nativeTheme;
-    this.#record = this.#file.readSync();
+    const reading = this.#file.readSync();
+    this.#record = reading.record;
+    this.#repair = reading.repair;
     this.#savedScheme = this.#record.scheme;
-    this.#painted = { record: this.#record, schemeSaveFailure: null };
+    this.#painted = { record: this.#record, schemeSaveFailure: null, repair: this.#repair };
     this.#nativeTheme.themeSource = this.#record.scheme;
     // The operating system's own scheme moving changes which ground `system` paints.
     this.#nativeTheme.on("updated", () => {
@@ -189,6 +195,8 @@ export class KeptAppearance {
       }
       this.#savedScheme = record.scheme;
       this.#heldFailure = null;
+      // The write replaced the repaired file.
+      this.#repair = undefined;
       // A scheme picked while this record was written stays in force.
       this.#record = { ...record, scheme: this.#record.scheme };
       for (const choice of next.waiting) {
@@ -203,9 +211,14 @@ export class KeptAppearance {
   #publish(): void {
     if (
       this.#painted.record !== this.#record ||
-      this.#painted.schemeSaveFailure !== this.#heldFailure
+      this.#painted.schemeSaveFailure !== this.#heldFailure ||
+      this.#painted.repair !== this.#repair
     ) {
-      this.#painted = { record: this.#record, schemeSaveFailure: this.#heldFailure };
+      this.#painted = {
+        record: this.#record,
+        schemeSaveFailure: this.#heldFailure,
+        repair: this.#repair,
+      };
     }
     this.#notify();
   }

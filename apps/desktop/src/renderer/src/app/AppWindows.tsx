@@ -4,7 +4,7 @@
 // first, on the address the launch named, then the rest from the kept window layout, each on the
 // address it was kept on, and reopens the window main asks for when none is open
 // (`useKeptWindowLayout`). A safe start opens that one window on the sessions list, reads no kept
-// layout and leaves it as it was, and says so in a line whose `Restore windows` reopens the kept
+// layout and leaves it as it was, and says so in a toast whose `Restore windows` reopens the kept
 // windows and ends the safe start.
 
 import { useCallback, useEffect, useState } from "react";
@@ -28,7 +28,6 @@ import { type SessionBaseStateReader } from "#renderer/store/session/open/entry.
 import { entityProjectorRegistry } from "#renderer/registries/entity-projectors/registry.js";
 import { paneRegistry } from "#renderer/registries/panes/registry.js";
 import { screenRegistry } from "#renderer/registries/screens/registry.js";
-import { SafeStartNotice } from "#renderer/layout/AppShell/SafeStartNotice.js";
 import { renderBlockCopy } from "#renderer/features/transcript/index.js";
 import { useAppCommands } from "./hooks/useAppCommands.js";
 import { useAppearance } from "./hooks/useAppearance.js";
@@ -42,6 +41,8 @@ import { useLastSettingsPage } from "./hooks/useLastSettingsPage.js";
 import { useUiStateStore } from "./hooks/useUiStateStore.js";
 import { useWindowDiagnostics } from "./hooks/useWindowDiagnostics.js";
 import { useWindowStores } from "./hooks/useWindowStores.js";
+import { useSafeStartToast } from "./hooks/useSafeStartToast.js";
+import { useSettingsFileToasts } from "./hooks/useSettingsFileToasts.js";
 import { AppWindow, type AppStores } from "./AppWindow.js";
 
 /** What the bootstrap hands the app once the bridge has resolved. */
@@ -144,6 +145,8 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
     windowStores,
     consoleDocument,
   });
+  useSafeStartToast(windows, isRestoreOffered, restoreWindows);
+  useSettingsFileToasts(windows, bridge, appearance);
 
   return (
     <ProviderSectionsContext.Provider value={providerSections}>
@@ -160,9 +163,6 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
               commandRevision={commandRevision}
               appTitle={consoleDocument.title}
               hasServiceAnswered={hasAppAnswered}
-              notice={
-                isRestoreOffered ? <SafeStartNotice onRestoreWindows={restoreWindows} /> : undefined
-              }
             />
           ))}
         </BlockCopyRendererContext.Provider>

@@ -71,7 +71,7 @@ describe("the View menu's color scheme", () => {
     const writes: { land: () => void; fail: (failure: Error) => void }[] = [];
     const appearance = new KeptAppearance({
       file: {
-        readSync: () => DEFAULT_APPEARANCE_RECORD,
+        readSync: () => ({ record: DEFAULT_APPEARANCE_RECORD }),
         write: (_record: AppearanceRecord) =>
           new Promise<void>((resolve, reject) => {
             writes.push({ land: resolve, fail: reject });

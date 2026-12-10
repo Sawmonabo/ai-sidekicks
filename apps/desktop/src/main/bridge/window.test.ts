@@ -109,6 +109,7 @@ async function connectWindowBridge() {
       filePath: main.appearanceFilePath,
       log: { write: vi.fn() },
       operatingSystem,
+      now: () => new Date(),
     }),
     nativeTheme,
   });

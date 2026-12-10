@@ -1,4 +1,4 @@
-// The window's persistent chrome (rail, sessions track, banners, fading note, command palette)
+// The window's persistent chrome (rail, sessions track, banners, toasts, command palette)
 // around the routed screen.
 //
 // The frame's background is inert while a modal overlay is up. This is where the flag is folded
@@ -7,7 +7,8 @@
 
 import { useId } from "react";
 
-import { FadingNote } from "#renderer/components/FadingNote/FadingNote.js";
+import { Toast } from "#renderer/components/Toast/Toast.js";
+import { ToastStack } from "#renderer/components/Toast/ToastStack.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
@@ -53,8 +54,6 @@ export interface AppShellProps {
   readonly isUpdateStaged: boolean;
   /** Whether the boot cover lies over the window, which leaves the frame under it inert. */
   readonly isUnderBootCover: boolean;
-  /** One line about the window itself, drawn above the banners. */
-  readonly notice?: React.ReactNode;
   /** The window's smallest size, in CSS px, reported on first layout and on every change. */
   readonly onWindowFloorChange: (floor: WindowSize) => void;
   /** The screen the route names. */
@@ -69,11 +68,11 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   // A boolean, so a window with no card up re-renders on nothing.
   const isModalDialogOpen = useWindowStore(frameStore, (state) => state.isModalDialogOpen);
   const sessionsTrackList = useWindowStore(frameStore, (state) => state.sessionsTrackList);
-  const fadingNote = useWindowStore(frameStore, (state) => state.fadingNote);
-  // Read only while a note shows, so a window with none re-renders on no focus change.
+  const toasts = useWindowStore(frameStore, (state) => state.toasts);
+  // Read only while a toast shows, so a window with none re-renders on no focus change.
   const isWindowFocused = useWindowStore(
     frameStore,
-    (state) => state.fadingNote === undefined || state.isWindowFocused,
+    (state) => state.toasts.length === 0 || state.isWindowFocused,
   );
   const clock = useClock();
   const sessionsListId = useId();
@@ -121,20 +120,25 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
         ) : undefined
       }
       modalOverlayOpen={props.isUnderBootCover || palette.open || isModalDialogOpen}
-      notice={props.notice}
-      fadingNote={
-        // Keyed on the note, so a new note replaces the one showing with its own full time.
-        fadingNote === undefined ? undefined : (
-          <FadingNote
-            key={fadingNote.id}
-            words={fadingNote.words}
-            durationMs={fadingNote.durationMs}
-            isWindowFocused={isWindowFocused}
-            clock={clock}
-            onGone={() => {
-              frameStore.takeFadingNote(fadingNote.id);
-            }}
-          />
+      toasts={
+        toasts.length === 0 ? undefined : (
+          <ToastStack>
+            {toasts.map((toast) => (
+              <Toast
+                key={toast.id}
+                title={toast.title}
+                detail={toast.detail}
+                ink={toast.ink}
+                leaving={toast.leaving}
+                act={toast.act}
+                isWindowFocused={isWindowFocused}
+                clock={clock}
+                onGone={() => {
+                  frameStore.takeToast(toast.id);
+                }}
+              />
+            ))}
+          </ToastStack>
         )
       }
       onWindowFloorChange={props.onWindowFloorChange}

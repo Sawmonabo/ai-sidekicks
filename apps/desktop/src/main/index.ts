@@ -246,6 +246,7 @@ function startApplication(): void {
         filePath: path.join(app.getPath("userData"), APPEARANCE_FILE_NAME),
         log,
         operatingSystem,
+        now: () => new Date(),
       }),
       nativeTheme,
     });

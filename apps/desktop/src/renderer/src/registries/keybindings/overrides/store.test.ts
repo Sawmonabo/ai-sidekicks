@@ -307,15 +307,13 @@ describe("what one window wrote, the next one reads", () => {
     expect(overrides.snapshot.bindings[0]?.chord).toBe("$mod+9");
   });
 
-  it("runs on the shipped chords and says why when the map cannot be read", async () => {
+  it("runs on the shipped chords when the map cannot be read", async () => {
     const keyboardMap = new MemoryKeyboardMap({ "frame.goToSessions": "$mod+9" });
     keyboardMap.failReads = true;
     const overrides = overrideStore();
     await overrides.hydrateFrom(keyboardMap);
     expect(overrides.snapshot.bindings).toStrictEqual(DEFAULTS);
-    expect(overrides.readRefusal?.code).toBe("keyboard-map-unread");
-    // Main's message can name a path, so the detail must not carry it.
-    expect(overrides.readRefusal?.detail).not.toContain("EACCES");
+    expect(overrides.unreadKeyboardMapRead).toBe(1);
   });
 });
 

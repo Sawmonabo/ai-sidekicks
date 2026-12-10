@@ -97,6 +97,7 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     filePath: path.join(userData, KEYBOARD_MAP_FILE_NAME),
     now: () => new Date(),
     operatingSystem,
+    log,
   });
 
   const topics = new MainTopics({

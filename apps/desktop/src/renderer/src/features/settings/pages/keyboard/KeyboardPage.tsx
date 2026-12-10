@@ -257,13 +257,6 @@ export function KeyboardPage(): ReactNode {
               ))}
             </ul>
           )}
-          {keybindingOverrides.repair === undefined ? null : (
-            <p className="meridian-settings-page__state">
-              The keyboard map could not be read, so the chords the app ships with were used and the
-              file was written out again. Any chord changed before now is back at the one the app
-              ships with.
-            </p>
-          )}
           {keybindingOverrides.hydrationRefusals.length === 0 ? null : (
             <ul className="meridian-settings-page__list">
               {keybindingOverrides.hydrationRefusals.map((declined) => (
@@ -280,9 +273,6 @@ export function KeyboardPage(): ReactNode {
             </ul>
           )}
         </StandingContent>
-        {keybindingOverrides.readRefusal === undefined ? null : (
-          <InlineRefusal {...keybindingOverrides.readRefusal} />
-        )}
       </section>
 
       <section

@@ -17,6 +17,7 @@ import { ModalDialogClaims } from "./modal-dialog-claims.js";
 import { PaneOpenRequests } from "./pane-open-requests.js";
 import { toReadableStore, type ReadableStore } from "../readable-store.js";
 import type { MissingTarget } from "#renderer/components/MissingTargetLine/MissingTargetLine.js";
+import type { ToastContent } from "#renderer/components/Toast/Toast.js";
 import type { MainProcessState } from "#shared/daemon/status-topic.js";
 import { UNREPORTED_MAIN_PROCESS_STATE, mainProcessReportsAreEqual } from "./main-process-state.js";
 import { LeaveGuard } from "#renderer/routing/leave-guard.js";
@@ -34,15 +35,17 @@ export interface WindowBanner extends Pick<Refusal, "code" | "detail"> {
   readonly reason?: RefusalExtensions["reason"];
 }
 
-/** What a caller asks the window's one fading note to say, and how long it stays. */
-export interface FadingNoteRequest {
-  readonly words: string;
-  /** How long the note stays while nothing holds it, in milliseconds. */
-  readonly durationMs: number;
+/**
+ * What a caller asks the window to raise as a toast. A `key` names what the toast is about, such
+ * as a settings file's repair: a toast whose key the window has already raised is not raised
+ * again, so a later reading of the same repair raises nothing and a closed toast stays closed.
+ */
+export interface ToastRequest extends ToastContent {
+  readonly key?: string;
 }
 
-/** The note the window shows, under the id its raiser takes it away by. */
-export interface WindowFadingNote extends FadingNoteRequest {
+/** A toast the window shows, under the id its raiser takes it away by. */
+export interface WindowToast extends ToastRequest {
   readonly id: number;
 }
 
@@ -129,8 +132,8 @@ export interface WindowStoreState {
    */
   readonly isModalDialogOpen: boolean;
   readonly banners: readonly WindowBanner[];
-  /** The one note at the window's foot, or `undefined` while none shows. */
-  readonly fadingNote: WindowFadingNote | undefined;
+  /** The toasts at the window's bottom right, oldest first. */
+  readonly toasts: readonly WindowToast[];
   /**
    * The list the sessions track holds, or `undefined` while the track is closed. One cell, so the
    * track never holds two lists at once.
@@ -179,7 +182,9 @@ export class WindowStore {
   #pressedControl: string | undefined = undefined;
   /** What named the route the window opened at, while it still shows it; a move clears it. */
   #openingCause: WindowOpeningCause | undefined;
-  #nextFadingNoteId = 1;
+  #nextToastId = 1;
+  /** The keys of every toast this window has raised, so none is raised twice. */
+  readonly #raisedToastKeys = new Set<string>();
   readonly #leaveGuard = new LeaveGuard((failure) => {
     // The person waits on the question, so the banner says it failed; the cause, a screen's
     // defect with no words the person can act on, goes to the diagnostic capture.
@@ -199,7 +204,7 @@ export class WindowStore {
       goneSessionRaise: undefined,
       isModalDialogOpen: false,
       banners: [],
-      fadingNote: undefined,
+      toasts: [],
       sessionsTrackList: undefined,
       isWindowFocused: documentReportsWindowFocus(options.ownerDocument ?? document),
       mainProcessState: UNREPORTED_MAIN_PROCESS_STATE,
@@ -392,22 +397,29 @@ export class WindowStore {
   }
 
   /**
-   * Show `request` as the window's one fading note, in place of any note showing. Returns the id
-   * {@link takeFadingNote} takes it away by.
+   * Raise `request` as a toast at the bottom of the window's stack. Returns the id
+   * {@link takeToast} takes it away by, or `undefined` when a toast with its key was raised before.
    */
-  public showFadingNote(request: FadingNoteRequest): number {
-    const id = this.#nextFadingNoteId;
-    this.#nextFadingNoteId += 1;
-    this.#store.setState({ fadingNote: { id, ...request } });
+  public showToast(request: ToastRequest): number | undefined {
+    if (request.key !== undefined) {
+      if (this.#raisedToastKeys.has(request.key)) {
+        return undefined;
+      }
+      this.#raisedToastKeys.add(request.key);
+    }
+    const id = this.#nextToastId;
+    this.#nextToastId += 1;
+    this.#store.setState({ toasts: [...this.#store.getState().toasts, { id, ...request }] });
     return id;
   }
 
-  /** Take the note `noteId` away; a note that has already gone or been replaced stays as it is. */
-  public takeFadingNote(noteId: number): void {
-    if (this.#store.getState().fadingNote?.id !== noteId) {
+  /** Take the toast `toastId` away; a toast that has already gone stays gone. */
+  public takeToast(toastId: number): void {
+    const toasts = this.#store.getState().toasts;
+    if (!toasts.some((toast) => toast.id === toastId)) {
       return;
     }
-    this.#store.setState({ fadingNote: undefined });
+    this.#store.setState({ toasts: toasts.filter((toast) => toast.id !== toastId) });
   }
 
   /**

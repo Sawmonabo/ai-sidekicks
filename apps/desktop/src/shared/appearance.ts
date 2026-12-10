@@ -3,6 +3,8 @@
 // and the root element main stamps them on and the renderer keeps current. Main and the renderer
 // both read these values, so they are declared here once.
 
+import type { SettingsFileRepair } from "@ai-sidekicks/contracts/machine/settings";
+
 import { formatPaintedHex } from "./color.js";
 import {
   SYSTEM_SCHEME_PREFERENCE,
@@ -79,6 +81,8 @@ export type SchemeSaveFailure = "noPermission" | "unexplained";
 export interface PaintedAppearance {
   readonly record: AppearanceRecord;
   readonly schemeSaveFailure: SchemeSaveFailure | null;
+  /** What main put back when the appearance file was broken, until the next choice is written. */
+  readonly repair?: SettingsFileRepair | undefined;
 }
 
 /** The part of the record a person chooses; the grounds come from the theme. */

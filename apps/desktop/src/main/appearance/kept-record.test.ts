@@ -69,6 +69,9 @@ function createNativeTheme(): { themeSource: string; shouldUseDarkColors: boolea
   };
 }
 
+/** The time a repair in these cases is stamped with. */
+const REPAIRED_AT = new Date("2026-12-10T21:00:00.000Z");
+
 /** One start: the kept appearance read from this case's file, its reports in `logged`. */
 function startApp(
   operatingSystem: OwnerOnlyFileOperatingSystem,
@@ -79,6 +82,7 @@ function startApp(
       filePath,
       log: { write: (entry) => logged.push(entry) },
       operatingSystem,
+      now: () => REPAIRED_AT,
     }),
     nativeTheme: nativeTheme as never,
   });
@@ -100,7 +104,7 @@ function startOverHeldWrites(nativeTheme = createNativeTheme()) {
   let fileRecord: AppearanceRecord = DEFAULT_APPEARANCE_RECORD;
   const appearance = new KeptAppearance({
     file: {
-      readSync: () => DEFAULT_APPEARANCE_RECORD,
+      readSync: () => ({ record: DEFAULT_APPEARANCE_RECORD }),
       write: (record) =>
         new Promise<void>((resolve, reject) => {
           const land = (): void => {
@@ -130,13 +134,14 @@ for (const { title, operatingSystem, canRunHere } of folderFlushAnswers()) {
   describe.skipIf(!canRunHere)(`the appearance record ${title}`, () => {
     it("flushes the folder after a choice's write and a repair only where the system answers so", async () => {
       const flushes = operatingSystem.flushesFolderAfterRename ? 1 : 0;
+      // A choice writes the record and its last good copy.
       await startApp(operatingSystem).choose(CHOICE, GROUNDS);
-      expect(folderOpenCount()).toBe(flushes);
+      expect(folderOpenCount()).toBe(2 * flushes);
 
-      // A broken file is rewritten in the same start, through the synchronous write.
+      // A broken file is put back in the same start, through the synchronous write.
       await writeFile(filePath, "{ theme", "utf8");
       startApp(operatingSystem);
-      expect(folderOpenCount()).toBe(2 * flushes);
+      expect(folderOpenCount()).toBe(3 * flushes);
     });
 
     it("is kept across a restart and drives the next start's first frame and stamp", async () => {
@@ -165,19 +170,26 @@ for (const { title, operatingSystem, canRunHere } of folderFlushAnswers()) {
       );
     });
 
-    it.each([
-      ["not JSON", "{ theme"],
-      ["refused by the schema", JSON.stringify({ ...CHOICE, grounds: { light: "red", dark: "" } })],
-      ["off the text sizes", JSON.stringify({ ...CHOICE, textSize: 17, grounds: GROUNDS })],
-      [
-        "past the widest transcript",
-        JSON.stringify({ ...CHOICE, transcriptWidth: 75, grounds: GROUNDS }),
-      ],
-    ])("reads a file that is %s as the default, and rewrites it so", async (_case, fileText) => {
-      await writeFile(filePath, fileText, "utf8");
+    it("puts back the last good copy of a broken file, keeps the broken one, and says so", async () => {
+      const picked = { ...CHOICE, grounds: GROUNDS };
+      await new AppearanceRecordFile({
+        filePath,
+        log: { write: (entry) => logged.push(entry) },
+        operatingSystem,
+        now: () => REPAIRED_AT,
+      }).write(picked);
+      await writeFile(filePath, "{ theme", "utf8");
 
-      expect(startApp(operatingSystem).record).toStrictEqual(DEFAULT_APPEARANCE_RECORD);
-      expect(JSON.parse(await readFile(filePath, "utf8"))).toStrictEqual(DEFAULT_APPEARANCE_RECORD);
+      const kept = startApp(operatingSystem);
+
+      expect(kept.record).toStrictEqual(picked);
+      expect(kept.painted.repair).toStrictEqual({
+        repairedAt: REPAIRED_AT.toISOString(),
+        cause: "unparsable",
+        restoredFrom: "lastGoodCopy",
+      });
+      expect(JSON.parse(await readFile(filePath, "utf8"))).toStrictEqual(picked);
+      await expect(readFile(`${filePath}.bad`, "utf8")).resolves.toBe("{ theme");
       expect((await stat(filePath)).mode & 0o777).toBe(0o600);
       expect(logged).toMatchObject([{ level: "warning", source: "main/appearance" }]);
     });

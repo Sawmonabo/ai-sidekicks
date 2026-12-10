@@ -97,19 +97,6 @@
   padding: var(--meridian-space-3) var(--meridian-space-4) 0;
 }
 
-/* --- Notice ------------------------------------------------------------ */
-
-/* One line about the window itself, above the banners, with its one control beside the words. */
-.meridian-frame__notice {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--meridian-space-2);
-  align-items: center;
-  margin: 0;
-  padding: var(--meridian-space-3) var(--meridian-space-4) 0;
-  font-size: var(--meridian-text-sm);
-}
-
 /* --- Banner ------------------------------------------------------------ */
 
 /* One banner, as one element of the column above. */

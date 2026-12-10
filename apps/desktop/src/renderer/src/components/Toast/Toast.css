@@ -1,0 +1,91 @@
+/*
+ * The window's toasts: raised boxes stacked upward from the window's bottom right, the newest at
+ * the bottom. The stack sets no stacking level of its own: the frame draws it after the regions
+ * that hold its content, each its own stacking layer, so it paints over them, and under every
+ * dialog and hover label, which the page's body holds after the frame. A box is as wide as its
+ * words up to a reading measure; long words wrap rather than run out of it, and the line breaks
+ * its words carry stay. Every value is a Meridian token but the 1px hairline, which stays a pixel
+ * at every text size, and the measure, counted in characters.
+ */
+.meridian-toast-stack {
+  position: fixed;
+  inset-block-end: var(--meridian-space-6);
+  inset-inline-end: var(--meridian-space-6);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--meridian-space-2);
+  max-inline-size: min(64ch, calc(100% - 2 * var(--meridian-space-6)));
+}
+
+.meridian-toast {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--meridian-space-3);
+  inline-size: fit-content;
+  max-inline-size: 100%;
+  padding: var(--meridian-space-2) var(--meridian-space-3);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-lg);
+  background: var(--meridian-surface-raised);
+  box-shadow: var(--meridian-shadow-float);
+  color: var(--meridian-text);
+  font-size: var(--meridian-text-sm);
+  transition: opacity var(--meridian-motion-settle) var(--meridian-ease-settle);
+}
+
+@starting-style {
+  .meridian-toast {
+    opacity: 0;
+  }
+}
+
+.meridian-toast[data-fading] {
+  opacity: 0;
+}
+
+.meridian-toast__words {
+  min-inline-size: 0;
+}
+
+.meridian-toast__title,
+.meridian-toast__detail {
+  margin: 0;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+/* Nothing is left to fix, so the line under the title is gray. */
+.meridian-toast[data-ink="settled"] .meridian-toast__detail {
+  color: var(--meridian-text-muted);
+}
+
+/* An act that was not done: something is left to do, so the title takes a refused line's ink. */
+.meridian-toast[data-ink="refused"] .meridian-toast__title {
+  color: var(--meridian-red-text);
+}
+
+.meridian-toast__act {
+  flex: none;
+}
+
+.meridian-toast__close {
+  box-sizing: border-box;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  inline-size: 1.5rem;
+  block-size: 1.5rem;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--meridian-radius-sm);
+  background: transparent;
+  color: var(--meridian-text-muted);
+  cursor: pointer;
+}
+
+.meridian-toast__close:hover {
+  background: var(--meridian-surface);
+  color: var(--meridian-text);
+}

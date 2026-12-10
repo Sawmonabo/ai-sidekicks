@@ -119,7 +119,9 @@ export class KeybindingOverrideStore {
   #recording = false;
   #snapshot: KeybindingSnapshot | undefined;
   #hydrationRefusals: readonly KeybindingHydrationRefusal[] = [];
-  #readRefusal: Refusal | undefined;
+  /** The ordinal of the failed read this window runs on the shipped chords after, if any. */
+  #unreadKeyboardMapRead: number | undefined;
+  #failedKeyboardMapReads = 0;
   #repair: KeyboardMapReading["repair"];
   #isKeyboardMapRead = false;
   #hydrationsInFlight = 0;
@@ -166,12 +168,15 @@ export class KeybindingOverrideStore {
     return this.#hydrationRefusals;
   }
 
-  /** Why the stored map could not be read, while this window runs on the shipped chords. */
-  public get readRefusal(): Refusal | undefined {
-    return this.#readRefusal;
+  /**
+   * The ordinal of the failed read this window runs on the shipped chords after, or `undefined`
+   * while the stored map was read; each failed read takes the next number.
+   */
+  public get unreadKeyboardMapRead(): number | undefined {
+    return this.#unreadKeyboardMapRead;
   }
 
-  /** The repair main made when the stored map was unusable (shipped chords written out again). */
+  /** The repair main made when the stored map was broken: what it put back, until the next write. */
   public get repair(): KeyboardMapReading["repair"] {
     return this.#repair;
   }
@@ -189,7 +194,7 @@ export class KeybindingOverrideStore {
    * Attaches this machine's keyboard map and reads the overrides back. The map is attached before
    * the await so a rebinding made meanwhile is written. Entries for unregistered commands are
    * skipped; each other entry is admitted against the entries admitted before it, so the result
-   * is installable. A failed read keeps the shipped chords and sets {@link readRefusal}.
+   * is installable. A failed read keeps the shipped chords and sets {@link unreadKeyboardMapRead}.
    *
    * Two guards: the round orders the read against a rebinding, and the map identity orders it
    * against a bridge replacement, so a reading installs only into the map it was read from.
@@ -203,13 +208,9 @@ export class KeybindingOverrideStore {
       reading = await keyboardMap.read();
     } catch {
       this.#answerHydration();
-      // Main's message can name a local path, which a refusal's detail never carries.
       if (round.isCurrent && this.#keyboardMap === keyboardMap) {
-        this.#readRefusal = refuseKeyboardMap(
-          "keyboard-map-unread",
-          "The keyboard map could not be read, so this window " +
-            "uses the chords the app ships with until it is opened again.",
-        );
+        this.#failedKeyboardMapReads += 1;
+        this.#unreadKeyboardMapRead = this.#failedKeyboardMapReads;
       }
       this.#publish();
       return;
@@ -242,7 +243,7 @@ export class KeybindingOverrideStore {
     }
     this.#overrides = admitted;
     this.#hydrationRefusals = refusals;
-    this.#readRefusal = undefined;
+    this.#unreadKeyboardMapRead = undefined;
     this.#repair = reading.repair;
     this.#publish();
   }
@@ -383,7 +384,7 @@ export const keybindingOverrides: KeybindingOverrideStore = new KeybindingOverri
 });
 
 /** Why the keyboard map itself, rather than one chord, was refused. */
-type KeyboardMapRefusalCode = "keyboard-map-unread" | "keyboard-map-unsaved";
+type KeyboardMapRefusalCode = "keyboard-map-unsaved";
 
 function refuseKeyboardMap(code: KeyboardMapRefusalCode, detail: string): Refusal {
   return refuse(KEYBINDING_OVERRIDE_REFUSAL_ORIGIN, code, detail);

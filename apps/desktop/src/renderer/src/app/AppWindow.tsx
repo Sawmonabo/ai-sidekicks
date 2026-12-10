@@ -9,7 +9,7 @@
 // Everything below reads the window it is in from `OwnerWindowProvider`, and runs its frame work
 // on that window's own paint through `WindowClockProvider`.
 
-import { useCallback, type ReactNode } from "react";
+import { useCallback } from "react";
 import { createPortal } from "react-dom";
 
 import { WindowHoverLabel } from "#renderer/components/HoverLabel/WindowHoverLabel.js";
@@ -69,8 +69,6 @@ export interface AppWindowProps {
   readonly appTitle: string;
   /** Whether the service has answered since the app opened; it never goes back to false. */
   readonly hasServiceAnswered: boolean;
-  /** One line about the window itself, drawn above its banners. */
-  readonly notice?: ReactNode;
 }
 
 /**
@@ -184,7 +182,6 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
       onCycleColorScheme={cycleColorScheme}
       isUpdateStaged={isUpdateStaged(updateReading.reading)}
       isUnderBootCover={!hasServiceAnswered}
-      notice={props.notice}
       onWindowFloorChange={(floor) => {
         bridge.window.setMinimumSize(props.openWindow.windowId, floor).catch((failure: unknown) => {
           recordRejectedRequest("app/AppWindow", "minimum-size-not-set", failure);
