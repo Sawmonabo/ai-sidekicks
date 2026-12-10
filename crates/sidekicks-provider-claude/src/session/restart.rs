@@ -580,11 +580,22 @@ impl ClaudeSessionRestarts {
         live: &Arc<LiveClaudeSession>,
         is_recorded: bool,
     ) -> Option<ClaudeResumeAnswer> {
+        let (_relaunching, relaunch) = self.retire_for_relaunch(live).await?;
+        Some(self.resume(relaunch, is_recorded).await)
+    }
+
+    // Ends `live`'s process the way a close does, its conversation kept, and answers the resume
+    // composed from it, beside the mark that holds the session relaunching until it drops; `None`,
+    // with nothing ended, once the process is no longer the session's or the daemon stops.
+    async fn retire_for_relaunch(
+        &self,
+        live: &Arc<LiveClaudeSession>,
+    ) -> Option<(ClaudeRelaunchMark<'_>, Option<ResumeSessionParams>)> {
         let close = self.begin_own_close(live)?;
-        let _relaunching = self.mark_relaunching(live.session_id);
+        let relaunching = self.mark_relaunching(live.session_id);
         let relaunch = compose_claude_relaunch(live);
         self.retire_keeping_conversation(close, live).await;
-        Some(self.resume(relaunch, is_recorded).await)
+        Some((relaunching, relaunch))
     }
 
     // Takes `live`'s slot for a close that keeps its conversation; `None` once the process is no

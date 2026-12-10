@@ -65,8 +65,9 @@ pub(crate) struct ClaudeAccountLanding {
     pub(crate) is_replaced: bool,
 }
 
-/// The binding a session's lead runs on, which a relaunch onto another account moves before it
-/// starts, so the binding the relaunch records carries the account its process starts on.
+/// The binding a session's lead runs on, which a relaunch onto another account moves once the old
+/// process has ended and before the new one starts, so nothing the old process charged lands on the
+/// new account and the binding the relaunch records carries the account its process starts on.
 pub(crate) struct ClaudeLegBinding {
     /// Where the move is written.
     pub(crate) bindings: Arc<dyn RuntimeBindingWriter>,
@@ -111,8 +112,8 @@ impl ClaudeSessionRestarts {
     /// process the way a close does and resuming its conversation by id on that account, as a
     /// relaunch does, so the new process starts with that account's sign-in: an idle session at
     /// once, a busy one when its turn settles or a command's hold on it is let go with no turn of
-    /// its own, one relaunch of the session at a time. `leg` moves onto the account just before the
-    /// relaunch, after every frame of the turn it waited for. A move asked before the relaunch
+    /// its own, one relaunch of the session at a time. `leg` moves onto the account once the old
+    /// process has ended, after every frame it wrote. A move asked before the relaunch
     /// reads its account joins it as [`ClaudeAccountMoveAsker`] says. Answers where the session
     /// landed once its relaunched process runs; fails `provider.unavailable` once the process is no
     /// longer the session's or ended first, as the move of `leg` fails, and with the relaunch's
@@ -217,10 +218,11 @@ impl ClaudeSessionRestarts {
     }
 
     // Relaunches `live` on `provider_account_id`'s account now, under a binding that copies
-    // `leg`'s, and answers that binding on that account. A relaunch that did not land leaves the
-    // session and `leg` on an account that is still registered: back on their own account where
-    // its process is no longer its own, unless that account is gone, and back there too where the
-    // relaunch failed because `provider_account_id` is gone.
+    // `leg`'s, and answers that binding on that account. The move is recorded once the old process
+    // has ended, so a request it ended meanwhile is charged to the account it ran on: a move that
+    // cannot be written then resumes the session on its own account and fails with the write's
+    // failure. A relaunch that did not land leaves the session and `leg` on an account that is
+    // still registered, back on their own where it failed because `provider_account_id` is gone.
     async fn relaunch_now_on_account(
         &self,
         live: &Arc<LiveClaudeSession>,
@@ -229,19 +231,21 @@ impl ClaudeSessionRestarts {
     ) -> Result<ClaudeAccountLanding, DriverError> {
         let session_id = live.session_id;
         let previous = live.admitted_provider_account_id();
-        // Both moved first: the relaunch composes its start from the session's account, and the
-        // binding it records copies the leg's.
-        leg.move_to(provider_account_id.clone()).await?;
-        live.move_admitted_account(provider_account_id.clone());
-        // The relaunch resumes on the build installed now, so a build move that waited lands here.
-        let build_change = lock(&self.table).pending_build_moves.remove(&session_id);
-        let Some(answer) = self.relaunch(live, true).await else {
-            if !self.is_account_gone(&previous).await {
-                live.move_admitted_account(previous.clone());
-                leg.move_to(previous).await?;
-            }
+        let Some((relaunching, mut relaunch)) = self.retire_for_relaunch(live).await else {
             return Err(session_process_unavailable(session_id).into());
         };
+        // The relaunch resumes on the build installed now, so a build move that waited lands here.
+        let build_change = lock(&self.table).pending_build_moves.remove(&session_id);
+        // Both moved before the resume, whose binding copies the leg's.
+        let moved = leg.move_to(provider_account_id.clone()).await;
+        if moved.is_ok() {
+            live.move_admitted_account(provider_account_id.clone());
+            if let Some(relaunch) = relaunch.as_mut() {
+                relaunch.provider_account_id = provider_account_id.clone();
+            }
+        }
+        let answer = self.resume(relaunch, true).await;
+        drop(relaunching);
         let target = provider_account_id.clone();
         let relaunched = match &answer.result {
             DriverResumeResult::Resumed { binding_id, .. } => Ok(ClaudeAccountLanding {
@@ -260,25 +264,30 @@ impl ClaudeSessionRestarts {
                 Err(session_process_unavailable(session_id).into())
             }
         };
-        if relaunched.is_err() {
-            // Moved back before the session reads down, so a run waiting on it never composes
-            // on a target that is gone.
-            if self.is_account_gone(&target).await && !self.is_account_gone(&previous).await {
-                live.move_admitted_account(previous.clone());
-                if let Err(error) = leg.move_to(previous).await {
-                    tracing::warn!(
-                        %session_id,
-                        error = &error as &(dyn Error + 'static),
-                        "a session whose relaunch failed on a removed account was not moved back"
-                    );
-                }
+        let is_resumed = relaunched.is_ok();
+        // Moved back before the session reads down, so a run waiting on it never composes on a
+        // target that is gone.
+        if !is_resumed
+            && moved.is_ok()
+            && self.is_account_gone(&target).await
+            && !self.is_account_gone(&previous).await
+        {
+            live.move_admitted_account(previous.clone());
+            if let Err(error) = leg.move_to(previous).await {
+                tracing::warn!(
+                    %session_id,
+                    error = &error as &(dyn Error + 'static),
+                    "a session whose relaunch failed on a removed account was not moved back"
+                );
             }
+        }
+        if !is_resumed {
             self.report_gone(session_id);
         }
+        // A move that was not written leaves the session resumed on its own account.
+        let relaunched = moved.and(relaunched);
         self.record_relaunch(session_id, answer).await?;
-        if relaunched.is_ok()
-            && let Some(change) = &build_change
-        {
+        if is_resumed && let Some(change) = &build_change {
             self.post_build_update(session_id, change).await;
         }
         relaunched

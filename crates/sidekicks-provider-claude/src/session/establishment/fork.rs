@@ -140,7 +140,7 @@ impl ClaudeSessionEstablishment {
                     }],
                 ))
                 .await?;
-                superseded_lead = self.release_superseded_turn(&predecessor);
+                superseded_lead = self.release_superseded_turn(&predecessor).await;
                 Ok(())
             })
             .await;
@@ -177,17 +177,26 @@ impl ClaudeSessionEstablishment {
 
     // What the predecessor a fork replaces holds of the session's turn, let go once the fork's
     // binding moved and before the fork is installed, so nothing the fork takes from its install
-    // on goes with it: every hold on the turn, a command's included, goes with the helpers' routes
-    // and the written messages, and a compaction the predecessor was asked for answers that its
-    // binding is lost. Answers the run that led the turn, whose binding stays for a close that
+    // on goes with it: a compaction the predecessor was in lands its row and the session reads as
+    // no longer compacting, every hold on the turn, a command's included, goes with the helpers'
+    // routes and the written messages, and a compaction the predecessor was asked for answers that
+    // its binding is lost. Answers the run that led the turn, whose binding stays for a close that
     // takes the session meanwhile, until it ends failed once the fork is adopted.
-    fn release_superseded_turn(
+    async fn release_superseded_turn(
         &self,
         predecessor: &Arc<LiveClaudeSession>,
     ) -> Option<ClaudeBoundRun> {
         let session_id = predecessor.session_id;
         // Marked first, so no turn the predecessor starts after the release takes the turn again.
         self.slots.mark_predecessor_released(predecessor);
+        // Settled while its run still leads, and before the fork can report a compaction of its
+        // own: the stream is the predecessor's until the fork's adoption puts in its own.
+        if let Some(stream) = self.streams.get(session_id) {
+            self.task_services
+                .delivery
+                .settle_compaction_at_exit(&stream)
+                .await;
+        }
         let lead = self.routes.lead_run_on(session_id);
         self.routes.retire_run_routes(session_id);
         self.routes.retire_child_routes(session_id);
@@ -201,9 +210,10 @@ impl ClaudeSessionEstablishment {
 
     // The predecessor once its fork is adopted: `lead`, the run whose turn it held, ends failed
     // and is forgotten, and it is stopped at once, so neither its running turn nor what it queued
-    // writes into the conversation it leaves; the presses its bindings held are let go, and a move
+    // writes into the conversation it leaves; the presses its bindings held are let go, a move
     // parked for the turn it held starts on the fork, as no turn's settlement follows that turn's
-    // release.
+    // release, and the fork's context is read, since Claude Code answers that read with no turn
+    // and the figure the session shows is the predecessor's until then.
     async fn stop_superseded(&self, predecessor: &LiveClaudeSession, lead: Option<ClaudeBoundRun>) {
         let session_id = predecessor.session_id;
         if let Some(lead) = lead {
@@ -218,6 +228,9 @@ impl ClaudeSessionEstablishment {
             self.task_services
                 .restarts
                 .start_moves_waiting_for_turn(&fork);
+            self.task_services
+                .context_readings
+                .request_read(&fork, None);
         }
     }
 

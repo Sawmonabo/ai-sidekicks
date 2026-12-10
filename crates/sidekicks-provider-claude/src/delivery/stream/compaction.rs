@@ -227,8 +227,8 @@ impl ClaudeDeliveryStream {
     }
 
     /// Lands the row of a boundary whose summary never came, says the session no longer compacts
-    /// and forgets the session's own `/compact`, as its process is gone.
-    pub(super) async fn settle_compaction_at_exit(&self, session: &ClaudeSessionStream) {
+    /// and forgets the session's own `/compact`, as its process is gone or a fork took its place.
+    pub(crate) async fn settle_compaction_at_exit(&self, session: &ClaudeSessionStream) {
         let pending = {
             let mut reading = lock(&session.compaction);
             reading.command_uuid = None;
