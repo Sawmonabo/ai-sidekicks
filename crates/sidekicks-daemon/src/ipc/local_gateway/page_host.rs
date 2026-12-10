@@ -31,19 +31,23 @@ pub(crate) struct PageHostRole {
 struct PageHostHolder {
     transport: TransportId,
     calls: Arc<OutboundCalls>,
+    /// The connection's claiming calls still running.
+    claims_running: usize,
+    /// Whether one of the connection's claiming calls succeeded, which keeps the role.
+    has_claim_succeeded: bool,
 }
 
 impl PageHostRole {
     /// Gives the role to `transport` unless another connection holds it; the holder asking again
-    /// keeps it. Answers whether this claim took the role anew. Fails with `auth.callerRefused`
-    /// when `is_page_host_caller` is false, and with `preview.pageHost.alreadyHeld` while another
-    /// connection holds it.
+    /// keeps it. Each claim is settled with [`Self::settle_claim`] once its call answers. Fails
+    /// with `auth.callerRefused` when `is_page_host_caller` is false, and with
+    /// `preview.pageHost.alreadyHeld` while another connection holds it.
     pub(crate) fn claim(
         &self,
         transport: TransportId,
         calls: &Arc<OutboundCalls>,
         is_page_host_caller: bool,
-    ) -> Result<bool, DomainError> {
+    ) -> Result<(), DomainError> {
         if !is_page_host_caller {
             return Err(DomainError::new(
                 "Only the desktop's signed client holds the page host",
@@ -51,19 +55,38 @@ impl PageHostRole {
             ));
         }
         let mut holder = lock(&self.holder);
-        match holder.as_ref() {
+        match holder.as_mut() {
             Some(held) if held.transport != transport => Err(DomainError::new(
                 "Another connection holds the page host",
                 RefusalCode::PreviewPageHostAlreadyHeld,
             )),
-            Some(_held) => Ok(false),
+            Some(held) => {
+                held.claims_running += 1;
+                Ok(())
+            }
             None => {
                 *holder = Some(PageHostHolder {
                     transport,
                     calls: Arc::clone(calls),
+                    claims_running: 1,
+                    has_claim_succeeded: false,
                 });
-                Ok(true)
+                Ok(())
             }
+        }
+    }
+
+    /// Settles one of `transport`'s claims as its call answers: the role is given back only when
+    /// the last running claim failed and none of the connection's claims succeeded.
+    pub(crate) fn settle_claim(&self, transport: TransportId, is_success: bool) {
+        let mut holder = lock(&self.holder);
+        let Some(held) = holder.as_mut().filter(|held| held.transport == transport) else {
+            return;
+        };
+        held.claims_running = held.claims_running.saturating_sub(1);
+        held.has_claim_succeeded |= is_success;
+        if held.claims_running == 0 && !held.has_claim_succeeded {
+            *holder = None;
         }
     }
 

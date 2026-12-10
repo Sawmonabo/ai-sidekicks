@@ -143,8 +143,8 @@ struct PendingCall {
     slotless_replies: Arc<Semaphore>,
     /// What the handler left to run once its result is queued.
     after_reply: AfterReply,
-    /// Whether this call took the page-host role anew, which a failed call gives back.
-    takes_page_host: bool,
+    /// Whether this call claims the page-host role, which its answer settles.
+    claims_page_host: bool,
 }
 
 /// Serves one accepted connection until it closes, its replies and streams going out through
@@ -570,26 +570,23 @@ impl ConnectionReader {
             return;
         };
         // The role is taken before the handler runs, so a second connection never reaches it; a
-        // signed build gives it only to the desktop's client its signature admitted. A claim that
-        // took the role anew gives it back if its call fails.
-        let mut takes_page_host = false;
-        if is_page_host_claim(&request.method) {
+        // signed build gives it only to the desktop's client its signature admitted. The role goes
+        // back once every claim of the connection has failed.
+        let claims_page_host = is_page_host_claim(&request.method);
+        if claims_page_host {
             let is_page_host_caller = !self.is_signed_build
                 || self
                     .services
                     .negotiator
                     .is_admitted_by_signature(self.transport);
-            match self
-                .services
-                .page_host
-                .claim(self.transport, &self.outbound, is_page_host_caller)
+            if let Err(refusal) =
+                self.services
+                    .page_host
+                    .claim(self.transport, &self.outbound, is_page_host_caller)
             {
-                Ok(is_new) => takes_page_host = is_new,
-                Err(refusal) => {
-                    let place = permit.or_else(|| reserve.place.take());
-                    self.reply(refused(refusal), id, place);
-                    return;
-                }
+                let place = permit.or_else(|| reserve.place.take());
+                self.reply(refused(refusal), id, place);
+                return;
             }
         }
         let is_subscribe = self
@@ -630,7 +627,7 @@ impl ConnectionReader {
             cancel_table: Arc::clone(&self.cancel_table),
             slotless_replies: Arc::clone(&self.slotless_replies),
             after_reply,
-            takes_page_host,
+            claims_page_host,
         };
         tokio::spawn(pending.answer(answer));
     }
@@ -668,6 +665,11 @@ impl PendingCall {
     async fn answer(mut self, answer: BoxFuture<'static, Result<Reply, DispatchError>>) {
         let outcome = answer.await;
         self.cancel_table.remove(&self.id, self.call);
+        if self.claims_page_host {
+            self.services
+                .page_host
+                .settle_claim(self.transport, outcome.is_ok());
+        }
         if self.permit.is_none() {
             let place = match Arc::clone(&self.slotless_replies).try_acquire_owned() {
                 Ok(place) => place,
@@ -737,18 +739,13 @@ impl PendingCall {
                         .await;
                 }
             }
-            Err(error) => {
-                if self.takes_page_host {
-                    self.services.page_host.release(self.transport);
-                }
-                push_error_reply(
-                    &self.outbox,
-                    &self.close,
-                    CallFailure::Dispatch(error),
-                    self.id,
-                    self.permit,
-                );
-            }
+            Err(error) => push_error_reply(
+                &self.outbox,
+                &self.close,
+                CallFailure::Dispatch(error),
+                self.id,
+                self.permit,
+            ),
         }
     }
 }
