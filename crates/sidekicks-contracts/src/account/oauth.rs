@@ -27,6 +27,8 @@ use crate::wire::text::{FreeFormText, pattern_text};
 ts_constants! {
     /// The one client id the service sends and the control plane accepts.
     pub const OAUTH_CLIENT_ID: &str = "sidekicks";
+    /// The longest token the revoke reads, in code points; either token is far shorter.
+    pub const OAUTH_REVOKED_TOKEN_MAX_LEN: usize = 4096;
 }
 
 /// A PKCE challenge, a `state`, a code or a `DPoP` key thumbprint: 32 bytes in unpadded base64url.
@@ -39,6 +41,10 @@ pattern_text! {
     /// A pushed authorization request's single-use handle: the RFC 9126 `urn` prefix and 32 random
     /// bytes in unpadded base64url.
     pub struct OAuthRequestUri("^urn:ietf:params:oauth:request_uri:[A-Za-z0-9_-]{43}$");
+
+    /// The token a revoke names: a refresh or an access token, or any other printable text, which
+    /// the revoke answers alike (RFC 7009 §2.2).
+    pub struct OAuthRevokedToken("^[!-~]+$", max = OAUTH_REVOKED_TOKEN_MAX_LEN) redacted;
 }
 
 literal! {
@@ -57,8 +63,16 @@ literal! {
     /// The one token type the control plane issues: bound to a `DPoP` key.
     pub enum OAuthTokenTypeDpop = "DPoP";
 
-    /// The one token kind the service revokes.
-    pub enum OAuthRefreshTokenHint = "refresh_token";
+}
+
+/// The kind of token a revoke names, as RFC 7009 §2.1 lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthTokenTypeHint {
+    /// An access token.
+    AccessToken,
+    /// A refresh token.
+    RefreshToken,
 }
 
 literal! {
@@ -224,20 +238,21 @@ pub struct OAuthRefreshTokenResponse {
     pub refresh_token: RefreshToken,
 }
 
-/// The revoke's form, posted to `/oauth/revoke`; it revokes the refresh token's family.
+/// The revoke's form, posted to `/oauth/revoke`: a refresh token revokes its family, an access
+/// token itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[garde(allow_unvalidated)]
 pub struct OAuthRevokeRequest {
-    /// The refresh token.
-    pub token: RefreshToken,
-    /// `refresh_token`; optional, as RFC 7009 §2.1 has it.
+    /// The token revoked.
+    pub token: OAuthRevokedToken,
+    /// Which kind the token is; optional, as RFC 7009 §2.1 has it.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
-    #[schemars(with = "OAuthRefreshTokenHint")]
-    pub token_type_hint: Option<OAuthRefreshTokenHint>,
+    #[schemars(with = "OAuthTokenTypeHint")]
+    pub token_type_hint: Option<OAuthTokenTypeHint>,
     /// `sidekicks`.
     pub client_id: OAuthClientId,
 }
@@ -306,6 +321,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           own snake_case, with an unknown member ignored.",
     definitions: &[
         Definition::read::<OAuthRequestUri>(),
+        Definition::read::<OAuthRevokedToken>(),
+        Definition::read::<OAuthTokenTypeHint>(),
         Definition::read::<OAuthPushedAuthorizationRequest>(),
         Definition::read::<OAuthPushedAuthorizationResponse>(),
         Definition::read::<OAuthAuthorizationCodeRequest>(),

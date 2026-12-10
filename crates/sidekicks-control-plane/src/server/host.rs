@@ -12,7 +12,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderValue, Response};
 use axum::response::IntoResponse;
-use axum::routing::post;
+use axum::routing::on;
 use futures_util::future::{Either, select};
 use tower_service::Service;
 use worker::send::{SendFuture, SendWrapper};
@@ -101,11 +101,11 @@ pub(crate) async fn serve(mut request: HttpRequest, env: Env) -> Response<Body> 
 fn build_router(env: &Env) -> Router {
     let stateless = build_stateless_routers(|name| read_setting(env, name));
     let env = SendWrapper::new(env.clone());
-    let forward = post(move |request: Request| forward_to_account_object(env.clone(), request));
+    let forward = move |request: Request| forward_to_account_object(env.clone(), request);
     let account = list_account_route_paths()
         .iter()
-        .fold(Router::new(), |router, path| {
-            router.route(path, forward.clone())
+        .fold(Router::new(), |router, (method, path)| {
+            router.route(path, on(*method, forward.clone()))
         });
     router::build_router(account, stateless)
 }

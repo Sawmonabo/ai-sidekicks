@@ -21,7 +21,7 @@ ignored = [
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-axum.workspace = true
+axum = { workspace = true, features = ["form"] }
 base64.workspace = true
 garde.workspace = true
 getrandom.workspace = true

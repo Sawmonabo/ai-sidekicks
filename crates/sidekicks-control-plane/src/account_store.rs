@@ -49,7 +49,8 @@ CREATE TABLE revoked_jtis (
   family_id        TEXT NOT NULL,
   revoked_at       INTEGER NOT NULL DEFAULT (unixepoch()),
   reason           TEXT NOT NULL
-                   CHECK(reason IN ('signOut', 'refreshReuse', 'deviceRevoked', 'accountDeleted')),
+                   CHECK(reason IN ('signOut', 'refreshReuse', 'codeReuse', 'deviceRevoked',
+                                    'accountDeleted', 'unusedExpiry')),
   expires_at       INTEGER NOT NULL
 ) STRICT;
 
@@ -62,7 +63,8 @@ CREATE TABLE revoked_token_families (
   user_id          TEXT NOT NULL REFERENCES users(id),
   revoked_at       INTEGER NOT NULL DEFAULT (unixepoch()),
   reason           TEXT NOT NULL
-                   CHECK(reason IN ('signOut', 'refreshReuse', 'deviceRevoked', 'accountDeleted'))
+                   CHECK(reason IN ('signOut', 'refreshReuse', 'codeReuse', 'deviceRevoked',
+                                    'accountDeleted', 'unusedExpiry'))
 ) STRICT;
 
 CREATE INDEX idx_revoked_families_user ON revoked_token_families(user_id);
@@ -72,7 +74,9 @@ CREATE TABLE refresh_token_families (
   user_id          TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   cnf_jkt          TEXT NOT NULL,
   current_jti      TEXT NOT NULL,
+  previous_jti     TEXT,
   issued_at        INTEGER NOT NULL DEFAULT (unixepoch()),
+  rotated_at       INTEGER,
   last_traded_at   INTEGER
 ) STRICT;
 
@@ -105,6 +109,7 @@ CREATE TABLE authorization_requests (
   pending_identity_ref TEXT,
   pending_display_name TEXT,
   first_passkey_proof  TEXT,
+  challenge_nonce      TEXT,
   created_at           INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
 

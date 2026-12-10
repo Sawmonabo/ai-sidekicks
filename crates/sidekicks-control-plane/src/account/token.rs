@@ -3,4 +3,5 @@
 
 pub(crate) mod dpop_proof;
 pub mod issuer;
+pub(crate) mod refresh_family;
 mod signed_in;

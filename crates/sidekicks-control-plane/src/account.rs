@@ -1,14 +1,16 @@
 //! The account's routes and what they keep: the passkey relying party and the tokens it issues.
-//! Every route over the store is one POST at `/<its wire name>`, served by the account's one
-//! writer: the account object on the Workers relay, the relay's process on the Compose relay. The
-//! routes that read no store are GETs each host's edge serves itself.
+//! Every route over the store is served by the account's one writer: the account object on the
+//! Workers relay, the relay's process on the Compose relay; a JSON call is one POST at
+//! `/<its wire name>`, an OAuth route a form POST at `/oauth/<its name>`. The routes that read no
+//! store are GETs each host's edge serves itself.
 
 use std::error::Error;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::middleware::from_fn_with_state;
-use axum::routing::post;
+use axum::routing::{MethodFilter, post};
+use sidekicks_contracts::account::sign_in::AccountDelete;
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::webauthn::ceremony::{
     WebAuthnAuthenticationOptionsIssue, WebAuthnAuthenticationVerify,
@@ -18,6 +20,7 @@ use sidekicks_contracts::webauthn::credential::WebAuthnCredentialRevoke;
 
 use crate::account::aasa::{APPLE_APP_IDENTIFIER, build_app_site_association_router};
 use crate::account::client_metadata::build_client_metadata_router;
+use crate::account::oauth::{OAUTH_PAR_PATH, OAUTH_REVOKE_PATH, OAUTH_TOKEN_PATH};
 use crate::account::settings::{AccountSettings, SettingError, read_origin};
 use crate::account::token::issuer::TokenIssueError;
 use crate::account::webauthn::authenticator_list::AuthenticatorList;
@@ -32,6 +35,8 @@ use crate::server::router::{ControlPlaneRefusal, RequestId};
 
 pub mod aasa;
 pub(crate) mod client_metadata;
+mod delete;
+mod oauth;
 pub mod settings;
 pub mod token;
 pub(crate) mod user_record;
@@ -103,8 +108,9 @@ impl<S, V, L> AccountRoutes<S, V, L> {
     }
 }
 
-/// Builds the account's routes over `routes`, the four ceremony routes counted by `admission` in
-/// the sign-in group; the host adds the refusal fallbacks after every route it serves.
+/// Builds the account's routes over `routes`, the four ceremony routes and the three OAuth routes
+/// counted by `admission` in the sign-in group; the host adds the refusal fallbacks after every
+/// route it serves.
 pub fn build_account_router<S, V, L, A>(routes: AccountRoutes<S, V, L>, admission: A) -> Router
 where
     S: SharedAccountStore,
@@ -119,11 +125,15 @@ where
     };
     let count = || from_fn_with_state(counted.clone(), rate_limit::<A>);
     let [
-        registration_options,
-        registration_verify,
-        authentication_options,
-        authentication_verify,
-        credential_revoke,
+        (_, registration_options),
+        (_, registration_verify),
+        (_, authentication_options),
+        (_, authentication_verify),
+        (_, credential_revoke),
+        (_, pushed_request),
+        (_, token_request),
+        (_, revoke_request),
+        (_, account_delete),
     ] = list_account_route_paths();
     let router = Router::new()
         .route(
@@ -145,7 +155,20 @@ where
         .route(
             &credential_revoke,
             post(credential::revoke_passkey::<S, V, L>),
-        );
+        )
+        .route(
+            &pushed_request,
+            post(oauth::par::push_authorization_request::<S, V, L>).route_layer(count()),
+        )
+        .route(
+            &token_request,
+            post(oauth::token::issue_token::<S, V, L>).route_layer(count()),
+        )
+        .route(
+            &revoke_request,
+            post(oauth::revoke::revoke_token::<S, V, L>).route_layer(count()),
+        )
+        .route(&account_delete, post(delete::delete_account::<S, V, L>));
     router.with_state(routes)
 }
 
@@ -159,15 +182,32 @@ pub fn build_stateless_routers(read: impl Fn(&'static str) -> Option<String>) ->
     ]
 }
 
-/// The path of each account route, in the order [`build_account_router`] serves them: the
-/// registration options and verify, the sign-in options and verify, and the passkey revoke.
-pub(crate) fn list_account_route_paths() -> [String; 5] {
+/// The method and path of each account route, in the order [`build_account_router`] serves them:
+/// the registration options and verify, the sign-in options and verify, the passkey revoke, the
+/// pushed request, the token, the token revoke and the account's delete.
+pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 9] {
     [
-        route_path::<WebAuthnRegistrationOptionsIssue>(),
-        route_path::<WebAuthnRegistrationVerify>(),
-        route_path::<WebAuthnAuthenticationOptionsIssue>(),
-        route_path::<WebAuthnAuthenticationVerify>(),
-        route_path::<WebAuthnCredentialRevoke>(),
+        (
+            MethodFilter::POST,
+            route_path::<WebAuthnRegistrationOptionsIssue>(),
+        ),
+        (
+            MethodFilter::POST,
+            route_path::<WebAuthnRegistrationVerify>(),
+        ),
+        (
+            MethodFilter::POST,
+            route_path::<WebAuthnAuthenticationOptionsIssue>(),
+        ),
+        (
+            MethodFilter::POST,
+            route_path::<WebAuthnAuthenticationVerify>(),
+        ),
+        (MethodFilter::POST, route_path::<WebAuthnCredentialRevoke>()),
+        (MethodFilter::POST, OAUTH_PAR_PATH.to_owned()),
+        (MethodFilter::POST, OAUTH_TOKEN_PATH.to_owned()),
+        (MethodFilter::POST, OAUTH_REVOKE_PATH.to_owned()),
+        (MethodFilter::POST, route_path::<AccountDelete>()),
     ]
 }
 

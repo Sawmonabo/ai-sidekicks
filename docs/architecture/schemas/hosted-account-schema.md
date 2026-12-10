@@ -96,7 +96,7 @@ Both tables carry `REFERENCES users(id)` for the same reason `devices` does — 
 
 ## Tokens And Sign-In
 
-Backs the hosted account's tokens: `refresh_token_families` holds one row per live sign-in, a machine's or a phone's or browser's, the denylist tables hold what was revoked, `dpop_proof_jtis` holds the DPoP proofs already seen, and `authorization_requests` holds each pending sign-in a machine's service started with a pushed authorization request (RFC 9126). Every revocation — a sign-out, which the service sends to `/oauth/revoke` (RFC 7009), a spent refresh token presented again, a device revoked through the statement chain, the account's deletion — writes the token's `jti` or its whole family to the denylist. A trade is one compare-and-swap on the family's row, `UPDATE refresh_token_families SET current_jti = <new>, last_traded_at = unixepoch() WHERE family_id = <presented family> AND current_jti = <presented jti>`: one row updated is a good trade; no row updated while the family's row exists means the presented `jti` was already spent, which is reuse, so the same transaction deletes the family's row and writes its `revoked_token_families` row; a family with neither a live row nor a revoked row is refused. The swap also settles two trades of one token: the writer runs them one after the other, and only the first updates the row. `refresh_token_families`, the denylist tables and `dpop_proof_jtis` are Plan-015 T6.6's, which checks every proof and every signed-in request against them; `authorization_requests`, the trade, reuse detection and sign-out are T5.4's.
+Backs the hosted account's tokens: `refresh_token_families` holds one row per live sign-in, a machine's or a phone's or browser's, the denylist tables hold what was revoked, `dpop_proof_jtis` holds the DPoP proofs already seen, and `authorization_requests` holds each pending sign-in a machine's service started with a pushed authorization request (RFC 9126). Every revocation — a sign-out, which the service sends to `/oauth/revoke` (RFC 7009) (`signOut`), a spent refresh token presented again (`refreshReuse`), an authorization code presented again (`codeReuse`), a device revoked through the statement chain (`deviceRevoked`), the account's deletion (`accountDeleted`), a family presented after 90 days unused (`unusedExpiry`) — writes the token's `jti` or its whole family to the denylist. A trade reads the family's row and writes it in one step on the one writer (`trade_refresh_token` in `crates/sidekicks-control-plane/src/account/token/refresh_family.rs`): a family on the denylist is refused naming its revoked row's cause; a family with neither a live row nor a revoked row is refused, naming `accountDeleted` when its account is gone; a family untraded for over 90 days since `last_traded_at`, or since `issued_at` when never traded, is revoked as `unusedExpiry`; the presented `current_jti` trades, moving it to `previous_jti` and stamping `rotated_at` and `last_traded_at`; the presented `previous_jti` within 30 seconds of `rotated_at` gets a fresh copy of the current token, nothing moved; any other presented `jti` is reuse, so the same step deletes the family's row and writes its `revoked_token_families` row. Two trades of one token run one after the other on the writer, so only the first moves the row. `refresh_token_families`, the denylist tables and `dpop_proof_jtis` are Plan-015 T6.6's, which checks every proof and every signed-in request against them; `authorization_requests`, the trade, reuse detection and sign-out are T5.4's.
 
 ```sql
 -- Owner: Plan-015 (T6.6, the control plane's tokens)
@@ -106,7 +106,8 @@ CREATE TABLE revoked_jtis (
   family_id        TEXT NOT NULL,                 -- a UUID; the refresh-token rotation family
   revoked_at       INTEGER NOT NULL DEFAULT (unixepoch()),
   reason           TEXT NOT NULL
-                   CHECK(reason IN ('signOut', 'refreshReuse', 'deviceRevoked', 'accountDeleted')),
+                   CHECK(reason IN ('signOut', 'refreshReuse', 'codeReuse', 'deviceRevoked',
+                                    'accountDeleted', 'unusedExpiry')),
   expires_at       INTEGER NOT NULL               -- aligns with the revoked token's natural expiry
 ) STRICT;
 
@@ -117,10 +118,11 @@ CREATE INDEX idx_revoked_jtis_expires ON revoked_jtis(expires_at);
 -- Owner: Plan-015 (T6.6, the control plane's tokens)
 CREATE TABLE revoked_token_families (
   family_id        TEXT PRIMARY KEY,              -- a UUID
-  user_id          TEXT NOT NULL REFERENCES users(id),  -- the family's account: a refresh token has no lifetime of its own, so the row stays for the account's life and is deleted with the account
+  user_id          TEXT NOT NULL REFERENCES users(id),  -- the family's account: a revoked family's row stays for the account's life and is deleted with the account
   revoked_at       INTEGER NOT NULL DEFAULT (unixepoch()),
   reason           TEXT NOT NULL
-                   CHECK(reason IN ('signOut', 'refreshReuse', 'deviceRevoked', 'accountDeleted'))
+                   CHECK(reason IN ('signOut', 'refreshReuse', 'codeReuse', 'deviceRevoked',
+                                    'accountDeleted', 'unusedExpiry'))
 ) STRICT;
 
 CREATE INDEX idx_revoked_families_user ON revoked_token_families(user_id);
@@ -133,8 +135,10 @@ CREATE TABLE refresh_token_families (
   user_id          TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   cnf_jkt          TEXT NOT NULL,                 -- the thumbprint of the DPoP key the family is bound to
   current_jti      TEXT NOT NULL,                 -- the one refresh token of the family that may still be traded
+  previous_jti     TEXT,                          -- the token the last trade replaced, traded again within 30 s of rotated_at for a copy of current_jti
   issued_at        INTEGER NOT NULL DEFAULT (unixepoch()),
-  last_traded_at   INTEGER
+  rotated_at       INTEGER,                       -- when current_jti last replaced previous_jti
+  last_traded_at   INTEGER                        -- the last trade; a family unused 90 days past it, or past issued_at when never traded, ends at its next presentation
 ) STRICT;
 
 CREATE INDEX idx_refresh_token_families_user ON refresh_token_families(user_id);
@@ -168,6 +172,7 @@ CREATE TABLE authorization_requests (
   pending_identity_ref TEXT,                      -- `Create an account`: the user handle minted for the new account
   pending_display_name TEXT,                      -- `Create an account`: the typed `Name`
   first_passkey_proof  TEXT,                      -- `Create an account`: JSON of the first passkey's assertion over a challenge made from a nonce and the PKCE challenge, that nonce and the browser that made it, returned by the token route
+  challenge_nonce      TEXT,                      -- `Create an account`: the nonce of the first passkey's challenge, the latest issue replacing any earlier one
   created_at           INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
 
@@ -178,7 +183,7 @@ CREATE INDEX idx_authorization_requests_expires ON authorization_requests(expire
 
 **Account deletion.** On `revoked_jtis`, `user_id` is nullable + `ON DELETE SET NULL` by design: a user hard-DELETE severs the data-subject link, while the denylist key (`jti`, the PRIMARY KEY — **not** `user_id`) survives to its `expires_at + 24h` reap, so erasure cannot resurrect a revoked access token within its validity window. A `revoked_token_families` row is hard-deleted with its account, in `account.delete`'s inbound-foreign-key closure (Plan-019 CP-019-3): no refresh token of a deleted account can be traded, so nothing is left for the row to block. An `authorization_requests` row approved for the account goes with it (`ON DELETE CASCADE`). Canonical: [Plan-019 D-019-3](../../plans/019-data-retention-export-and-deletion.md), [Spec-020 §Erasure Paths](../../specs/020-data-retention-export-and-deletion.md#erasure-paths); `sidekicks account delete` is the one deletion path; the [Hosted Account Deletion Runbook](../../operations/hosted-account-deletion-runbook.md) is the person's break-glass procedure, run only when they can no longer sign in.
 
-**Retention:** A `revoked_jtis` row is deleted by the first insert 24 hours past its `expires_at`, the access token's own 15-minute expiry, so once another revocation is written the table holds no row past its reap time, and a row past it blocks nothing, since its token no longer verifies. A `revoked_token_families` row has no expiry: the refresh token lasts until sign-out or revocation (see [security-architecture.md §Token revocation](../security-architecture.md#token-revocation)), so a revoked family stays on the denylist for its account's life and goes with the account (`account.delete`). The table grows by one row per sign-out or revocation. A `dpop_proof_jtis` row is one DPoP proof inside its `iat` window, deleted by the first insert after its `expires_at`, so the table holds about the proofs of one window at the request rate; its rows and the time each check adds are measured against [Plan-015](../../plans/015-hosted-account-and-identity.md) T6.6's budget. `refresh_token_families` holds one row per live sign-in, a machine's or a phone's or browser's: a trade updates that row in place, so nothing grows per trade, and the row goes at sign-out or revocation (to the denylist) and with the account (`ON DELETE CASCADE`).
+**Retention:** A `revoked_jtis` row is deleted by the first insert 24 hours past its `expires_at`, the access token's own 15-minute expiry, so once another revocation is written the table holds no row past its reap time, and a row past it blocks nothing, since its token no longer verifies. A `revoked_token_families` row has no expiry: the refresh token lasts until sign-out or revocation or after 90 days unused, when one passkey prompt signs the computer back in (`unusedExpiry`, written at that presentation) (see [security-architecture.md §Token revocation](../security-architecture.md#token-revocation)), so a revoked family stays on the denylist for its account's life and goes with the account (`account.delete`). The table grows by one row per sign-out or revocation. A `dpop_proof_jtis` row is one DPoP proof inside its `iat` window, deleted by the first insert after its `expires_at`, so the table holds about the proofs of one window at the request rate; its rows and the time each check adds are measured against [Plan-015](../../plans/015-hosted-account-and-identity.md) T6.6's budget. `refresh_token_families` holds one row per live sign-in, a machine's or a phone's or browser's: a trade updates that row in place, so nothing grows per trade, and the row goes at sign-out or revocation (to the denylist) and with the account (`ON DELETE CASCADE`).
 
 ---
 
@@ -281,4 +286,4 @@ The database has one writer. On the Workers relay it is the account object, a Du
 | WebAuthn ceremony verification (Plan-015 I-015-8) | The assertion is checked first, since the verifier awaits, against the challenge and the stored counter read without consuming either. Then one step consumes the challenge with its single `DELETE … RETURNING` (the single-use fence) and writes the counter's advance with an update that matches only while the passkey is still its user's and the stored value is below the presented one, or both are 0. Two replays of a cloned authenticator commit one after the other, so the second's update meets the first's advance and is refused |
 | Sign-in approval (Plan-015 T5.4) | Checks the passkey as the authentication verify leg does, consuming the challenge and advancing the counter, then sets the `authorization_requests` row's approved user and authorization code. `Create an account`'s arm refuses when `users` already holds a row, consumes both its challenges, the registration's and the first passkey's assertion's, inserts the user record and its first `webauthn_credentials` row, and then updates the same `authorization_requests` row. The first-passkey arm of the authentication options issue reads the request's row, records its challenge and writes the nonce to that row in one step |
 | Token route (Plan-015 T5.4) | Reads the request's row by its authorization code. When the row's `issued_family_id` is set, the code is presented again: it refuses with `invalid_grant` and revokes that family, deleting its `refresh_token_families` row and writing its `revoked_token_families` row. Otherwise it checks the PKCE verifier and the DPoP proof, writes the new `refresh_token_families` row and sets the request's row's `issued_family_id`, keeping the row until its `code_expires_at` passes |
-| Refresh trade (Plan-015 T5.4) | The compare-and-swap on `refresh_token_families`; on reuse, deletes the family's row and writes its `revoked_token_families` row |
+| Refresh trade (Plan-015 T5.4) | Reads the family's revoked row, then its live row; a gone account with neither answers `accountDeleted`; a family untraded for over 90 days is revoked as `unusedExpiry`; the presented `current_jti` moves to `previous_jti` with `rotated_at` and `last_traded_at` stamped; the presented `previous_jti` within 30 seconds of `rotated_at` gets a copy of the current token, nothing moved; any other presentation is reuse, which deletes the family's row and writes its `revoked_token_families` row |

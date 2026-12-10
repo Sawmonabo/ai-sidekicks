@@ -6,6 +6,7 @@ mod client_metadata;
 mod helpers;
 mod layer;
 mod limiter;
+mod oauth;
 mod refusals;
 mod registration;
 mod sign_in;

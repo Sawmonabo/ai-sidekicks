@@ -53,6 +53,8 @@ pub(crate) struct TokenPair {
     pub(crate) access_token: AccessToken,
     /// The refresh token.
     pub(crate) refresh_token: RefreshToken,
+    /// The family both tokens name.
+    pub(crate) family_id: String,
 }
 
 /// Why a pair could not be issued; the caller reads only a 500.
@@ -86,13 +88,6 @@ pub(crate) struct AccessClaims {
 }
 
 /// What an opened refresh token says.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the refresh-token trade reads what the token it opens says"
-    )
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RefreshClaims {
     /// The account.
@@ -145,33 +140,53 @@ pub(crate) fn issue_token_pair<S: AccountStore>(
     // A UUID's text is its lowercase hyphenated form.
     let family_id = mint_uuid_v7().to_string();
     let refresh_jti = mint_uuid_v7().to_string();
-    let issued_at = write_instant(now);
-
-    let access_jti = mint_uuid_v7().to_string();
-    let mut access = build_claims(user_id, jkt, &access_jti, &family_id, &issued_at)?;
-    access.audience(TOKEN_AUDIENCE)?;
-    access.expiration(&write_instant(now.checked_add(ACCESS_TOKEN_LIFETIME)?))?;
-    access.add_additional("scope", ACCESS_TOKEN_SCOPE)?;
-    let access_token = public::sign(&keys.signing, &access, None, None)?;
-
-    let refresh = build_claims(user_id, jkt, &refresh_jti, &family_id, &issued_at)?;
-    let refresh_token = local::encrypt(&keys.encryption, &refresh, None, None)?;
-
+    let pair = mint_into_family(keys, user_id, jkt, &family_id, &refresh_jti, now)?;
     store.execute(
         "INSERT INTO refresh_token_families (family_id, user_id, cnf_jkt, current_jti, issued_at) \
          VALUES (?1, ?2, ?3, ?4, ?5)",
         &[
-            SqlValue::Text(family_id),
+            SqlValue::Text(family_id.clone()),
             SqlValue::Text(user_id.to_owned()),
             SqlValue::Text(jkt.to_owned()),
             SqlValue::Text(refresh_jti),
             SqlValue::Integer(now.as_second()),
         ],
     )?;
+    Ok(pair)
+}
+
+/// Mints a new access token and a refresh token whose id is `refresh_jti` into the existing
+/// family `family_id`, bound to `jkt` at `now`; it writes no row, so the caller's step moves the
+/// family's row itself.
+pub(crate) fn mint_into_family(
+    keys: &TokenKeys,
+    user_id: &str,
+    jkt: &str,
+    family_id: &str,
+    refresh_jti: &str,
+    now: Timestamp,
+) -> Result<TokenPair, TokenIssueError> {
+    let issued_at = write_instant(now);
+
+    let access_jti = mint_uuid_v7().to_string();
+    let mut access = build_claims(user_id, jkt, &access_jti, family_id, &issued_at)?;
+    access.audience(TOKEN_AUDIENCE)?;
+    access.expiration(&write_instant(now.checked_add(ACCESS_TOKEN_LIFETIME)?))?;
+    access.add_additional("scope", ACCESS_TOKEN_SCOPE)?;
+    let access_token = public::sign(&keys.signing, &access, None, None)?;
+
+    let refresh = build_claims(user_id, jkt, refresh_jti, family_id, &issued_at)?;
+    let refresh_token = local::encrypt(&keys.encryption, &refresh, None, None)?;
     Ok(TokenPair {
         access_token: AccessToken::new(access_token).ok_or(TokenIssueError::Form)?,
         refresh_token: RefreshToken::new(refresh_token).ok_or(TokenIssueError::Form)?,
+        family_id: family_id.to_owned(),
     })
+}
+
+/// Seconds an access token is good, as a token reply's `expires_in` says it.
+pub(crate) fn read_access_token_lifetime() -> u32 {
+    u32::try_from(ACCESS_TOKEN_LIFETIME.as_secs()).expect("fifteen minutes of seconds fits a u32")
 }
 
 /// Verifies `token` as an access token this control plane signed: its signature, issuer,
@@ -198,13 +213,6 @@ pub(crate) fn verify_access_token(
 
 /// Opens `token` as a refresh token this control plane sealed, checking its issuer; it has no
 /// `exp`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the refresh-token trade opens the token it is handed"
-    )
-)]
 pub(crate) fn open_refresh_token(
     keys: &TokenKeys,
     token: &str,
