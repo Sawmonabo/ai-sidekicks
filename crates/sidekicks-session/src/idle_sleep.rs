@@ -295,14 +295,13 @@ impl SessionIdleSleep {
                     .kept_schedules
                     .push(schedule);
             }
-            // Its rows are written again from what did read, so the row that did not goes.
+            // Its rows are written again, a sleeping session's from what did read and an awake
+            // one's at its next store, so the row that did not goes and no resume reads it again.
             for session_id in stored.damaged_sessions {
-                if !awake.contains(&session_id) {
-                    sessions
-                        .entry(session_id)
-                        .or_insert_with(SessionSleep::unknown)
-                        .are_schedules_stored = false;
-                }
+                sessions
+                    .entry(session_id)
+                    .or_insert_with(SessionSleep::unknown)
+                    .are_schedules_stored = false;
             }
             for (session_id, entry) in &mut *sessions {
                 if !matches!(entry.phase, SleepPhase::Asleep) {
