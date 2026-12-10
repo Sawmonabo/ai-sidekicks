@@ -55,6 +55,7 @@ use crate::mcp::session_table::{
 };
 use crate::output_speed::read_codex_declared_tier;
 use crate::permission_level::{codex_repository_root, compose_codex_profile_name};
+use crate::service::command_line::compose_own_thread_unload;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::routing::read_codex_frame_thread_id;
 use crate::service::supervisor::running_turns::CodexTurnLease;
@@ -553,11 +554,11 @@ async fn request_copy_fork(
 }
 
 // The fork of `thread_id` a side question's copy runs on: ephemeral, its turns left out, asking
-// nothing, under the read-only profile. A fork keeps none of the thread's inline profiles, so the
-// copy carries the settings again; every server `loaded`, the fork's own read, names is switched
-// off and no other is sent, so it reaches no tool server. Where `canonical_folder` names the
-// copy's folder's canonical spelling, that folder is marked untrusted, so Codex loads none of its
-// project rules, hooks or config.
+// nothing, under the read-only profile, unloaded as soon as its last client leaves. A fork keeps
+// none of the thread's inline profiles, so the copy carries the settings again; every server
+// `loaded`, the fork's own read, names is switched off and no other is sent, so it reaches no tool
+// server. Where `canonical_folder` names the copy's folder's canonical spelling, that folder is
+// marked untrusted, so Codex loads none of its project rules, hooks or config.
 fn compose_copy_fork(
     settings: &CodexThreadSettings,
     thread_id: String,
@@ -582,6 +583,10 @@ fn compose_copy_fork(
     );
     fork.ephemeral = Some(true);
     fork.exclude_turns = Some(true);
+    let (unload_key, unload_delay) = compose_own_thread_unload();
+    fork.config
+        .get_or_insert_default()
+        .insert(unload_key, unload_delay);
     fork.permissions = Some(compose_codex_profile_name(
         PermissionLevel::Readonly,
         &settings.profile_folders,

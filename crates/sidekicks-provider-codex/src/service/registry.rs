@@ -51,6 +51,7 @@ use crate::service::telemetry_switches::compose_command_telemetry_switches;
 use crate::session::errors::CodexError;
 
 pub(crate) mod account_home_read;
+mod kept_joins;
 pub(crate) mod personal_folder;
 pub(crate) mod terminal_sessions;
 mod transient;

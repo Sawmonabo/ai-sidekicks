@@ -1,7 +1,7 @@
 //! The runs a session's resume named, settled as the provider answered for each before the resumed
-//! binding is recorded. For each lead run the answer names that is still live, the session's
-//! waiting messages are first looked up by their ids in the provider's own record of the run's
-//! conversation, since after a restart nothing remembers which were handed: one it holds is
+//! binding is recorded. For each lead run the answer names that is still live and bound, the
+//! session's waiting messages are first looked up by their ids in the provider's own record of the
+//! run's conversation, since after a restart nothing remembers which were handed: one it holds is
 //! admitted into the run, so no hand sends it again, one it lacks waits for the queue's own hand
 //! under the same id, and an unreadable record has the run finalized as gone with the messages
 //! still waiting for it ended not delivered in the same write, or in one of their own where the
@@ -28,12 +28,12 @@ use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_queue::delivery::{DeliveryError, QueueDelivery};
 use sidekicks_queue::provider_session::resumed_runs::{ResumedRuns, ResumedRunsIngress};
-use sidekicks_session::driver_resolution::{LiveRunDriverError, read_run_driver};
+use sidekicks_session::driver_resolution::{LiveRunDriverError, resolve_live_run_driver};
 use sidekicks_session::interventions::service::InterventionService;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
-use sidekicks_session::run::read::RunStateReader;
+use sidekicks_session::run::read::{RunStateReader, read_run_provider};
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::restart::ResumedRunMove;
 use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions};
@@ -175,12 +175,21 @@ impl ResumedRunsFinalize {
         if message_ids.is_empty() {
             return Ok((answered, None));
         }
-        let driver = read_run_driver::<ResumedRunsFinalizeError>(
-            &self.deps.reads,
-            &self.deps.providers,
-            run_id,
-        )
-        .await?;
+        let bound = self
+            .deps
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, ResumedRunsFinalizeError>(
+                    read_run_provider(reader, &run_id)?.map(|bound| bound.provider),
+                )
+            })
+            .await?;
+        // A message is handed only to a bound run, so a run a stop left before its binding was
+        // written holds none of them.
+        if bound.is_none() {
+            return Ok((answered, None));
+        }
+        let driver = resolve_live_run_driver(&self.deps.providers, run_id, bound)?;
         let found = driver
             .find_taken_messages(FindTakenMessagesParams {
                 session_id,
@@ -497,16 +506,27 @@ mod tests {
     // Each run the answer names is finalized from its own answer: a running run whose turn is gone
     // ends `interrupted` by `daemonRestart`, one whose turn still runs stays `running`, a named run
     // the session no longer holds live is skipped, and a live run the answer leaves out is
-    // untouched. Killed by the finalize handed a fixed `Gone` (the still-running run ends), by a
-    // named run that has ended failing the whole ingress, and by an unnamed run finalized.
+    // untouched. A lead a stop left `starting` before its binding was written, with its message
+    // still waiting, asks no provider's record, since nothing was handed to it, and ends as gone,
+    // its message left waiting.
+    // Killed by the finalize handed a fixed `Gone` (the still-running run ends), by a named run
+    // that has ended failing the whole ingress, by an unnamed run finalized, and by an unbound run's
+    // record asked (the driver of a run with no binding is not found, failing the whole ingress).
     #[tokio::test]
     async fn each_named_run_is_finalized_from_its_own_answer() {
         let fixture = fixture(MockProviderDriver::new()).await;
-        let (gone, still_running, unnamed, ended) =
-            (test_run_id(), test_run_id(), test_run_id(), test_run_id());
+        let (gone, still_running, unnamed, ended, unbound) = (
+            test_run_id(),
+            test_run_id(),
+            test_run_id(),
+            test_run_id(),
+            test_run_id(),
+        );
         for run_id in [gone, still_running, unnamed] {
             fixture.insert_running_turn(run_id).await;
         }
+        insert_run(&fixture.database, fixture.session_id, unbound, "starting");
+        let unbound_item = queue_message(&fixture.log.writer, fixture.session_id, unbound).await;
         let answer = |run_id, turn| ResumedRunAnswer { run_id, turn };
 
         fixture
@@ -515,6 +535,7 @@ mod tests {
                 session_id: fixture.session_id,
                 runs: vec![
                     answer(ended, ProviderTurnAnswer::Gone),
+                    answer(unbound, ProviderTurnAnswer::Gone),
                     answer(gone, ProviderTurnAnswer::Gone),
                     answer(still_running, ProviderTurnAnswer::StillRunning),
                 ],
@@ -522,8 +543,21 @@ mod tests {
             .await
             .expect("the named runs are finalized");
 
-        assert_eq!(stored_run_state(&fixture.database, &gone).0, "interrupted");
-        assert_eq!(fixture.interrupted_trigger(gone), "daemonRestart");
+        for ended_by_restart in [gone, unbound] {
+            assert_eq!(
+                stored_run_state(&fixture.database, &ended_by_restart).0,
+                "interrupted"
+            );
+            assert_eq!(
+                fixture.interrupted_trigger(ended_by_restart),
+                "daemonRestart"
+            );
+        }
+        assert_eq!(
+            fixture.item_state(unbound_item),
+            RecordedQueueItemState::Queued,
+            "a message never handed waits"
+        );
         for left in [still_running, unnamed] {
             assert_eq!(
                 stored_run_state(&fixture.database, &left),

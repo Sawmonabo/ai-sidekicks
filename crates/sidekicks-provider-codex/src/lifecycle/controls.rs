@@ -32,7 +32,6 @@ use sidekicks_provider::driver::contract::params_and_results::{
     ApplyRowValueParams, CompactContextParams, GetCapabilitiesResult, ListModelsParams,
     ListProviderCommandsParams,
 };
-use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::mcp_server::read::{
     McpServersReadRequest, ProviderMcpServersReading,
 };
@@ -161,9 +160,9 @@ impl CodexDriver {
     /// the stored one `params.resume` names, forked on the account's service; answers the copy's
     /// answer once its turn ended with it delivered, or `None` once a close or the shutdown stopped
     /// it. Refused `session.sideQuestion.refused` where Codex's policy refused the turn, and
-    /// `provider.unavailable` in Codex's words where it gave no answer otherwise; fails with
-    /// `CodexError::Transport` with neither a live record nor a resume handle, and as the ask
-    /// fails.
+    /// `provider.unavailable` in Codex's words where it gave no answer otherwise; refused as the
+    /// session's process unavailable with neither a live record nor a resume handle, and fails as
+    /// the ask fails.
     pub(crate) async fn ask_side_question(
         &self,
         params: AskSideQuestionParams,
@@ -204,10 +203,7 @@ impl CodexDriver {
         params: CompactContextParams,
     ) -> Result<CompactionAnswer, DriverError> {
         let session_id = params.session_id;
-        let inbound = self
-            .slots
-            .require_live(session_id)
-            .map_err(|not_live| session_process_unavailable(session_id).with_source(not_live))?;
+        let inbound = self.slots.require_live(session_id)?;
         let Some((mark, reading)) = CodexCompactionMark::begin(&inbound).await? else {
             return Err(DriverError::SessionTurnInFlight { session_id });
         };

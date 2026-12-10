@@ -42,9 +42,12 @@ const CRON: &str = "0 9 * * 1";
 
 // The provider's answer for each run a resume named reaches the resumed runs' ingress before the
 // resumed binding is recorded, whether the driver answers on the binding the queue minted or a
-// process already up answers on its own. Killed by the ingress called after the binding's record
-// (the minted binding has its row as the ingress reads), and by the already-up branch skipping the
-// ingress (its runs never arrive).
+// process already up answers on its own; the run the admission opens the session for is named to
+// the provider, so a process starts for it, but its answer is not settled, since it ran no turn
+// before the restart and its own start follows. Killed by the ingress called after the binding's
+// record (the minted binding has its row as the ingress reads), by the already-up branch skipping
+// the ingress (its runs never arrive), by the admitted run left out of the resume, and by its
+// answer settled (a send after a restart ends its own run as gone).
 #[rstest]
 #[case::minted(false)]
 #[case::already_up(true)]
@@ -52,7 +55,18 @@ const CRON: &str = "0 9 * * 1";
 async fn a_resumes_runs_reach_the_ingress_before_its_binding_is_recorded(
     #[case] is_already_up: bool,
 ) {
-    let opening = Opening::new(Box::new(|_| {}), Box::new(|| {}), |_, _| {}).await;
+    let named = Arc::new(Mutex::new(Vec::new()));
+    let opening = Opening::new(
+        Box::new({
+            let named = Arc::clone(&named);
+            move |params| {
+                lock(&named).extend(params.live_runs.iter().map(|run| run.run_id));
+            }
+        }),
+        Box::new(|| {}),
+        |_, _| {},
+    )
+    .await;
     if is_already_up {
         *lock(&opening.came_up_on) = Some(opening.predecessor_id.clone());
     }
@@ -65,17 +79,20 @@ async fn a_resumes_runs_reach_the_ingress_before_its_binding_is_recorded(
     .expect("the open takes its own lock once")
     .expect("the conversation resumes");
 
-    let gone = |run_id| ResumedRunAnswer {
-        run_id,
-        turn: ProviderTurnAnswer::Gone,
-    };
+    assert!(
+        lock(&named).contains(&opening.run_id),
+        "the admitted run is named to the provider"
+    );
     assert_eq!(
         opening.resumed_runs.taken(),
         [ResumedRuns {
             session_id: opening.session_id,
-            runs: vec![gone(opening.earlier_run_id), gone(opening.run_id)],
+            runs: vec![ResumedRunAnswer {
+                run_id: opening.earlier_run_id,
+                turn: ProviderTurnAnswer::Gone,
+            }],
         }],
-        "the ingress takes every run the resume named, once"
+        "the ingress takes every run from before the resume, once, and not the admitted run"
     );
     assert_eq!(
         *lock(&opening.handed_rows_at_take),

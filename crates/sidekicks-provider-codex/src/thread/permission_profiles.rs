@@ -22,12 +22,14 @@ use crate::config_read::permission_profiles::{
 };
 use crate::lifecycle::naming::lockdown::compose_quiet_overrides;
 use crate::permission_level::{compose_codex_level_settings, compose_codex_profile_name};
+use crate::service::command_line::compose_own_thread_unload;
 use crate::service::supervisor::CodexService;
 use crate::session::detached_conversation::CodexDetachedFrames;
 use crate::session::errors::CodexError;
 use crate::thread::settings::{CodexThreadSettings, CodexThreadSettingsUpdateParams};
 use crate::thread::view::{
-    read_active_permission_profile, read_thread_permission_profile, read_thread_sandbox_type,
+    read_active_permission_profile, read_thread, read_thread_permission_profile,
+    read_thread_sandbox_type,
 };
 use crate::transport::connection::read_codex_object;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
@@ -207,8 +209,9 @@ pub(crate) fn correct_codex_permission_profile_drift(
 /// `None`: one ephemeral conversation, which Codex keeps in no history, started on a connection of
 /// its own on `service` with no permission, sandbox or approval of the daemon's and with each of
 /// `server_names` and every feature switched off, so it starts no tool server and runs no turn; the
-/// connection drops as the read ends, which unloads it. Fails as the connection or the start
-/// fails, Codex's refusal of the settings among them.
+/// connection drops as the read ends, which unloads it at once, and it is marked the driver's own
+/// on the service, so its frames reach no session. Fails as the connection or the start fails,
+/// Codex's refusal of the settings among them.
 pub(crate) async fn read_codex_settings_posture(
     service: &CodexService,
     folder: Option<&Path>,
@@ -216,17 +219,21 @@ pub(crate) async fn read_codex_settings_posture(
 ) -> Result<CodexSettingsPosture, CodexError> {
     let (events, _frames) = CodexDetachedFrames::new();
     let connection = service.open_detached_connection(events).await?;
+    let mut overrides = compose_quiet_overrides(server_names);
+    overrides.push(compose_own_thread_unload());
+    let claim = service.begin_thread_claim();
     let reply = connection
         .request(
             THREAD_START_METHOD,
             &ThreadStartParams {
                 cwd: folder.map(|folder| folder.to_string_lossy().into_owned()),
                 ephemeral: Some(true),
-                config: Some(compose_quiet_overrides(server_names).into_iter().collect()),
+                config: Some(overrides.into_iter().collect()),
                 ..ThreadStartParams::default()
             },
         )
         .await?;
+    claim.mark_own(read_thread(&reply, THREAD_START_METHOD)?.id);
     Ok(CodexSettingsPosture {
         profile: read_thread_permission_profile(&reply),
         sandbox_type: read_thread_sandbox_type(&reply),

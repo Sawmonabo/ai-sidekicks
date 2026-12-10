@@ -167,7 +167,8 @@ impl CodexSideQuestions {
 
 /// Forks the resting session's stored conversation that `resume` names into a read-only copy on the
 /// account's service, over a connection of its own, the session's folder untrusted where
-/// `is_project_untrusted`; the service and the copy. Fails as `ask_at_rest` fails.
+/// `is_project_untrusted`, the copy marked the driver's own there, since no session holds it; the
+/// service and the copy. Fails as `ask_at_rest` fails.
 pub(crate) async fn fork_resting_copy(
     establishment: &CodexSessionEstablishment,
     resume: &ResumeSessionParams,
@@ -176,6 +177,7 @@ pub(crate) async fn fork_resting_copy(
     let (service, settings) = establishment.compose_resting_conversation(resume).await?;
     let (events, frames) = CodexDetachedFrames::new();
     let connection = service.open_detached_connection(events).await?;
+    let claim = service.begin_thread_claim();
     // An error from here drops the connection, which ends the copy.
     let reply = request_copy_fork(
         &connection,
@@ -185,6 +187,7 @@ pub(crate) async fn fork_resting_copy(
     )
     .await?;
     let thread_id = read_thread(&reply, THREAD_FORK_METHOD)?.id;
+    claim.mark_own(thread_id.clone());
     let read_only_profile =
         compose_codex_profile_name(PermissionLevel::Readonly, &settings.profile_folders);
     assert_active_permission_profile(&reply, &read_only_profile, THREAD_FORK_METHOD)?;

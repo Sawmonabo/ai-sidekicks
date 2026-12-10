@@ -312,8 +312,9 @@ impl CodexSessionEstablishment {
                     );
                     start.service_tier = service_tier;
                     // The servers' read answered first, after every warning of `initialize`.
-                    start_claim.mark_start_sent();
-                    start_connection.request(THREAD_START_METHOD, &start).await
+                    start_claim
+                        .send_start(start_connection.request(THREAD_START_METHOD, &start))
+                        .await
                 }
             },
         )

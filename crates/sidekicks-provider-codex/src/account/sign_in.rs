@@ -21,7 +21,6 @@ use sidekicks_contracts::provider::account::sign_in::{
 };
 use sidekicks_contracts::web_address::HttpsAddress;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::driver::contract::account::{
     ProviderSignInEnd, ProviderSignInHandle, ProviderSignInInput, ProviderSignInObservation,
@@ -44,10 +43,6 @@ use crate::service::registry::account_home_read::HeldServiceOnHome;
 use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 use crate::transport::login_notices::{LoginNotice, LoginNotices};
-
-/// What Codex writes into a browser start's refusal when its callback port, and the fallback port
-/// beside it, are both held, as by the person's own `codex login` in a terminal.
-const CALLBACK_PORT_IN_USE: &str = "is already in use";
 
 /// The cancel's status for a login Codex no longer runs, as one that already ended.
 const LOGIN_NOT_FOUND_STATUS: &str = "notFound";
@@ -436,19 +431,10 @@ async fn start_login(
     }
 }
 
-// Codex's refusal of a start: its callback port held, the machine's one sign-in in use, answers
-// as such; any other, such as device code not turned on, answers `provider.unavailable` with
-// Codex's words as its failure detail, which the person reads under the failure.
+// Codex's refusal of a start, such as its callback port held or device code not turned on,
+// answers `provider.unavailable` with Codex's words as its failure detail, which the person reads
+// under the failure.
 fn read_start_refusal(error: CodexError) -> DriverError {
-    if let CodexError::ProviderRequest { message, .. } = &error
-        && message.contains(CALLBACK_PORT_IN_USE)
-    {
-        return DomainError::new(
-            "Another sign-in holds this machine's sign-in port",
-            RefusalCode::ProviderAccountSignInInFlight,
-        )
-        .into();
-    }
     error
         .refused_as(
             RefusalCode::ProviderUnavailable,

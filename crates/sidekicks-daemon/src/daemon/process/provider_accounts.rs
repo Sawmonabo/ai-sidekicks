@@ -161,8 +161,8 @@ pub(super) struct ProviderAccountLegSet {
 }
 
 /// The background observer, and its follow of each metered turn and each quota reading once
-/// started, beside the sign-ins and the sweep of new accounts' homes the stop ends and the switch
-/// that moves the sessions a stop left behind.
+/// started, beside the sign-ins and the sweep of new accounts' homes the stop ends, the switch
+/// that moves the sessions a stop left behind and the legs that join the processes it left running.
 pub(crate) struct ProviderAccountObservation {
     observer: Arc<ProviderAccountObserver>,
     usage_events: Option<FollowerAttachment>,
@@ -176,6 +176,10 @@ pub(crate) struct ProviderAccountObservation {
     minted_home_sweep: Option<JoinHandle<()>>,
     // The switch's follow of each current account the notices show able to run, once started.
     signed_in_follow: Option<JoinHandle<()>>,
+    // The accounts and every provider's account legs, which the start's join of the lasting
+    // processes a stop left reads.
+    accounts: Arc<ProviderAccountRegistry>,
+    account_legs: HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>,
 }
 
 /// Builds the account plane over `start` and sweeps the provider tokens a stop left, then what
@@ -316,7 +320,7 @@ pub(crate) async fn build_provider_account_plane(
             accounts_in_flight,
             token_custody,
             observer: Arc::clone(&observer),
-            account_legs,
+            account_legs: account_legs.clone(),
             memory_import_legs,
             home_lock: Arc::clone(&home_lock),
             live_turns,
@@ -327,7 +331,7 @@ pub(crate) async fn build_provider_account_plane(
             account_switch: Arc::clone(&account_switch),
         },
         reader,
-        registry,
+        registry: Arc::clone(&registry),
         account_move_record,
         home_lock,
         observation: ProviderAccountObservation {
@@ -340,6 +344,8 @@ pub(crate) async fn build_provider_account_plane(
             publisher,
             minted_home_sweep: Some(minted_home_sweep),
             signed_in_follow: None,
+            accounts: registry,
+            account_legs,
         },
     }
 }
@@ -392,8 +398,8 @@ pub(super) fn collect_provider_account_legs(providers: &ProviderRegistry) -> Pro
 }
 
 impl ProviderAccountObservation {
-    /// Moves each session a stop left on another account than its provider's current one onto
-    /// it, then follows each current account the notices show able to run, schedules every
+    /// Joins each lasting provider process a stop left running, then moves each session a stop
+    /// left on another account than its provider's current one onto it, then follows each current account the notices show able to run, schedules every
     /// registered account's reads and window starts, has each turn metered on an account end that
     /// account's turn and each run's end ask the turn-end reads a live turn turned away, and
     /// publishes each quota reading a turn pushed as the window projection keeps it, the observer
@@ -404,6 +410,7 @@ impl ProviderAccountObservation {
         &mut self,
         followers: &Arc<SessionEventFollowers>,
     ) -> Result<(), DaemonStartError> {
+        join_kept_services(&self.account_legs, &self.accounts).await;
         // Before the start admits the runs the stop left waiting, so none begins on the old
         // account.
         self.account_switch
@@ -563,6 +570,32 @@ fn hand_turn_end(
         return Ok(true);
     }
     Ok(false)
+}
+
+// Joins each lasting process each provider's stop left running, logging each home not joined and
+// each provider whose pass could not run; the next start joins what this one did not.
+async fn join_kept_services(
+    account_legs: &HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>,
+    registry: &ProviderAccountRegistry,
+) {
+    for (provider, legs) in account_legs {
+        match legs.join_kept_services(registry).await {
+            Ok(unjoined) => {
+                for failure in unjoined {
+                    tracing::warn!(
+                        provider = provider.as_str(),
+                        error = &failure as &(dyn std::error::Error + 'static),
+                        "a provider process a stop left running was not joined"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(
+                provider = provider.as_str(),
+                error = &error as &(dyn std::error::Error + 'static),
+                "the provider processes a stop left running were not joined"
+            ),
+        }
+    }
 }
 
 // Removes what each provider's stopped sign-in move left beside its accounts, logging each

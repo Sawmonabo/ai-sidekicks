@@ -31,6 +31,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::task::JoinHandle;
 
+use crate::DESCRIPTOR;
 use crate::account::sign_in::FinishedSignInReads;
 use crate::account::token_refresh::{CodexRenewalFlights, CodexTokenRenewer};
 use crate::rate_limits::CodexRateLimitFiling;
@@ -151,6 +152,23 @@ impl ProviderAccountLegs for CodexAccountLegs {
         _registry: &'call ProviderAccountRegistry,
     ) -> BoxFuture<'call, Result<Vec<io::Error>, DriverError>> {
         async { Ok(Vec::new()) }.boxed()
+    }
+
+    fn join_kept_services<'call>(
+        &'call self,
+        registry: &'call ProviderAccountRegistry,
+    ) -> BoxFuture<'call, Result<Vec<DriverError>, DriverError>> {
+        async move {
+            let accounts: Vec<ProviderAccountId> = registry
+                .list(Some(DESCRIPTOR.provider_id()))
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))?
+                .into_iter()
+                .map(|account| account.account_id)
+                .collect();
+            Ok(self.registry.join_kept_services(&accounts).await)
+        }
+        .boxed()
     }
 
     fn observe_legs(self: Arc<Self>) -> Option<Arc<dyn ProviderObserveLegs>> {

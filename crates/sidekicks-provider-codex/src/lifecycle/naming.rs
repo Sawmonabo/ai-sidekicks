@@ -35,7 +35,7 @@ use crate::lifecycle::views::CodexConversationView;
 use crate::output_speed::read_codex_declared_tier;
 use crate::pricing::CodexRecorderPricing;
 use crate::service::command::run_codex_command;
-use crate::service::command_line::THREAD_UNLOAD_DELAY_KEY;
+use crate::service::command_line::compose_own_thread_unload;
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::registry::home_exec_switches;
 use crate::service::supervisor::start::compose_codex_native_launch;
@@ -74,11 +74,11 @@ pub(crate) const CODEX_SERVER_LIST_DEADLINE: Duration = Duration::from_secs(10);
 /// together.
 const CODEX_NAMING_DEADLINE: Duration = Duration::from_secs(90);
 
-/// Codex's small model, which its own terminal names a conversation with where the account's
-/// catalog offers it, and which a window-start turn runs on.
+/// The small model the daemon picks for its own short calls, a conversation's title and a
+/// window-start turn, where the account's model list offers it.
 pub(crate) const CODEX_SMALL_MODEL: &str = "gpt-5.6-luna";
 
-/// The effort Codex's small model answers at.
+/// The effort the daemon's short calls ask of the small model.
 pub(crate) const CODEX_SMALL_MODEL_EFFORT: &str = "low";
 
 /// The config key of the model, which a one-shot `codex exec` sets as an override.
@@ -541,7 +541,7 @@ async fn start_title_thread(
     let server_names = lockdown::read_config_server_names(&config.config);
     let title_model = choose_title_model(Some(connection), request.session_model.as_deref()).await;
     let mut overrides = lockdown::compose_lockdown_overrides(&server_names);
-    overrides.push((THREAD_UNLOAD_DELAY_KEY.to_owned(), json!(0)));
+    overrides.push(compose_own_thread_unload());
     // Its frames reach the service's own connection too, held until it is marked.
     let claim = request.service.begin_thread_claim();
     let reply = connection
@@ -564,8 +564,7 @@ async fn start_title_thread(
         )
         .await?;
     let thread_id = read_thread(&reply, THREAD_START_METHOD)?.id;
-    request.service.mark_own_thread(thread_id.clone());
-    drop(claim);
+    claim.mark_own(thread_id.clone());
     if read_thread_sandbox_type(&reply).as_deref() != Some(READ_ONLY_SANDBOX_TYPE) {
         return Err(CodexError::Transport {
             detail: "Codex did not start the title conversation read-only.".to_owned(),
@@ -587,8 +586,9 @@ async fn start_title_thread(
     })
 }
 
-// Codex's small title model at low effort where the catalog `connection` lists for the account
-// offers it, else `session_model` at its own effort; a catalog that cannot be read offers nothing.
+// The daemon's pick for its title call: the small model at low effort where the catalog
+// `connection` lists for the account offers it, since a title is a short call, else
+// `session_model` at its own effort; a catalog that cannot be read offers nothing.
 async fn choose_title_model(
     connection: Option<&CodexAppServerConnection>,
     session_model: Option<&str>,

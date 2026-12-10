@@ -92,15 +92,6 @@ struct PendingClaim<'slots> {
     is_taken: bool,
 }
 
-/// The refusal of run control on `session_id` once its close began: a `CodexError::Transport`
-/// saying the session is being torn down.
-pub(crate) fn closing_session_refusal(session_id: SessionId) -> CodexError {
-    CodexError::Transport {
-        detail: format!("Codex session \"{session_id}\" is being torn down."),
-        cause: None,
-    }
-}
-
 /// Lets go of `record`'s conversation on its session's task: its routes and waits first,
 /// so nothing reaches it after; then, on a running service, its commands end and it is forgotten
 /// and unsubscribed, a failed unsubscribe reported; then its threads, compaction wait and command
@@ -194,8 +185,8 @@ impl CodexSessionSlots {
     }
 
     /// The queue of `session_id`'s live record, while no transition is in flight or owed on it.
-    /// Fails with `CodexError::Transport` while it is being torn down, and with the session's
-    /// process unavailable while it is being established again or has none.
+    /// Fails with the session's process unavailable while it is being torn down or established
+    /// again, or has none.
     pub(crate) fn require_live(
         &self,
         session_id: SessionId,
@@ -203,8 +194,9 @@ impl CodexSessionSlots {
         let slots = self.lock();
         let slot = slots.get(&session_id);
         match slot.and_then(SessionSlot::holder) {
-            Some(CodexSessionSlotState::Closing) => Err(closing_session_refusal(session_id)),
-            Some(CodexSessionSlotState::Establishing) => Err(no_live_session_refusal(session_id)),
+            Some(CodexSessionSlotState::Closing | CodexSessionSlotState::Establishing) => {
+                Err(no_live_session_refusal(session_id))
+            }
             Some(CodexSessionSlotState::Live) | None => slot
                 .and_then(|slot| slot.live.clone())
                 .ok_or_else(|| no_live_session_refusal(session_id)),
@@ -423,8 +415,8 @@ impl Drop for PendingClaim<'_> {
     }
 }
 
-/// The refusal of a call on a session that holds no live record: the session's process is
-/// unavailable, which a later send may clear.
+/// The refusal of a call on a session that holds no live record, or one whose close began: the
+/// session's process is unavailable, which a later send may clear.
 pub(crate) fn no_live_session_refusal(session_id: SessionId) -> CodexError {
     CodexError::Driver(DriverError::from(session_process_unavailable(session_id)))
 }

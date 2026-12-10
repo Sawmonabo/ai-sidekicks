@@ -9,13 +9,14 @@
 //! its frames dropped until Codex closes it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::value::RawValue;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::mutex_lock::lock;
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::time::Instant;
 
 use crate::app_server_protocol::{THREAD_CLOSED_METHOD, THREAD_STARTED_METHOD};
@@ -89,6 +90,9 @@ pub(crate) struct CodexServiceThreads {
     /// Each open claim of a session's own `thread/start`, with the config warnings Codex sent
     /// while it was in flight.
     starts: Vec<CodexThreadStart>,
+    /// Held by the session start in flight on the service's connection until its reply, so the
+    /// next start is sent only then.
+    start_gate: Arc<AsyncMutex<()>>,
     /// When the oldest held frame falls due, `None` while nothing is held or a claim is open.
     expiry: watch::Sender<Option<Instant>>,
     /// Bumped at every registration, so a reader waiting on a thread's owner wakes to look again.
@@ -103,15 +107,16 @@ pub(crate) struct ThreadClaim {
     threads: Arc<Mutex<CodexServiceThreads>>,
     report_unclaimed: UnclaimedThreadFrameReport,
     starting_session: Option<SessionId>,
+    start_gate: Arc<AsyncMutex<()>>,
 }
 
 // A session's own `thread/start` and the config warnings of its reading, which Codex sends on the
 // starting connection alone, naming no conversation, before its reply and the session's attach.
 struct CodexThreadStart {
     session_id: SessionId,
-    // Whether the start is being sent: only then is a warning its own, since an earlier one is
-    // still the reading Codex sends at `initialize`.
-    is_sent: bool,
+    // Whether the start is sent and not answered yet: only then is a warning its own, since an
+    // earlier one is still the reading Codex sends at `initialize`, and a later one another's.
+    is_in_flight: bool,
     warnings: Vec<Box<RawValue>>,
 }
 
@@ -138,6 +143,7 @@ impl CodexServiceThreads {
             held_bytes: 0,
             claims_in_flight: 0,
             starts: Vec::new(),
+            start_gate: Arc::new(AsyncMutex::new(())),
             expiry: watch::Sender::new(None),
             registrations: watch::Sender::new(0),
         }
@@ -225,11 +231,11 @@ impl CodexServiceThreads {
             .collect()
     }
 
-    /// Keeps a config warning for every session's own `thread/start` being sent, each warning
-    /// once; answers whether any was, so the warning is that start's and not the service's.
+    /// Keeps a config warning for the session's own `thread/start` in flight, each warning once;
+    /// answers whether one was, so the warning is that start's and not the service's.
     pub(crate) fn record_start_warning(&mut self, params: &RawValue) -> bool {
         let mut is_kept = false;
-        for start in self.starts.iter_mut().filter(|start| start.is_sent) {
+        for start in self.starts.iter_mut().filter(|start| start.is_in_flight) {
             is_kept = true;
             if !start.warnings.iter().any(|kept| kept.get() == params.get()) {
                 start.warnings.push(params.to_owned());
@@ -322,23 +328,27 @@ impl CodexServiceThreads {
         threads: &Arc<Mutex<Self>>,
         starting_session: Option<SessionId>,
     ) -> ThreadClaim {
-        let report_unclaimed = {
+        let (report_unclaimed, start_gate) = {
             let mut index = lock(threads);
             index.claims_in_flight += 1;
             if let Some(session_id) = starting_session {
                 index.starts.push(CodexThreadStart {
                     session_id,
-                    is_sent: false,
+                    is_in_flight: false,
                     warnings: Vec::new(),
                 });
             }
             index.rearm_expiry();
-            Arc::clone(&index.report_unclaimed)
+            (
+                Arc::clone(&index.report_unclaimed),
+                Arc::clone(&index.start_gate),
+            )
         };
         ThreadClaim {
             threads: Arc::clone(threads),
             report_unclaimed,
             starting_session,
+            start_gate,
         }
     }
 
@@ -421,10 +431,21 @@ impl PartialEq for CodexHeldThreadFrame {
 }
 
 impl ThreadClaim {
-    /// Marks the session's own `thread/start` this claim holds as being sent, so the config
-    /// warnings read from now on are its own. Called once a reply on the connection proved the
-    /// reading Codex sends at `initialize` read, and never under the index's lock.
-    pub(crate) fn mark_start_sent(&self) {
+    /// Sends the session's own `thread/start` this claim holds through `send` once no other start
+    /// on the service waits for its reply, so the config warnings read until the reply are its
+    /// alone: Codex sends a start's warnings only on the connection that asked, before the reply.
+    /// Called once a reply on the connection proved the reading Codex sends at `initialize` read,
+    /// and never under the index's lock.
+    pub(crate) async fn send_start<Reply>(&self, send: impl Future<Output = Reply>) -> Reply {
+        let _turn = self.start_gate.lock().await;
+        self.mark_start(true);
+        let reply = send.await;
+        self.mark_start(false);
+        reply
+    }
+
+    // Marks the start this claim holds as in flight, or as answered.
+    fn mark_start(&self, is_in_flight: bool) {
         let Some(session_id) = self.starting_session else {
             return;
         };
@@ -434,8 +455,15 @@ impl ThreadClaim {
             .iter_mut()
             .find(|start| start.session_id == session_id)
         {
-            start.is_sent = true;
+            start.is_in_flight = is_in_flight;
         }
+    }
+
+    /// Marks `thread_id`, the conversation the claimed start or fork named, as a throwaway
+    /// conversation of the driver's own, so the frames held for it and each later one until its
+    /// close go nowhere, then closes the claim.
+    pub(crate) fn mark_own(self, thread_id: String) {
+        lock(&self.threads).mark_own(thread_id);
     }
 }
 

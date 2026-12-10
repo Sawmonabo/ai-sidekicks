@@ -34,7 +34,7 @@ use crate::session::calls::CodexSessionTask;
 use crate::session::errors::CodexError;
 use crate::session::fork::bind_codex_first_run;
 use crate::session::fork::config_change::CodexConfigForks;
-use crate::session::slots::closing_session_refusal;
+use crate::session::slots::no_live_session_refusal;
 use crate::session::state::{CodexSessionRecord, CodexTurnInput, CodexTurnMessage};
 use crate::thread::settings::{
     CodexTurnStartParams, compose_codex_collaboration_mode, compose_codex_relay_environments,
@@ -203,7 +203,7 @@ pub(crate) async fn begin_codex_turn_start(
         });
     }
     if task.routing.gate().is_intended_close_signaled() {
-        return CodexTurnBeginAnswer::Refused(closing_session_refusal(session_id));
+        return CodexTurnBeginAnswer::Refused(no_live_session_refusal(session_id));
     }
     if let Some(is_held) = record
         .service
