@@ -121,23 +121,26 @@ impl ClientMethod {
         Some(NamedId { kind, mints })
     }
 
-    /// The id the method names by the connection's own id in `params`: its own, and for a passed
-    /// method the first process, file or http request id its params carry, as one already minted,
-    /// so a method the relay does not know never reaches the executor under a connection's own id
-    /// for one the relay minted.
-    pub(super) fn named_id_in(self, params: Option<&ClientParams<'_>>) -> Option<NamedId> {
+    /// The ids the method names by the connection's own ids in `params`: its own, and for a passed
+    /// method every process, file and http request id its params carry, each as one already
+    /// minted, so a method the relay does not know never reaches the executor under a connection's
+    /// own id for one the relay minted.
+    pub(super) fn named_ids_in(self, params: Option<&ClientParams<'_>>) -> Vec<NamedId> {
         if self != Self::Passed {
-            return self.named_id();
+            return self.named_id().into_iter().collect();
         }
-        let params = params?;
+        let Some(params) = params else {
+            return Vec::new();
+        };
         [
             RelayIdKind::Process,
             RelayIdKind::FileHandle,
             RelayIdKind::HttpRequest,
         ]
         .into_iter()
-        .find(|kind| params.id_of(*kind).is_some())
+        .filter(|kind| params.id_of(*kind).is_some())
         .map(|kind| NamedId { kind, mints: false })
+        .collect()
     }
 
     /// How the relay carries `method`: by its own name for one the relay carries specially, else

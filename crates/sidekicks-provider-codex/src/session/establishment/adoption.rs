@@ -353,7 +353,7 @@ impl CodexSessionEstablishment {
     // One Codex refuses while another service still writes the conversation is sent again once,
     // after the services the start drained let go of it within that bound; refused again, it
     // fails naming the services that may still write it. Answers the reply, with the profile Codex
-    // fell back to where a resume with the settings shows one.
+    // fell back to where the reply shows one, a loaded conversation's as a resume's.
     async fn request_adoption(
         &self,
         record: &mut CodexSessionRecord,

@@ -24,7 +24,7 @@ use sidekicks_std::mutex_lock::lock;
 
 use crate::account::auth_file::{CodexAuthFile, read_codex_auth_file};
 use crate::account::{CodexAccountLegs, switch};
-use crate::auth_status::{CODEX_AUTH_PROBE_TIMEOUT, CodexAccountReading, read_codex_account};
+use crate::auth_status::{CODEX_ACCOUNT_READ_TIMEOUT, CodexAccountReading, read_codex_account};
 use crate::rate_limits::{CodexRateLimitFiling, CodexRateLimitRead};
 use crate::service::home::{CodexServiceHome, codex_account_home_kind};
 use crate::service::supervisor::CodexService;
@@ -233,7 +233,7 @@ async fn read_limits(
         }
         Err(CodexError::ProviderRequest { message, .. }) => {
             let account =
-                read_codex_account(&*service.connection()?, CODEX_AUTH_PROBE_TIMEOUT).await?;
+                read_codex_account(&*service.connection()?, CODEX_ACCOUNT_READ_TIMEOUT).await?;
             Ok(LimitsRead::Refused {
                 observation: match account {
                     CodexAccountReading::SignedOut => ProviderObservation::SignInGone,
@@ -251,7 +251,8 @@ async fn read_limits(
 // figures it follows are kept.
 async fn read_naming_account(service: &CodexService) -> CodexAccountReading {
     let reading =
-        async { read_codex_account(&*service.connection()?, CODEX_AUTH_PROBE_TIMEOUT).await }.await;
+        async { read_codex_account(&*service.connection()?, CODEX_ACCOUNT_READ_TIMEOUT).await }
+            .await;
     reading.unwrap_or_else(|error| {
         tracing::debug!(
             error = &error as &(dyn std::error::Error + 'static),

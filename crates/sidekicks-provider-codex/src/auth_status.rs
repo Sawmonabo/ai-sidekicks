@@ -17,8 +17,9 @@ use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
-/// How long the sign-in probe waits: it reads the home's local sign-in and gates admission.
-pub(crate) const CODEX_AUTH_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an account read after a sign-in or beside a limits read waits: it reads the home's
+/// local sign-in and gates nothing.
+pub(crate) const CODEX_ACCOUNT_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a failed resume's sign-in read waits; short, so it never delays the failure.
 const CODEX_RESUME_AUTH_CLASSIFICATION_TIMEOUT: Duration = Duration::from_secs(2);

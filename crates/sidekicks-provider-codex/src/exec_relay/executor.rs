@@ -345,13 +345,13 @@ impl CodexExecutor {
     }
 
     /// `line`, a request the connection `connection` sent under `id` for `method`, with a new relay
-    /// id in that id's place and, for a method that names an id of its own in `params`, the
-    /// relay's id in its place, a passed method's as [`ClientMethod::named_id_in`] reads it: minted
+    /// id in that id's place and, for each id of its own the method names in `params`, the relay's
+    /// id in its place, a passed method's every one [`ClientMethod::named_ids_in`] reads: minted
     /// for a method that mints one, and for any other the one minted for it, or [`UNKNOWN_ID`] for
     /// an id the connection never minted, which a passed method sends as it named it unless the
-    /// relay minted it for another. Both are slices of `line` its parse read. The connection and
-    /// its id are kept under the relay id until the executor answers it, the connection goes or
-    /// the executor's end answers it. Answers the line with whether it minted a new relay id,
+    /// relay minted it for another. Every one is a slice of `line` its parse read. The connection
+    /// and its id are kept under the relay id until the executor answers it, the connection goes
+    /// or the executor's end answers it. Answers the line with whether it minted a new relay id,
     /// which only its refusal then forgets. Fails with the answer the connection gets instead,
     /// nothing then kept: the error naming the end once the executor ended, and a refusal for a
     /// mint under an own id whose earlier mint is unanswered, as the executor refuses an id
@@ -370,39 +370,43 @@ impl CodexExecutor {
         );
         let mut kept_id = None;
         let mut pending_id = None;
-        let relay_named = method.named_id_in(params).and_then(|named| {
-            let raw = params?.id_of(named.kind)?;
-            let own_id = text_of(raw)?;
-            let mut ids = lock(self.ids_of(named.kind));
-            let relay_id = if named.mints {
-                match ids.mint(connection, &own_id) {
-                    IdMint::New(relay_id) => {
-                        kept_id = Some(relay_id.clone());
-                        relay_id
+        let relay_named: Vec<_> = method
+            .named_ids_in(params)
+            .into_iter()
+            .filter_map(|named| {
+                let raw = params?.id_of(named.kind)?;
+                let own_id = text_of(raw)?;
+                let mut ids = lock(self.ids_of(named.kind));
+                let relay_id = if named.mints {
+                    match ids.mint(connection, &own_id) {
+                        IdMint::New(relay_id) => {
+                            kept_id = Some(relay_id.clone());
+                            relay_id
+                        }
+                        IdMint::Live(relay_id) => relay_id,
+                        IdMint::Pending => {
+                            pending_id = Some(own_id);
+                            return None;
+                        }
                     }
-                    IdMint::Live(relay_id) => relay_id,
-                    IdMint::Pending => {
-                        pending_id = Some(own_id);
+                } else {
+                    let relay_id = ids.relay_id(connection, &own_id).to_owned();
+                    // A method the relay does not know may name a new id of its own, sent as named,
+                    // unless it is an id the relay minted, which only reaches its owner's process.
+                    if method == ClientMethod::Passed
+                        && relay_id == UNKNOWN_ID
+                        && ids.owner(&own_id).is_none()
+                    {
                         return None;
                     }
-                }
-            } else {
-                let relay_id = ids.relay_id(connection, &own_id).to_owned();
-                // A method the relay does not know may name a new id of its own, sent as named,
-                // unless it is an id the relay minted, which only reaches its owner's process.
-                if method == ClientMethod::Passed
-                    && relay_id == UNKNOWN_ID
-                    && ids.owner(&own_id).is_none()
-                {
-                    return None;
-                }
-                if method == ClientMethod::FileClose && relay_id != UNKNOWN_ID {
-                    kept_id = Some(relay_id.clone());
-                }
-                relay_id
-            };
-            Some((raw, format!("\"{relay_id}\"")))
-        });
+                    if method == ClientMethod::FileClose && relay_id != UNKNOWN_ID {
+                        kept_id = Some(relay_id.clone());
+                    }
+                    relay_id
+                };
+                Some((raw, format!("\"{relay_id}\"")))
+            })
+            .collect();
         if let Some(own_id) = pending_id {
             let refusal = json!({ "id": id, "error": {
                 "code": JsonRpcErrorCode::InvalidRequest.code(),
@@ -414,7 +418,7 @@ impl CodexExecutor {
             line,
             std::iter::once((id, relay_request_id.as_str())).chain(
                 relay_named
-                    .as_ref()
+                    .iter()
                     .map(|(raw, relay_id)| (*raw, relay_id.as_str())),
             ),
         );

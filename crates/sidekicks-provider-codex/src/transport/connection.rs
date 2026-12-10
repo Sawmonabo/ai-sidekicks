@@ -129,7 +129,7 @@ struct ConnectionState {
 }
 
 /// A request waiting for its answer: where the answer goes, and when the request was sent, `None`
-/// until its write is done.
+/// until its write is done or is cut at its deadline.
 struct PendingRequest {
     answer_sender: oneshot::Sender<RequestAnswer>,
     sent_at: Option<Instant>,
@@ -394,20 +394,23 @@ impl CodexAppServerConnection {
             detail: format!("The \"{method}\" request could not be encoded."),
             cause: Some(Box::new(error)),
         })?;
-        let deadline = Instant::now() + timeout;
+        let write_began = Instant::now();
+        let deadline = write_began + timeout;
         // A service that stops reading holds the write, and every request behind it, past any
         // answer's wait; a write cut at the deadline may have reached it in part or whole, and is
-        // noted as an unanswered request, so the silence watch restarts a service that stalled.
+        // noted as an unanswered request sent when its write began, so the silence watch counts
+        // the stall and restarts a service that stalled.
         tokio::time::timeout_at(deadline, self.shared.send_text(method, text))
             .await
             .map_err(|_elapsed| {
+                slot.note_sent(write_began);
                 self.shared.note_request_timed_out();
                 CodexError::Unanswered {
                     method: method.to_owned(),
                     cause: CodexUnansweredCause::Deadline { timeout },
                 }
             })??;
-        slot.note_sent();
+        slot.note_sent(Instant::now());
         let outcome = match tokio::time::timeout_at(deadline, answer).await {
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(ErrorAnswer {
@@ -529,10 +532,11 @@ pub(crate) fn read_codex_given_text(member: &RawValue) -> Option<String> {
 }
 
 impl PendingRequestSlot<'_> {
-    // Marks the request sent now, which the silence of an unanswered connection counts from.
-    fn note_sent(&self) {
+    // Marks the request sent at `sent_at`, which the silence of an unanswered connection counts
+    // from: when its write ended, or when a write cut at its deadline began.
+    fn note_sent(&self, sent_at: Instant) {
         if let Some(pending) = self.shared.lock_state().pending.get_mut(&self.request_id) {
-            pending.sent_at = Some(Instant::now());
+            pending.sent_at = Some(sent_at);
         }
     }
 }

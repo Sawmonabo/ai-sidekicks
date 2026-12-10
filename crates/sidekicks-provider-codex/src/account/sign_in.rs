@@ -36,7 +36,7 @@ use crate::app_server_protocol::{
     CancelLoginAccountParams,
 };
 use crate::auth_status::{
-    CODEX_AUTH_PROBE_TIMEOUT, CodexAccountReading, read_codex_account, read_codex_auth_mode,
+    CODEX_ACCOUNT_READ_TIMEOUT, CodexAccountReading, read_codex_account, read_codex_auth_mode,
 };
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::account_home_read::HeldServiceOnHome;
@@ -233,7 +233,7 @@ pub(super) fn observe_codex_sign_in(
 pub(super) async fn read_signed_in_mode(
     connection: &CodexAppServerConnection,
 ) -> Result<Option<(ProviderAuthMode, bool)>, DriverError> {
-    match read_codex_account(connection, CODEX_AUTH_PROBE_TIMEOUT).await? {
+    match read_codex_account(connection, CODEX_ACCOUNT_READ_TIMEOUT).await? {
         CodexAccountReading::SignedIn { kind, email, plan } => Ok(Some((
             read_codex_auth_mode(&kind),
             email.is_some() || plan.is_some(),
