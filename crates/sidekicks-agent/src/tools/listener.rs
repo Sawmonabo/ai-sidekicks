@@ -271,7 +271,7 @@ pub(super) mod tests {
     use tokio::time::timeout;
     use tokio_util::sync::{CancellationToken, DropGuard};
 
-    use super::ToolServerListener;
+    use super::{PORT_FILE_NAME, ToolServerListener};
     use crate::tools::entries::tests::spawn_at;
     use crate::tools::entries::{ToolServerEntries, ToolServerEntryGuard};
     use crate::tools::server::ToolServerPath;
@@ -537,16 +537,25 @@ pub(super) mod tests {
         drop(after);
 
         if !NEEDS_LOOPBACK_HOLDER_PROBE {
+            // WSL refuses a wildcard bind on a port a loopback socket had, so the stand-in takes
+            // its port first and that port is the one kept.
             let wildcard = TcpSocket::new_v4().expect("a stand-in opens a socket");
             wildcard
                 .set_reuseaddr(true)
                 .expect("a stand-in can request reuse");
             wildcard
-                .bind((Ipv4Addr::UNSPECIFIED, moved_to).into())
+                .bind((Ipv4Addr::UNSPECIFIED, 0).into())
                 .expect("a stand-in binds the wildcard without listening");
+            let held = wildcard
+                .local_addr()
+                .expect("the stand-in has a port")
+                .port();
+            tokio::fs::write(data_folder.path().join(PORT_FILE_NAME), held.to_string())
+                .await
+                .expect("the held port is kept");
             let beside = bind().await.expect("a wildcard-bound port moves");
-            assert_ne!(beside.port(), moved_to);
-            assert_eq!(beside.moved_from(), Some(moved_to));
+            assert_ne!(beside.port(), held);
+            assert_eq!(beside.moved_from(), Some(held));
         }
     }
 }
