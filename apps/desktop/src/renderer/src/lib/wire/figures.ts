@@ -59,13 +59,6 @@ export interface FormattedByteQuantity {
   readonly exactText: string | undefined;
 }
 
-/** One member of a structured wire value, ready to render as a pair. */
-export interface WireDescriptorEntry {
-  readonly key: string;
-  /** The member's value, as it will be shown. Wire-verbatim for a string. */
-  readonly value: string;
-}
-
 /**
  * The locale every clock figure and date is written in: the machine's region with its 12- or
  * 24-hour clock folded in as one BCP 47 tag, `en-US-u-hc-h23` for a US Mac set to 24-hour time.
@@ -137,24 +130,6 @@ export function formatByteQuantity(byteCount: number, locale?: string): Formatte
 export function formatWireString(value: string): string {
   return value;
 }
-
-/**
- * A structured wire value (such as an approval's `resourceDescriptor`) decomposed into renderable
- * pairs. A string member renders verbatim with no added quotes; every other member renders as
- * JSON, and `undefined` as a named unset text rather than being dropped. Insertion order is kept,
- * since it is the order the daemon meant.
- */
-export function formatWireDescriptor(
-  descriptor: Readonly<Record<string, unknown>>,
-): readonly WireDescriptorEntry[] {
-  return Object.entries(descriptor).map(([key, value]) => ({
-    key,
-    value: formatDescriptorMember(value),
-  }));
-}
-
-/** What an `undefined` member reads as; copy, not a value. */
-const UNSET_DESCRIPTOR_MEMBER_TEXT = "(no value)";
 
 /** A count the app derived, grouped per locale, never abbreviated. Non-finite is an em dash. */
 export function formatCount(value: number, locale?: string): string {
@@ -493,13 +468,6 @@ export function formatUsdMicros(usdMicros: number): string {
 
 /** How many micro-dollars make a dollar. */
 const MICROS_PER_DOLLAR = 1_000_000;
-
-function formatDescriptorMember(value: unknown): string {
-  if (value === undefined) {
-    return UNSET_DESCRIPTOR_MEMBER_TEXT;
-  }
-  return typeof value === "string" ? value : JSON.stringify(value);
-}
 
 /** The units a relative time is written in, each used while the gap is under its threshold. */
 const RELATIVE_TIME_STEPS = [

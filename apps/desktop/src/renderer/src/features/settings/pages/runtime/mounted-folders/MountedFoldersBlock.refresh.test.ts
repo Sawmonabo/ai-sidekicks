@@ -8,6 +8,9 @@ import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { act, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
+import { type ManualClock } from "#renderer/lib/clock.js";
+import { RETRY_WAITS_MS, TIMED_RETRY_COUNT } from "#renderer/lib/reads/refresh/retries.js";
+
 import { MOUNT_A } from "./MountedFolderList.test-support.js";
 import { contextReading, renderSettledBlock } from "./MountedFoldersBlock.test-support.js";
 
@@ -39,19 +42,21 @@ describe("the page's refresh signals", () => {
 });
 
 describe("the mounts list — a refused read is not the end of it", () => {
-  it("re-reads the inventory when the refused arm's control is pressed", async () => {
-    // The refresh signals are the session's event stream, window focus and reconnect, so a
-    // refusal that clears a moment later would stand on screen until one fired. The control
-    // is the way back a person can reach on purpose.
-    const { page, settle } = await renderSettledBlock(
-      contextReading({
-        mountIds: [MOUNT_A],
-        rejectWith: "that folder is not attached",
-        rejectionCount: 1,
-      }),
-    );
+  it("reads again by itself, then offers `Try again` once its retries are spent", async () => {
+    // The first read and every timed retry refuse; the read after the press answers.
+    const reading = contextReading({
+      mountIds: [MOUNT_A],
+      rejectWith: "that folder is not attached",
+      rejectionCount: TIMED_RETRY_COUNT + 1,
+    });
+    const { page, settle } = await renderSettledBlock(reading);
     expect(page.textContent ?? "").toContain("Couldn't load folders");
+    expect(page.querySelector(".meridian-refusal--quiet")).not.toBeNull();
+    expect(within(page).queryByRole("button", { name: "Try again" })).toBeNull();
 
+    await runRetryWaits(reading.clock, settle, RETRY_WAITS_MS.slice(1, -1));
+    expect(within(page).queryByRole("button", { name: "Try again" })).toBeNull();
+    await runRetryWaits(reading.clock, settle, RETRY_WAITS_MS.slice(-1));
     await act(async () => {
       within(page).getByRole("button", { name: "Try again" }).click();
       await crossMacrotaskBoundary();
@@ -65,13 +70,13 @@ describe("the mounts list — a refused read is not the end of it", () => {
   it("negative control: a refusal that has not cleared refuses the re-read too", async () => {
     // Without this the first case would hold for a control that cleared the refused arm on
     // press whatever the daemon then said, reporting a recovery that did not happen.
-    const { page, settle } = await renderSettledBlock(
-      contextReading({
-        mountIds: [MOUNT_A],
-        rejectWith: "that folder is not attached",
-      }),
-    );
+    const reading = contextReading({
+      mountIds: [MOUNT_A],
+      rejectWith: "that folder is not attached",
+    });
+    const { page, settle } = await renderSettledBlock(reading);
 
+    await runRetryWaits(reading.clock, settle, RETRY_WAITS_MS.slice(1));
     await act(async () => {
       within(page).getByRole("button", { name: "Try again" }).click();
       await crossMacrotaskBoundary();
@@ -81,3 +86,18 @@ describe("the mounts list — a refused read is not the end of it", () => {
     expect(page.textContent ?? "").toContain("Couldn't load folders");
   });
 });
+
+// Each timed retry's wait in turn, its re-read settled before the next.
+async function runRetryWaits(
+  clock: ManualClock,
+  settle: () => Promise<void>,
+  waitsMs: readonly number[],
+): Promise<void> {
+  for (const waitMs of waitsMs) {
+    await act(async () => {
+      clock.advance(waitMs);
+      await crossMacrotaskBoundary();
+    });
+    await settle();
+  }
+}

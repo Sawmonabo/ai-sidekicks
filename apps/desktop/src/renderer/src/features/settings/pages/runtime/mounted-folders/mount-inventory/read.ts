@@ -12,8 +12,8 @@
 //
 // A rejected workspace list rejects the whole read, and `PushDrivenRead` settles it as the read's
 // failed state. A rejected mount read fails that mount alone: the rows that loaded stand, and the
-// app reads the inventory again by itself on the retry waits (`ReadRetries`) until the failed
-// mounts load or its retries are spent.
+// read counts as partly failed. Either way the app reads the inventory again by itself on the
+// retry waits until a read comes back whole or its retries are spent.
 
 import type { RepoMountReadResponse, RepoMountRequest } from "@ai-sidekicks/contracts/repo/folders";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
@@ -26,7 +26,6 @@ import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import { type ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { refusalWords } from "#renderer/lib/code-words.js";
-import { ReadRetries, type RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import { MOUNT_INVENTORY_READ_CAP } from "./caps.js";
 import { type Clock } from "#renderer/lib/clock.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
@@ -94,8 +93,6 @@ export interface UnreadMounts {
   readonly cause: string | undefined;
   /** The first failed read's refusal, which the line carries and the diagnostic capture records. */
   readonly refusal: ExtendedRefusal;
-  /** `retrying` while the app reads them again by itself, `spent` once its retries ran out. */
-  readonly retryStanding: RetryStanding;
 }
 
 /** The read `Folders this computer can reach` is built on, with its refresh already bound. */
@@ -134,45 +131,32 @@ export function createMountInventoryRead(options: {
   readonly sessionStore: SessionStore | undefined;
 }): MountInventoryRead {
   const { calls, sessionId, clock, sessionStore } = options;
-  // The timed re-reads of mounts that failed. A read where every mount loaded clears them.
-  const unreadMountRetries = new ReadRetries(clock);
-  const inventoryRead: MountInventoryRead = new PushDrivenRead<MountInventory>({
+  return new PushDrivenRead<MountInventory>({
     clock,
     origin: MOUNT_INVENTORY_ORIGIN,
+    shouldRetryFailedReads: true,
+    // Mounts that failed keep the timed retries going while the rows that loaded stand.
+    isPartlyFailed: (inventory) => inventory.unreadMounts !== undefined,
     read: async (signal: AbortSignal) => {
       const results = await readMountInventory(calls, sessionId, signal);
-      // A round a newer one superseded notes nothing, so it arms no re-read.
+      // A round a newer one superseded settles nothing, so it counts as no read.
       if (isReadAbandoned(signal)) {
         raiseAbandonedInventoryRead();
       }
-      if (results.failures.length === 0) {
-        unreadMountRetries.noteRead();
-        return { readings: results.readings, unreadMounts: undefined };
-      }
-      const retryStanding = unreadMountRetries.noteFailed(() => {
-        inventoryRead.refresh("timed-retry");
-      });
       return {
         readings: results.readings,
-        unreadMounts: unreadMountsOf(results.failures, retryStanding),
+        unreadMounts: results.failures.length === 0 ? undefined : unreadMountsOf(results.failures),
       };
     },
     // One re-read per burst: the signal goes to the read's `RefreshScheduler`, which
     // debounces with an absolute deadline, so a run ending three worktrees at once costs one
-    // inventory read. `PushDrivenRead` releases its subscription when it is disposed, which is
-    // terminal, so the release also drops a timed re-read still armed.
-    subscribe: (onChangeSignal) => {
-      const unsubscribe =
-        sessionStore === undefined
-          ? noSessionStoreOpen()
-          : subscribeToSessionEventKinds(sessionStore, MOUNT_AFFECTING_EVENT_KINDS, onChangeSignal);
-      return () => {
-        unreadMountRetries.cancel();
-        unsubscribe();
-      };
-    },
+    // inventory read. `PushDrivenRead` releases its subscription and drops a timed re-read still
+    // armed when it is disposed, which is terminal.
+    subscribe: (onChangeSignal) =>
+      sessionStore === undefined
+        ? noSessionStoreOpen()
+        : subscribeToSessionEventKinds(sessionStore, MOUNT_AFFECTING_EVENT_KINDS, onChangeSignal),
   });
-  return inventoryRead;
 }
 
 /**
@@ -240,13 +224,10 @@ type MountReadOutcome =
   | { readonly refusal: ExtendedRefusal };
 
 /** The failed mounts as the list's line reads them, the cause named only where all share it. */
-function unreadMountsOf(
-  failures: readonly ExtendedRefusal[],
-  retryStanding: RetryStanding,
-): UnreadMounts {
+function unreadMountsOf(failures: readonly ExtendedRefusal[]): UnreadMounts {
   const causes = new Set(failures.map((failure) => refusalWords(failure.code, failure.reason)));
   const [onlyCause] = causes.size === 1 ? [...causes] : [undefined];
-  return { count: failures.length, cause: onlyCause, refusal: failures[0]!, retryStanding };
+  return { count: failures.length, cause: onlyCause, refusal: failures[0]! };
 }
 
 /**

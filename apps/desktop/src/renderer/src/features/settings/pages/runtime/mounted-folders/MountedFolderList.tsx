@@ -4,7 +4,6 @@ import { useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
@@ -40,17 +39,11 @@ export function MountedFolderList(props: {
   // rebuilt around a new clock when the bridge is replaced.
   const clock = useClock();
   const ownerWindow = useOwnerWindow();
-  // A dependency that moves the read's construction: a subscription that could not be
-  // opened is terminal without one, because the read requests no snapshot then and the
-  // effect below re-runs only when the session or the transport moves.
-  const [openingOrdinal, setOpeningOrdinal] = useState(0);
-  // A press of the unread mounts' `Try again` can end in the same words; the count says them again.
+  // A press of `Try again` can end in the same words; the count says them again.
   const [readAgainCount, setReadAgainCount] = useState(0);
   const inventoryRead = useMemo(
     () => createMountInventoryRead({ calls, sessionId, clock, sessionStore }),
-    // `openingOrdinal` is the re-open: moving it builds a fresh read, and the effect below
-    // disposes the previous one first, so release and re-subscribe are one act.
-    [calls, sessionId, clock, sessionStore, openingOrdinal],
+    [calls, sessionId, clock, sessionStore],
   );
   useEffect(() => {
     inventoryRead.start();
@@ -103,27 +96,28 @@ export function MountedFolderList(props: {
     }
   }, [failedRefusal]);
 
+  // `Try again` is offered once the app's own re-reads are spent.
+  const readAgain =
+    state.kind !== "not-loaded" && state.retryStanding === "spent"
+      ? () => {
+          setReadAgainCount((count) => count + 1);
+          inventoryRead.refresh("user-request");
+        }
+      : undefined;
+
   if (state.kind === "not-loaded") {
     return <LoadingNotice clock={clock} placement="block" title="Loading…" />;
   }
   if (state.kind === "failed") {
-    // The control is the way back. A failed read recovers when the event stream pushes
-    // again, but a subscription that could not be opened leaves nothing to push, and the
-    // read asks for no snapshot then rather than render an inventory behind a channel that
-    // has stopped listening.
+    // The app reads the list again by itself on the retry waits; `Try again` joins the line
+    // once those are spent, and a press also re-opens a subscription that could not be opened.
     return (
-      <Nothing
-        kind="error"
-        placement="block"
-        title="Couldn't load folders"
-        attempt={state.refusal}
-        action={
-          <TryAgainButton
-            onPress={() => {
-              setOpeningOrdinal((held) => held + 1);
-            }}
-          />
-        }
+      <InlineRefusal
+        code={state.refusal.code}
+        detail="Couldn't load folders"
+        isQuiet
+        onTryAgain={readAgain}
+        attempt={readAgainCount}
       />
     );
   }
@@ -137,7 +131,7 @@ export function MountedFolderList(props: {
   // waits until those tries are spent; with no row loaded it stands where the rows would be, and
   // `Try again` joins it once the tries are spent.
   const isUnreadLineShown =
-    unreadMounts !== undefined && (readings.length === 0 || unreadMounts.retryStanding === "spent");
+    unreadMounts !== undefined && (readings.length === 0 || state.retryStanding === "spent");
   return (
     <>
       {readings.length === 0 ? null : (
@@ -154,14 +148,7 @@ export function MountedFolderList(props: {
           code={unreadMounts.refusal.code}
           detail={unreadMountsLine(unreadMounts)}
           isQuiet
-          onTryAgain={
-            unreadMounts.retryStanding === "spent"
-              ? () => {
-                  setReadAgainCount((count) => count + 1);
-                  inventoryRead.refresh("user-request");
-                }
-              : undefined
-          }
+          onTryAgain={readAgain}
           attempt={readAgainCount}
         />
       ) : null}
