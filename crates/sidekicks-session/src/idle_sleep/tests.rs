@@ -29,6 +29,7 @@ use super::openings::{
     SessionProcessFollower as _, SessionProcessWaker, SessionStartTurn, StartTurnTake,
 };
 use super::{SessionIdleSleep, SessionIdleSleepDeps};
+use crate::run::start_request::DaemonStopRefusal;
 const READ_STATEMENT_CAPACITY: usize = 16;
 
 /// Past the idle limit, from the check that starts the idle clock.
@@ -200,7 +201,7 @@ impl SessionProcessWaker for DriverWake {
                         StartTurnTake::NotDue => return Ok(SessionSleepState::Asleep),
                         StartTurnTake::Busy => {
                             if !turn.wait_until_free().await {
-                                return Err("the daemon is stopping".into());
+                                return Err(Box::new(DaemonStopRefusal));
                             }
                         }
                     }

@@ -6,13 +6,14 @@
 //! and never waits behind them. A resume for a recurring job that fails is tried again at a later
 //! check, each wait twice the one before up to an hour.
 
+use std::pin::pin;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::mutex_lock::{get_mut, lock};
 use tokio::sync::SemaphorePermit;
 
 use crate::idle_sleep::kept_schedules::holds_recurring_job;
@@ -23,7 +24,8 @@ use crate::idle_sleep::{
 
 /// How many queued resumes bring their processes up at once. Each slot is one provider process's
 /// start, the costliest moment of its memory and processor, so two keep a start that finds many
-/// sleeping sessions to two such starts at a time while the queue still drains in order.
+/// sleeping sessions to two such starts at a time; a slot given back wakes the resumes waiting for
+/// one, the longest waiting first.
 pub(super) const RESUME_SLOTS: usize = 2;
 
 /// The most checks a failed resume waits out before its next try: an hour at the check's five
@@ -93,20 +95,17 @@ impl QueuedResumeTurn<'_> {
                 return;
             };
             // A try that read the session took its mark, which a later check may have set again.
-            if !self.was_checked.load(Ordering::Acquire) {
+            if !self.was_checked.load(Ordering::Relaxed) {
                 entry.is_resume_queued = false;
             }
             let Some(failure) = failure else {
                 return;
             };
-            let is_retried = holds_recurring_job(&entry.kept_schedules);
-            if is_retried {
-                entry.resume_retry.note_failure();
-            }
-            (!is_retried || entry.wake_failures.is_first_failure()).then_some((failure, is_retried))
+            entry.resume_retry.note_failure();
+            entry.wake_failures.is_first_failure().then_some(failure)
         };
-        if let Some((failure, is_retried)) = logged {
-            log_resume_failure(self.session_id, &failure, is_retried);
+        if let Some(failure) = logged {
+            log_resume_failure(self.session_id, &failure, true);
         }
     }
 
@@ -140,18 +139,44 @@ impl SessionStartTurn for QueuedResumeTurn<'_> {
         let Ok(free) = self.idle_sleep.resume_slots.try_acquire() else {
             return StartTurnTake::Busy;
         };
-        self.was_checked.store(true, Ordering::Release);
+        self.was_checked.store(true, Ordering::Relaxed);
         if self.begin_if_due() {
             *slot = Some(free);
             StartTurnTake::Taken
         } else {
+            drop(free);
+            self.idle_sleep.resume_slot_freed.notify_one();
             StartTurnTake::NotDue
         }
     }
 
     fn wait_until_free(&self) -> BoxFuture<'_, bool> {
-        // The slot is let go at once: the wake takes one only while it holds the account.
-        async move { self.idle_sleep.resume_slots.acquire().await.is_ok() }.boxed()
+        async move {
+            let slots = &self.idle_sleep.resume_slots;
+            let mut freed = pin!(self.idle_sleep.resume_slot_freed.notified());
+            // Listening before the free slots are counted, so one given back meanwhile wakes it.
+            let is_woken = freed.as_mut().enable();
+            if !is_woken && slots.available_permits() == 0 && !slots.is_closed() {
+                freed.await;
+            }
+            // The next waiter is woken too while a slot is free, so a wait for this session's
+            // account, which may be a sign-in's, never leaves a free slot unused.
+            if slots.available_permits() > 0 {
+                self.idle_sleep.resume_slot_freed.notify_one();
+            }
+            !slots.is_closed()
+        }
+        .boxed()
+    }
+}
+
+impl Drop for QueuedResumeTurn<'_> {
+    // Gives the slot back, then wakes the resume that has waited longest for one.
+    fn drop(&mut self) {
+        if let Some(slot) = get_mut(&mut self.slot).take() {
+            drop(slot);
+            self.idle_sleep.resume_slot_freed.notify_one();
+        }
     }
 }
 

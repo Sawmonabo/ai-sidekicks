@@ -50,7 +50,7 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
-use tokio::sync::{Semaphore, SetOnce, SetOnceError, oneshot};
+use tokio::sync::{Notify, Semaphore, SetOnce, SetOnceError, oneshot};
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 
@@ -64,6 +64,7 @@ use crate::idle_sleep::kept_schedules::{
 };
 use crate::idle_sleep::openings::{SessionProcessFollower, SessionProcessWaker, SessionStartTurn};
 use crate::idle_sleep::recurring_resumes::{QueuedResumeTurn, RESUME_SLOTS, ResumeRetry};
+use crate::run::start_request::DaemonStopRefusal;
 
 mod check;
 mod holds;
@@ -161,6 +162,9 @@ pub struct SessionIdleSleep {
     transitions: TaskTracker,
     // The slots the resumes queued for a recurring job take, one per process coming up.
     resume_slots: Semaphore,
+    // Wakes the resume waiting longest for a slot each time one is given back, and every one at
+    // the daemon's stop.
+    resume_slot_freed: Notify,
     check_job: Mutex<Option<ScheduledJobHandle>>,
     this: Weak<SessionIdleSleep>,
 }
@@ -244,6 +248,7 @@ impl SessionIdleSleep {
             process_waker: SetOnce::new(),
             transitions: TaskTracker::new(),
             resume_slots: Semaphore::new(RESUME_SLOTS),
+            resume_slot_freed: Notify::new(),
             check_job: Mutex::new(None),
             this: this.clone(),
         })
@@ -331,6 +336,7 @@ impl SessionIdleSleep {
         }
         // A resume still queued is dropped, never begun.
         self.resume_slots.close();
+        self.resume_slot_freed.notify_waiters();
         for entry in lock(&self.sessions).values_mut() {
             if let Some(armed) = entry.armed_wake.take() {
                 armed.job.cancel();
@@ -445,8 +451,8 @@ impl SessionIdleSleep {
         {
             let failure = match outcome {
                 Ok(()) | Err(IdleSleepError::NotWoken { .. }) => None,
-                // The slots close at the daemon's stop, which drops every queued resume unlogged.
-                Err(failure) => (!self.resume_slots.is_closed()).then_some(failure),
+                // The daemon's stop drops every queued resume unlogged.
+                Err(failure) => (!DaemonStopRefusal::is_among_causes(&failure)).then_some(failure),
             };
             turn.settle_untaken(failure);
             return;
@@ -461,6 +467,11 @@ impl SessionIdleSleep {
         let is_deferred = matches!(
             &outcome,
             Err(failure) if matches!(**failure, IdleSleepError::NotWoken { .. })
+        );
+        // The daemon's stop is no failure of the resume: neither logged nor waited out.
+        let is_stopped = matches!(
+            &outcome,
+            Err(failure) if DaemonStopRefusal::is_among_causes(&**failure)
         );
         // Kept only for a session whose recurring job the check takes up; a read that fails keeps
         // no deferral, so the next check tries the resume again.
@@ -500,13 +511,13 @@ impl SessionIdleSleep {
             entry.deferred_runs = deferred_runs;
             let is_retried = holds_recurring_job(&entry.kept_schedules);
             let logged_failure = match &outcome {
-                Err(failure) if kept.is_empty() && !is_deferred => (!is_retried
+                Err(failure) if kept.is_empty() && !is_deferred && !is_stopped => (!is_retried
                     || entry.wake_failures.is_first_failure())
                 .then(|| (Arc::clone(failure), is_retried)),
                 Ok(()) | Err(_) => None,
             };
             if outcome.is_err() {
-                if is_retried && !is_deferred {
+                if is_retried && !is_deferred && !is_stopped {
                     entry.resume_retry.note_failure();
                 }
                 self.arm_wake(session_id, entry);
