@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use rusqlite::types::{Type, Value as SqlValue};
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use serde_json::{Map, Value};
+use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::question::{
     QuestionAskedPayload, QuestionAskedState, QuestionId, QuestionPrompt, QuestionWaitOutcome,
@@ -24,7 +25,6 @@ use sidekicks_store::database::statement::{
     text_binding,
 };
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
-use sidekicks_store::events::canonicalizer::digest_canonical_json;
 
 use crate::questions::QuestionSettledState;
 use crate::questions::schema::QuestionState;

@@ -4,6 +4,7 @@
 use std::error::Error;
 use std::io;
 
+use sidekicks_contracts::canonical_json::CanonicalizationRefusal;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_ipc::domain_error::DomainError;
@@ -11,7 +12,6 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::{ProviderAxisInvalid, provider_failure_refusal};
 use sidekicks_provider::port::in_process_tool_servers::ToolServerSecretError;
 use sidekicks_std::port_registration::PortRegistrationError;
-use sidekicks_store::events::canonicalizer::CanonicalizationRefusal;
 
 use super::context::ClaudeSpawnContextError;
 use crate::DESCRIPTOR;

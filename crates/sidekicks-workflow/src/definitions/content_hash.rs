@@ -3,11 +3,11 @@
 //! The same hash is taken over the items pinned onto a node.
 
 use serde_json::Value;
+use sidekicks_contracts::canonical_json::{CanonicalizationRefusal, canonicalize_json};
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowContentHash, WorkflowDocumentHashedBody,
 };
-use sidekicks_store::events::canonicalizer::{CanonicalizationRefusal, canonicalize_json};
 
 /// What every content hash starts with: the hash function's name.
 const CONTENT_HASH_PREFIX: &str = "b3:";

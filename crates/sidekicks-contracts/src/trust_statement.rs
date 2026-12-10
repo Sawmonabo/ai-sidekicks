@@ -247,7 +247,8 @@ pub enum TrustStatementSignature {
     Device {
         /// The device.
         device_id: DeviceId,
-        /// The signature, standard base64.
+        /// The signature over the canonical bytes, standard base64. P-256: the 64-byte `r ‖ s`
+        /// (CryptoKit's `rawRepresentation`, WebCrypto's form).
         signature: Base64Text<1, SIGNATURE_PART_MAX_LEN>,
     },
     /// A machine key's signature.
@@ -270,6 +271,16 @@ pub enum TrustStatementSignature {
         /// The nonce the assertion's challenge was made from with the statement's hash.
         challenge_nonce: ChallengeNonce,
     },
+}
+
+/// A statement of the account's chain, whole as [`TrustStatement`] or as one kind's own type: each
+/// writes the same JSON object, which its canonical bytes and hash are read from. Only the
+/// statement types here implement it.
+pub trait ChainStatement: Serialize + sealed::Sealed {}
+
+mod sealed {
+    /// Keeps [`super::ChainStatement`] to the statement types `statements!` declares.
+    pub trait Sealed {}
 }
 
 /// Declares the statements of the account's chain from one table: [`TrustStatementKind`], each
@@ -328,6 +339,10 @@ macro_rules! statements {
                 pub signatures: BoundedVec<TrustStatementSignature, 1, { usize::MAX }>,
                 $($(#[doc = $member_doc])+ pub $member: $member_type,)*
             }
+
+            impl sealed::Sealed for $name {}
+
+            impl ChainStatement for $name {}
         )+
 
         /// One statement of the account's chain, told apart by its `kind`.
@@ -349,6 +364,10 @@ macro_rules! statements {
                 $($(#[doc = $member_doc])+ $member: $member_type,)*
             },
         )+}
+
+        impl sealed::Sealed for TrustStatement {}
+
+        impl ChainStatement for TrustStatement {}
 
         impl TrustStatement {
             /// The statement's kind.

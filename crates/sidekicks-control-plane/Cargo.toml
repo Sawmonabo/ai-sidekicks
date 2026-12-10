@@ -22,7 +22,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 axum.workspace = true
-base16ct.workspace = true
 base64.workspace = true
 garde.workspace = true
 getrandom.workspace = true

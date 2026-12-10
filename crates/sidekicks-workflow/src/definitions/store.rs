@@ -11,6 +11,7 @@ use std::sync::Arc;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::canonical_json::CanonicalizationRefusal;
 use sidekicks_contracts::jsonrpc::issue::{ISSUES_MAX, IssuePathSegment};
 use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -44,7 +45,6 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::stored_column::safe_int_column;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
-use sidekicks_store::events::canonicalizer::CanonicalizationRefusal;
 use tokio::task::JoinError;
 
 use crate::definitions::content_hash::{WorkflowDocumentHash, hash_workflow_body};

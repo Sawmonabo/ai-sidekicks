@@ -117,6 +117,13 @@ impl<'de, const MIN: usize, const MAX: usize> Deserialize<'de> for Base64Text<MI
 }
 
 impl<const MIN: usize, const MAX: usize> Base64Text<MIN, MAX> {
+    /// The bytes the text holds.
+    pub fn decode(&self) -> Vec<u8> {
+        STANDARD_BASE64
+            .decode(&self.0)
+            .expect("the text was checked as base64 when it was read")
+    }
+
     /// The base64 text.
     pub fn as_str(&self) -> &str {
         &self.0

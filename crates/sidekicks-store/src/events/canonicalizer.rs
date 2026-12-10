@@ -1,29 +1,14 @@
-//! RFC 8785 canonical bytes (the JSON Canonicalization Scheme): the one place a value or an event
-//! envelope becomes the bytes a hash is taken over or a version stub keeps, and the SHA-256 of a
-//! value's bytes, and where an `occurredAt` takes the one form the log stores. The append path
-//! keeps no canonical bytes, so it never runs here.
+//! An event envelope's RFC 8785 canonical bytes, the bytes a version stub keeps, and where an
+//! `occurredAt` takes the one form the log stores. The append path keeps no canonical bytes, so it
+//! never runs here.
 
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
+use sidekicks_contracts::canonical_json::{
+    CanonicalBytes, CanonicalizationRefusal, canonicalize_json,
+};
 use sidekicks_contracts::event::envelope::{
     EventEnvelope, EventOccurredAt, OccurredAtRefusal, parse_occurred_at,
 };
-use sidekicks_contracts::release_manifest::Sha256Hex;
-
-/// The deepest container nesting [`canonicalize_json`] serializes, `{}` being depth 1. The
-/// serializer recurses, so a deeper value is refused before it reaches the stack.
-const CANONICAL_JSON_MAX_DEPTH: usize = 64;
-
-/// The UTF-8 bytes of an RFC 8785 canonicalization; only this module makes one.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CanonicalBytes(Vec<u8>);
-
-impl CanonicalBytes {
-    /// The bytes.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-}
 
 /// Why an `occurredAt` cannot take the stored form `YYYY-MM-DDTHH:MM:SS.sssZ`.
 #[derive(Debug, thiserror::Error)]
@@ -37,19 +22,16 @@ pub enum OccurredAtNormalizationRefusal {
     BeforeYearZero,
 }
 
-/// Why a value or an envelope has no canonical bytes. Each guard refuses on its own variant, and
-/// none quotes the value, which may carry a person's words.
+/// Why an envelope has no canonical bytes. None quotes the envelope, which may carry a person's
+/// words.
 #[derive(Debug, thiserror::Error)]
-pub enum CanonicalizationRefusal {
+pub enum EventCanonicalizationRefusal {
     /// The envelope's `occurredAt` cannot take the stored form.
     #[error("the envelope's occurredAt cannot take the stored form")]
     OccurredAt(#[from] OccurredAtNormalizationRefusal),
-    /// The value nests containers deeper than `CANONICAL_JSON_MAX_DEPTH`.
-    #[error("the value nests containers deeper than {CANONICAL_JSON_MAX_DEPTH} levels")]
-    TooDeep,
-    /// The serializer refused the value.
-    #[error("the RFC 8785 serializer refused the value")]
-    Serializer(#[from] serde_json::Error),
+    /// The envelope's JSON has no canonical bytes.
+    #[error("the envelope has no canonical bytes")]
+    Json(#[from] CanonicalizationRefusal),
 }
 
 /// `occurred_at` in the stored form, UTC to the millisecond (`YYYY-MM-DDTHH:MM:SS.sssZ`), the
@@ -62,21 +44,6 @@ pub fn normalize_occurred_at(
     // is already outside jiff's range and refused by the reading.
     EventOccurredAt::from_timestamp(parse_occurred_at(occurred_at)?)
         .ok_or(OccurredAtNormalizationRefusal::BeforeYearZero)
-}
-
-/// `value`'s RFC 8785 bytes. Refuses a value nesting containers deeper than
-/// `CANONICAL_JSON_MAX_DEPTH`, and one the serializer refuses.
-pub fn canonicalize_json(value: &Value) -> Result<CanonicalBytes, CanonicalizationRefusal> {
-    refuse_over_deep(value)?;
-    Ok(CanonicalBytes(serde_json_canonicalizer::to_vec(value)?))
-}
-
-/// The lower-case hex SHA-256 of `value`'s RFC 8785 bytes: key order does not change it, array
-/// order does. Refuses what [`canonicalize_json`] refuses.
-pub fn digest_canonical_json(value: &Value) -> Result<Sha256Hex, CanonicalizationRefusal> {
-    let bytes = canonicalize_json(value)?;
-    let digest = base16ct::lower::encode_string(&Sha256::digest(bytes.as_bytes()));
-    Ok(Sha256Hex::new(digest).expect("a SHA-256 in lower-case hex matches its pattern"))
 }
 
 /// `envelope`'s RFC 8785 bytes, with its `occurredAt` in the stored form. An absent `actor` and a
@@ -93,9 +60,9 @@ pub fn digest_canonical_json(value: &Value) -> Result<Sha256Hex, Canonicalizatio
 )]
 pub(crate) fn canonicalize_event(
     envelope: &EventEnvelope,
-) -> Result<CanonicalBytes, CanonicalizationRefusal> {
+) -> Result<CanonicalBytes, EventCanonicalizationRefusal> {
     let occurred_at = normalize_occurred_at(envelope.occurred_at.as_str())?;
-    let mut members = serde_json::to_value(envelope)?;
+    let mut members = serde_json::to_value(envelope).map_err(CanonicalizationRefusal::from)?;
     members
         .as_object_mut()
         .expect("an envelope serializes to a JSON object")
@@ -103,52 +70,18 @@ pub(crate) fn canonicalize_event(
             "occurredAt".to_owned(),
             Value::String(occurred_at.as_str().to_owned()),
         );
-    canonicalize_json(&members)
-}
-
-/// Refuses `value` when it nests containers deeper than [`CANONICAL_JSON_MAX_DEPTH`], walking it
-/// with a list rather than recursion, so the check itself cannot exhaust the stack.
-fn refuse_over_deep(value: &Value) -> Result<(), CanonicalizationRefusal> {
-    let is_container = |node: &&Value| node.is_array() || node.is_object();
-    let mut pending = vec![(value, 1)];
-    while let Some((node, depth)) = pending.pop() {
-        match node {
-            Value::Array(_) | Value::Object(_) if depth > CANONICAL_JSON_MAX_DEPTH => {
-                return Err(CanonicalizationRefusal::TooDeep);
-            }
-            Value::Array(items) => {
-                pending.extend(
-                    items
-                        .iter()
-                        .filter(is_container)
-                        .map(|item| (item, depth + 1)),
-                );
-            }
-            Value::Object(members) => {
-                pending.extend(
-                    members
-                        .values()
-                        .filter(is_container)
-                        .map(|member| (member, depth + 1)),
-                );
-            }
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
-        }
-    }
-    Ok(())
+    Ok(canonicalize_json(&members)?)
 }
 
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
     use serde::Deserialize;
-    use serde_json::{Number, Value, json};
+    use serde_json::{Number, Value};
+    use sidekicks_contracts::canonical_json::{CanonicalizationRefusal, canonicalize_json};
     use sidekicks_contracts::event::envelope::{EventEnvelope, OccurredAtRefusal};
 
-    use super::{
-        CanonicalizationRefusal, OccurredAtNormalizationRefusal, canonicalize_event,
-        canonicalize_json, digest_canonical_json, normalize_occurred_at,
-    };
+    use super::{OccurredAtNormalizationRefusal, canonicalize_event, normalize_occurred_at};
 
     /// The canonical-bytes table: the RFC's published vectors and the pinned envelopes.
     const CASES: &str = include_str!("../../tests/fixtures/canonicalizer.json");
@@ -232,13 +165,14 @@ mod tests {
         let cases: CanonicalCases = serde_json::from_str(CASES).expect("the cases read");
         for case in cases.json_text {
             let value: Value = serde_json::from_str(&case.source).expect("the source reads");
-            let bytes = canonicalize_json(&value).map(|bytes| bytes.0);
+            let bytes = canonicalize_json(&value).map(|bytes| bytes.as_bytes().to_vec());
             assert_eq!(bytes.ok(), Some(case.expected.bytes()), "{}", case.name);
         }
         for case in cases.numbers {
             let bits = u64::from_str_radix(&case.ieee754_hex, 16).expect("the bits read");
             let number = Number::from_f64(f64::from_bits(bits)).expect("the row is finite");
-            let bytes = canonicalize_json(&Value::Number(number)).map(|bytes| bytes.0);
+            let bytes =
+                canonicalize_json(&Value::Number(number)).map(|bytes| bytes.as_bytes().to_vec());
             assert_eq!(
                 bytes.ok().and_then(|bytes| String::from_utf8(bytes).ok()),
                 Some(case.canonical),
@@ -247,7 +181,7 @@ mod tests {
             );
         }
         for case in cases.envelopes {
-            let bytes = canonicalize_event(&case.envelope).map(|bytes| bytes.0);
+            let bytes = canonicalize_event(&case.envelope).map(|bytes| bytes.as_bytes().to_vec());
             assert_eq!(bytes.ok(), Some(case.expected.bytes()), "{}", case.name);
         }
         for case in cases.nesting {
@@ -268,20 +202,6 @@ mod tests {
             );
             assert_eq!(refusal.is_some(), case.is_refused);
         }
-    }
-
-    // A digest is taken over the canonical bytes: an object's key order does not change it, and
-    // an array's order does. Killed by hashing the value's serde bytes, which keep key order, and
-    // by sorting arrays before hashing.
-    #[test]
-    fn a_digest_follows_array_order_and_not_key_order() {
-        let digest = |value: Value| digest_canonical_json(&value).expect("the value is canonical");
-
-        assert_eq!(
-            digest(json!({"b": 1, "a": 2})),
-            digest(json!({"a": 2, "b": 1}))
-        );
-        assert_ne!(digest(json!([1, 2])), digest(json!([2, 1])));
     }
 
     /// The refusal's variant, by name, so a case names the guard it expects to fire.

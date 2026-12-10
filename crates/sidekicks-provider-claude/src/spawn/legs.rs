@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
+use sidekicks_contracts::canonical_json::CanonicalizationRefusal;
 use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
@@ -31,7 +32,6 @@ use sidekicks_provider::spawn_environment::{
 use sidekicks_std::file::real_location::resolve_real_path;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::data_folder::agent_memory_folder;
-use sidekicks_store::events::canonicalizer::CanonicalizationRefusal;
 
 use crate::DESCRIPTOR;
 use crate::delivery::commands::ClaudeCommandChannel;

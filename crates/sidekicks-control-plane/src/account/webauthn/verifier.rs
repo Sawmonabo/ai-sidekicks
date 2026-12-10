@@ -1,12 +1,12 @@
 //! The passkey verifier seam: what a ceremony's verify leg hands the `WebAuthn` checks and what it
 //! reads back. Both cross as JSON, `SimpleWebAuthn`'s own option and result shapes, so the Worker's
-//! JavaScript module and any other host of the same library read the same text. A verdict is read
-//! only once it says `verified: true`; every other answer, whatever else it carries, is a refusal.
+//! JavaScript module and any other host of the same library read the same text.
 
+use std::borrow::Cow;
 use std::future::Future;
 
 use serde::Serialize;
-use serde::de::DeserializeOwned;
+use sidekicks_contracts::trust::passkey::{AuthenticationCheck, CredentialCheck, read_verdict};
 use sidekicks_contracts::trust_statement::{CoseAlgorithm, PasskeyId, PasskeyPublicKey};
 use sidekicks_contracts::webauthn::ceremony::{
     Aaguid, AuthenticationResponse, RegistrationResponse,
@@ -79,26 +79,6 @@ struct RegistrationCheck<'a> {
     supported_algorithm_ids: Vec<i64>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AuthenticationCheck<'a> {
-    response: &'a AuthenticationResponse,
-    expected_challenge: &'a str,
-    expected_origin: &'a [String],
-    #[serde(rename = "expectedRPID")]
-    expected_rp_id: &'a str,
-    credential: CredentialCheck<'a>,
-    require_user_verification: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CredentialCheck<'a> {
-    id: &'a str,
-    public_key: &'a str,
-    counter: u32,
-}
-
 /// Runs the `WebAuthn` checks of a verify leg. Each call takes `SimpleWebAuthn`'s options as JSON
 /// and answers its result as JSON; a call that cannot run at all fails, which the route answers as
 /// a logged 500.
@@ -115,6 +95,7 @@ pub trait PasskeyVerifier: Clone + Send + Sync + 'static {
         check: String,
     ) -> impl Future<Output = Result<String, VerifierError>> + Send;
 }
+
 /// Checks `response` as a new passkey for `relying_party` under `challenge`, requiring user
 /// verification and one of the three algorithms the options offer; `None` for any refusal.
 pub(crate) async fn check_registration<V: PasskeyVerifier>(
@@ -137,7 +118,7 @@ pub(crate) async fn check_registration<V: PasskeyVerifier>(
     let verdict = verifier
         .verify_registration(serde_json::to_string(&check)?)
         .await?;
-    read_verdict(&verdict)
+    read_verdict(&verdict).map_err(VerifierError::Verdict)
 }
 
 /// Checks `response` as a sign-in with `passkey` for `relying_party` under `challenge`,
@@ -150,8 +131,8 @@ pub(crate) async fn check_authentication<V: PasskeyVerifier>(
     passkey: StoredPasskey<'_>,
 ) -> Result<Option<VerifiedAssertion>, VerifierError> {
     let check = AuthenticationCheck {
-        response,
-        expected_challenge: challenge,
+        response: Cow::Borrowed(response),
+        expected_challenge: Cow::Borrowed(challenge),
         expected_origin: relying_party.origins,
         expected_rp_id: relying_party.id,
         credential: CredentialCheck {
@@ -164,17 +145,7 @@ pub(crate) async fn check_authentication<V: PasskeyVerifier>(
     let verdict = verifier
         .verify_authentication(serde_json::to_string(&check)?)
         .await?;
-    read_verdict(&verdict)
-}
-
-// Reads nothing of a verdict before its `verified` is exactly `true`: the library's result does
-// not narrow on that flag, so a refused verdict may still carry figures.
-fn read_verdict<T: DeserializeOwned>(verdict: &str) -> Result<Option<T>, VerifierError> {
-    let verdict: serde_json::Value = serde_json::from_str(verdict)?;
-    if verdict.get("verified") != Some(&serde_json::Value::Bool(true)) {
-        return Ok(None);
-    }
-    Ok(Some(serde_json::from_value(verdict)?))
+    read_verdict(&verdict).map_err(VerifierError::Verdict)
 }
 
 #[cfg(target_arch = "wasm32")]

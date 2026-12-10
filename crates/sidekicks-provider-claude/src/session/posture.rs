@@ -2,9 +2,9 @@
 //! output schema so a change is noticed.
 
 use serde_json::{Map, Value};
+use sidekicks_contracts::canonical_json::{CanonicalizationRefusal, digest_canonical_json};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
-use sidekicks_store::events::canonicalizer::{CanonicalizationRefusal, digest_canonical_json};
 
 /// Names the first axis on which a run differs from the posture its session runs at, with both
 /// values, or `None` when none does: the credential policy strictly, then the writable roots in

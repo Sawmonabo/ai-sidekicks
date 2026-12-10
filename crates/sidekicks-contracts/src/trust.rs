@@ -1,4 +1,7 @@
-//! The account's trust as every machine checks it, the control plane included: the checks that
-//! decide whether a signed statement and the key that signed it are trusted.
+//! The account's trust as every machine checks it, the control plane included: a statement's
+//! canonical bytes and hash, and the checks that decide whether a signed statement and the key
+//! that signed it are trusted.
 
-pub mod chain;
+pub mod canonical;
+pub mod passkey;
+pub mod signature;

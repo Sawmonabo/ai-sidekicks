@@ -11,7 +11,7 @@ use sidekicks_contracts::daemon::status::{
 use sidekicks_contracts::keychain::KeychainRefusalCause;
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::session::id::UserId;
-use sidekicks_contracts::trust::chain::verify_ed25519;
+use sidekicks_contracts::trust::signature::verify_ed25519;
 use sidekicks_contracts::trust_statement::{ChannelPublicKey, MachineIdentityKey};
 use sidekicks_contracts::wire::base64::Base64Array;
 use sidekicks_contracts::wire::id::mint_uuid_v7;

@@ -4,7 +4,7 @@
 
 use jiff::Timestamp;
 use serde::Deserialize;
-use sha2::{Digest as _, Sha256};
+use sidekicks_contracts::trust::canonical::passkey_challenge;
 use sidekicks_contracts::trust_statement::{ChallengeNonce, TrustStatementHash};
 use sidekicks_contracts::webauthn::ceremony::{WebAuthnChallenge, WebAuthnTransactionId};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -52,8 +52,8 @@ pub(crate) enum ChallengeError {
 
 /// Issues a challenge for `ceremony`, for `user_id` when a signed-in user asks, inside the
 /// caller's step: rows already expired at `now` are deleted first, then one row is written that
-/// expires five minutes on. With `statement_hash` the challenge is SHA-256(nonce ‖ hash) over a
-/// fresh 32-byte nonce and the hash's 32 bytes; without, 32 random bytes.
+/// expires five minutes on. With `statement_hash` the challenge is the statement's passkey
+/// challenge over a fresh 32-byte nonce; without, 32 random bytes.
 pub(crate) fn issue_challenge<S: AccountStore>(
     store: &S,
     ceremony: Ceremony,
@@ -63,19 +63,15 @@ pub(crate) fn issue_challenge<S: AccountStore>(
 ) -> Result<IssuedChallenge, ChallengeError> {
     let random = read_random_bytes()?;
     let (challenge, nonce) = match statement_hash {
-        None => (random.to_vec(), None),
-        Some(hash) => {
-            let mut digest = Sha256::new();
-            digest.update(random);
-            // The hash's type holds 64 lowercase hex digits.
-            digest.update(
-                base16ct::lower::decode_vec(hash.as_str()).expect("a statement hash is hex"),
-            );
-            let nonce = ChallengeNonce::encode(&random).expect("32 bytes are 43 characters");
-            (digest.finalize().to_vec(), Some(nonce))
-        }
+        None => (
+            WebAuthnChallenge::encode(&random).expect("32 bytes are 43 characters"),
+            None,
+        ),
+        Some(hash) => (
+            passkey_challenge(&random, hash),
+            Some(ChallengeNonce::encode(&random).expect("32 bytes are 43 characters")),
+        ),
     };
-    let challenge = WebAuthnChallenge::encode(&challenge).expect("32 bytes are 43 characters");
     let transaction_id =
         WebAuthnTransactionId::try_from(mint_uuid_v7()).expect("a version 7 UUID is a UUID id");
 

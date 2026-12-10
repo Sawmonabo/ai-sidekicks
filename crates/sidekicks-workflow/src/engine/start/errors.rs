@@ -4,12 +4,12 @@ use std::io;
 use std::path::PathBuf;
 
 use sidekicks_contracts::artifacts::id::ArtifactId;
+use sidekicks_contracts::canonical_json::CanonicalizationRefusal;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::database::writer::WriteError;
-use sidekicks_store::events::canonicalizer::CanonicalizationRefusal;
 use sidekicks_store::events::session::appender::{SessionEventAppendError, SessionEventDraftError};
 use sidekicks_store::machine::registry::MachineRegistryReadError;
 use sidekicks_workspace::run_setup_gates::RunSetupGateError;

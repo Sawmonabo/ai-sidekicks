@@ -26,6 +26,7 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::approval::{
     ApprovalCategory, ApprovalScope, ApprovalState, RememberedRuleSense,
 };
+use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
@@ -53,7 +54,6 @@ use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::events::canonicalizer::digest_canonical_json;
 use sidekicks_store::machine::registry::{MachineRegistry, MachineRegistryReadError};
 use sidekicks_workflow::runs::step_action::StepActionCheck;
 use tokio::task::JoinError;

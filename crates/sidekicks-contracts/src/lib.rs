@@ -17,6 +17,7 @@ pub mod artifacts;
 pub mod attention;
 pub mod browser;
 pub mod callback_tool;
+pub mod canonical_json;
 pub mod channel;
 pub mod cloud;
 pub mod color;

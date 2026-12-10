@@ -8670,6 +8670,7 @@ dependencies = [
 name = "sidekicks-contracts"
 version = "0.0.0"
 dependencies = [
+ "base16ct 1.0.0",
  "base64 0.23.1",
  "bytes",
  "ed25519-dalek",
@@ -8707,7 +8708,6 @@ name = "sidekicks-control-plane"
 version = "0.0.0"
 dependencies = [
  "axum",
- "base16ct 1.0.0",
  "base64 0.23.1",
  "futures-util",
  "garde",
@@ -9341,7 +9341,6 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "serde_json_canonicalizer",
  "sha2 0.11.1",
  "sidekicks-contracts",
  "sidekicks-platforms",

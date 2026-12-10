@@ -10,6 +10,7 @@ use rusqlite::named_params;
 use rusqlite::types::Value as SqliteValue;
 use secrecy::{ExposeSecret as _, SecretBox};
 use serde_json::{Map, Value, json};
+use sidekicks_contracts::canonical_json::{CanonicalizationRefusal, canonicalize_json};
 use sidekicks_contracts::mcp::governance::McpServerEnabledUpdate;
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -22,7 +23,6 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::stored_column::{StoredJsonFault, closed_word, text_column};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
-use sidekicks_store::events::canonicalizer::{CanonicalizationRefusal, canonicalize_json};
 
 use crate::binding::store::{McpBindingKey, read_key};
 use crate::schema::McpMutationReceiptStatus;
@@ -449,6 +449,7 @@ pub(crate) mod tests {
     use rusqlite::params;
     use secrecy::SecretBox;
     use serde_json::{Map, Value, json};
+    use sidekicks_contracts::canonical_json::canonicalize_json;
     use sidekicks_contracts::mcp::server::{McpBindingScope, McpServerName};
     use sidekicks_contracts::provider::id::ProviderId;
     use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
@@ -456,7 +457,6 @@ pub(crate) mod tests {
     use sidekicks_store::database::statement::database_time_sql;
     use sidekicks_store::database::writer::test_file::TestDatabase;
     use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
-    use sidekicks_store::events::canonicalizer::canonicalize_json;
 
     use super::{
         MCP_MUTATION_RECEIPTS_STATEMENT_CAPACITY, McpIntentReceipt, McpMutationReceipts,

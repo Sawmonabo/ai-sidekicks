@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use serde::de::Error as _;
+use sidekicks_contracts::canonical_json::CanonicalizationRefusal;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::record::Record;
@@ -14,7 +15,6 @@ use sidekicks_contracts::workflow::run::step::record::{
     WORKFLOW_STEP_PAYLOAD_INLINE_BYTE_CAP, WorkflowPayloadRef, WorkflowStepKey,
 };
 use sidekicks_contracts::workflow::run::trigger::WorkflowRunMode;
-use sidekicks_store::events::canonicalizer::CanonicalizationRefusal;
 
 use super::WorkflowRunStartError;
 use super::stored_payloads::StartPayloads;
