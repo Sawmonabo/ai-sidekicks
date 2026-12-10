@@ -54,10 +54,6 @@ use crate::provider_session::held_run_continue::{ClaimedContinue, ContinuedWords
 use crate::provider_session::resumed_runs::ResumedRuns;
 use crate::provider_session::{OpenedSession, ProviderSessions, close_unrecorded, posture_of};
 
-/// How long a queued resume's start waits for its account before a free turn goes to the next
-/// start, so a sign-in on one account leaves no turn idle.
-const START_TURN_ACCOUNT_WAIT: Duration = Duration::from_secs(1);
-
 /// A session's resume composed from its stored leg: the params its driver resumes it with, with no
 /// function legs, the posture and git folder the resumed process runs at, and the legs a caller
 /// that starts the process under its own binding opens for it.
@@ -685,6 +681,9 @@ impl ProviderSessions {
         session_id: SessionId,
         start_turn: Option<&dyn SessionStartTurn>,
     ) -> Result<SessionSleepState, ProviderSessionError> {
+        // How long a queued start waits for its account before a free turn goes to the next
+        // start, so a sign-in or reset on one account leaves no turn idle.
+        const START_TURN_ACCOUNT_WAIT: Duration = Duration::from_secs(1);
         let _account_free = match start_turn {
             None => self.hold_start_account_free(session_id, None).await?,
             Some(turn) => loop {
@@ -692,7 +691,7 @@ impl ProviderSessions {
                     let mut hold = pin!(self.hold_start_account_free(session_id, None));
                     match timeout(START_TURN_ACCOUNT_WAIT, hold.as_mut()).await {
                         Ok(held) => held?,
-                        // A sign-in holds the account, so a free turn goes to the next start.
+                        // A sign-in or reset holds the account, so a free turn goes on.
                         Err(_waiting) => {
                             turn.pass_on();
                             hold.await?

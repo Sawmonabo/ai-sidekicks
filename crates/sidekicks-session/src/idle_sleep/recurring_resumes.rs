@@ -101,15 +101,15 @@ impl QueuedResumeTurn<'_> {
             let Some(failure) = failure else {
                 return;
             };
-            // With no job left to resume for, the failure changes nothing.
-            if !holds_recurring_job(&entry.kept_schedules) {
-                return;
+            // With no job left, no later check tries again, so it waits out nothing.
+            let is_retried = holds_recurring_job(&entry.kept_schedules);
+            if is_retried {
+                entry.resume_retry.note_failure();
             }
-            entry.resume_retry.note_failure();
-            entry.wake_failures.is_first_failure().then_some(failure)
+            (!is_retried || entry.wake_failures.is_first_failure()).then_some((failure, is_retried))
         };
-        if let Some(failure) = logged {
-            log_resume_failure(self.session_id, &failure, true);
+        if let Some((failure, is_retried)) = logged {
+            log_resume_failure(self.session_id, &failure, is_retried);
         }
     }
 
@@ -148,8 +148,8 @@ impl SessionStartTurn for QueuedResumeTurn<'_> {
             *slot = Some(free);
             StartTurnTake::Taken
         } else {
+            // The turn's drop, which the wake's answer leads straight to, hands it on.
             drop(free);
-            self.pass_on();
             StartTurnTake::NotDue
         }
     }
@@ -176,8 +176,8 @@ impl SessionStartTurn for QueuedResumeTurn<'_> {
 }
 
 impl Drop for QueuedResumeTurn<'_> {
-    // Gives any slot back, then hands a free one on, so a resume woken for a slot that ended
-    // without taking it, failed or cut short, leaves no waiter asleep beside a free slot.
+    // Gives any slot back, then hands a free one on, so a woken resume that ended without taking
+    // its slot, not due, failed or cut short, leaves no waiter asleep beside a free slot.
     fn drop(&mut self) {
         drop(get_mut(&mut self.slot).take());
         self.pass_on();
