@@ -30,7 +30,7 @@ use crate::driver::{
     ProviderMemoryEstimates, ProviderRegistration, ProviderSwitchBoundaries, ShellPrefixCommand,
     descriptor_in,
 };
-use crate::tool_server_name::McpServerNameRule;
+use crate::tool_server_name::{DAEMON_TOOL_SERVER_NAMES, McpServerNameRule};
 
 /// The stand-in providers, the first then the second, in the order the test registry registers
 /// them.
@@ -240,6 +240,7 @@ const STAND_IN_SERVER_NAMES: McpServerNameRule = McpServerNameRule::new(
     |name| Some(name),
     &[],
     &[],
+    DAEMON_TOOL_SERVER_NAMES,
 );
 
 /// The descriptor of the stand-in provider whose id is `provider_id`, `None` for any other id: the

@@ -10,14 +10,29 @@ pub const DAEMON_TOOL_SERVER_NAME: &str = "sidekicks";
 /// it.
 pub const DAEMON_HOOKS_TOOL_SERVER_NAME: &str = "sidekicks_hooks";
 
+/// The name of the daemon's tool server for the tools a provider that defers only a whole server
+/// keeps behind its tool search, the workflow and browser tools; it prefixes those tools' names
+/// there, which a person's approval rules can match.
+pub const DAEMON_DEFERRED_TOOL_SERVER_NAME: &str = "sidekicks_workflow_browser";
+
+/// The names of every one of the daemon's own tool servers, for a provider whose sessions carry
+/// all of them.
+pub const DAEMON_TOOL_SERVER_NAMES: &[&str] = &[
+    DAEMON_TOOL_SERVER_NAME,
+    DAEMON_DEFERRED_TOOL_SERVER_NAME,
+    DAEMON_HOOKS_TOOL_SERVER_NAME,
+];
+
 /// A provider's rule for the tool-server names a person may write: the characters it takes, the
-/// names it keeps whole, and the part of a name it matches against the names it keeps for itself.
+/// names it keeps whole, the part of a name it matches against the names it keeps for itself, and
+/// the daemon's server names its sessions carry, which a person's server may not take.
 pub struct McpServerNameRule {
     is_allowed_character: fn(char) -> bool,
     allowed_characters: &'static str,
     matched_part: fn(&str) -> Option<&str>,
     reserved_parts: &'static [&'static str],
     reserved_whole: &'static [&'static str],
+    daemon_names: &'static [&'static str],
 }
 
 /// Why a provider refuses a tool-server name; its words quote no name.
@@ -40,13 +55,15 @@ pub enum McpServerNameRefusal {
 impl McpServerNameRule {
     /// A rule taking the characters `is_allowed_character` accepts, which `allowed_characters`
     /// names in words, refusing each of `reserved_whole` matched whole and each name whose
-    /// `matched_part` is one of `reserved_parts` or a daemon tool server's name.
+    /// `matched_part` is one of `reserved_parts` or one of `daemon_names`, the daemon's tool
+    /// servers the provider's sessions carry.
     pub const fn new(
         is_allowed_character: fn(char) -> bool,
         allowed_characters: &'static str,
         matched_part: fn(&str) -> Option<&str>,
         reserved_parts: &'static [&'static str],
         reserved_whole: &'static [&'static str],
+        daemon_names: &'static [&'static str],
     ) -> Self {
         Self {
             is_allowed_character,
@@ -54,6 +71,7 @@ impl McpServerNameRule {
             matched_part,
             reserved_parts,
             reserved_whole,
+            daemon_names,
         }
     }
 
@@ -75,7 +93,7 @@ impl McpServerNameRule {
         if self.reserved_parts.contains(&part) {
             return Err(McpServerNameRefusal::KeptByProvider);
         }
-        if part == DAEMON_TOOL_SERVER_NAME || part == DAEMON_HOOKS_TOOL_SERVER_NAME {
+        if self.daemon_names.contains(&part) {
             return Err(McpServerNameRefusal::KeptByDaemon);
         }
         Ok(())

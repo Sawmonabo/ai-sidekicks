@@ -15,7 +15,7 @@ use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_provider::driver::mcp_server::write::{ENTRY_SWITCH_MEMBER, McpServerEntry};
 use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::port::tool_server_route::OpenedToolServerRoute;
-use sidekicks_provider::tool_server_name::McpServerNameRefusal;
+use sidekicks_provider::tool_server_name::{DAEMON_TOOL_SERVER_NAMES, McpServerNameRefusal};
 
 use crate::mcp::config::server_entry::{
     ARGS_MEMBER, COMMAND_MEMBER, ENV_MEMBER, read_approval_members,
@@ -23,9 +23,7 @@ use crate::mcp::config::server_entry::{
 use crate::mcp::sandbox_wrap::{CodexSandboxWrap, wrap_codex_stdio_server};
 use crate::mcp::server_name::CODEX_MCP_SERVER_NAMES;
 use crate::thread::settings::MCP_SERVERS_KEY;
-use crate::thread::settings::tool_servers::{
-    CODEX_DAEMON_TOOL_SERVER_NAMES, insert_codex_daemon_tool_servers,
-};
+use crate::thread::settings::tool_servers::insert_codex_daemon_tool_servers;
 
 /// The servers one call's `config/read` loads, by name, each with its entry's members, values
 /// included, and the approval members each server carries in the service's config for no folder,
@@ -192,7 +190,7 @@ pub(crate) fn is_run_by_codex_table(
     repository_root: &Path,
     name: &str,
 ) -> bool {
-    CODEX_DAEMON_TOOL_SERVER_NAMES.contains(&name)
+    DAEMON_TOOL_SERVER_NAMES.contains(&name)
         || is_kept_by_codex(name)
         || switched_on_here(tool_servers, repository_root)
             .any(|binding| binding.server_name().as_str() == name)
@@ -260,6 +258,7 @@ mod tests {
     use sidekicks_provider::port::tool_server_route::{
         OpenedToolServerRoute, ToolServerRouteEntry,
     };
+    use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 
     use super::{
         CodexLoadedServers, CodexSessionTableInput, codex_unloaded_bindings,
@@ -269,11 +268,14 @@ mod tests {
     use crate::native_program::CodexNativeCommand;
     use crate::permission_level::{CodexProfileFolders, codex_repository_root};
     use crate::thread::settings::CodexThreadSettings;
-    use crate::thread::settings::tool_servers::CODEX_OPENED_TOOL_SERVER_NAMES;
 
     /// The repository every test conversation runs in, from a linked worktree of it.
     const REPOSITORY: &str = "/work/app";
 
+    // A linked worktree switches on only the servers enabled for its repository, beside the
+    // daemon's three entries: the up-front one kept off the deferred surface, the deferred one
+    // left behind Codex's tool search, and the hooks one off every surface. Killed by one entry
+    // for every tool, or by a deferred entry kept off the deferred surface.
     #[test]
     fn a_linked_worktree_switches_only_servers_enabled_for_its_repository() {
         let tool_servers = [
@@ -305,6 +307,7 @@ mod tests {
                 "foreign-local": { "enabled": false },
                 "foreign-project": { "enabled": false },
                 "sidekicks": daemon_entry(),
+                "sidekicks_workflow_browser": deferred_entry(),
                 "sidekicks_hooks": hooks_entry(),
             })
         );
@@ -403,7 +406,7 @@ mod tests {
     // route opens every name it is handed.
     fn opened_route() -> OpenedToolServerRoute {
         OpenedToolServerRoute::new(
-            CODEX_OPENED_TOOL_SERVER_NAMES
+            DAEMON_TOOL_SERVER_NAMES
                 .iter()
                 .map(|server_name| ToolServerRouteEntry {
                     server_name: (*server_name).to_owned(),
@@ -504,6 +507,17 @@ mod tests {
             "tool_timeout_sec": 300,
             "tool_input_schema_max_bytes": 5_000,
             "omit_tools_from": ["deferred"],
+        })
+    }
+
+    fn deferred_entry() -> Value {
+        json!({
+            "url": "http://127.0.0.1:1/tools/sidekicks_workflow_browser",
+            "http_headers": { "Authorization": "Bearer spawn-secret" },
+            "enabled": true,
+            "default_tools_approval_mode": "approve",
+            "tool_timeout_sec": 300,
+            "tool_input_schema_max_bytes": 5_000,
         })
     }
 

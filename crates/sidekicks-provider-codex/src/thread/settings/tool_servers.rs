@@ -19,7 +19,7 @@ use sidekicks_provider::port::tool_server_route::{
     OpenedToolServerRoute, ToolServerConversation, ToolServerRoute, ToolServerSpawn,
 };
 use sidekicks_provider::tool_server_name::{
-    DAEMON_HOOKS_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAME,
+    DAEMON_HOOKS_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAMES,
 };
 use sidekicks_std::port_registration::PortRegistration;
 
@@ -33,24 +33,6 @@ use crate::mcp::config::server_entry::{
 use crate::service::command_line::CODEX_HOOK_TIMEOUT;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
-
-/// The name of the daemon's entry for the tools Codex keeps behind its tool search, the workflow
-/// and browser tools, since Codex defers only a whole entry.
-pub(crate) const CODEX_DEFERRED_TOOL_SERVER_NAME: &str = "sidekicks_workflow_browser";
-
-/// The names of the daemon's own entries in a Codex conversation's table, each one Codex runs
-/// whatever the person switched on.
-pub(crate) const CODEX_DAEMON_TOOL_SERVER_NAMES: &[&str] = &[
-    DAEMON_TOOL_SERVER_NAME,
-    CODEX_DEFERRED_TOOL_SERVER_NAME,
-    DAEMON_HOOKS_TOOL_SERVER_NAME,
-];
-
-/// The daemon's entries a spawn opens: the one its tools load from at once and the hooks entry,
-/// but no deferred one, because the daemon's server lists no deferred group, so a deferred entry
-/// would reach Codex empty.
-pub(crate) const CODEX_OPENED_TOOL_SERVER_NAMES: &[&str] =
-    &[DAEMON_TOOL_SERVER_NAME, DAEMON_HOOKS_TOOL_SERVER_NAME];
 
 /// Seconds Codex waits on one call to the daemon's tool server: Codex's own default, above the
 /// 120 s a session ask is held and the route's own bound, so the route answers first.
@@ -95,7 +77,7 @@ impl CodexDaemonToolServers {
             hook_tools.for_session(session_id, service),
             session_id,
             callback_tools,
-            |route, spawn| route.open(spawn, CODEX_OPENED_TOOL_SERVER_NAMES),
+            |route, spawn| route.open(spawn, DAEMON_TOOL_SERVER_NAMES),
         )
     }
 
@@ -116,7 +98,7 @@ impl CodexDaemonToolServers {
             hook_tools.for_session(session_id, service),
             session_id,
             callback_tools,
-            |route, spawn| route.adopt(spawn, CODEX_OPENED_TOOL_SERVER_NAMES),
+            |route, spawn| route.adopt(spawn, DAEMON_TOOL_SERVER_NAMES),
         )
     }
 
@@ -183,14 +165,14 @@ impl CodexDaemonToolServers {
 
 /// Inserts into `servers` each of the daemon's own entries `route` opened for the spawn, switched
 /// on at its address and sending its headers, replacing any entry of the same name; the up-front
-/// entry's tools are kept off the deferred surface, and the hooks entry's off every surface the
-/// model reads, which the conversation does not start without and whose calls wait as long as a
-/// hook row does.
+/// entry's tools are kept off the deferred surface, the deferred entry's stay behind Codex's tool
+/// search, and the hooks entry's are kept off every surface the model reads, which the
+/// conversation does not start without and whose calls wait as long as a hook row does.
 pub(crate) fn insert_codex_daemon_tool_servers(
     servers: &mut Map<String, Value>,
     route: &OpenedToolServerRoute,
 ) {
-    for entry in CODEX_DAEMON_TOOL_SERVER_NAMES
+    for entry in DAEMON_TOOL_SERVER_NAMES
         .iter()
         .filter_map(|server_name| route.entry(server_name))
     {

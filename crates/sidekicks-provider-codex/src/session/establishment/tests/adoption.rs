@@ -1,7 +1,7 @@
 //! The adoption by handle the continuation tests drive: a lead run standing with its cut turn
 //! open, the service's scripted answers to each resume, page, listing and turn start, and what the
-//! adoption sent and answered; and a loaded conversation's adoption once the daemon's tool servers
-//! moved.
+//! adoption sent and answered; a loaded conversation's adoption once the daemon's tool servers
+//! moved; and the daemon's entries a cold resume carries.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -28,6 +28,7 @@ use sidekicks_provider::runtime_binding::test_store::{
     binding_input, compose_test_resume_params, spawn_config_on, spawned_build,
     test_provider_account_id,
 };
+use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 
 use super::EveryEntryRoute;
 use crate::DESCRIPTOR;
@@ -36,6 +37,7 @@ use crate::service::supervisor::test_service::{
 };
 use crate::session::establishment::CodexEstablishedSession;
 use crate::session::test_fixture::TestCodexSession;
+use crate::thread::settings::MCP_SERVERS_KEY;
 use crate::transport::connection::scripted_service::ScriptedService;
 
 /// The conversation a resume by handle adopts, beside the test session's own.
@@ -198,6 +200,37 @@ async fn a_loaded_conversation_moves_onto_the_moved_tool_servers(
         "nothing is let go: {:?}",
         adoption.unsubscribes
     );
+}
+
+// A conversation Codex no longer holds is resumed cold carrying every one of the daemon's entries,
+// the deferred one for the workflow and browser tools among them. Killed by a resume that drops the
+// second entry.
+#[tokio::test(start_paused = true)]
+async fn a_cold_resume_carries_every_daemon_entry() {
+    let mut session = TestCodexSession::start_on(start_scripted_codex_service()).await;
+
+    let adoption = adopt(
+        &mut session,
+        Vec::new(),
+        AdoptionScript {
+            route: RouteScript::MovedAfterOpening,
+            ..AdoptionScript::unloaded(json!([]), json!({}))
+        },
+    )
+    .await;
+
+    let resume = adoption
+        .resumes
+        .iter()
+        .find(|resume| resume["params"]["threadId"] == ADOPTED_THREAD)
+        .unwrap_or_else(|| panic!("the conversation is resumed: {:?}", adoption.result));
+    let servers = &resume["params"]["config"][MCP_SERVERS_KEY];
+    for name in DAEMON_TOOL_SERVER_NAMES {
+        assert!(
+            servers.get(name).is_some(),
+            "the resume carries {name}: {servers}"
+        );
+    }
 }
 
 // A lead run standing at `run_state` with the cut turn open.

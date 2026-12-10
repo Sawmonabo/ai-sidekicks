@@ -2,9 +2,9 @@
 //! underscores, colons, at signs, slashes and dots, with its own apps server's name kept, matched
 //! whole.
 
-use sidekicks_provider::tool_server_name::McpServerNameRule;
+use sidekicks_provider::tool_server_name::{DAEMON_TOOL_SERVER_NAMES, McpServerNameRule};
 
-/// Codex's tool-server name rule.
+/// Codex's tool-server name rule; a Codex session carries every one of the daemon's servers.
 pub(crate) const CODEX_MCP_SERVER_NAMES: McpServerNameRule = McpServerNameRule::new(
     is_allowed_character,
     "letters, digits, hyphens, underscores, colons, at signs, slashes and dots",
@@ -12,6 +12,7 @@ pub(crate) const CODEX_MCP_SERVER_NAMES: McpServerNameRule = McpServerNameRule::
     |name| Some(name),
     &["codex_apps"],
     &[],
+    DAEMON_TOOL_SERVER_NAMES,
 );
 
 fn is_allowed_character(character: char) -> bool {
@@ -33,6 +34,7 @@ mod tests {
             ("@scope/pkg:1", Ok(())),
             ("codex_apps", Err(KeptByProvider)),
             ("sidekicks", Err(KeptByDaemon)),
+            ("sidekicks_workflow_browser", Err(KeptByDaemon)),
             (
                 "a b",
                 Err(Characters {

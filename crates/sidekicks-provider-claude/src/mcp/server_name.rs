@@ -2,7 +2,9 @@
 //! underscores; the names it keeps for its own servers, matched on the part before a name's first
 //! `__`; and the names an object's prototype holds, matched whole. Nothing is case-folded.
 
-use sidekicks_provider::tool_server_name::McpServerNameRule;
+use sidekicks_provider::tool_server_name::{
+    DAEMON_HOOKS_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAME, McpServerNameRule,
+};
 
 /// Claude Code's tool-server name rule.
 pub(crate) const CLAUDE_MCP_SERVER_NAMES: McpServerNameRule = McpServerNameRule::new(
@@ -31,6 +33,7 @@ pub(crate) const CLAUDE_MCP_SERVER_NAMES: McpServerNameRule = McpServerNameRule:
         "__lookupGetter__",
         "__lookupSetter__",
     ],
+    &[DAEMON_TOOL_SERVER_NAME, DAEMON_HOOKS_TOOL_SERVER_NAME],
 );
 
 fn is_allowed_character(character: char) -> bool {
@@ -63,6 +66,8 @@ mod tests {
             ("workspace_x", Ok(())),
             ("sidekicks__x", Err(KeptByDaemon)),
             ("sidekicks_hooks", Err(KeptByDaemon)),
+            // A Claude Code session carries no deferred entry, so its name is the person's to use.
+            ("sidekicks_workflow_browser", Ok(())),
             (
                 "a.b",
                 Err(Characters {

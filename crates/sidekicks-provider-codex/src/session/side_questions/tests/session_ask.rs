@@ -10,6 +10,7 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
+use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::mpsc;
@@ -32,7 +33,6 @@ use crate::session::side_questions::{
     CodexSideQuestions, request_copy_fork, start_turn, wait_for_side_question_answer,
 };
 use crate::session::test_fixture::{TestCodexSession, test_thread_settings};
-use crate::thread::settings::tool_servers::CODEX_DAEMON_TOOL_SERVER_NAMES;
 use crate::thread::settings::{
     CodexThreadSettings, MCP_SERVERS_KEY, compose_codex_thread_start_params,
 };
@@ -90,7 +90,7 @@ async fn a_session_ask_copy_runs_untrusted_with_no_daemon_entry_and_answers_only
         json!({"trust_level": "untrusted"})
     );
     let servers = &fork["config"][MCP_SERVERS_KEY];
-    for name in CODEX_DAEMON_TOOL_SERVER_NAMES {
+    for name in DAEMON_TOOL_SERVER_NAMES {
         assert!(servers.get(name).is_none(), "the copy holds {name}");
     }
     assert_eq!(
