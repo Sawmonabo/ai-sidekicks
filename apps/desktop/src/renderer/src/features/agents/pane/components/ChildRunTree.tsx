@@ -117,12 +117,7 @@ function ChildRunRow(props: {
       data-state={state}
       data-depth={props.depth}
     >
-      <p className="meridian-child-runs__line">
-        {named.join(" · ")}
-        {head.viaAgentName === undefined ? null : (
-          <span className="meridian-child-runs__via"> via {head.viaAgentName}</span>
-        )}
-      </p>
+      <p className="meridian-child-runs__line">{named.join(" · ")}</p>
       {state === "failed" ? <p className="meridian-child-runs__failed">✗ failed</p> : null}
       <p className="meridian-child-runs__foot">
         {`${formatCompactCount(head.tokens, clockLocale)} tokens · ${formatUsdMicros(head.spendUsdMicros)}`}

@@ -80,12 +80,8 @@
   overflow-wrap: anywhere;
 }
 
-.meridian-child-runs__via,
 .meridian-child-runs__foot {
   color: var(--meridian-text-muted);
-}
-
-.meridian-child-runs__foot {
   font-size: var(--meridian-text-xs);
 }
 

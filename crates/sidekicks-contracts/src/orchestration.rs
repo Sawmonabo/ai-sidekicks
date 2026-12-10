@@ -5,7 +5,7 @@
 //! neither provider lists its children back on a resume. That index is the one source of the child
 //! tree, every fan-out count and each agent's spend; `agent.childRunLink.list` is the only method
 //! that reads it. How a child was reached stays in the index and is never sent: the screen draws
-//! the tree, provider, model and the agent asked, never a mechanism word.
+//! the tree, provider and model, never a mechanism word.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -13,9 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::definition::{AgentDefinitionId, AgentId};
 use crate::agent::tree::{AgentTreeMember, ChildHandle};
 use crate::method::{KeyedRequest, methods};
-use crate::provider::driver::length_limits::{
-    PROVIDER_FAILURE_DETAIL_MAX_LEN, PROVIDER_TOOL_NAME_MAX_LEN,
-};
+use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::driver::methods::{
     PROVIDER_WIRE_HANDLE_MAX_LEN, PROVIDER_WIRE_REASON_MAX_LEN, PROVIDER_WIRE_TOKEN_MAX_LEN,
 };
@@ -233,20 +231,29 @@ pub struct ChildRunFailureReason {
     pub provider_failure_detail: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
 }
 
-/// What a child's row and head read: its name and the ask it was dispatched with, then the model,
-/// the effort as one word, the agent that was asked where the child was a peer call, its tool
-/// calls, tokens and spend, when it started and ended, what it is doing, its result and why it
-/// failed, and its ancestry from the lead down to its parent. Whether it waits on an approval is
-/// its link's state.
+/// What a child's row and head read: its name, a helper's nickname, the ask it was dispatched
+/// with, then the model, the effort as one word, its tool calls, tokens and spend, when it started
+/// and ended, what it is doing, its result and why it failed, and its ancestry from the lead down
+/// to its parent. Whether it waits on an approval is its link's state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct ChildRunHead {
-    /// The name the row draws: a run's agent's, a provider helper's own name, else the role its
-    /// provider started it in; `null` where nothing names it.
+    /// The name the row starts with: a run's agent's name, or for a provider's helper the role its
+    /// provider started it in, as the provider wrote it, never its nickname; `null` where neither
+    /// is stored.
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>>")]
     pub agent_name: Option<FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>>,
+    /// The nickname a provider gave its helper, apart from its name; absent on a run and where the
+    /// provider named none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>")]
+    pub nickname: Option<FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>>,
     /// The ask it was dispatched with, whole, or for a helper whose provider's start carries no
     /// ask, the task name it was spawned under, in words; `null` where its start recorded none.
     #[serde(deserialize_with = "crate::wire::nullable")]
@@ -262,14 +269,6 @@ pub struct ChildRunHead {
     )]
     #[schemars(with = "FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>")]
     pub effort: Option<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>,
-    /// The agent that was asked, where the child was a peer call.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "FreeFormText<PROVIDER_TOOL_NAME_MAX_LEN>")]
-    pub via_agent_name: Option<FreeFormText<PROVIDER_TOOL_NAME_MAX_LEN>>,
     /// The tool calls it made.
     pub tool_count: SafeInt<0>,
     /// Its tokens.

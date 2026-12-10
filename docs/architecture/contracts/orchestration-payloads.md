@@ -69,11 +69,11 @@ type AgentTreeMember =
 // provider's own start of it. Tool calls, activity, end, result and failure are the child's own run's
 // (a helper's newest own run's). Whether it waits on an approval is its link's state.
 interface ChildRunHead {
-  agentName: string | null; // a run's agent's name; a helper's provider-given name, else the role it started in
+  agentName: string | null; // a run's agent's name, or for a helper the role its provider started it in as the provider wrote it (`general-purpose`, `explorer`), never its nickname; null where neither is stored
+  nickname?: string; // the nickname a provider gave its helper (Codex's `Euler`); absent on a run and where the provider named none
   ask: string | null; // the ask it was dispatched with, whole: a run's first admitted send, or for a send of files alone its `firstWords`, a helper's start's prompt, or for a Codex helper spawned through the v2 tool, whose start carries no ask, the task name it was spawned under in words (`fix_parser` reads `Fix parser`)
   modelId: string;
   effort?: string; // one word from the one effort ladder
-  viaAgentName?: string; // present where the child was a peer call: the agent that was asked
   toolCount: number; // the tool calls it made
   tokens: number;
   spendUsdMicros: number; // integer micro-dollars, the same fold as the per-agent spend on session.budget.read

@@ -397,6 +397,59 @@ fn a_handle_resolves_to_its_node_in_its_session_only() {
     ));
 }
 
+// A helper its provider nicknamed (Codex's `Euler`, an `explorer`) and one it named only by its
+// subagent type (Claude Code's `general-purpose`). Killed by the nickname read as the name, by the
+// nickname dropped, and by a nickname made up where the provider gave none.
+#[test]
+fn a_helper_is_named_by_its_role_with_its_nickname_apart() {
+    let mut session = SessionLog::new();
+    let lead = session.lead;
+    let lead_run = session.run(None, RunState::Running, lead, &at(0));
+    let nicknamed_run = session.own_run(lead_run, "nicknamed", RunState::Running, &at(1));
+    let nicknamed = session.node_on(
+        nicknamed_run,
+        "nicknamed",
+        None,
+        &at(1),
+        &NodeStart {
+            name: Some("Euler"),
+            role: Some("explorer"),
+            ..NodeStart::default()
+        },
+    );
+    let typed_run = session.own_run(lead_run, "typed", RunState::Running, &at(2));
+    let typed = session.node_on(
+        typed_run,
+        "typed",
+        None,
+        &at(2),
+        &NodeStart {
+            role: Some("general-purpose"),
+            ..NodeStart::default()
+        },
+    );
+
+    let tree = session.read();
+    let names = |handle: &ChildHandle| {
+        let link_head = head(helper_link(&tree, handle));
+        (
+            link_head
+                .agent_name
+                .as_ref()
+                .map(|name| name.as_str().to_owned()),
+            link_head
+                .nickname
+                .as_ref()
+                .map(|nickname| nickname.as_str().to_owned()),
+        )
+    };
+    assert_eq!(
+        names(&nicknamed),
+        (Some("explorer".to_owned()), Some("Euler".to_owned()))
+    );
+    assert_eq!(names(&typed), (Some("general-purpose".to_owned()), None));
+}
+
 fn ancestry(link: &ChildRunLink) -> Vec<AgentTreeMember> {
     head(link).ancestry.as_slice().to_vec()
 }

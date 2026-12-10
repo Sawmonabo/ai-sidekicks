@@ -316,30 +316,28 @@ pub fn read_agent_tree(
             .lineage(place)
             .find_map(|node| node.effort.clone())
             .or(run_agent.binding.effort);
-        // A run is named by its agent and asked by the send that started it; a helper by its
-        // provider's name for it, else the role it started in, and asked as its start named.
-        let (agent_name, ask, via_agent_name) = match &draft.subject {
-            LinkSubject::Run { reached_by, .. } => {
-                let row_name = read_agent_row(reader, &run_agent.agent_id)?.map(|row| row.name);
-                let via_agent_name = match reached_by {
-                    ChildRunProvenance::BridgeRun => row_name.clone(),
-                    ChildRunProvenance::ProviderSubagent | ChildRunProvenance::WorkflowStep => None,
-                };
-                (
-                    row_name.map(|name| {
-                        FreeFormText::new(name.into_string())
-                            .expect("an agent's name fits a handle's cap")
-                    }),
-                    head_log.admitted_ask(draft.head_run),
-                    via_agent_name,
-                )
-            }
+        // A run is named by its agent and asked by the send that started it; a helper by the role
+        // its provider started it in, its nickname kept apart, and asked as its start named.
+        let (agent_name, nickname, ask) = match &draft.subject {
+            LinkSubject::Run { .. } => (
+                read_agent_row(reader, &run_agent.agent_id)?.map(|row| {
+                    FreeFormText::new(row.name.into_string())
+                        .expect("an agent's name fits a handle's cap")
+                }),
+                None,
+                head_log.admitted_ask(draft.head_run),
+            ),
             LinkSubject::Node { place, .. } => {
                 let node = &tree.nodes[*place];
-                let name = node.name.clone().or_else(|| node.role.clone()).map(|name| {
-                    FreeFormText::new(name).expect("a helper's name was stored from a handle")
-                });
-                (name, node.ask.clone(), None)
+                let to_handle_text = |text: &String| {
+                    FreeFormText::new(text.clone())
+                        .expect("a helper's text was stored from a handle")
+                };
+                (
+                    node.role.as_ref().map(to_handle_text),
+                    node.name.as_ref().map(to_handle_text),
+                    node.ask.clone(),
+                )
             }
         };
         let (members, spend) = match &draft.subject {
@@ -369,10 +367,10 @@ pub fn read_agent_tree(
         };
         let head = ChildRunHead {
             agent_name,
+            nickname,
             ask,
             model_id,
             effort,
-            via_agent_name,
             tool_count: head_log.tool_count(draft.head_run),
             tokens: token_counts
                 .get(&draft.head_run)
@@ -392,7 +390,6 @@ pub fn read_agent_tree(
                 child_run_id,
                 parent_run_id,
                 state,
-                ..
             } => ChildRunLink::Run {
                 child_run_id,
                 parent_run_id,
@@ -627,12 +624,10 @@ impl SessionTree {
             let Some(parent_run_id) = run.parent_run_id else {
                 continue;
             };
-            let reached_by = match run.reached_by {
-                Some(
-                    reached_by @ (ChildRunProvenance::BridgeRun | ChildRunProvenance::WorkflowStep),
-                ) => reached_by,
+            match run.reached_by {
+                Some(ChildRunProvenance::BridgeRun | ChildRunProvenance::WorkflowStep) => {}
                 Some(ChildRunProvenance::ProviderSubagent) | None => continue,
-            };
+            }
             // Every run is queued with its agent, so a run with no queued row reads as one whose
             // log names no agent.
             let started_at = run.queued_at.clone().ok_or(RunAgentReadError::NoRunAgent {
@@ -647,7 +642,6 @@ impl SessionTree {
                 subject: LinkSubject::Run {
                     child_run_id: run_id,
                     parent_run_id,
-                    reached_by,
                     state: run.state,
                 },
             });
@@ -690,7 +684,6 @@ enum LinkSubject {
     Run {
         child_run_id: RunId,
         parent_run_id: RunId,
-        reached_by: ChildRunProvenance,
         state: RunState,
     },
     Node {
