@@ -105,6 +105,8 @@ pub(crate) enum CodexServiceKind {
 pub(crate) struct CodexHomes {
     provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
     personal_home: PathBuf,
+    // Whether the person's own folder is Codex's default, no `CODEX_HOME` naming one.
+    is_personal_home_default: bool,
 }
 
 impl CodexServiceHome {
@@ -214,9 +216,12 @@ impl CodexHomes {
         base_environment: &[(String, String)],
         home_folder: &Path,
     ) -> Self {
+        let named_home = read_codex_home_variable(base_environment);
         Self {
             provider_accounts,
-            personal_home: read_codex_personal_home(base_environment, home_folder),
+            is_personal_home_default: named_home.is_none(),
+            personal_home: named_home
+                .unwrap_or_else(|| home_folder.join(CODEX_PERSONAL_HOME_FOLDER_NAME)),
         }
     }
 }
@@ -257,11 +262,14 @@ impl CodexHomeResolver for CodexHomes {
             kind: CodexHomeKind::PersonalFolder,
         }
     }
+
+    fn may_make_terminal_reach_home(&self) -> bool {
+        self.is_personal_home_default
+    }
 }
 
-// The person's own Codex folder: the login shell's `CODEX_HOME` where it names one, else `.codex`
-// under their home.
-fn read_codex_personal_home(base_environment: &[(String, String)], home_folder: &Path) -> PathBuf {
+// The folder the login shell's `CODEX_HOME` names, where it names one.
+fn read_codex_home_variable(base_environment: &[(String, String)]) -> Option<PathBuf> {
     let rules = PathRules::NATIVE;
     let keys: Vec<_> = DESCRIPTOR
         .credential_home_environment_names
@@ -271,8 +279,5 @@ fn read_codex_personal_home(base_environment: &[(String, String)], home_folder: 
     base_environment
         .iter()
         .find(|(name, value)| !value.is_empty() && keys.contains(&rules.environment_name_key(name)))
-        .map_or_else(
-            || home_folder.join(CODEX_PERSONAL_HOME_FOLDER_NAME),
-            |(_, value)| PathBuf::from(value),
-        )
+        .map(|(_, value)| PathBuf::from(value))
 }

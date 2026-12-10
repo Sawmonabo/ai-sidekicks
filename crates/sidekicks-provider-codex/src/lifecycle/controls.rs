@@ -422,7 +422,8 @@ impl CodexDriver {
     /// person's own folder unless it is on already, and the switch reads on only once it started;
     /// off answers once the service left the folder, which retires it once no terminal session is
     /// inside it. Another row is none of Codex's. Fails with `provider.place.notOffered` for a
-    /// place the computer does not have, and as the start or the home's resolve fails.
+    /// place the computer does not have, and as the folder's make, the start or the home's
+    /// resolve fails.
     pub(crate) async fn apply_row_value(
         &self,
         params: ApplyRowValueParams,

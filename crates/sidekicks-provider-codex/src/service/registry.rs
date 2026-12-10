@@ -86,6 +86,10 @@ pub(crate) trait CodexHomeResolver: Send + Sync {
 
     /// The person's own Codex folder, the one home the terminal service runs on.
     fn terminal_reach_home(&self) -> CodexServiceHome;
+
+    /// Whether the terminal start makes that folder where it is missing: only the default one
+    /// under the person's home, which Codex makes itself; a folder `CODEX_HOME` names is Codex's.
+    fn may_make_terminal_reach_home(&self) -> bool;
 }
 
 /// One service per credential home, made on first use and kept while the driver lives.
@@ -303,10 +307,21 @@ impl CodexServiceRegistry {
 
     /// Starts the terminal service on the person's own Codex folder as the switch turns terminal
     /// reach on: the folder's service until now leaves it at once and is retired once free, as
-    /// the switch-off retires one. A start that fails takes the new service off the folder again,
-    /// stopped, so no service is left on the folder. Fails as the start does.
+    /// the switch-off retires one; Codex's default folder is made first where it is missing. A
+    /// start that fails takes the new service off the folder again, stopped, so no service is left
+    /// on the folder. Fails as the folder's make or the start does.
     pub(crate) async fn start_terminal_service(&self) -> Result<(), DriverError> {
         let home = self.homes.terminal_reach_home();
+        // The service's record is named from the folder's resolved path, and a first start may
+        // come before Codex ever made the folder.
+        if self.homes.may_make_terminal_reach_home() {
+            let folder = home.codex_home.clone();
+            tokio::task::spawn_blocking(move || std::fs::create_dir_all(&folder))
+                .await
+                .map_err(io::Error::other)
+                .and_then(|made| made)
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        }
         if let Some(previous) = self.leave_home(&home.codex_home) {
             self.retire_once_free(previous);
         }
@@ -735,6 +750,10 @@ impl CodexHomeResolver for OneHome {
 
     fn terminal_reach_home(&self) -> CodexServiceHome {
         self.0.clone()
+    }
+
+    fn may_make_terminal_reach_home(&self) -> bool {
+        false
     }
 }
 
