@@ -253,6 +253,7 @@ impl StandInChild {
                     SpawnStream::NullDevice,
                 ],
                 inherited: None,
+                placed: &[],
                 default_signals: &[nix::sys::signal::Signal::SIGPIPE],
             })?;
             (id, StandInProcess::Spawned)

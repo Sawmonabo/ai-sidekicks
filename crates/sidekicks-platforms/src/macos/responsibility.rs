@@ -21,7 +21,7 @@ use crate::macos::pinned_process::pin_running_process;
 use crate::own_root::OwnRootError;
 use crate::posix::c_string::c_string;
 use crate::posix::process::id::system_process_id;
-use crate::posix::spawn::{SpawnAttributes, check_spawn_status};
+use crate::posix::spawn::{SpawnAttributes, check_spawn_status, environment_entry};
 
 /// The environment variable a program re-run as its own responsible process starts with, holding
 /// the id of the process that set it, which the re-run keeps, so the re-run never repeats; removed
@@ -371,12 +371,7 @@ fn this_program_as_own_root(id: u32) -> io::Result<OwnRootStart> {
     let mut marker = OsString::from(OWN_ROOT_MARKER);
     marker.push(format!("={id}"));
     let environment = std::env::vars_os()
-        .map(|(name, value)| {
-            let mut entry = name;
-            entry.push("=");
-            entry.push(value);
-            entry
-        })
+        .map(|(name, value)| environment_entry(&name, &value))
         .chain(std::iter::once(marker))
         .map(|entry| c_string(&entry))
         .collect::<io::Result<Vec<_>>>()?;

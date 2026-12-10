@@ -192,6 +192,7 @@ pub(crate) fn spawn_in_terminal(
             SpawnStream::Descriptor(follower),
         ],
         inherited: program.inherited,
+        placed: &[],
         default_signals: TERMINAL_DEFAULT_SIGNALS,
     })
     .map_err(|error| {

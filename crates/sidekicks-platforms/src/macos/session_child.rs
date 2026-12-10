@@ -40,6 +40,7 @@ pub fn start_session_child(command: &SessionCommand, _daemon_pid: u32) -> io::Re
             SpawnStream::NullDevice,
         ],
         inherited: None,
+        placed: &[],
         default_signals: &[Signal::SIGPIPE],
     })?;
     // The child holds its own copy, so the output ends once it and what it started have ended.

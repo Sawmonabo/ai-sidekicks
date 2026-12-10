@@ -72,6 +72,9 @@ pub(crate) struct SessionLeaderSpawn<'a> {
     pub(crate) streams: [SpawnStream<'a>; 3],
     /// One more descriptor it keeps open, at the number [`inherited_descriptor_in_child`] gives.
     pub(crate) inherited: Option<BorrowedFd<'a>>,
+    /// More descriptors it keeps open, each source placed at its given number, every source above
+    /// every target so no placement overwrites a source still to be copied.
+    pub(crate) placed: &'a [(BorrowedFd<'a>, RawFd)],
     /// The signals set back to their default action in it, which matters for one this process
     /// ignores, since a handler never survives the exec.
     pub(crate) default_signals: &'a [Signal],
@@ -188,7 +191,8 @@ pub(crate) fn inherited_descriptor_in_child(_descriptor: BorrowedFd<'_>) -> RawF
 
 /// Starts `spawn` with `posix_spawn` by its program's path: in a session and group of its own, its
 /// default signals back at their default, the spawning thread's signal mask kept as std keeps it,
-/// only its three standard streams and its inherited descriptor open, in its folder. Answers the
+/// only its three standard streams, its inherited descriptor and its placed descriptors open, in
+/// its folder. Answers the
 /// child's id; the caller reaps it. Fails with `InvalidInput` for a NUL in the program, a word, the
 /// environment or the folder, else with the error code the system answers, a program that cannot
 /// run and a folder that cannot be entered among them.
@@ -253,15 +257,23 @@ pub(crate) fn spawn_session_leader(spawn: &SessionLeaderSpawn<'_>) -> io::Result
             inherited_descriptor_in_child(inherited),
         )?;
     }
+    for (source, target) in spawn.placed {
+        file_actions.add_duplicate(source.as_raw_fd(), *target)?;
+    }
     // Linux has no `POSIX_SPAWN_CLOEXEC_DEFAULT`, so the spawn closes every descriptor above the
     // ones it hands on; glibc 2.34 is the first with the call.
     #[cfg(target_os = "linux")]
     {
-        let first_closed = if spawn.inherited.is_some() {
+        let first_inherited_closed = if spawn.inherited.is_some() {
             INHERITED_DESCRIPTOR + 1
         } else {
             INHERITED_DESCRIPTOR
         };
+        let first_closed = spawn
+            .placed
+            .iter()
+            .map(|(_, target)| target + 1)
+            .fold(first_inherited_closed, RawFd::max);
         // SAFETY: the file actions were set up above; the call copies the number.
         check_spawn_status(unsafe {
             libc::posix_spawn_file_actions_addclosefrom_np(file_actions.as_mut_ptr(), first_closed)
@@ -318,14 +330,18 @@ pub(crate) fn inherited_environment(added: &[(String, String)]) -> Vec<OsString>
         .map(|(name, value)| (OsString::from(name), OsString::from(value)));
     inherited
         .chain(added)
-        .map(|(name, value)| {
-            let mut entry = OsString::with_capacity(name.len() + value.len() + 1);
-            entry.push(name);
-            entry.push("=");
-            entry.push(value);
-            entry
-        })
+        .map(|(name, value)| environment_entry(&name, &value))
         .collect()
+}
+
+/// The `NAME=VALUE` entry an environment array holds for `name` and `value`, built from their
+/// bytes, so a name or value that is not UTF-8 passes unchanged.
+pub(crate) fn environment_entry(name: &OsStr, value: &OsStr) -> OsString {
+    let mut entry = OsString::with_capacity(name.len() + 1 + value.len());
+    entry.push(name);
+    entry.push("=");
+    entry.push(value);
+    entry
 }
 
 /// Reaps the child `id` this process spawned, waiting for its exit, and answers how it ended.

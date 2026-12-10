@@ -6,7 +6,6 @@
 //! name first, the pipe takes one client, only this user may open it, and no remote client is let
 //! in.
 
-use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io;
 use std::os::windows::fs::OpenOptionsExt as _;
@@ -15,18 +14,14 @@ use std::os::windows::io::AsRawHandle as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::Foundation::FALSE;
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
 
 use crate::shell_start::{SHELL_START_CONFIRMATION, ShellLaunch};
-use crate::windows::process_user::UserOnlyDescriptor;
+use crate::windows::private_pipe::create_private_pipe;
 
 // The start of every shell start's pipe name; the daemon's process id and random bytes follow.
 const PIPE_NAME_PREFIX: &str = r"\\.\pipe\ai-sidekicks-shell-";
-
-// The random bytes in a pipe name.
-const PIPE_NAME_RANDOM_BYTES: usize = 16;
 
 /// The daemon's side of one shell start's confirmation: the named pipe the `shell` mode connects
 /// to, and once the start is known, the process it must connect from.
@@ -53,27 +48,7 @@ impl ShellStartConfirmation {
     /// Fails with the system's error, `PermissionDenied` when a pipe of the drawn name already
     /// exists.
     pub fn new() -> io::Result<Self> {
-        let mut random = [0_u8; PIPE_NAME_RANDOM_BYTES];
-        getrandom::fill(&mut random).map_err(io::Error::other)?;
-        let mut name = format!("{PIPE_NAME_PREFIX}{}-", std::process::id());
-        for byte in random {
-            write!(name, "{byte:02x}").expect("a string takes any text written to it");
-        }
-        let descriptor = UserOnlyDescriptor::new()?;
-        let mut attributes = SECURITY_ATTRIBUTES {
-            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
-                .expect("the attributes' size fits a u32"),
-            lpSecurityDescriptor: descriptor.as_raw(),
-            bInheritHandle: FALSE,
-        };
-        // SAFETY: the attributes and the descriptor they point to live across the call.
-        let pipe = unsafe {
-            ServerOptions::new()
-                .first_pipe_instance(true)
-                .max_instances(1)
-                .reject_remote_clients(true)
-                .create_with_security_attributes_raw(&name, (&raw mut attributes).cast())
-        }?;
+        let (pipe, name) = create_private_pipe(PIPE_NAME_PREFIX, &mut ServerOptions::new())?;
         Ok(Self {
             pipe: Some(pipe),
             name,

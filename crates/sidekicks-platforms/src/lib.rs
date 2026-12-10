@@ -77,7 +77,10 @@
               (`confstr`) and the wake helper's power-event calls (`IOPMSchedulePowerEvent`, \
               `IOPMCancelScheduledPowerEvent`), its cast of the queue's listing \
               (`IOPMCopyScheduledPowerEvents`), its socket peer read (`getpeereid`) and its login \
-              items read (`statusForLegacyURL`) are C interfaces too"
+              items read (`statusForLegacyURL`), and the pipe child's start (macOS's descriptor \
+              move above its placements, Windows' `CreateProcessW` with its handle list and its \
+              pipes' security attributes), macOS's listening-socket records and working-folder \
+              read (`proc_pidfdinfo`, `proc_pidinfo`) are C interfaces too"
 )]
 
 mod address_opening;
@@ -102,10 +105,12 @@ mod held_file;
 mod held_folder;
 mod hidden_entry;
 mod input_wait;
+mod installed_browser;
 mod keep_awake;
 mod lasting_child;
 #[cfg(target_os = "linux")]
 mod linux;
+mod listening_socket;
 mod machine_name;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -115,6 +120,7 @@ mod network_route;
 mod own_root;
 mod path;
 mod pinned_process;
+mod pipe_child;
 mod pipe_reader;
 #[cfg(unix)]
 mod posix;
@@ -123,6 +129,8 @@ mod process_containment;
 mod process_identity;
 mod process_start;
 mod process_tree;
+#[cfg(not(target_os = "macos"))]
+mod process_working_folder;
 mod program_install_folders;
 mod program_link;
 mod program_start;
@@ -218,6 +226,7 @@ pub use input_wait::{
     FIRST_FULL_INPUT_WAIT_GAP, FULL_INPUT_WAIT_WINDOW, FULL_INPUT_WAITS_PER_WINDOW, InputTerminal,
     InputWaitReading, cheap_input_check_delay,
 };
+pub use installed_browser::find_installed_browser;
 pub use keep_awake::{KeepAwakeHold, KeepAwakePurpose, KeepAwakeRefused};
 pub use lasting_child::{LastingChild, LastingCommand};
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
@@ -245,6 +254,8 @@ pub use linux::pinned_process::this_process;
 #[cfg(target_os = "linux")]
 pub use linux::pinned_process::{PinnedProcess, pin_child_process, pin_running_process};
 #[cfg(target_os = "linux")]
+pub use linux::pipe_child::start_pipe_child;
+#[cfg(target_os = "linux")]
 pub use linux::power_source::PowerSourceWatch;
 #[cfg(target_os = "linux")]
 pub use linux::process_start::read_process_start;
@@ -270,6 +281,9 @@ pub use linux::windowless_app::launch_app_windowless;
 pub use linux::{SHOULD_MEMORY_MAP_READS, machine_name, windows_drive_mounts};
 #[cfg(target_os = "linux")]
 pub use linux::{wake_watch::WakeWatch, wall_clock_timer::WallClockTimer};
+pub use listening_socket::ListeningSocket;
+#[cfg(not(target_os = "macos"))]
+pub use listening_socket::read_listening_sockets;
 pub use machine_name::MachineNameError;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
 pub use macos::SHELL_FOLDER_PROBES;
@@ -287,6 +301,8 @@ pub use macos::descriptor_path::read_descriptor_path;
 #[cfg(target_os = "macos")]
 pub use macos::input_wait::{may_wait_for_input, read_input_wait};
 #[cfg(target_os = "macos")]
+pub use macos::listening_sockets::read_listening_sockets;
+#[cfg(target_os = "macos")]
 pub use macos::managed_preference::read_managed_preference;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
 pub use macos::memory::process_footprint;
@@ -299,11 +315,13 @@ pub use macos::pinned_process::this_process;
 #[cfg(target_os = "macos")]
 pub use macos::pinned_process::{PinnedProcess, pin_child_process, pin_running_process};
 #[cfg(target_os = "macos")]
+pub use macos::pipe_child::start_pipe_child;
+#[cfg(target_os = "macos")]
 pub use macos::power_source::PowerSourceWatch;
 #[cfg(target_os = "macos")]
 pub use macos::process_start::read_process_start;
 #[cfg(target_os = "macos")]
-pub use macos::processes::list_user_process_ids;
+pub use macos::processes::{list_user_process_ids, read_process_working_folder};
 #[cfg(target_os = "macos")]
 pub use macos::read_command_argument_limit;
 #[cfg(target_os = "macos")]
@@ -345,6 +363,7 @@ pub use path::relative::relative_path;
 pub use path::resolution::{resolve_path, resolve_path_against};
 pub use path::rules::{PathRules, ShellWordRefused};
 pub use pinned_process::{ProcessRecord, SurvivorsEnd, UnendedProcess};
+pub use pipe_child::{PipeChild, PipeChildProcess, PipeChildReader, PipeChildWriter};
 pub use pipe_reader::async_pipe_reader;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use posix::allocator::{
@@ -513,6 +532,8 @@ pub use process_containment::{
 pub use process_identity::{pin_identified_process, process_identity};
 pub use process_start::{ProcessStart, VerifiedHelperArguments, read_verified_helper_arguments};
 pub use process_tree::{end_processes, process_table, tree_under};
+#[cfg(not(target_os = "macos"))]
+pub use process_working_folder::read_process_working_folder;
 pub use program_install_folders::{ProgramFolder, program_install_folders};
 pub use program_link::{ProgramLinkError, link_program};
 pub use program_start::{ProgramStart, program_start};
@@ -695,6 +716,8 @@ pub use windows::os_text::{os_text_bytes, os_text_stable_bytes};
 pub use windows::pinned_process::this_process;
 #[cfg(target_os = "windows")]
 pub use windows::pinned_process::{PinnedProcess, pin_child_process, pin_running_process};
+#[cfg(target_os = "windows")]
+pub use windows::pipe_child::start_pipe_child;
 #[cfg(target_os = "windows")]
 pub use windows::power_source::PowerSourceWatch;
 #[cfg(target_os = "windows")]

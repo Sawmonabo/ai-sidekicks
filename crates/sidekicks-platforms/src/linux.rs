@@ -37,6 +37,7 @@ pub(crate) mod loopback_listener;
 pub(crate) mod memory;
 pub(crate) mod mount_info;
 pub(crate) mod pinned_process;
+pub(crate) mod pipe_child;
 pub(crate) mod power_source;
 pub(crate) mod process_containment;
 pub(crate) mod process_start;

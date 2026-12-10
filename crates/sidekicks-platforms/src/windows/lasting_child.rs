@@ -213,8 +213,9 @@ fn create_named_job(policy: ParentJobPolicy) -> io::Result<(OwnedHandle, String)
     Ok((job, name))
 }
 
-// Waits for `process` to exit on the system's thread pool, then reads its exit code.
-async fn wait_for_exit(process: Arc<OwnedHandle>) -> io::Result<ExitStatus> {
+/// Waits for `process` to exit on the system's thread pool, then reads its exit code. Fails with
+/// the system's error from the wait's registration or the code's read.
+pub(crate) async fn wait_for_exit(process: Arc<OwnedHandle>) -> io::Result<ExitStatus> {
     let exit_wait = HandleWait::new(Arc::clone(&process))?;
     exit_wait.notified().await;
     drop(exit_wait);

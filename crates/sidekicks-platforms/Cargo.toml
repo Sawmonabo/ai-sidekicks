@@ -9,12 +9,6 @@ license.workspace = true
 links = "sidekicks-platforms"
 publish.workspace = true
 
-[package.metadata.cargo-shear]
-ignored = [
-  # The background browser's DevTools pipe on fixed descriptors.
-  "command-fds",
-]
-
 [[bin]]
 name = "sidekicks-wake-helper"
 path = "src/bin/wake_helper.rs"
@@ -54,11 +48,9 @@ libmimalloc-sys.workspace = true
 mimalloc.workspace = true
 tree-sitter.workspace = true
 
-# Resolve the dependency for the Unix browser pipe.
-[target."cfg(false)".dependencies]
-command-fds.workspace = true
-
 [target.'cfg(target_os = "linux")'.dependencies]
+# Maps the background browser's pipe to descriptors 3 and 4 on Linux.
+command-fds.workspace = true
 notify.workspace = true
 tokio-util.workspace = true
 zbus.workspace = true

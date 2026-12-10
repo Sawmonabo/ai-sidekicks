@@ -11,8 +11,8 @@ use std::process::ExitStatus;
 
 use crate::{PinnedProcess, ProcessRecord};
 
-/// What a lasting child runs: its standard input and output read and write nothing, and its error
-/// output goes to `error_output`.
+/// What a lasting child or a pipe child runs: its standard input and output read and write
+/// nothing, and its error output goes to `error_output`.
 #[derive(Debug)]
 pub struct LastingCommand {
     /// The program, an absolute path to an executable file.

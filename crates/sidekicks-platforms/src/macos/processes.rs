@@ -1,10 +1,15 @@
-//! This process's user's processes, as macOS lists them, and the reader of libproc's lists that
-//! every process read here shares.
+//! This process's user's processes, as macOS lists them, a process's working folder, and the
+//! readers of libproc's lists and descriptor records that every process read here shares.
 
+use std::ffi::{CStr, OsStr};
 use std::io;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::PathBuf;
 
 use libc::{c_int, c_void};
 use nix::errno::Errno;
+
+use crate::posix::process::id::system_process_id;
 
 // `<libproc.h>`'s `PROC_UID_ONLY` and `PROC_PPID_ONLY`, which `libc` does not bind: list the
 // processes of one user id, or the children of one process.
@@ -17,10 +22,90 @@ const PROC_PGRP_ONLY: u32 = 2;
 // The entries a list's first read makes room for, doubled while the list does not fit.
 const LIST_START_LENGTH: usize = 64;
 
+/// `struct proc_fileinfo`, which every descriptor record `proc_pidfdinfo` fills starts with.
+#[repr(C)]
+pub(crate) struct ProcFileInfo {
+    /// The flags the descriptor was opened with.
+    pub(crate) fi_openflags: u32,
+    _fi_status: u32,
+    _fi_offset: i64,
+    _fi_type: i32,
+    _fi_guardflags: u32,
+}
+
 /// The ids of the processes this process's user runs. Blocks on the read; fails with the system's
 /// error when macOS refuses the list.
 pub fn list_user_process_ids() -> io::Result<Vec<u32>> {
     list_process_ids(PROC_UID_ONLY, nix::unistd::getuid().as_raw())
+}
+
+/// The working folder of process `process_id`, read through `PROC_PIDVNODEPATHINFO`; never `None`
+/// here, where the read exists. Blocks on the read; fails with `InvalidInput` for an id of 0 or
+/// past `i32::MAX`, `EPERM` for another user's process and `ESRCH` for one that is gone.
+pub fn read_process_working_folder(process_id: u32) -> Option<io::Result<PathBuf>> {
+    Some(read_working_folder(process_id))
+}
+
+// The working folder of process `process_id`, as `read_process_working_folder` answers it.
+fn read_working_folder(process_id: u32) -> io::Result<PathBuf> {
+    let pid = system_process_id(process_id)?.get();
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::uninit();
+    let length =
+        c_int::try_from(size_of::<libc::proc_vnodepathinfo>()).map_err(io::Error::other)?;
+    // SAFETY: the pointer names a live record of `length` bytes, the one this flavor fills, and
+    // nothing else reads it until the call returns.
+    let written = read_libproc_count(|| unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            length,
+        )
+    })?;
+    if written != size_of::<libc::proc_vnodepathinfo>() {
+        return Err(io::Error::other(
+            "the working folder's record was cut short",
+        ));
+    }
+    // SAFETY: the call filled the whole record.
+    let info = unsafe { info.assume_init() };
+    let path_field = &info.pvi_cdir.vip_path;
+    // SAFETY: the field is one contiguous array of `c_char`, read as bytes of the same length,
+    // which the kernel ends with a NUL inside it.
+    let path = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::from_ref(path_field).cast::<u8>(),
+            size_of_val(path_field),
+        )
+    };
+    let path = CStr::from_bytes_until_nul(path).map_err(io::Error::other)?;
+    Ok(PathBuf::from(OsStr::from_bytes(path.to_bytes())))
+}
+
+/// What `proc_pidfdinfo` answers for `flavor` of descriptor `descriptor` of process `pid`; `None`
+/// when the descriptor was closed since its listing. Fails with the system's error from the read.
+pub(crate) fn read_fd_info<T>(
+    pid: c_int,
+    descriptor: c_int,
+    flavor: c_int,
+) -> io::Result<Option<T>> {
+    let mut info = std::mem::MaybeUninit::<T>::uninit();
+    let length = c_int::try_from(size_of::<T>()).map_err(io::Error::other)?;
+    // SAFETY: the pointer names a live `T` of `length` bytes, the struct this flavor fills, and
+    // nothing else reads it until the call returns.
+    let written = read_libproc_count(|| unsafe {
+        libc::proc_pidfdinfo(pid, descriptor, flavor, info.as_mut_ptr().cast(), length)
+    });
+    match written {
+        Ok(written) if written == size_of::<T>() => {
+            // SAFETY: the call filled the whole struct.
+            Ok(Some(unsafe { info.assume_init() }))
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.raw_os_error() == Some(libc::EBADF) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// The ids of process `parent_id`'s children, as `proc_listchildpids` lists them. Blocks on the

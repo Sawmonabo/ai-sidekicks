@@ -13,7 +13,8 @@ use tokio::process::Command;
 
 use crate::input_wait::{InputTerminal, InputWaitReading};
 use crate::macos::processes::{
-    list_group_process_ids, read_counted_list, read_libproc_count, read_pid_list,
+    ProcFileInfo, list_group_process_ids, read_counted_list, read_fd_info, read_libproc_count,
+    read_pid_list,
 };
 use crate::posix::child_command::prepare_child_command;
 use crate::posix::process::id::system_process_id;
@@ -80,16 +81,6 @@ const SELECT_CALLS: [&str; 11] = [
     "select$DARWIN_EXTSN",
     "select$DARWIN_EXTSN$NOCANCEL",
 ];
-
-// `struct proc_fileinfo`.
-#[repr(C)]
-struct ProcFileInfo {
-    fi_openflags: u32,
-    _fi_status: u32,
-    _fi_offset: i64,
-    _fi_type: i32,
-    _fi_guardflags: u32,
-}
 
 // `struct vnode_fdinfo`.
 #[repr(C)]
@@ -594,27 +585,6 @@ fn read_gone_as_empty<T>(list: io::Result<Vec<T>>) -> io::Result<Vec<T>> {
             Ok(Vec::new())
         }
         list => list,
-    }
-}
-
-// What `proc_pidfdinfo` answers for `flavor` of descriptor `descriptor` of process `pid`; `None`
-// when the descriptor was closed since its listing.
-fn read_fd_info<T>(pid: c_int, descriptor: c_int, flavor: c_int) -> io::Result<Option<T>> {
-    let mut info = std::mem::MaybeUninit::<T>::uninit();
-    let length = c_int::try_from(size_of::<T>()).map_err(io::Error::other)?;
-    // SAFETY: the pointer names a live `T` of `length` bytes, the struct this flavor fills, and
-    // nothing else reads it until the call returns.
-    let written = read_libproc_count(|| unsafe {
-        libc::proc_pidfdinfo(pid, descriptor, flavor, info.as_mut_ptr().cast(), length)
-    });
-    match written {
-        Ok(written) if written == size_of::<T>() => {
-            // SAFETY: the call filled the whole struct.
-            Ok(Some(unsafe { info.assume_init() }))
-        }
-        Ok(_) => Ok(None),
-        Err(error) if error.raw_os_error() == Some(libc::EBADF) => Ok(None),
-        Err(error) => Err(error),
     }
 }
 
