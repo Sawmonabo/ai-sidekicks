@@ -17,7 +17,7 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::KEYED_CALL_RESEND_WINDOW;
 use sidekicks_contracts::provider::driver::compaction::{
-    CompactionNotApplied, CompactionRefusal, SessionContextCompactResponse,
+    CompactionAnswer, CompactionNotApplied, CompactionRefusal, SessionContextCompactResponse,
 };
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemNotDeliveredReason, QueueItemState};
@@ -176,7 +176,7 @@ impl RunQueue {
         let driver = match self.reach_compaction(session_id).await? {
             CompactionReach::Driver(driver) => driver,
             CompactionReach::NoConversation => {
-                let answer = no_conversation();
+                let answer = no_conversation().into();
                 first.answer(&answer);
                 return Ok(answer);
             }
@@ -191,7 +191,7 @@ impl RunQueue {
             Err(QueueError::Driver(DriverError::SessionTurnInFlight { .. })) => {
                 self.hold_compaction(&queue_hold, key).await
             }
-            answered => answered,
+            answered => answered.map(SessionContextCompactResponse::from),
         };
         if let Err(error) = lead.release(self, queue_hold).await {
             tracing::error!(
@@ -350,7 +350,7 @@ impl RunQueue {
         &self,
         session_id: SessionId,
         run_id: RunId,
-    ) -> Result<Result<SessionContextCompactResponse, QueueError>, QueueError> {
+    ) -> Result<Result<CompactionAnswer, QueueError>, QueueError> {
         let driver = match self.reach_compaction(session_id).await {
             Ok(CompactionReach::Driver(driver)) => driver,
             Ok(CompactionReach::NoConversation) => return Ok(Ok(no_conversation())),
@@ -366,7 +366,7 @@ impl RunQueue {
         &self,
         session_id: SessionId,
         driver: &dyn ProviderDriver,
-    ) -> Result<SessionContextCompactResponse, QueueError> {
+    ) -> Result<CompactionAnswer, QueueError> {
         let _awake = self
             .awake
             .hold_awake(session_id)
@@ -516,8 +516,8 @@ fn is_refused_for_now(error: &QueueError) -> bool {
 }
 
 // The answer to a compaction of a session that never ran.
-fn no_conversation() -> SessionContextCompactResponse {
-    SessionContextCompactResponse::Refused {
+fn no_conversation() -> CompactionAnswer {
+    CompactionAnswer::Refused {
         reason: CompactionRefusal::NoConversation,
     }
 }
@@ -531,21 +531,12 @@ fn held_of(item: &QueueItemRecord) -> SessionContextCompactResponse {
 
 // How a held compaction's item ends, by the compaction's own answer: admitted into `run_id` once
 // applied, else not delivered with the provider's refusal or failure as the answer carries it.
-fn outcome_of(answer: SessionContextCompactResponse, run_id: RunId) -> QueueItemOutcome {
+fn outcome_of(answer: CompactionAnswer, run_id: RunId) -> QueueItemOutcome {
     let compaction = match answer {
-        SessionContextCompactResponse::Applied {} => {
-            return QueueItemOutcome::Admitted { run_id };
-        }
-        SessionContextCompactResponse::Refused { reason } => {
-            CompactionNotApplied::Refused { reason }
-        }
-        SessionContextCompactResponse::Failed { reason, detail } => {
+        CompactionAnswer::Applied {} => return QueueItemOutcome::Admitted { run_id },
+        CompactionAnswer::Refused { reason } => CompactionNotApplied::Refused { reason },
+        CompactionAnswer::Failed { reason, detail } => {
             CompactionNotApplied::Failed { reason, detail }
-        }
-        // `held` is the queue's own answer, made only by `held_of`; `compact_opened` answers a
-        // refusal of its own or the driver's answer to a compaction it was asked to run.
-        SessionContextCompactResponse::Held { .. } => {
-            unreachable!("a driver's compaction answer is never `held`, which only the queue gives")
         }
     };
     QueueItemOutcome::NotDelivered {

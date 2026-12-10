@@ -204,26 +204,3 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
 pub(crate) fn find_codex_descriptor(provider_id: &str) -> Option<&'static ProviderDescriptor> {
     (provider_id == DESCRIPTOR.id).then_some(&DESCRIPTOR)
 }
-
-#[cfg(test)]
-mod tests {
-    use sidekicks_provider::driver::agent_tools::{AgentToolInstructions, AgentToolLoading};
-
-    use super::DESCRIPTOR;
-
-    // Codex defers whole tool-server entries, so the daemon's tool server marks no tool on its
-    // listing; takes the tools' shared rules with the conversation, so the server sends it none on
-    // connection; and has no wake-up tool of its own, so it is listed the server's reminder tool.
-    #[test]
-    fn codex_loads_the_agent_tools_by_entry_and_takes_their_rules_with_the_conversation() {
-        assert_eq!(
-            DESCRIPTOR.agent_tool_loading,
-            AgentToolLoading::EntryPerLoading
-        );
-        assert_eq!(
-            DESCRIPTOR.agent_tool_instructions,
-            AgentToolInstructions::OnConversation
-        );
-        assert_eq!(DESCRIPTOR.own_wake_up_tool, None);
-    }
-}

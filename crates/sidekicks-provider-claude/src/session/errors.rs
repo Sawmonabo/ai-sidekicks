@@ -7,7 +7,6 @@ use std::io;
 use serde_json::{Value, json};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
@@ -109,12 +108,6 @@ pub(crate) enum ClaudeSessionError {
     /// Nothing of a write reached the process: its input refused the first byte.
     #[error("nothing could be written to the Claude Code process")]
     InputUnwritable(#[source] io::Error),
-    /// The account's sign-in is gone or refused.
-    #[error("{detail}")]
-    AuthenticationRequired {
-        /// What the provider reported, never a credential.
-        detail: String,
-    },
     /// A control request went out and no answer came, so the process may still act on it.
     #[error("the Claude Code process did not answer the {} request", .subtype.as_str())]
     Unanswered {
@@ -218,24 +211,9 @@ impl ClaudeSessionError {
             )),
             error @ (Self::Unavailable { .. }
             | Self::InputUnwritable(_)
-            | Self::AuthenticationRequired { .. }
             | Self::Unanswered { .. }
             | Self::ModelNotOffered { .. }
             | Self::SessionAlreadyLive { .. }) => Err(error),
-        }
-    }
-
-    /// The recovery condition the failure leaves the session in: sign in again after a refused
-    /// sign-in, recover after anything else.
-    pub(crate) fn recovery_condition(&self) -> RecoveryCondition {
-        match self {
-            Self::AuthenticationRequired { .. } => RecoveryCondition::ReauthRequired,
-            Self::Unavailable { .. }
-            | Self::InputUnwritable(_)
-            | Self::Unanswered { .. }
-            | Self::ControlRequestRefused { .. }
-            | Self::ModelNotOffered { .. }
-            | Self::SessionAlreadyLive { .. } => RecoveryCondition::RecoveryNeeded,
         }
     }
 }
@@ -266,14 +244,6 @@ impl From<ClaudeSessionError> for DriverError {
                     &provider,
                     "The Claude Code process is unavailable",
                     RefusalCode::ProviderUnavailable,
-                    error,
-                ))
-            }
-            ClaudeSessionError::AuthenticationRequired { .. } => {
-                Self::from(provider_failure_refusal(
-                    &provider,
-                    "The account's Claude Code sign-in is gone or refused",
-                    RefusalCode::ProviderAccountNotAuthenticated,
                     error,
                 ))
             }

@@ -7,7 +7,7 @@ use std::error::Error;
 
 use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSummary;
 use sidekicks_contracts::artifacts::id::ArtifactId;
-use sidekicks_contracts::run::queue::{
+use sidekicks_contracts::run::queue::summary::{
     QueueCompactionSummary, QueueItemSummary, QueueMessageSummary, QueuePlanMessageSummary,
     QueueReviewSummary,
 };
@@ -398,7 +398,8 @@ mod tests {
         UnresolvedAttachmentMarker,
     };
     use sidekicks_contracts::artifacts::id::ArtifactId;
-    use sidekicks_contracts::run::queue::{QueueItemId, QueueItemSummary, QueueMessageSummary};
+    use sidekicks_contracts::run::queue::QueueItemId;
+    use sidekicks_contracts::run::queue::summary::{QueueItemSummary, QueueMessageSummary};
     use sidekicks_contracts::session::draft::SessionAttachmentSummary;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;

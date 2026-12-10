@@ -11,7 +11,8 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 use rusqlite::{Connection, named_params};
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState, RunQueueStreamChange};
+use sidekicks_contracts::run::queue::summary::RunQueueStreamChange;
+use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::session::event_cursor::{
     EventCursor, EventCursorPositionOutOfRange, START_OF_LOG_POSITION, encode_event_cursor,
 };

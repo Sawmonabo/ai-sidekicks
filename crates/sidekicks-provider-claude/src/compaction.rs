@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::provider::driver::compaction::{
-    CompactionFailure, CompactionRefusal, SessionContextCompactResponse,
+    CompactionAnswer, CompactionFailure, CompactionRefusal,
 };
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
@@ -54,11 +54,11 @@ pub(crate) async fn compact_claude_context(
     start: &ClaudeRunStart,
     restarts: &Arc<ClaudeSessionRestarts>,
     pending_compactions: &PendingCompactionRegistry,
-) -> Result<SessionContextCompactResponse, DriverError> {
+) -> Result<CompactionAnswer, DriverError> {
     let session_id = live.session_id;
     let routes = &*start.routes;
     if !start.lists_command(live, CLAUDE_COMPACTION_COMMAND_NAME) {
-        return Ok(SessionContextCompactResponse::Refused {
+        return Ok(CompactionAnswer::Refused {
             reason: CompactionRefusal::CommandAbsent,
         });
     }
@@ -117,7 +117,7 @@ pub(crate) async fn compact_claude_context(
                 Some("unsent"),
                 None,
             );
-            return Ok(SessionContextCompactResponse::Failed {
+            return Ok(CompactionAnswer::Failed {
                 reason: CompactionFailure::ProviderError,
                 detail: None,
             });
@@ -133,8 +133,8 @@ pub(crate) async fn compact_claude_context(
     };
     let terminal = wait.settled().await;
     let failure_detail = terminal.failure_detail();
-    let answer = terminal.into_response();
-    if let (Some(failure_detail), SessionContextCompactResponse::Failed { reason, .. }) =
+    let answer = terminal.into_answer();
+    if let (Some(failure_detail), CompactionAnswer::Failed { reason, .. }) =
         (failure_detail, &answer)
     {
         let delivery = write_error.is_some().then_some("indeterminate");

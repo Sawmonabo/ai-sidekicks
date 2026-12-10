@@ -11,9 +11,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use sidekicks_contracts::event::usage::SessionContextCompactedPayload;
-use sidekicks_contracts::provider::driver::compaction::{
-    CompactionFailure, SessionContextCompactResponse,
-};
+use sidekicks_contracts::provider::driver::compaction::{CompactionAnswer, CompactionFailure};
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_provider::driver::contract::error::read_provider_words;
 use sidekicks_provider::driver::contract::params_and_results::CompactContextParams;
@@ -112,7 +110,7 @@ async fn a_compaction_ends_applied_on_codexs_compaction_item() {
 
     assert_eq!(
         compacted.expect("the compaction is answered"),
-        SessionContextCompactResponse::Applied {}
+        CompactionAnswer::Applied {}
     );
     // The wait settles before the item's row goes out, so the row is waited for.
     let compacted_row = tokio::time::timeout(
@@ -224,7 +222,7 @@ async fn a_failed_codex_compaction_ends_not_compacted_with_codexs_words() {
     started.expect("the run's turn starts once the compaction's turn ended");
     assert_eq!(
         compacted.expect("the compaction is answered"),
-        SessionContextCompactResponse::Failed {
+        CompactionAnswer::Failed {
             reason: CompactionFailure::NotCompacted,
             detail: read_provider_words("You’ve hit your usage limit."),
         }
@@ -268,7 +266,7 @@ async fn a_codex_compaction_settles_on_the_turn_its_item_confirms() {
 
     assert_eq!(
         compacted.expect("the compaction is answered"),
-        SessionContextCompactResponse::Applied {}
+        CompactionAnswer::Applied {}
     );
     // The compaction's turn ends after the wait settled, so its frames are given time to apply.
     let sent = scripted.script.next_sent_within(HELD_START_WATCH).await;

@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use sidekicks_contracts::approval::ApprovalRequestId;
 use sidekicks_contracts::daemon::recovery::DaemonRecoveryHaltedRun;
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
+use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{
     AgentQueueItemCreateRequest, MessageText, QueueItemId, QueuedSkillPick,
@@ -275,7 +275,7 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
                 });
             }
             calls.compaction_pause.pass().await;
-            Ok(SessionContextCompactResponse::Applied {})
+            Ok(CompactionAnswer::Applied {})
         }
         .boxed()
     });

@@ -18,7 +18,7 @@ use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBindingGroup, ProviderCommandEntry,
 };
-use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
+use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
@@ -35,9 +35,6 @@ use sidekicks_provider::driver::mcp_server::read::{
 };
 use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
 use sidekicks_provider::driver::read_current_account;
-use sidekicks_provider::driver::session_control::auth_probe::{
-    DriverAuthProbeResult, DriverAuthProbeStatus, build_auth_probe_result,
-};
 use sidekicks_provider::driver::session_control::{
     AskSideQuestionParams, RevokeRuleParams, SessionToolServer, StartingLevel, StartingLevelParams,
     UpdatePermissionLevelParams, UpdateSessionModeParams,
@@ -45,7 +42,6 @@ use sidekicks_provider::driver::session_control::{
 
 use super::CodexDriver;
 use crate::DESCRIPTOR;
-use crate::auth_status::{CODEX_AUTH_PROBE_TIMEOUT, read_codex_auth_status};
 use crate::capabilities::read_codex_service_model_catalog;
 use crate::capability_probe::probe_codex_service_capabilities;
 use crate::compaction::{CodexCompactionMark, CodexCompactionTarget, dispatch_codex_compaction};
@@ -201,7 +197,7 @@ impl CodexDriver {
     pub(crate) async fn compact_context(
         &self,
         params: CompactContextParams,
-    ) -> Result<SessionContextCompactResponse, DriverError> {
+    ) -> Result<CompactionAnswer, DriverError> {
         let session_id = params.session_id;
         let inbound = self.slots.require_live(session_id)?;
         let Some((mark, reading)) = CodexCompactionMark::begin(&inbound).await? else {
@@ -324,31 +320,6 @@ impl CodexDriver {
                 Err(error)
             }
         }
-    }
-
-    /// How `provider_account_id`'s Codex is signed in, read on the account's own service without
-    /// a refresh; a read that fails is indeterminate. Fails as the account's home cannot be
-    /// resolved: `provider.account.notFound` or `provider.account.credentialHome.unavailable`.
-    pub(crate) async fn probe_auth(
-        &self,
-        provider_account_id: ProviderAccountId,
-    ) -> Result<DriverAuthProbeResult, DriverError> {
-        let service = self.registry.service_for(&provider_account_id).await?;
-        let read = async {
-            service
-                .ensure_started(service.dependencies().startup_timeout)
-                .await?;
-            let connection = service.connection()?;
-            Ok::<_, DriverError>(
-                read_codex_auth_status(&connection, CODEX_AUTH_PROBE_TIMEOUT).await?,
-            )
-        };
-        Ok(match read.await {
-            Ok(result) => result,
-            Err(error) => {
-                build_auth_probe_result(DriverAuthProbeStatus::Indeterminate, &error.to_string())
-            }
-        })
     }
 
     /// Codex's MCP servers for `request`, read on the service on the person's own Codex folder.

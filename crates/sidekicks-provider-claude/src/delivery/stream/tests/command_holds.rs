@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use rstest::rstest;
 use serde_json::{Value, json};
-use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
+use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_provider::driver::contract::params_and_results::CompactContextParams;
 use sidekicks_provider::port::run_host::test_host::EngineCall;
 use sidekicks_provider::run::delivery::LateAppendableRow;
@@ -112,7 +112,7 @@ async fn a_turn_claude_code_starts_while_its_compaction_waits_keeps_its_rows(
             .await
             .expect("the compaction's task ends")
             .expect("the compaction is answered"),
-        SessionContextCompactResponse::Applied {}
+        CompactionAnswer::Applied {}
     );
     assert!(!session.start.routes.is_turn_held(session.session_id));
 }

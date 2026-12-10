@@ -27,10 +27,13 @@ use crate::run::intervention::{AgentRunInterveneRequest, AgentRunInterveneRespon
 use crate::run::provider_choice::{
     AgentRunRefusalChoiceResolveRequest, AgentRunUsageCreditsChoiceResolveRequest,
 };
+use crate::run::queue::summary::{
+    AgentQueueItemListRequest, AgentQueueItemListResponse, AgentQueueItemSubscribeRequest,
+    RunQueueStreamFrame,
+};
 use crate::run::queue::{
     AgentQueueItemCancelRequest, AgentQueueItemCancelResponse, AgentQueueItemCreateRequest,
-    AgentQueueItemCreateResponse, AgentQueueItemListRequest, AgentQueueItemListResponse,
-    AgentQueueItemReorderRequest, AgentQueueItemSubscribeRequest, RunQueueStreamFrame,
+    AgentQueueItemCreateResponse, AgentQueueItemReorderRequest,
 };
 use crate::run::state::RunState;
 use crate::session::controls::events::RunSafetyBufferingUpdatedPayload;
@@ -181,8 +184,8 @@ pub enum StopTrigger {
     DaemonStop,
     /// Every message the run was queued for was removed before it started.
     MessagesRemoved,
-    /// A turn its provider started took the session's turn before this queued run reached the
-    /// provider; what waited for it went on to that turn's run.
+    /// A turn its provider started took the session's turn before this queued or starting run
+    /// reached the provider; what waited for it went on to that turn's run.
     TurnTaken,
 }
 

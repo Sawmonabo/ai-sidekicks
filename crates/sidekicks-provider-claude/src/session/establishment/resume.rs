@@ -87,7 +87,7 @@ impl ClaudeSessionEstablishment {
                 return Err(error.into());
             }
             Err(error) => ClaudeResumeAnswer {
-                result: resume_failure(error.recovery_condition(), &error),
+                result: resume_failure(&error),
                 has_started_process: false,
                 live_turn_to_continue: None,
             },
@@ -486,13 +486,10 @@ fn resumed(
     }
 }
 
-// The `Failed` resume arm for `error`, its words fitted to the detail's cap.
-fn resume_failure(
-    recovery_condition: RecoveryCondition,
-    error: &(dyn Error + 'static),
-) -> DriverResumeResult {
+// The `Failed` resume arm for `error`, which needs recovering, its words cut to the cap.
+fn resume_failure(error: &(dyn Error + 'static)) -> DriverResumeResult {
     DriverResumeResult::Failed {
-        recovery_condition,
+        recovery_condition: RecoveryCondition::RecoveryNeeded,
         provider_failure_detail: bound_failure_detail(
             &sidekicks_std::error_description::describe_error(error),
             UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),

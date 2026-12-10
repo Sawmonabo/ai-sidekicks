@@ -8,9 +8,8 @@ use sidekicks_std::text_cut::cut_to_code_points;
 /// one is cut, and dropping it loses only words, never the probe's status.
 const PROVIDER_AUTH_DETAIL_MAX_LEN: usize = 512;
 
-/// What an authentication probe found. An indeterminate probe counts as not signed in for
-/// admission, yet stays apart from a signed-out one, so a person can tell probe health from
-/// credential state.
+/// What an authentication probe found. An indeterminate probe stays apart from a signed-out one,
+/// so a person can tell probe health from credential state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverAuthProbeStatus {
     /// Signed in.
@@ -21,8 +20,8 @@ pub enum DriverAuthProbeStatus {
     Indeterminate,
 }
 
-/// The answer of the zero-turn authentication probe. Admission reads `status`; a turn mid-run whose
-/// credential expired is a recovery condition, not this probe.
+/// The answer of a zero-turn authentication probe; a turn mid-run whose credential expired is a
+/// recovery condition, not this probe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DriverAuthProbeResult {
     /// What the probe found.

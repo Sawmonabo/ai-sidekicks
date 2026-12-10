@@ -391,6 +391,30 @@ export type McpServerConfigInput =
        */
       envVars?: string[] | null;
       /**
+       * Only a server reached at an address carries it.
+       */
+      url?: never;
+      /**
+       * Only a server reached at an address carries it.
+       */
+      headers?: never;
+      /**
+       * Only a server reached at an address carries it.
+       */
+      bearerTokenEnvVar?: never;
+      /**
+       * Only a server reached at an address carries it.
+       */
+      envHttpHeaders?: never;
+      /**
+       * Only a server reached at an address carries it.
+       */
+      oauthScopes?: never;
+      /**
+       * Only a server reached at an address carries it.
+       */
+      oauthResource?: never;
+      /**
        * Whether the server is on; unset keeps the provider's value.
        */
       enabled?: boolean;
@@ -447,6 +471,22 @@ export type McpServerConfigInput =
        */
       oauthResource?: string | null;
       /**
+       * Only a program the provider starts carries it.
+       */
+      command?: never;
+      /**
+       * Only a program the provider starts carries it.
+       */
+      args?: never;
+      /**
+       * Only a program the provider starts carries it.
+       */
+      env?: never;
+      /**
+       * Only a program the provider starts carries it.
+       */
+      envVars?: never;
+      /**
        * Whether the server is on; unset keeps the provider's value.
        */
       enabled?: boolean;
@@ -502,6 +542,22 @@ export type McpServerConfigInput =
        * the member from the provider's entry.
        */
       oauthResource?: string | null;
+      /**
+       * Only a program the provider starts carries it.
+       */
+      command?: never;
+      /**
+       * Only a program the provider starts carries it.
+       */
+      args?: never;
+      /**
+       * Only a program the provider starts carries it.
+       */
+      env?: never;
+      /**
+       * Only a program the provider starts carries it.
+       */
+      envVars?: never;
       /**
        * Whether the server is on; unset keeps the provider's value.
        */
@@ -772,7 +828,7 @@ export type McpAnsweredInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -865,7 +921,7 @@ export type McpAnsweredInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -958,7 +1014,7 @@ export type McpAnsweredInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1047,7 +1103,7 @@ export type McpAnsweredInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1136,7 +1192,7 @@ export type McpAnsweredInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1221,7 +1277,7 @@ export type McpAnsweredInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1312,7 +1368,7 @@ export type McpStoreUnavailableInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1402,7 +1458,7 @@ export type McpStoreUnavailableInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1492,7 +1548,7 @@ export type McpStoreUnavailableInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1578,7 +1634,7 @@ export type McpStoreUnavailableInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1664,7 +1720,7 @@ export type McpStoreUnavailableInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1746,7 +1802,7 @@ export type McpStoreUnavailableInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**

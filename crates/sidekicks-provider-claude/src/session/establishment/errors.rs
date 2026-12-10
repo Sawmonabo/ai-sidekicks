@@ -5,7 +5,6 @@ use std::error::Error;
 use std::io;
 
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::{ProviderAxisInvalid, provider_failure_refusal};
@@ -82,33 +81,6 @@ pub(crate) enum ClaudeEstablishmentError {
     /// The secret the process reaches the daemon's tool servers with could not be minted.
     #[error(transparent)]
     ToolServerSecret(#[from] ToolServerSecretError),
-}
-
-impl ClaudeEstablishmentError {
-    // A refused sign-in needs a sign-in again; anything else needs recovering.
-    pub(super) fn recovery_condition(&self) -> RecoveryCondition {
-        match self {
-            Self::Session(error) | Self::Launch(ClaudeLaunchError::Session(error)) => {
-                error.recovery_condition()
-            }
-            Self::Launch(_)
-            | Self::Context(_)
-            | Self::Legs(_)
-            | Self::SessionRules(_)
-            | Self::HeldToolCalls(_)
-            | Self::AdvisorRecord(_)
-            | Self::OutputSchema(_)
-            | Self::Port(_)
-            | Self::Rebind(_)
-            | Self::ConversationUnreadable { .. }
-            | Self::Closed
-            | Self::LevelNotOffered(_)
-            | Self::AxisNotOffered(_)
-            | Self::CommandChannel(_)
-            | Self::RepositoryUnreadable(_)
-            | Self::ToolServerSecret(_) => RecoveryCondition::RecoveryNeeded,
-        }
-    }
 }
 
 impl From<ClaudeEstablishmentError> for DriverError {

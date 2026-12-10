@@ -5,7 +5,7 @@
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBinding, ProviderCommandBindingGroup,
 };
-use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
+use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -111,7 +111,7 @@ impl ClaudeDriver {
     pub(crate) async fn compact_context(
         &self,
         params: CompactContextParams,
-    ) -> Result<SessionContextCompactResponse, DriverError> {
+    ) -> Result<CompactionAnswer, DriverError> {
         let parts = self.parts()?;
         let live = parts.run_start.live_session(params.session_id)?;
         compact_claude_context(

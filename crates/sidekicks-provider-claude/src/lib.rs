@@ -17,7 +17,7 @@ use sidekicks_contracts::provider::declaration::{
 };
 use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
-use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
+use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
@@ -65,7 +65,6 @@ use sidekicks_provider::driver::run_control::{
     OverrideDenialParams, PauseRunParams, PickedSkill, ResumeRunOutcome, ResumeRunParams,
     TakenMessages, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
 };
-use sidekicks_provider::driver::session_control::auth_probe::DriverAuthProbeResult;
 use sidekicks_provider::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, ClearSessionGoalParams, CloseSessionParams,
     CreateSessionParams, DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult,
@@ -488,13 +487,6 @@ impl ProviderDriver for ClaudeDriver {
         self.get_capabilities().boxed()
     }
 
-    fn probe_auth(
-        &self,
-        provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<DriverAuthProbeResult, DriverError>> {
-        self.probe_auth(provider_account_id).boxed()
-    }
-
     fn read_mcp_servers(
         &self,
         request: McpServersReadRequest,
@@ -555,7 +547,7 @@ impl ProviderDriver for ClaudeDriver {
     fn compact_context(
         &self,
         params: CompactContextParams,
-    ) -> BoxFuture<'_, Result<SessionContextCompactResponse, DriverError>> {
+    ) -> BoxFuture<'_, Result<CompactionAnswer, DriverError>> {
         self.compact_context(params).boxed()
     }
 

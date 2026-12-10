@@ -19,7 +19,9 @@ use sidekicks_contracts::run::control::{
     AgentQueueItemCancel, AgentQueueItemCreate, AgentQueueItemList, AgentQueueItemReorder,
     AgentQueueItemSubscribe,
 };
-use sidekicks_contracts::run::queue::{AgentQueueItemSubscribeRequest, RunQueueStreamFrame};
+use sidekicks_contracts::run::queue::summary::{
+    AgentQueueItemSubscribeRequest, RunQueueStreamFrame,
+};
 use sidekicks_contracts::session::event_cursor::decode_event_cursor;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_ipc::registry::{

@@ -75,7 +75,9 @@ export function standingAfterMessageTaken(
   };
 }
 
-/** Where an accepted rollback to `targetPosition` moves its run: the next epoch, at that turn. */
+/**
+ * Where an accepted rollback to `targetPosition` moves its run: the next epoch, at that position.
+ */
 export function standingAfterRollback(
   standing: EpochPosition,
   targetPosition: SourcePosition,
@@ -84,7 +86,7 @@ export function standingAfterRollback(
 }
 
 /**
- * The epoch and turn a row appended after a cut is stamped with, or `undefined` for a row
+ * The epoch and run position a row appended after a cut is stamped with, or `undefined` for a row
  * delivered in time, which carries neither.
  */
 export function stampedSourceOf(

@@ -8,9 +8,7 @@
 //!   not.
 //! - Settlement is per key; withdrawal is per waiter and settles no one.
 
-use sidekicks_contracts::provider::driver::compaction::{
-    CompactionFailure, SessionContextCompactResponse,
-};
+use sidekicks_contracts::provider::driver::compaction::{CompactionAnswer, CompactionFailure};
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_std::keyed_wait::{ArmedWait, KeyedWaits};
@@ -92,13 +90,13 @@ impl CompactionWaitTerminal {
         }
     }
 
-    /// The answer to the person's compaction this end gives: `applied` on the provider's frame,
+    /// The driver's answer to the compaction this end gives: `applied` on the provider's frame,
     /// `failed` with nothing to compact or not compacted and the provider's words otherwise, and
     /// `failed` with `bindingLost` when the session's process ended.
-    pub fn into_response(self) -> SessionContextCompactResponse {
+    pub fn into_answer(self) -> CompactionAnswer {
         match self {
-            Self::Observed => SessionContextCompactResponse::Applied {},
-            Self::NotCompacted(end) => SessionContextCompactResponse::Failed {
+            Self::Observed => CompactionAnswer::Applied {},
+            Self::NotCompacted(end) => CompactionAnswer::Failed {
                 reason: if end.is_nothing_to_compact {
                     CompactionFailure::NothingToCompact
                 } else {
@@ -106,7 +104,7 @@ impl CompactionWaitTerminal {
                 },
                 detail: end.detail,
             },
-            Self::BindingLost => SessionContextCompactResponse::Failed {
+            Self::BindingLost => CompactionAnswer::Failed {
                 reason: CompactionFailure::BindingLost,
                 detail: None,
             },
