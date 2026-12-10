@@ -1,25 +1,33 @@
 //! The live sessions list's tests: a change behind the paged opening read, a slow subscriber held
-//! to one place per session, a purge's removal, a chat's document count, and the renewal running
-//! only while a session runs.
+//! to one place per session, a purge's removal, a chat's document count, the renewal running only
+//! while a session runs, and the start of a session's work.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::{Connection, params};
 use serde_json::json;
+use sidekicks_contracts::event::envelope::EventCategory;
+use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::directory::{SessionListChange, SessionListEntry};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::stream::feed::{CreditGate, Feed as _};
 use sidekicks_store::database::schema::session_directory::insert_session_row;
+use sidekicks_store::database::statement::run_statement;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_envelope, test_session_id};
 use sidekicks_store::events::log_service::EventLogAppendOptions;
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
 use tokio::time::timeout;
 
+use crate::directory::list_feed::rows::ListRowSql;
 use crate::directory::list_feed::subscriber::SessionListSubscriber;
 use crate::directory::list_feed::{SessionListFeed, SessionListOpening};
+use crate::directory::row::{DirectoryEvent, directory_statements_for};
+use crate::plan_holds::NoPlanHolds;
 use crate::questions::schema::schema_parts;
 
 // Past the renewal interval, so a paused clock reaches a renewal before the wait ends.
@@ -131,6 +139,111 @@ async fn a_slow_subscriber_sends_the_newest_entry_once_and_a_purge_removes_it() 
             panic!("a purged session leaves the list, not {other:?}")
         }
     }
+}
+
+// Catches a start restamped by a wait on the person, kept past the work's end, or stamped on a
+// session nothing ran in: each step writes the run's row and the change's own directory statements,
+// then reads the entry from the stored rows alone, as the list does after a daemon restart.
+#[test]
+fn a_wait_keeps_the_works_start_an_end_clears_it_and_an_idle_session_has_none() {
+    let database = TestDatabase::new(schema_parts());
+    let connection = database.opener()().expect("the test creates its database");
+    let (working, idle) = (test_session_id(), test_session_id());
+    for session_id in [working, idle] {
+        insert_session_row(&connection, session_id.text().as_str(), None, None);
+    }
+    let (first_run, second_run) = (mint_uuid_v7().to_string(), mint_uuid_v7().to_string());
+    let steps = [
+        (
+            &first_run,
+            RunState::Starting,
+            SessionEventType::AgentRunStarting,
+            "10:00",
+            Some("10:00"),
+        ),
+        (
+            &first_run,
+            RunState::Running,
+            SessionEventType::AgentRunRunning,
+            "10:01",
+            Some("10:00"),
+        ),
+        (
+            &first_run,
+            RunState::WaitingForApproval,
+            SessionEventType::AgentRunWaitingForApproval,
+            "10:02",
+            Some("10:00"),
+        ),
+        (
+            &first_run,
+            RunState::Running,
+            SessionEventType::AgentRunRunning,
+            "10:03",
+            Some("10:00"),
+        ),
+        (
+            &first_run,
+            RunState::Completed,
+            SessionEventType::AgentRunCompleted,
+            "10:04",
+            None,
+        ),
+        (
+            &second_run,
+            RunState::Starting,
+            SessionEventType::AgentRunStarting,
+            "10:05",
+            Some("10:05"),
+        ),
+    ];
+    let row_sql = ListRowSql::new(&NoPlanHolds);
+    for (run_id, state, event_type, at, started) in steps {
+        connection
+            .execute(
+                "INSERT INTO runs (run_id, session_id, state, run_version) VALUES (?1, ?2, ?3, 0)
+                   ON CONFLICT (run_id) DO UPDATE SET state = excluded.state",
+                params![run_id, working.text().as_str(), <&'static str>::from(state)],
+            )
+            .expect("the test writes the run's row");
+        let occurred_at = format!("2026-12-10T{at}:00.000Z");
+        let payload = json!({ "sessionId": working, "runId": run_id });
+        let event = DirectoryEvent {
+            session_id: working,
+            occurred_at: &occurred_at,
+            category: EventCategory::RunLifecycle,
+            event_type: event_type.as_str(),
+            payload: payload.as_object().expect("the payload is an object"),
+        };
+        for statement in directory_statements_for(&event).expect("the change reads") {
+            run_statement(&connection, &statement).expect("the change's statement runs");
+        }
+        let rows = row_sql
+            .read_list_rows(&connection, &[working, idle])
+            .expect("the rows read");
+        for row in rows {
+            let entry = row.entry.expect("a chat has an entry");
+            let expected = if row.session_id == working {
+                started.map(|started| format!("2026-12-10T{started}:00.000Z"))
+            } else {
+                None
+            };
+            assert_eq!(
+                work_started_at_of(&entry),
+                expected.as_deref(),
+                "{} at {at}",
+                event_type.as_str()
+            );
+        }
+    }
+}
+
+fn work_started_at_of(entry: &SessionListEntry) -> Option<&str> {
+    let work_started_at = match entry {
+        SessionListEntry::Project(project) => project.work_started_at.as_ref(),
+        SessionListEntry::Chat(chat) => chat.work_started_at.as_ref(),
+    };
+    work_started_at.map(WireInstant::as_str)
 }
 
 fn name_of(entry: &SessionListEntry) -> Option<&str> {

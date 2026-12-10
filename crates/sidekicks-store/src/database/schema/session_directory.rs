@@ -182,6 +182,10 @@ CREATE TABLE sessions (
   created_at                 TEXT NOT NULL,     -- RFC 3339 UTC, ms precision
   updated_at                 TEXT NOT NULL,
   last_activity_at           TEXT NOT NULL,
+  -- When the session's current work started: set by the run state change that first finds a run
+  -- of the session working, kept while any run works or waits, NULL once none does. A rebuild of
+  -- the row keeps it, as it keeps the columns services write.
+  work_started_at            TEXT,
   -- The one group of its project the session sits in; NULL for none and for every chat.
   group_id                   TEXT REFERENCES session_groups(id),
   -- The folder a requested working-folder move goes to, applied at the active run's next

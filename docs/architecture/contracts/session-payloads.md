@@ -766,6 +766,10 @@ type SessionListEntry = (
   // The newest event's time. A reasoning update (`agent.thinking.updated`), which arrives many
   // times within one turn, and the log's own maintenance events never move it.
   lastActivityAt: string;
+  // When the session's current work started: present from its move to running from done, failed or
+  // idle until it next reads one of those, unchanged across a waiting reading inside it; the row
+  // counts its minutes from it.
+  workStartedAt?: string;
 };
 
 // ---- Groups, links and tags: the person's half ----

@@ -168,6 +168,17 @@ macro_rules! session_list_entry_arm {
             /// The age the row shows.
             #[garde(dive)]
             pub last_activity_at: WireInstant,
+            /// When the session's current work started: present from its move to `running` from
+            /// `done`, `failed` or `idle` until it next reads one of those, unchanged across a
+            /// `waiting` reading inside it.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "WireInstant")]
+            #[garde(dive)]
+            pub work_started_at: Option<WireInstant>,
             $($arm)*
         }
     };

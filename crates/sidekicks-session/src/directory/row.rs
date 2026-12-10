@@ -23,6 +23,7 @@ use sidekicks_contracts::session::events::{
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{SessionShape, SessionState};
 use sidekicks_contracts::session::name::SESSION_NAME_MAX_LEN;
+use sidekicks_contracts::transcript::run_facts::RunStateEventType;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::text::{FreeFormText, is_blank, is_ecmascript_whitespace};
 use sidekicks_contracts::worktree::events::SessionBranchChangedPayload;
@@ -35,7 +36,7 @@ use sidekicks_store::events::canonicalizer::{
 };
 use sidekicks_store::events::session::appender::UnsequencedEventEnvelope;
 
-use crate::directory::run_activity::run_outcome_of;
+use crate::directory::run_activity::{WorkStartMove, run_outcome_of, work_start_move_of};
 use crate::records::SessionDirectoryRow;
 
 /// The members of an event the directory reads, which a stored event and an event about to be
@@ -462,12 +463,15 @@ fn first_message_preview_of(message: &str) -> String {
     cut_to_code_points(opening, SESSION_NAME_MAX_LEN).to_owned()
 }
 
-// One event's change and the activity times it moves, `occurred_at` in the stored form.
+// One event's change, the activity times it moves and its move of the work's start,
+// `occurred_at` in the stored form. The work's start reads the session's other runs, so only the
+// event's own write applies it, and a rebuild keeps the column as it stands.
 struct DirectoryUpdate {
     change: Option<DirectoryChange>,
     occurred_at: String,
     moves_last_activity: bool,
     moves_updated_at: bool,
+    work_start: Option<WorkStartMove>,
 }
 
 // Maintenance events are the log's own bookkeeping, so they never say when the session was last
@@ -491,6 +495,8 @@ fn describe_directory_update(
             && event.event_type != SessionEventType::SessionWaitingChangesChanged.as_str()
             && event.event_type != SessionEventType::SessionAddedFoldersChanged.as_str(),
         moves_updated_at: event.category == EventCategory::SessionLifecycle,
+        work_start: RunStateEventType::from_wire_name(event.event_type)
+            .and_then(work_start_move_of),
     })
 }
 
@@ -632,7 +638,13 @@ pub fn directory_statements_for(
     }
     if update.moves_updated_at {
         assignments.push("updated_at = max(updated_at, ?)".to_owned());
-        values.push(SqlValue::Text(update.occurred_at));
+        values.push(SqlValue::Text(update.occurred_at.clone()));
+    }
+    if let Some(work_start) = &update.work_start {
+        assignments.push(work_start.assignment().to_owned());
+        if matches!(work_start, WorkStartMove::Start) {
+            values.push(SqlValue::Text(update.occurred_at.clone()));
+        }
     }
     if assignments.is_empty() {
         return Ok(Vec::new());

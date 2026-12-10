@@ -5,7 +5,8 @@
 use rusqlite::{Connection, Row, named_params};
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::session::directory::{
-    SessionListChatEntry, SessionListEntry, SessionListGroup, SessionListProjectEntry,
+    SessionActivity, SessionListChatEntry, SessionListEntry, SessionListGroup,
+    SessionListProjectEntry,
 };
 use sidekicks_contracts::session::groups::SessionGroupId;
 use sidekicks_contracts::session::id::SessionId;
@@ -45,7 +46,8 @@ impl ListRowSql {
                 {} AS activity,
                 (SELECT mount.document_count FROM managed_folder_holds AS hold
                    JOIN repo_mounts AS mount ON mount.id = hold.repo_mount_id
-                  WHERE hold.session_id = s.id) AS document_count
+                  WHERE hold.session_id = s.id) AS document_count,
+                s.work_started_at
            FROM sessions AS s LEFT JOIN session_groups AS g ON g.id = s.group_id",
             session_project_sql("s.id"),
             session_activity_sql(
@@ -113,6 +115,13 @@ fn row_of(row: &Row<'_>) -> rusqlite::Result<SessionListRow> {
     let pinned_at = optional_text_column(row, 7, WireInstant::try_from)?;
     let muted = row.get::<_, Option<String>>(8)?.is_some();
     let last_activity_at = text_column(row, 9, WireInstant::try_from)?;
+    // The start stands only while the activity, a plan's card included, reads work or a wait.
+    let work_started_at = match activity {
+        SessionActivity::Running | SessionActivity::Waiting => {
+            optional_text_column(row, 15, WireInstant::try_from)?
+        }
+        SessionActivity::Done | SessionActivity::Failed | SessionActivity::Idle => None,
+    };
     // Stamped at the read; each emission stamps its own send.
     let activity_renewed_at = WireInstant::now();
     let entry = match shape {
@@ -127,6 +136,7 @@ fn row_of(row: &Row<'_>) -> rusqlite::Result<SessionListRow> {
             muted,
             exchange: None,
             last_activity_at,
+            work_started_at,
             document_count: row
                 .get::<_, Option<i64>>(14)?
                 .map(|count| stored_count(count, 14))
@@ -155,6 +165,7 @@ fn row_of(row: &Row<'_>) -> rusqlite::Result<SessionListRow> {
                         muted,
                         exchange: None,
                         last_activity_at,
+                        work_started_at,
                         project_id,
                         branch: optional_text_column(row, 6, FreeFormText::new)?,
                         group,

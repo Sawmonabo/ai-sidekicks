@@ -2,7 +2,10 @@
 //! person, else `running` while any of its runs works, else how its last run ended, which each
 //! run's end event writes to `sessions.last_run_outcome`. A run reads as it does until its state
 //! changes. The project list reads each project session's activity through
-//! [`ProjectSessionActivityReader`].
+//! [`ProjectSessionActivityReader`]. Each run state change also moves the session's stored work
+//! start, which the sessions list sends while the session works or waits.
+
+use std::sync::LazyLock;
 
 use rusqlite::{Connection, Row, named_params};
 use serde_json::{Map, Value};
@@ -12,6 +15,7 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::directory::SessionActivity;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{SessionShape, SessionState};
+use sidekicks_contracts::transcript::run_facts::RunStateEventType;
 use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_workspace::project::records::{
@@ -231,22 +235,70 @@ pub fn session_activity_sql(
     last_run_outcome_sql: &str,
     waiting_plan_sql: &str,
 ) -> String {
-    let is_any_run_in = |states: &[RunState]| {
-        format!(
-            "EXISTS (SELECT 1 FROM runs WHERE runs.session_id = {session_id_sql}
-                AND runs.state IN ({}))",
-            sql_list_of(states.iter().map(<&'static str>::from))
-        )
-    };
     let waiting = <&'static str>::from(SessionActivity::Waiting);
     let running = <&'static str>::from(SessionActivity::Running);
     format!(
         "CASE WHEN {} OR {waiting_plan_sql} THEN '{waiting}'
                WHEN {} THEN '{running}'
                ELSE {last_run_outcome_sql} END",
-        is_any_run_in(&WAITING_RUN_STATES),
-        is_any_run_in(&WORKING_RUN_STATES),
+        is_any_run_in(session_id_sql, &WAITING_RUN_STATES),
+        is_any_run_in(session_id_sql, &WORKING_RUN_STATES),
     )
+}
+
+// Whether any run of the session is in one of `states`, an indexed lookup of the session's runs.
+fn is_any_run_in(session_id_sql: &str, states: &[RunState]) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM runs WHERE runs.session_id = {session_id_sql}
+            AND runs.state IN ({}))",
+        sql_list_of(states.iter().map(<&'static str>::from))
+    )
+}
+
+/// What a run state change does to its session's `work_started_at`, written in the change's own
+/// write after the run's row has taken the change.
+#[derive(Debug)]
+pub(crate) enum WorkStartMove {
+    /// The run works: the work starts at the change unless it already started.
+    Start,
+    /// The run neither works nor waits: the work ends unless a run of the session still does.
+    EndUnlessAnyRunLive,
+}
+
+impl WorkStartMove {
+    /// The `sessions` assignment the move writes; a start's one `?` takes the change's stored time.
+    pub(crate) fn assignment(&self) -> &'static str {
+        match self {
+            Self::Start => "work_started_at = COALESCE(work_started_at, ?)",
+            Self::EndUnlessAnyRunLive => END_WORK_UNLESS_ANY_RUN_LIVE_SQL.as_str(),
+        }
+    }
+}
+
+// Keeps the start while any run of the session works or waits, else clears it.
+static END_WORK_UNLESS_ANY_RUN_LIVE_SQL: LazyLock<String> = LazyLock::new(|| {
+    let live_states: Vec<RunState> = WORKING_RUN_STATES
+        .iter()
+        .chain(WAITING_RUN_STATES.iter())
+        .copied()
+        .collect();
+    format!(
+        "work_started_at = CASE WHEN {} THEN work_started_at ELSE NULL END",
+        is_any_run_in("sessions.id", &live_states)
+    )
+});
+
+/// The move a run state change of `event_type` makes on its session's work start; `None` for a
+/// run that moves to waiting on the person, which keeps the work as it stands.
+pub(crate) fn work_start_move_of(event_type: RunStateEventType) -> Option<WorkStartMove> {
+    let state = event_type.state();
+    if WORKING_RUN_STATES.contains(&state) {
+        Some(WorkStartMove::Start)
+    } else if WAITING_RUN_STATES.contains(&state) {
+        None
+    } else {
+        Some(WorkStartMove::EndUnlessAnyRunLive)
+    }
 }
 
 /// The activity of each project session, a session being purged left out, which the project list
