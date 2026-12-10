@@ -86,6 +86,10 @@ pub(crate) trait CodexHomeResolver: Send + Sync {
 
     /// The person's own Codex folder, the one home the terminal service runs on.
     fn terminal_reach_home(&self) -> CodexServiceHome;
+
+    /// Whether the person's environment names that folder in `CODEX_HOME`, which Codex refuses
+    /// while it is missing, rather than leaving Codex its default, which Codex makes on first use.
+    fn is_terminal_reach_home_named(&self) -> bool;
 }
 
 /// One service per credential home, made on first use and kept while the driver lives.
@@ -302,10 +306,20 @@ impl CodexServiceRegistry {
 
     /// Starts the terminal service on the person's own Codex folder as the switch turns terminal
     /// reach on: the folder's service until now leaves it at once and is retired once free, as
-    /// the switch-off retires one. A start that fails takes the new service off the folder again,
-    /// stopped, so no service is left on the folder. Fails as the start does.
+    /// the switch-off retires one. Codex's default folder, absent on a fresh home, is made first as
+    /// Codex makes it on first use. A start that fails takes the new service off the folder again,
+    /// stopped, so no service is left on the folder. Fails as the folder cannot be made and as the
+    /// start does.
     pub(crate) async fn start_terminal_service(&self) -> Result<(), DriverError> {
         let home = self.homes.terminal_reach_home();
+        if !self.homes.is_terminal_reach_home_named() {
+            tokio::fs::create_dir_all(&home.codex_home)
+                .await
+                .map_err(|error| CodexError::Transport {
+                    detail: "The Codex folder could not be made.".to_owned(),
+                    cause: Some(Box::new(error)),
+                })?;
+        }
         if let Some(previous) = self.leave_home(&home.codex_home) {
             self.retire_once_free(previous);
         }
@@ -734,6 +748,10 @@ impl CodexHomeResolver for OneHome {
 
     fn terminal_reach_home(&self) -> CodexServiceHome {
         self.0.clone()
+    }
+
+    fn is_terminal_reach_home_named(&self) -> bool {
+        true
     }
 }
 

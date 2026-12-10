@@ -5,15 +5,16 @@
 //! home under its kind and lets that go only once it has stopped, so at most one transient service
 //! of a kind runs on a home at a time, and it unloads a conversation as its connection drops. Every
 //! holder of the same home kind shares the one made on a home while any of them holds it, on an
-//! account's home and, for config reads, on the person's own folder, so a sign-in that holds it for
-//! minutes queues no read behind it, a read of the home's other kind, an API-key account's beside
-//! a browser sign-in, takes its own hold, and sessions created at once start one process. Nothing
+//! account's home and, for config reads and probes, on the person's own folder or the empty folder
+//! of the daemon's own that stands in for an absent one, so a sign-in that holds it for minutes
+//! queues no read behind it, a read of the home's other kind, an API-key account's beside a
+//! browser sign-in, takes its own hold, and sessions created at once start one process. Nothing
 //! restarts it, a holder of one withdrawn from a removed account's home is refused its start, its
-//! retirement runs once, when its last holder lets it go or drops it, and the daemon's stop stops
-//! one still running.
+//! retirement runs once, when its last holder lets it go or drops it, removing a folder of the
+//! daemon's own it ran in before the home's hold goes, and the daemon's stop stops one still
+//! running.
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -22,6 +23,7 @@ use std::time::Duration;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::create_private_folder;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
+use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Notify, watch};
 use tokio_util::task::TaskTracker;
@@ -49,6 +51,8 @@ pub(super) struct HeldTransientService {
     hold: Option<KeyHold<'static, CodexServiceHome>>,
     // Set once it is withdrawn from a removed account's home, after which no holder starts it.
     is_withdrawn: AtomicBool,
+    // Whether its home is a folder of the daemon's own, which its retirement removes.
+    is_own_folder: bool,
     services: Arc<Mutex<RegisteredServices>>,
     tasks: TaskTracker,
     // Set once the retirement has stopped and forgotten the service; dropped unset by a
@@ -65,24 +69,6 @@ pub(super) struct SharedTransients {
 }
 
 impl CodexServiceRegistry {
-    // Runs `read` on a transient service on the home `hold` holds, started for the read and
-    // stopped once the read settled or was dropped and the service is free, the hold let go only
-    // then. Fails as the service's socket cannot be named or its folder made, once the daemon is
-    // shutting down, as the start fails, and as `read` fails.
-    pub(super) async fn read_on_transient<Answer, Failure, Reading>(
-        &self,
-        hold: KeyHold<'static, CodexServiceHome>,
-        read: impl FnOnce(Arc<CodexService>) -> Reading,
-    ) -> Result<Answer, Failure>
-    where
-        Reading: Future<Output = Result<Answer, Failure>>,
-        Failure: From<CodexError>,
-    {
-        let transient = self.transient_service(hold)?;
-        self.start_transient(transient.service()).await?;
-        read(Arc::clone(transient.service())).await
-    }
-
     // A transient service on the home `hold` holds, of the kind it holds it under, made but not
     // started, held among the transient services until the returned service is dropped. Fails as
     // its socket cannot be named, and once the daemon is shutting down, so a read that takes the
@@ -116,6 +102,7 @@ impl CodexServiceRegistry {
             service,
             hold: Some(hold),
             is_withdrawn: AtomicBool::new(false),
+            is_own_folder: false,
             services: Arc::clone(&self.services),
             tasks: self.dependencies.tasks.clone(),
             retired: Arc::new(watch::Sender::new(false)),
@@ -124,12 +111,16 @@ impl CodexServiceRegistry {
 
     // A transient service on the home `hold` holds, made as [`Self::transient_service`] makes
     // one and shared there with every caller of the same kind until its last holder lets it go,
-    // each waiting caller woken to look. Fails as that does.
+    // each waiting caller woken to look; where `is_own_folder`, the home is a folder of the
+    // daemon's own its retirement removes. Fails as that does.
     pub(super) fn share_transient_service(
         &self,
         hold: KeyHold<'static, CodexServiceHome>,
+        is_own_folder: bool,
     ) -> Result<Arc<HeldTransientService>, CodexError> {
-        let shared = Arc::new(self.transient_service(hold)?);
+        let mut made = self.transient_service(hold)?;
+        made.is_own_folder = is_own_folder;
+        let shared = Arc::new(made);
         let mut services = self.lock();
         services
             .shared_transients
@@ -245,12 +236,14 @@ impl HeldTransientService {
 
 impl Drop for HeldTransientService {
     // Stops the service on the driver's tracked tasks once it is free to stop, a start still under
-    // way waited out first, forgets it and tells its events it is retired, then lets the hold go,
-    // so no caller on its home starts another while it stops; a shutdown meanwhile ends the wait
-    // once it has stopped the service, and a caller that takes the home after it starts none. A
-    // shared one is no longer offered from this point on, its last holder gone.
+    // way waited out first, forgets it, tells its events it is retired and removes a folder of the
+    // daemon's own it ran in, then lets the hold go, so no caller on its home starts another while
+    // it stops; a shutdown meanwhile ends the wait once it has stopped the service, and a caller
+    // that takes the home after it starts none. A shared one is no longer offered from this point
+    // on, its last holder gone.
     fn drop(&mut self) {
         let service = Arc::clone(&self.service);
+        let is_own_folder = self.is_own_folder;
         let hold = self.hold.take().expect("the hold is taken only here");
         let services = Arc::clone(&self.services);
         let retired = Arc::clone(&self.retired);
@@ -281,6 +274,17 @@ impl Drop for HeldTransientService {
                 .transient
                 .retain(|transient| !Arc::ptr_eq(transient, &service));
             service.dependencies().events.retired(&service);
+            // A folder left behind is emptied by the next caller that makes a service in it.
+            if is_own_folder
+                && let Err(error) = tokio::fs::remove_dir_all(&service.home().codex_home)
+                    .await
+                    .none_if_missing()
+            {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "the empty codex folder a read ran in could not be removed"
+                );
+            }
             retired.send_replace(true);
             drop(hold);
         });
@@ -295,13 +299,17 @@ fn withdrawn_refusal() -> CodexError {
     }
 }
 
-// Makes the folder of `service`'s own socket, which Codex listens in.
+// Makes the folder of `service`'s own socket, which Codex listens in, readable by its owner alone,
+// the home above it made first as Codex makes its home on first use, so a write to an absent
+// folder of the person's leaves it as Codex would.
 fn make_socket_folder(service: &CodexService) -> Result<(), CodexError> {
     let folder = service
         .socket_path()
         .parent()
         .expect("a socket of its own sits in the home's control socket folder");
-    create_private_folder(folder).map_err(|error| CodexError::Transport {
+    let made = std::fs::create_dir_all(&service.home().codex_home)
+        .and_then(|()| create_private_folder(folder));
+    made.map_err(|error| CodexError::Transport {
         detail: "The folder of a Codex transient service's socket could not be made.".to_owned(),
         cause: Some(Box::new(error)),
     })

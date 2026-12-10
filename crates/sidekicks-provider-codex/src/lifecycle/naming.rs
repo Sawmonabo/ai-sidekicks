@@ -35,6 +35,7 @@ use crate::lifecycle::views::CodexConversationView;
 use crate::output_speed::read_codex_declared_tier;
 use crate::pricing::CodexRecorderPricing;
 use crate::service::command::run_codex_command;
+use crate::service::command_line::THREAD_UNLOAD_DELAY_KEY;
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::registry::home_exec_switches;
 use crate::service::supervisor::start::compose_codex_native_launch;
@@ -515,8 +516,10 @@ async fn draw_title_until_stopped(
 
 // A name a joined service's conversation already has, else a throwaway conversation started over
 // `connection` that runs read-only on the small title model where the account's catalog offers
-// it, with no environment, tool, MCP server, hook or feature. Fails closed when the config naming
-// the MCP servers cannot be read or the start does not answer read-only.
+// it, with no environment, tool, MCP server, hook or feature, unloaded as soon as its connection
+// drops and marked the driver's own on the service, so its frames reach no session and are no
+// fault. Fails closed when the config naming the MCP servers cannot be read or the start does not
+// answer read-only.
 async fn start_title_thread(
     connection: &CodexAppServerConnection,
     request: &TitleRequest,
@@ -537,6 +540,10 @@ async fn start_title_thread(
         read_codex_config::<Map<String, Value>>(connection, Some(folder.as_path()), false).await?;
     let server_names = lockdown::read_config_server_names(&config.config);
     let title_model = choose_title_model(Some(connection), request.session_model.as_deref()).await;
+    let mut overrides = lockdown::compose_lockdown_overrides(&server_names);
+    overrides.push((THREAD_UNLOAD_DELAY_KEY.to_owned(), json!(0)));
+    // Its frames reach the service's own connection too, held until it is marked.
+    let claim = request.service.begin_thread_claim();
     let reply = connection
         .request(
             THREAD_START_METHOD,
@@ -551,15 +558,14 @@ async fn start_title_thread(
                 dynamic_tools: Some(Vec::new()),
                 selected_capability_roots: Some(Vec::new()),
                 thread_source: Some(ThreadSource(TITLE_THREAD_SOURCE.to_owned())),
-                config: Some(
-                    lockdown::compose_lockdown_overrides(&server_names)
-                        .into_iter()
-                        .collect(),
-                ),
+                config: Some(overrides.into_iter().collect()),
                 ..ThreadStartParams::default()
             },
         )
         .await?;
+    let thread_id = read_thread(&reply, THREAD_START_METHOD)?.id;
+    request.service.mark_own_thread(thread_id.clone());
+    drop(claim);
     if read_thread_sandbox_type(&reply).as_deref() != Some(READ_ONLY_SANDBOX_TYPE) {
         return Err(CodexError::Transport {
             detail: "Codex did not start the title conversation read-only.".to_owned(),
@@ -573,7 +579,7 @@ async fn start_title_thread(
     let declared_tier = read_codex_declared_tier(request.session_id, &reply);
     Ok(TitleThread::Started {
         meter: Box::new(CopyTurnMeter::new(
-            read_thread(&reply, THREAD_START_METHOD)?.id,
+            thread_id,
             model.as_deref(),
             declared_tier.as_ref(),
         )),

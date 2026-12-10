@@ -5,7 +5,8 @@
 //! ahead of the spawn item. Such frames are held, within a frame count, a byte bound and a
 //! timeout, until it is; a held frame no registration took is reported at its deadline. A
 //! released thread is remembered with the session it ran for, so its last exported records still
-//! reach that session.
+//! reach that session. A throwaway conversation of the driver's own, which no session holds, has
+//! its frames dropped until Codex closes it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,10 @@ const CODEX_UNHELD_THREAD_BROADCASTS: [&str; 2] = [THREAD_STARTED_METHOD, THREAD
 /// How many released threads one service remembers; past it the oldest is forgotten and logged.
 /// A thread's last exported record follows its release within one log batch interval.
 const RELEASED_THREADS_KEPT: usize = 64;
+
+/// How many of the driver's own throwaway conversations one service remembers; past it the oldest
+/// is forgotten, its later frames then held and reported as any unclaimed frame.
+const OWN_THREADS_KEPT: usize = 64;
 
 /// The most the hold keeps of its frames' params, in bytes, the oldest pushed out past it: one
 /// `item/completed` can carry a command's whole output.
@@ -74,6 +79,8 @@ pub(crate) struct CodexServiceThreads {
     side_question_threads: BTreeSet<String>,
     /// The threads this service released, oldest first, each once.
     released: VecDeque<CodexReleasedThread>,
+    /// The driver's own throwaway conversations not yet closed, oldest first, each once.
+    own_threads: VecDeque<String>,
     /// The held frames in arrival order, each with when it arrived.
     held_frames: VecDeque<(Instant, CodexHeldThreadFrame)>,
     /// The bytes of the held frames' params.
@@ -126,6 +133,7 @@ impl CodexServiceThreads {
             session_by_thread: BTreeMap::new(),
             side_question_threads: BTreeSet::new(),
             released: VecDeque::new(),
+            own_threads: VecDeque::new(),
             held_frames: VecDeque::new(),
             held_bytes: 0,
             claims_in_flight: 0,
@@ -158,6 +166,38 @@ impl CodexServiceThreads {
             *due = deadline;
             is_changed
         });
+    }
+
+    /// Marks `thread_id` as a throwaway conversation of the driver's own, which no session holds:
+    /// the frames held for it are dropped, and so is each later one until its `thread/closed`.
+    pub(crate) fn mark_own(&mut self, thread_id: String) {
+        let held = self.held_frames.len();
+        self.held_frames
+            .retain(|(_, frame)| frame.thread_id != thread_id);
+        if self.held_frames.len() != held {
+            self.held_bytes = self
+                .held_frames
+                .iter()
+                .map(|(_, frame)| frame.params.get().len())
+                .sum();
+            self.rearm_expiry();
+        }
+        if self.own_threads.len() >= OWN_THREADS_KEPT {
+            self.own_threads.pop_front();
+        }
+        self.own_threads.push_back(thread_id);
+    }
+
+    /// Whether a frame of `method` naming `thread_id` is one of the driver's own conversations',
+    /// which goes nowhere; its `thread/closed` forgets the conversation.
+    pub(crate) fn take_own_frame(&mut self, method: &str, thread_id: &str) -> bool {
+        let Some(position) = self.own_threads.iter().position(|own| own == thread_id) else {
+            return false;
+        };
+        if method == THREAD_CLOSED_METHOD {
+            self.own_threads.remove(position);
+        }
+        true
     }
 
     /// The session a thread belongs to, or `None` for one no session on this service holds.
