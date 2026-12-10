@@ -1,7 +1,9 @@
 //! A plan's verdict over the artifact test store: the guarded settle and its read-back, the seed
-//! copy held to one per fresh session, and the fresh session's list after the plan row is gone.
+//! copy held to one per fresh session, the fresh session's list after the plan row is gone, and a
+//! hand-off's end.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
@@ -17,9 +19,10 @@ use sidekicks_session::create::hand_off::{SessionHandOff, record_hand_off_statem
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::statement::WriteStatement;
 
-use super::{PlanSettleOutcome, PlanSettleVerdict, PlanVerdicts, StoredPlan};
+use super::{HandOffEnd, PlanSettleOutcome, PlanSettleVerdict, PlanVerdicts, StoredPlan};
 use crate::list::list_artifacts;
 use crate::plans::service::test_fixture::Fixture;
+use crate::plans::store::read_held_plans;
 
 const TITLE: &str = "Ship the importer";
 
@@ -209,6 +212,147 @@ async fn a_seed_plan_survives_removal_of_its_planning_row() {
         )
         .expect("the test deletes the hand-off row");
     assert_eq!(listed().await, Vec::new());
+}
+
+// A hand-off whose seed no run took (no seed item, or one queued, not delivered or canceled) ends
+// in one write: its row goes and the plan waits again holding no request, off the held plans a
+// sweep reads, with `plan.hold.ended {freshSessionGone}`; the end waits for a step holding the
+// plan's lock; a seed a run admitted and a plan not handed off write nothing.
+// Killed by the guard reading "no queue item" (a queued seed refusing the end), by an admitted
+// seed's hand-off reopened, by the plan left holding its request, by the row left in place, and by
+// the end written without the plan's lock.
+#[tokio::test]
+async fn a_hand_off_whose_seed_no_run_took_ends_and_its_plan_waits_again() {
+    let fixture = Fixture::new().await;
+    let verdicts = verdicts(&fixture);
+    let mut ended = Vec::new();
+    for seed_state in [None, Some("queued"), Some("notDelivered"), Some("canceled")] {
+        let (plan_id, fresh) = hand_off(&fixture, &verdicts).await;
+        ended.push(json!(plan_id));
+        if let Some(state) = seed_state {
+            queue_seed(&fixture, plan_id, fresh, state);
+        }
+        assert_eq!(
+            verdicts
+                .end_hand_off(plan_id, fresh)
+                .await
+                .expect("the end runs"),
+            HandOffEnd::Ended,
+            "a seed {seed_state:?} ends the hand-off"
+        );
+        assert_eq!(plan_row(&fixture, plan_id), ["waiting -"]);
+        assert_eq!(holds_request(&fixture, plan_id), ["0"]);
+        assert_eq!(hand_off_rows(&fixture, fresh), Vec::<String>::new());
+        let held = read_held_plans(&fixture.store.database.reader(), None).expect("held plans");
+        assert!(
+            held.iter().all(|held| held.plan_id != plan_id),
+            "no sweep reopens it"
+        );
+    }
+    assert_eq!(fresh_session_gone(&fixture), ended);
+
+    let (admitted, fresh) = hand_off(&fixture, &verdicts).await;
+    queue_seed(&fixture, admitted, fresh, "admitted");
+    assert_eq!(
+        verdicts
+            .end_hand_off(admitted, fresh)
+            .await
+            .expect("the end runs"),
+        HandOffEnd::SeedAdmitted
+    );
+    assert_eq!(plan_row(&fixture, admitted), [format!("handedOff {fresh}")]);
+    assert_eq!(hand_off_rows(&fixture, fresh), [fresh.to_string()]);
+
+    let waiting = fixture.take(false).await;
+    assert_eq!(
+        verdicts
+            .end_hand_off(waiting, fresh)
+            .await
+            .expect("the end runs"),
+        HandOffEnd::NotHandedOff
+    );
+    assert_eq!(fresh_session_gone(&fixture), ended);
+
+    let (held, fresh) = hand_off(&fixture, &verdicts).await;
+    let hold = verdicts.plan_lock().acquire(held).await;
+    let mut ending = std::pin::pin!(verdicts.end_hand_off(held, fresh));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), ending.as_mut())
+            .await
+            .is_err(),
+        "the end waits for the lock"
+    );
+    assert_eq!(plan_row(&fixture, held), [format!("handedOff {fresh}")]);
+    drop(hold);
+    assert_eq!(ending.await.expect("the end runs"), HandOffEnd::Ended);
+    assert_eq!(plan_row(&fixture, held), ["waiting -"]);
+}
+
+/// The plan ids of the log's `plan.hold.ended {freshSessionGone}` events, oldest first.
+fn fresh_session_gone(fixture: &Fixture) -> Vec<Value> {
+    payloads(fixture, "plan.hold.ended")
+        .into_iter()
+        .filter(|payload| payload["reason"] == "freshSessionGone")
+        .map(|payload| payload["planId"].clone())
+        .collect()
+}
+
+/// A plan taken and handed off to a fresh session, with its hand-off row.
+async fn hand_off(fixture: &Fixture, verdicts: &PlanVerdicts) -> (PlanId, SessionId) {
+    let plan_id = fixture.take(false).await;
+    let fresh = fresh_session(fixture);
+    assert_eq!(
+        settle(
+            fixture,
+            verdicts,
+            plan_id,
+            PlanSettleVerdict::HandOff {
+                fresh_session_id: fresh,
+            },
+            vec![hand_off_row(fixture, plan_id, fresh)],
+        )
+        .await,
+        PlanSettleOutcome::Settled
+    );
+    (plan_id, fresh)
+}
+
+/// Queues `plan_id`'s seed in `fresh` in `state`, as the queue records the seed's message.
+fn queue_seed(fixture: &Fixture, plan_id: PlanId, fresh: SessionId, state: &str) {
+    let payload =
+        json!({ "kind": "planMessage", "planMessage": { "planId": plan_id, "kind": "seed" } });
+    fixture
+        .store
+        .database
+        .reader()
+        .execute(
+            "INSERT INTO queue_items (id, session_id, state, payload, position, created_at, \
+             updated_at) VALUES (?1, ?2, ?3, ?4, 0, '2026-12-10T09:00:00.000Z', \
+             '2026-12-10T09:00:00.000Z')",
+            [
+                mint_uuid_v7().to_string(),
+                fresh.to_string(),
+                state.to_owned(),
+                payload.to_string(),
+            ],
+        )
+        .expect("the test queues the seed");
+}
+
+/// The fresh session ids of `fresh`'s hand-off rows.
+fn hand_off_rows(fixture: &Fixture, fresh: SessionId) -> Vec<String> {
+    fixture.store.read_rows(
+        "SELECT session_id FROM session_hand_offs WHERE session_id = ?1",
+        fresh.text().as_str(),
+    )
+}
+
+/// Whether `plan_id`'s row holds a request, as `0` or `1`.
+fn holds_request(fixture: &Fixture, plan_id: PlanId) -> Vec<String> {
+    fixture.store.read_rows(
+        "SELECT CAST(holds_request AS TEXT) FROM plans WHERE id = ?1",
+        plan_id.text().as_str(),
+    )
 }
 
 /// The verdicts over `fixture`'s store.

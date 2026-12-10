@@ -23,7 +23,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::plan::{PlanHandOffStep, PlanId};
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::repo::mount::ExecutionMode;
-use sidekicks_contracts::run::queue::PlanMessageKind;
+use sidekicks_contracts::run::queue::{PlanMessageKind, QueueItemState};
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::directory::SessionLead;
 use sidekicks_contracts::session::id::SessionId;
@@ -43,6 +43,7 @@ use tokio::sync::SetOnceError;
 use crate::changes::session_name_of;
 use crate::create::provisioning::{SessionFinishFailure, failed_at, finish_failure};
 use crate::create::{CreateTarget, SessionCreateError, SessionCreation};
+use crate::queue_store::plan_message::plan_message_item_sql;
 use crate::queue_store::{QueueItemReader, RecordedQueueItemState};
 
 const INSERT_HAND_OFF_SQL: &str = "INSERT INTO session_hand_offs
@@ -50,6 +51,21 @@ const INSERT_HAND_OFF_SQL: &str = "INSERT INTO session_hand_offs
    title, device_id)
   VALUES (@sessionId, @key, @planId, @planningSessionId, @lead, @permissionLevel, @title,
           @deviceId)";
+
+// Deletes a fresh session's hand-off row while no run has admitted its seed.
+static DELETE_UNSEEDED_HAND_OFF_SQL: LazyLock<String> = LazyLock::new(|| {
+    let seed_kind = format!("'{}'", <&'static str>::from(PlanMessageKind::Seed));
+    format!(
+        "DELETE FROM session_hand_offs
+  WHERE session_id = @sessionId AND NOT EXISTS (
+    SELECT 1 FROM queue_items AS item
+    WHERE item.session_id = session_hand_offs.session_id AND item.state = '{admitted}'
+      AND {seed}
+  )",
+        admitted = <&'static str>::from(QueueItemState::Admitted),
+        seed = plan_message_item_sql("item", "session_hand_offs.plan_id", &seed_kind),
+    )
+});
 
 // Every hand-off, in the columns `hand_off_of_row` reads.
 const SELECT_HAND_OFFS_SQL: &str = "SELECT session_id, client_idempotency_key, plan_id,
@@ -131,6 +147,18 @@ pub trait HandOffSeeding: Send + Sync {
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
 }
 
+/// The daemon's end of a hand-off whose fresh session goes before a run admitted its seed, which
+/// the session crate calls as the fresh session goes, so the plan waits again for its verdict.
+pub trait HandOffEnding: Send + Sync {
+    /// Ends the hand-off of `fresh_session_id` under its plan's lock while no run admitted its
+    /// seed, the seed's item withdrawn and the plan waiting again; a hand-off already ended, or
+    /// whose seed a run took, is left as it is. Fails as the read or the write fails.
+    fn end_hand_off(
+        &self,
+        fresh_session_id: SessionId,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
+}
+
 /// A hand-off's finish that stopped, with the step it stopped at.
 #[derive(Debug, thiserror::Error)]
 #[error("the hand-off's {} step did not finish", <&'static str>::from(.step))]
@@ -174,6 +202,19 @@ pub fn record_hand_off_statement(hand_off: &SessionHandOff) -> WriteStatement {
             text_binding("@deviceId", hand_off.device_id.as_str()),
         ]),
         expected_row_count: None,
+    }
+}
+
+/// The delete of `fresh_session_id`'s hand-off row, for the write that ends the hand-off; it
+/// refuses the write when no row is left or a run admitted the hand-off's seed.
+pub fn delete_unseeded_hand_off_statement(fresh_session_id: &SessionId) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(DELETE_UNSEEDED_HAND_OFF_SQL.as_str()),
+        bindings: StatementBindings::Named(vec![text_binding(
+            "@sessionId",
+            fresh_session_id.text().as_str(),
+        )]),
+        expected_row_count: Some(1),
     }
 }
 
