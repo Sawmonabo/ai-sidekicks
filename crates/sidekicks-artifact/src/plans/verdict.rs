@@ -8,7 +8,7 @@
 //! A hand-off also writes the plan's text again into the fresh session, under the same stored
 //! bytes and naming the same plan, at most once per fresh session; that copy lists there as
 //! accepted. A hand-off whose fresh session goes before a run admitted its seed ends under the
-//! same lock, its row deleted and the plan waiting again, in one write.
+//! same lock, its row deleted and the plan waiting again, in one write on the planning log.
 
 use std::borrow::Cow;
 use std::io;
@@ -24,10 +24,9 @@ use sidekicks_contracts::plan::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::record::JsonRecord;
-use sidekicks_session::create::hand_off::{delete_unseeded_hand_off_statement, read_hand_off};
+use sidekicks_session::create::hand_off::{delete_unseeded_hand_off_statement, has_hand_off};
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
@@ -289,18 +288,17 @@ impl PlanVerdicts {
         }
     }
 
-    /// Ends `plan_id`'s hand-off to `fresh_session_id` under the plan's lock, waiting for steps
-    /// that hold it, in one write on the planning session's log: the hand-off's row deleted while
-    /// no run admitted its seed, then the plan back to waiting with `plan.hold.ended
-    /// {freshSessionGone}`. A plan gone or not handed off to the session, a row gone and a seed
-    /// admitted each answer as such, nothing written; any other refusal fails
-    /// [`PlanError::Append`], and a read fails as it fails.
+    /// Ends the hand-off of the plan `hold` holds to `fresh_session_id`, in one write on the
+    /// planning session's log: the hand-off's row deleted while no run admitted its seed, then the
+    /// plan back to waiting with `plan.hold.ended {freshSessionGone}`. A plan gone or not handed
+    /// off to the session, a row gone and a seed admitted each answer as such, nothing written;
+    /// any other refusal fails [`PlanError::Append`], and a read fails as it fails.
     pub async fn end_hand_off(
         &self,
-        plan_id: PlanId,
+        hold: &KeyHold<'_, PlanId>,
         fresh_session_id: SessionId,
     ) -> Result<HandOffEnd, PlanError> {
-        let _hold = self.plan_locks.acquire(plan_id).await;
+        let plan_id = *hold.key();
         let Some(stored) = self.read_plan(plan_id).await? else {
             return Ok(HandOffEnd::NotHandedOff);
         };
@@ -328,19 +326,19 @@ impl PlanVerdicts {
             .await;
         match appended {
             Ok(_receipt) => Ok(HandOffEnd::Ended),
-            // Under the hold the row goes only with this end, so the read tells the two apart.
+            // Best effort: a purge of the fresh session takes no plan lock, so the row can go
+            // between the refusal and this read.
             Err(failure) if failure.refused_statement_index() == Some(0) => {
-                let key = ClientUuid::new(fresh_session_id.to_string())
-                    .expect("a session id is a client UUID");
-                let row = self
+                let has_row = self
                     .reads
                     .read(ReadLength::Short, move |reader| {
-                        Ok::<_, PlanError>(read_hand_off(reader, &key)?)
+                        Ok::<_, PlanError>(has_hand_off(reader, &fresh_session_id)?)
                     })
                     .await?;
-                Ok(match row {
-                    Some(_) => HandOffEnd::SeedAdmitted,
-                    None => HandOffEnd::RowGone,
+                Ok(if has_row {
+                    HandOffEnd::SeedAdmitted
+                } else {
+                    HandOffEnd::RowGone
                 })
             }
             Err(failure) => Err(failure.into()),

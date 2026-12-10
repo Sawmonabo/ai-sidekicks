@@ -67,6 +67,9 @@ static DELETE_UNSEEDED_HAND_OFF_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+const HAS_HAND_OFF_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM session_hand_offs WHERE session_id = @sessionId)";
+
 // Every hand-off, in the columns `hand_off_of_row` reads.
 const SELECT_HAND_OFFS_SQL: &str = "SELECT session_id, client_idempotency_key, plan_id,
         planning_session_id, lead, permission_level, title, device_id
@@ -147,12 +150,14 @@ pub trait HandOffSeeding: Send + Sync {
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
 }
 
-/// The daemon's end of a hand-off whose fresh session goes before a run admitted its seed, which
-/// the session crate calls as the fresh session goes, so the plan waits again for its verdict.
+/// The daemon's end of a hand-off whose fresh session goes before a run admitted its seed, so the
+/// plan waits again for its verdict. The fresh session's archive, its close, its purge mark and the
+/// birth's `project.notFound` refusal call it.
 pub trait HandOffEnding: Send + Sync {
     /// Ends the hand-off of `fresh_session_id` under its plan's lock while no run admitted its
-    /// seed, the seed's item withdrawn and the plan waiting again; a hand-off already ended, or
-    /// whose seed a run took, is left as it is. Fails as the read or the write fails.
+    /// seed: it withdraws the seed's item first, then ends the plan's hold, the plan waiting again;
+    /// a hand-off already ended, or whose seed a run took, is left as it is. Fails as the read or
+    /// the write fails.
     fn end_hand_off(
         &self,
         fresh_session_id: SessionId,
@@ -203,6 +208,14 @@ pub fn record_hand_off_statement(hand_off: &SessionHandOff) -> WriteStatement {
         ]),
         expected_row_count: None,
     }
+}
+
+/// Whether `fresh_session_id` holds a hand-off row, read on `reader`. Fails as SQLite does.
+pub fn has_hand_off(reader: &Connection, fresh_session_id: &SessionId) -> rusqlite::Result<bool> {
+    reader.prepare_cached(HAS_HAND_OFF_SQL)?.query_row(
+        named_params! { "@sessionId": fresh_session_id.text().as_str() },
+        |row| row.get(0),
+    )
 }
 
 /// The delete of `fresh_session_id`'s hand-off row, for the write that ends the hand-off; it

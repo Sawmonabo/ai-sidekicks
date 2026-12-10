@@ -3,7 +3,6 @@
 //! hand-off's end.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
@@ -216,11 +215,10 @@ async fn a_seed_plan_survives_removal_of_its_planning_row() {
 
 // A hand-off whose seed no run took (no seed item, or one queued, not delivered or canceled) ends
 // in one write: its row goes and the plan waits again holding no request, off the held plans a
-// sweep reads, with `plan.hold.ended {freshSessionGone}`; the end waits for a step holding the
-// plan's lock; a seed a run admitted and a plan not handed off write nothing.
-// Killed by the guard reading "no queue item" (a queued seed refusing the end), by an admitted
-// seed's hand-off reopened, by the plan left holding its request, by the row left in place, and by
-// the end written without the plan's lock.
+// sweep reads, with `plan.hold.ended {freshSessionGone}`; a seed a run admitted and a plan not
+// handed off write nothing. Killed by the guard reading "no queue item" (a queued seed refusing
+// the end), by an admitted seed's hand-off reopened, by the plan left holding its request, and by
+// the row left in place.
 #[tokio::test]
 async fn a_hand_off_whose_seed_no_run_took_ends_and_its_plan_waits_again() {
     let fixture = Fixture::new().await;
@@ -233,10 +231,7 @@ async fn a_hand_off_whose_seed_no_run_took_ends_and_its_plan_waits_again() {
             queue_seed(&fixture, plan_id, fresh, state);
         }
         assert_eq!(
-            verdicts
-                .end_hand_off(plan_id, fresh)
-                .await
-                .expect("the end runs"),
+            end_hand_off(&verdicts, plan_id, fresh).await,
             HandOffEnd::Ended,
             "a seed {seed_state:?} ends the hand-off"
         );
@@ -254,10 +249,7 @@ async fn a_hand_off_whose_seed_no_run_took_ends_and_its_plan_waits_again() {
     let (admitted, fresh) = hand_off(&fixture, &verdicts).await;
     queue_seed(&fixture, admitted, fresh, "admitted");
     assert_eq!(
-        verdicts
-            .end_hand_off(admitted, fresh)
-            .await
-            .expect("the end runs"),
+        end_hand_off(&verdicts, admitted, fresh).await,
         HandOffEnd::SeedAdmitted
     );
     assert_eq!(plan_row(&fixture, admitted), [format!("handedOff {fresh}")]);
@@ -265,27 +257,19 @@ async fn a_hand_off_whose_seed_no_run_took_ends_and_its_plan_waits_again() {
 
     let waiting = fixture.take(false).await;
     assert_eq!(
-        verdicts
-            .end_hand_off(waiting, fresh)
-            .await
-            .expect("the end runs"),
+        end_hand_off(&verdicts, waiting, fresh).await,
         HandOffEnd::NotHandedOff
     );
     assert_eq!(fresh_session_gone(&fixture), ended);
+}
 
-    let (held, fresh) = hand_off(&fixture, &verdicts).await;
-    let hold = verdicts.plan_lock().acquire(held).await;
-    let mut ending = std::pin::pin!(verdicts.end_hand_off(held, fresh));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(250), ending.as_mut())
-            .await
-            .is_err(),
-        "the end waits for the lock"
-    );
-    assert_eq!(plan_row(&fixture, held), [format!("handedOff {fresh}")]);
-    drop(hold);
-    assert_eq!(ending.await.expect("the end runs"), HandOffEnd::Ended);
-    assert_eq!(plan_row(&fixture, held), ["waiting -"]);
+/// Ends `plan_id`'s hand-off to `fresh` under the plan's lock.
+async fn end_hand_off(verdicts: &PlanVerdicts, plan_id: PlanId, fresh: SessionId) -> HandOffEnd {
+    let hold = verdicts.plan_lock().acquire(plan_id).await;
+    verdicts
+        .end_hand_off(&hold, fresh)
+        .await
+        .expect("the end runs")
 }
 
 /// The plan ids of the log's `plan.hold.ended {freshSessionGone}` events, oldest first.
