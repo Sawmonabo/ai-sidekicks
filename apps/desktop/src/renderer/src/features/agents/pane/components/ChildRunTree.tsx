@@ -54,6 +54,15 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
     [state],
   );
   const links = useMemo(() => rows.map((row) => row.link), [rows]);
+  // Every child the tree holds, so a root whose parent is one of them is not called orphaned.
+  const memberKeys = useMemo(() => new Set(links.map(linkMemberKeyOf)), [links]);
+  // Finished rows hidden, the live ones are laid out again, so a live child under a hidden parent
+  // stands where its parent stood rather than indented under nothing.
+  const shownRows = useMemo(
+    () =>
+      isFinishedHidden ? childRunTreeRows(links.filter((link) => !isRunSettled(link.state))) : rows,
+    [isFinishedHidden, links, rows],
+  );
   const isAnyLive = links.some((link) => !isRunSettled(link.state));
   const nowEpochMilliseconds = useDrawnInstant(useClock(), links, (instant) =>
     isAnyLive ? nextWholeSecond(instant) : Number.POSITIVE_INFINITY,
@@ -78,7 +87,6 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
       <Nothing kind="empty" placement="block" title="No sidekicks dispatched from this session" />
     );
   }
-  const shownRows = isFinishedHidden ? rows.filter((row) => !isRunSettled(row.link.state)) : rows;
   return (
     <>
       <ChildRunBar
@@ -99,7 +107,11 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
             key={row.key}
             row={row}
             hueTokenName={hueTokenNameOf(props.models, row.link)}
-            stopFailure={stopFailures.get(linkMemberKeyOf(row.link))}
+            stopFailure={
+              // The stop names an agent, not its run, and only a live run can fail to stop.
+              isRunSettled(row.link.state) ? undefined : stopFailures.get(linkMemberKeyOf(row.link))
+            }
+            isDispatcherMissing={isDispatcherMissing(row, memberKeys)}
             nowEpochMilliseconds={nowEpochMilliseconds}
           />
         ))}
@@ -192,13 +204,13 @@ function ChildRunRow(props: {
   readonly nowEpochMilliseconds: number;
   /** The daemon's reason the last stop could not stop this child; absent where it could. */
   readonly stopFailure: string | undefined;
+  /** Whether the agent that dispatched it is missing from the tree. */
+  readonly isDispatcherMissing: boolean;
 }): React.JSX.Element {
   const clockLocale = useClockLocale();
   const { link, depth } = props.row;
   const { head, state } = link;
   const isSettled = isRunSettled(state);
-  // A child at the root whose ancestry names a parent below the lead lost its dispatcher.
-  const isDispatcherMissing = depth === 0 && head.ancestry.length > 1;
   const className = [
     "meridian-child-runs__row",
     depth > 0 ? "meridian-child-runs__row--nested" : undefined,
@@ -217,7 +229,7 @@ function ChildRunRow(props: {
       className="meridian-child-runs__item"
       style={{ "--meridian-child-run-depth": depth } as React.CSSProperties}
     >
-      {isDispatcherMissing ? (
+      {props.isDispatcherMissing ? (
         <p className="meridian-child-runs__failed">
           This sidekick&apos;s dispatcher is missing from the record
         </p>
@@ -277,6 +289,21 @@ function stopFailuresOf(response: AgentChildRunStopAllResponse): ReadonlyMap<str
     }
   }
   return failures;
+}
+
+/**
+ * Whether a root row lost its dispatcher: its parent, the last of its ancestry, is neither the
+ * lead at the head of that ancestry nor any child the tree holds.
+ */
+function isDispatcherMissing(row: ChildRunTreeRow, memberKeys: ReadonlySet<string>): boolean {
+  const { ancestry } = row.link.head;
+  const parent = ancestry[ancestry.length - 1];
+  return (
+    row.depth === 0 &&
+    ancestry.length > 1 &&
+    parent !== undefined &&
+    !memberKeys.has(memberKeyOf(parent))
+  );
 }
 
 /** A tree member's key: an agent by its id, a provider's helper by its run and handle. */
