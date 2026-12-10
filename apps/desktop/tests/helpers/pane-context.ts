@@ -28,8 +28,6 @@ import { type SessionStore } from "#renderer/store/session/store.js";
 export interface PaneBindings {
   readonly bridge: PlatformBridge;
   readonly sessionStore: SessionStore | undefined;
-  /** The pane this one was opened from, where a case is about the link. */
-  readonly linkedSourcePaneId?: string | undefined;
   /**
    * The window store the pane escalates into, for a case that reads its banners; defaulted.
    * `| undefined` is spelled out because `exactOptionalPropertyTypes` rejects a forwarded
@@ -60,11 +58,11 @@ export function paneContext<TKind extends PaneKind>(
 
 /**
  * The context a pane the layout holds is mounted with: its kind and entity read into an address as
- * the session screen reads them, a refusal for a pair that is none, and its own id and link.
+ * the session screen reads them, a refusal for a pair that is none, and its own id.
  */
 export function layoutPaneContext(
   pane: SessionPane,
-  bindings: Omit<PaneBindings, "paneId" | "linkedSourcePaneId">,
+  bindings: Omit<PaneBindings, "paneId">,
 ): PaneContext | Refusal {
   const address = parsePaneAddress(pane.kind, pane.entity);
   if ("code" in address) {
@@ -75,7 +73,6 @@ export function layoutPaneContext(
     ...bindingMembersOf(address.kind, {
       ...bindings,
       paneId: pane.paneId,
-      linkedSourcePaneId: pane.sourcePaneId,
     }),
   };
 }
@@ -83,7 +80,6 @@ export function layoutPaneContext(
 function bindingMembersOf(kind: PaneKind, bindings: PaneBindings): PaneBindingMembers {
   return {
     paneId: bindings.paneId ?? `pane-${kind}`,
-    linkedSourcePaneId: bindings.linkedSourcePaneId,
     bridge: bindings.bridge,
     frameStore: bindings.frameStore ?? new WindowStore(),
     sessionStore: bindings.sessionStore,

@@ -35,8 +35,7 @@ export function paneInstanceId(
  * What a pane body is handed here.
  *
  * The bridge and the frame, session, UI-state and draft stores come off the screen context, as
- * they would from a pane layout, so the pane runs in a real app. Nothing opened the pane
- * from another pane, so `linkedSourcePaneId` is `undefined`.
+ * they would from a pane layout, so the pane runs in a real app.
  */
 export function paneContextFor(
   context: ScreenContext,
@@ -52,7 +51,6 @@ export function paneContextFor(
     sessionStore: context.sessionStore,
     uiStateStore: context.uiStateStore,
     draftStore: context.draftStore,
-    linkedSourcePaneId: undefined,
   };
 }
 

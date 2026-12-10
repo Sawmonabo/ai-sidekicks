@@ -269,6 +269,21 @@
   align-items: center;
 }
 
+/* An ask's question stands over its one line, both left of its buttons. */
+.meridian-workflows-runs__confirm-ask,
+.meridian-workflow-run__chain-ask {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-1);
+}
+
+.meridian-workflows-runs__confirm-question,
+.meridian-workflow-run__chain-ask-question {
+  margin: 0;
+  font-weight: 600;
+  color: var(--meridian-text);
+}
+
 .meridian-workflows-runs__no-match p {
   margin: 0;
   font-size: var(--meridian-text-sm);

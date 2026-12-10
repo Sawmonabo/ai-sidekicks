@@ -17,7 +17,7 @@ import { ActionButton } from "#renderer/features/workflows/components/ActionButt
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { useWorkflowCommandTargets } from "#renderer/features/workflows/hooks/useWorkflowCommandTargets.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
-import { WAITING_ON_YOU_WORDS } from "#renderer/features/workflows/words.js";
+import { CHAIN_QUESTION, WAITING_ON_YOU_WORDS } from "#renderer/features/workflows/words.js";
 import { joinFigureSentence, type FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import { chainReceipt } from "../step/receipts.js";
 
@@ -28,8 +28,8 @@ const CHAIN_ANSWERS: readonly { readonly label: string; readonly decision: Appro
 ];
 
 /**
- * The chain's question on its first run's page, under `Waiting on you`, naming the first run's
- * workflow, the chain's run count and the first run's start, with `Stop them all` and
+ * The chain's question on its first run's page, under `Waiting on you`: `Keep going?` over the
+ * first run's workflow, the chain's run count and the first run's start, with `Stop them all` and
  * `Keep going`, answered as the approval the engine raised on this run; `Keep going` is what
  * `Answer this run` presses. Once answered it is a one-line receipt with no way back, drawn at
  * once and then from the daemon's record.
@@ -106,26 +106,28 @@ function OpenChainQuestion(props: {
     return <ChainReceipt answered={answered} />;
   }
   const opening: readonly FigureSentencePart[] = [
-    `${chainRoot.workflowName} has started `,
+    `${chainRoot.workflowName} started `,
     { wire: formatCount(chainRoot.runCount) },
-    " runs from its ",
+    " runs since ",
   ];
-  const closing = " start. Keep going?";
   // The group's accessible name spells the start out; on screen it is a figure that hovers.
-  const sentence =
-    joinFigureSentence(opening) +
-    formatDayClock(chainRoot.startedAt, props.nowMs, clockLocale) +
-    closing;
+  const askName = `${CHAIN_QUESTION} ${joinFigureSentence(opening)}${formatDayClock(
+    chainRoot.startedAt,
+    props.nowMs,
+    clockLocale,
+  )}`;
   return (
-    <div className="meridian-workflow-run__chain-question" role="group" aria-label={sentence}>
+    <div className="meridian-workflow-run__chain-question" role="group" aria-label={askName}>
       <span className="meridian-workflow-run__eyebrow meridian-workflow-run__eyebrow--attention">
         {WAITING_ON_YOU_WORDS}
       </span>
-      <p className="meridian-workflow-run__chain-sentence">
-        <FigureSentence parts={opening} />
-        <DayClockFigure at={chainRoot.startedAt} nowMs={props.nowMs} locale={clockLocale} />
-        {closing}
-      </p>
+      <div className="meridian-workflow-run__chain-ask">
+        <p className="meridian-workflow-run__chain-ask-question">{CHAIN_QUESTION}</p>
+        <p className="meridian-workflow-run__chain-sentence">
+          <FigureSentence parts={opening} />
+          <DayClockFigure at={chainRoot.startedAt} nowMs={props.nowMs} locale={clockLocale} />
+        </p>
+      </div>
       <div className="meridian-workflow-run__chain-answers">
         {CHAIN_ANSWERS.map(({ label, decision }) => (
           <ActionButton

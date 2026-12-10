@@ -126,7 +126,7 @@ export function renderLoadFailureDocument(reason: string): string {
     "<main>",
     `<h1>${LOAD_FAILURE_TITLE}</h1>`,
     `<p><code>${escapeHtmlText(shown)}</code></p>`,
-    "<p>Quit the app and open it again. If it still does not load, reinstall the app.</p>",
+    "<p>Quit and reopen the app</p>",
     "</main>",
     "</body>",
     "</html>",

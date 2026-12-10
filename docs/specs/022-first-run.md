@@ -60,7 +60,7 @@ Out of scope (see Non-Goals):
 
 - **Nothing is asked.** Opening the desktop app draws one quiet cover over the window until the background service answers, then fades it and never draws it again while the app runs. The cover carries the working indicator and one line: `Starting the background service…` when the app started the service itself, `Connecting to the background service…` when it found one already running. Nothing behind it is drawn half-painted.
 - **No WSL work at first launch.** On every Windows computer the background service is the native Windows program and starts under the one cover, with no question asked. No WSL 2 distribution is listed, booted or installed into until a session or Settings › Providers needs one; a session runs where its project folder is, and one whose provider is missing there lands the row `Claude Code is not installed in Ubuntu.` with `Install in Ubuntu`, which opens that provider's `Ubuntu (WSL)` row on Settings › Providers, or, for a Windows folder, `Claude Code is not installed on Windows.` with `Install on Windows`, which opens its `Windows` row ([Spec-006 §The service on a Windows computer](./006-local-ipc-and-daemon-control.md#the-service-on-a-windows-computer)).
-- **The sessions list says it is empty in its own words.** With no sessions at all it reads `No sessions yet. Press New session to start with a chat or a project.` and names nothing else.
+- **The sessions list says it is empty in its own words.** With no sessions at all it reads `No sessions yet` and names nothing else.
 - **No first-run furniture, anywhere.** There is no welcome wizard, tour, checklist or dismissible tip on any surface. A surface with nothing in it says so in its own words and offers exactly one next act, named against what the session is bound to.
 - **No identity step.** No sign-in stands in front of the first session. Two sign-ins are on screens: a provider account's, on Settings › Providers, and the hosted account's `Sign in` on Settings › Devices on a machine not signed in.
 - **Nothing leaves the machine for the project.** Crash reports are built on the machine that crashed, stripped of personal data there and kept there; `Keep crash reports` on Settings › General turns keeping them off, and nothing sends them anywhere.
@@ -120,7 +120,7 @@ First run adds no daemon method and no desktop bridge method.
 
 ## Example Flows
 
-- `Example: A person installs the app on a Mac where Claude Code is installed and signed in. The app opens under "Starting the background service…", the cover fades, and the sessions list reads "No sessions yet. Press New session to start with a chat or a project." They press New session, pick a chat, and send a message. Nothing asked them anything first.`
+- `Example: A person installs the app on a Mac where Claude Code is installed and signed in. The app opens under "Starting the background service…", the cover fades, and the sessions list reads "No sessions yet". They press New session, pick a chat, and send a message. Nothing asked them anything first.`
 - `Example: A person runs the Compose relay on a home server with a self-signed certificate, so the daemon pinned its key when the machine was linked. They rebuild the server and it makes a new key. The machine's next connection is refused, relay.pin.refused lands on the sentinel session, and "sidekicks daemon status" prints "refused: the relay's key does not match the one pinned when it was linked". They read the new hash on the server, run "sidekicks relay repin --force", paste it, and the machine reconnects.`
 - `Example: A person's Compose relay gets its certificate from Let's Encrypt, and Caddy makes a new key at every renewal. The certificate chains to a publicly trusted root, so nothing is pinned, and every renewal connects without a refusal.`
 
@@ -140,7 +140,7 @@ First run adds no daemon method and no desktop bridge method.
 ## Acceptance Criteria
 
 - [ ] The first launch asks no question: the cover reads `Starting the background service…` or `Connecting to the background service…`, fades once the service answers, and is not drawn again while the app runs.
-- [ ] With no sessions the list reads `No sessions yet. Press New session to start with a chat or a project.` and names nothing else.
+- [ ] With no sessions the list reads `No sessions yet` and names nothing else.
 - [ ] No surface draws a welcome wizard, tour, checklist, dismissible tip or sign-in gate, and a session can be created before any provider account, hosted account or relay exists.
 - [ ] A relay whose certificate chains to a root the operating system trusts is never pinned, and a renewal that changes its key connects.
 - [ ] A pinned relay that presents a different key is refused, `relay.pin.refused` is recorded with 8-byte prefixes and no token, `sidekicks daemon status` prints the refusal line, and the machine does not reconnect to it until `sidekicks relay repin --force` is run with a hash matching the presented key.

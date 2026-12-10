@@ -23,7 +23,5 @@ export function EntityFacetValueView(props: { readonly facet: EntityFacet }): Re
       </>
     );
   }
-  return (
-    <Nothing kind="not-checked" placement="inline" title="Not recorded" detail={value.detail} />
-  );
+  return <Nothing kind="not-checked" placement="inline" title="Not recorded" />;
 }

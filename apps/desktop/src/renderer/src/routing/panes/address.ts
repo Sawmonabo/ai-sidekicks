@@ -177,8 +177,8 @@ export interface PaneLink {
 /**
  * The call a card and the palette make to open a pane.
  *
- * The pane layout copies `link` onto the new pane's `PaneContext.linkedSourcePaneId`; it is
- * optional because a card or the palette opens from a list, not from a pane.
+ * The pane layout opens the new pane beside the pane `link` names; it is optional because a card
+ * or the palette opens from a list, not from a pane.
  */
 export type PaneOpener = (address: PaneAddress, link?: PaneLink) => void;
 

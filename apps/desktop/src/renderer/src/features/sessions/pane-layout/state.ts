@@ -30,8 +30,6 @@ export interface SessionPane {
   readonly kind: BlockPaneKind;
   /** The entity this pane is a view of, or `undefined` for a session-scoped pane. */
   readonly entity: EntityRef | undefined;
-  /** The pane this one was opened from, which the inspector names as its link. */
-  readonly sourcePaneId: string | undefined;
   /** The pane focused when this one opened, which takes focus back when this one closes. */
   readonly returnFocusPaneId: string | undefined;
 }

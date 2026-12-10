@@ -291,7 +291,6 @@ function decodePane(
     paneId,
     kind: address.kind,
     entity: "entity" in address ? address.entity : undefined,
-    sourcePaneId: undefined,
     returnFocusPaneId: undefined,
   };
 }

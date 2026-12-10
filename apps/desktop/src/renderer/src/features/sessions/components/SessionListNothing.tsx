@@ -41,14 +41,7 @@ export function SessionListNothing(props: SessionListNothingProps): React.JSX.El
       />
     );
   }
-  return (
-    <Nothing
-      kind="empty"
-      placement="block"
-      title="No sessions yet. Press New session to start with a chat or a project."
-      action={props.action}
-    />
-  );
+  return <Nothing kind="empty" placement="block" title="No sessions yet" action={props.action} />;
 }
 
 interface SessionListNothingProps {

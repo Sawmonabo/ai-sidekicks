@@ -5,12 +5,7 @@ import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { type PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
 import { InspectedEntity } from "../entity-detail/components/InspectedEntity.js";
 
-/**
- * The pane with no session, or the record for the addressed entity.
- *
- * `linkedSourcePaneId` comes straight off the pane context: the record claims a link exactly
- * when the pane layout made one.
- */
+/** The pane with no session, or the record for the addressed entity. */
 export function InspectorPaneBody(props: {
   readonly context: PaneContextOf<"inspector">;
 }): React.JSX.Element {
@@ -31,11 +26,5 @@ export function InspectorPaneBody(props: {
       />
     );
   }
-  return (
-    <InspectedEntity
-      entityRef={context.entity}
-      sessionStore={context.sessionStore}
-      linkedSourcePaneId={context.linkedSourcePaneId}
-    />
-  );
+  return <InspectedEntity entityRef={context.entity} sessionStore={context.sessionStore} />;
 }

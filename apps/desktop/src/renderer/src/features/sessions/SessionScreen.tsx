@@ -201,8 +201,6 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
         sessionStore: props.sessionStore,
         uiStateStore: props.uiStateStore,
         draftStore: props.draftStore,
-        // An identifier, never a handle, so a linked pane stays independently movable.
-        linkedSourcePaneId: pane.sourcePaneId,
       };
     },
     [props.bridge, props.frameStore, props.sessionStore, props.uiStateStore, props.draftStore],
@@ -232,7 +230,6 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
       sessionStore: props.sessionStore,
       uiStateStore: props.uiStateStore,
       draftStore: props.draftStore,
-      linkedSourcePaneId: undefined,
     }),
     [props.bridge, props.frameStore, props.sessionStore, props.uiStateStore, props.draftStore],
   );

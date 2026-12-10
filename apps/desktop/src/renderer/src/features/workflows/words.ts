@@ -45,6 +45,9 @@ export const RUN_STATUS_WORDS: Readonly<Record<WorkflowRunStatus, string>> = {
  */
 export const WAITING_ON_YOU_WORDS = "Waiting on you";
 
+/** The chain's question on its first run's page, which a step held for it names. */
+export const CHAIN_QUESTION = "Keep going?";
+
 /** A step's state as its node's ring and the step panel read it. */
 export const STEP_STATUS_WORDS: Readonly<Record<WorkflowStepStatus, string>> = {
   pending: "Idle",

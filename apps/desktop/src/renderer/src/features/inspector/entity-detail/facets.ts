@@ -31,12 +31,6 @@ export interface EntityDetailProps {
   readonly isInitialized: boolean;
   /** Set while the projection is known-incomplete; `undefined` while it is whole. */
   readonly degradedCause: SessionDegradedCause | undefined;
-  /**
-   * The pane this inspector was opened from, when the pane layout linked the two.
-   *
-   * An id, not a handle: a link must not cost either pane its independence.
-   */
-  readonly linkedSourcePaneId: string | undefined;
 }
 
 /**
@@ -55,7 +49,7 @@ export type EntityFacetValue =
       readonly clockText: string;
       readonly zonedText: string;
     }
-  | { readonly form: "unrecorded"; readonly detail: string };
+  | { readonly form: "unrecorded" };
 
 /** One labeled row of an entity's record. */
 export interface EntityFacet {
@@ -70,12 +64,12 @@ export function readBodyMember(entity: StoredEntity | undefined, memberName: str
 }
 
 /** A string the wire supplied — an id, a handle, a state name. Mono and verbatim. */
-export function wireFacet(label: string, value: unknown, memberName: string): EntityFacet {
+export function wireFacet(label: string, value: unknown): EntityFacet {
   // The empty string is absent: `readWireString` owns that rule, not this builder.
   const text = readWireString(value);
   return {
     label,
-    value: text === undefined ? unrecorded(memberName) : { form: "wire", text },
+    value: text === undefined ? UNRECORDED : { form: "wire", text },
   };
 }
 
@@ -87,14 +81,9 @@ export function wireFacet(label: string, value: unknown, memberName: string): En
  * console has no timer. A string that does not parse takes the absent arm, since an em dash
  * reads as "there is none".
  */
-export function instantFacet(
-  label: string,
-  value: unknown,
-  memberName: string,
-  locale: string,
-): EntityFacet {
+export function instantFacet(label: string, value: unknown, locale: string): EntityFacet {
   if (typeof value !== "string" || parseInstant(value).kind === "malformed") {
-    return { label, value: unrecorded(memberName) };
+    return { label, value: UNRECORDED };
   }
   return {
     label,
@@ -107,12 +96,5 @@ export function instantFacet(
   };
 }
 
-/** The sentence an absent member carries; one generator so the claim cannot drift. */
-function unrecorded(memberName: string): EntityFacetValue {
-  return {
-    form: "unrecorded",
-    detail:
-      `The record the console holds carries no ${memberName}. A member ` +
-      "that has not been projected is not a member that is empty.",
-  };
-}
+/** The value of a member the record does not carry, drawn as `Not recorded`. */
+const UNRECORDED: EntityFacetValue = { form: "unrecorded" };

@@ -62,11 +62,3 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
-/* A note is the record speaking about itself; quiet, never mistakable for a value. */
-.meridian-entity-record__note,
-.meridian-entity-record__link {
-  margin: 0;
-  color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-xs);
-}

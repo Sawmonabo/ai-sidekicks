@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useId, useState } from "react";
 
 import type { WorkflowRunSummary } from "@ai-sidekicks/contracts/workflow/run/list";
 
@@ -175,8 +175,8 @@ function RunRow(
 }
 
 /**
- * `Delete run`'s confirm, asked once in place of the act: it names the run and what goes, says
- * that the files it saved on purpose stay, and Escape closes it as `Cancel` does.
+ * `Delete run`'s confirm, asked once in place of the act: `Delete this run?` over the run's name,
+ * its start and that it can't be undone; Escape closes it as `Cancel` does.
  */
 function DeleteRunConfirm(props: {
   readonly workflowName: string;
@@ -190,18 +190,25 @@ function DeleteRunConfirm(props: {
   readonly onConfirm: () => void;
 }): React.JSX.Element {
   const confirm = useInlineConfirm(props.onCancel);
+  // Minted because several rows can hold a confirm at once.
+  const questionId = useId();
   return (
     <div
       ref={confirm.ref}
       className="meridian-workflows-runs__confirm"
       role="group"
-      aria-label="Delete this run?"
+      aria-labelledby={questionId}
       onKeyDown={confirm.onKeyDown}
     >
-      <span>
-        {`${props.workflowName} · `}
-        <DayClockFigure at={props.startedAt} nowMs={props.nowMs} locale={props.clockLocale} />
-        {". The row and its step data go. Files it saved on purpose stay. This cannot be undone."}
+      <span className="meridian-workflows-runs__confirm-ask">
+        <span id={questionId} className="meridian-workflows-runs__confirm-question">
+          Delete this run?
+        </span>
+        <span>
+          {`${props.workflowName} · `}
+          <DayClockFigure at={props.startedAt} nowMs={props.nowMs} locale={props.clockLocale} />
+          {" · can't be undone"}
+        </span>
       </span>
       <ActionButton disabled={props.isSent} onClick={props.onCancel}>
         Cancel

@@ -15,10 +15,9 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 
 /**
  * `Delete runs older than…` above the runs table: it opens in place on `30 days`, names how many
- * runs that age would delete and says that a run marked Keep stays and a run waiting on a person
- * is never touched, with `Cancel` first and the delete after it in the destructive face, so
- * nothing is deleted by a stray Enter. Escape closes it as `Cancel` does. Nothing it deletes can
- * be brought back.
+ * runs that age would delete and that runs marked Keep or waiting stay, with `Cancel` first and
+ * the delete after it in the destructive face, so nothing is deleted by a stray Enter. Escape
+ * closes it as `Cancel` does. Nothing it deletes can be brought back.
  */
 export function DeleteOlderRuns(props: { readonly bridge: PlatformBridge }): React.JSX.Element {
   const act = useDeleteOlderRuns(props.bridge);
@@ -42,10 +41,7 @@ export function DeleteOlderRuns(props: { readonly bridge: PlatformBridge }): Rea
       return (
         <DeleteOlderChoice days={state.days} onChoose={act.choose} onCancel={act.close}>
           {deleteCount === undefined ? null : (
-            <span>
-              {`${runWords(deleteCount)} would go. A run marked Keep stays, and a run waiting on ` +
-                "a person is never touched."}
-            </span>
+            <span>{`${runWords(deleteCount)} would go · runs marked Keep or waiting stay`}</span>
           )}
           {state.refusal === undefined ? null : <InlineRefusal {...state.refusal} />}
           <ActionButton onClick={act.close}>Cancel</ActionButton>

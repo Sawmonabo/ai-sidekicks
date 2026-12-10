@@ -6,10 +6,6 @@
 // It is separate from `screens/registry.ts`: a screen is what a route mounts (at most one),
 // a pane is one of several the layout holds, keyed by the entity it views. Both are
 // `KeyedRegistry` with `duplicatePolicy: "owner-scoped"`.
-//
-// A pane may name the pane it was opened from, but only as an id passed in at mount
-// (`PaneContext.linkedSourcePaneId`), never a handle, so a linked pane is still moved and closed
-// on its own.
 
 import { createElement } from "react";
 

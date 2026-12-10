@@ -17,7 +17,7 @@ import type { ChipTone } from "#renderer/components/Chip/Chip.js";
 export interface StatusPresentation {
   /** Amber means a person is needed, red means something failed, everything else neutral. */
   readonly tone: ChipTone;
-  /** One sentence saying what this value means. Never the value name reworded. */
+  /** One line saying what this value means. Never the value name reworded. */
   readonly meaning: string;
 }
 
@@ -29,13 +29,9 @@ export interface StatusPresentation {
 export const CHANGE_REQUEST_STATE_PRESENTATION: Readonly<
   Record<ChangeRequestState, StatusPresentation>
 > = {
-  open: { tone: "neutral", meaning: "The pull request is open on the host." },
-  merged: { tone: "neutral", meaning: "The pull request has been merged." },
-  closed: {
-    tone: "attention",
-    meaning:
-      "The pull request was closed without merging. Nothing from it reached the base branch.",
-  },
+  open: { tone: "neutral", meaning: "The pull request is open on the host" },
+  merged: { tone: "neutral", meaning: "The pull request has been merged" },
+  closed: { tone: "attention", meaning: "The pull request was closed without merging" },
 };
 
 /**
@@ -48,11 +44,11 @@ export const MERGEABILITY_PRESENTATION: Readonly<
 > = {
   mergeable: {
     tone: "neutral",
-    meaning: "The host reports no conflict against the base branch.",
+    meaning: "The host reports no conflict against the base branch",
   },
   conflicting: {
     tone: "attention",
-    meaning: "The host reports a conflict against the base branch. Resolving it is a person's act.",
+    meaning: "The host reports a conflict against the base branch",
   },
 };
 
@@ -64,9 +60,9 @@ export const MERGEABILITY_PRESENTATION: Readonly<
 export const CHECK_STATUS_PRESENTATION: Readonly<
   Record<ChangeRequestCheckStatus, StatusPresentation>
 > = {
-  pending: { tone: "neutral", meaning: "Still running." },
-  success: { tone: "neutral", meaning: "Passed." },
-  failure: { tone: "failure", meaning: "Failed." },
+  pending: { tone: "neutral", meaning: "Still running" },
+  success: { tone: "neutral", meaning: "Passed" },
+  failure: { tone: "failure", meaning: "Failed" },
 };
 
 /**
@@ -78,14 +74,14 @@ export const CHECK_STATUS_PRESENTATION: Readonly<
 export const CHANGE_REQUEST_REVIEW_DECISION_PRESENTATION: Readonly<
   Record<ChangeRequestReviewDecision, StatusPresentation>
 > = {
-  approved: { tone: "neutral", meaning: "The request has the approval it needs." },
+  approved: { tone: "neutral", meaning: "The request has the approval it needs" },
   changesRequested: {
     tone: "attention",
-    meaning: "A reviewer asked for changes.",
+    meaning: "A reviewer asked for changes",
   },
   reviewRequired: {
     tone: "attention",
-    meaning: "The host requires a review nobody has given yet.",
+    meaning: "The host requires a review nobody has given yet",
   },
 };
 
@@ -96,12 +92,12 @@ export const CHANGE_REQUEST_REVIEW_DECISION_PRESENTATION: Readonly<
  */
 export const REVIEWER_VERDICT_PRESENTATION: Readonly<Record<ReviewerVerdict, StatusPresentation>> =
   {
-    approved: { tone: "neutral", meaning: "This reviewer approved the request." },
+    approved: { tone: "neutral", meaning: "This reviewer approved the request" },
     changesRequested: {
       tone: "attention",
-      meaning: "This reviewer asked for changes.",
+      meaning: "This reviewer asked for changes",
     },
-    commented: { tone: "neutral", meaning: "This reviewer commented without deciding." },
+    commented: { tone: "neutral", meaning: "This reviewer commented without deciding" },
   };
 
 /**

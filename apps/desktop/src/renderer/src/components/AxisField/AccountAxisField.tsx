@@ -104,9 +104,7 @@ export function AccountAxisField(props: AccountAxisFieldProps): React.JSX.Elemen
           <span className="meridian-axis-field__advisory">
             {isPinned
               ? `What follows is about ${advisoryChoice.label}, the account this form pins`
-              : "Nothing is pinned, so this run resolves to " +
-                `${advisoryChoice.label}. What follows is that account’s ` +
-                "reading, and the request still names no account."}
+              : `Not pinned · runs on ${advisoryChoice.label}`}
           </span>
           <ul className="meridian-axis-field__advisories">
             {accountAdvisoriesFor(advisoryChoice, props.clockLocale).map((advisory) => (
@@ -146,20 +144,13 @@ export function AccountAxisField(props: AccountAxisFieldProps): React.JSX.Elemen
             : "Use the provider’s default account"}
         </button>
       )}
-
-      {provenance === "inherited" ? (
-        <span className="meridian-axis-field__advisory">
-          This account is the definition&rsquo;s. Choosing another overrides it for this sidekick —
-          including whichever the registry marks default.
-        </span>
-      ) : null}
     </div>
   );
 }
 
 /**
- * Where the account this field shows came from. The reset control's label and the field's
- * explanatory sentence both read it, so they cannot disagree.
+ * Where the account this field shows came from, which decides whether the reset control shows and
+ * what its label names.
  */
 type AccountAxisProvenance =
   /** Nothing pinned. The daemon resolves the provider's registered default. */

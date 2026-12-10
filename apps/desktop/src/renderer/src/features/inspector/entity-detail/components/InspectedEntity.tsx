@@ -14,17 +14,11 @@ import { type EntityRef } from "#renderer/lib/entity-kinds.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
 import { ENTITY_DETAIL_BY_KIND, type EntityDetailKind } from "../entity-detail-by-kind.js";
 
-/** The addressed entity, the store it is read from, and the pane that linked to it. */
+/** The addressed entity and the store it is read from. */
 export interface InspectedEntityProps {
   /** What the pane layout addressed this pane with. */
   readonly entityRef: EntityRef & { readonly kind: EntityDetailKind };
   readonly sessionStore: SessionStore;
-  /**
-   * The pane this inspector was opened from, when the pane layout linked the two.
-   *
-   * A value passed in, not a handle held, so a link never costs a pane its independence.
-   */
-  readonly linkedSourcePaneId: string | undefined;
 }
 
 /** Resolve one entity from the session store and hand it to its kind's record. */
@@ -40,7 +34,6 @@ export function InspectedEntity(props: InspectedEntityProps): React.JSX.Element 
       sessionStore={props.sessionStore}
       isInitialized={isInitialized}
       degradedCause={degradedCause}
-      linkedSourcePaneId={props.linkedSourcePaneId}
     />
   );
 }

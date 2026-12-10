@@ -96,7 +96,6 @@ export class PaneLayoutStore {
       paneId,
       kind: address.kind,
       entity,
-      sourcePaneId,
       returnFocusPaneId: focusedPaneId,
     };
     const row = [...rowPanes(panes)];

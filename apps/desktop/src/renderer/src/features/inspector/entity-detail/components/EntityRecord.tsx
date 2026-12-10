@@ -6,7 +6,6 @@
 import "./EntityRecord.css";
 
 import { Chip } from "#renderer/components/Chip/Chip.js";
-import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
@@ -40,11 +39,7 @@ export interface EntityRecordProps {
   readonly degradedConsequence: string;
   /** What it means, in this kind's words, that the store answered and holds none. */
   readonly absentTitle: string;
-  readonly absentDetail: string;
   readonly facets: readonly EntityFacet[];
-  readonly linkedSourcePaneId: string | undefined;
-  /** Anything the kind states beyond its facets. */
-  readonly children?: React.ReactNode;
 }
 
 /**
@@ -74,14 +69,7 @@ export function EntityRecord(props: EntityRecordProps): React.JSX.Element {
     );
   }
   if (!props.hasRecord) {
-    return (
-      <Nothing
-        kind="empty"
-        placement="block"
-        title={props.absentTitle}
-        detail={props.absentDetail}
-      />
-    );
+    return <Nothing kind="empty" placement="block" title={props.absentTitle} />;
   }
   return (
     <article className="meridian-entity-record" aria-label={`${props.heading} record`}>
@@ -105,19 +93,12 @@ export function EntityRecord(props: EntityRecordProps): React.JSX.Element {
           </div>
         ))}
       </dl>
-      {props.children}
-      {props.linkedSourcePaneId === undefined ? null : (
-        <p className="meridian-entity-record__link">
-          Linked to the pane it was opened from — <DerivedFigure text={props.linkedSourcePaneId} />.
-          Closing that pane does not close this one.
-        </p>
-      )}
     </article>
   );
 }
 
-// The whole value, for the hover label of a value cut short. An unrecorded value carries its own,
-// and an instant's figures each carry its zoned time in theirs.
+// The whole value, for the hover label of a value cut short. An unrecorded value has none, and an
+// instant's figures each carry its zoned time in theirs.
 function fullTextOf(facet: EntityFacet): string | undefined {
   return facet.value.form === "wire" || facet.value.form === "derived"
     ? facet.value.text

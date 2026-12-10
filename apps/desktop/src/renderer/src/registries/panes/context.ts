@@ -26,10 +26,4 @@ interface PaneBinding {
   readonly sessionStore: SessionStore | undefined;
   readonly uiStateStore: UiStateStore;
   readonly draftStore: DraftStore;
-  /**
-   * The pane this one was opened from, when the layout linked the two. It is an id, never a handle,
-   * so a linked pane stays independently movable and closable. Required and `undefined` when
-   * unlinked, so forgetting to pass it is not mistaken for a decision.
-   */
-  readonly linkedSourcePaneId: string | undefined;
 }
