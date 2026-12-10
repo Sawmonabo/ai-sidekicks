@@ -26,6 +26,9 @@ refusal_codes! {
     AccountRelayAddressInvalid = "account.relay.addressInvalid" (InvalidArgument, 422);
     /// `account.signIn` on a machine with no relay address set and none given in the request.
     AccountRelayNotConfigured = "account.relay.notConfigured" (FailedPrecondition, 409);
+    /// The sign-in page's approval or account creation named a pushed authorization request that
+    /// is unknown, expired or already spent; nothing is approved or created.
+    AccountSignInRequestExpired = "account.signIn.requestExpired" (InvalidArgument, 400);
     /// A control on one named child of a run was refused: the child has ended or its provider
     /// declined.
     AgentChildRunControlRefused = "agent.childRun.controlRefused" (FailedPrecondition, 409);
@@ -493,7 +496,8 @@ refusal_codes! {
     QuestionWaitNotHeld = "question.waitNotHeld" (FailedPrecondition, 409);
     /// Relay authentication failed.
     RelayAuthenticationFailed = "relay.authenticationFailed" (Unauthenticated, 401);
-    /// Relay connection to the upstream service failed.
+    /// A relay connection to the service upstream of it failed, or the relay could not be reached
+    /// or gave no answer in time; `data.fields` is a `RelayConnectionFailedDetails`.
     RelayConnectionFailed = "relay.connectionFailed" (Unavailable, 502);
     /// The machine's forwarding object moved to another continent, so the relay closes the
     /// WebSocket with close code 4000 and a device reconnects through the negotiation's new answer.

@@ -11,7 +11,6 @@ use secrecy::zeroize::Zeroize as _;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use strum::VariantArray;
 use subtle::ConstantTimeEq as _;
 
 use crate::jsonrpc::refusal::RefusalCode;
@@ -21,6 +20,9 @@ use crate::provider::account::record::{
     ProviderAccount, ProviderAccountHealthState, ProviderAccountId,
 };
 use crate::provider::id::ProviderId;
+use crate::sign_in_attempt::{
+    REDACTED_TEXT_MARKER, SignInAttemptCancelStatus, SignInCodeSubmitStatus,
+};
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::web_address::HttpsAddress;
 use crate::wire::Never;
@@ -46,10 +48,6 @@ ts_constants! {
     /// The name given to a token or API-key account repeats another of that provider's account
     /// names; a rename refuses on the same code.
     PROVIDER_ACCOUNT_DISPLAY_LABEL_TAKEN_CODE = RefusalCode::ProviderAccountDisplayLabelTaken;
-    /// Every way a cancel ends, in declaration order.
-    PROVIDER_SIGN_IN_CANCEL_STATUSES = ProviderSignInCancelStatus::VARIANTS;
-    /// Every way a code submit ends, in declaration order.
-    PROVIDER_SIGN_IN_CODE_SUBMIT_STATUSES = ProviderSignInCodeSubmitStatus::VARIANTS;
     /// Wire members a request-logging transport redacts before writing a record, listed once so
     /// no transport derives the list again: the pasted token and the sign-in page's code.
     pub const PROVIDER_ACCOUNT_REDACTED_WIRE_MEMBERS: [&str; 2] = ["nonInteractiveToken", "code"];
@@ -57,9 +55,6 @@ ts_constants! {
 
 /// The text rules a pasted token is held to: not blank, no NUL, within its cap.
 type NonInteractiveTokenText = FreeFormText<PROVIDER_NON_INTERACTIVE_TOKEN_MAX_LEN>;
-
-/// What `Debug` prints in place of a pasted token's or a sign-in code's text.
-const REDACTED_TEXT_MARKER: &str = "[REDACTED]";
 
 /// A pasted token or API key: the one credential-accepting input on this wire, write-only. It is
 /// on no reply and never logged, shown, echoed or put in an argument vector; it is sealed in the
@@ -406,19 +401,6 @@ pub struct ProviderAccountSignInAttemptCancelRequest {
     pub attempt_id: FreeFormText<PROVIDER_SIGN_IN_ATTEMPT_ID_MAX_LEN>,
 }
 
-/// How a cancel ended. `notFound` covers an attempt that already ended or never existed; it is
-/// no error, so a client racing a completion sees no refusal for losing.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, VariantArray,
-)]
-#[serde(rename_all = "camelCase")]
-pub enum ProviderSignInCancelStatus {
-    /// The provider's sign-in was ended.
-    Canceled,
-    /// No such attempt was open, or it had already ended.
-    NotFound,
-}
-
 /// How the cancel ended.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
@@ -427,7 +409,7 @@ pub enum ProviderSignInCancelStatus {
 #[garde(allow_unvalidated)]
 pub struct ProviderAccountSignInAttemptCancelResponse {
     /// The outcome.
-    pub status: ProviderSignInCancelStatus,
+    pub status: SignInAttemptCancelStatus,
 }
 
 /// Sends the code a Claude Code sign-in page shows to the sign-in waiting for it, after
@@ -443,19 +425,6 @@ pub struct ProviderAccountSignInCodeSubmitRequest {
     pub code: FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN>,
 }
 
-/// How a code submit ended. `notFound` covers an attempt that is not waiting for a code; it is
-/// no error, as a cancel's is not.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, VariantArray,
-)]
-#[serde(rename_all = "camelCase")]
-pub enum ProviderSignInCodeSubmitStatus {
-    /// The code was written to the sign-in's input.
-    Submitted,
-    /// No attempt was waiting for a code.
-    NotFound,
-}
-
 /// How the code submit ended.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
@@ -464,7 +433,7 @@ pub enum ProviderSignInCodeSubmitStatus {
 #[garde(allow_unvalidated)]
 pub struct ProviderAccountSignInCodeSubmitResponse {
     /// The outcome.
-    pub status: ProviderSignInCodeSubmitStatus,
+    pub status: SignInCodeSubmitStatus,
 }
 
 impl fmt::Debug for ProviderAccountSignInCodeSubmitRequest {
@@ -502,10 +471,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProviderAccountSignInRequest>(),
         Definition::read::<ProviderAccountSignInResponse>().checked(),
         Definition::read::<ProviderAccountSignInAttemptCancelRequest>(),
-        Definition::read::<ProviderSignInCancelStatus>(),
         Definition::read::<ProviderAccountSignInAttemptCancelResponse>(),
         Definition::read::<ProviderAccountSignInCodeSubmitRequest>(),
-        Definition::read::<ProviderSignInCodeSubmitStatus>(),
         Definition::read::<ProviderAccountSignInCodeSubmitResponse>(),
     ],
     constants: TS_CONSTANTS,

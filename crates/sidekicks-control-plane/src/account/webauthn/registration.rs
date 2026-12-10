@@ -8,14 +8,13 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Extension, State};
 use sidekicks_contracts::app_identity::APP_DISPLAY_NAME;
-use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::trust_statement::CoseAlgorithm;
 use sidekicks_contracts::webauthn::ceremony::{
     AuthenticatorSelection, CEREMONY_TIMEOUT_MS, CredentialDescriptor, CredentialParameter,
     NoAttestation, PublicKeyCredentialType, RegistrationExtensions, RegistrationOptions,
     RelyingPartyEntity, RelyingPartyText, Required, Transports, UserEntity,
-    WebAuthnRegistrationOptionsIssueResponse, WebAuthnRegistrationVerifyRequest,
-    WebAuthnRegistrationVerifyResponse,
+    WebAuthnPasskeyAdditionOptionsIssueRequest, WebAuthnRegistrationOptionsIssueResponse,
+    WebAuthnRegistrationVerifyRequest, WebAuthnRegistrationVerifyResponse,
 };
 use sidekicks_contracts::wire::BoolLiteral;
 use strum::VariantArray as _;
@@ -44,7 +43,7 @@ pub(crate) async fn issue_registration_options<S, V, L>(
     State(routes): State<AccountRoutes<S, V, L>>,
     request_id: Option<Extension<RequestId>>,
     caller: SignedInUser,
-    ReceivedJson(EmptyPayload {}): ReceivedJson<EmptyPayload>,
+    ReceivedJson(_): ReceivedJson<WebAuthnPasskeyAdditionOptionsIssueRequest>,
 ) -> Result<Json<WebAuthnRegistrationOptionsIssueResponse>, ControlPlaneRefusal>
 where
     S: SharedAccountStore,

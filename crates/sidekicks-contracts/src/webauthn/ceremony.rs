@@ -1,25 +1,28 @@
 //! The passkey ceremonies the control plane runs as relying party: issuing registration and
 //! sign-in options, and verifying what the authenticator answered. Each issue leg records a
 //! single-use challenge and hands back the transaction id its verify leg quotes; a sign-in's verify
-//! reply carries a freshly issued token pair bound to the caller's `DPoP` key.
+//! reply carries a freshly issued token pair bound to the caller's `DPoP` key. The sign-in page
+//! issues options against the pushed request it was opened with, and its approval and account
+//! creation answer with where the browser goes next.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::account::oauth::OAuthRequestUri;
 use crate::internal::branded::branded_uuid_id;
 use crate::method::methods;
-use crate::method_descriptor::EmptyPayload;
 use crate::session::id::UserId;
 use crate::trust_statement::{
     ChallengeNonce, CoseAlgorithm, PasskeyId, PasskeyPublicKey, PlatformDescription,
     TrustStatementHash,
 };
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
+use crate::web_address::WebAddress;
 use crate::wire::base64::Base64UrlText;
 use crate::wire::list::BoundedVec;
 use crate::wire::record::JsonRecord;
 use crate::wire::text::{BoundedText, FreeFormText, pattern_text};
-use crate::wire::{self, True, literal};
+use crate::wire::{self, Never, True, literal};
 
 ts_constants! {
     /// How long a ceremony's options stay good, in milliseconds: the challenge's own five minutes.
@@ -197,8 +200,7 @@ pub struct RegistrationOptions {
     pub hints: Vec<PublicKeyCredentialHint>,
 }
 
-/// The options a client passes to `navigator.credentials.get()`, in `WebAuthn`'s JSON form: no
-/// `allowCredentials`, so the authenticator offers any passkey it holds for the relying party.
+/// The options a client passes to `navigator.credentials.get()`, in `WebAuthn`'s JSON form.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AuthenticationOptions {
@@ -210,6 +212,15 @@ pub struct AuthenticationOptions {
     pub timeout: u32,
     /// User verification.
     pub user_verification: Required,
+    /// The one passkey that may answer, for account creation's first passkey; absent elsewhere, so
+    /// the authenticator offers any passkey it holds for the relying party.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::present"
+    )]
+    #[schemars(with = "Vec<CredentialDescriptor>")]
+    pub allow_credentials: Option<Vec<CredentialDescriptor>>,
 }
 
 /// The reply to a registration options issue: the options and the transaction the verify quotes.
@@ -223,12 +234,58 @@ pub struct WebAuthnRegistrationOptionsIssueResponse {
     pub options: RegistrationOptions,
 }
 
-/// A sign-in options issue: with a `statementHash`, the challenge binds the statement the passkey
-/// is to sign.
+/// Account creation's registration options issue on the sign-in page, which needs no sign-in: the
+/// pushed request the page was opened with and the name the person typed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub struct WebAuthnAuthenticationOptionsIssueRequest {
+pub struct WebAuthnAccountCreationOptionsIssueRequest {
+    /// The pushed request.
+    pub request_uri: OAuthRequestUri,
+    /// The new account's name.
+    pub display_name: FreeFormText<{ usize::MAX }>,
+}
+
+/// A passkey added to the signed-in account: `{}`, since the caller's sign-in names the account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct WebAuthnPasskeyAdditionOptionsIssueRequest {
+    /// Never on this arm: a pushed request is the sign-in page's.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::present"
+    )]
+    #[schemars(with = "Never")]
+    pub request_uri: Option<Never>,
+    /// Never on this arm: the account already has its name.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::present"
+    )]
+    #[schemars(with = "Never")]
+    pub display_name: Option<Never>,
+}
+
+/// A registration options issue: a passkey added to the signed-in account, or account creation's
+/// arm on the sign-in page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(untagged)]
+pub enum WebAuthnRegistrationOptionsIssueRequest {
+    /// Account creation on the sign-in page.
+    AccountCreation(#[garde(dive)] WebAuthnAccountCreationOptionsIssueRequest),
+    /// A passkey added to the signed-in account.
+    PasskeyAddition(#[garde(dive)] WebAuthnPasskeyAdditionOptionsIssueRequest),
+}
+
+/// A sign-in options issue for a statement: with a `statementHash`, the challenge binds the
+/// statement the passkey is to sign.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct WebAuthnStatementOptionsIssueRequest {
     /// The hash of the statement the passkey is to sign.
     #[serde(
         default,
@@ -237,6 +294,82 @@ pub struct WebAuthnAuthenticationOptionsIssueRequest {
     )]
     #[schemars(with = "TrustStatementHash")]
     pub statement_hash: Option<TrustStatementHash>,
+    /// Never on this arm: a pushed request is the sign-in page's.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::present"
+    )]
+    #[schemars(with = "Never")]
+    pub request_uri: Option<Never>,
+    /// Never on this arm: only the first passkey's arm names the passkey that may answer.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::present"
+    )]
+    #[schemars(with = "Never")]
+    pub credential_id: Option<Never>,
+}
+
+/// Account creation's first passkey on the sign-in page: the challenge is made from the pushed
+/// request's PKCE challenge, and only the passkey just made may answer it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct WebAuthnFirstPasskeyOptionsIssueRequest {
+    /// The pushed request.
+    pub request_uri: OAuthRequestUri,
+    /// The passkey just made.
+    pub credential_id: PasskeyId,
+    /// Never on this arm: the challenge is made from the pushed request, not a statement.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::present"
+    )]
+    #[schemars(with = "Never")]
+    pub statement_hash: Option<Never>,
+}
+
+/// A sign-in on the sign-in page: for a machine new to the account, the control plane builds its
+/// `machine.added` from the pushed request, so the page never supplies what the passkey signs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct WebAuthnRequestOptionsIssueRequest {
+    /// The pushed request.
+    pub request_uri: OAuthRequestUri,
+    /// Never on this arm: any passkey of the account may answer.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::present"
+    )]
+    #[schemars(with = "Never")]
+    pub credential_id: Option<Never>,
+    /// Never on this arm: the control plane builds the statement from the pushed request.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::present"
+    )]
+    #[schemars(with = "Never")]
+    pub statement_hash: Option<Never>,
+}
+
+/// A sign-in options issue: for a statement, for account creation's first passkey, or for a
+/// sign-in on the sign-in page. An arm reads only its own members, so `{requestUri}` never reads as
+/// the first passkey's arm and `{}` never as a sign-in page's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(untagged)]
+pub enum WebAuthnAuthenticationOptionsIssueRequest {
+    /// Account creation's first passkey.
+    FirstPasskey(#[garde(dive)] WebAuthnFirstPasskeyOptionsIssueRequest),
+    /// A sign-in on the sign-in page.
+    Request(#[garde(dive)] WebAuthnRequestOptionsIssueRequest),
+    /// A statement a passkey is to sign, or none.
+    Statement(#[garde(dive)] WebAuthnStatementOptionsIssueRequest),
 }
 
 /// The reply to a sign-in options issue.
@@ -444,15 +577,65 @@ pub struct WebAuthnAuthenticationVerifyResponse {
     pub refresh_token: RefreshToken,
 }
 
+/// The sign-in page's approval: the pushed request and a passkey's assertion under the
+/// transaction its options named. It issues no token; the reply sends the browser on with a code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct SignInPageApprovalRequest {
+    /// The pushed request.
+    pub request_uri: OAuthRequestUri,
+    /// The transaction the options named.
+    pub transaction_id: WebAuthnTransactionId,
+    /// The assertion.
+    pub response: AuthenticationResponse,
+}
+
+/// The sign-in page's account creation: the new passkey's registration and its assertion over the
+/// sign-in's PKCE challenge, each under its own transaction, and the browser it was made in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct SignInPageAccountCreationRequest {
+    /// The pushed request.
+    pub request_uri: OAuthRequestUri,
+    /// The transaction the registration options named.
+    pub registration_transaction_id: WebAuthnTransactionId,
+    /// The new passkey.
+    pub attestation: RegistrationResponse,
+    /// The transaction the first passkey's options named.
+    pub authentication_transaction_id: WebAuthnTransactionId,
+    /// The new passkey's assertion.
+    pub assertion: AuthenticationResponse,
+    /// The browser the passkey was made in.
+    pub browser: PlatformDescription,
+}
+
+/// Where the sign-in page sends the browser once the request is approved: the pushed request's
+/// redirect address with `code`, `state` and `iss`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct SignInPageRedirect {
+    /// The address.
+    pub redirect_to: WebAddress,
+}
+
 methods! {
     /// The passkey ceremonies the control plane serves, each one POST at `/<method>`.
     pub const WEBAUTHN_CEREMONY_METHOD_DESCRIPTORS = [
-        /// Issues registration options for a passkey added to the signed-in account.
+        /// Issues registration options for a passkey added to the signed-in account, or, with no
+        /// sign-in, for account creation on the sign-in page.
         WebAuthnRegistrationOptionsIssue = mutation "webauthn.registrationOptions.issue" {
             mutating: true,
-            params: EmptyPayload,
+            params: WebAuthnRegistrationOptionsIssueRequest,
             result: WebAuthnRegistrationOptionsIssueResponse,
-            refusals: [AuthTokenExpired, AuthTokenInvalid, AuthDpopMismatch],
+            refusals: [
+                AuthTokenExpired,
+                AuthTokenInvalid,
+                AuthDpopMismatch,
+                AccountSignInRequestExpired,
+            ],
         },
         /// Verifies a new passkey and adds it to the signed-in account.
         WebAuthnRegistrationVerify = mutation "webauthn.registration.verify" {
@@ -472,7 +655,7 @@ methods! {
             mutating: true,
             params: WebAuthnAuthenticationOptionsIssueRequest,
             result: WebAuthnAuthenticationOptionsIssueResponse,
-            refusals: [],
+            refusals: [AccountSignInRequestExpired],
         },
         /// Verifies a sign-in and issues a token pair bound to the proof's key.
         WebAuthnAuthenticationVerify = mutation "webauthn.authentication.verify" {
@@ -511,7 +694,13 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<RegistrationExtensions>(),
         Definition::read::<RegistrationOptions>(),
         Definition::read::<AuthenticationOptions>(),
+        Definition::read::<WebAuthnAccountCreationOptionsIssueRequest>(),
+        Definition::read::<WebAuthnPasskeyAdditionOptionsIssueRequest>(),
+        Definition::read::<WebAuthnRegistrationOptionsIssueRequest>(),
         Definition::read::<WebAuthnRegistrationOptionsIssueResponse>(),
+        Definition::read::<WebAuthnStatementOptionsIssueRequest>(),
+        Definition::read::<WebAuthnFirstPasskeyOptionsIssueRequest>(),
+        Definition::read::<WebAuthnRequestOptionsIssueRequest>(),
         Definition::read::<WebAuthnAuthenticationOptionsIssueRequest>(),
         Definition::read::<WebAuthnAuthenticationOptionsIssueResponse>(),
         Definition::read::<AttestationResponse>(),
@@ -522,6 +711,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AuthenticationResponse>(),
         Definition::read::<WebAuthnAuthenticationVerifyRequest>(),
         Definition::read::<WebAuthnAuthenticationVerifyResponse>(),
+        Definition::read::<SignInPageApprovalRequest>(),
+        Definition::read::<SignInPageAccountCreationRequest>(),
+        Definition::read::<SignInPageRedirect>(),
     ],
     constants: TS_CONSTANTS,
     method_tables: &[&WEBAUTHN_CEREMONY_METHOD_DESCRIPTORS],
@@ -531,7 +723,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
 mod tests {
     use serde_json::json;
 
-    use super::WebAuthnAuthenticationVerifyRequest;
+    use super::{WebAuthnAuthenticationOptionsIssueRequest, WebAuthnAuthenticationVerifyRequest};
     use crate::wire::attachment::parse_received;
 
     /// A browser's `toJSON()` assertion, with an extension output and the optional members a
@@ -560,5 +752,33 @@ mod tests {
         request["response"]["response"]["extra"] = json!(1);
         let bytes = serde_json::to_vec(&request).unwrap();
         assert!(parse_received::<WebAuthnAuthenticationVerifyRequest>(&bytes, Vec::new()).is_err());
+    }
+
+    /// Each sign-in options arm reads as itself and never as another: the sign-in page's
+    /// `{requestUri}` is no first passkey and no statement, `{}` is the statement arm's, and a
+    /// passkey named without the pushed request reads as no arm.
+    #[test]
+    fn each_sign_in_options_arm_reads_as_itself() {
+        let request_uri = format!("urn:ietf:params:oauth:request_uri:{}", "a".repeat(43));
+        let read = |request: serde_json::Value| {
+            let bytes = serde_json::to_vec(&request).unwrap();
+            parse_received::<WebAuthnAuthenticationOptionsIssueRequest>(&bytes, Vec::new())
+        };
+
+        assert!(matches!(
+            read(json!({ "requestUri": request_uri, "credentialId": "AQID" })),
+            Ok(WebAuthnAuthenticationOptionsIssueRequest::FirstPasskey(_))
+        ));
+        assert!(matches!(
+            read(json!({ "requestUri": request_uri })),
+            Ok(WebAuthnAuthenticationOptionsIssueRequest::Request(_))
+        ));
+        assert!(matches!(
+            read(json!({})),
+            Ok(WebAuthnAuthenticationOptionsIssueRequest::Statement(_))
+        ));
+        let mixed = json!({ "requestUri": request_uri, "statementHash": "a".repeat(64) });
+        assert!(read(mixed).is_err());
+        assert!(read(json!({ "credentialId": "AQID" })).is_err());
     }
 }

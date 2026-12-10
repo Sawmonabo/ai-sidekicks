@@ -1,8 +1,9 @@
 //! The relay pin: what the service records when a pinned relay presents a different key, and the
-//! request that accepts the relay's new key. A relay's key is pinned only when its certificate does
-//! not chain to a root the operating system trusts, since such a relay makes a new key at every
-//! renewal and nothing else vouches for it. Hashes are SHA-256 over the certificate's public key in
-//! lowercase hex, so the prefix a refusal records is the start of the hash the person pastes.
+//! request that accepts the relay's new key; and why the relay could not be reached. A relay's key
+//! is pinned only when its certificate does not chain to a root the operating system trusts, since
+//! such a relay makes a new key at every renewal and nothing else vouches for it. Hashes are
+//! SHA-256 over the certificate's public key in lowercase hex, so the prefix a refusal records is
+//! the start of the hash the person pastes.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -96,6 +97,29 @@ pub struct RelayPinRefusedPayload {
     pub presented_spki_prefix: SpkiPrefix,
 }
 
+/// Why the service could not get an answer from the relay: no connection was made, or one was
+/// made and no answer came in time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum RelayConnectionFailureReason {
+    /// No connection was made.
+    Unreachable,
+    /// A connection was made and no answer came in time.
+    TimedOut,
+}
+
+/// The `data.fields` of a `relay.connectionFailed` refusal, which a sign-in's pushed request and a
+/// call forwarded to the control plane both fill.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct RelayConnectionFailedDetails {
+    /// Why no answer came.
+    pub reason: RelayConnectionFailureReason,
+}
+
 /// `sidekicks relay repin --force`: the new key hash the person pasted becomes the pin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -128,6 +152,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<Hostname>(),
         Definition::read::<SpkiPrefix>(),
         Definition::read::<RelayPinRefusedPayload>(),
+        Definition::read::<RelayConnectionFailureReason>(),
+        Definition::read::<RelayConnectionFailedDetails>(),
         Definition::read::<RelayRepinRequest>(),
     ],
     constants: &[],

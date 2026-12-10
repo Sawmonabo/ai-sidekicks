@@ -18,8 +18,9 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_contracts::provider::account::sign_in::{
     PROVIDER_SIGN_IN_CODE_MAX_LEN, PROVIDER_SIGN_IN_USER_CODE_MAX_LEN,
-    PROVIDER_SIGN_IN_VERIFICATION_URI_MAX_LEN, ProviderSignInArm, ProviderSignInCancelStatus,
+    PROVIDER_SIGN_IN_VERIFICATION_URI_MAX_LEN, ProviderSignInArm,
 };
+use sidekicks_contracts::sign_in_attempt::SignInAttemptCancelStatus;
 use sidekicks_contracts::web_address::HttpsAddress;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -133,7 +134,7 @@ struct CodexSignInInput {
 }
 
 // A cancel of a running login, answered on its own channel.
-struct CancelInput(oneshot::Sender<Result<ProviderSignInCancelStatus, CodexError>>);
+struct CancelInput(oneshot::Sender<Result<SignInAttemptCancelStatus, CodexError>>);
 
 // A started login, run to its end on its own task.
 struct Login {
@@ -314,9 +315,9 @@ impl Login {
                         let is_canceled = matches!(sent, Ok(true));
                         let status = sent.map(|is_running| {
                             if is_running {
-                                ProviderSignInCancelStatus::Canceled
+                                SignInAttemptCancelStatus::Canceled
                             } else {
-                                ProviderSignInCancelStatus::NotFound
+                                SignInAttemptCancelStatus::NotFound
                             }
                         });
                         if answer.send(status).is_err() {
@@ -393,7 +394,7 @@ impl ProviderSignInInput for CodexSignInInput {
         async { Err(CodexAccountSignInError::TakesNoCode.into()) }.boxed()
     }
 
-    fn cancel(&self) -> BoxFuture<'_, Result<ProviderSignInCancelStatus, DriverError>> {
+    fn cancel(&self) -> BoxFuture<'_, Result<SignInAttemptCancelStatus, DriverError>> {
         async move {
             let (answer, answered) = oneshot::channel();
             self.inputs

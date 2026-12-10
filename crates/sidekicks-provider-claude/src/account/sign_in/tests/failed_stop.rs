@@ -1,4 +1,4 @@
-use sidekicks_contracts::provider::account::sign_in::ProviderSignInCancelStatus;
+use sidekicks_contracts::sign_in_attempt::SignInAttemptCancelStatus;
 use sidekicks_platforms::StopRefusingChild;
 use sidekicks_provider::child_ending::ChildEnding;
 use sidekicks_provider::driver::contract::account::{ProviderSignInEnd, ProviderSignInInput as _};
@@ -47,7 +47,7 @@ async fn a_cancel_ends_the_flow_where_its_stop_fails() {
 
     assert_eq!(
         canceled.expect("the cancel is answered once the flow ended"),
-        ProviderSignInCancelStatus::Canceled
+        SignInAttemptCancelStatus::Canceled
     );
     assert_eq!(
         completion.await.expect("the flow answers its end"),

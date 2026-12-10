@@ -10,9 +10,8 @@ use std::sync::Arc;
 use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::json;
-use sidekicks_contracts::provider::account::sign_in::{
-    ProviderSignInArm, ProviderSignInCancelStatus,
-};
+use sidekicks_contracts::provider::account::sign_in::ProviderSignInArm;
+use sidekicks_contracts::sign_in_attempt::SignInAttemptCancelStatus;
 use sidekicks_platforms::{CAN_BIND_A_SOCKET_LISTENER, short_socket_folder};
 use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::driver::ProviderAccountReader;
@@ -391,7 +390,7 @@ async fn a_sign_in_s_own_service_is_never_the_one_a_session_starts_on() {
 
     assert!(started.is_ok(), "{started:?}");
     assert!(
-        matches!(canceled, Ok(ProviderSignInCancelStatus::Canceled)),
+        matches!(canceled, Ok(SignInAttemptCancelStatus::Canceled)),
         "{canceled:?}"
     );
     assert_eq!(end.ok(), Some(ProviderSignInEnd::Canceled));

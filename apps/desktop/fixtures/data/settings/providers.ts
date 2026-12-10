@@ -178,6 +178,7 @@ const DAEMON_STATUS: DaemonStatusReadResponse = {
   processor: null,
   memory: null,
   recovery: { overall: "healthy", sessions: [] },
+  hostedAccount: { state: "signedOut" },
 };
 
 /** Every call the Providers page makes, and what each is answered with. */

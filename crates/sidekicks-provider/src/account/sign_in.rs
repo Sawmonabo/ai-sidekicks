@@ -39,9 +39,9 @@ use sidekicks_contracts::provider::account::record::{
 };
 use sidekicks_contracts::provider::account::sign_in::{
     PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderAccountSignInRequest, ProviderAccountSignInResponse,
-    ProviderSignInCancelStatus, ProviderSignInCodeSubmitStatus,
 };
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::sign_in_attempt::{SignInAttemptCancelStatus, SignInCodeSubmitStatus};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
@@ -351,7 +351,7 @@ impl ProviderSignInBroker {
         &self,
         attempt_id: &AttemptId,
         code: FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN>,
-    ) -> Result<ProviderSignInCodeSubmitStatus, ProviderSignInError> {
+    ) -> Result<SignInCodeSubmitStatus, ProviderSignInError> {
         let input = {
             let mut live = lock(&self.attempt.attempts);
             match live
@@ -371,11 +371,11 @@ impl ProviderSignInBroker {
                     | AttemptStage::Open { .. }
                     | AttemptStage::Settling,
                 )
-                | None => return Ok(ProviderSignInCodeSubmitStatus::NotFound),
+                | None => return Ok(SignInCodeSubmitStatus::NotFound),
             }
         };
         input.write_code(code).await?;
-        Ok(ProviderSignInCodeSubmitStatus::Submitted)
+        Ok(SignInCodeSubmitStatus::Submitted)
     }
 
     /// Cancels attempt `attempt_id` through its provider's own cancel; its end then settles as
@@ -385,15 +385,15 @@ impl ProviderSignInBroker {
     pub async fn cancel(
         &self,
         attempt_id: &AttemptId,
-    ) -> Result<ProviderSignInCancelStatus, ProviderSignInError> {
+    ) -> Result<SignInAttemptCancelStatus, ProviderSignInError> {
         let asked = lock(&self.attempt.attempts)
             .attempts
             .get_mut(attempt_id)
             .map_or(CancelAsk::Ended, LiveAttempt::ask_cancel_for_person);
         match asked {
-            CancelAsk::Deferred => Ok(ProviderSignInCancelStatus::Canceled),
+            CancelAsk::Deferred => Ok(SignInAttemptCancelStatus::Canceled),
             CancelAsk::Send(input) => Ok(input.cancel().await?),
-            CancelAsk::Ended => Ok(ProviderSignInCancelStatus::NotFound),
+            CancelAsk::Ended => Ok(SignInAttemptCancelStatus::NotFound),
         }
     }
 

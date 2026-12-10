@@ -14,9 +14,9 @@ use sidekicks_contracts::provider::account::record::{
 };
 use sidekicks_contracts::provider::account::sign_in::{
     NewAccountSignIn, PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderAccountSignInRequest,
-    ProviderSignInArm, ProviderSignInCancelStatus, ProviderSignInCodeSubmitStatus,
-    RegisteredAccountSignIn,
+    ProviderSignInArm, RegisteredAccountSignIn,
 };
+use sidekicks_contracts::sign_in_attempt::{SignInAttemptCancelStatus, SignInCodeSubmitStatus};
 use sidekicks_contracts::web_address::HttpsAddress;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -142,15 +142,15 @@ impl ProviderSignInInput for ScriptedInput {
         async { Ok(()) }.boxed()
     }
 
-    fn cancel(&self) -> BoxFuture<'_, Result<ProviderSignInCancelStatus, DriverError>> {
+    fn cancel(&self) -> BoxFuture<'_, Result<SignInAttemptCancelStatus, DriverError>> {
         let status = match lock(&self.end).take() {
             Some(sender) => {
                 sender
                     .send(ProviderSignInEnd::Canceled)
                     .expect("the broker awaits the flow's end");
-                ProviderSignInCancelStatus::Canceled
+                SignInAttemptCancelStatus::Canceled
             }
-            None => ProviderSignInCancelStatus::NotFound,
+            None => SignInAttemptCancelStatus::NotFound,
         };
         async move { Ok(status) }.boxed()
     }
@@ -467,7 +467,7 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
     let unknown = AttemptId::new("0".repeat(32)).expect("an attempt id");
     for id in [&attempt_id, &unknown] {
         let status = broker.submit_code(id, code(CODE)).await.expect("a submit");
-        assert_eq!(status, ProviderSignInCodeSubmitStatus::NotFound);
+        assert_eq!(status, SignInCodeSubmitStatus::NotFound);
     }
     assert_eq!(flow.written(), Vec::<String>::new());
     flow.prompts
@@ -482,13 +482,10 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
     let submitted = broker.submit_code(&attempt_id, code(CODE)).await;
     assert_eq!(
         submitted.expect("a submit"),
-        ProviderSignInCodeSubmitStatus::Submitted
+        SignInCodeSubmitStatus::Submitted
     );
     let again = broker.submit_code(&attempt_id, code("second")).await;
-    assert_eq!(
-        again.expect("a submit"),
-        ProviderSignInCodeSubmitStatus::NotFound
-    );
+    assert_eq!(again.expect("a submit"), SignInCodeSubmitStatus::NotFound);
     assert_eq!(flow.written(), vec![CODE.to_owned()]);
 
     // A second start ends the open attempt before it answers a new one, which stays open.
@@ -502,7 +499,7 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
         assert_eq!(second.account_id, flow.account_id);
     } else if end == ProviderSignInEnd::Canceled {
         let canceled = broker.cancel(&attempt_id).await.expect("a cancel");
-        assert_eq!(canceled, ProviderSignInCancelStatus::Canceled);
+        assert_eq!(canceled, SignInAttemptCancelStatus::Canceled);
     } else {
         flow.finish(end.clone());
     }
@@ -556,11 +553,11 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
 
     // The ended attempt takes no code and no cancel.
     let late_cancel = broker.cancel(&attempt_id).await.expect("a cancel");
-    assert_eq!(late_cancel, ProviderSignInCancelStatus::NotFound);
+    assert_eq!(late_cancel, SignInAttemptCancelStatus::NotFound);
     let late_code = broker.submit_code(&attempt_id, code(CODE)).await;
     assert_eq!(
         late_code.expect("a submit"),
-        ProviderSignInCodeSubmitStatus::NotFound
+        SignInCodeSubmitStatus::NotFound
     );
     let accounts = registry.list(None).await.expect("the accounts read");
     match (&existing, outcome) {
@@ -679,7 +676,7 @@ async fn a_sign_in_whose_home_changed_under_it_writes_nothing() {
         let settling_cancel = broker.cancel(&started.attempt_id).await;
         assert_eq!(
             settling_cancel.expect("a cancel"),
-            ProviderSignInCancelStatus::NotFound
+            SignInAttemptCancelStatus::NotFound
         );
         drop(reset_hold);
     };
@@ -770,7 +767,7 @@ async fn a_cancel_while_the_flow_starts_cancels_it_once_started() {
         canceled_while_starting
     );
 
-    assert_eq!(canceled, ProviderSignInCancelStatus::Canceled);
+    assert_eq!(canceled, SignInAttemptCancelStatus::Canceled);
     assert_eq!(started.expect("the sign-in starts").attempt_id, attempt_id);
     let ProviderAccountNotification::SignInCompleted { outcome, .. } =
         next_notification(&mut published).await

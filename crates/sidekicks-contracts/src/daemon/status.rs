@@ -7,6 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::IntoStaticStr;
 
+use crate::account::sign_in::AccountSignOutCause;
 use crate::daemon::recovery::DaemonRecoveryStatus;
 use crate::free_form_string::FilesystemPath;
 use crate::method::methods;
@@ -15,6 +16,7 @@ use crate::place::DistroName;
 use crate::process_identity::ProcessIdentity;
 use crate::provider::account::methods::ProviderWakeHelperState;
 use crate::release_manifest::ReleaseVersion;
+use crate::session::id::UserId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
@@ -247,6 +249,37 @@ pub struct DaemonStatusReadResponse {
     )]
     #[schemars(with = "ProviderWakeHelperState")]
     pub wake_helper: Option<ProviderWakeHelperState>,
+    /// Whom this machine is signed in to the hosted account as, or that it is signed out and,
+    /// where the relay signed it out, why.
+    pub hosted_account: DaemonHostedAccount,
+}
+
+/// This machine's sign-in to the hosted account, as the status reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum DaemonHostedAccount {
+    /// Signed in.
+    SignedIn {
+        /// The account.
+        user_id: UserId,
+    },
+    /// Signed out.
+    SignedOut {
+        /// Why the relay signed this machine out; absent where the person signed out or never
+        /// signed in.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "AccountSignOutCause")]
+        cause: Option<AccountSignOutCause>,
+    },
 }
 
 /// Where the service stands with its keys for other devices while it does not hold them, and
@@ -532,6 +565,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<DaemonMachineKeyState>(),
         Definition::read::<DaemonMachineKeyCause>(),
         Definition::read::<DaemonMachineKey>(),
+        Definition::read::<DaemonHostedAccount>(),
         Definition::read::<DaemonStatusReadResponse>(),
         Definition::read::<CrashModuleFileName>(),
         Definition::read::<CrashStackFrame>(),

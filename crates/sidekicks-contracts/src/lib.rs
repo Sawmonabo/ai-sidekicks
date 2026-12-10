@@ -58,6 +58,7 @@ pub mod review_note;
 pub mod run;
 pub mod schema;
 pub mod session;
+pub mod sign_in_attempt;
 pub mod skill;
 pub mod tag;
 pub mod terminal;
@@ -76,7 +77,6 @@ pub mod worktree;
 
 /// The TypeScript modules of the root contract modules.
 const ROOT_TYPESCRIPT_MODULES: &[&TypeScriptModule] = &[
-    &account::TYPESCRIPT_MODULE,
     &app_identity::TYPESCRIPT_MODULE,
     &app_link::TYPESCRIPT_MODULE,
     &approval::TYPESCRIPT_MODULE,
@@ -108,6 +108,7 @@ const ROOT_TYPESCRIPT_MODULES: &[&TypeScriptModule] = &[
     &relay::TYPESCRIPT_MODULE,
     &release_manifest::TYPESCRIPT_MODULE,
     &review_note::TYPESCRIPT_MODULE,
+    &sign_in_attempt::TYPESCRIPT_MODULE,
     &skill::TYPESCRIPT_MODULE,
     &tag::TYPESCRIPT_MODULE,
     &terminal::TYPESCRIPT_MODULE,
@@ -121,6 +122,7 @@ const ROOT_TYPESCRIPT_MODULES: &[&TypeScriptModule] = &[
 /// TypeScript generator.
 pub fn typescript_modules() -> impl Iterator<Item = &'static TypeScriptModule> {
     [
+        account::TYPESCRIPT_MODULES,
         agent::TYPESCRIPT_MODULES,
         artifacts::TYPESCRIPT_MODULES,
         daemon::TYPESCRIPT_MODULES,

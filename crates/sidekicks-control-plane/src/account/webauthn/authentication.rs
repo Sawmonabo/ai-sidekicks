@@ -15,8 +15,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sidekicks_contracts::session::id::UserId;
 use sidekicks_contracts::webauthn::ceremony::{
     AuthenticationOptions, CEREMONY_TIMEOUT_MS, Required,
-    WebAuthnAuthenticationOptionsIssueRequest, WebAuthnAuthenticationOptionsIssueResponse,
-    WebAuthnAuthenticationVerifyRequest, WebAuthnAuthenticationVerifyResponse,
+    WebAuthnAuthenticationOptionsIssueResponse, WebAuthnAuthenticationVerifyRequest,
+    WebAuthnAuthenticationVerifyResponse, WebAuthnStatementOptionsIssueRequest,
 };
 
 use crate::account::settings::AccountSettings;
@@ -55,7 +55,7 @@ struct PasskeyHolder {
 pub(crate) async fn issue_authentication_options<S, V, L>(
     State(routes): State<AccountRoutes<S, V, L>>,
     request_id: Option<Extension<RequestId>>,
-    ReceivedJson(request): ReceivedJson<WebAuthnAuthenticationOptionsIssueRequest>,
+    ReceivedJson(request): ReceivedJson<WebAuthnStatementOptionsIssueRequest>,
 ) -> Result<Json<WebAuthnAuthenticationOptionsIssueResponse>, ControlPlaneRefusal>
 where
     S: SharedAccountStore,
@@ -99,7 +99,7 @@ where
 async fn compose_authentication_options<S, V, L>(
     routes: &AccountRoutes<S, V, L>,
     settings: &AccountSettings,
-    request: WebAuthnAuthenticationOptionsIssueRequest,
+    request: WebAuthnStatementOptionsIssueRequest,
 ) -> RouteOutcome<WebAuthnAuthenticationOptionsIssueResponse>
 where
     S: SharedAccountStore,
@@ -126,6 +126,7 @@ where
             rp_id: settings.relying_party_id.clone(),
             timeout: CEREMONY_TIMEOUT_MS,
             user_verification: Required::Value,
+            allow_credentials: None,
         },
         challenge_nonce: issued.nonce,
     }))

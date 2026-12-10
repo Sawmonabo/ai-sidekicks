@@ -20,8 +20,9 @@ use sidekicks_contracts::provider::account::record::{
     PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAuthMode,
 };
 use sidekicks_contracts::provider::account::sign_in::{
-    PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderSignInArm, ProviderSignInCancelStatus,
+    PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderSignInArm,
 };
+use sidekicks_contracts::sign_in_attempt::SignInAttemptCancelStatus;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::{ChildEnd, NO_BROWSER_OPENER, can_open_browser, wrap_child_command};
 use sidekicks_provider::account::credential_home::CredentialHome;
@@ -123,7 +124,7 @@ enum FlowInput {
 }
 
 // Where a cancel's answer goes.
-type CancelAnswer = oneshot::Sender<io::Result<ProviderSignInCancelStatus>>;
+type CancelAnswer = oneshot::Sender<io::Result<SignInAttemptCancelStatus>>;
 
 // What one turn of the flow's wait saw.
 enum FlowEvent {
@@ -546,7 +547,7 @@ impl Flow {
                     } else if asked_end.is_none() && unanswered_cancels.is_empty() {
                         match self.ending.ask(&mut *self.child, ChildEnd::Stop) {
                             Ok(()) => {
-                                answer_cancel(answer, Ok(ProviderSignInCancelStatus::Canceled));
+                                answer_cancel(answer, Ok(SignInAttemptCancelStatus::Canceled));
                                 Some(ProviderSignInEnd::Canceled)
                             }
                             // The kill the failed stop armed ends the flow past its grace.
@@ -614,9 +615,9 @@ impl Flow {
             Ok(_) | Err(_) => ProviderSignInEnd::Failed { reason: last_error },
         });
         let canceled = if end == ProviderSignInEnd::Canceled {
-            ProviderSignInCancelStatus::Canceled
+            SignInAttemptCancelStatus::Canceled
         } else {
-            ProviderSignInCancelStatus::NotFound
+            SignInAttemptCancelStatus::NotFound
         };
         for answer in unanswered_cancels {
             answer_cancel(answer, Ok(canceled));
@@ -669,7 +670,7 @@ fn keep_error_line(line: &[u8], last_error: &mut Option<ErrorReason>) {
 }
 
 // Hands a cancel `status`; one that stopped waiting is let go.
-fn answer_cancel(answer: CancelAnswer, status: io::Result<ProviderSignInCancelStatus>) {
+fn answer_cancel(answer: CancelAnswer, status: io::Result<SignInAttemptCancelStatus>) {
     if answer.send(status).is_err() {
         tracing::debug!("a sign-in's cancel stopped waiting for its answer");
     }
@@ -716,7 +717,7 @@ impl ProviderSignInInput for ClaudeSignInInput {
         .boxed()
     }
 
-    fn cancel(&self) -> BoxFuture<'_, Result<ProviderSignInCancelStatus, DriverError>> {
+    fn cancel(&self) -> BoxFuture<'_, Result<SignInAttemptCancelStatus, DriverError>> {
         async move {
             Ok(self
                 .send(FlowInput::Cancel)

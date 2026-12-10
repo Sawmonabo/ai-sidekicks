@@ -599,7 +599,8 @@ mod tests {
             "dataDirectory": "/home/person/.ai-sidekicks",
             "processor": null,
             "memory": null,
-            "recovery": { "overall": "degraded", "sessions": [] }
+            "recovery": { "overall": "degraded", "sessions": [] },
+            "hostedAccount": { "state": "signedOut" }
         }"#,
         );
         let reply = StatusReply::Compatible(

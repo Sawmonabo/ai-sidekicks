@@ -8,8 +8,8 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use jiff::Timestamp;
 use sidekicks_contracts::daemon::status::{
-    DAEMON_STATUS_TEXT_MAX_LEN, DaemonMemoryReading, DaemonProcessState, DaemonProcessorReading,
-    DaemonStatusRead, DaemonStatusReadResponse,
+    DAEMON_STATUS_TEXT_MAX_LEN, DaemonHostedAccount, DaemonMemoryReading, DaemonProcessState,
+    DaemonProcessorReading, DaemonStatusRead, DaemonStatusReadResponse,
 };
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
@@ -140,6 +140,7 @@ async fn read_status(deps: &StatusMethodsDeps) -> Result<DaemonStatusReadRespons
         secrets_file,
         machine_key: deps.machine_identity.machine_key().await,
         wake_helper: read_wake_helper(deps).await?,
+        hosted_account: DaemonHostedAccount::SignedOut { cause: None },
     })
 }
 

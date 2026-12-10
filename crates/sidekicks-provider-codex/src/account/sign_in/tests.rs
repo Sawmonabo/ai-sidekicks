@@ -6,9 +6,8 @@ use serde_json::{Value, json};
 use sidekicks_contracts::provider::account::record::{
     ProviderAccountHealthState, ProviderAuthMode,
 };
-use sidekicks_contracts::provider::account::sign_in::{
-    ProviderSignInArm, ProviderSignInCancelStatus,
-};
+use sidekicks_contracts::provider::account::sign_in::ProviderSignInArm;
+use sidekicks_contracts::sign_in_attempt::SignInAttemptCancelStatus;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::account::registry::open_test_registry;
@@ -132,18 +131,18 @@ async fn only_a_browser_sign_in_holds_the_machine_s_one_callback_port() {
 #[rstest]
 #[case::running(
     "canceled",
-    ProviderSignInCancelStatus::Canceled,
+    SignInAttemptCancelStatus::Canceled,
     ProviderSignInEnd::Canceled
 )]
 #[case::already_ended(
     "notFound",
-    ProviderSignInCancelStatus::NotFound,
+    SignInAttemptCancelStatus::NotFound,
     ProviderSignInEnd::Finished
 )]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_sends_codex_s_own_cancel_for_this_login(
     #[case] status: &'static str,
-    #[case] answered: ProviderSignInCancelStatus,
+    #[case] answered: SignInAttemptCancelStatus,
     #[case] expected: ProviderSignInEnd,
 ) {
     let scripted = start_scripted_codex_service();
