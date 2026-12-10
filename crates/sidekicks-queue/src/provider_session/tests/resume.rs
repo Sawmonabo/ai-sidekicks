@@ -52,12 +52,12 @@ impl RunsBeingOpened for OpeningOf {
 
 // The provider's answer for each run a resume named reaches the resumed runs' ingress before the
 // resumed binding is recorded, whether the driver answers on the binding the queue minted or a
-// process already up answers on its own; the run the admission opens the session for is named to
-// the provider, so a process starts for it, but its answer is not settled, since it ran no turn
-// before the restart and its own start follows. Killed by the ingress called after the binding's
-// record (the minted binding has its row as the ingress reads), by the already-up branch skipping
-// the ingress (its runs never arrive), by the admitted run left out of the resume, and by its
-// answer settled (a send after a restart ends its own run as gone).
+// process already up answers on its own; the run the admission opens the session for, its start in
+// flight, is named to the provider, so a process starts for it, but its answer is not settled,
+// since it ran no turn before the restart and its own start follows. Killed by the ingress called
+// after the binding's record (the minted binding has its row as the ingress reads), by the
+// already-up branch skipping the ingress (its runs never arrive), by the admitted run left out of
+// the resume, and by its answer settled (a send after a restart ends its own run as gone).
 #[rstest]
 #[case::minted(false)]
 #[case::already_up(true)]
@@ -77,6 +77,9 @@ async fn a_resumes_runs_reach_the_ingress_before_its_binding_is_recorded(
         |_, _| {},
     )
     .await;
+    opening
+        .sessions
+        .register_runs_being_opened(Arc::new(OpeningOf(opening.run_id)));
     if is_already_up {
         *lock(&opening.came_up_on) = Some(opening.predecessor_id.clone());
     }

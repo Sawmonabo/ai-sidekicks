@@ -55,7 +55,6 @@ use sidekicks_session::idle_sleep::openings::SessionProcessFollower;
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
 use sidekicks_session::run::engine::RunEngine;
-use sidekicks_session::run::read::read_run_provider;
 use sidekicks_session::run::session_posture::SessionPostureSource;
 use sidekicks_session::run::stored_leg::read_session_leg;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
@@ -85,8 +84,8 @@ pub mod resumed_runs;
 pub mod test_opening;
 
 /// The statements the provider sessions' reads prepare: a session's state, its live runs and their
-/// open turns, their bindings, its mode, its level, its kept schedules and its place, an admitted
-/// run's provider binding, and the read of the helpers a relaunch re-attaches.
+/// open turns, their bindings, its mode, its level, its kept schedules and its place, the provider
+/// binding of a run being opened, and the read of the helpers a relaunch re-attaches.
 pub const PROVIDER_SESSIONS_STATEMENT_CAPACITY: usize = 9 + HELPER_REATTACH_STATEMENT_CAPACITY;
 
 /// What a session's provider session opens with, composed from the session's lead as its log
@@ -293,17 +292,16 @@ impl ProviderSessions {
 
     /// Opens the session's provider session for `run_id`, its first admitted run, when this process
     /// has not opened it: resumed from the session's newest conversation where it has one, the
-    /// resume settling the runs from before it but not `run_id` while it has no binding, since its
-    /// own start follows, else
-    /// created, with the binding `run_id` runs on, once an unrecorded fork of the session left
-    /// running is closed, and once no sign-in or reset holds the account it starts on, as a
-    /// switch's move waits. Fails with [`ProviderSessionError::Closed`] or
-    /// [`ProviderSessionError::BeingDeleted`] for a closed session, with nothing spawned, with
-    /// [`ProviderSessionError::UnclosedFork`] while that fork's close fails, with
-    /// [`ProviderSessionError::ResumeRefused`] for a resume the provider refused, and as the
-    /// composition, the driver or a binding's write fails, with no binding left for a create that
-    /// failed. A start whose provider no driver answers, or is not installed where the session
-    /// runs, posts the session's `providerMissing` notice before it fails.
+    /// resume settling the runs from before it but none a start is opening with no binding, so
+    /// `run_id`'s own start follows, else created, with the binding `run_id` runs on, once an
+    /// unrecorded fork of the session left running is closed, and once no sign-in or reset holds
+    /// the account it starts on, as a switch's move waits. Fails with
+    /// [`ProviderSessionError::Closed`] or [`ProviderSessionError::BeingDeleted`] for a closed
+    /// session, with nothing spawned, with [`ProviderSessionError::UnclosedFork`] while that fork's
+    /// close fails, with [`ProviderSessionError::ResumeRefused`] for a resume the provider refused,
+    /// and as the composition, the driver or a binding's write fails, with no binding left for a
+    /// create that failed. A start whose provider no driver answers, or is not installed where the
+    /// session runs, posts the session's `providerMissing` notice before it fails.
     pub(crate) async fn open(
         &self,
         session_id: SessionId,
@@ -329,18 +327,9 @@ impl ProviderSessions {
                 self.record_opened(session_id, opened);
             }
             Some(leg) => {
-                // A run with no binding yet started no turn and was handed nothing, so the resume
-                // names it to the provider but leaves it to its own start; a continued run keeps
-                // its settle.
-                let is_unbound = self
-                    .deps
-                    .pool
-                    .read(ReadLength::Short, move |reader| {
-                        Ok::<_, ProviderSessionError>(read_run_provider(reader, &run_id)?.is_none())
-                    })
-                    .await?;
-                self.resume_leg(session_id, leg, is_unbound.then_some(run_id))
-                    .await?;
+                // A run whose start opens the session is left to that start by the resume's settle,
+                // as every run a start is opening is.
+                self.resume_leg(session_id, leg).await?;
                 // The resumed leg sits on the run it was first opened for; this run gets its own.
                 // A failed binding fails this run alone: the resumed process stays opened and
                 // recorded, so the next admission binds to it and resumes none.

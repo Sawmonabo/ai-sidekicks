@@ -81,12 +81,11 @@ pub struct ResumedSession {
 }
 
 // Which of the driver's verbs brings a session's conversation back in a fresh process: the resume
-// of a session's first admission, naming the run admitted, or of its wake, the restart of a process
-// that ended and stayed down, or the resume of a person's answer, which runs only with a held
-// lead's continue to carry.
+// of a session's first opening or of its wake, the restart of a process that ended and stayed
+// down, or the resume of a person's answer, which runs only with a held lead's continue to carry.
 #[derive(Clone, Copy)]
 enum Relaunch {
-    Resume { admitted_run_id: Option<RunId> },
+    Resume,
     Restart,
     Continue,
 }
@@ -220,7 +219,7 @@ impl ProviderSessions {
         let leg = read_session_leg(&self.deps.pool, session_id)
             .await?
             .ok_or(ProviderSessionError::NoConversation { session_id })?;
-        self.resume_leg(session_id, leg, None).await
+        self.resume_leg(session_id, leg).await
     }
 
     /// Continues `session_id`'s lead with the answers the person gave while the daemon's restart
@@ -264,17 +263,14 @@ impl ProviderSessions {
     }
 
     // The session's conversation is resumed in a fresh process from its stored `leg` and recorded
-    // as its opening, unless the provider deferred it; answers what the resume brought back. The
-    // run `admitted_run_id` names, which an admission opens the session for with no binding yet,
-    // is named to the provider but not settled by its answer.
+    // as its opening, unless the provider deferred it; answers what the resume brought back.
     pub(super) async fn resume_leg(
         &self,
         session_id: SessionId,
         leg: RuntimeBinding,
-        admitted_run_id: Option<RunId>,
     ) -> Result<ResumedSession, ProviderSessionError> {
         let (opened, resumed) = self
-            .relaunch(session_id, leg, Relaunch::Resume { admitted_run_id }, None)
+            .relaunch(session_id, leg, Relaunch::Resume, None)
             .await?;
         if let Some(opened) = opened {
             self.record_opened(session_id, opened);
@@ -282,29 +278,22 @@ impl ProviderSessions {
         Ok(resumed)
     }
 
-    // Leaves out of `runs` each run a start in this daemon is opening with no binding yet: the
-    // one `relaunch` admits, and any other whose start is in flight, an admission's or a daemon
-    // turn's, as a wake's resume may run between that start's `starting` write and its open. The
-    // provider holds nothing of such a run, and its own start follows. A continued run is bound,
-    // so it keeps its settle. Fails as a binding's read does.
+    // Leaves out of `runs` each run a start in this daemon is opening with no binding yet, an
+    // admission's or a daemon turn's, whether that start's own open brought the session back or a
+    // wake's resume ran between its `starting` write and its open. The provider holds nothing of
+    // such a run, and its own start follows. A continued run is bound, so it keeps its settle.
+    // Fails as a binding's read does.
     async fn leave_runs_being_opened(
         &self,
-        relaunch: Relaunch,
         runs: &mut Vec<ResumedRunAnswer>,
     ) -> Result<(), ProviderSessionError> {
-        let admitted_run_id = match relaunch {
-            Relaunch::Resume { admitted_run_id } => admitted_run_id,
-            Relaunch::Restart | Relaunch::Continue => None,
-        };
         let being_opened: Vec<RunId> =
             self.runs_being_opened
                 .get()
                 .map_or_else(Vec::new, |opening| {
                     runs.iter()
                         .map(|run| run.run_id)
-                        .filter(|run_id| {
-                            Some(*run_id) != admitted_run_id && opening.is_being_opened(*run_id)
-                        })
+                        .filter(|run_id| opening.is_being_opened(*run_id))
                         .collect()
                 });
         let unbound: Vec<RunId> = if being_opened.is_empty() {
@@ -323,7 +312,7 @@ impl ProviderSessions {
                 })
                 .await?
         };
-        runs.retain(|run| Some(run.run_id) != admitted_run_id && !unbound.contains(&run.run_id));
+        runs.retain(|run| !unbound.contains(&run.run_id));
         Ok(())
     }
 
@@ -406,7 +395,7 @@ impl ProviderSessions {
             .map(|run| run.run_id)
             .collect();
         let answered = match relaunch {
-            Relaunch::Resume { .. } | Relaunch::Continue => driver.resume_session(params).await,
+            Relaunch::Resume | Relaunch::Continue => driver.resume_session(params).await,
             Relaunch::Restart => driver.restart_session(params).await,
         };
         // A leg a failed follow left on a removed account has the follow asked again.
@@ -458,7 +447,7 @@ impl ProviderSessions {
             // write.
             DriverResumeResult::Deferred { mut runs } => {
                 self.deps.binding_cursors.forget_binding(&minted_id);
-                self.leave_runs_being_opened(relaunch, &mut runs).await?;
+                self.leave_runs_being_opened(&mut runs).await?;
                 // The continue reached no process, so the next relaunch carries it.
                 self.release_marks(self.take_handed_continue(session_id))
                     .await
@@ -476,7 +465,7 @@ impl ProviderSessions {
                 ));
             }
         };
-        self.leave_runs_being_opened(relaunch, &mut runs).await?;
+        self.leave_runs_being_opened(&mut runs).await?;
         // A continue reached its lead only where the provider runs the lead's turn on; one it did
         // not take up is given back, so the next relaunch of that lead carries it. One it took up
         // stays handed, for the driver to give back should its turn not carry it after all.
@@ -686,7 +675,7 @@ impl ProviderSessions {
         let leg = read_session_leg(&self.deps.pool, session_id)
             .await?
             .ok_or(ProviderSessionError::NoConversation { session_id })?;
-        let resumed = self.resume_leg(session_id, leg, None).await?;
+        let resumed = self.resume_leg(session_id, leg).await?;
         Ok(if resumed.is_deferred {
             SessionSleepState::Asleep
         } else {

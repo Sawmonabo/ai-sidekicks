@@ -9,7 +9,8 @@
 //! written is forgotten, and an open whose session closes while it reads opens none. An undo's
 //! confirmed cut is fenced here, where a fork's binding joins its run's cursors. The drivers write
 //! their bindings through the cursors, so a binding moved onto another account moves its cursor
-//! too, with the bindings its session's helpers ride in the same write.
+//! too, with the bindings its session's helpers ride in the same write; a driver's write to a
+//! relaunch's minted binding waits for its row, which the resume records once it answered.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -42,6 +43,7 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use sidekicks_store::events::session::followers::CommittedEvent;
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
+use tokio::sync::SetOnce;
 
 use crate::agent_tree::read::AgentTreeReadError;
 use crate::agent_tree::sweep::{
@@ -209,6 +211,8 @@ pub struct RunBindingCursors {
     sessions: Mutex<HeldSessions>,
     // How many copies of each session's conversation are in flight on each binding.
     copies: Mutex<HashMap<(SessionId, RuntimeBindingId), usize>>,
+    // Each relaunch's minted binding whose row is not yet recorded or forgotten, set once it is.
+    unrecorded_relaunches: Mutex<HashMap<RuntimeBindingId, Arc<SetOnce<()>>>>,
     /// Holds an open once its run is read, before its cursor opens.
     #[cfg(test)]
     held_run_read_pause: sidekicks_std::pause_point::PausePoint,
@@ -231,6 +235,7 @@ impl RunBindingCursors {
             epochs,
             sessions: Mutex::new(HeldSessions::default()),
             copies: Mutex::new(HashMap::new()),
+            unrecorded_relaunches: Mutex::new(HashMap::new()),
             #[cfg(test)]
             held_run_read_pause: sidekicks_std::pause_point::PausePoint::default(),
         }
@@ -401,6 +406,7 @@ impl RunBindingCursors {
             ..predecessor.clone()
         };
         epochs.continue_binding(binding, &predecessor.id, standing)?;
+        lock(&self.unrecorded_relaunches).insert(binding_id.clone(), Arc::new(SetOnce::new()));
         hold(session, predecessor.run_id, binding_id.clone());
         // A leg resumed on a run that has already ended drops at the session's next binding.
         if run.state.is_terminal() {
@@ -411,6 +417,7 @@ impl RunBindingCursors {
                 session.driver_relaunch.replace((binding_id, leg.clone()))
         {
             sessions.forget(&mut epochs, &replaced_id);
+            self.settle_relaunch(&replaced_id);
         }
         Ok(())
     }
@@ -426,14 +433,27 @@ impl RunBindingCursors {
             self.forget_binding(&relaunch.binding_id);
             return Err(error.into());
         }
+        self.settle_relaunch(&relaunch.binding_id);
         Ok(())
     }
 
     /// Forgets the cursor of a binding whose provider session never opened, or whose row was not
     /// written, wherever its run holds it; one with no cursor is already forgotten.
     pub fn forget_binding(&self, binding_id: &RuntimeBindingId) {
-        let mut sessions = self.lock_sessions();
-        sessions.forget(&mut lock(&self.epochs), binding_id);
+        {
+            let mut sessions = self.lock_sessions();
+            sessions.forget(&mut lock(&self.epochs), binding_id);
+        }
+        self.settle_relaunch(binding_id);
+    }
+
+    // Ends the wait of each driver write on relaunch `binding_id` once its row is recorded or the
+    // binding forgotten, so the write then lands on the row or finds none.
+    fn settle_relaunch(&self, binding_id: &RuntimeBindingId) {
+        if let Some(settled) = lock(&self.unrecorded_relaunches).remove(binding_id) {
+            // Each relaunch is settled once, by whichever of its record or forget comes first.
+            let _first = settled.set(()).is_ok();
+        }
     }
 
     /// Sets the fence of `cut`, so a delivery from before the cut is told apart from the new
@@ -742,12 +762,24 @@ impl RuntimeBindingWriter for RunBindingCursors {
         self.store.rebind(rebind)
     }
 
+    /// Waits, on a relaunch's minted binding, for its row to be recorded or the binding forgotten,
+    /// since the resumed session keeps its reading before the resume is recorded; fails as the
+    /// store's write fails, a forgotten binding with no row among them.
     fn keep_recovery_data(
         &self,
         binding_id: RuntimeBindingId,
         runtime_metadata: Map<String, Value>,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        self.store.keep_recovery_data(binding_id, runtime_metadata)
+        async move {
+            let unrecorded = lock(&self.unrecorded_relaunches).get(&binding_id).cloned();
+            if let Some(settled) = unrecorded {
+                settled.wait().await;
+            }
+            self.store
+                .keep_recovery_data(binding_id, runtime_metadata)
+                .await
+        }
+        .boxed()
     }
 
     /// Moves the binding and the bindings its session's agents ride on the account it leaves in

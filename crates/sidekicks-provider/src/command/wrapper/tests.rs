@@ -743,7 +743,9 @@ fn a_terminal_command_s_exit_wakes_the_output_copier_past_a_background_holder() 
     let folder = tempfile::tempdir().expect("a folder");
     let stand_in = write_stand_in(folder.path(), true);
     // A shell without job control gives a background command `/dev/null` for its input, so the
-    // holder opens the terminal itself.
+    // holder is handed the terminal the shell opened, and the hangup the shell ignores, before it
+    // starts: a holder left to open `/dev/tty` or set its own trap loses the race with the shell's
+    // exit, which takes the terminal from its session and hangs its group up.
     let mut child = wrapper(
         &[
             "--conversation",
@@ -754,7 +756,7 @@ fn a_terminal_command_s_exit_wakes_the_output_copier_past_a_background_holder() 
             "--",
             POSIX_SHELL,
             "-c",
-            "(trap '' HUP; exec sleep 5) </dev/tty & echo \"done $!\" >/dev/tty",
+            "exec 3<>/dev/tty; trap '' HUP; sleep 5 <&3 & echo \"done $!\" >&3",
         ],
         Some(&stand_in),
     )
