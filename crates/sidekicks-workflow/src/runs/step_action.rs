@@ -34,6 +34,8 @@ pub enum StepAction {
         tool: McpToolName,
         /// The binding's approval mode for the tool.
         approval_mode: McpApprovalMode,
+        /// The tool's annotations as the server's tool listing gave them.
+        annotations: McpToolAnnotations,
     },
     /// Runs one command line in the step's shell.
     Command {
@@ -51,6 +53,18 @@ pub enum StepAction {
         /// The program's launch line, as the card shows it.
         command: String,
     },
+}
+
+/// The annotations a tool server lists for one tool that decide whether a call under the `auto` or
+/// `writes` approval mode asks, each `None` where the server left it out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct McpToolAnnotations {
+    /// `readOnlyHint`: the tool does not change its environment.
+    pub read_only_hint: Option<bool>,
+    /// `destructiveHint`: the tool may destroy what it changes, rather than only add to it.
+    pub destructive_hint: Option<bool>,
+    /// `openWorldHint`: the tool reaches entities outside a closed domain.
+    pub open_world_hint: Option<bool>,
 }
 
 /// One step action to check: the session and run the card is raised on, the agent or step that

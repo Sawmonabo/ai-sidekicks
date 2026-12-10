@@ -4,8 +4,9 @@
 //!   Read-only; outside it asks at Read-only, Ask and Reviewed, is refused at Sandboxed and is free
 //!   at YOLO. Sandboxed also keeps the repository's hooks and config closed.
 //! - A tool server's tool follows the decision Codex itself makes for the binding's approval mode,
-//!   reading no annotations: `approve` runs at every level, and every other mode asks at each
-//!   level but Sandboxed, which never asks and so refuses it.
+//!   reading the tool's annotations as Codex does: a call the mode lets run without asking runs at
+//!   every level, and a call that asks asks at each level but Sandboxed, which never asks and so
+//!   refuses it.
 //! - A command and a program with host access ask at Read-only, Ask and Reviewed, since no
 //!   provider's reviewer sees a step the daemon runs, and run free at Sandboxed, inside the
 //!   provider's own sandbox, and at YOLO. A command's card shows its filled, masked line, and its
@@ -17,7 +18,6 @@
 use std::sync::Arc;
 
 use sidekicks_contracts::approval::ApprovalCategory;
-use sidekicks_contracts::mcp::server::McpApprovalMode;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_background_work};
@@ -28,6 +28,7 @@ use tokio::task::JoinError;
 
 use crate::ask_description::{category_of, derive_rule_subject, read_command_line};
 use crate::request_create::ToolServerTool;
+use crate::tool_call_approval::requires_tool_call_approval;
 
 /// What the failed step reads when Sandboxed refuses a write outside the step's checkout.
 pub(crate) const OUTSIDE_CHECKOUT_REFUSAL: &str =
@@ -37,7 +38,7 @@ pub(crate) const OUTSIDE_CHECKOUT_REFUSAL: &str =
 pub(crate) const GIT_FOLDER_REFUSAL: &str =
     "This write reaches the repository's hooks or config, which Sandboxed keeps closed.";
 
-/// What the failed step reads when Sandboxed refuses a tool whose approval mode asks.
+/// What the failed step reads when Sandboxed refuses a tool call that asks before it runs.
 pub(crate) const ASKING_TOOL_REFUSAL: &str =
     "This tool asks before it runs, and Sandboxed never asks, so it did not run.";
 
@@ -128,16 +129,20 @@ impl StepActionAsk for StepAction {
                 }
                 PermissionLevel::Sandboxed | PermissionLevel::Yolo => StepGate::Free,
             },
-            Self::McpCall { approval_mode, .. } => match (approval_mode, level) {
-                (McpApprovalMode::Approve, _) => StepGate::Free,
-                (
-                    McpApprovalMode::Auto | McpApprovalMode::Prompt | McpApprovalMode::Writes,
-                    PermissionLevel::Sandboxed,
-                ) => StepGate::Refused {
+            Self::McpCall {
+                approval_mode,
+                annotations,
+                ..
+            } => match (
+                requires_tool_call_approval(*approval_mode, *annotations),
+                level,
+            ) {
+                (false, _) => StepGate::Free,
+                (true, PermissionLevel::Sandboxed) => StepGate::Refused {
                     refusal: ASKING_TOOL_REFUSAL,
                 },
                 (
-                    McpApprovalMode::Auto | McpApprovalMode::Prompt | McpApprovalMode::Writes,
+                    true,
                     PermissionLevel::Readonly
                     | PermissionLevel::Ask
                     | PermissionLevel::Reviewed

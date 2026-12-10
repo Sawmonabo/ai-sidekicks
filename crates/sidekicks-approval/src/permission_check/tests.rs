@@ -472,7 +472,7 @@ mod step_actions {
     use sidekicks_contracts::session::controls::methods::PermissionLevel;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
     use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
-    use sidekicks_workflow::runs::step_action::StepAction;
+    use sidekicks_workflow::runs::step_action::{McpToolAnnotations, StepAction};
 
     use super::{CheckFixture, STEP_ASKER, command};
     use crate::permission_asks::tests::{AsksFixture, device};
@@ -495,13 +495,42 @@ mod step_actions {
         }
     }
 
-    fn mcp_call(server: &str, tool: &str, approval_mode: McpApprovalMode) -> StepAction {
+    fn mcp_call(
+        server: &str,
+        tool: &str,
+        approval_mode: McpApprovalMode,
+        annotations: McpToolAnnotations,
+    ) -> StepAction {
         StepAction::McpCall {
             server: McpServerName::new(server.to_owned()).expect("a short server name"),
             tool: McpToolName::new(tool.to_owned()).expect("a short tool name"),
             approval_mode,
+            annotations,
         }
     }
+
+    // A tool its server lists with no annotations, one it marks read-only, one it marks both
+    // non-destructive and closed-world, and one it marks both read-only and destructive.
+    const UNMARKED: McpToolAnnotations = McpToolAnnotations {
+        read_only_hint: None,
+        destructive_hint: None,
+        open_world_hint: None,
+    };
+    const READ_ONLY: McpToolAnnotations = McpToolAnnotations {
+        read_only_hint: Some(true),
+        destructive_hint: None,
+        open_world_hint: None,
+    };
+    const CLOSED_AND_ADDITIVE: McpToolAnnotations = McpToolAnnotations {
+        read_only_hint: None,
+        destructive_hint: Some(false),
+        open_world_hint: Some(false),
+    };
+    const READ_ONLY_AND_DESTRUCTIVE: McpToolAnnotations = McpToolAnnotations {
+        read_only_hint: Some(true),
+        destructive_hint: Some(true),
+        open_world_hint: None,
+    };
 
     // The levels in the order each case lists its verdicts.
     const LEVELS: [PermissionLevel; 5] = [
@@ -540,28 +569,45 @@ mod step_actions {
         assert_eq!(verdicts, expected);
     }
 
-    // A step's tool call follows Codex's own decision for the binding's mode, no annotations read:
-    // `approve` runs at every level, and every other mode asks at each level but Sandboxed, which
-    // refuses it. Killed by `approve` asking, by YOLO never asking, and by Sandboxed running a tool
-    // that asks.
+    // A step's tool call follows Codex's own decision for the binding's mode and the tool's
+    // annotations: a call the mode runs unasked is free at every level, and a call that asks asks
+    // at each level but Sandboxed, which refuses it. Killed by the annotations ignored, by a
+    // missing annotation read as unset, by `writes` reading the non-destructive, closed-world
+    // pair, by a destructive mark overridden by a read-only one under `auto`, by `approve` asking,
+    // by YOLO never asking, and by Sandboxed running a tool that asks.
     #[rstest]
-    #[case::approve(McpApprovalMode::Approve, [FREE, FREE, FREE, FREE, FREE])]
-    #[case::prompt(McpApprovalMode::Prompt, [CARD, CARD, CARD, ASKING, CARD])]
-    #[case::writes(McpApprovalMode::Writes, [CARD, CARD, CARD, ASKING, CARD])]
-    #[case::auto(McpApprovalMode::Auto, [CARD, CARD, CARD, ASKING, CARD])]
+    #[case::approve(McpApprovalMode::Approve, UNMARKED, [FREE, FREE, FREE, FREE, FREE])]
+    #[case::prompt(McpApprovalMode::Prompt, UNMARKED, [CARD, CARD, CARD, ASKING, CARD])]
+    #[case::writes(McpApprovalMode::Writes, UNMARKED, [CARD, CARD, CARD, ASKING, CARD])]
+    #[case::auto(McpApprovalMode::Auto, UNMARKED, [CARD, CARD, CARD, ASKING, CARD])]
+    #[case::auto_read_only(McpApprovalMode::Auto, READ_ONLY, [FREE, FREE, FREE, FREE, FREE])]
+    #[case::writes_read_only(McpApprovalMode::Writes, READ_ONLY, [FREE, FREE, FREE, FREE, FREE])]
+    #[case::auto_closed(
+        McpApprovalMode::Auto,
+        CLOSED_AND_ADDITIVE,
+        [FREE, FREE, FREE, FREE, FREE]
+    )]
+    #[case::writes_closed(
+        McpApprovalMode::Writes,
+        CLOSED_AND_ADDITIVE,
+        [CARD, CARD, CARD, ASKING, CARD]
+    )]
+    #[case::auto_read_only_and_destructive(
+        McpApprovalMode::Auto,
+        READ_ONLY_AND_DESTRUCTIVE,
+        [CARD, CARD, CARD, ASKING, CARD]
+    )]
     #[tokio::test]
     async fn a_steps_tool_call_follows_its_bindings_approval_mode(
         #[case] approval_mode: McpApprovalMode,
+        #[case] annotations: McpToolAnnotations,
         #[case] expected: [&str; 5],
     ) {
         let fixture = CheckFixture::new().await;
         let mut verdicts = Vec::new();
         for level in LEVELS {
-            verdicts.push(
-                fixture
-                    .step_verdict(level, &mcp_call("docs", "search", approval_mode))
-                    .await,
-            );
+            let action = mcp_call("docs", "search", approval_mode, annotations);
+            verdicts.push(fixture.step_verdict(level, &action).await);
         }
         let expected: Vec<String> = expected.iter().map(|verdict| step_words(verdict)).collect();
         assert_eq!(verdicts, expected);
@@ -591,8 +637,8 @@ mod step_actions {
         let fixture = AsksFixture::new().await;
         let check = &fixture.check;
         let write = file_write(Path::new("/work/notes.md"));
-        let docs_search = mcp_call("docs", "search", McpApprovalMode::Prompt);
-        let joined_left = mcp_call("a__b", "c", McpApprovalMode::Prompt);
+        let docs_search = mcp_call("docs", "search", McpApprovalMode::Prompt, UNMARKED);
+        let joined_left = mcp_call("a__b", "c", McpApprovalMode::Prompt, UNMARKED);
         for (action, subject) in [
             (&write, "/work/notes.md"),
             (&docs_search, "mcp__docs__search"),
@@ -633,8 +679,8 @@ mod step_actions {
         for action in [
             &write,
             &docs_search,
-            &mcp_call("wiki", "search", McpApprovalMode::Prompt),
-            &mcp_call("a", "b__c", McpApprovalMode::Prompt),
+            &mcp_call("wiki", "search", McpApprovalMode::Prompt, UNMARKED),
+            &mcp_call("a", "b__c", McpApprovalMode::Prompt, UNMARKED),
             &joined_left,
         ] {
             verdicts.push(check.step_verdict(PermissionLevel::Ask, action).await);
